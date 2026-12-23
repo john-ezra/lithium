@@ -6,6 +6,7 @@
 
 mod focus;
 mod key;
+mod leader;
 pub mod line;
 mod route;
 mod table;
@@ -15,7 +16,7 @@ pub use focus::{
     Answers, Column, Layer, PageLayer, PaneKeys, Reaches, Stack, ThreadPane, returns_to_thread, takes_keys_in_panes,
 };
 pub use key::{Key, KeyCode, Modifiers, Press};
-pub use route::{Hears, Routed, Shown, can_review, for_the_list, held_enter, key_shown, route, works};
+pub use route::{Hears, Routed, Shown, can_review, for_the_list, held_enter, key_runs, key_shown, route, works};
 pub use table::{
     COMMANDS, Command, CommandEntry, CommandPlace, DialogKind, Host, Owner, PageOrder, PaneDirection, Placed, Reach,
     Scroll, entry_of,
@@ -86,7 +87,7 @@ impl Keys {
     pub fn read_again(&mut self) -> bool {
         let Some((file, read)) = &mut self.file else { return false };
         let changed = std::fs::metadata(&*file).and_then(|metadata| metadata.modified()).ok();
-        if read.is_some() && changed == *read {
+        if changed == *read {
             return false;
         }
         *read = changed;
@@ -128,7 +129,7 @@ impl Keys {
             .iter()
             .rev()
             .filter(|binding| binding.command == command)
-            .find_map(|binding| resolves(binding.key).then(|| binding.key.to_string()))
+            .find_map(|binding| resolves(binding.key).then(|| self.label(binding.key)))
     }
 
     /// Each key that runs the command and that no later rule, for a command that works now where the two meet, takes
@@ -152,7 +153,7 @@ impl Keys {
             taken.push(binding.key);
             if binding.command == command {
                 let when = binding.when.as_ref().map(|(_, written)| written.clone());
-                bounds.push(BoundKey { key: binding.key.to_string(), when });
+                bounds.push(BoundKey { key: self.label(binding.key), when });
             }
         }
         bounds
@@ -189,13 +190,15 @@ pub struct Hint {
 }
 
 impl Hint {
+    pub const NEWLINE: Self = Self::own("shift+enter", "new line");
+
     pub const fn own(key: &'static str, does: &'static str) -> Self {
         Self { key: Cow::Borrowed(key), does, command: None }
     }
 
     /// The key a click on the hint presses.
     pub fn pressed(&self) -> Option<Key> {
-        Key::parse(&self.key)
+        Key::from_hint(&self.key)
     }
 }
 
@@ -218,7 +221,12 @@ fn defaults(host: Host) -> Vec<Binding> {
         entry.keys_in(host).iter().map(|key| Binding {
             key: Key::parse(key).expect("the table's keys are keys"),
             command: entry.command,
-            when: None,
+            when: match (entry.command, *key) {
+                (Command::Terminal, "ctrl+t") => Some("!terminalFocus"),
+                (Command::NewLocal, "ctrl+n") => Some("composerFocus"),
+                _ => None,
+            }
+            .map(|condition| (When::parse(condition).unwrap(), condition.to_owned())),
         })
     });
     bindings.collect()

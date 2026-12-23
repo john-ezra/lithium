@@ -26,9 +26,9 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 [![A conversation and terminal showing lap times beside a diff with a comment on line 16.](docs/CODE-REVIEW.svg)](docs/CODE-REVIEW.svg?raw=true)
 
-- **Diff view.** Press `Alt+C` to see what changed in a single turn or across the whole thread. Compare the old and new code side by side or in one column.
+- **Diff view.** Press `Ctrl+X`, then `c`, to see what changed in a single turn or across the whole thread. Compare the old and new code side by side or in one column.
 - **Line comments.** Mark lines in the diff and ask, "What if two samples have the same distance?" Your next message to the agent includes both the question and the code.
-- **GitHub pull request viewer.** Press `Alt+P` to see a linked pull request's diff and CI results. Reply to reviewers, rerun failed checks, or merge without leaving the thread.
+- **GitHub pull request viewer.** Press `Ctrl+X`, then `p`, to see a linked pull request's diff and CI results. Reply to reviewers, rerun failed checks, or merge without leaving the thread.
 - **Files and images.** Open a file at the line your agent mentions, [preview Markdown](docs/TECHNICAL.md#markdown-files), or enlarge a screenshot in the conversation.
 - **Built-in terminals.** Run tests beside the diff in the same checkout your agent uses, even on another machine.
 
@@ -94,14 +94,14 @@ See [installation options](docs/TECHNICAL.md#the-install-script) for unattended 
 
 ![Lithium offers local work, forming a group with another machine and joining an existing group](docs/FIRST-LAUNCH.png)
 
-Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon automatically. On macOS, set your terminal to send Option as Alt.
+Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon automatically. The terminal shortcuts work in macOS Terminal without changing how Option types symbols.
 
 1. Choose **Start working on this machine**, [**Form a group with another machine**](#connect-your-machines) or [**Join an existing group**](#connect-your-machines). A controller needs no local agent.
 2. If you need an agent, enable one where the work will run. Use the agent’s own CLI there to sign in.
 3. Open an existing project or conversation in the group. On an empty machine, add a project folder or press `Esc` to start without one.
 4. Choose permissions before sending your first message in a new conversation. **Supervised** asks before commands and file changes. The choice sets the default for new conversations on the computer shown.
 
-If you quit during setup, Lithium resumes where you left off. Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
+If you quit during setup, Lithium resumes where you left off. Choose **Skip for now** to look around. In a new thread, press `Ctrl+X` then `m` to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
 
 Agents and terminals keep running when you close the app, lock the screen or let the display turn off. Change **Start server at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service) to choose whether the background server starts when you sign in. After a reboot, you may need to sign in before another machine can connect.
 
@@ -109,30 +109,32 @@ After switching accounts in a provider’s CLI, choose **Refresh providers** und
 
 ## Your first project
 
-1. If you skipped adding a project, press `Ctrl+Alt+K` in a new conversation to choose a folder. You can also press `Alt+L`, then `A`.
-2. Use `Alt+M` to change the agent or model, and `Alt+Y` to change permissions.
+In the terminal interface, press `Ctrl+X` and release both keys. Pause to see the shortcuts available here, or press the next key right away. The guide stays open until you choose a key or press `Esc`. For example, `Ctrl+X m` opens the model picker. In the desktop app, press `F1` to see its shortcuts.
+
+1. If you skipped adding a project, press `Ctrl+L` to open the projects list, then `a` to add a folder.
+2. Use `Ctrl+X m` to change the agent or model and `Ctrl+X y` to change permissions.
 3. Ask “How do I run the tests for this project?” and press `Enter`.
-4. Press `Alt+T` to try the command in a terminal beside the answer. Press `Alt+T` again to return to the conversation.
+4. Press `Ctrl+T` to try the command in a terminal beside the answer. Inside that terminal, press `Ctrl+X t` to return to the conversation. The shell keeps `Ctrl+T`.
 
-Use `Shift+Enter` for a new line (`Ctrl+J` in terminals without the kitty keyboard protocol, including under tmux) and `Ctrl+Alt+X` to stop the agent.
+Use `Ctrl+J` for a new line and `Ctrl+X Shift+X` to stop the agent.
 
-Use `Alt+PageUp` and `Alt+PageDown` to step through the threads in the list, from one project into the next. Add `Ctrl` to switch projects. Use `Alt+-` to go back and `Alt+=` to go forward outside the embedded terminal. Selecting a project returns to the last open thread you visited there. Use `N` in the project list to start a new one.
+Use `Ctrl+X [` and `Ctrl+X ]` to step through threads, or `Ctrl+X {` and `Ctrl+X }` to switch projects. Outside the embedded terminal, `Ctrl+X -` goes back and `Ctrl+X =` goes forward. Selecting a project returns to the last thread you visited there. Press `Ctrl+N` in a thread or `n` in the projects list to start a new one.
 
-Press `Alt+K` to find an action, project or thread. Type `>` to search just actions. You can see the shortcut, the slash command and where the action will run. Press `Alt+,` or click **Settings** at the foot of the projects column, then type to find a setting. `F1` or `Alt+/` shows [the keys for the current view](docs/TECHNICAL.md#keys).
+Press `Ctrl+P` to find an action, project or thread. Type `>` to search just actions. You can see the shortcut, the slash command and where the action will run. Press `Ctrl+X ,` or click **Settings** at the foot of the projects column, then type to find a setting. `F1` or `Ctrl+X /` shows [the keys for the current view](docs/TECHNICAL.md#keys).
 
-On a Mac laptop, `Fn+↑` and `Fn+↓` give you Page Up and Page Down. In Terminal, enable **Use Option as Meta key** in the profile’s Keyboard settings. If a shortcut is hard to reach, try `>cycle` in search or [change the binding](docs/TECHNICAL.md#keys).
+If your terminal sends Alt shortcuts, they still work. See the [full list and how to change shortcuts](docs/TECHNICAL.md#keys).
 
-In the message box, type `/` to direct the conversation, `$` to use an agent skill or `@` to find a file. Try `/model` to open the same picker as `Alt+M`. Use `/side How does this work?` to ask a question in a side chat. To start an empty side chat and leave your draft in place, press `Ctrl+Alt+A` or choose **Start a side chat** in search.
+In the message box, type `/` to direct the conversation, `$` to use an agent skill or `@` to find a file. Try `/model` to open the same picker as `Ctrl+X m`. Use `/side How does this work?` to ask a question in a side chat. To start an empty side chat and leave your draft in place, press `Ctrl+X Shift+A` or choose **Start a side chat** in search.
 
 When an agent asks a question or needs approval, keep typing. Press `Tab` to review the request. Use the arrows to pick an answer and Enter to send it. Esc returns to your draft. Each request opens with nothing selected.
 
 For a private project request, press `Tab` to check the files and machines involved. Use the arrows to select **Approve** and press Enter, or paste a requested key into the masked field and press Enter. Esc declines. The key stays out of the conversation. Commands with access to its file can read it.
 
-`Ctrl+C` quits Lithium. In a live terminal it interrupts the foreground program. If you have unsent work in any thread, Lithium asks before discarding it. Use the arrows to select a choice, `Enter` to act or `Esc` to go back. Your agents keep working. Run `lithium` again and press `Alt+L` to return to a conversation.
+`Ctrl+C` quits Lithium. In a live terminal it interrupts the foreground program. If you have unsent work in any thread, Lithium asks before discarding it. Use the arrows to select a choice, `Enter` to act or `Esc` to go back. Your agents keep working. Run `lithium` again and press `Ctrl+L` to return to a conversation.
 
 ## Connect your machines
 
-On the new computer, choose the path that matches the computers you already use. You can return to these choices with `Alt+K` or in **Settings > Environments**.
+On the new computer, choose the path that matches the computers you already use. You can return to these choices with `Ctrl+P` or in **Settings > Environments**.
 
 - **Form a group with another machine** if you’ve been using Lithium on one computer. Pick either computer as the **hub**. It manages membership, settings and projects, so choose one that usually stays online.
 - **Join an existing group** if your computers already work together. Check the hub and member names. You can join through any member that can reach the hub.
@@ -140,7 +142,7 @@ On the new computer, choose the path that matches the computers you already use.
 Both paths offer two ways to connect.
 
 - **Tailscale (recommended)** finds Lithium on devices signed in to your Tailscale account. If asked, open **Settings > Environments** on the other machine and choose **Allow my Tailscale devices**, then **Check again** on the new one. You can also use a link if you require a code.
-- **Local network** uses a private link. On the other computer dismiss Welcome if needed, press `Alt+K`, choose **Create pairing link**, allow local network access if asked and choose **Copy pairing link**. Paste it on the new computer and press Enter. The link works once for five minutes. Lithium never scans the local network.
+- **Local network** uses a private link. On the other computer dismiss Welcome if needed, press `Ctrl+P`, choose **Create pairing link**, allow local network access if asked and choose **Copy pairing link**. Paste it on the new computer and press Enter. The link works once for five minutes. Lithium never scans the local network.
 
 Keep the link private. Only connect computers you trust with your files, conversations and terminals. To stop listening on local networks, go to **Settings > Environments**, select this machine and turn off **Local network**.
 
@@ -150,9 +152,9 @@ For the example above, form a group with the desktop and Mac mini, then join it 
 
 Enable Codex on the desktop and Claude on the Mac mini. You can select a linked machine in **Environments** and press `E` to enable its providers. Add the repository folder on the desktop first.
 
-Ask an agent with full access outside plan mode, “Set up this project on the Mac mini.” It can find an existing [checkout](docs/TECHNICAL.md#where-a-project-lives) or clone the repository using the Mac’s Git sign-in. To add an existing clone yourself, press `Alt+L`, then `A`, choose the Mac and select the folder.
+Ask an agent with full access outside plan mode, “Set up this project on the Mac mini.” It can find an existing [checkout](docs/TECHNICAL.md#where-a-project-lives) or clone the repository using the Mac’s Git sign-in. To add an existing clone yourself, press `Ctrl+L`, then `A`, choose the Mac and select the folder.
 
-On the laptop, press `Alt+L` and open the project. Its threads stay on the machines that run them. If you have checkouts on several machines set to **Both**, you can [choose where to start a new thread](docs/TECHNICAL.md#where-a-project-lives).
+On the laptop, press `Ctrl+L` and open the project. Its threads stay on the machines that run them. If you have checkouts on several machines set to **Both**, you can [choose where to start a new thread](docs/TECHNICAL.md#where-a-project-lives).
 
 ## More you can do
 
@@ -160,7 +162,7 @@ On the laptop, press `Alt+L` and open the project. Its threads stay on the machi
 - Fork from a reply or open a side chat while your agent works.
 - Change model or provider partway through a thread. The new agent is given the conversation so far.
 - Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, usage limits, and each thread’s estimated API cost. Use `/usage` to see [tokens and estimated cost](docs/TECHNICAL.md#tokens-and-cost) across all your machines.
-- Arrange a [workspace for each thread](docs/TECHNICAL.md#thread-workspaces). Press `Alt+R` to split, resize or move panes.
+- Arrange a [workspace for each thread](docs/TECHNICAL.md#thread-workspaces). Press `Ctrl+X r` to split, resize or move panes.
 - Run multiple terminals per thread. See what a shell or program reports even while its pane is hidden.
 - Switch threads with drafts intact while the interface is open, or start fresh with an editable handoff.
 - Connect [Linear](docs/TECHNICAL.md#linear) once for the group to manage issues and projects.

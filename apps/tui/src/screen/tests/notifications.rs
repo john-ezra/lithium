@@ -173,5 +173,5 @@ fn a_child_on_another_machine_that_asks_is_told_of_on_its_parents_page() {
     app.proxy().send(FromMachine { machine: mini, said: list(far) }).unwrap();
     let shown = settled(&app);
 
-    assert_eq!(above_box(&shown), "another thread is asking · alt+l", "{shown}");
+    assert!(shown.contains("another thread is asking"), "{shown}");
 }

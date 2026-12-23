@@ -156,7 +156,11 @@ pub struct Doing {
 
 /// The pane's keys, in the order its keys line names them, where nothing is open on it that names its own. `named`
 /// names a command's key as doing what it says, where the key works.
-pub fn hints(doing: Doing, named: impl Fn(Command, &'static str) -> Option<Hint>) -> Vec<Hint> {
+pub fn hints(
+    doing: Doing,
+    host: crate::keys::Host,
+    named: impl Fn(Command, &'static str) -> Option<Hint>,
+) -> Vec<Hint> {
     let key = |command| named(command, entry_of(command).hint);
     let writing = doing.writing.filter(|_| !doing.reviewing);
     let side_chat = doing.writing.is_some();
@@ -166,7 +170,7 @@ pub fn hints(doing: Doing, named: impl Fn(Command, &'static str) -> Option<Hint>
         (!side_chat && doing.held).then(|| Hint::own("enter", "open thread")),
         enter.map(|enter| Hint::own("enter", enter)),
         writing.filter(Stands::steers).and_then(|_| key(Command::Queue)),
-        writing.filter(|stands| stands.reachable && editing).map(|_| Hint::own("ctrl+x", "remove")),
+        writing.filter(|stands| stands.reachable && editing).map(|_| Hint::own(host.discard_key(), "remove")),
         (!doing.reviewing && !editing && doing.unattaches).then(|| Hint::own("backspace", "unattach")),
         (!doing.reviewing).then(|| Hint::own("esc", if editing { "cancel" } else { "close" })),
         doing.stops.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),

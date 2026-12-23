@@ -128,8 +128,7 @@ impl PullRequestPane {
         let changes = DiffView::new(app, &room, &named, clicks);
         changes.view.visible(false);
         let ask = View::new(app).column().padding_x(1).visible(false);
-        let writing =
-            Textarea::new(app).bind("shift+enter", EditorAction::Newline).bind("alt+enter", EditorAction::Newline);
+        let writing = crate::keys::multiline(app).bind("alt+enter", EditorAction::Newline);
         let writing_box = View::new(app)
             .border(BorderStyle::Rounded)
             .padding_x(1)

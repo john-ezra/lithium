@@ -3,6 +3,12 @@
 
 use lithium_client::keys::{Key, KeyCode, Modifiers, Press};
 use opentui::input::{self, KeyEvent};
+use opentui::prelude::{App, EditorAction, Textarea};
+
+/// Stock terminals send a line feed (already a newline), enhanced keyboards can send Ctrl+J itself.
+pub fn multiline(app: &App) -> Textarea {
+    Textarea::new(app).bind("ctrl+j", EditorAction::Newline).bind("shift+enter", EditorAction::Newline)
+}
 
 pub fn press(event: &KeyEvent) -> Press {
     let mut modifiers = MODIFIERS
@@ -27,7 +33,7 @@ pub fn event(key: Key) -> KeyEvent {
 
 /// The event of a press of the key a keybindings file would write as `name`.
 pub fn key_named(name: &str) -> Option<KeyEvent> {
-    Key::parse(name).map(event)
+    Key::from_hint(name).map(event)
 }
 
 /// Every modifier but the lock keys, which change no key's meaning.

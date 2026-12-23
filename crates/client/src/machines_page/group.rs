@@ -299,7 +299,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         if !preview.can_pair {
             self.cursor = Some(Row::ByCode);
-            self.said = Some(("On the other machine, open Settings > Environments and choose Allow my Tailscale devices, then check again. To require a code, select This machine > Can be reached by > Machines paired by code. Press Alt+K and choose Create pairing link, then Tailscale only.".into(), true));
+            self.said = Some(("On the other machine, open Settings > Environments and choose Allow my Tailscale devices, then check again. To require a code, select This machine > Can be reached by > Machines paired by code. Open command search and choose Create pairing link, then Tailscale only.".into(), true));
             return;
         }
         if matches!(self.flow.stage, Stage::Tailscale) && !preview.over_tailscale {
@@ -420,7 +420,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 };
                 lines.text(other.into());
                 lines.said("1. Open Lithium. If you see Welcome, press Esc.", 0);
-                lines.said("2. Press Alt+K and choose Create pairing link.", 0);
+                lines.said("2. Open command search and choose Create pairing link.", 0);
                 lines.said("3. If asked, choose Local network and enable access.", 0);
                 lines.said("4. Copy the pairing link. It expires in five minutes.", 0);
                 lines.drawn.push(Line::Gap);

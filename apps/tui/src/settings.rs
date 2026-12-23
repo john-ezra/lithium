@@ -738,7 +738,7 @@ impl Dialog for Settings {
     }
 
     fn opened_by(&self) -> Option<Command> {
-        Some(Command::Settings)
+        self.asking.is_none().then_some(Command::Settings)
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {

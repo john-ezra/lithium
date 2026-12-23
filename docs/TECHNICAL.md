@@ -11,7 +11,7 @@ The daemon supports these agents. [Choose which providers to enable](#choosing-p
 - `antigravity` is Antigravity, reached through `agy acp`.
 - `test` is a built-in agent that answers every message with the same text. It exists to check Lithium and uses no account.
 
-This page does not describe what each view does. The interface does that itself: Alt+K opens its commands, and Alt+/ lists every key.
+In the terminal interface, `Ctrl+P` opens search and `Ctrl+X` shows the available shortcuts after a brief pause. A space between keys means to release the first combination before pressing the next key. Press `F1` in either app for the [full list of keys](#keys).
 
 The [privacy policy](../PRIVACY.md) explains what Lithium saves, what deletion removes and who receives your data.
 
@@ -47,13 +47,13 @@ Both project choices open **Permissions** with **Supervised** highlighted. This 
 
 ![Permissions on the paired computer named studio, with Supervised highlighted](FIRST-PERMISSIONS.png)
 
-Later, use `Ctrl+Alt+K` to choose a project, `Alt+Y` or `/permissions` to change permissions in the current conversation, or **Settings > Threads** to change the default.
+Later, use `Ctrl+X Shift+K` to choose a project, `Ctrl+X y` or `/permissions` to change permissions in the current conversation, or **Settings > Threads** to change the default.
 
 Close either app partway through setup and the next app you open on this computer resumes where you left off. Lithium keeps the unfinished step in `interface.json` until the computer running the agent accepts your permission choice. If it cannot save the choice, fix the reported problem and choose again.
 
 To look around first, choose **Skip for now** in the agent picker or press Esc on the welcome screen. The welcome screen stays dismissed. Lithium still asks you to choose permissions before your first message in a new conversation. A new installation that never shows the welcome screen, such as the terminal app opened with `--agent` or a machine paired from the command line first, asks the same way.
 
-In a new thread with no available provider, press `Alt+M` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Alt+,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Alt+M` chooses an agent and model.
+In a new thread with no available provider, press `Ctrl+X m` or try to send a message to bring back the picker. After enabling a provider, review the draft and press Enter to send it. To enable providers on a linked machine, select it in **Settings > Environments** and press `E`. To switch providers on or off later, press `Ctrl+X ,`, open **Providers**, select a provider on the machine that runs it and press Enter. With providers enabled, `Ctrl+X m` chooses an agent and model.
 
 ![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.svg)
 
@@ -298,7 +298,7 @@ Open **Settings > Updates** to see the versions installed on each machine and ch
 
 **Check group on startup** is off by default. Turn it on in **Settings > Updates** to check the group once in the background whenever you open the terminal interface or the desktop app on this machine. The choice stays on this machine. Reopening after an update skips the check.
 
-When updates are available, click the notice or press `Ctrl+Alt+U` to review the results. Checking never downloads a release or restarts a service.
+When updates are available, click the notice or press `Ctrl+X Shift+U` to review the results. Checking never downloads a release or restarts a service.
 
 Both the startup check and **Check for updates** ask each machine to check its own channel on GitHub. The installer reads public release information and the list of packages, versions and protocols. It considers only the packages installed on that machine. A new release date alone changes nothing, and a headless machine sees no interface updates. The installer keeps a newer installed package when you switch channels. Returning to Stable waits for a build that includes the installed Dev work.
 
@@ -314,7 +314,7 @@ Where the terminal interface is installed, `lithium update` checks the same chan
 
 Each program keeps the set it started from for as long as it runs, so an interface update leaves a running daemon's files in place. When the daemon starts or an interface opens, Lithium removes the earlier sets that no program keeps, or has mise remove the earlier versions of [the packages it holds](#packages-held-by-mise). A set from an older installer has no `in-use` file and stays until the daemon next starts from the current set, as does a combined installation's folder left beside the sets that replaced it. A combined installation removes its earlier versions once no daemon runs an older one.
 
-Different releases can work together. Each connection announces its optional capabilities. An absent capability means to use the earlier behavior or offer an update if the feature requires it. Only an incompatible change raises the protocol number. A mismatch stops conversations on the affected machine until it is updated. The local management connection has its own version. Even when those versions differ, peers that both advertise `release_v1` can check the running version, check for an update and install a confirmed update. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, Ctrl+Alt+U. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
+Different releases can work together. Each connection announces its optional capabilities. An absent capability means to use the earlier behavior or offer an update if the feature requires it. Only an incompatible change raises the protocol number. A mismatch stops conversations on the affected machine until it is updated. The local management connection has its own version. Even when those versions differ, peers that both advertise `release_v1` can check the running version, check for an update and install a confirmed update. Where they differ, the page says which machine is behind and names the key that opens **Settings > Updates** and checks every machine, `Ctrl+X Shift+U`. Nothing is sent meanwhile, and what you type stays in the box. Dev builds can change the protocol more than once before the next stable release.
 
 A machine with an older combined installation can report a single version. If the machine controlling an update cannot confirm the individual packages, update that machine first.
 
@@ -388,7 +388,7 @@ lithiumd uninstall [--tui | --desktop] [--yes]
 - `lithium` opens a new thread in the project you last sent a message in from this interface. If that project is unavailable, Lithium uses the most recently active project in the group, or starts without one. Use `--agent <name>` to choose an agent for a new thread or `--thread <id>` to open an existing thread.
 - `--resume <file>` brings back what an interface left when an update replaced it, as [Reopening after an update](#reopening-after-an-update) says.
 - `--on <machine>` opens on a linked machine. Without a thread ID, Lithium uses that machine's most recently active project.
-- The command line accepts no folder arguments. Press Alt+L to open the project list. From there, press A to add a local or remote folder.
+- The command line accepts no folder arguments. Press `Ctrl+L` to open the project list. From there, press A to add a local or remote folder.
 - `lithium thread send` sends a message to a thread from a script, reading it from stdin where the message is `-`. With `--wait` it prints the agent's reply once the turn ends, exits 1 where the turn does not complete, and exits 2 where the thread waits for an answer only you can give. `lithium thread show` prints where a thread stands and its latest messages. Both commands clean plain text for terminal display. Pipes, files and `--json` preserve the original message text.
 
 ### Project environments
@@ -433,7 +433,7 @@ Use `pull_request_read` with `"include":["diff"]` to confirm `baseBranch` and re
 
 ### Linear
 
-In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with Alt+I and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
+In Settings, open **Source control & issues** to connect Linear with a personal API key. Open Issues with `Ctrl+X i` and press `t` to choose teams for the project. Agents file in the first team unless asked for another. Checkouts match by the primary Git remote. A project without a remote keeps its teams on that machine.
 
 In Issues, press `l` to link or unlink the selected issue for the current thread. The details column shows up to three linked issues, newest link first, with the keys and titles saved when you or the agent linked them. Click an issue or select it with the arrow keys and press Enter to open it in your browser.
 
@@ -555,7 +555,7 @@ Omit the machine name to act here. `show` compares the requested settings with w
 
 ## Agent configuration
 
-Open **Settings > Skills & Instructions** (Alt+,). Until you turn on management, Lithium uses the files each provider already discovers. With no group, Settings opens your local library.
+Open **Settings > Skills & Instructions** (`Ctrl+X ,`). Until you turn on management, Lithium uses the files each provider already discovers. With no group, Settings opens your local library.
 
 ### Share one library with the group
 
@@ -659,7 +659,7 @@ The list appears after a successful skill call or a recognizable read of a `SKIL
 
 A thread's details show its estimated API cost, with a line per model when it uses more than one. The estimate is independent of what a subscription charges. **Context** shows how many tokens currently occupy the model's context window.
 
-Press Alt+U or click **Usage** at the foot of the projects column to see token totals and estimated cost across all your threads. You can also type `/usage` in the message box. Press Tab to move between **Limits**, **Cost** and **Tokens**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. Limits shows live provider limits for the thread's machine.
+Press `Ctrl+X u` or click **Usage** at the foot of the projects column to see token totals and estimated cost across all your threads. You can also type `/usage` in the message box. Press Tab to move between **Limits**, **Cost** and **Tokens**, or click one. Cost and Tokens add up every machine in your group over the past 24 hours, 7 days, 30 days or 90 days, which Left and Right choose. Under the chart are each provider's share, the totals, a split by type of token, and a breakdown that B switches between models and dates. Limits shows live provider limits for the thread's machine.
 
 Each member sends hourly figures to the hub. Cost and Tokens include the last confirmed figures for an offline member and show when it reported. A fresh report replaces that machine's earlier figures, so work counts once. The view names machines for which it has no figures. Work since the last report appears when the machine catches up.
 
@@ -688,37 +688,43 @@ Links to a specific line and Find (Ctrl+F) open Source so you can see the exact 
 
 ## Thread workspaces
 
-Press Alt+R, right-click a pane header or choose Pane menu in Details. Use the arrows and Enter or type to narrow the menu. Try splitting the conversation below, then splitting the empty pane to the right. Fill each pane when ready. Press `/` in an empty pane to search, including files named in replies. Opening a file, pull request, agent or side chat uses its existing pane, the focused empty pane, another empty pane or a new pane. A new pane splits the focused one across its longer side, or the largest other pane when the focused one is too small. The conversation is split only when no pane is to its right. Open in lets you pick a destination. Change contents replaces the view in a pane. The conversation stays open.
+Press `Ctrl+X r`, right-click a pane header or choose Pane menu in Details. Use the arrows and Enter or type to narrow the menu. Try splitting the conversation below, then splitting the empty pane to the right. Fill each pane when ready. Press `/` in an empty pane to search, including files named in replies. Opening a file, pull request, agent or side chat uses its existing pane, the focused empty pane, another empty pane or a new pane. A new pane splits the focused one across its longer side, or the largest other pane when the focused one is too small. The conversation is split only when no pane is to its right. Open in lets you pick a destination. Change contents replaces the view in a pane. The conversation stays open.
 
-Move to edge gives a pane a whole side of the workspace. Swap exchanges two views. Rotate switches the nearest split between rows and columns. Drag a divider to resize, press Esc to cancel a drag or double-click to balance its two sides. In Resize, arrows move one cell and Shift+arrows move five. Enter finishes and Esc cancels. This also works when the outer terminal takes Ctrl+Alt+arrows. Equalize balances all splits. Undo arrangement restores the previous layout while the same views are open.
+Move to edge gives a pane a whole side of the workspace. Swap exchanges two views. Rotate switches the nearest split between rows and columns. Drag a divider to resize, press Esc to cancel a drag or double-click to balance its two sides. In Resize, arrows move one cell and Shift+arrows move five. Enter finishes and Esc cancels. You can also press `Ctrl+X` followed by Shift and an arrow to move a pane edge. Equalize balances all splits. Undo arrangement restores the previous layout while the same views are open.
 
-Each pane needs 45 columns and 11 rows, plus a cell between panes. If the window shrinks, the focused pane fills the center until there is room again. Alt+O cycles the panes even then. The interface remembers each thread's panes, their proportions, focus and zoom on this machine.
+Each pane needs 45 columns and 11 rows, plus a cell between panes. If the window shrinks, the focused pane fills the center until there is room again. `Ctrl+X o` cycles the panes even then. The interface remembers each thread's panes, their proportions, focus and zoom on this machine.
 
-Alt+T hides or shows all of the thread's terminals. Hide terminal in the pane menu hides just one. The shell keeps running when hidden, when switching threads and when leaving the interface. Choose a running terminal in an empty pane to return to it. Replacing a live terminal offers to keep it running or end it. Alt+X in a running terminal asks before ending it and removing its history.
+Press `Ctrl+T` to show or hide all the thread’s terminals. From inside a terminal, use `Ctrl+X t`. Hide terminal in the pane menu hides just one. The shell keeps running when hidden, when switching threads and when leaving the interface. Choose a running terminal in an empty pane to return to it. Replacing a live terminal offers to keep it running or end it. `Ctrl+X x` in a running terminal asks before ending it and removing its history.
 
 ## Keys
 
-Selecting a project in the list or palette returns to the last open thread you visited there. The interface remembers its start ID locally. If it is unavailable, Lithium opens the most recently active open thread, or a new thread when there are none. In the list, use N to start a new thread explicitly. Switching preserves drafts and each thread’s panes. During a session it also keeps your place in the conversation. Alt+K searches the [catalogue](#what-pairing-keeps) of thread titles even when a machine is offline. Opening a thread requires a connection to its owner. Message search stays on the current machine.
+The terminal interface uses the same shortcuts on every platform. On macOS, you can leave Option set to type symbols. If your terminal sends Alt shortcuts, Lithium still accepts them.
 
-Use Alt+PageUp and Alt+PageDown to cycle through the threads in the list, from one project into the next, or add Ctrl to cycle through listed projects. Alt+- and Alt+= move back and forward through visits. The embedded terminal keeps those two history keys for the shell. The Navigation section of F1 shows all six bindings. In Alt+K, type `>cycle` and move the selection to see where each action goes. If the list changes the destination while search is open, choose again.
+Press `Ctrl+X`, release both keys, then press the next key. For example, `Ctrl+X m` opens the model picker. For `Ctrl+X Shift+K`, press Shift with K only. Pause after `Ctrl+X` to see which keys work here. You can press the next key immediately or take as long as you like. Click a shortcut to run it. Tab shows the next page if the list is long. Esc cancels.
 
-Press Alt+K to search actions, projects, threads and messages. Start with `>` to search only actions. The palette shows the target of the selected action, its shortcut in the current view and any slash command. Actions without shortcuts work here too. When you search, unavailable actions appear below the results with a reason. F1 or Alt+/ shows the controls for this view followed by the full key guide, including conditions on custom shortcuts.
+In an embedded terminal, the shell keeps `Ctrl+P`, `Ctrl+L`, `Ctrl+N` and `Ctrl+T`. Use `Ctrl+X t` to return to the conversation, `Ctrl+X n` for a new terminal or `Ctrl+X x` to close one. To send `Ctrl+X` to the shell, press it twice.
 
-Enter sends a message, Shift+Enter starts a new line, and Ctrl+C quits. In the message box, `/` opens conversation commands. Use `$` for the agent’s skills and `@` for files.
+Selecting a project in the list or palette returns to the last open thread you visited there. The interface remembers its start ID locally. If it is unavailable, Lithium opens the most recently active open thread, or a new thread when there are none. Press `Ctrl+L` for the projects list. To start a new thread, press `n` in the list or `Ctrl+N` from the message box of an existing thread. Switching preserves drafts and each thread’s panes. During a session it also keeps your place in the conversation. `Ctrl+P` searches the [catalogue](#what-pairing-keeps) of thread titles even when a machine is offline. Opening a thread requires a connection to its owner. Message search stays on the current machine.
 
-Click the × beside a thumbnail to remove that image from the draft. To check it first, click the thumbnail or press Ctrl+Alt+V. Use Left and Right to choose an image, then Backspace or Delete to remove it, or Esc to keep it. This works in side chats too.
+Use `Ctrl+X [` and `Ctrl+X ]` to cycle through the threads in the list, from one project into the next. Use `Ctrl+X {` and `Ctrl+X }` to cycle through listed projects. Outside the embedded terminal, `Ctrl+X -` and `Ctrl+X =` move back and forward through visits. The Navigation section of F1 shows all six bindings. In search, type `>cycle` and move the selection to see where each action goes. If the list changes the destination while search is open, choose again.
 
-While an agent works, Enter sends your message into its turn and Alt+Enter queues it for the next one. A message sent into the turn shows **waiting to be read** until the agent takes it in. Claude reads between steps, once a running command has finished. It doesn’t wait for its subagents: they continue in the background. If the turn ends before the agent reads your message, the message goes back in the queue. After you stop a turn the queue is paused, and Enter in an empty message box resumes it.
+Press `Ctrl+P` to search actions, projects, threads and messages. Start with `>` to search only actions. The palette shows the target of the selected action, its shortcut in the current view and any slash command. Actions without shortcuts work here too. When you search, unavailable actions appear below the results with a reason. `F1` or `Ctrl+X /` shows the controls for this view followed by the full key guide, including conditions on custom shortcuts.
+
+Enter sends a message. Use `Ctrl+J` for a new line, or Shift+Enter if your terminal distinguishes it from Enter. In the message box, `/` opens conversation commands. Use `$` for the agent’s skills and `@` for files.
+
+Click the × beside a thumbnail to remove that image from the draft. To check it first, click the thumbnail or press `Ctrl+X Shift+V`. Use Left and Right to choose an image, then Backspace or Delete to remove it, or Esc to keep it. This works in side chats too.
+
+While an agent works, Enter sends your message into its turn and `Ctrl+X d` queues it for the next one. A message sent into the turn shows **waiting to be read** until the agent takes it in. Claude reads between steps, once a running command has finished. Its subagents continue in the background. If the turn ends before the agent reads your message, the message goes back in the queue. After you stop a turn the queue is paused, and Enter in an empty message box resumes it.
 
 | Type | What happens |
 | --- | --- |
-| `/model`, `/effort`, `/permissions` | Opens a picker. These choices also appear in Alt+K. |
+| `/model`, `/effort`, `/permissions` | Opens a picker. These choices also appear in search (`Ctrl+P`). |
 | `/goal Fix the failing test` | Sets the agent’s goal. Open **Manage agent goal** in search to edit, pause, resume or clear it. The editor warns when an action will stop the current turn. |
 | `/compact` | Asks the provider to summarize an idle conversation when it supports compaction. The activity line shows **Compacting context** and the conversation keeps the result. If a new agent needs a copy of the conversation, send a message first. |
 | `/handoff` | Asks the agent for an editable briefing for a fresh thread. Open Agents to move between the two threads. |
 | `/side Which file is this?` | Opens a side chat and sends the question with the attached files. `/btw` also works. |
 
-Opening a side chat from Alt+K or Ctrl+Alt+A leaves the draft and its attachments in the parent. Search also lets you rename the current thread, view usage or work on a goal while keeping the draft. The typed forms `/rename My title` and `/usage` still work. Compact, Goal and Handoff leave files and references in the tray.
+Opening a side chat from search or with `Ctrl+X Shift+A` leaves the draft and its attachments in the parent. Search also lets you rename the current thread, view usage or work on a goal while keeping the draft. The typed forms `/rename My title` and `/usage` still work. Compact, Goal and Handoff leave files and references in the tray.
 
 Before sending the first message in a new thread, press Esc to open the draft deletion dialog. Press Esc again to keep the draft, or select **Discard** and press Enter to discard it and return to the previous conversation if available.
 
@@ -726,19 +732,21 @@ In the model picker, press F on a model to add it to favorites or remove it.
 
 In a started thread the picker offers the models of every enabled provider on its machine. Choosing another provider takes effect with your next message. Its agent is given a written copy of the conversation ahead of that message, with long conversations shortened to fit, and the conversation marks the change. The thread keeps its session with each provider it has used, so going back continues that session and gives it only what it missed. A message for another provider waits for a running turn to end. Rewind reaches back as far as the last change of provider.
 
-Alt and Ctrl+Alt can run different commands. In the projects list a letter alone acts on the marked row. Alt and an arrow moves the keys to what is on that side: the next pane, and past the last pane the projects list on the left and the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
+In the projects list a letter alone acts on the marked row. Press `Ctrl+X` then an arrow to move focus to the next pane, the projects list on the left or the details column on the right. In the details column the arrows choose a row, Enter does what a click on it does, and any other key goes back to the page and acts there.
+
+When adding a project, `Ctrl+X d` adds the path you typed even if a folder is highlighted. In the Git commit review, `Ctrl+X n` commits on a new branch.
 
 Confirmations start on the safe choice. Use the arrows to select an action and Enter to apply it. Esc backs out. You can also click a choice to select it and click it again to act. For **Edit from here**, choose the message and press Enter first. **Rewind chat** keeps your files. **Revert files too** also undoes local edits in a worktree.
 
 Ctrl+C quits Lithium outside a live terminal. If quitting would discard work, even in another thread or a side chat, **Keep working** is selected first. Choose **Discard and quit** to leave. The shell keeps Ctrl+C in a live terminal.
 
-Alt+B, Alt+F, and Alt+D stay with the message box, where they move and delete by word, as Ctrl+Left and Ctrl+Right move by word. Ctrl+Up and Ctrl+Down scroll the conversation by a line. On macOS the terminal has to send Option as Alt, which Ghostty's `macos-option-as-alt` setting does.
+In the message box, Ctrl+Left and Ctrl+Right move by word. If your terminal sends Alt, Alt+B and Alt+F also move by word and Alt+D deletes the next word. Ctrl+Up and Ctrl+Down scroll the conversation by a line.
 
 Ctrl+F searches the conversation with the keyboard, including a side chat or a subagent. Enter moves to the next match, Shift+Enter to the previous one and Esc closes Find. Each open conversation keeps its own search.
 
-In a side chat, Alt+M, Alt+Y and the typed commands `/model`, `/effort` and `/permissions` set up the next message in that chat. The header names the provider. If a different provider is still working, the header names both. Alt+S settles the side chat, and its header then says so. Press it again to un-settle it, or send it a message.
+In a side chat, `Ctrl+X m`, `Ctrl+X y` and the typed commands `/model`, `/effort` and `/permissions` set up the next message in that chat. The header names the provider. If a different provider is still working, the header names both. `Ctrl+X s` settles the side chat, and its header then says so. Press it again to un-settle it, or send it a message.
 
-Alt+Q edits the most recent waiting message. Press it again to reach earlier messages until you change the text. Enter saves, Esc cancels, Ctrl+X removes the message and Alt+Shift+Enter sends it into the running turn. If a message starts running as you edit it, the changed words go above your draft. Check the queue before resending an edit that a dropped connection left unconfirmed.
+`Ctrl+X q` edits the most recent waiting message. Press it again to reach earlier messages until you change the text. Enter saves, Esc cancels, `Ctrl+G` removes the message and `Ctrl+X !` sends it into the running turn. If a message starts running as you edit it, the changed words go above your draft. Check the queue before resending an edit that a dropped connection left unconfirmed.
 
 In the palette, **Previous turn** and **Next turn** jump between your messages in the focused conversation. **Copy thread reference** copies the thread ID and the machine name when known. With a current pull request, the command becomes **Copy pull request link** and copies its URL. **Mark thread read** and **Mark thread unread** apply to the latest completed turn, even in a side chat with no row in Projects.
 
@@ -747,7 +755,7 @@ An approval or question leaves the message box active in the thread or side chat
 Press Tab, click the notice or choose **Review approval or question** in search. An open completion menu keeps Tab. Each review starts with nothing selected. Esc returns to your draft without answering. Partial answers stay with the request while you switch threads, as long as the request has not changed.
 
 - For an approval, use the arrows to select a button. Enter acts on the highlighted button. You can also click a button to select it, then click it again to confirm. Every request offers **Allow once** and **Deny**. Some requests also offer **Allow for session** or **Deny with feedback**. Choosing **Deny with feedback** opens a separate field. Type your reason and press Enter to send it.
-- For a question, use the arrows or a number to mark a row. Enter picks that answer or opens **Type your own answer**. For a single question with one choice, Enter sends the answer. For several choices, Enter toggles each one. Use Tab to move through the questions and review your answers before submitting them together. To stop the asking turn, press Ctrl+X while choosing an answer.
+- For a question, use the arrows or a number to mark a row. Enter picks that answer or opens **Type your own answer**. For a single question with one choice, Enter sends the answer. For several choices, Enter toggles each one. Use Tab to move through the questions and review your answers before submitting them together. To stop the asking turn, press `Ctrl+G` while choosing an answer.
 
 Private project requests open in a separate dialog through the same Review command. Check the destination and sharing details. Page Up and Page Down scroll longer lists. A file proposal starts on **Decline**. Use the arrows to choose **Approve** and press Enter, or click **Approve** once to select it and again to confirm. For a secret, type or paste a single line in the masked field and press Enter to save it. Ctrl+U clears the field. Esc declines either request and discards any input. You can reopen a pending request after reconnecting. Only the first reply applies.
 
@@ -757,79 +765,79 @@ When an approval spans pages, Ctrl+PageDown and Ctrl+PageUp move through its det
 
 Page shortcuts also work from Changes, a pull request, a file or an empty pane. The pane uses its own keys first. For example, Ctrl+F searches the file in the file viewer and the thread from Changes. A thread command gives the conversation the keyboard, and it keeps it when you close the dialog. Sending, pasting and reviewing a request stay with the message box. A side chat or subagent has its own conversation. A terminal keeps the shell’s keys.
 
-The table below gives each command's name, which is what a rule in `keybindings.json` names, with its default key in the terminal interface. It is a copy of the one table every app reads, in `crates/client/src/keys/table.rs`, so a change to a command there changes its row here. The desktop app keeps a window's keys where they differ, as its rows say.
+The table lists each command’s name in `keybindings.json` and its default terminal shortcuts. The desktop app uses the Alt shortcuts and the other single keys shown here, with its own bindings for search (`Alt+K`), projects (`Alt+L`), new thread (`Alt+N`) and terminal (`Alt+T`). In the desktop app, `Ctrl+X` removes a waiting message while editing or stops a turn while choosing an answer.
 
-| Command | Name | Default key | Where |
+| Command | Name | Default shortcuts | Where |
 | --- | --- | --- | --- |
-| Show the palette | `commandPalette.toggle` | Alt+K | Anywhere but the terminal |
+| Show the palette | `commandPalette.toggle` | Ctrl+P, `Ctrl+X k`, Alt+K | Anywhere but the terminal |
 | Quit Lithium | `app.quit` | Ctrl+C; Ctrl+Q in the desktop app | Outside a live terminal |
-| Show projects | `sidebar.toggle` | Alt+L | The page, the list and panes except terminals |
+| Show projects | `sidebar.toggle` | Ctrl+L, `Ctrl+X l`, Alt+L | The page, the list and panes except terminals |
 | Review approval or question | `thread.review` | Tab | The message box or a side chat with a waiting request |
-| Stop thread | `thread.stop` | Ctrl+Alt+X | The page or a running side chat |
-| Queue message | `composer.sendAlternate` | Alt+Enter | The page and side chats |
-| Start in background | `composer.sendBackground` | Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
-| Send and start new thread | `composer.sendAndNewThread` | Ctrl+Alt+Enter | A thread's page |
-| Send waiting message now | `thread.steerQueuedMessage` | Alt+Shift+Enter | The page and side chats |
-| Edit waiting message | `thread.editQueuedMessage` | Alt+Q | The page, a side chat, and the list |
-| Show changes | `diff.toggle` | Alt+C | The page, the list and panes except terminals |
-| Show pull request | `pullRequest.toggle` | Alt+P | The page, the list and panes except terminals |
-| Edit from here | `thread.rewind` | Alt+E | The page and the list |
-| Fork from a reply | `thread.fork` | Ctrl+Alt+E | The page and the list |
-| Show usage and limits | `usage.show` | Alt+U | The page, the list and panes except terminals |
+| Stop thread | `thread.stop` | `Ctrl+X Shift+X`, Ctrl+Alt+X | The page or a running side chat |
+| Queue message | `composer.sendAlternate` | `Ctrl+X d`, Alt+Enter | The page and side chats |
+| Start in background | `composer.sendBackground` | `Ctrl+X d`, `Ctrl+X b`, Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
+| Send and start new thread | `composer.sendAndNewThread` | `Ctrl+X b`, Ctrl+Alt+Enter | A thread's page |
+| Send waiting message now | `thread.steerQueuedMessage` | `Ctrl+X !`, Alt+Shift+Enter | The page and side chats |
+| Edit waiting message | `thread.editQueuedMessage` | `Ctrl+X q`, Alt+Q | The page, a side chat, and the list |
+| Show changes | `diff.toggle` | `Ctrl+X c`, Alt+C | The page, the list and panes except terminals |
+| Show pull request | `pullRequest.toggle` | `Ctrl+X p`, Alt+P | The page, the list and panes except terminals |
+| Edit from here | `thread.rewind` | `Ctrl+X e`, Alt+E | The page and the list |
+| Fork from a reply | `thread.fork` | `Ctrl+X Shift+E`, Ctrl+Alt+E | The page and the list |
+| Show usage and limits | `usage.show` | `Ctrl+X u`, Alt+U | The page, the list and panes except terminals |
 | Rename this thread | `thread.renameCurrent` | None | A thread's page |
 | Manage agent goal | `thread.goal` | None | The page |
 | Ask agent to compact context | `thread.compact` | None | An idle conversation the agent already has |
 | Ask agent for a handoff | `thread.handoff` | None | An idle conversation |
-| Start a side chat | `thread.sideChat` | Ctrl+Alt+A | A thread's page |
-| Add side chat to the thread's message | `sideChat.addToChat` | Ctrl+Alt+A | A side chat's pane |
-| Delete side chat | `sideChat.delete` | Ctrl+Alt+D | A side chat's pane |
-| Show agents | `thread.agents` | Alt+A | The page, the list and panes except terminals |
+| Start a side chat | `thread.sideChat` | `Ctrl+X Shift+A`, Ctrl+Alt+A | A thread's page |
+| Add side chat to the thread's message | `sideChat.addToChat` | `Ctrl+X Shift+A`, Ctrl+Alt+A | A side chat's pane |
+| Delete side chat | `sideChat.delete` | `Ctrl+X Shift+D`, Ctrl+Alt+D | A side chat's pane |
+| Show agents | `thread.agents` | `Ctrl+X a`, Alt+A | The page, the list and panes except terminals |
 | Show or hide previous agents in the details column | `thread.previousAgents` | None | A thread's page and the list |
-| Choose model | `modelPicker.toggle` | Alt+M | The page, a side chat, and the list |
+| Choose model | `modelPicker.toggle` | `Ctrl+X m`, Alt+M | The page, a side chat, and the list |
 | Choose reasoning effort | `composer.effort` | None | The page, a side chat, and the list |
-| Choose permissions | `composer.mode` | Alt+Y | The page, a side chat, and the list |
-| Choose project | `composer.project` | Ctrl+Alt+K | A new thread's page and the list |
-| Choose machine | `composer.host` | Alt+H | A new thread's page and the list |
+| Choose permissions | `composer.mode` | `Ctrl+X y`, Alt+Y | The page, a side chat, and the list |
+| Choose project | `composer.project` | `Ctrl+X Shift+K`, Ctrl+Alt+K | A new thread's page and the list |
+| Choose machine | `composer.host` | `Ctrl+X h`, Alt+H | A new thread's page and the list |
 | Switch to next machine | `composer.cycleHost` | None | A new thread's page and the list |
-| Choose branch | `composer.branch` | Alt+J | A new thread's page and the list |
-| Start in a new worktree | `composer.workspace` | Alt+W | A new thread's page and the list |
-| Toggle terminal | `terminal.toggle` | Alt+T | The page, its panes and the list |
-| Pane menu | `pane.menu` | Alt+R | A thread, its panes and the list |
+| Choose branch | `composer.branch` | `Ctrl+X j`, Alt+J | A new thread's page and the list |
+| Start in a new worktree | `composer.workspace` | `Ctrl+X w`, Alt+W | A new thread's page and the list |
+| Toggle terminal | `terminal.toggle` | Ctrl+T outside the terminal, `Ctrl+X t`, Alt+T | The page, its panes and the list |
+| Pane menu | `pane.menu` | `Ctrl+X r`, Alt+R | A thread, its panes and the list |
 | Search pane contents | `pane.choose` | / | An empty pane |
 | Split left or above | `pane.splitLeft`, `pane.splitUp` | Unbound | A thread, its panes and the list |
-| Split right | `pane.splitRight` | Alt+\ | The page, the panes beside it, and the list |
-| Split below | `pane.splitDown` | Ctrl+Alt+\ | The page, the panes beside it, and the list |
-| Close pane | `rightPanel.close` | Alt+X | The panes beside the page but the terminal |
-| New terminal | `terminal.new` | Alt+N | The terminal |
-| Close terminal | `terminal.close` | Alt+X | The terminal |
+| Split right | `pane.splitRight` | `Ctrl+X \`, Alt+\ | The page, the panes beside it, and the list |
+| Split below | `pane.splitDown` | `Ctrl+X \|`, Ctrl+Alt+\ | The page, the panes beside it, and the list |
+| Close pane | `rightPanel.close` | `Ctrl+X x`, Alt+X | The panes beside the page but the terminal |
+| New terminal | `terminal.new` | `Ctrl+X n`, Alt+N | The terminal |
+| Close terminal | `terminal.close` | `Ctrl+X x`, Alt+X | The terminal |
 | Scroll terminal up or down a page | `terminal.scrollPageUp`, `terminal.scrollPageDown` | Shift+PageUp, Shift+PageDown | The terminal, while it has history to show |
 | Scroll terminal to its start or its latest output | `terminal.scrollToTop`, `terminal.scrollToBottom` | Ctrl+Shift+Home, Ctrl+Shift+End | The terminal, while it has history to show |
-| Zoom pane | `rightPanel.toggleMaximized` | Alt+Z | The page, the panes beside it, and the list |
-| Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page, the panes beside it, and the list |
-| Focus left, right, up, or down | `workspace.focusLeft`, `workspace.focusRight`, `workspace.focusUp`, `workspace.focusDown` | Alt+Left, Alt+Right, Alt+Up, Alt+Down | The page, the panes beside it, and the list |
-| Focus next pane | `workspace.focusNext` | Alt+O | The page, the panes beside it, and the list |
-| Focus previous pane | `workspace.focusPrevious` | Ctrl+Alt+O | The page, the panes beside it, and the list |
-| Choose messages, steps, and images | `thread.calls` | Alt+V | The page, an agent's or side chat's pane, and the list |
-| Choose links | `thread.links` | Ctrl+Alt+F | The page, an agent's or side chat's pane, and the list |
+| Zoom pane | `rightPanel.toggleMaximized` | `Ctrl+X z`, Alt+Z | The page, the panes beside it, and the list |
+| Move pane edge left, right, up, or down | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | `Ctrl+X Shift+←`, `Ctrl+X Shift+→`, `Ctrl+X Shift+↑`, `Ctrl+X Shift+↓`, Ctrl+Alt+Left, Ctrl+Alt+Right, Ctrl+Alt+Up, Ctrl+Alt+Down | The page, the panes beside it, and the list |
+| Focus left, right, up, or down | `workspace.focusLeft`, `workspace.focusRight`, `workspace.focusUp`, `workspace.focusDown` | `Ctrl+X ←`, `Ctrl+X →`, `Ctrl+X ↑`, `Ctrl+X ↓`, Alt+Left, Alt+Right, Alt+Up, Alt+Down | The page, the panes beside it, and the list |
+| Focus next pane | `workspace.focusNext` | `Ctrl+X o`, Alt+O | The page, the panes beside it, and the list |
+| Focus previous pane | `workspace.focusPrevious` | `Ctrl+X Shift+O`, Ctrl+Alt+O | The page, the panes beside it, and the list |
+| Choose messages, steps, and images | `thread.calls` | `Ctrl+X v`, Alt+V | The page, an agent's or side chat's pane, and the list |
+| Choose links | `thread.links` | `Ctrl+X Shift+F`, Ctrl+Alt+F | The page, an agent's or side chat's pane, and the list |
 | Copy thread reference or pull request link | `thread.copyReference` | Unbound | The page, an agent's or side chat's pane, and the list |
 | Mark thread read or unread | `thread.toggleRead` | Unbound | The page, an agent's or side chat's pane, and the list |
 | Previous or next turn | `thread.previousTurn`, `thread.nextTurn` | Unbound | The page, an agent's or side chat's pane, and the list |
-| Git actions | `git.actions` | Alt+G | A thread's page and the list |
-| Open issues | `issues.open` | Alt+I | The page and the list |
+| Git actions | `git.actions` | `Ctrl+X g`, Alt+G | A thread's page and the list |
+| Open issues | `issues.open` | `Ctrl+X i`, Alt+I | The page and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V; none in the desktop app, where Ctrl+V pastes and attaches an image pasted | The page and side chats |
-| Preview or remove an attached image | `composer.openImage` | Ctrl+Alt+V | The page and side chats |
+| Preview or remove an attached image | `composer.openImage` | `Ctrl+X Shift+V`, Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page, an agent's or side chat's pane, a file, and the list |
-| Settle or un-settle thread | `thread.settleCurrent` | Alt+S | The page and side chats |
-| Previous or next thread in the list, across projects | `navigation.previousThread`, `navigation.nextThread` | Alt+PageUp, Alt+PageDown | The page, its panes and the list |
-| Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
-| Go back | `navigation.back` | Alt+- | The page, the list and panes except terminals |
-| Go forward | `navigation.forward` | Alt+= | The page, the list and panes except terminals |
-| Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | Ctrl+1 to Ctrl+9 | The page, the list and panes except terminals |
+| Settle or un-settle thread | `thread.settleCurrent` | `Ctrl+X s`, Alt+S | The page and side chats |
+| Previous or next thread in the list, across projects | `navigation.previousThread`, `navigation.nextThread` | `Ctrl+X [`, `Ctrl+X ]`, Alt+PageUp, Alt+PageDown | The page, its panes and the list |
+| Previous or next listed project | `navigation.previousProject`, `navigation.nextProject` | `Ctrl+X {`, `Ctrl+X }`, Ctrl+Alt+PageUp, Ctrl+Alt+PageDown | The page, its panes and the list |
+| Go back | `navigation.back` | `Ctrl+X -`, Alt+- | The page, the list and panes except terminals |
+| Go forward | `navigation.forward` | `Ctrl+X =`, Alt+= | The page, the list and panes except terminals |
+| Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | `Ctrl+X 1` to `Ctrl+X 9`, Ctrl+1 to Ctrl+9 | The page, the list and panes except terminals |
 | New thread | `chat.new` | N | The list |
-| New thread | `chat.newLocal` | Alt+N | A thread's page, and the panes beside it but the terminal |
-| New thread without a project | `chat.newWithoutProject` | Ctrl+Alt+N | Anywhere but the terminal |
+| New thread | `chat.newLocal` | Ctrl+N, `Ctrl+X n`, Alt+N | Ctrl+N in the message box. The other keys also work from panes except terminals. |
+| New thread without a project | `chat.newWithoutProject` | `Ctrl+X Shift+N`, Ctrl+Alt+N | Anywhere but the terminal |
 | Thread actions | `thread.actions` | . | The list, on a thread or draft |
-| Thread actions | `thread.actionsCurrent` | Alt+. | A thread's page |
+| Thread actions | `thread.actionsCurrent` | `Ctrl+X .`, Alt+. | A thread's page |
 | Delete thread or draft, or remove project | `thread.delete` | D | The list |
 | Rename | `thread.rename` | R | The list |
 | Regenerate title | `thread.regenerateTitle` | G | The list |
@@ -842,32 +850,32 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Turn into project | `thread.turnIntoProject` | M | The list |
 | Unarchive thread | `thread.unarchive` | U | The archive |
 | Add project | `project.add` | A | The list |
-| Hide or show the projects column | `sidebar.collapse` | Alt+; | The page, the list and panes except terminals |
-| Hide or show the details column | `threadPanel.toggle` | Alt+' | The page, the list and panes except terminals |
-| Open settings | `settings.open` | Alt+, | The page, the list and panes except terminals |
+| Hide or show the projects column | `sidebar.collapse` | `Ctrl+X ;`, Alt+; | The page, the list and panes except terminals |
+| Hide or show the details column | `threadPanel.toggle` | `Ctrl+X '`, Alt+' | The page, the list and panes except terminals |
+| Open settings | `settings.open` | `Ctrl+X ,`, Alt+, | The page, the list and panes except terminals |
 | Form or join a group, or add a machine | `machines.pair` | None | The page and the list |
 | Form a group with another machine | `machines.formGroup` | None | The page and the list |
 | Join an existing group | `machines.joinGroup` | None | The page and the list |
 | Create pairing link | `machines.createPairingLink` | None | The page and the list |
-| Check for updates | `settings.updates` | Ctrl+Alt+U | The page, the list and panes except terminals |
-| Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
+| Check for updates | `settings.updates` | `Ctrl+X Shift+U`, Ctrl+Alt+U | The page, the list and panes except terminals |
+| Show keys | `keybindings.toggle` | `Ctrl+X /`, Alt+/, F1 | Anywhere but the terminal |
 
-Where two commands share a key, the one that works there and then runs. Every command of the page but those that send, stop, and paste also runs while the projects list has the keys, and gives the page the keys back first. Alt+N, Alt+S, and Alt+. are the exceptions: in the list the bare key does the same to the marked row. Alt+. opens the actions of the thread shown where the projects list has a row for it, which a subagent's thread, shown under its parent's row, does not.
+Where two commands share a key, Lithium runs the one available in the current view. Most page shortcuts also work from the projects list and return focus to the page. Sending, stopping and pasting stay with the conversation. In the list, use `n`, `s` and `.` on the marked row. On the page, `Ctrl+X .` opens actions for the current thread if it has a row in the list. A subagent’s thread appears under its parent and has no row of its own.
 
-Some keys need a terminal that speaks the kitty keyboard protocol, as Ghostty, kitty, WezTerm, Alacritty, and foot do. Ctrl+1 to Ctrl+9, Ctrl+Enter, and Alt+Shift+Enter are among them. Without it, as under tmux, Shift+Enter arrives as Enter, so Ctrl+J starts a new line there; Ctrl+Enter arrives as Enter, so an agent opens beside its thread, and Enter in its pane opens it as the thread shown; and each Alt key arrives as Esc followed by the key, which the interface reads as that Alt key.
+Some terminals send Enter for both Shift+Enter and Ctrl+Enter. Use Ctrl+J for a new line. To open an agent as the current thread, press Enter to open its pane, then Enter in the pane. If your terminal cannot send Ctrl+1 through Ctrl+9 or Alt+Shift+Enter, use `Ctrl+X 1` through `Ctrl+X 9` or `Ctrl+X !`.
 
-To change keys, write rules in `keybindings.json` in the state directory. The file is a JSON array, and each rule is a `key`, a `command` by its name in the table above, and, if wanted, a `when`:
+To change keys, write rules in `keybindings.json` in the state directory. The file is a JSON array. Each rule names a single `key` combination, a `command` from the table and an optional `when` condition. The built-in two-key sequences work only in the terminal interface. Custom rules accept one key with any modifiers. Binding `Ctrl+X` yourself turns off the guide and two-key shortcuts so your binding still works.
 
 ```json
 [
-  { "key": "ctrl+p", "command": "sidebar.toggle" },
-  { "key": "ctrl+shift+k", "command": "commandPalette.toggle", "when": "!terminalFocus" }
+  { "key": "f2", "command": "sidebar.toggle" },
+  { "key": "f3", "command": "commandPalette.toggle", "when": "!terminalFocus" }
 ]
 ```
 
 - A key is modifiers and a key joined by `+`. The modifiers are `ctrl`, `alt` or `option`, `shift`, `cmd` or `meta`, and `mod`, which is Ctrl here. The key is a character or a name such as `enter`, `esc`, `tab`, `space`, `up`, or `f5`.
 - A `when` joins the names `composerFocus`, `editableFocus`, `composerEmpty`, `terminalFocus`, `terminalOpen`, `turnRunning`, `draftThreadRoute`, `true`, and `false` with `!`, `&&`, `||`, and parentheses.
-- A rule for a command replaces every default key of that command. A command no rule names keeps its own.
+- A rule for a command replaces every default key of that command, including its Ctrl+X sequence and Alt shortcut. A command no rule names keeps its own.
 - A rule whose `when` is `false` leaves its command with no key.
 - A rule that cannot be read is passed over with nothing said, so check the keys view after a change. The file is read again within a second of each change.
 
@@ -900,7 +908,7 @@ lithiumd service uninstall
 
 ## Pairing machines
 
-On a new machine choose **Form a group with another machine** if you already run Lithium on one computer, or **Join an existing group** if your computers already work together. Find these commands with `Alt+K`, open **Settings > Environments > Form or join a group**, or press Enter on an unpaired controller’s home screen. An existing member offers **Add machine**. Connect only your own trusted machines. Members can open each other’s conversations, files and terminals.
+On a new machine choose **Form a group with another machine** if you already run Lithium on one computer, or **Join an existing group** if your computers already work together. Find these commands with `Ctrl+P`, open **Settings > Environments > Form or join a group**, or press Enter on an unpaired controller’s home screen. An existing member offers **Add machine**. Connect only your own trusted machines. Members can open each other’s conversations, files and terminals.
 
 When forming a group, choose either machine as the **hub**. Pick a machine that stays online. When joining, check the group’s hub and member names. To see the catalogue and open threads, the new machine needs a route to the hub and the computers hosting the work. Then choose [how you’ll use this machine](#what-a-machine-is-for), review any changes to listening and confirm. A new controller can connect out without opening a listener for work unless you make it the hub. A failed join never starts another group.
 
@@ -913,7 +921,7 @@ A machine can appear here before it accepts pairing. To allow pairing without a 
 **Local network** uses a pairing link. Lithium sends no discovery requests on your LAN and publishes no local discovery service.
 
 1. Connect both machines to the same trusted network. On the new computer, choose **Local network**.
-2. On the other computer, open Lithium and dismiss Welcome with Esc if needed. Press `Alt+K` and choose **Create pairing link**. Choose **Local network** if offered. If prompted, confirm that Lithium can keep listening on local networks.
+2. On the other computer, open Lithium and dismiss Welcome with Esc if needed. Press `Ctrl+P` and choose **Create pairing link**. Choose **Local network** if offered. If prompted, confirm that Lithium can keep listening on local networks.
 3. Choose **Copy pairing link**. Keep it private. It works once for five minutes. To revoke a link, open **Settings > Environments** and select this machine.
 4. Paste the link on the new machine and press Enter. You can also enter the address and code separately. Check the invitation before confirming. Backing out of the review leaves the link usable.
 
@@ -945,7 +953,7 @@ lithium pair --reachable-by (code | tailscale)
 lithium pair --lan (on | off)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. This page offers **Form or join a group** on a new machine and **Add machine** on an existing member. It lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
+Open Settings with `Ctrl+X ,` and choose **Environments**. This page offers **Form or join a group** on a new machine and **Add machine** on an existing member. It lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
 
 - **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
 - **Offline** means Lithium can account for every possible connection to the machine and there are none.
@@ -989,10 +997,10 @@ Each machine reports its kind and listening addresses to the group. Changing kin
 
 A project belongs to the group. Its name, defaults and actions, including the [setup command](#a-projects-setup-command), apply across its checkouts. Each checkout is a folder on one machine. Git and the local files determine what is in it. You can share [selected private files](#project-environments) across checkouts. All other files stay where you put them.
 
-- **Add a checkout.** Press Alt+L, then A, and choose the machine and folder. Lithium groups clones by the primary Git remote. Folders without a matching remote stay separate. Add a local project while the hub is offline and you can use it immediately. It registers automatically when the hub returns.
+- **Add a checkout.** Press `Ctrl+L`, then A, and choose the machine and folder. Lithium groups clones by the primary Git remote. Folders without a matching remote stay separate. Add a local project while the hub is offline and you can use it immediately. It registers automatically when the hub returns.
 - **Ask an agent to set up a checkout.** With full access outside plan mode, an agent can use `project_checkout` to find this project's checkouts on a linked worker or a machine set to Both. With a folder, it registers a matching Git checkout or clones into a new or empty folder. It leaves existing changes in place. The folder can be an absolute path or start with `~/` for that machine's home directory. The agent can delegate work using the returned project ID.
 - **Choose a default.** In **Settings > Projects**, choose **Preferred machine** for new threads. It must be set to **Both**. Changing the preference or other shared project settings requires the hub. Existing threads stay on their original machines.
-- **Choose for one thread.** Press Alt+H in a new thread to see eligible checkouts and their branches. If the preferred machine is unavailable, Lithium offers other reachable checkouts. Choosing one leaves the preference unchanged.
+- **Choose for one thread.** Press `Ctrl+X h` in a new thread to see eligible checkouts and their branches. If the preferred machine is unavailable, Lithium offers other reachable checkouts. Choosing one leaves the preference unchanged.
 - **Remove a checkout.** In **Settings > Projects**, select the folder and review the confirmation from its machine. Removing the entry also deletes its threads from Lithium. Files on disk and provider sessions stay in place.
 
 For an agent's checkout request, Lithium sends the primary Git remote address without credentials and any chosen path directly to the destination over the encrypted link. The agent receives matching folder paths and project IDs. Git on the destination fetches from the remote using its own settings and sign-in. Use an HTTPS or SSH remote such as `git@example.org:team/project.git`. Local paths and remote helpers cannot identify a project to clone on another machine.
@@ -1149,7 +1157,7 @@ The window is a shell and the views that fill it. The shell, `apps/gui/src/shell
 - **Preferences** kept on this machine are read and written by `apps/gui/src/preferences.rs`, from which every view reads the value in force; Settings changes them and says `Word::Preferences` when one changed. A view that draws from one follows it where `preferences::moved` says it heard that word or a change to the group's values, which another app or machine may have made.
 - **What fits.** Where a row shows the fullest form of something that fits, as the page's bar shows its parts and a launch option's account its limits, the client library chooses the form through `measure::Measure`, so both apps drop the same words in the same order. The desktop app measures in pixels in its own face (`apps/gui/src/measure.rs`), the terminal interface in columns (`fit::Columns`). A dialog is never wider than the window, and narrows with it as the terminal's does.
 - **Keys** are routed by the client library, as for the terminal interface: the shell (`shell/routing.rs`) says what is up and carries out what each layer does with a key it is offered. Each command the shared table runs only in the projects list acts on the row marked there, which only the projects column holds, so the window gives the column every one of them whatever owner the table names (`keys::owner_of`), and leaves a command the list's keys line only names beside the page's, as opening Settings, with the owner the table names: setting a project's defaults (`s`) is Settings' in the terminal interface, and the column's here, which puts Settings up on that project choosing them. A view says which of the commands it owns can run (`available`), runs them (`run`), takes a key it is offered (`key`, or `key_at` for the page's layers), names its keys (`hints`), which both apps break over lines or fit to one by the client library's rules (`keys::line`), says what is true of it for a binding's `when` (`context`), and says what it has up that changes where a key goes (`key_state`): find, a menu, a choosing or a review on the page, a question the projects column asks, a row marked in the details. The view that has the keys is the one GPUI has focused, so a view takes them by focusing itself, and one that can be clicked does so on the click. A click is settled in two halves. Before it lands, a click within a pane that lacks the keys gives them to that pane (`Shell::clicked_in`), so that a control acts for its own pane. Once the frame is drawn, the shell compares GPUI's focus with what the view that has the keys names in `focus`, and focuses that again if the click took the focus anywhere outside it (`Shell::keep_focus`): a reply's text, the page beneath the message box, or the window itself under a button or a divider. So a view names in `focus` where typing goes, its field while one is up, and typing goes on there whatever is clicked. GPUI tells a view of focus moving while it draws a frame, when `cx.notify()` asks for no new frame, so a view that draws itself differently with the keys notifies from `cx.defer_in`, as the projects column does. A key GPUI marks as typing a character, as AltGr gives on many layouts, is typed and never matched against a command.
-- **A window's keys.** The shared table gives a window its own keys where they differ from a terminal's (`Host::Window`): Ctrl+C copies rather than quitting, Ctrl+Q quits, and Ctrl+V is the text field's paste, which in the message box attaches an image when the clipboard holds one. A rule in `keybindings.json` rebinds a command in both apps, and the keys view shows the window's keys.
+- **A window's keys.** The desktop app uses the window shortcuts in the shared table (`Host::Window`). Alt+K opens search. Ctrl+C copies, Ctrl+Q quits and Ctrl+V pastes, including images in the message box. A rule in `keybindings.json` rebinds a command in both apps. Press F1 to see the window's shortcuts.
 - **Notifications.** When a thread wants attention and why are the client library's (`crates/client/src/notify.rs`), as for the terminal interface; the choice in Settings > General is kept in `notifications` in the state directory, one for both apps. The app tells through the desktop's notification service on the session bus, only while its window is not the one in use, and choosing a notification opens its thread (`apps/gui/src/notify.rs`). It plays no sound, so it refuses the choices with sound.
 - **Reopening after an update.** In the three cases [Reopening after an update](#reopening-after-an-update) names, an update confirmed in Settings, a daemon that comes back speaking a newer protocol, and **Reopen Lithium**, the app replaces itself with the one installed as the terminal interface does, and the page's bar says "reopening" meanwhile (`apps/gui/src/reopen.rs`, `shell/reopening.rs`). Settings asks the shell with `Ask::Reopen`. The app waits while a confirmation is up, the projects column asks something, a view holds something typed of its own, or a dialog is up that does not let it go on (`View::lets_reopen`, which Settings says only on its Updates page, where the update was asked). A menu or question in the projects column is put away when the column loses the keys, as is a step open in Skills & Instructions when Settings opens another page, so neither holds the app back unseen.
 
