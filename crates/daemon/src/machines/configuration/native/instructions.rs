@@ -1,16 +1,11 @@
-use super::{Install, InstructionChange as Change, InstructionPlan, LinkId, Managed, Profiles, replacement, source};
+use super::{
+    Install, InstructionChange as Change, InstructionPlan, LinkId, Managed, OwnedLink, Profiles, replacement, source,
+};
 use lithium_protocol::configuration::Harness;
-use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct GlobalLink {
-    target: PathBuf,
-    id: LinkId,
-}
 
 impl Profiles {
     pub(super) fn locations(&self, harness: Harness) -> (PathBuf, &'static [&'static str]) {
@@ -55,7 +50,7 @@ impl Profiles {
         &self,
         harness: Harness,
         private: &Path,
-        managed: Option<&GlobalLink>,
+        managed: Option<&OwnedLink>,
         selected: Option<PathBuf>,
         included: bool,
     ) -> InstructionPlan {
@@ -137,13 +132,11 @@ impl Managed {
         notices: &mut Vec<String>,
     ) -> io::Result<()> {
         let path = Path::new(&plan.destination);
-        if matches!(plan.change, Change::Remove | Change::Switch(_))
-            && !self.global.as_ref().is_some_and(|link| link.id.owns(path, &link.target))
-        {
-            return Err(io::Error::other("The global link changed. Review again."));
-        }
         match &plan.change {
             Change::Remove => {
+                if !self.global.as_ref().is_some_and(|link| link.id.owns(path, &link.target)) {
+                    return Err(io::Error::other("The global link changed. Review again."));
+                }
                 fs::remove_file(path)?;
                 self.global = None;
             }
@@ -158,18 +151,14 @@ impl Managed {
                 if let Change::Conflict(original) = &plan.change {
                     replacement::exchange(path, target, original, notices)?;
                 } else if matches!(plan.change, Change::Switch(_)) {
-                    // A failed switch must leave the old link working.
-                    let id = u128::from_le_bytes(crate::machines::noise::random_id()?);
-                    let temp = path.with_file_name(format!(".instructions-{id:032x}"));
-                    symlink(target, &temp)?;
-                    if let Err(error) = fs::rename(&temp, path) {
-                        let _ = fs::remove_file(temp);
-                        return Err(error);
-                    }
+                    self.global
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("The global link changed. Review again."))?
+                        .switch(path, target)?;
                 } else {
                     symlink(target, path)?;
                 }
-                self.global = Some(GlobalLink { target: target.to_owned(), id: LinkId::at(path, target)? });
+                self.global = Some(OwnedLink { target: target.to_owned(), id: LinkId::at(path, target)? });
             }
             Change::Existing(_) | Change::Unchanged => self.global = None,
             Change::Linked | Change::Blocked(_) => {}

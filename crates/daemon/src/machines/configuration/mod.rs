@@ -9,6 +9,7 @@ use super::{Machines, lock, noise::PublicKey, roster::Roster};
 use crate::store;
 use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness, PersonalSkills};
 use lithium_protocol::{Home, encode};
+pub(crate) use native::UninstallLibrary;
 use personal_skills::Profiles;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

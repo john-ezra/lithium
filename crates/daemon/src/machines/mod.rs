@@ -25,6 +25,8 @@ mod tailnet;
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
+pub(crate) use configuration::UninstallLibrary;
 pub(crate) use files::Own;
 pub(crate) use kind::{NoAgentWork, agent_work};
 pub(crate) use link::{Channel, NoLink, carry};
