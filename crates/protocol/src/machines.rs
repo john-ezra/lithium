@@ -132,8 +132,9 @@ pub const MACHINES_VERSION: u32 = 16;
 /// Only the update exchange and a stop keep the same meaning across incompatible versions.
 const RELEASE: &str = "release_v1";
 pub const PAIRING_LINKS: &str = "pairing_links";
+pub const REVIEW_PAIRING: &str = "review_pairing";
 const STOP: &str = "stop_v1";
-pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS, STOP];
+pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS, REVIEW_PAIRING, STOP];
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +252,18 @@ pub enum MachinesRequest {
     Allow {
         name: String,
     },
+    /// Contact only this user's online Tailscale devices. Listing devices alone never sends a discovery request.
+    Discover,
+    /// Inspecting an invitation neither spends it nor changes either side's membership.
+    InspectPairing {
+        name: String,
+        address: SocketAddr,
+        alternates: Vec<SocketAddr>,
+        code: PairingCode,
+    },
+    ConfirmPairing {
+        plan: Box<PairingPlan>,
+    },
     /// Answered with [`MachinesAnswer::Done`] once both sides keep it.
     /// Each address is dialed in turn until one pairs.
     Pair {
@@ -319,6 +332,12 @@ pub enum MachinesRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    Discovered {
+        previews: Vec<PairingPreview>,
+    },
+    Preview {
+        preview: Box<PairingPreview>,
+    },
     Environment {
         status: Box<crate::environment::ProjectEnvironment>,
     },
@@ -497,6 +516,44 @@ pub struct UnusedCode {
     pub name: String,
     /// Seconds since the Unix epoch.
     pub expires: u64,
+}
+
+/// Membership and identity are rechecked at confirmation. Names and addresses alone can be reused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingPreview {
+    pub peer: [u8; 32],
+    pub name: String,
+    pub kind: MachineKind,
+    pub group: Option<GroupPreview>,
+    pub local_group: Option<[u8; 16]>,
+    pub address: SocketAddr,
+    pub can_pair: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupPreview {
+    pub id: [u8; 16],
+    pub hub: String,
+    pub members: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingGoal {
+    FormHere,
+    FormThere,
+    Join,
+    Add,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingPlan {
+    pub preview: PairingPreview,
+    pub code: Option<PairingCode>,
+    pub goal: PairingGoal,
+    pub kind: MachineKind,
+    /// Explicit consent to enable local network listening on this machine.
+    pub lan: bool,
 }
 
 /// Signed in as the same Tailscale user as this machine.

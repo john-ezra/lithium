@@ -51,6 +51,19 @@ impl Daemons {
         ticket
     }
 
+    pub fn discover(&self) -> Ticket {
+        self.ask_group(MachinesRequest::Discover)
+    }
+
+    pub fn inspect_pairing(&self, name: String, link: PairingLink) -> Ticket {
+        let PairingLink { address, alternates, code } = link;
+        self.ask_group(MachinesRequest::InspectPairing { name, address, alternates, code })
+    }
+
+    pub fn confirm_pairing(&self, plan: Box<crate::data::PairingPlan>) -> Ticket {
+        self.ask_group(MachinesRequest::ConfirmPairing { plan })
+    }
+
     /// A code good once and for five minutes, for the machine to be known by `name`. Refused where a member has that
     /// name.
     pub fn make_pairing_code(&self, name: String) -> Ticket {
