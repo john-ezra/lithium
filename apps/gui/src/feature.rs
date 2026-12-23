@@ -1,5 +1,5 @@
 //! What a part of the window is, and what it may ask of the shell around it: the contract every feature slice builds
-//! to. `docs/TECHNICAL.md` says the same in short.
+//! to.
 //!
 //! # Views and features
 //!
