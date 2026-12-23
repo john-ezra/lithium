@@ -37,7 +37,7 @@ impl Work {
                 continue;
             }
             let contents = Snapshot::of(&path)?;
-            if contents.is_empty() || contents.nested_checkout() {
+            if contents.nested_checkout() {
                 continue;
             }
             let mut registration = None;
@@ -97,15 +97,6 @@ impl Work {
         };
         removed.map_err(|error| format!("Cannot remove {}: {error}", self.path.display()))
     }
-}
-
-pub(super) fn remove_empty_parents(home: &Home) -> Result<(), String> {
-    for root in [home.scratch(), home.worktrees()] {
-        for folder in directories(&root)? {
-            super::cleanup::remove_empty(&folder)?;
-        }
-    }
-    Ok(())
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {

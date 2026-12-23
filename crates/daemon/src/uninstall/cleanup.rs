@@ -96,6 +96,9 @@ impl Data {
         }
         for item in self.selected(choices) {
             item.remove()?;
+            if item.path.starts_with(self.home.worktrees()) {
+                remove_empty(item.path.parent().unwrap())?;
+            }
         }
         if let Some((file, log)) = &self.log {
             unchanged(file, log)?;
@@ -107,7 +110,6 @@ impl Data {
             fs::remove_dir_all(&path).map_err(|error| format!("Cannot remove {}: {error}", path.display()))?;
         }
 
-        super::work::remove_empty_parents(&self.home)?;
         remove_empty(&self.home.scratch())?;
         remove_empty(&self.home.worktrees())?;
         if self.library.is_none() {
@@ -175,7 +177,7 @@ fn unchanged(path: &Path, before: &Snapshot) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn remove_empty(path: &Path) -> Result<bool, String> {
+fn remove_empty(path: &Path) -> Result<bool, String> {
     match fs::remove_dir(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),

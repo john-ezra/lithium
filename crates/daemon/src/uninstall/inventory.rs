@@ -9,7 +9,6 @@ use std::path::Path;
 pub(crate) struct Snapshot {
     revision: u64,
     bytes: u64,
-    empty: bool,
     nested_checkout: bool,
     pub(super) repository: bool,
     pub(super) conversations: u64,
@@ -28,10 +27,6 @@ impl Snapshot {
 
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.empty
     }
 
     pub(crate) fn nested_checkout(&self) -> bool {
@@ -62,9 +57,6 @@ impl Snapshot {
             fs::read_dir(path)?.map(|entry| entry.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>()?;
         entries.sort_unstable();
         entries.len().hash(state);
-        if depth == 0 {
-            self.empty = entries.is_empty();
-        }
         let mut bytes = 0;
         for name in entries {
             let size = self.visit(&path.join(&name), state, depth + 1)?;
