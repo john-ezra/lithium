@@ -114,7 +114,7 @@ impl Machines {
                 pending.spawn(async move {
                     let review = async {
                         let mut contact = review_contact(device, address, &key).await?;
-                        contact.preview().await
+                        contact.preview(false).await
                     };
                     tokio::time::timeout(HANDSHAKE_WITHIN, review).await.ok()?.ok()
                 });

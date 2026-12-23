@@ -418,7 +418,7 @@ impl Machines {
                 let first = if purpose == CodeUse::Inspect { review::CODE } else { PAIRING };
                 let mut contact = Self::reach_code(address, &own, &psk, name.clone(), first).await?;
                 if purpose == CodeUse::Inspect {
-                    let mut preview = contact.preview().await?;
+                    let mut preview = contact.preview(true).await?;
                     preview.local_group = self.roster()?.group_id();
                     return Ok(MachinesAnswer::Preview { preview: Box::new(preview) });
                 }
