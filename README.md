@@ -55,32 +55,33 @@ You can install Lithium first and [add agents later](docs/TECHNICAL.md#what-each
 | Git repositories | `git` on each machine with a checkout |
 | GitHub pull requests and checks | Signed-in `gh` where the thread runs |
 
-On Linux and macOS, run the installer on each machine.
+Choose the app you want to start with. Both include the same background server. You can add the other app later without restarting the server or changing your conversations, settings or startup preference.
+
+### Linux desktop app (experimental)
+
+Download Lithium for [Linux x64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-x64.tar.gz) or [Linux ARM64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-arm64.tar.gz). You'll need glibc 2.35 or newer.
+
+Extract the whole folder, open **Install Lithium** and choose **Install and open**. After that, open Lithium from your app launcher. You can delete the extracted folder. See [the desktop download](docs/TECHNICAL.md#the-desktop-download) for Dev builds and existing installations.
+
+### Terminal on Linux and macOS
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 ```
 
-An installation from before Lithium came as separate packages needs a one-time move, which the same command makes after asking. See [from the older combined package](docs/TECHNICAL.md#from-the-older-combined-package).
+This installs the Stable terminal interface and background server. Use the arrow keys and Space to change whether the server starts at login and, if needed, add the commands to your `PATH`. Press Enter to install or Esc to cancel. Run `lithium` to get started. If the installer changed your `PATH`, open a new terminal first.
 
-Use the arrow keys to move and Space to select. Press Enter to review your choices and Enter again to install. Escape goes back. Q cancels.
+For a machine you control from elsewhere, install just the background server.
 
-- **Stable** is selected by default. Choose **Dev** to try changes earlier.
-- Every installation includes the daemon. Keep the **Terminal interface** selected, add the **Desktop app (experimental)** on Linux, or choose both. For a machine you use only through another computer, you can leave both off.
-- **Start the Lithium background server at login (recommended)** starts the daemon now and whenever you log in. Neither interface opens. You can turn this off during installation or later in Settings. Connecting machines is a separate step.
-- **Add ~/.local/bin to your PATH (recommended)** appears when that folder, which holds the commands, is missing from your `PATH`. It adds one line to your shell's startup file so that a new terminal finds `lithium`. Turn it off and the installer ends with the command that adds the line, for you to run yourself.
-
-Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. If the installer said your `PATH` changed, open a new terminal first.
-
-Where [mise](https://mise.jdx.dev) is installed, the menu also offers **Install with mise**, and `--mise` chooses it without the menu. mise then holds the programs as tools of its own, declared in your mise configuration so that it can set up another machine, and Lithium has mise install their updates. See [packages held by mise](docs/TECHNICAL.md#packages-held-by-mise).
-
-To move an installation from the installer's folders to mise or back, run the command again with `--mise` or `--no-mise`, or change **Install with mise** in the menu. The installer shows what the move ends and asks first. Your conversations and settings stay, and a login service keeps its settings. See [moving between owners](docs/TECHNICAL.md#moving-between-owners).
-
-To add the desktop app later, run the same command again. The installer marks the terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference.
-
-To remove Lithium, run `lithium uninstall`. You can also run `lithiumd uninstall`, even on a machine without the terminal interface. Both list what they will remove and ask first. A full uninstall also takes the machine out of its group. Keep your data to reopen the same threads after reinstalling, or choose to clean up local data. You can export your agent configuration and skills to `~/Lithium-Config/` and decide which scratch projects and worktrees to keep. For scripts, `--yes` keeps all local data and `--purge --yes` deletes private data while keeping the agent library and work. Add `--tui` or `--desktop` to remove just that interface and leave the daemon running. The commands work the same where mise holds the programs. See [uninstalling](docs/TECHNICAL.md#uninstalling).
+```sh
+curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- --headless
+```
 
 For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. On the other computer, [form a group](#connect-your-machines) and choose the daemon-only machine as hub if it stays online. For a one-time pairing link, install the terminal interface here too.
+
+See [installation options](docs/TECHNICAL.md#the-install-script) for Dev, mise, unattended installs and custom paths. If you still use the [older combined package](docs/TECHNICAL.md#from-the-older-combined-package), run the terminal installer first for a one-time migration.
+
+### Windows (experimental)
 
 No release carries a Windows archive yet. Until one does, [build the archive](docs/TECHNICAL.md#building) on Windows and unpack it where you want Lithium. Once one does, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.
 
@@ -88,7 +89,9 @@ No release carries a Windows archive yet. Until one does, [build the archive](do
 irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
 ```
 
-See [installation options](docs/TECHNICAL.md#the-install-script) for unattended installs and custom paths.
+### Removing Lithium
+
+To remove Lithium, run `lithium uninstall`. You can also run `lithiumd uninstall`. On a desktop-only installation, use `~/.local/bin/lithiumd uninstall` if the command directory is outside your `PATH`. Both list what they will remove and ask first. A full uninstall also takes the machine out of its group. Keep your data to reopen the same threads after reinstalling, or choose to clean up local data. You can export your agent configuration and skills to `~/Lithium-Config/` and decide which scratch projects and worktrees to keep. For scripts, `--yes` keeps all local data and `--purge --yes` deletes private data while keeping the agent library and work. Add `--tui` or `--desktop` to remove just that interface and leave the daemon running. The commands work the same where mise holds the programs. See [uninstalling](docs/TECHNICAL.md#uninstalling).
 
 ## First launch
 
