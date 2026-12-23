@@ -1,10 +1,10 @@
 //! After both machines have proved their identities, exactly one side asks its hub
 //! to admit the other. The invitation is sent over that same authenticated channel.
 use super::exchange::{receive, send};
-use super::hub::Change;
+use super::hub::{Candidate, Change};
 use super::noise::PublicKey;
 use super::roster::{MemberName, Shared};
-use super::{Machines, named, said};
+use super::{Machines, named, review, said};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -40,11 +40,22 @@ struct Offer {
     address: Option<SocketAddr>,
 }
 
+pub(super) struct Contact {
+    pub stream: TcpStream,
+    pub transport: snow::TransportState,
+    pub peer: Partner,
+}
+
 pub(super) struct Partner {
     pub key: PublicKey,
     pub naming: MemberName,
     pub at: Option<SocketAddr>,
     pub device: Option<String>,
+}
+
+pub(super) enum Agreement {
+    Automatic { outgoing: bool, replace: bool },
+    Reviewed { host: bool, group: Option<[u8; 16]> },
 }
 
 impl Machines {
@@ -56,6 +67,17 @@ impl Machines {
         outgoing: bool,
         replace: bool,
     ) -> Result<String, String> {
+        self.admit(stream, transport, peer, Agreement::Automatic { outgoing, replace }).await
+    }
+
+    pub(super) async fn admit(
+        &self,
+        stream: &mut TcpStream,
+        transport: &mut snow::TransportState,
+        peer: Partner,
+        agreement: Agreement,
+    ) -> Result<String, String> {
+        let replace = matches!(agreement, Agreement::Automatic { replace: true, .. });
         let Partner { key, naming, at, device } = peer;
         let own = self.key()?.public();
         let prior = self.roster()?;
@@ -72,14 +94,28 @@ impl Machines {
         if replace && (other.group.is_none() || other.group == prior.group_id()) {
             return Err("A replacement group must have a different identity.".into());
         }
-        let host = match (group, other.group) {
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            _ => !outgoing,
+        let host = match agreement {
+            Agreement::Automatic { outgoing, .. } => match (group, other.group) {
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                _ => !outgoing,
+            },
+            Agreement::Reviewed { host, group: expected } => {
+                let (inviting, joining) = if host { (group, other.group) } else { (other.group, group) };
+                if inviting != expected || joining.is_some() {
+                    return Err(review::CHANGED.into());
+                }
+                host
+            }
         };
         if host {
-            if group.is_none() || (prior.hub() == Some(own) && prior.of(&own).is_none()) {
-                self.change(|roster| {
+            let candidate = Candidate { key, name: name.clone(), address: at, device };
+            let result = if group.is_none() || (prior.hub() == Some(own) && prior.of(&own).is_none()) {
+                // Creating the group and admitting its first member share one write, on the selected hub.
+                self.rewrite(|roster| {
+                    if roster.group_id() != group {
+                        return Err(review::CHANGED.into());
+                    }
                     if roster.hub().is_none() {
                         roster.authority = Some(self.new_group(own)?);
                     }
@@ -87,10 +123,16 @@ impl Machines {
                     if let Some(address) = other.address {
                         roster.found_at(own, address);
                     }
-                    Ok(())
-                })?;
-            }
-            let result = self.administer(Change::Admit { key, name: name.clone(), address: at, device }).await;
+                    roster.accept_change(own, own, Change::Admit(candidate))
+                })
+                .map(|saved| saved.roster)
+            } else {
+                let change = match (agreement, prior.group_preview()) {
+                    (Agreement::Reviewed { .. }, Some(expected)) => Change::Approve { candidate, expected },
+                    _ => Change::Admit(candidate),
+                };
+                self.administer(change).await
+            };
             let result = result.map(|roster| roster.told_to(&key));
             send(stream, transport, &result).await.map_err(said)?;
             result?;
@@ -102,6 +144,12 @@ impl Machines {
                 .map_err(said)?
                 .ok_or("Pairing interrupted.")??;
             let result = self.change(|roster| {
+                if let Agreement::Reviewed { group, .. } = agreement {
+                    let authority = shared.authority.as_ref().ok_or(review::CHANGED)?;
+                    if group.map_or(authority.hub != key, |expected| authority.group != expected) {
+                        return Err(review::CHANGED.into());
+                    }
+                }
                 if prior.group_id() != roster.group_id() {
                     return Err("The group changed while pairing.".into());
                 }

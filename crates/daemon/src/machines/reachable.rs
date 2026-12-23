@@ -5,7 +5,7 @@ use super::files::Own;
 use super::roster::Roster;
 use super::{Bound, ListenAddress, Machines, files, lock};
 use crate::tailscale;
-use lithium_protocol::machines::{MachineKind, MachinesAnswer, ReachableBy, SHARED_PORT};
+use lithium_protocol::machines::{MachineKind, MachinesAnswer, PairingGoal, PairingPlan, ReachableBy, SHARED_PORT};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,7 @@ enum Change {
     Kind(MachineKind),
     By(ReachableBy),
     Lan(bool),
+    Pair { kind: MachineKind, serve: bool, tailnet: bool, lan: bool },
 }
 
 type ReachableRequest = (Change, oneshot::Sender<Result<(), String>>);
@@ -85,6 +86,35 @@ impl Listeners {
             }
         });
         Standing { needs_kind, kind: kept.kind, by, lan }
+    }
+
+    fn for_pairing(
+        &self,
+        current: Standing,
+        kind: MachineKind,
+        serve: bool,
+        tailnet: bool,
+        lan: bool,
+    ) -> Result<Own, String> {
+        let mut kept = Own { kind, closed: false, ..self.kept };
+        if lan {
+            if tailnet || !configurable(&self.named) {
+                return Err("Local network listening cannot be enabled for this pairing.".into());
+            }
+            if current.lan != Some(true) {
+                kept.lan = Some(true);
+                kept.by = current.by;
+            }
+        } else if serve && !tailnet && current.lan == Some(false) {
+            return Err("Enable local network listening on this machine before pairing.".into());
+        } else if current.by.is_none() {
+            // A service without a saved LAN choice would otherwise default to Tailscale on restart.
+            kept.lan = Some(false);
+            if serve && tailnet {
+                kept.by = Some(ReachableBy::Tailscale);
+            }
+        }
+        Ok(kept)
     }
 }
 
@@ -171,6 +201,8 @@ impl Machines {
                 let places = places(&listeners.named, kept.lan.unwrap_or(false));
                 machines.open(&mut listeners, places).await;
                 machines.reachable.standing.send_modify(|_| ());
+            } else {
+                machines.offer_preview(&mut listeners);
             }
             machines.publish();
             let mut moved = tokio::time::interval(ADDRESSES_CHECKED_EVERY);
@@ -249,6 +281,19 @@ impl Machines {
         answered.await.map_err(|_| NOT_SERVING)?
     }
 
+    pub(super) async fn prepare_pairing(&self, plan: &PairingPlan) -> Result<(), String> {
+        let serve = plan.goal == PairingGoal::FormHere || plan.kind != MachineKind::Controller;
+        self.change_own(Change::Pair { kind: plan.kind, serve, tailnet: plan.code.is_none(), lan: plan.lan }).await?;
+        if serve && lock(&self.listening).is_empty() {
+            return Err("This machine could not start listening. Check the network and try again.".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn discovery_only(&self) -> bool {
+        self.reachable.in_force.load(Ordering::Relaxed) && self.standing().by.is_none()
+    }
+
     pub(super) fn pairs_over_tailnet(&self) -> bool {
         let takes = self.reachable.standing.borrow().by == Some(ReachableBy::Tailscale);
         if !takes {
@@ -292,6 +337,9 @@ impl Machines {
         let kept = match change {
             Change::Kind(kind) => listeners.kept.choosing(kind, self.standing().needs_kind),
             Change::By(by) => Own { by: Some(by), closed: false, ..listeners.kept },
+            Change::Pair { kind, serve, tailnet, lan } => {
+                listeners.for_pairing(self.standing(), kind, serve, tailnet, lan)?
+            }
             Change::Lan(lan) => {
                 if !configurable(&listeners.named) {
                     return Err("LITHIUM_LISTEN sets the listening addresses for this machine.".into());
@@ -305,10 +353,13 @@ impl Machines {
             }
         };
         let standing = listeners.standing(kept, false);
-        let rebind = listeners.kept.lan != kept.lan;
+        let rebind = listeners.kept.lan.unwrap_or(false) != kept.lan.unwrap_or(false)
+            || self.standing().by.is_some() != standing.by.is_some();
         let places = (standing.by.is_some() && (rebind || listeners.running.is_empty()))
             .then(|| places(&listeners.named, kept.lan.unwrap_or(false)));
-        if matches!(change, Change::By(_)) && places.as_ref().is_some_and(Vec::is_empty) {
+        if matches!(change, Change::By(_) | Change::Pair { serve: true, .. })
+            && places.as_ref().is_some_and(Vec::is_empty)
+        {
             return Err("No address to listen on. Enable the local network or start Tailscale first.".into());
         }
         files::write_reachable(&self.directory, kept)
@@ -322,8 +373,34 @@ impl Machines {
             self.open(listeners, places).await;
         }
         self.reachable.standing.send_replace(standing);
+        if standing.by.is_none() && listeners.running.is_empty() {
+            self.offer_preview(listeners);
+        }
         self.publish();
         Ok(())
+    }
+
+    /// Only the Tailscale review exchange is admitted here. This address is never advertised to the group
+    /// or counted as a listener when choosing a hub. An explicit opt-out continues to win.
+    fn offer_preview(self: &Arc<Self>, listeners: &mut Listeners) {
+        if listeners.kept.closed
+            || !configurable(&listeners.named)
+            || listeners.named.is_empty() && std::env::var_os("LITHIUM_LISTEN").is_some()
+        {
+            return;
+        }
+        let machines = self.clone();
+        let serve = listeners.serve.clone();
+        listeners.running.spawn(async move {
+            let place = ListenAddress::Tailscale { port: SHARED_PORT };
+            loop {
+                if let Ok(bound) = place.bind().await {
+                    machines.listen(place, Ok(bound), serve).await;
+                    return;
+                }
+                tokio::time::sleep(ADDRESSES_CHECKED_EVERY).await;
+            }
+        });
     }
 
     /// Tells of nothing: [`Self::put_in_force`] tells of the change once.
