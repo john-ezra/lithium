@@ -171,6 +171,34 @@ pub struct Host {
     pub accounts: Option<Vec<Account>>,
 }
 
+impl Host {
+    fn unavailable(&self) -> Option<&'static str> {
+        if self.controller {
+            Some("Controllers run no agents.")
+        } else if self.accounts.is_some() || self.dormant {
+            None
+        } else if self.up {
+            Some("Connecting…")
+        } else {
+            Some("Machine unavailable")
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        if let Some(reason) = self.unavailable() {
+            return reason.to_owned();
+        }
+        let Some(accounts) = &self.accounts else { return "Not loaded".to_owned() };
+        let providers = accounts.iter().filter(|account| account.is_first());
+        let total = providers.clone().count();
+        if total == 0 {
+            return "No providers".to_owned();
+        }
+        let enabled = providers.filter(|account| account.enabled).count();
+        format!("{enabled} of {total} enabled")
+    }
+}
+
 /// What the providers page shows.
 pub struct Providers<'a> {
     pub hosts: &'a [Host],
@@ -190,21 +218,26 @@ pub fn providers<A: From<Choice>>(page: &Providers<'_>, fit: &dyn Fit) -> Vec<Li
     let mut lines = Vec::new();
     for host in page.hosts {
         lines.push(Line::Heading(host.name.clone()));
-        if host.controller {
-            lines.push(Line::Said("Controllers run no agents.".to_owned()));
-            continue;
+        lines.extend(page.switches(host, fit));
+        if let Some(options) = page.options(host, fit) {
+            lines.extend(options);
+        }
+    }
+    lines
+}
+
+impl Providers<'_> {
+    pub fn switches<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Vec<Line<A>> {
+        if let Some(reason) = host.unavailable() {
+            return vec![Line::Said(reason.to_owned())];
         }
         let Some(accounts) = &host.accounts else {
-            lines.push(if host.dormant {
-                choice(Choice::Connect(host.machine), "Load providers", String::new(), false)
-            } else {
-                Line::Said(if host.up { "Connecting…" } else { "Machine unavailable" }.to_owned())
-            });
-            continue;
+            return vec![choice(Choice::Connect(host.machine), "Load providers", String::new(), false)];
         };
+        let mut lines = Vec::new();
         for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
             let act = Choice::Provider(host.machine, index);
-            let said = if (page.pending)(act) {
+            let said = if (self.pending)(act) {
                 "Saving…".to_owned()
             } else {
                 let state = if account.enabled { "On" } else { "Off" };
@@ -216,23 +249,31 @@ pub fn providers<A: From<Choice>>(page: &Providers<'_>, fit: &dyn Fit) -> Vec<Li
             lines.push(choice(act, provider_name(&account.provider), said, account.enabled));
         }
         let refresh = Choice::RefreshProviders(host.machine);
-        let result = page.refreshed.get(&host.machine);
+        let result = self.refreshed.get(&host.machine);
         let status = match result {
             Some(Ok(())) => "Refreshed",
             Some(Err(_)) => "Incomplete",
-            None if (page.pending)(refresh) => "Refreshing…",
+            None if (self.pending)(refresh) => "Refreshing…",
             None => "Detection, models and usage",
         };
         lines.push(choice(refresh, "Refresh providers", status, false));
         if let Some(Err(reason)) = result {
             lines.extend(fit.wrapped(reason).into_iter().map(Line::Said));
         }
-        if host.machine == page.on {
-            lines.push(choice(Choice::Accounts, "Launch options", "Names and arguments", false));
-            lines.push(choice(Choice::Writer, "Text generation model", writes(page, accounts, fit), false));
-        }
+        lines
     }
-    lines
+
+    /// Launch options and text generation belong to the machine Settings is on.
+    pub fn options<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Option<[Line<A>; 2]> {
+        if host.machine != self.on || host.controller {
+            return None;
+        }
+        let accounts = host.accounts.as_ref()?;
+        Some([
+            choice(Choice::Accounts, "Launch options", "Names and arguments", false),
+            choice(Choice::Writer, "Text generation model", writes(self, accounts, fit), false),
+        ])
+    }
 }
 
 fn writes(page: &Providers<'_>, accounts: &[Account], fit: &dyn Fit) -> String {
