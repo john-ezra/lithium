@@ -31,7 +31,7 @@ You can add agents after installing Lithium. Install and sign in to the [agents 
 
 For Claude Code, use the [native installer](https://code.claude.com/docs/en/setup). You don’t need Node.js, npm or the Claude Agent SDK.
 
-Each machine with a repository checkout needs `git`. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
+Each machine with a repository checkout needs `git`. On a Mac, Git comes with Apple's command line developer tools. The first time Lithium needs Git on a Mac without them, macOS offers to install them, and `xcode-select --install` makes that offer again. For GitHub pull requests and checks, sign in to `gh` on the machine running the thread. [Linear](#linear) uses its own connection and needs no CLI.
 
 The daemon looks for these programs on its `PATH`. You can add a program to a directory already on that path without restarting Lithium. If you add a directory to `PATH`, finish any running work before restarting the daemon. On Linux and macOS, a daemon started by the app or a [login service](#running-as-a-service) reads your login shell's `PATH` at startup.
 
