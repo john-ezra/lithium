@@ -14,8 +14,10 @@ fail() {
     exit 1
 }
 
+# Connecting is tried once more where it stalls. A download that stalls once connected is not begun again.
 fetch() {
-    curl -qfsSL --connect-timeout 15 --max-time "${3:-30}" -o "$2" "$1" || fail "cannot download $1"
+    curl -qfsSL --connect-timeout 15 --retry 1 --retry-max-time 30 --max-time "${3:-30}" -o "$2" "$1" ||
+        fail "cannot download $1"
 }
 
 toggle() {
