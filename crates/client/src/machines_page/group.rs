@@ -11,7 +11,10 @@ pub(super) struct Flow {
     intent: Intent,
     /// A command from Welcome has its own previous screen. The generic picker has its own choice of intent.
     from_menu: bool,
+    pub(super) tailnet: Option<Result<(), String>>,
     found: Vec<PairingPreview>,
+    /// Only the suggested alias of a nameless standalone can be changed by the recipient.
+    may_name: bool,
 }
 
 #[derive(Default)]
@@ -21,7 +24,7 @@ pub(super) enum Stage {
     Method,
     Tailscale,
     Local,
-    LinkNetwork,
+    LinkNetwork(String),
     Hub(Box<PairingPlan>),
     Kind(Box<PairingPlan>),
     Review(Box<PairingPlan>),
@@ -57,6 +60,29 @@ impl Flow {
         self.found.iter().filter(|peer| self.intent.accepts(peer))
     }
 
+    pub(super) fn ready(&self) -> bool {
+        matches!(self.tailnet, Some(Ok(())))
+    }
+
+    pub(super) fn accepts_link(&self) -> bool {
+        matches!(self.stage, Stage::Local) || matches!(self.stage, Stage::Tailscale) && self.ready()
+    }
+
+    fn source(&self, plan: &PairingPlan) -> Stage {
+        if self.intent == Intent::Invitation || !plan.preview.over_tailscale { Stage::Local } else { Stage::Tailscale }
+    }
+
+    fn switch_intent(&self) -> Option<(Row, Intent)> {
+        if self.matches().next().is_some() || self.found.is_empty() {
+            return None;
+        }
+        match self.intent {
+            Intent::Form => Some((Row::Join, Intent::Join)),
+            Intent::Join => Some((Row::Form, Intent::Form)),
+            _ => None,
+        }
+    }
+
     pub(super) fn rows(&self) -> Vec<Row> {
         match &self.stage {
             Stage::Menu => vec![Row::Form, Row::Join],
@@ -67,14 +93,19 @@ impl Flow {
                 }
                 rows
             }
-            Stage::Tailscale => {
-                self.matches().map(|peer| Row::Device(peer.peer)).chain([Row::CheckAgain, Row::LocalNetwork]).collect()
-            }
+            Stage::Tailscale => self
+                .matches()
+                .map(|peer| Row::Device(peer.peer))
+                .chain(self.switch_intent().map(|(row, _)| row))
+                .chain([Row::CheckAgain])
+                .chain(self.ready().then_some([Row::ByCode, Row::Manual]).into_iter().flatten())
+                .chain([Row::LocalNetwork])
+                .collect(),
             Stage::Local => vec![Row::ByCode, Row::Manual],
-            Stage::LinkNetwork => vec![Row::NetworkLink, Row::ExistingLink],
+            Stage::LinkNetwork(_) => vec![Row::NetworkLink, Row::ExistingLink],
             Stage::Hub(_) => vec![Row::HubThere, Row::HubHere],
             Stage::Kind(_) => KINDS.into_iter().map(Row::UseAs).collect(),
-            Stage::Review(_) => vec![Row::Review],
+            Stage::Review(_) => [Row::Review].into_iter().chain(self.may_name.then_some(Row::PeerName)).collect(),
         }
     }
 }
@@ -114,28 +145,28 @@ impl<T: Copy + Eq> MachinesPage<T> {
         self.send(Asked::Devices, asking);
     }
 
-    pub(super) fn make_link(&mut self, asking: &mut impl Asking<Ticket = T>) {
+    pub(super) fn make_link(&mut self, name: String, asking: &mut impl Asking<Ticket = T>) {
         let Some(here) = &self.reachable else {
             self.said = Some(("Waiting for this machine's network settings. Try again in a moment.".into(), true));
             return;
         };
         if here.lan == Some(false) && !here.listening.is_empty() {
             self.opened = Some(Destination::Add);
-            self.show(Stage::LinkNetwork);
+            self.show(Stage::LinkNetwork(name));
         } else if here.lan == Some(false) {
-            self.confirm(Prompt::Lan(Some(Asked::Allow(self.other_name(2)))));
+            self.confirm(Prompt::Lan(Some(name)));
         } else if here.listening.is_empty() {
             self.said = Some(("No address to share. Check this machine's network and try again.".into(), true));
         } else {
-            self.ask(Asked::Allow(self.other_name(2)), asking);
+            self.ask(Asked::Allow(name), asking);
         }
     }
 
-    pub(super) fn paste_shortcut(&mut self, asking: &mut impl Asking<Ticket = T>) {
-        self.begin(Command::Pair, asking);
-        if self.flow.intent != Intent::Add {
-            self.flow.intent = Intent::Invitation;
-        }
+    pub(super) fn paste_shortcut(&mut self) {
+        self.opened = Some(Destination::Add);
+        self.code = None;
+        self.flow = Flow::default();
+        self.flow.intent = if self.group.as_ref().is_some_and(joining) { Intent::Invitation } else { Intent::Add };
         self.show(Stage::Local);
         self.asking = Some((Prompt::Link, String::new()));
     }
@@ -150,7 +181,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             return true;
         }
         match std::mem::take(&mut self.flow.stage) {
-            Stage::Menu | Stage::LinkNetwork => return false,
+            Stage::Menu | Stage::LinkNetwork(_) => return false,
             Stage::Method if self.flow.from_menu => {
                 self.show(Stage::Menu);
                 if self.flow.intent == Intent::Join {
@@ -171,7 +202,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 self.show(Stage::Hub(plan));
             }
             Stage::Review(plan) | Stage::Kind(plan) | Stage::Hub(plan) => {
-                self.show(if plan.code.is_some() { Stage::Local } else { Stage::Tailscale });
+                self.show(self.flow.source(&plan));
             }
         }
         true
@@ -180,7 +211,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     pub(super) fn flow_key(&mut self, press: &Press, asking: &mut impl Asking<Ticket = T>) {
         let row = match &self.flow.stage {
             Stage::Tailscale if press.matches("r") => Row::CheckAgain,
-            Stage::Local if press.matches("p") => Row::ByCode,
+            _ if press.matches("p") && self.flow.accepts_link() => Row::ByCode,
             _ if press.matches("enter")
                 && let Some(row) = &self.cursor =>
             {
@@ -190,18 +221,25 @@ impl<T: Copy + Eq> MachinesPage<T> {
         };
         match row {
             Row::Form | Row::Join => {
-                self.flow.from_menu = true;
-                self.method(if row == Row::Form { Intent::Form } else { Intent::Join }, asking);
+                let intent = if row == Row::Form { Intent::Form } else { Intent::Join };
+                if matches!(self.flow.stage, Stage::Tailscale) {
+                    self.flow.intent = intent;
+                    self.show(Stage::Tailscale);
+                } else {
+                    self.flow.from_menu = true;
+                    self.method(intent, asking);
+                }
             }
             Row::Tailscale => {
                 self.show(Stage::Tailscale);
-                if matches!(self.tailnet, Some(Ok(()))) {
+                if self.flow.ready() {
                     self.ask(Asked::Discover, asking);
                 }
             }
             Row::CheckAgain => {
                 self.flow.found.clear();
-                self.tailnet = None;
+                self.flow.tailnet = None;
+                self.cursor = Some(Row::CheckAgain);
                 self.send(Asked::Devices, asking);
             }
             Row::Device(id) => {
@@ -212,9 +250,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Row::LocalNetwork => self.show(Stage::Local),
             Row::ByCode => self.asking = Some((Prompt::Link, String::new())),
             Row::Manual => self.asking = Some((Prompt::Address, String::new())),
-            Row::MakeLink => self.make_link(asking),
-            Row::NetworkLink => self.confirm(Prompt::Lan(Some(Asked::Allow(self.other_name(2))))),
-            Row::ExistingLink => self.ask(Asked::Allow(self.other_name(2)), asking),
+            Row::MakeLink => self.make_link(self.other_name(2), asking),
+            Row::NetworkLink | Row::ExistingLink => {
+                let Stage::LinkNetwork(name) = &self.flow.stage else { return };
+                if row == Row::NetworkLink {
+                    self.confirm(Prompt::Lan(Some(name.clone())));
+                } else {
+                    self.ask(Asked::Allow(name.clone()), asking);
+                }
+            }
             Row::HubHere | Row::HubThere => {
                 let Stage::Hub(mut plan) = std::mem::take(&mut self.flow.stage) else { return };
                 plan.goal = if row == Row::HubHere { PairingGoal::FormHere } else { PairingGoal::FormThere };
@@ -224,11 +268,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 let Stage::Kind(mut plan) = std::mem::take(&mut self.flow.stage) else { return };
                 plan.kind = kind;
                 plan.lan = needs_listener(&plan)
-                    && plan.code.is_some()
+                    && !plan.preview.over_tailscale
                     && self.reachable.as_ref().is_some_and(|here| here.lan == Some(false));
                 self.show(Stage::Review(plan));
             }
             Row::Review => self.confirm(Prompt::Review),
+            Row::PeerName => self.asking = Some((Prompt::PeerName, String::new())),
             _ => {}
         }
     }
@@ -243,8 +288,13 @@ impl<T: Copy + Eq> MachinesPage<T> {
             self.said = Some((reason.into(), true));
             return;
         }
-        if !preview.can_pair && code.is_none() {
-            self.said = Some(("On the other machine, open Settings > Environments and choose Allow my Tailscale devices, then check again. You can also use a pairing link.".into(), true));
+        if !preview.can_pair {
+            self.cursor = Some(Row::ByCode);
+            self.said = Some(("On the other machine, open Settings > Environments and choose Allow my Tailscale devices, then check again. To require a code, select This machine > Can be reached by > Machines paired by code. Press Alt+K and choose Create pairing link, then Use existing addresses.".into(), true));
+            return;
+        }
+        if matches!(self.flow.stage, Stage::Tailscale) && !preview.over_tailscale {
+            self.said = Some(("This link reached the other machine over the local network. Choose Use local network or enter its Tailscale address and code.".into(), true));
             return;
         }
         let Some(here) = &self.reachable else {
@@ -258,6 +308,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         } else {
             PairingGoal::FormThere
         };
+        self.flow.may_name = code.is_some() && preview.group.is_none() && preview.name == self.other_name(1);
         let plan = Box::new(PairingPlan { preview, code, goal, kind: here.kind, lan: false });
         self.show(match goal {
             PairingGoal::FormThere | PairingGoal::FormHere => Stage::Hub(plan),
@@ -285,7 +336,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 return;
             }
             (Asked::ConfirmPairing(plan), Err(reason)) => {
-                self.show(if plan.code.is_some() { Stage::Local } else { Stage::Tailscale });
+                self.show(self.flow.source(&plan));
                 reason
             }
             (_, Err(reason)) => reason,
@@ -302,14 +353,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
     pub(super) fn flow_hints(&self) -> Vec<Hint> {
         let mut keys = Vec::new();
         if !self.busy() {
-            keys.push(Hint::own(
-                "enter",
-                if matches!(self.flow.stage, Stage::Review(_)) { "confirm" } else { "choose" },
-            ));
-            match self.flow.stage {
-                Stage::Local => keys.push(Hint::own("p", "paste link")),
-                Stage::Tailscale => keys.push(Hint::own("r", "check again")),
-                _ => {}
+            keys.push(Hint::own("enter", if self.cursor == Some(Row::Review) { "confirm" } else { "choose" }));
+            if self.flow.accepts_link() {
+                keys.push(Hint::own("p", "paste link"));
+            }
+            if matches!(self.flow.stage, Stage::Tailscale) {
+                keys.push(Hint::own("r", "check again"));
             }
         }
         keys.extend(MOVE_KEYS.iter().cloned());
@@ -339,7 +388,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 lines.drawn.push(Line::Gap);
                 lines.action(Row::Tailscale, "Tailscale (recommended)");
                 lines.said("Find your other machines automatically, even on different networks.", 4);
-                if matches!(self.tailnet, Some(Err(_))) {
+                if matches!(self.flow.tailnet, Some(Err(_))) {
                     lines.said_in("Set up Tailscale on this machine to continue with Tailscale.", 4, Tone::Warning);
                 }
                 lines.action(Row::LocalNetwork, "Local network");
@@ -363,7 +412,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 lines.text(other.into());
                 lines.said("1. Open Lithium and press Alt+K.", 0);
                 lines.said("2. Choose Create pairing link.", 0);
-                lines.said("3. Choose Local network and enable access if asked.", 0);
+                lines.said("3. If asked, choose Local network and enable access.", 0);
                 lines.said("4. Copy the pairing link. It expires in five minutes.", 0);
                 lines.drawn.push(Line::Gap);
                 lines.text("On this machine".into());
@@ -371,7 +420,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 lines.said("Paste anywhere on this page to review the invitation.", 4);
                 lines.action(Row::Manual, "Enter an address and code");
             }
-            Stage::LinkNetwork => {
+            Stage::LinkNetwork(_) => {
                 lines.text("Create pairing link".into());
                 lines.action(Row::NetworkLink, "Local network");
                 lines.said("Enable local network access to share a link on this network.", 4);
@@ -401,7 +450,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             Stage::Review(plan) => {
                 let name = fit.one_line(&plan.preview.name);
-                let connection = if plan.code.is_some() { "Pairing link" } else { "Tailscale" };
+                let connection = if plan.preview.over_tailscale { "Tailscale" } else { "Local network" };
                 lines.text("Review your group".into());
                 lines.said(&format!("{connection} · {name} · {}", plan.preview.address), 0);
                 if let Some(other) = &plan.preview.group {
@@ -409,6 +458,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 } else {
                     let hub = match plan.goal {
                         PairingGoal::FormHere => local_label(fit, group),
+                        PairingGoal::Add if group.hub.is_empty() => local_label(fit, group),
                         PairingGoal::Add => fit.one_line(&group.hub),
                         _ => name.clone(),
                     };
@@ -418,9 +468,16 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 lines.said(&format!("This machine · {}", kind_title(plan.kind)), 0);
                 if let Some(change) = self.listener_change(plan) {
                     lines.said_in(change, 0, Tone::Warning);
+                } else if plan.kind == MachineKind::Controller
+                    && self.reachable.as_ref().is_some_and(|here| here.by.is_none())
+                {
+                    lines.said("This controller will initiate connections to the group.", 0);
                 }
                 lines.drawn.push(Line::Gap);
                 lines.action(Row::Review, review_action(plan.goal));
+                if self.flow.may_name {
+                    lines.action(Row::PeerName, "Name the other machine");
+                }
             }
         }
     }
@@ -429,14 +486,16 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let joining = self.flow.intent == Intent::Join;
         let fit = lines.fit;
         lines.text(if joining { "Groups on Tailscale" } else { "Machines on Tailscale" }.into());
-        match &self.tailnet {
+        match &self.flow.tailnet {
             None => lines.said("Checking Tailscale on this machine…", 0),
             Some(Err(reason)) => {
                 lines.said_in(&shown_reason(fit, reason), 0, Tone::Warning);
                 lines.said("Set up Tailscale on this machine to continue with Tailscale.", 0);
                 lines.said("Download it at tailscale.com/download, open it and sign in with the same account as your other machine.", 0);
             }
-            Some(Ok(())) if self.busy() => lines.said("Looking for Lithium on your Tailscale devices…", 0),
+            Some(Ok(())) if matches!(self.waiting, Some((_, Asked::Discover))) => {
+                lines.said("Looking for Lithium on your Tailscale devices…", 0);
+            }
             Some(Ok(())) if self.flow.matches().next().is_none() => {
                 let empty = match (joining, self.flow.found.is_empty()) {
                     (true, true) => "No groups found.",
@@ -471,15 +530,26 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
         }
         lines.drawn.push(Line::Gap);
+        if let Some((row, intent)) = self.flow.switch_intent() {
+            lines.action(row, intent.title());
+        }
         lines.action(Row::CheckAgain, "Check again");
+        if self.flow.ready() {
+            lines.action(Row::ByCode, "Paste a pairing link");
+            lines.action(Row::Manual, "Enter an address and code");
+        }
         lines.action(Row::LocalNetwork, "Use local network");
     }
 
     fn listener_change(&self, plan: &PairingPlan) -> Option<&'static str> {
         if plan.lan {
             Some("This will enable local network access on this machine. Lithium will keep listening after restart.")
-        } else if needs_listener(plan) && plan.code.is_none() && self.reachable.as_ref()?.by.is_none() {
-            Some("Lithium will listen on Tailscale. Devices signed in as you can pair without a code.")
+        } else if needs_listener(plan) && plan.preview.over_tailscale && self.reachable.as_ref()?.by.is_none() {
+            Some(if plan.code.is_some() {
+                "Lithium will listen on Tailscale. Pairing will require a code."
+            } else {
+                "Lithium will listen on Tailscale. Devices signed in as you can pair without a code."
+            })
         } else {
             None
         }
