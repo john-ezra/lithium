@@ -51,9 +51,10 @@ esac
 
 /// A local release with an independently versioned daemon and two interfaces.
 #[cfg(target_os = "linux")]
-fn publish(release: &Path, tag: &str, patch: u32) {
+fn publish(release: &Path, tag: &str, patch: u32) -> std::path::PathBuf {
     let platform = if cfg!(target_arch = "aarch64") { "linux-arm64" } else { "linux-x64" };
     let made = release.join(tag);
+    let download = made.join("desktop");
     let mut index = format!("stable {tag}\n");
     for (name, minor) in [("lithiumd", 30), ("lithium", 31), ("lithium-gui", 1)] {
         let version = format!("0.{minor}.{patch}");
@@ -79,8 +80,16 @@ fn publish(release: &Path, tag: &str, patch: u32) {
         let sum = Command::new("sha256sum").arg(&archive).output().unwrap();
         let sum = String::from_utf8(sum.stdout).unwrap();
         index.push_str(&format!("{info} {platform} {} {patch}\n", &sum[..64]));
+        // The desktop download adds the app to the unpacked daemon package.
+        if name == "lithiumd" {
+            fs::rename(root, &download).unwrap();
+        } else if name == "lithium-gui" {
+            fs::copy(root.join("bin/lithium-gui"), download.join("bin/Install Lithium")).unwrap();
+        }
     }
-    fs::write(made.join("components"), index).unwrap();
+    fs::write(made.join("components"), &index).unwrap();
+    fs::write(download.join("components"), index).unwrap();
+    download
 }
 
 #[cfg(target_os = "linux")]
@@ -90,15 +99,19 @@ fn an_update_preserves_the_installed_interfaces() {
     let release = folder.path().join("release");
     let first = "stable-2026-12-21.1";
     let next = "stable-2026-12-21.2";
-    publish(&release, first, 1);
+    let download = publish(&release, first, 1);
     publish(&release, next, 2);
     for mode in ["app", "install", "headless", "both"] {
         let home = folder.path().join(mode);
         let current = home.join("versions/current");
         let run = |script: &Path, tag, action, expected: &str| {
-            let output = Command::new("sh")
-                .arg(script)
-                .arg(action)
+            let mut command = Command::new("sh");
+            if action == "app" {
+                command.current_dir(&download).args(["./install.sh", "desktop-install", "--no-service"]);
+            } else {
+                command.arg(script).arg(action);
+            }
+            let output = command
                 .env_clear()
                 .env("PATH", lithium_testing::path_with(folder.path()))
                 .env("HOME", &home)

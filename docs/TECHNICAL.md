@@ -17,9 +17,9 @@ The [privacy policy](../PRIVACY.md) explains what Lithium saves, what deletion r
 
 ## Installing
 
-The [installer](../README.md#installing) runs on Linux (x86-64 and ARM64) and macOS (Apple silicon). No compiler, JavaScript runtime or package manager is required. The [Windows build](#windows) is experimental and separate.
+The [terminal installer](../README.md#installing) runs on Linux (x86-64 and ARM64) and macOS (Apple silicon). The [desktop download](#the-desktop-download) runs on Linux with glibc 2.35 or newer. Neither needs a compiler, JavaScript runtime or package manager. The [Windows build](#windows) is experimental and separate.
 
-Each dated release provides separate downloads for the daemon (`lithiumd`), the terminal interface (`lithium`) and the [experimental Linux desktop app](#the-desktop-app) (`lithium-gui`, glibc 2.35 or newer).
+The daemon (`lithiumd`), terminal interface (`lithium`) and [experimental desktop app](#the-desktop-app) (`lithium-gui`) each have their own version. Both installers use the same packages, so a machine with both apps has one daemon and one set of updates.
 
 Open the desktop app or run `lithium` in a terminal. Both apps connect to the same local daemon. If it is absent, the first app to open starts it in the background, even when you open a thread on another machine. On Linux and macOS, an enabled [login service](#running-as-a-service) starts with its saved settings. Otherwise the app starts the `lithiumd` beside it. Closing the apps leaves your work running. Opening an app leaves your startup preference unchanged.
 
@@ -73,11 +73,23 @@ Under **Launch options** you can name a preset and give Claude or Codex launch a
 
 Set any environment variables your provider needs outside Lithium. To resume a session, sign in through the provider’s CLI and use the same configuration directory. You can still read the conversation in Lithium if the provider cannot resume it.
 
+### The desktop download
+
+Download the [Stable Linux installer](../README.md#linux-desktop-app-experimental) for your processor, or use the desktop link on a [dated Dev release](https://github.com/john-ezra/lithium/releases). Extract the whole archive in your file manager and open **Install Lithium** in the extracted folder. Keep the hidden `.install` folder beside it until setup finishes.
+
+![The Dev desktop download offers to start the server at login and installs the desktop app](INSTALL-DESKTOP.png)
+
+On a new machine, choose whether the server starts at login and click **Install and open**. The download includes both programs, so a fresh install works offline. Setup adds Lithium to the app launcher and leaves your shell's startup files alone. You can delete the extracted folder afterwards. Open the installer again to restore a missing launcher entry.
+
+If Lithium is already installed, use a download for the channel in **Settings > Updates**. Setup keeps your running server and startup preference. If [mise holds Lithium](#packages-held-by-mise), it downloads the app from the same release, which requires a connection. For an [older combined package](#from-the-older-combined-package), complete the one-time migration in the terminal first.
+
 ### The install script
 
-Run the [install command](../README.md#installing) in a terminal. It reads keys from the terminal even when you pipe the script to `sh`. If the installer offers a channel, move with the arrow keys, select Stable (the default) or Dev with Space and press Enter to continue. Selecting one channel clears the other. A dated release command already selects its channel.
+Run the [terminal command](../README.md#terminal-on-linux-and-macos) to install the terminal interface and daemon. The script reads keys from your terminal even when piped to `sh`. A fresh installation defaults to Stable. The command from a dated Dev release selects that release.
 
-Use the arrow keys to move between options and Space to toggle the highlighted choice. Leave both apps off to install just the background server. Enter shows the server and the apps that will be installed. Press Escape to go back and change your choices, or Enter to install. Press Q to cancel at any step.
+![The terminal installer showing startup at login and the file that would change to put Lithium on PATH](INSTALL-TERMINAL.png)
+
+Review the settings on one screen. Move with the arrow keys and press Space to turn a choice on or off. Enter installs. Escape or Q cancels. If the server starts at login, it starts now too, without opening a window. Otherwise, opening either app starts it.
 
 For unattended installs, end the command with `| sh -s --` followed by the options. For example, `| sh -s -- --dev --headless --no-service` installs only the Dev daemon and leaves startup off.
 
@@ -85,16 +97,15 @@ For unattended installs, end the command with `| sh -s --` followed by the optio
 | --- | --- |
 | `--stable` or `--dev` | Choose a release channel. A fresh installation defaults to Stable. Use Settings to change an existing machine's channel. Where [mise holds the packages](#changing-channel), these options change it too. |
 | `--headless` | Install just the daemon on a new machine. |
-| `--tui` | Include the terminal interface. This is the default on a new machine. |
-| `--desktop` | Include the experimental Linux desktop app and add it to the desktop launcher. Combine with `--tui` for both interfaces. |
+| `--tui` | Add the terminal interface. This is the default for a regular install. |
 | `--service` or `--no-service` | Start the background server now and at login (recommended and selected by default) or leave automatic startup off. Neither interface opens. |
 | `--path` or `--no-path` | Add the command directory to your `PATH` by appending one line to your shell's startup file, or leave that file alone. Without either, an unattended install leaves it alone. Neither has any effect where mise holds the programs. See [the command directory and `PATH`](#the-command-directory-and-path). |
 | `--mise` or `--no-mise` | Have [mise hold the programs](#packages-held-by-mise), or the installer's own folders. With neither, a machine keeps the owner it has and a new machine gets the installer's own folders. Naming the owner a machine does not have [moves the installation](#moving-between-owners). |
 | `--migrate` | Agree, where there is no terminal to ask at, to [a move between owners](#moving-between-owners) or to the one-time move of [an older combined installation](#from-the-older-combined-package). |
 
-With no terminal or with arguments the script uses the defaults for any choices you leave out. On a return visit the installer uses your current channel, marks existing apps as **already installed** and leaves missing interfaces unchecked. Choose the one you want to add. The installer keeps your startup preference and reuses your running daemon. While the command directory is missing from your `PATH` the menu offers to add it, and Enter goes on to the review page even with no interface to add, so running the install command again is enough on a machine installed earlier. Otherwise, if you press Enter with nothing to add, the menu stays open so you can choose an interface. If everything is installed, the installer says so and exits. If it cannot run the new interface, update the installed components together first. On a daemon-only installation with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
+With arguments or without a terminal, the script uses the defaults for omitted options. Run the command again to add the terminal interface to a desktop or daemon-only machine, or to add the command directory to your `PATH`. To add the desktop app, use the [desktop download](#the-desktop-download). Both installers keep existing apps, your startup preference and the running daemon. If an app needs a newer daemon, update the installed packages together first. On a daemon-only machine with startup off, run `lithiumd` in the foreground or enable the [login service](#running-as-a-service).
 
-The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`. The interactive menu also uses `stty` and `dd`. The installer checks each download against the SHA-256 in the release's `components` file. It stages the whole selection and compares each program's `--package-info` with the release before switching one link. A failed download or incompatible selection leaves the previous installation in use.
+The script uses `sh`, `awk`, `curl`, `tar`, `gzip`, and `sha256sum` or `shasum`. The confirmation screen also uses `stty` and `dd`. The installer checks each download against the SHA-256 in the release's `components` file. It stages the whole selection and compares each program's `--package-info` with the release before switching one link. A failed download or incompatible selection leaves the previous installation in use.
 
 ```
 ~/.lithium/versions/
@@ -121,7 +132,7 @@ The installer leaves existing unrelated commands alone. Set overrides on the `sh
 
 ### The command directory and `PATH`
 
-A terminal finds `lithium` only when the command directory is on your `PATH`, and no installer can change the `PATH` of the terminal it runs in. When the directory is missing, the menu offers **Add ~/.local/bin to your PATH (recommended)**, selected by default. `--path` asks for the same in an unattended install.
+A terminal finds `lithium` only when the command directory is on your `PATH`, and no installer can change the `PATH` of the terminal it runs in. When the directory is missing, the terminal installer offers **Add ~/.local/bin to your PATH**, selected by default. `--path` asks for the same in an unattended install.
 
 The installer then appends one line to the startup file of the shell your account logs in with, under the comment `# Added by the Lithium installer`:
 
@@ -139,7 +150,7 @@ Uninstalling Lithium leaves the line in place. `~/.local/bin` is a folder other 
 
 ### Packages held by mise
 
-[mise](https://mise.jdx.dev) can hold Lithium's programs in place of the installer's own folders. Add `--mise` to the install command, as in `| sh -s -- --mise --dev`, or select **Install with mise** in the menu, which offers it on a new machine where `mise` is on your `PATH` and leaves it off unless you choose it. The review page says which of the two will hold the programs. The installer never installs mise: with `--mise` and no `mise` on `PATH` it stops and changes nothing.
+[mise](https://mise.jdx.dev) can hold Lithium's programs in place of the installer's own folders. Add `--mise` to the terminal command, as in `| sh -s -- --mise --dev`. To start with just the daemon and desktop app under mise, run the command with `--mise --headless`, then open the [desktop download](#the-desktop-download). The installer leaves mise itself to you. If `--mise` cannot find it on `PATH`, installation stops before anything changes.
 
 Each package is a mise tool of its own, named for its program. All three come from the same repository, and each takes its own archive from a release. This is everything the installer writes, into your own global configuration, normally `~/.config/mise/config.toml`:
 
@@ -179,7 +190,7 @@ Stable has `version_prefix = "stable-"` and `prerelease = false`. Only the tools
 
 The installer then has mise install each selected package from the release it resolved, the channel's newest or the one `LITHIUM_RELEASE_TAG` names, with `mise install <tool>@<date>`, the daemon last. The declaration says `latest`, so the next update moves forward from there. It confirms that each tool's program is the package the release lists, then adds the launcher entry and the login service as for its own folders, each naming the program through its tool's `latest` link so that both follow updates. If any step of a first install fails, the installer has mise remove what it declared and installed, so no half-declared tool stays behind. mise puts the commands on your `PATH` through its shims or its shell activation, and the installer says so where it finds neither.
 
-Run the install command again to add an interface. With no owner option the installer keeps the owner a machine has, and where both hold an installation it works on its own folders. Naming the other owner [moves the installation](#moving-between-owners).
+Use the terminal command to add the terminal interface and the desktop download to add the desktop app. Both installers keep the current owner. If both owners hold an installation, the installers use their own folders by default. Naming the other owner [moves the installation](#moving-between-owners).
 
 mise knows each release by its date, the tag without the channel, and unpacks each package it installs into a folder of that name:
 
@@ -196,7 +207,7 @@ Lithium records nothing about who installed it. A program that finds itself insi
 
 #### Setting up another machine from the configuration
 
-The lines above are all mise needs. On a machine that has them in its mise configuration, `mise install` installs every declared tool at its channel's newest release. Then run `lithiumd service install` for the login service and, with the desktop app, `lithium-gui launcher install` for its launcher entry. Running the install command with `--mise` does all three in one step: it writes the same lines, installs, and adds the service and the launcher entry.
+The lines above are all mise needs. On a machine that has them in its mise configuration, `mise install` installs every declared tool at its channel's newest release. Then run `lithiumd service install` for the login service and, with the desktop app, `lithium-gui launcher install` for its launcher entry.
 
 #### What Lithium asks of mise
 
@@ -223,7 +234,7 @@ A machine follows what its configuration declares, whoever changed it, so a mise
 
 ### Moving between owners
 
-Either the installer's own folders or mise hold an installation. Run the install command with `--mise` on a machine the installer's folders hold, or with `--no-mise` on a machine mise holds, and the installer moves it to the owner you named. In the menu, **Install with mise** is checked where mise holds the programs. Change it, and the review page says that the programs move and what the move ends.
+Either the installer's own folders or mise hold an installation. Run the install command with `--mise` on a machine the installer's folders hold, or with `--no-mise` on a machine mise holds, and the installer moves it to the owner you named.
 
 A move keeps the programs you have on the channel the machine follows, and takes none of them back to an older version. Your conversations, projects, settings and pairings are not touched. The steps come in this order:
 
@@ -243,7 +254,7 @@ A copy from before `lithiumd uninstall --keep-service` cannot hand itself over. 
 
 Releases before the dated ones put every program in one package, installed by the old script or as one mise tool, `github:john-ezra/lithium`. Use the install command in the [dated release](https://github.com/john-ezra/lithium/releases) for your channel. Such a copy cannot say what its ending would end and cannot be asked to stop, so the installer moves it once to separate packages and does not stop its daemon. Conversations, worktrees, linked machines and preferences need no migration: keep the same user account and `LITHIUM_HOME`.
 
-Finish active turns and terminal work first, and close the interfaces. In the menu the installer recognizes the old installation when you add an interface, and asks before it moves anything. Without the menu, add `--migrate` to the command with the interfaces to keep, such as `sh -s -- --migrate --dev --tui`. The installer finds the mise tool by the `lithiumd` on your `PATH`.
+Finish active turns and terminal work first, and close the interfaces. The terminal installer recognizes the old installation and asks before moving anything. Without a terminal, add `--migrate` to the command, as in `sh -s -- --migrate --dev --tui`. The installer checks the path to `lithiumd`, the login service and, if the old tool's folder exists, the program mise selects.
 
 - **From the old script's installation.** The installer puts the separate packages in the same folders and keeps the interfaces and the login service you have. The running daemon keeps its version: run `lithiumd service restart` when ready, or quit the old daemon when it is idle and open an interface. To have mise hold the programs, run the command again with `--mise` afterwards, as `--mise` on a combined installation stops and says so.
 - **From the mise tool, staying with mise.** This is what happens with no owner option. The installer declares and installs the separate tools, then takes the combined tool's line out of mise's global configuration with `mise unuse`, so that its commands do not compete with the new ones. It leaves that tool's files, which a daemon may still be running from. A login service that starts the combined tool is taken over with `lithiumd service install --keep-settings`, which restarts the daemon where the service starts at login. Where the service's file cannot be read back, the installer says so and gives the command that writes it anew. It ends by saying how many versions are left, how much space they take and the command that removes them, `mise uninstall --all github:john-ezra/lithium`.
@@ -1150,7 +1161,7 @@ It fetches OpenTUI's native library as `bin/fetch-opentui` does, checks the app'
 
 On Linux its last step watches the app as `bin/check` watches the terminal interface. It builds the daemon and the watcher into `target/check-gui`, starts a daemon of its own, and takes the app through a conversation with the test agent: it opens the app with `--agent test`, starts a thread, sends a message, shows the reply, opens the changes and a terminal, Settings and the usage dialog, and quits. Before typing, the check finishes a turn on a thread of its own over the daemon's socket and presses the key that jumps to that thread until the daemon hears the app mark it seen, which shows the window has the keyboard. The app is shown on a desktop of the check's own, in a runtime directory of its own: a Wayland compositor whose only screen is a virtual one, and a session bus and a system bus that run no services, on which every message the app sends is heard. The compositor is `sway` without a screen where it is installed, and otherwise Hyprland nested in the Wayland session the check runs in, which shows no window there. Keys are typed with `wtype`, and the buses are run with `dbus-daemon` and heard with `dbus-monitor`. The step fails on anything the terminal interface may not reach, apart from the compositor's socket and the two buses; in the home directory, the places where fontconfig, the Vulkan loader, Mesa and xkbcommon look for the user's fonts, drivers, shaders and compose keys; and on the buses, anything but the bus itself, the desktop portal's settings, whether a screen reader listens, and the power profile. Where no compositor, `wtype` or bus can be found, it passes and its last line says that what the app reaches was not observed.
 
-With the newer Cargo on `PATH`, `bin/package-gui 0.4.2` builds the experimental Linux desktop archive and checksum. Its folder, `lithium-gui-<version>-<platform>`, contains these files.
+With the newer Cargo on `PATH`, `bin/package-gui 0.4.2` builds the individual Linux desktop app archive and checksum. Its folder, `lithium-gui-<version>-<platform>`, contains these files.
 
 
 - `bin/lithium-gui`, the desktop app.
@@ -1158,6 +1169,8 @@ With the newer Cargo on `PATH`, `bin/package-gui 0.4.2` builds the experimental 
 - `lib/lithium-gui/LICENSE.md`, Lithium's license, and `lib/lithium-gui/licenses/Rust`, the notices for what the app's lockfile compiled, which say where the source of each crate under the MPL is.
 
 Unpacked into an empty folder, the app runs from there, with no setting. An app unpacked on its own can use a running daemon. To start one automatically, install the app alongside `lithiumd`. `bin/check-gui` checks that every crate the app compiles has its notice, as `bin/check` does for the rest.
+
+For each Linux release, `bin/release-files check` combines the verified daemon and desktop app with their notices, installer and inventory in `lithium-desktop-<platform>.tar.gz`. The visible **Install Lithium** link opens the desktop binary in setup mode. It runs the included installer against the extracted files and opens the installed app. The download has a checksum of its own. Updates still use the individual archives.
 
 `lithium-gui launcher install` lists the app in the desktop's app launcher, with `lithium-gui.desktop` in `$XDG_DATA_HOME/applications`, or `~/.local/share/applications`. Its entry starts the app by the path the command was run by, links kept, as `lithiumd service install` names the daemon to the service, so run it through the link an install keeps, not a version's folder. The entry has no icon, as the app has none yet. `lithium-gui launcher uninstall` removes the entry where it starts this app, and leaves one that starts another.
 
@@ -1244,9 +1257,9 @@ When adding a feature or breaking change, advance the affected packages’ entri
 
 The `components` download starts with the channel and tag. Each following line gives one package’s command, version, thread protocol, machines protocol, platform, SHA-256 and the count of commits through its last common ancestor with `dev`. This last number distinguishes a Stable promotion that includes a Dev change from a hotfix that leaves it out. The first four fields come from running the packaged program with `--package-info`.
 
-Three read-only runners build changed packages and fetch unchanged archives and their checksums byte for byte from the preceding release. Each runner checks the files, runs each program and tries the installer in a fresh home. It runs `lithium update` against that same collection and checks which channel the installed daemon reports. Changes to the packaging workflow also exercise these steps on pull requests with different test versions for the three programs. A pull request never signs with a Developer ID or publishes.
+Three read-only runners build changed packages and fetch unchanged archives and their checksums byte for byte from the preceding release. Each runner checks the files, runs each program and tries the installer in a fresh home. On Linux it also assembles and extracts the desktop download, checks the launcher, removes the extracted copy and adds the terminal app. Each runner runs `lithium update` against that same collection and checks which channel the installed daemon reports. Changes to the packaging workflow also exercise these steps on pull requests with different test versions for the three programs. A pull request never signs with a Developer ID or publishes.
 
-A fresh macOS runner signs and notarizes only changed Mac packages using code from `main`. It never runs the candidate programs. [bin/release-files](../bin/release-files) checks compatibility across the collection. A publishing runner creates a draft only after those checks pass, then compares the names and digests GitHub reports against all eight archives, eight checksums and the inventory before making it public. The notes identify changed packages and mark the Linux desktop app experimental. The previous release remains available if a check fails. Rerun the entire failed workflow to retry. A new Dev run selects its commit again.
+A fresh macOS runner signs and notarizes only changed Mac packages using code from `main`. It never runs the candidate programs. [bin/release-files](../bin/release-files) checks compatibility across the collection. A publishing runner creates a draft only after those checks pass, then compares the names and digests GitHub reports against the eight package archives, two desktop downloads, their ten checksums and the inventory before making it public. The notes identify changed packages and mark the Linux desktop app experimental. The previous release remains available if a check fails. Rerun the entire failed workflow to retry. A new Dev run selects its commit again.
 
 #### Setting up automatic releases
 
@@ -1270,9 +1283,9 @@ To publish a Stable release manually, turn off `AUTOMATIC_RELEASES` before mergi
 1. Start with a clean checkout of the checked merge commit and run `git fetch origin --tags`. Set `stable=$(gh release view --json tagName --jq .tagName)`. For a dated tag, download its inventory with `gh release download "$stable" --pattern components --dir "$stable"`. The first collection uses the last `v0.x.y` tag directly.
 2. Run `PLAN=$(bin/next-version stable HEAD "$stable")` with a Cargo new enough for the desktop workspace. Stop on an error or empty output. Pass this same JSON to each machine as the environment variable `PLAN`. Set `tag=$(jq -r .tag <<< "$PLAN")` and create `files/$tag` in each checkout.
 3. Use the same commit on Linux x64, Linux arm64 and Apple silicon. For each entry in `.packages` supporting that platform, fetch the archive and its `.sha256` from the previous collection if the entry has `rows`. Otherwise run `bin/package <name> <version>` for the daemon or TUI, or `bin/package-gui <version>` for the Linux desktop app with [the app’s Cargo](#the-desktop-app). Put each pair of files in `files/$tag`.
-4. Verify the collection on each machine with `bin/release-files check files <platform>`. This runs every program and installs them together in a temporary home. Gather each resulting `files/$tag` folder, including its `components` file, under its platform name in one place, giving `files/linux-x64`, `files/linux-arm64` and `files/macos-arm64`.
+4. Verify the collection on each machine with `bin/release-files check files <platform>`. This runs every program and installs them in a temporary home. On Linux it also builds and tests the desktop download. Gather each resulting `files/$tag` folder, including its `components` file, under its platform name in one place, giving `files/linux-x64`, `files/linux-arm64` and `files/macos-arm64`.
 5. On the Mac, unpack each newly built archive into a separate empty directory. Set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE`, then run `bin/archive <unpacked-package-folder> files/signed` for each. Verify the signatures with `codesign --verify` on the daemon’s `lib/Lithium.app`, the TUI’s `bin/lithium` and its `lib/opentui/libopentui.dylib` as applicable. Include `files/signed` beside the three platform folders. Leave unchanged signed archives as they were.
 6. In the checkout holding those folders, run `bin/release-files assemble files > files/notes`. Check the notes and the resulting `files/$tag` folder. Stop on any failure. Confirm that `$stable` is still the latest published Stable tag.
 7. Create a draft with `gh release create "$tag" --draft --target "$(git rev-parse HEAD)" --title "Lithium $tag" --notes-file files/notes "files/$tag/"*`. Read its numeric ID with `id=$(gh api 'repos/{owner}/{repo}/releases' | jq -er --arg tag "$tag" '.[] | select(.draft and .tag_name == $tag) | .id')`. Run `gh api "repos/{owner}/{repo}/releases/$id" | bin/release-files verify-draft files`. Only after it succeeds, publish with `gh release edit "$tag" --draft=false --latest`.
 
-The README's install line downloads `install.sh` from `main`, so a change to it reaches new installs when it merges.
+The README's install command fetches `install.sh` from `main`. The desktop links point to the two installers in the latest Stable release. Dev release notes link to that release's own downloads.

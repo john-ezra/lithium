@@ -2,7 +2,9 @@
 // The native runners may run the programs under test. The signer and publisher must never do so.
 const { execFileSync } = require("node:child_process");
 const { hash } = require("node:crypto");
-const { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} = require("node:fs");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { pathToFileURL } = require("node:url");
@@ -15,6 +17,8 @@ const digest = file => hash("sha256", readFileSync(file));
 const archive = (item, p) => `${item.name}-${item.version}-${p}.tar.gz`;
 const forPlatform = p => packages.filter(item => item.platforms.includes(p));
 const platforms = new Set(packages.flatMap(item => item.platforms));
+const desktop = packages.find(item => item.name === "lithium-gui");
+const download = p => `lithium-desktop-${p}.tar.gz`;
 
 function checksum(dir, file) {
   const sha = digest(join(dir, file));
@@ -35,6 +39,27 @@ function manifest(rows) {
   const protocols = new Set(rows.map(r => r.split(" ").slice(2, 4).join(" ")));
   if (protocols.size !== 1) throw Error(`Incompatible packages:\n${rows.join("\n")}`);
   return [header, ...rows].join("\n") + "\n";
+}
+
+// Reuse the two tested programs and their notices. The desktop app draws its own installer, with the same
+// relative path to the shared library it will have once installed. No second copy of either program ships.
+function desktopDownload(dir, home) {
+  const unpacked = item => join(home, archive(item, platform).slice(0, -7));
+  const file = download(platform);
+  const root = join(home, file.slice(0, -7));
+  const data = join(root, ".install");
+  const gui = unpacked(desktop);
+  mkdirSync(root);
+  renameSync(unpacked(packages.find(item => item.name === "lithiumd")), data);
+  renameSync(join(gui, "lib"), join(data, "lib"));
+  renameSync(join(gui, "bin", desktop.name), join(data, "bin", "Install Lithium"));
+  symlinkSync(".install/bin/Install Lithium", join(root, "Install Lithium"));
+  copyFileSync(join(dir, "components"), join(data, "components"));
+  execFileSync("bin/archive", [root, dir], { stdio: "inherit" });
+  const extracted = join(home, "Desktop download");
+  mkdirSync(extracted);
+  execFileSync("tar", ["-xzf", join(dir, file), "-C", extracted]);
+  return join(extracted, file.slice(0, -7));
 }
 
 // Use the same published files and installer as a new user, including a carried-forward daemon.
@@ -59,9 +84,20 @@ function check(home) {
     return checkRow(item, platform, info(program), sha);
   });
   writeFileSync(join(dir, "components"), manifest(rows));
-  const options = [`--${channel}`, "--no-service", "--tui"];
-  if (platform.startsWith("linux-")) options.push("--desktop");
-  execFileSync("sh", ["install.sh", ...options], { env, stdio: "inherit" });
+  if (desktop.platforms.includes(platform)) {
+    const root = desktopDownload(dir, home);
+    const setup = { cwd: join(root, ".install"), env, encoding: "utf8" };
+    if (!info(join(root, "Install Lithium")).startsWith(`${desktop.name} ${desktop.version} `)) {
+      throw Error("Wrong desktop installer");
+    }
+    execFileSync("sh", ["./install.sh", "desktop-install", "--no-service"], setup);
+    if (existsSync(join(home, "bin", "lithium")) ||
+        !existsSync(join(env.XDG_DATA_HOME, "applications", "lithium-gui.desktop"))) {
+      throw Error("Desktop installation should add the launcher and leave out the terminal interface");
+    }
+    rmSync(root, { recursive: true });
+  }
+  execFileSync("sh", ["install.sh", `--${channel}`, "--no-service"], { env, stdio: "inherit" });
   // An installation can run every program and still have no working path to its next update.
   const installed = { cwd: home, env, encoding: "utf8", timeout: 60_000 };
   execFileSync(join(home, "bin", "lithium"), ["update"], installed);
@@ -98,15 +134,24 @@ function assemble() {
       rows.push(signed ? checkRow(item, p, info, checksum(source, file)) : row);
       for (const part of [file, file + ".sha256"]) copyFileSync(join(source, part), join(out, part));
     }
+    if (desktop.platforms.includes(p)) {
+      const file = download(p);
+      checksum(dir, file);
+      for (const part of [file, file + ".sha256"]) copyFileSync(join(dir, part), join(out, part));
+    }
   }
   writeFileSync(join(out, "components"), manifest(rows));
   if (channel === "dev") {
-    console.log("Install this Dev build on Linux or Apple silicon. Run the command in a terminal to choose your apps.\n");
+    console.log("Install the Dev terminal interface and background server on Linux or Apple silicon.\n");
     console.log("```sh");
     console.log(`curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/${tag}/install.sh | LITHIUM_RELEASE_TAG=${tag} sh`);
     console.log("```\n");
     console.log(`Still on the older combined package, from its installer or as one mise tool? [Read the one-time migration steps](https://github.com/john-ezra/lithium/blob/${tag}/docs/TECHNICAL.md#from-the-older-combined-package) before updating.\n`);
   }
+  const links = desktop.platforms.map(p =>
+    `[${p.split("-")[1]}](https://github.com/john-ezra/lithium/releases/download/${tag}/${download(p)})`);
+  console.log(`**Linux desktop (experimental)** · ${links.join(" · ")}\n`);
+  console.log("Extract the download and open **Install Lithium**. It includes the background server and reuses an existing installation.\n");
   console.log("| Package | Version | In this collection |\n| --- | --- | --- |");
   const labels = { lithiumd: "Daemon", lithium: "Terminal interface", "lithium-gui": "Linux desktop app (experimental)" };
   for (const item of packages) {
@@ -125,6 +170,10 @@ function verifyDraft() {
       const file = archive(item, p);
       expected.add(file).add(file + ".sha256");
     }
+  }
+  for (const p of desktop.platforms) {
+    const file = download(p);
+    expected.add(file).add(file + ".sha256");
   }
   for (const { name, state, digest: uploaded } of draft.assets) {
     if (!expected.delete(name) || state !== "uploaded" || uploaded !== `sha256:${digest(join(folder, tag, name))}`) {
