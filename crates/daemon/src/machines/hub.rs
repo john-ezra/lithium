@@ -7,7 +7,7 @@ use super::projects::Definitions;
 use super::roster::{MemberName, Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, files, lock, named, said};
 use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
-use lithium_protocol::machines::{HubAction, MachineKind, MachinesAnswer};
+use lithium_protocol::machines::{GroupPreview, HubAction, MachineKind, MachinesAnswer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -33,12 +33,22 @@ fn unselected(distribution: &SkillDistribution) -> bool {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct Candidate {
+    pub key: PublicKey,
+    pub name: String,
+    pub address: Option<SocketAddr>,
+    pub device: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) enum Change {
     Distribute(Box<DistributionChange>),
     Environment(Box<super::projects::environment::Change>),
     Project { owner: PublicKey, project: lithium_protocol::ProjectId, change: lithium_protocol::request::ProjectChange },
     Preferences { target: PublicKey, action: lithium_protocol::preferences::PreferenceAction },
-    Admit { key: PublicKey, name: String, address: Option<SocketAddr>, device: Option<String> },
+    Admit(Candidate),
+    // A hub predating review must refuse the request instead of ignoring a condition on Admit.
+    Approve { candidate: Candidate, expected: GroupPreview },
     Remove { key: PublicKey },
 }
 
@@ -110,7 +120,12 @@ impl Roster {
         Ok(())
     }
 
-    fn accept_change(&mut self, own: PublicKey, caller: PublicKey, change: Change) -> Result<(), String> {
+    pub(super) fn accept_change(&mut self, own: PublicKey, caller: PublicKey, change: Change) -> Result<(), String> {
+        if let Change::Approve { expected, .. } = &change
+            && self.group_preview().as_ref() != Some(expected)
+        {
+            return Err(super::review::CHANGED.into());
+        }
         if let Change::Preferences { target, .. } = &change
             && *target != own
             && !self.is_member(target)
@@ -131,7 +146,8 @@ impl Roster {
                 authority.preferences.publish(target, action, |key| key == own || members.contains(&key))?
             }
             Change::Project { owner, project, change } => authority.projects.edit(owner, project, change)?,
-            Change::Admit { key, name, address, device } => {
+            Change::Admit(candidate) | Change::Approve { candidate, .. } => {
+                let Candidate { key, name, address, device } = candidate;
                 named(&name)?;
                 if key == own {
                     return Err("The hub is already in this group.".into());
@@ -175,7 +191,7 @@ impl Machines {
     }
 
     pub(super) fn require_listener(&self) -> Result<(), String> {
-        if lock(&self.listening).is_empty() {
+        if self.discovery_only() || lock(&self.listening).is_empty() {
             return Err("Enable listening on this machine before making it the hub.".into());
         }
         Ok(())
@@ -240,7 +256,7 @@ impl Machines {
                 "Recovered the last confirmed settings into a new group. Have each returning machine join with a new code.".into()
             }
             HubAction::Rejoin { name, address, alternates, code } => {
-                self.pair_code(name, address, alternates, &code, true).await?;
+                self.pair_code(name, address, alternates, &code, super::CodeUse::Replace).await?;
                 "Joined the replacement group. Local files and threads stayed here.".into()
             }
         };
