@@ -5,6 +5,7 @@
 //! this command. So the daemon is stopped before anything is removed: a command that ends with it has removed
 //! nothing that a second run, from a terminal of the user's own, needs.
 
+use crate::machines::{Departure, Membership};
 use crate::service::{self, Service};
 use lithium_local::{LocalUser, Reader, Writer, local_socket_path};
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, StopOffer};
@@ -36,7 +37,8 @@ Usage: lithiumd uninstall [--tui | --desktop] [--dry-run | --yes]
 
 Remove Lithium from this machine: the login service, the command links,
 the desktop launcher entry and the installed programs. A full uninstall
-offers to clean up local data separately. Keeping it is the default.
+also takes this machine out of its group and offers to clean up local
+data separately. Keeping it is the default.
 
   --tui           Remove only the terminal interface
   --desktop       Remove only the desktop app
@@ -145,6 +147,24 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
     if options.purge {
         cleanup::check_purge(&home, installer.home().is_none(), matches!(running, Listening::Here(_)))?;
     }
+    // Another installation that shares this home goes on as the same machine of the group.
+    let leaves = !options.keep_service
+        && !matches!(running, Listening::Elsewhere(_))
+        && (installer.home().is_some() || check_other_installation(&home).is_ok());
+    let membership = || leaves.then(|| Membership::of(&home)).flatten();
+    let group = membership();
+    let mut warnings = running.warnings();
+    if let Some(Membership::Hub(others)) = &group {
+        warnings.push(format!(
+            "This machine is the hub for {}. Without it they cannot add or remove machines or change shared settings.",
+            others.join(", ")
+        ));
+        warnings.push(
+            "To keep their group, transfer the hub first in Settings > Environments, or with lithium pair --move-hub \
+             <name>."
+                .to_owned(),
+        );
+    }
     listed.say_left();
     if let Listening::Elsewhere(program) = &running {
         println!("The daemon at {} runs from {program} and will keep running.", local_socket_path().display());
@@ -157,6 +177,9 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
         listed.list();
         for (what, folder) in installer.folders()? {
             println!("  {what} in {}", folder.display());
+        }
+        if let Some(Membership::Member(departure)) = &group {
+            println!("  this machine, {}, from its group", departure.name);
         }
         if let Some(service) = listed.service.as_ref().filter(|_| options.keep_service) {
             println!("The login service {} is stopped, and its file stays: {}", service.name, service.file.display());
@@ -174,7 +197,7 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
             println!("Local data in {} will be kept.", home.path().display());
         }
         // The installer reads the active work from here to the end of a --keep-service preview.
-        for line in running.warnings() {
+        for line in &warnings {
             println!("{line}");
         }
         if options.dry_run || !agreed(options, "Remove Lithium from this machine?")? {
@@ -183,12 +206,12 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
     } else if !options.yes {
         require_terminal()?;
         #[cfg(unix)]
-        if !review::uninstall(installer, &listed, running.warnings())? {
+        if !review::uninstall(installer, &listed, matches!(group, Some(Membership::Member(_))), warnings)? {
             println!("No changes made.");
             return Ok(());
         }
     } else {
-        for line in running.warnings() {
+        for line in &warnings {
             println!("{line}");
         }
     }
@@ -211,6 +234,9 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
     }
     listed.remove(&now)?;
     installer.remove_programs()?;
+    if let Some(Membership::Member(departure)) = membership() {
+        leave(departure);
+    }
     println!("Lithium uninstalled successfully.");
     #[cfg(unix)]
     if !options.keep_service && (!options.yes || options.purge) {
@@ -219,6 +245,28 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
     }
     if !options.keep_service {
         println!("Local data kept in {}.", home.path().display());
+    }
+    Ok(())
+}
+
+/// A group that cannot be told goes on listing this machine, which is no reason to stop here.
+fn leave(departure: Departure) {
+    println!("Leaving the group through its hub, {}.", departure.hub);
+    let name = departure.name.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let left = runtime.map_err(|error| error.to_string()).and_then(|runtime| runtime.block_on(departure.leave()));
+    if let Err(why) = left {
+        println!(
+            "The group still lists this machine: {}. Remove {name} on another machine, in Settings > Environments or \
+             with lithium pair --forget {name:?}.",
+            why.trim_end_matches('.')
+        );
+    }
+}
+
+fn check_other_installation(home: &Home) -> Result<(), String> {
+    if home.path().join("versions").symlink_metadata().is_ok() {
+        return Err(format!("Another installation uses {}. Local data kept.", home.path().display()));
     }
     Ok(())
 }

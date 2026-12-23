@@ -336,6 +336,9 @@ By default the command lists what it will remove and waits for you to answer yes
 - the command links `lithiumd`, `lithium` and `lithium-gui`
 - the desktop launcher entry
 - the installed programs in `~/.lithium/versions`, with any unfinished install beside them
+- this machine from its [group](#pairing-machines), for every machine in it
+
+Leaving the group goes through its hub. If the hub does not answer, the uninstall still finishes and names the machine to remove from another member later. After reinstalling, pair this machine again to rejoin. If this machine is the hub, the command warns you first. Cancel and [transfer the hub](#moving-or-replacing-the-hub) to keep the group. If you go ahead, the other machines can still work together but need a replacement group to change their settings or members. Changing the installer or removing one interface keeps this machine in its group.
 
 After removing the programs, Lithium offers to clean up this machine’s data. Press Enter to keep it. Reinstalling then opens the same threads. A line the installer added to your shell's startup file for [the command directory](#the-command-directory-and-path) stays in place.
 

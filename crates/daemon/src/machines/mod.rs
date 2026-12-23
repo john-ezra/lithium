@@ -4,6 +4,7 @@
 mod catalogue;
 #[cfg(unix)]
 mod configuration;
+mod departure;
 mod exchange;
 mod files;
 mod hub;
@@ -27,6 +28,7 @@ mod tests;
 
 #[cfg(unix)]
 pub(crate) use configuration::UninstallLibrary;
+pub(crate) use departure::{Departure, Membership};
 pub(crate) use files::Own;
 pub(crate) use kind::{NoAgentWork, agent_work};
 pub(crate) use link::{Channel, NoLink, carry};

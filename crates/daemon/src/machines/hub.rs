@@ -1,6 +1,6 @@
 //! The existing roster file is the commit point for group administration. Moving the
 //! hub first freezes changes here, then retires this writer before notifying the next.
-use super::exchange::{Answer, Request};
+use super::exchange::{Answer, Request, ask_direct};
 use super::noise::{PublicKey, random_id};
 use super::preferences::Preferences;
 use super::projects::Definitions;
@@ -395,7 +395,7 @@ impl Machines {
         operation: Operation,
     ) -> Result<Outcome, String> {
         let request = Request::Hub { operation: Box::new(operation) };
-        match self.ask_direct(&key, addresses, &request).await {
+        match ask_direct(&self.key()?, &key, addresses, &request).await {
             Ok(Answer::Hub { result }) => result,
             _ => Err("Machine unavailable. Update and connect it before continuing.".into()),
         }
