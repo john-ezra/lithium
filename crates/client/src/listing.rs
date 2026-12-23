@@ -25,7 +25,7 @@ pub fn empty_projects(group: Option<&lithium_protocol::MachinesListed>) -> &'sta
     if group.is_some_and(|group| {
         !group.is_hub && group.members.iter().any(|member| member.name == group.hub && !member.connected)
     }) {
-        &["Waiting for the hub", "Check the hub connection in Settings > Environments."]
+        &["Waiting for the hub", "Check the hub connection in Settings > Machines."]
     } else {
         &["No projects yet"]
     }

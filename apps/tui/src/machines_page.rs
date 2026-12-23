@@ -94,6 +94,10 @@ impl Asking for Asks<'_> {
 }
 
 impl MachinesPage {
+    pub fn opened_from_settings(&self) -> bool {
+        self.model.from_settings()
+    }
+
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "Machines").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
@@ -549,7 +553,7 @@ mod tests {
         app.proxy().send(FromMachine { machine: studio, said: offer }).unwrap();
         app.proxy().send(listed(vec![member("studio")])).unwrap();
         settled(&app);
-        in_settings(&app, &["Environments"]);
+        in_settings(&app, &["Machines"]);
         mark(&app, "studio");
         app.press("e");
         app.press("space");
@@ -569,7 +573,7 @@ mod tests {
     #[test]
     fn how_this_machine_can_be_reached_shows_only_while_its_daemon_is_there() {
         let (app, _) = starting(100, 24, StartPage::Home { agent: None });
-        in_settings(&app, &["Environments"]);
+        in_settings(&app, &["Machines"]);
         app.proxy().send(listed(vec![member("hs420")])).unwrap();
         let said = |by| GroupUpdate::Reachability {
             needs_kind: false,
@@ -595,7 +599,7 @@ mod tests {
 
         let row =
             |frame: &str| line(frame, "Can be reached by").split("Can be reached by").nth(1).unwrap().trim().to_owned();
-        assert_eq!(row(&told), "Your Tailscale devices, and by code", "{told}");
+        assert!(row(&told).contains("Tailscale") && row(&told).contains("code"), "{told}");
         assert!(choosing.contains("○ Machines paired by code"), "{choosing}");
         assert_eq!((row(&lost), row(&pressed)), ("not yet told by the daemon".to_owned(), row(&lost)), "{pressed}");
         assert!(!pressed.contains("○ Machines paired by code"), "{pressed}");

@@ -1026,7 +1026,20 @@ impl Screen {
     /// landed on, and nothing beneath the threads answers while they ask something.
     fn point_at(&mut self, app: &App, layer: Layer, row: RowClick) -> Option<Option<PointerAction>> {
         match layer {
-            Layer::Dialog(kind) => Some(self.dialogs.borrow_mut().get_mut(kind).point(app, row)),
+            Layer::Dialog(kind) => {
+                let target = self.dialogs.borrow().settings.navigation.window.pointed(row);
+                if let Some(target) = target {
+                    if kind != DialogKind::Settings {
+                        if self.dialogs.borrow().get(kind).has_input() {
+                            return Some(None);
+                        }
+                        self.back_to_settings(app);
+                    }
+                    self.drive(app, DialogKind::Settings, |dialogs, _| dialogs.settings.navigate(target));
+                    return Some(Some(PointerAction::Marked));
+                }
+                Some(self.dialogs.borrow_mut().get_mut(kind).point(app, row))
+            }
             Layer::Column(_) => Some(None),
             Layer::Pane(companion) => Some(
                 self.with_panes(app, |companions, around| {
@@ -1975,11 +1988,19 @@ impl Screen {
         self.list.set_column(beside);
         self.list.view.width(self.threads.width()).visible((beside || listing) && !welcome);
         self.main.visible((beside || !listing) && !welcome);
+        let dialogs = self.dialogs.borrow();
+        let section = dialog.and_then(|kind| dialogs.settings_section(kind, self.cover.under_search()));
         let placement = match dialog {
+            Some(DialogKind::Settings) => dialogs.settings.navigation.placement(app, None),
+            _ if section.is_some() => dialogs.settings.navigation.placement(app, section),
             Some(DialogKind::Keys) => dialog::Placement::Center,
             Some(DialogKind::Large) => dialog::Placement::FullScreen,
             _ => dialog::Placement::Top,
         };
+        if !matches!(placement, dialog::Placement::Fixed { .. }) {
+            dialogs.settings.navigation.view.visible(false);
+        }
+        drop(dialogs);
         self.popup.fit(app, width, height, placement);
         self.popup.show(dialog.is_some());
         self.list.popup.fit(app, width, height, dialog::Placement::Top);

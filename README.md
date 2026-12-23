@@ -106,9 +106,9 @@ Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon a
 
 If you quit during setup, Lithium resumes where you left off. Choose **Skip for now** to look around. In a new thread, press `Ctrl+X` then `m` to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
 
-Agents and terminals keep running when you close the app, lock the screen or let the display turn off. Change **Start server at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service) to choose whether the background server starts when you sign in. After a reboot, you may need to sign in before another machine can connect.
+Agents and terminals keep running when you close the app, lock the screen or let the display turn off. Change **Start server at login** in [Settings > Machines](docs/TECHNICAL.md#running-as-a-service) to choose whether the background server starts when you sign in. After a reboot, you may need to sign in before another machine can connect.
 
-After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
+After switching accounts in a provider’s CLI, open **Settings > Providers**, select its machine and choose **Refresh providers** to update models and usage limits.
 
 ## Your first project
 
@@ -123,7 +123,7 @@ Use `Ctrl+J` for a new line and `Ctrl+X Shift+X` to stop the agent.
 
 Use `Ctrl+X [` and `Ctrl+X ]` to step through threads, or `Ctrl+X {` and `Ctrl+X }` to switch projects. Outside the embedded terminal, `Ctrl+X -` goes back and `Ctrl+X =` goes forward. Selecting a project returns to the last thread you visited there. Press `Ctrl+N` in a thread or `n` in the projects list to start a new one.
 
-Press `Ctrl+P` to find an action, project or thread. Type `>` to search just actions. You can see the shortcut, the slash command and where the action will run. Press `Ctrl+X ,` or click **Settings** at the foot of the projects column, then type to find a setting. `F1` or `Ctrl+X /` shows [the keys for the current view](docs/TECHNICAL.md#keys).
+Press `Ctrl+P` to find an action, project or thread. Type `>` to search just actions. You can see the shortcut, the slash command and where the action will run. Press `Ctrl+X ,` or click [**Settings**](docs/TECHNICAL.md#using-the-settings-menu) at the foot of the projects column, then type to find a setting. `F1` or `Ctrl+X /` shows [the keys for the current view](docs/TECHNICAL.md#keys).
 
 If your terminal sends Alt shortcuts, they still work. See the [full list and how to change shortcuts](docs/TECHNICAL.md#keys).
 
@@ -137,23 +137,23 @@ For a private project request, press `Tab` to check the files and machines invol
 
 ## Connect your machines
 
-On the new computer, choose the path that matches the computers you already use. You can return to these choices with `Ctrl+P` or in **Settings > Environments**.
+On the new computer, choose the path that matches the computers you already use. You can return to these choices with `Ctrl+P` or in **Settings > Machines**.
 
 - **Form a group with another machine** if you’ve been using Lithium on one computer. Pick either computer as the **hub**. It manages membership, settings and projects, so choose one that usually stays online.
 - **Join an existing group** if your computers already work together. Check the hub and member names. You can join through any member that can reach the hub.
 
 Both paths offer two ways to connect.
 
-- **Tailscale (recommended)** finds Lithium on devices signed in to your Tailscale account. If asked, open **Settings > Environments** on the other machine and choose **Allow my Tailscale devices**, then **Check again** on the new one. You can also use a link if you require a code.
+- **Tailscale (recommended)** finds Lithium on devices signed in to your Tailscale account. If asked, open **Settings > Machines** on the other machine and choose **Allow my Tailscale devices**, then **Check again** on the new one. You can also use a link if you require a code.
 - **Local network** uses a private link. On the other computer dismiss Welcome if needed, press `Ctrl+P`, choose **Create pairing link**, allow local network access if asked and choose **Copy pairing link**. Paste it on the new computer and press Enter. The link works once for five minutes. Lithium never scans the local network.
 
-Keep the link private. Only connect computers you trust with your files, conversations and terminals. To stop listening on local networks, go to **Settings > Environments**, select this machine and turn off **Local network**.
+Keep the link private. Only connect computers you trust with your files, conversations and terminals. To stop listening on local networks, go to **Settings > Machines**, select this machine and turn off **Local network**.
 
 Choose **Controller** on a laptop you’ll use only to send work to other machines. Choose **Worker** to take delegated tasks, or **Both** to host projects and start conversations here too. Review the group and any changes to network access before you confirm. You can [change the kind later](docs/TECHNICAL.md#what-a-machine-is-for).
 
 For the example above, form a group with the desktop and Mac mini, then join it from the laptop as a controller.
 
-Enable Codex on the desktop and Claude on the Mac mini. You can select a linked machine in **Environments** and press `E` to enable its providers. Add the repository folder on the desktop first.
+Enable Codex on the desktop and Claude on the Mac mini. You can select a linked machine in **Machines** and press `E` to enable its providers. Add the repository folder on the desktop first.
 
 Ask an agent with full access outside plan mode, “Set up this project on the Mac mini.” It can find an existing [checkout](docs/TECHNICAL.md#where-a-project-lives) or clone the repository using the Mac’s Git sign-in. To add an existing clone yourself, press `Ctrl+L`, then `A`, choose the Mac and select the folder.
 

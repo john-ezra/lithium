@@ -10,14 +10,17 @@ use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
 use std::time::Duration;
 
-fn package_version(package: &PackageVersion) -> String {
-    let name = match package.name.as_str() {
+fn package_name(package: &PackageVersion) -> &str {
+    match package.name.as_str() {
         "lithiumd" => "Daemon",
         "lithium" => "TUI",
         "lithium-gui" => "Desktop",
         name => name,
-    };
-    format!("{name} {}", package.version)
+    }
+}
+
+fn package_version(package: &PackageVersion) -> String {
+    format!("{} {}", package_name(package), package.version)
 }
 
 /// All the packages in a selection, including any required companions.
@@ -400,7 +403,9 @@ impl<T: Copy + Eq> Updates<T> {
     pub fn back(&mut self) -> Option<Manage> {
         match std::mem::take(&mut self.page) {
             Page::Overview => None,
-            Page::Machine(machine) => self.rows.iter().position(|row| row.machine == machine).map(Manage::Machine),
+            Page::Machine(machine) => Some(
+                self.rows.iter().position(|row| row.machine == machine).map_or(Manage::Check(None), Manage::Machine),
+            ),
             Page::GroupChannel => Some(Manage::GroupChannel),
         }
     }
@@ -614,7 +619,8 @@ impl<T: Copy + Eq> Updates<T> {
                 for (i, row) in self.rows.iter_mut().enumerate() {
                     if only.is_none_or(|index| index == i)
                         && row.pending.is_none()
-                        && row.status.as_ref().is_some_and(|status| status.channel != channel)
+                        // A different interface may have changed a member since the group was read.
+                        && row.status.as_ref().is_some_and(|status| only.is_none() || status.channel != channel)
                     {
                         row.send(ReleaseAction::Choose(channel), cx);
                     }
@@ -815,10 +821,13 @@ impl<T: Copy + Eq> Updates<T> {
 
         lines.push(Line::Heading("Installed".into()));
         if status.installed.is_empty() {
-            lines.push(Line::Said(fit.one_line(&status.running)));
+            lines.push(Line::Status { name: "Daemon".into(), said: fit.one_line(&status.running) });
         } else {
             for package in &status.installed {
-                lines.push(Line::Said(fit.one_line(&package_version(package))));
+                lines.push(Line::Status {
+                    name: fit.one_line(package_name(package)),
+                    said: fit.one_line(&package.version),
+                });
             }
             if status.installed.iter().any(|p| p.name == "lithiumd" && p.version != status.running) {
                 let running = fit.one_line(&status.running);
@@ -860,7 +869,7 @@ impl<T: Copy + Eq> Updates<T> {
                 (_, Some(status)) => format!("{:?}", status.channel),
                 (_, None) => row.unavailable().to_owned(),
             };
-            lines.push(Line::Said(fit.one_line(&format!("{} · {state}", row.name()))));
+            lines.push(Line::Status { name: fit.one_line(row.name()), said: fit.one_line(&state) });
             if row.status.is_some()
                 && let Some(Outcome::Failed(why)) = &row.result
             {

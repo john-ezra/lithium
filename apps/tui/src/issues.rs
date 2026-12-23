@@ -53,6 +53,10 @@ impl Fit for TerminalFit<'_> {
 }
 
 impl Issues {
+    pub fn shows_key(&self) -> bool {
+        self.state.shows_key()
+    }
+
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
@@ -318,7 +322,7 @@ mod tests {
     #[test]
     fn the_key_shows_only_as_dots_and_an_issue_chosen_links_to_the_thread_shown() {
         let (app, sent) = listing(100, 24, threads());
-        in_settings(&app, &["Source control & issues"]);
+        in_settings(&app, &["Linear"]);
         assert_eq!(asked(&sent), LinearAsk::Status);
         answer(&app, &sent, LinearAnswer::Status { status: LinearStatus::default() });
         app.paste(KEY);

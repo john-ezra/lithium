@@ -280,7 +280,7 @@ fn each_way_to_show_tool_calls_leaves_out_what_it_says_and_no_more() {
         app.proxy().send(message).unwrap();
     }
     let choose = |mode: &str| {
-        in_settings(&app, &["General", mode]);
+        in_settings(&app, &["Interface", "Tool calls in chat", mode]);
         app.press("escape");
         app.press("escape");
         settled(&app)

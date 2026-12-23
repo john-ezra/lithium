@@ -49,6 +49,13 @@ fn project(held: &SettingsValues, at: ProjectAt) -> Option<&ProjectHeld> {
 }
 
 impl Settings {
+    pub(super) fn visible_detail(&self, held: &SettingsValues) -> Option<Detail> {
+        match (self.page, self.at) {
+            (None, Some(Mark::Setting(_, act))) => Detail::of(act, held.on),
+            _ => self.detail,
+        }
+    }
+
     pub(super) fn follow_detail(&mut self, held: &SettingsValues) {
         if !matches!(self.page, Some(Section::Projects | Section::Providers)) {
             return;
@@ -74,7 +81,7 @@ impl Settings {
         if indexing || held.projects.is_empty() {
             return projects::projects(&held.projects, &starts_on, fit);
         }
-        if let Some(Detail::Project(at)) = self.detail
+        if let Some(Detail::Project(at)) = self.visible_detail(held)
             && let Some(project) = project(held, at)
         {
             let mut lines = vec![Line::Heading("Defaults and setup".into())];
@@ -101,7 +108,7 @@ impl Settings {
         if indexing {
             return settings::providers(&page, fit);
         }
-        if let Some(Detail::Host(machine)) = self.detail
+        if let Some(Detail::Host(machine)) = self.visible_detail(held)
             && let Some(host) = page.hosts.iter().find(|host| host.machine == machine)
         {
             let mut lines = vec![Line::Heading("Agents".into())];
