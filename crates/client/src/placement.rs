@@ -9,6 +9,9 @@ use crate::machine::{FolderAt, Machine};
 use crate::thread_list::branch_named;
 use lithium_protocol::{BranchList, GitStanding};
 
+/// Said where the branch would be, of a folder whose branch Git could not say.
+const BRANCH_UNKNOWN: &str = "Branch unknown";
+
 /// A part of the row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {
@@ -54,11 +57,17 @@ pub fn row(facts: &impl Facts, mode: Option<&str>) -> Option<Row> {
     Some(row)
 }
 
-/// The branch the new thread's folder is on, or is moving to; in a new worktree, the one it starts from.
+/// The branch the new thread's folder is on, or is moving to; in a new worktree, the one it starts from. Where Git could
+/// not say, that it is unknown.
 fn branch(facts: &impl Facts) -> Option<String> {
     let new = facts.new_thread();
     let at = FolderAt { machine: facts.on(), folder: new.working_folder().to_owned() };
-    let Some(GitStanding::At(head)) = facts.head(&at) else { return None };
+    let head = match facts.head(&at)? {
+        GitStanding::At(head) => head,
+        // The branch list says why.
+        GitStanding::Unsaid => return Some(BRANCH_UNKNOWN.to_owned()),
+        GitStanding::Outside => return None,
+    };
     if new.worktree {
         let from = facts.new_base().unwrap_or_else(|| branch_named(Some(&head), false));
         return Some(format!("From {from}"));
@@ -76,7 +85,7 @@ pub fn folder(facts: &impl Facts) -> Option<FolderAt> {
 }
 
 /// Whether the folder's branches are to be asked for: once Git says it is in a repository and they are not yet known,
-/// as they say the branch a new worktree starts from.
+/// as they say the branch a new worktree starts from; and once Git could not say, as the list then says why.
 pub fn wants_branches(head: Option<&GitStanding>, branches: Option<&BranchList>) -> bool {
-    matches!(head, Some(GitStanding::At(_))) && branches.is_none()
+    matches!(head, Some(GitStanding::At(_) | GitStanding::Unsaid)) && branches.is_none()
 }

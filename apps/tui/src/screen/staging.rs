@@ -319,11 +319,11 @@ impl Screen {
         self.daemons.ask_branches(self.on, folder);
     }
 
-    /// Of the folder the page shows, once Git has said it is in a repository.
+    /// Of the folder the page shows, once Git has said it is in a repository or could not say.
     fn ask_branches_unknown(&mut self) {
         let Some(folder) = self.shown_folder() else { return };
-        let in_repository = matches!(self.daemons.head(self.on, &folder), Some(GitStanding::At(_)));
-        if in_repository && self.daemons.branches(self.on, &folder).is_none() {
+        let (head, branches) = (self.daemons.head(self.on, &folder), self.daemons.branches(self.on, &folder));
+        if lithium_client::placement::wants_branches(head.as_ref(), branches.as_ref()) {
             self.ask_branches();
         }
     }
