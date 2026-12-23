@@ -360,8 +360,25 @@ impl Git {
         if self.top(&directory).await.as_deref() == Some(folder) {
             return true;
         }
+        self.lists_worktree(&directory, folder).await
+    }
+
+    /// Where Git keeps a linked checkout's index and HEAD. A copied `.git` file alone does not count.
+    #[cfg(unix)]
+    pub(crate) async fn worktree_registration(&self, folder: &Path) -> Option<PathBuf> {
+        let directories = ["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"];
+        let read = self.run(folder, Purpose::Read, PRINTED, directories).await.ok()?;
+        let (common, directory) = read.value().split_once('\n')?;
+        let directory = Path::new(directory);
+        if read.code != Some(0) || directory.parent()? != Path::new(common).join("worktrees") {
+            return None;
+        }
+        self.lists_worktree(directory, folder).await.then(|| directory.to_owned())
+    }
+
+    async fn lists_worktree(&self, directory: &Path, folder: &Path) -> bool {
         let list = ["worktree", "list", "--porcelain", "-z"];
-        let Ok(listed) = self.run(&directory, Purpose::Read, PRINTED, list).await else { return false };
+        let Ok(listed) = self.run(directory, Purpose::Read, PRINTED, list).await else { return false };
         listed.code == Some(0)
             && listed
                 .stdout
