@@ -135,7 +135,7 @@ The directory goes last on `PATH`, so it comes ahead of no command you already h
 
 With the option off, and in an unattended install without `--path`, no shell file changes. The installer ends with the command that appends the same line, for you to run. For another shell, or bash on macOS, which reads only the first of several startup files, add the directory in its startup file yourself. If the file cannot be written, the installation still succeeds and the installer shows the line to add. Where [mise holds the programs](#packages-held-by-mise) it puts the commands on `PATH` itself and the option does not appear.
 
-`lithiumd uninstall` leaves the line in place. `~/.local/bin` is a folder other programs install into, and one installed later may rely on its being on `PATH`. Delete the line and its comment yourself if nothing else needs it.
+Uninstalling Lithium leaves the line in place. `~/.local/bin` is a folder other programs install into, and one installed later may rely on its being on `PATH`. Delete the line and its comment yourself if nothing else needs it.
 
 ### Packages held by mise
 
@@ -285,7 +285,7 @@ Known gaps:
 - Windows cannot keep a local [agent configuration](#agent-configuration) library. It can manage sharing between Linux and macOS machines and relay their updates as a hub.
 - Windows checkouts cannot share private project files or save project secrets.
 - The Windows CI job runs Clippy and the tests, then installs an unoptimized archive with `install.ps1` to start and uninstall the service. It skips the reach check.
-- `lithiumd uninstall` does not work on Windows. Run `lithiumd service uninstall`, then delete the `versions` folder in Lithium's home.
+- Neither `lithium uninstall` nor `lithiumd uninstall` works on Windows. Run `lithiumd service uninstall`, then delete the `versions` folder in Lithium's home.
 - A task installed from an elevated shell outlives `lithiumd service uninstall`: its daemon stops, but the task, run with least privilege, is refused deleting itself. Delete it with `schtasks /Delete /TN lithiumd`.
 - Signed-in providers and pairing a Windows machine are untried.
 - The service sees no tool that only a PowerShell profile puts on `PATH`.
@@ -328,7 +328,9 @@ All of this passes through one file, `userdata/left-<process id>.json`, which on
 
 ### Uninstalling
 
-`lithiumd uninstall` removes Lithium from a machine. It lists what it will remove, then asks, and does nothing unless you answer yes:
+`lithium uninstall` runs `lithiumd uninstall` from the same installation with all the options you give it. On a machine without the terminal interface, use `lithiumd uninstall` directly. To preview the changes and see what work would end, add `--dry-run` to either command.
+
+By default the command lists what it will remove and waits for you to answer yes.
 
 - the login service
 - the command links `lithiumd`, `lithium` and `lithium-gui`
@@ -339,7 +341,7 @@ Everything else in `~/.lithium` is kept: your conversations, projects, settings,
 
 When a daemon is running from the installation, the command first names the active turns and terminals that stopping it ends, as an update's restart does. On yes it stops that daemon, whether the login service, an interface or you started it, and only then removes anything. If new work starts while you decide, the daemon keeps running and nothing is removed. Run the command from a terminal of your own. In a thread's terminal or through an agent it ends with the daemon, having removed nothing. Run it again to finish.
 
-`lithiumd uninstall --tui` or `--desktop` removes one interface. The daemon, its work and the other interface stay as they are, and the command needs no network. An open copy of the removed interface runs until you close it. Its files go with the earlier set, which Lithium removes as it does [after an update](#upgrading).
+Use `--tui` or `--desktop` with either command to remove one interface. The daemon, its work and the other interface stay as they are, and the command needs no network. An open copy of the removed interface runs until you close it. Its files go with the earlier set, which Lithium removes as it does [after an update](#upgrading).
 
 | Option | What it does |
 | --- | --- |
@@ -377,13 +379,14 @@ lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
 lithium pair ...
 lithium preferences ...
 lithium update [--yes]
+lithium uninstall [--tui | --desktop | --keep-service] [--dry-run | --yes]
 lithiumd [--login]
 lithiumd (--help | --version)
 lithiumd service (install | restart | uninstall)
-lithiumd uninstall [--tui | --desktop] [--yes]
+lithiumd uninstall [--tui | --desktop | --keep-service] [--dry-run | --yes]
 ```
 
-`lithium --help` and `lithiumd --help` list commands. For details, use `-h` or `--help` after a command, as in `lithium pair --help` or `lithiumd service --help`. `lithiumd uninstall` is described under [Uninstalling](#uninstalling). `lithiumd --version` prints the daemon version.
+`lithium --help` and `lithiumd --help` list commands. For details, use `-h` or `--help` after a command, as in `lithium pair --help` or `lithiumd service --help`. See [Uninstalling](#uninstalling) for both forms of the uninstall command. `lithiumd --version` prints the daemon version.
 
 - `lithium` opens a new thread in the project you last sent a message in from this interface. If that project is unavailable, Lithium uses the most recently active project in the group, or starts without one. Use `--agent <name>` to choose an agent for a new thread or `--thread <id>` to open an existing thread.
 - `--resume <file>` brings back what an interface left when an update replaced it, as [Reopening after an update](#reopening-after-an-update) says.
