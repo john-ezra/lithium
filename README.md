@@ -78,7 +78,7 @@ To move an installation from the installer's folders to mise or back, run the co
 
 To add the desktop app later, run the same command again. The installer marks the terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference.
 
-To remove Lithium, run `lithiumd uninstall`. It lists what it will remove and asks first. Your conversations, projects and settings stay in `~/.lithium`, so installing again opens the same threads. To remove one interface and leave the daemon running, run `lithiumd uninstall --tui` or `lithiumd uninstall --desktop`. The command works the same where mise holds the programs. See [uninstalling](docs/TECHNICAL.md#uninstalling).
+To remove Lithium, run `lithium uninstall`. You can also run `lithiumd uninstall`, even on a machine without the terminal interface. Both list what they will remove and ask first. Your conversations, projects and settings stay in `~/.lithium`, so installing again opens the same threads. Add `--tui` or `--desktop` to remove just that interface and leave the daemon running. The commands work the same where mise holds the programs. See [uninstalling](docs/TECHNICAL.md#uninstalling).
 
 For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. On the other computer, [form a group](#connect-your-machines) and choose the daemon-only machine as hub if it stays online. For a one-time pairing link, install the terminal interface here too.
 

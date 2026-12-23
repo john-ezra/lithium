@@ -87,7 +87,7 @@ use lithium_client::launch::Request;
 use lithium_client::link::{Link, Links};
 use lithium_client::local::{
     Home, canonical, hold_set, home, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
-    remove_unused_versions,
+    remove_unused_versions, started_as,
 };
 use lithium_client::machine::{Machine, Machines};
 use lithium_client::settings::StoredToolCalls;
@@ -98,7 +98,7 @@ use screen::StartPage;
 use std::cell::RefCell;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -118,6 +118,7 @@ Commands:
   preferences     Manage group defaults, presets and local overrides
   thread          Send a message or read a thread
   update          Upgrade Lithium
+  uninstall       Remove Lithium or one interface (lithiumd uninstall)
 
 Options:
   --on <machine>  Open on a linked machine
@@ -160,6 +161,7 @@ fn main() -> ExitCode {
         }
         ["thread", rest @ ..] => invoke("lithium thread", thread_command::HELP, rest, thread_command::command, thread),
         ["update", rest @ ..] => invoke("lithium update", update::HELP, rest, update::command, update),
+        ["uninstall", ..] => uninstall(&args),
         _ => invoke("lithium", HELP, &args, Request::from_args, open),
     }
 }
@@ -240,6 +242,31 @@ fn thread((on, command): (Option<String>, thread_command::ThreadCommand)) -> Exi
         Some((code, why)) => {
             report(&failure(&why));
             ExitCode::from(code)
+        }
+    }
+}
+
+fn uninstall(args: &[&str]) -> ExitCode {
+    let run = || {
+        // A link beside the one we started through can lead to a different installation. Find the daemon
+        // from the program itself, but let it find the command links even outside PATH.
+        let started = started_as()?;
+        let daemon = lithium_update::daemon_for(&canonical(&started)?);
+        let mut command = Command::new(&daemon);
+        command.args(args);
+        if std::env::var_os("LITHIUM_INSTALL_BIN_DIR").is_none()
+            && let Some(folder) = started.parent()
+        {
+            command.env("LITHIUM_INSTALL_BIN_DIR", folder);
+        }
+        command.status()
+    };
+    match run() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => {
+            report(&failure(&format!("cannot run lithiumd uninstall: {error}")));
+            ExitCode::FAILURE
         }
     }
 }
