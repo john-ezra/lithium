@@ -414,12 +414,14 @@ impl MachinesPage {
 
 impl Feature for MachinesPage {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
-        model.up(Machine::HERE) && !model.starting() && lithium_client::pairing::available(command, self.model.group())
+        model.up(Machine::HERE)
+            && !model.starting()
+            && lithium_client::pairing::available(command, model.machines_listed())
     }
 
-    fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
+    fn title(&self, _: &App, command: Command, model: &Model) -> &'static str {
         match command {
-            Command::Pair => self.model.group().map_or("Pair a machine", pairing_title),
+            Command::Pair => model.machines_listed().map_or("Pair a machine", pairing_title),
             _ => lithium_client::keys::entry_of(command).title,
         }
     }
@@ -439,9 +441,7 @@ impl Feature for MachinesPage {
         if !confirming {
             self.confirm(app);
         }
-        if let Some(step) = self.model.take_paired()
-            && !self.model.from_settings()
-        {
+        if let Some(step) = self.model.take_paired() {
             cx.queue(Ask::Paired(step));
         }
     }

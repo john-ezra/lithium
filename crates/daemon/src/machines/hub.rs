@@ -271,7 +271,7 @@ impl Machines {
     pub(super) async fn administer(&self, change: Change) -> Result<Roster, String> {
         let own = self.key()?.public();
         let roster = self.roster()?;
-        let &Authority { hub, group, .. } = roster.authority.as_ref().ok_or("Create or join a group first.")?;
+        let &Authority { hub, group, .. } = roster.authority.as_ref().ok_or("Form or join a group first.")?;
         if hub == own {
             return self.commit_change(own, group, change);
         }

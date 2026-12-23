@@ -435,11 +435,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
         self.from_settings
     }
 
-    /// The group as this machine's daemon last listed it, once it has.
-    pub fn group(&self) -> Option<&MachinesListed> {
-        self.group.as_ref()
-    }
-
     /// The page is put away: what it opened, and what it read of startup, go.
     pub fn hidden(&mut self) {
         self.opened = None;

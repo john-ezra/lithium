@@ -401,9 +401,7 @@ impl View for Machines {
                     self.scroll_to_cursor();
                 }
                 self.confirm(cx);
-                if let Some(step) = self.model.take_paired()
-                    && !self.model.from_settings()
-                {
+                if let Some(step) = self.model.take_paired() {
                     let due = crate::preferences::permissions_due(cx);
                     if due {
                         crate::preferences::set_setup(Some(step.clone()), cx);

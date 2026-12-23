@@ -104,7 +104,7 @@ impl Section {
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Defaults, setup, private files, secrets and checkouts",
             Section::SourceControl => "Linear",
-            Section::Environments => "Join a group, add machines and manage connections",
+            Section::Environments => "Form or join a group, add machines and manage connections",
             Section::Archive => "Archived threads",
         }
     }
