@@ -79,7 +79,7 @@ impl Listeners {
                 None
             } else if lan == Some(true) {
                 Some(ReachableBy::Code)
-            } else if lan.is_none() || kept.lan.is_none() && !self.named.is_empty() {
+            } else if lan.is_none() || kept.lan.is_none() && self.named == [ListenAddress::TailscaleAfterKind] {
                 Some(ReachableBy::Tailscale)
             } else {
                 None
@@ -134,10 +134,11 @@ impl Own {
 
 // The service supplies TailscaleAfterKind in the absence of an explicit LITHIUM_LISTEN.
 fn configurable(named: &[ListenAddress]) -> bool {
-    named.is_empty() || named == [ListenAddress::TailscaleAfterKind]
+    matches!(named, [] | [ListenAddress::TailscaleAfterKind | ListenAddress::TailscalePreview])
 }
 
 pub(super) fn places(named: &[ListenAddress], lan: bool) -> Vec<ListenAddress> {
+    let named = if named == [ListenAddress::TailscalePreview] { &[] } else { named };
     if lan && configurable(named) {
         vec![ListenAddress::Lan { port: SHARED_PORT }]
     } else if named.is_empty() && tailscale::installed() {
@@ -383,10 +384,7 @@ impl Machines {
     /// Only the Tailscale review exchange is admitted here. This address is never advertised to the group
     /// or counted as a listener when choosing a hub. An explicit opt-out continues to win.
     fn offer_preview(self: &Arc<Self>, listeners: &mut Listeners) {
-        if listeners.kept.closed
-            || !configurable(&listeners.named)
-            || listeners.named.is_empty() && std::env::var_os("LITHIUM_LISTEN").is_some()
-        {
+        if listeners.kept.closed || listeners.named.is_empty() || !configurable(&listeners.named) {
             return;
         }
         let machines = self.clone();
