@@ -867,9 +867,11 @@ impl Screen {
         if beside && listing && !self.list.asks_the_user() && self.works(app, Command::Threads) {
             self.run(app, Command::Threads);
         } else if event.x < self.columns.threads && !self.stack().covered() && self.works(app, Command::Threads) {
-            match listed {
-                Some(_) => self.cover_column(app, Column::Threads),
-                None => self.show_list(app),
+            match (&listed, &on) {
+                (Some(_), _) => self.cover_column(app, Column::Threads),
+                // A button leaves the keys where they were, so that what it opens gives them back there.
+                (None, Some(Click::Command(_))) => {}
+                (None, _) => self.show_list(app),
             }
         }
         if let Some(pointed) = listed {

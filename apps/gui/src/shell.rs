@@ -27,12 +27,12 @@ use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
     PageLayer, Routed, Shown, Stack, ThreadPane, entry_of, owner_of,
 };
-use crate::look::{self, HAIRLINE, Look, TEXT, UNIT};
+use crate::look::{self, HAIRLINE, Look, MARGIN, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
 use confirming::{Asker, Confirming};
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, CursorStyle, EntityId, FocusHandle, InputPreference,
+    AnyElement, App, AppContext, Bounds, Context, CursorStyle, Div, EntityId, FocusHandle, InputPreference,
     InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, WeakFocusHandle, Window,
     WindowBounds, WindowOptions, deferred, div, prelude::*, px, size,
@@ -40,6 +40,7 @@ use gpui::{
 use lithium_client::daemons::Page;
 use lithium_client::keys::{PaneKeys, Press, Reaches};
 use lithium_client::launch::Request;
+use lithium_client::listing::BUTTONS;
 use lithium_client::machine::ThreadAt;
 use lithium_client::panes::Pane;
 use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
@@ -673,7 +674,7 @@ impl Shell {
     }
 
     /// A column, drawn as a cached view, so that it is drawn again only as it says it moved, and under it the projects
-    /// column's keys while it has them.
+    /// column's keys while it has them, and its buttons.
     fn column(&self, column: Column, wide: Pixels, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let place = match column {
             Column::Threads => Place::Threads,
@@ -682,6 +683,7 @@ impl Shell {
         let view =
             self.features.at(place).map(|feature| feature.view.clone().cached(StyleRefinement::default().size_full()));
         let keys = (column == Column::Threads).then(|| self.column_keys(wide, window, cx)).flatten();
+        let buttons = (column == Column::Threads).then(|| self.column_buttons(cx));
         div()
             .w(wide)
             .h_full()
@@ -691,6 +693,24 @@ impl Shell {
             .bg(Look::global(cx).colors.surface)
             .child(div().flex_1().min_h_0().children(view))
             .children(keys)
+            .children(buttons)
+    }
+
+    /// The projects column's buttons, under the view and so outside it: a click on one leaves the keys where they
+    /// were, and what it opens gives them back there.
+    fn column_buttons(&self, cx: &mut Context<Self>) -> Div {
+        let buttons = BUTTONS.into_iter().enumerate().map(|(at, (name, command))| {
+            let between = (at > 0).then(|| div().child(" · "));
+            let button =
+                div().id(name).cursor_pointer().child(name).on_click(cx.listener(move |shell, _, window, cx| {
+                    if shell.works(command, window, cx) {
+                        shell.run(command, window, cx);
+                    }
+                }));
+            div().flex().children(between).child(button)
+        });
+        let colors = Look::global(cx).colors;
+        div().flex_none().px(MARGIN).pb(MARGIN).flex().text_color(colors.muted).children(buttons)
     }
 
     /// The hairline between a column and the page, which drags the column wider or narrower. Its handle is wider than
