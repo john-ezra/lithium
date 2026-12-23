@@ -34,8 +34,8 @@ Usage: lithiumd service <command>
   uninstall                Stop and remove the service
 
 Kinds: controller (send), worker (receive), both
-A fresh service starts locally. Choosing a kind on a new machine lets
-your own Tailscale devices pair without a code when Tailscale is installed.
+Your Tailscale devices can discover a fresh service. Giving --kind on a
+new machine lets them pair without a code when Tailscale is installed.
 After a reboot, you may need to sign in before connecting remotely.
 
 install sets the service's LITHIUM_LISTEN, LITHIUM_HOME and LITHIUM_SOCKET
@@ -355,7 +355,11 @@ impl Service {
 fn settings() -> Result<Vec<(&'static str, String)>, String> {
     let mut settings = Vec::new();
     for variable in SETTINGS {
-        let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) else { continue };
+        // An explicit empty address list opts out of automatic Tailscale discovery.
+        let Some(value) = std::env::var_os(variable).filter(|value| variable == "LITHIUM_LISTEN" || !value.is_empty())
+        else {
+            continue;
+        };
         let value = if PATHS.contains(&variable) {
             std::path::absolute(&value)
                 .map_err(|error| format!("cannot name {variable} from the root: {error}"))?
@@ -374,7 +378,7 @@ fn settings() -> Result<Vec<(&'static str, String)>, String> {
 
 /// Tells the user what the service runs with, so that a setting dropped by leaving it out is seen.
 fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
-    let named = settings.iter().any(|(variable, _)| *variable == "LITHIUM_LISTEN");
+    let named = settings.iter().any(|(variable, value)| *variable == "LITHIUM_LISTEN" && !value.is_empty());
     format!(
         "It runs with {}. Each install sets these anew, from its own environment only: to change one, run it \
          again with every one the service should have. {}",
@@ -394,12 +398,14 @@ fn shown(settings: &[(&str, String)]) -> String {
 fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
     let tailnet = format!("this machine's Tailscale address, port {SHARED_PORT}");
     let defaulted = "Tailscale is installed here and LITHIUM_LISTEN is not set";
+    let discovery = "Your Tailscale devices can discover this machine. Pairing is disabled.";
     let own = match stored {
         Err(why) => {
             return format!("It cannot read this machine's kind, so it listens nowhere. {why}");
         }
         Ok(None) if on_tailnet || !named => {
-            return "This machine is local only. Choose Connect a machine when you want to share work.".to_owned();
+            let state = if on_tailnet { discovery } else { "This machine is local only." };
+            return format!("{state} Choose Form or join a group to share work.");
         }
         Ok(own) => own.unwrap_or_default(),
     };
@@ -413,9 +419,7 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -
     }
     let Some(by) = own.by else {
         return match (on_tailnet, named) {
-            (true, _) if own.lan == Some(false) => {
-                "This machine is local only. Choose Connect a machine to share work.".to_owned()
-            }
+            (true, _) if own.lan == Some(false) => discovery.to_owned(),
             (true, _) => format!(
                 "{defaulted}: it listens for other machines at {tailnet}. To have it listen elsewhere, install it with \
                  LITHIUM_LISTEN set; lithium pair --reachable-by sets how a machine pairs with it, and holds over \
