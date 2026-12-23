@@ -633,7 +633,7 @@ impl Git {
     /// and for what the user asked that starts outside one, which is to clone. There macOS is left to offer the tools.
     fn only_placeholder(&self, folder: &Path, purpose: Purpose) -> Option<&'static str> {
         let path = match &self.environment {
-            Some(environment) => environment.iter().find(|(name, _)| name == "PATH").map(|(_, path)| path.clone()),
+            Some(environment) => environment.iter().rfind(|(name, _)| name == "PATH").map(|(_, path)| path.clone()),
             None => std::env::var_os("PATH"),
         };
         if !placeholder::stands_alone(path.as_deref()) {
