@@ -3,6 +3,7 @@ mod instructions;
 mod observed;
 mod plan;
 mod replacement;
+mod uninstall;
 
 use super::{Configuration, LinkId, Profiles, Settings, lock, source};
 use crate::machines::Machines;
@@ -17,6 +18,7 @@ use std::os::unix::fs::{DirBuilderExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+pub(crate) use uninstall::UninstallLibrary;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Install {
@@ -33,7 +35,31 @@ pub(super) struct Managed {
     links: BTreeMap<String, LinkId>,
     #[serde(default)]
     include_instructions: bool,
-    global: Option<instructions::GlobalLink>,
+    global: Option<OwnedLink>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct OwnedLink {
+    target: PathBuf,
+    id: LinkId,
+}
+
+impl OwnedLink {
+    fn switch(&self, path: &Path, target: &Path) -> io::Result<()> {
+        // A failed switch must leave the old link working.
+        let id = u128::from_le_bytes(crate::machines::noise::random_id()?);
+        let temp = path.with_file_name(format!(".lithium-link-{id:032x}"));
+        symlink(target, &temp)?;
+        let result = if self.id.owns(path, &self.target) {
+            fs::rename(&temp, path)
+        } else {
+            Err(io::Error::other(format!("The link at {} changed. Review it again.", path.display())))
+        };
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
 }
 
 impl Managed {
