@@ -318,11 +318,11 @@ const fn in_list(entry: CommandEntry) -> CommandEntry {
 /// In the order the palette lists them.
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
-    unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[])),
+    in_a_window(&["alt+k"], unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", &["alt+k", "ctrl+p"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[]))),
     in_a_window(&["ctrl+q"], entry(Command::Quit, Owner::Shell, "app.quit", &["ctrl+c"], CommandPlace::Anywhere, "quit", "Quit Lithium", &["quit", "exit", "close", "leave"])),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Threads, Owner::Shell, "sidebar.toggle", &["alt+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]))),
+    in_a_window(&["alt+l"], reaching(Reach::BUT_TERMINAL, first(entry(Command::Threads, Owner::Shell, "sidebar.toggle", &["alt+l", "ctrl+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"])))),
     in_list(entry(Command::NewThread, Owner::List, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::NewLocal, Owner::MessageBox, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))),
+    in_a_window(&["alt+n"], reaching(Reach::BUT_TERMINAL, first(entry(Command::NewLocal, Owner::MessageBox, "chat.newLocal", &["alt+n", "ctrl+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"])))),
     in_list(entry(Command::NewWithoutProject, Owner::List, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::Review, Owner::Conversation, "thread.review", &["tab"], CommandPlace::Page, "review", "Review approval or question", &["review", "answer", "request", "permission", "approval", "question", "respond"]))),
     reaching(Reach::SIDE_CHAT, on_button(after_find(entry(Command::Stop, Owner::Conversation, "thread.stop", &["ctrl+alt+x"], CommandPlace::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"])))),
@@ -353,7 +353,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::CycleHost, Owner::Dialog(DialogKind::Chooser), "composer.cycleHost", &[], CommandPlace::PageOrList, "next machine", "Switch to next machine", &["machine", "host", "run on", "environment", "cycle"])),
     first(entry(Command::Branch, Owner::Dialog(DialogKind::Branches), "composer.branch", &["alt+j"], CommandPlace::PageOrList, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"])),
     first(entry(Command::Worktree, Owner::Dialog(DialogKind::Chooser), "composer.workspace", &["alt+w"], CommandPlace::PageOrList, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"])),
-    reaching(Reach::PANES, first(entry(Command::Terminal, Owner::Shell, "terminal.toggle", &["alt+t"], CommandPlace::PageOrList, "terminal", "Toggle terminal", &["terminal", "shell"]))),
+    in_a_window(&["alt+t"], reaching(Reach::PANES, first(entry(Command::Terminal, Owner::Shell, "terminal.toggle", &["alt+t", "ctrl+t"], CommandPlace::PageOrList, "terminal", "Toggle terminal", &["terminal", "shell"])))),
     reaching(Reach::LAUNCHER, entry(Command::ChoosePane, Owner::Shell, "pane.choose", &["/"], CommandPlace::Page, "search", "Search pane contents", &["search","pane","file"])),
     reaching(Reach::PANES, first(entry(Command::PaneMenu, Owner::Shell, "pane.menu", &["alt+r"], CommandPlace::PageOrList, "panes", "Pane menu", &["panes", "layout", "move", "resize", "swap", "rotate", "equalize", "split", "replace"]))),
     reaching(Reach::PANES, first(entry(Command::SplitLeft, Owner::Shell, "pane.splitLeft", &[], CommandPlace::PageOrList, "split left", "Split pane to the left", &["split", "pane", "left"]))),

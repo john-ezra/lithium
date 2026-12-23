@@ -79,7 +79,7 @@ impl ChildPane {
         });
         let keys = Text::new(app, "").margin_edge(Edge::Right, KEYS_RIGHT).wrap(WrapMode::None);
         named.clicked_in(&keys);
-        let writing = Textarea::new(app).bind("shift+enter", EditorAction::Newline).unbind("alt+enter");
+        let writing = crate::keys::multiline(app).unbind("alt+enter");
         let tray = Tray::new(app, clicks);
         // Within the margins of the conversation's messages, as the keys are.
         let writing_box = theme::block(app)
@@ -336,7 +336,7 @@ impl CompanionPane for ChildPane {
                     scrolls,
                     steps,
                 };
-                beside::hints(doing, |command, does| drawing.hint(command, does))
+                beside::hints(doing, lithium_client::keys::Host::Terminal, |command, does| drawing.hint(command, does))
             }
         };
         // The pane fits it to its rows.
@@ -504,7 +504,7 @@ impl ChildPane {
             () if draft.edit.is_some() => {
                 let how = match () {
                     () if key.matches("escape") => EditEnd::Cancelled,
-                    () if key.matches("ctrl+x") => EditEnd::Removed,
+                    () if key.matches(lithium_client::keys::Host::Terminal.discard_key()) => EditEnd::Removed,
                     () if key.matches("enter") && text.trim().is_empty() => return Keyed::Took,
                     () if key.matches("enter") => EditEnd::Saved,
                     () => return keyed,

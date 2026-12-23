@@ -146,11 +146,6 @@ fn notes(id: u64) -> Thread {
     thread
 }
 
-fn above_box(frame: &str) -> &str {
-    let rows: Vec<&str> = frame.lines().collect();
-    rows[box_top(frame).unwrap() - 1].trim()
-}
-
 fn new_thread(agent: Option<&str>, folder: &str) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     starting(80, 24, StartPage::New { agent: agent.map(str::to_owned), folder: folder.to_owned() })
 }

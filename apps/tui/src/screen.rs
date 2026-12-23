@@ -5,6 +5,7 @@
 mod arrange;
 mod confirming;
 mod dialogs;
+mod leader;
 mod navigation;
 mod palette;
 mod reopen;
@@ -183,6 +184,7 @@ pub fn build(
     app.root().add(&list.menu.view);
     let controls = arrange::Controls::new(app, &clicks);
     let confirming = confirming::Confirming::new(app, named(), &clicks);
+    let guide = leader::Guide::new(app, &clicks);
     let message = page.message_box.message.clone();
     let touched = now();
     let screen = Rc::new_cyclic(|this: &Weak<RefCell<Screen>>| {
@@ -205,6 +207,7 @@ pub fn build(
             list,
             controls,
             confirming,
+            guide,
             panes,
             laid: PaneLayout::default(),
             companions,
@@ -303,6 +306,7 @@ pub fn build(
                 let mut screen = screen.borrow_mut();
                 let changed = screen.keys.borrow_mut().read_again();
                 if changed {
+                    screen.guide.dismiss(cx.app());
                     screen.redraw(cx.app());
                 }
             }
@@ -341,6 +345,9 @@ pub fn build(
         move |cx, focused| {
             let mut screen = screen.borrow_mut();
             screen.focused = focused;
+            if !focused {
+                screen.guide.dismiss(cx.app());
+            }
             if focused && !screen.away() {
                 screen.returned(cx.app());
             }
@@ -430,6 +437,13 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
+            if screen.guide.visible() {
+                screen.guide.dismiss(cx.app());
+                let paste = Event::Paste(text.to_owned());
+                cx.app().defer(move |cx| cx.app().dispatch(paste));
+                return;
+            }
+            screen.guide.dismiss(cx.app());
             if screen.held() {
                 return;
             }
@@ -519,6 +533,7 @@ struct Screen {
     list: List,
     controls: arrange::Controls,
     confirming: confirming::Confirming,
+    guide: leader::Guide,
     panes: workspace::Layout,
     laid: PaneLayout,
     companions: Companions,
@@ -723,6 +738,19 @@ impl Screen {
             self.confirming_key(app, key);
             return true;
         }
+        if self.guide.pending() {
+            return self.follow_leader(app, key);
+        }
+        if key.matches("ctrl+x") && self.controls.drag.is_none() && self.keys.borrow().has_leader() {
+            if key.kind == KeyEventKind::Press {
+                self.begin_leader(app);
+            }
+            return true;
+        }
+        self.route_key(app, key)
+    }
+
+    fn route_key(&mut self, app: &App, key: &KeyEvent) -> bool {
         if (self.controls.active() || self.controls.drag.is_some())
             && self.pressed(key, |command| (command == Command::Quit).then_some(true))
                 == KeyResolution::Runs(Command::Quit)
@@ -746,7 +774,7 @@ impl Screen {
             self.navigation.keep_list();
         }
         let bindings = self.keys.clone();
-        let routed = keys::route(&bindings.borrow(), &press, &mut Hearing { screen: self, app, key });
+        let routed = keys::route(&bindings.borrow(), &crate::keys::press(key), &mut Hearing { screen: self, app, key });
         match routed {
             Routed::Run(command) => {
                 self.run(app, command);
@@ -789,8 +817,11 @@ impl Screen {
     /// text, which is the left button's to select. What it gives back is the key a click stands for.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<KeyEvent> {
         self.touch(app);
-        if self.confirming.asks() {
-            return self.confirming_click(event);
+        if self.guide.pending() && !self.guide.visible() && matches!(event.kind, MouseEventKind::Down(_)) {
+            self.guide.dismiss(app);
+        }
+        if self.confirming.asks() || self.guide.visible() {
+            return self.overlay_click(event);
         }
         if self.control_mouse(app, event) {
             return None;
@@ -1022,12 +1053,18 @@ impl Screen {
             _ => thread.as_ref().is_some_and(|conversation| conversation.thread().running_turn.is_some()),
         };
         let focused = match self.stack().pane() {
-            Some(Pane::Thread) if self.page.message_box.is_focused() => Some(self.page.draft_of(self.on)),
+            Some(Pane::Thread)
+                if self.page.message_box.is_focused() || self.guide.held_focus(&self.page.message_box.message) =>
+            {
+                Some(self.page.draft_of(self.on))
+            }
             Some(Pane::Companion(Companion::Child(id))) => self
                 .companions
                 .children()
                 .get(&id)
-                .filter(|pane| pane.is_side_chat() && pane.writing.is_focused())
+                .filter(|pane| {
+                    pane.is_side_chat() && (pane.writing.is_focused() || self.guide.held_focus(&pane.writing))
+                })
                 .map(|_| DraftOf::Thread(id)),
             _ => None,
         };
@@ -1638,6 +1675,7 @@ impl Screen {
         message.on_paste(move |cx, text| {
             let Some(screen) = this.upgrade() else { return };
             let mut screen = screen.borrow_mut();
+            screen.guide.dismiss(cx.app());
             let of = side.map_or_else(|| screen.page.draft_of(screen.on), DraftOf::Thread);
             if screen.held() || screen.paste(cx.app(), of, text) {
                 cx.prevent_default();
@@ -1749,6 +1787,7 @@ impl Screen {
         };
         PageFacts {
             keys,
+            leader: bindings.has_leader(),
             halts,
             keyed,
             lit: self.panes.keys() == Pane::Thread,
@@ -2643,6 +2682,7 @@ impl Screen {
             self.draw_controls(app);
         }
         self.confirming.draw(app);
+        self.guide.draw(app);
         self.marks.all(app);
     }
 
@@ -2668,7 +2708,10 @@ impl Screen {
         if page {
             self.draw_page(app);
         }
-        if self.confirming.asks() {
+        if self.guide.visible() {
+            self.refresh_guide(app);
+        }
+        if self.confirming.asks() || self.guide.visible() {
             app.blur();
         }
     }

@@ -210,37 +210,60 @@ pub fn for_the_list<P: Copy + PartialEq>(keys: &Keys, press: &Press, shown: &imp
 /// The key a palette or a keys view names for the command: the latest that a press would run it with where the keys
 /// are now.
 pub fn key_shown<P: Copy + PartialEq>(keys: &Keys, command: Command, shown: &impl Shown<P>) -> Option<String> {
+    keys.effective(command, |key| key_runs(keys, key, command, shown))
+}
+
+/// Whether this particular binding reaches the command, even if it has another, preferred shortcut.
+pub fn key_runs<P: Copy + PartialEq>(keys: &Keys, key: Key, command: Command, shown: &impl Shown<P>) -> bool {
     let stack = shown.stack();
-    keys.effective(command, |key| {
-        let press = &Press::of(key);
-        let is = |pressed: KeyResolution| pressed == KeyResolution::Runs(command);
-        for (layer, ahead) in stack.walk() {
-            for ahead in ahead {
-                match resolve(keys, press, shown, |entry| ahead.holds(entry)) {
-                    KeyResolution::Runs(found) => return found == command,
-                    KeyResolution::Idle if ahead.stops_idle() => return false,
-                    _ => {}
-                }
-            }
-            match layer {
-                Layer::Pane(pane) => {
-                    let Some(keys_of) = shown.pane(pane) else { return false };
-                    let reaches = Reaches::of(keys_of);
-                    return match resolve(keys, press, shown, |entry| reaches.pane(entry.command)) {
-                        KeyResolution::Runs(found) => found == command,
-                        KeyResolution::Idle if moves(keys, press, shown) => false,
-                        _ if keys_of.holds_keys => false,
-                        _ => is(resolve(keys, press, shown, |entry| reaches.thread(entry.command))),
-                    };
-                }
-                Layer::Column(Column::Threads) => return is(resolve(keys, press, shown, |_| true)),
-                Layer::Dialog(_) => return false,
-                Layer::Page(page) if page.holds_keys() => return false,
+    let press = &Press::of(key);
+    let is = |pressed: KeyResolution| pressed == KeyResolution::Runs(command);
+    for (layer, ahead) in stack.walk() {
+        for ahead in ahead {
+            match resolve(keys, press, shown, |entry| ahead.holds(entry)) {
+                KeyResolution::Runs(found) => return found == command,
+                KeyResolution::Idle if ahead.stops_idle() => return false,
                 _ => {}
             }
         }
-        false
-    })
+        match layer {
+            Layer::Pane(pane) => {
+                let Some(keys_of) = shown.pane(pane) else { return false };
+                let reaches = Reaches::of(keys_of);
+                return match resolve(keys, press, shown, |entry| reaches.pane(entry.command)) {
+                    KeyResolution::Runs(found) => found == command,
+                    KeyResolution::Idle if moves(keys, press, shown) => false,
+                    _ if keys_of.holds_keys => false,
+                    _ => is(resolve(keys, press, shown, |entry| reaches.thread(entry.command))),
+                };
+            }
+            Layer::Column(Column::Threads) => {
+                if shown.list_asks() && !runs_over_the_list(entry_of(command)) {
+                    return false;
+                }
+                return is(resolve(keys, press, shown, |_| true));
+            }
+            Layer::Column(Column::Details) if shown.details_marked() => {
+                match resolve(keys, press, shown, |entry| entry.reach.holds(Reach::DETAILS)) {
+                    KeyResolution::Runs(found) => return found == command,
+                    KeyResolution::Idle => return false,
+                    KeyResolution::Unbound => {}
+                }
+            }
+            Layer::Dialog(kind) => {
+                return shown.opened_by(kind) == Some(command)
+                    && is(keys.pressed(
+                        press,
+                        stack.place(),
+                        |cmd| (cmd == command).then_some(true),
+                        &shown.context(),
+                    ));
+            }
+            Layer::Page(page) if page.holds_keys() => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// What the press runs where the keys are now, of the commands `reaches` holds.

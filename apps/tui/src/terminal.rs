@@ -14,7 +14,7 @@ use lithium_client::beside;
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
 use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize, Thread, ThreadId};
-use lithium_client::keys::{Command, Hint, Reach, Scroll};
+use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Press, Reach, Scroll};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
@@ -447,9 +447,25 @@ impl CompanionPane for TerminalPage {
             command => drawing.works(command),
         };
         let bindings = drawing.keys.borrow();
+        let context = KeyContext {
+            terminal_focus: true,
+            terminal_open: true,
+            turn: thread.running_turn.is_some(),
+            ..KeyContext::default()
+        };
+        let key = |command| {
+            bindings.effective(command, |key| {
+                bindings.pressed(
+                    &Press::of(key),
+                    CommandPlace::Page,
+                    |other| Some(other == command || works(other)),
+                    &context,
+                ) == KeyResolution::Runs(command)
+            })
+        };
         let keys = BarKeys {
-            back: bindings.key_of(Command::Terminal, works),
-            close: bindings.key_of(Command::TerminalClose, works),
+            back: key(Command::Terminal),
+            close: key(Command::TerminalClose),
             several: drawing.terminals > 1,
         };
         let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some(page_bar::REFRESHING));
@@ -585,16 +601,31 @@ mod tests {
         for key in ["enter", "ctrl+c", "esc", "alt+l", "alt+c", "tab"] {
             app.press(key);
         }
+        app.feed(b"\x10\x0e\x0c\x14\x18\x18");
         output(&app, b"\x1b[6n");
         // Twice: the reply is handed on as the output is taken, and reaches the screen a step after.
         settled(&app);
         settled(&app);
 
-        let expected: Vec<(Vec<u8>, bool)> = [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x1bl", b"\x1bc", b"\t"]
-            .into_iter()
-            .map(|bytes| (bytes.to_vec(), false))
-            .chain([(b"\x1b[3;3R".to_vec(), true)])
-            .collect();
+        let expected: Vec<(Vec<u8>, bool)> = [
+            &b"l"[..],
+            b"s",
+            b"\r",
+            b"\x03",
+            b"\x1b",
+            b"\x1bl",
+            b"\x1bc",
+            b"\t",
+            b"\x10",
+            b"\x0e",
+            b"\x0c",
+            b"\x14",
+            b"\x18",
+        ]
+        .into_iter()
+        .map(|bytes| (bytes.to_vec(), false))
+        .chain([(b"\x1b[3;3R".to_vec(), true)])
+        .collect();
         assert_eq!(typed(&sent), expected);
         assert!(!app.is_quitting(), "ctrl+c in the terminal quit");
     }

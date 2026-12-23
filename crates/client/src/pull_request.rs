@@ -807,7 +807,7 @@ impl PullRequestState {
             .collect(),
             Some(Prompt::Write(on)) => vec![
                 Hint::own("enter", if on.is_some() { "reply" } else { "comment" }),
-                Hint::own("shift+enter", "new line"),
+                Hint::NEWLINE,
                 Hint::own("esc", "cancel"),
             ],
             None => {

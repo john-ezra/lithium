@@ -336,7 +336,9 @@ impl View for ChildPane {
             ..beside::Doing::default()
         };
         let bindings = keys::bindings(cx);
-        beside::hints(doing, |command, does| bindings.hint(command, does, |other| self.available(other, cx)))
+        beside::hints(doing, lithium_client::keys::Host::Window, |command, does| {
+            bindings.hint(command, does, |other| self.available(other, cx))
+        })
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {

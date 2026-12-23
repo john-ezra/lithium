@@ -350,6 +350,7 @@ pub struct Followed {
 /// The review of what asks in one thread, and in the tasks under it. The words the user writes, for feedback or an
 /// answer of their own, are held by the app's line and handed in as `line` wherever they count.
 pub struct Review {
+    host: crate::keys::Host,
     asking: Option<Open>,
     /// Includes what asks in the tasks' own tasks, at any depth.
     delegated: Vec<DelegatedRequest>,
@@ -360,8 +361,8 @@ pub struct Review {
 
 impl Review {
     /// Of a thread on `machine`, keeping unsent answers in `answers`.
-    pub fn new(machine: Machine, answers: Answers) -> Self {
-        Self { asking: None, delegated: Vec::new(), delegated_private: None, machine, answers }
+    pub fn new(machine: Machine, answers: Answers, host: crate::keys::Host) -> Self {
+        Self { host, asking: None, delegated: Vec::new(), delegated_private: None, machine, answers }
     }
 
     pub fn asking(&self) -> Option<&Open> {
@@ -529,7 +530,7 @@ impl Review {
         match &asking.answering {
             Answering::Approval(approval) => approval.hints(),
             Answering::Question(call) => {
-                unanswered(item).map(|(_, questions)| question::hints(call, questions)).unwrap_or_default()
+                unanswered(item).map(|(_, questions)| question::hints(call, questions, self.host)).unwrap_or_default()
             }
         }
     }
@@ -565,7 +566,7 @@ impl Review {
         let reviewed = match &request.answering {
             Answering::Approval(_) => self.approval_key(press, line),
             Answering::Question(call) => {
-                if !call.writing() && press.matches("ctrl+x") {
+                if !call.writing() && press.matches(self.host.discard_key()) {
                     let thread_id = request.thread;
                     self.asking_turn(thread)
                         .map_or(Reviewed::Taken, |turn| Reviewed::Interrupts { thread: thread_id, turn })

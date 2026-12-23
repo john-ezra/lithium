@@ -313,11 +313,7 @@ impl ChangesState {
     /// is reachable, and to the next pane.
     pub fn hints(&self, wide: bool, scrolls: bool, reachable: bool) -> Vec<Hint> {
         if self.writing {
-            return vec![
-                Hint::own("enter", "comment"),
-                Hint::own("shift+enter", "new line"),
-                Hint::own("esc", "cancel"),
-            ];
+            return vec![Hint::own("enter", "comment"), Hint::NEWLINE, Hint::own("esc", "cancel")];
         }
         let own = self.diff.hints(wide, scrolls);
         let keys = [

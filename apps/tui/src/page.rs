@@ -231,6 +231,7 @@ pub struct PageFacts {
     /// The key of each command [`Page::named_commands`] gives and of [`Self::halts`], where the command works and its
     /// key is its own.
     pub keys: HashMap<Command, String>,
+    pub leader: bool,
     /// The command the table puts on the send button that stands in for sending now, as stopping a turn does.
     pub halts: Option<Command>,
     pub keyed: Keyed,
@@ -284,8 +285,15 @@ impl From<String> for Note {
 }
 
 /// The commands whose keys every page names.
-const NAMED: [Command; 6] =
-    [Command::Project, Command::Model, Command::Mode, Command::Settings, Command::Updates, Command::Queue];
+const NAMED: [Command; 7] = [
+    Command::Project,
+    Command::Model,
+    Command::Mode,
+    Command::Settings,
+    Command::Updates,
+    Command::Queue,
+    Command::Palette,
+];
 
 /// Those a new thread's page names besides, for where and how the thread starts.
 const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
@@ -417,10 +425,7 @@ impl Page {
         let refusal_row = margins(View::new(app).column()).child(&refusal).child(&updates).visible(false);
         // Alt+Enter is unbound so that it does nothing where neither the queue nor background sends work, rather than
         // OpenTUI's default of submitting.
-        let message = Textarea::new(app)
-            .bind("enter", EditorAction::Submit)
-            .bind("shift+enter", EditorAction::Newline)
-            .unbind("alt+enter");
+        let message = crate::keys::multiline(app).bind("enter", EditorAction::Submit).unbind("alt+enter");
         let subagent_lead = Text::new(app, "").wrap(WrapMode::None);
         let runs_alone = Text::new(app, RUNS_ALONE).wrap(WrapMode::None);
         let subagent_bar =
@@ -698,10 +703,10 @@ impl Page {
         // The page names no command's key here: the keys view lists every command's, and the cue its own.
         let hints = [
             enter.filter(|_| !steers),
-            (reachable && editing).then(|| Hint::own("ctrl+x", "remove")),
+            (reachable && editing).then(|| Hint::own(lithium_client::keys::Host::Terminal.discard_key(), "remove")),
             away.then(|| Hint::own("ctrl+end", "latest")),
             self.unattaches(unsent, on).then(|| Hint::own("backspace", "unattach")),
-            (!naming && !subagent).then(|| Hint::own("shift+enter", "new line")),
+            (!naming && !subagent).then(|| Hint::own("ctrl+j", "new line")),
             scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         ];
         let asking = self.asking(model, facts, None);
@@ -870,6 +875,12 @@ impl Page {
             if new.is_none() {
                 left.extend(label(mode, theme.muted, " · ", key(Command::Mode), 3));
             }
+        }
+        if facts.leader {
+            left.extend(label("ctrl+x shortcuts", theme.muted, STRIP_LEAD, key_named("ctrl+x").map(Click::Key), 4));
+        }
+        if let Some(search) = facts.key(Command::Palette) {
+            left.extend(label(&format!("{search} search"), theme.muted, STRIP_LEAD, key(Command::Palette), 5));
         }
         let pressed = match primary {
             Primary::Halt(command) => key(command),
@@ -1123,7 +1134,9 @@ impl Page {
         match () {
             () if key.matches("enter") => self.message_box.send(SendMode::Queued, cx),
             () if key.matches("escape") => self.message_box.end_edit(EditEnd::Cancelled, cx),
-            () if key.matches("ctrl+x") => self.message_box.end_edit(EditEnd::Removed, cx),
+            () if key.matches(lithium_client::keys::Host::Terminal.discard_key()) => {
+                self.message_box.end_edit(EditEnd::Removed, cx)
+            }
             () => return feature::Keyed::Passed,
         }
         feature::Keyed::Took

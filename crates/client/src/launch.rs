@@ -34,7 +34,7 @@ impl Request {
                 "--resume" => resume = Some(PathBuf::from(value().ok_or("--resume requires a file")?)),
                 flag if flag.starts_with('-') => return Err(format!("unknown option '{flag}'")),
                 path if path.contains('/') || matches!(path, "." | ".." | "~") => {
-                    return Err("unexpected folder argument. Press Alt+L in Lithium to choose a project".to_owned());
+                    return Err("unexpected folder argument. Choose a project from the list in Lithium".to_owned());
                 }
                 word => return Err(format!("unknown command '{word}'")),
             }
