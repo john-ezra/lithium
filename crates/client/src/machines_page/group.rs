@@ -11,6 +11,8 @@ pub(super) struct Flow {
     intent: Intent,
     /// A command from Welcome has its own previous screen. The generic picker has its own choice of intent.
     from_menu: bool,
+    /// A link entered on the local network page may still have reached the peer over Tailscale.
+    from_tailscale: bool,
     pub(super) tailnet: Option<Result<(), String>>,
     found: Vec<PairingPreview>,
     /// Only the suggested alias of a nameless standalone can be changed by the recipient.
@@ -68,8 +70,12 @@ impl Flow {
         matches!(self.stage, Stage::Local) || matches!(self.stage, Stage::Tailscale) && self.ready()
     }
 
-    fn source(&self, plan: &PairingPlan) -> Stage {
-        if self.intent == Intent::Invitation || !plan.preview.over_tailscale { Stage::Local } else { Stage::Tailscale }
+    pub(super) fn offers_updates(&self) -> bool {
+        matches!(self.stage, Stage::Method | Stage::Local | Stage::Tailscale)
+    }
+
+    fn source(&self) -> Stage {
+        if self.from_tailscale { Stage::Tailscale } else { Stage::Local }
     }
 
     fn switch_intent(&self) -> Option<(Row, Intent)> {
@@ -141,6 +147,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     fn method(&mut self, intent: Intent, asking: &mut impl Asking<Ticket = T>) {
         self.flow.intent = intent;
         self.show(Stage::Method);
+        self.reading_release = Some(asking.release_status());
         // Asking Tailscale on this machine for its status contacts none of the devices it lists.
         self.send(Asked::Devices, asking);
     }
@@ -162,7 +169,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
     }
 
-    pub(super) fn paste_shortcut(&mut self) {
+    pub(super) fn paste_shortcut(&mut self, asking: &mut impl Asking<Ticket = T>) {
+        self.reading_release = Some(asking.release_status());
         self.opened = Some(Destination::Add);
         self.code = None;
         self.flow = Flow::default();
@@ -201,9 +209,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Stage::Kind(plan) if matches!(plan.goal, PairingGoal::FormHere | PairingGoal::FormThere) => {
                 self.show(Stage::Hub(plan));
             }
-            Stage::Review(plan) | Stage::Kind(plan) | Stage::Hub(plan) => {
-                self.show(self.flow.source(&plan));
-            }
+            Stage::Review(_) | Stage::Kind(_) | Stage::Hub(_) => self.show(self.flow.source()),
         }
         true
     }
@@ -234,12 +240,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 self.show(Stage::Tailscale);
                 if self.flow.ready() {
                     self.ask(Asked::Discover, asking);
+                } else if self.flow.tailnet.is_none() && self.listing.is_none() {
+                    self.send(Asked::Devices, asking);
                 }
             }
             Row::CheckAgain => {
                 self.flow.found.clear();
                 self.flow.tailnet = None;
                 self.cursor = Some(Row::CheckAgain);
+                self.reading_release = Some(asking.release_status());
                 self.send(Asked::Devices, asking);
             }
             Row::Device(id) => {
@@ -290,7 +299,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         if !preview.can_pair {
             self.cursor = Some(Row::ByCode);
-            self.said = Some(("On the other machine, open Settings > Environments and choose Allow my Tailscale devices, then check again. To require a code, select This machine > Can be reached by > Machines paired by code. Press Alt+K and choose Create pairing link, then Use existing addresses.".into(), true));
+            self.said = Some(("On the other machine, open Settings > Environments and choose Allow my Tailscale devices, then check again. To require a code, select This machine > Can be reached by > Machines paired by code. Press Alt+K and choose Create pairing link, then Tailscale only.".into(), true));
             return;
         }
         if matches!(self.flow.stage, Stage::Tailscale) && !preview.over_tailscale {
@@ -308,6 +317,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         } else {
             PairingGoal::FormThere
         };
+        self.flow.from_tailscale = matches!(self.flow.stage, Stage::Tailscale);
         self.flow.may_name = code.is_some() && preview.group.is_none() && preview.name == self.other_name(1);
         let plan = Box::new(PairingPlan { preview, code, goal, kind: here.kind, lan: false });
         self.show(match goal {
@@ -335,15 +345,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 self.said = Some((pairing::paired(&fit.one_line(&name)), false));
                 return;
             }
-            (Asked::ConfirmPairing(plan), Err(reason)) => {
-                self.show(self.flow.source(&plan));
+            (Asked::ConfirmPairing(_), Err(reason)) => {
+                self.show(self.flow.source());
                 reason
             }
             (_, Err(reason)) => reason,
             _ => NOT_ASKED.to_owned(),
         };
         let retry = if matches!(self.flow.stage, Stage::Local) {
-            "Check the address or ask for a fresh link."
+            "Check the address or ask for a fresh link. Compare versions in Updates on both machines."
         } else {
             "Check again to refresh the list."
         };
@@ -359,6 +369,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             if matches!(self.flow.stage, Stage::Tailscale) {
                 keys.push(Hint::own("r", "check again"));
+            }
+            if self.flow.offers_updates() {
+                keys.push(Hint::own("u", "updates"));
             }
         }
         keys.extend(MOVE_KEYS.iter().cloned());
@@ -410,8 +423,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     _ => "On your other machine",
                 };
                 lines.text(other.into());
-                lines.said("1. Open Lithium and press Alt+K.", 0);
-                lines.said("2. Choose Create pairing link.", 0);
+                lines.said("1. Open Lithium. If you see Welcome, press Esc.", 0);
+                lines.said("2. Press Alt+K and choose Create pairing link.", 0);
                 lines.said("3. If asked, choose Local network and enable access.", 0);
                 lines.said("4. Copy the pairing link. It expires in five minutes.", 0);
                 lines.drawn.push(Line::Gap);
@@ -424,7 +437,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 lines.text("Create pairing link".into());
                 lines.action(Row::NetworkLink, "Local network");
                 lines.said("Enable local network access to share a link on this network.", 4);
-                lines.action(Row::ExistingLink, "Use existing addresses");
+                lines.action(Row::ExistingLink, "Tailscale only");
                 if let Some(here) = &self.reachable {
                     lines.said(&addresses(&here.listening), 4);
                 }
@@ -480,6 +493,17 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 }
             }
         }
+        if self.flow.offers_updates() {
+            let app = if crate::reopen::program() == "lithium-gui" { "Desktop" } else { "TUI" };
+            let version = format!("This machine · {app} {}", crate::VERSION);
+            match &self.release {
+                Some(release) => {
+                    let daemon = fit.one_line(&release.running);
+                    lines.said(&format!("{version} · Daemon {daemon} · {:?} updates", release.channel), 0);
+                }
+                None => lines.said(&version, 0),
+            }
+        }
     }
 
     fn tailscale_lines(&self, lines: &mut Lines) {
@@ -507,10 +531,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     (false, false) => "The machines found already belong to groups. Choose Join an existing group.",
                 };
                 lines.said(empty, 0);
-                lines.said("On your other machine, sign in to the same Tailscale account and open Lithium. In Settings > Environments choose Allow my Tailscale devices.", 0);
-                if let Some(release) = &self.release {
-                    let running = fit.one_line(&release.running);
-                    lines.said(&format!("This machine · Daemon {running} · {:?} updates", release.channel), 0);
+                if self.flow.found.is_empty() {
+                    lines.said("Open Lithium on the other machine and check that Tailscale uses the same account.", 0);
+                    lines.said("Compare versions in Updates on both machines. Older releases can't review pairing.", 0);
                 }
             }
             Some(Ok(())) => {
