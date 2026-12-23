@@ -6,6 +6,10 @@ use crate::dialogs::DialogOpen;
 use lithium_client::welcome::{self, FirstLaunch, Next, Setup};
 
 impl Screen {
+    pub(super) fn pairing_from_welcome(&self) -> bool {
+        self.interface.kept().setup() == Some(Setup::Welcome)
+    }
+
     pub(super) fn defer_setup(&mut self) {
         self.staging.resume_setup = false;
         self.interface.set_setup(Some(Setup::Later));

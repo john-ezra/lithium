@@ -1924,7 +1924,11 @@ impl Screen {
         self.place_companions(height);
         self.beside.set(self.columns.details, height);
         let dialog = self.stack().dialog();
-        let welcome = dialog == Some(DialogKind::Welcome) && self.dialogs.borrow().welcome.first_launch();
+        let welcome = match dialog {
+            Some(DialogKind::Welcome) => self.dialogs.borrow().welcome.first_launch(),
+            Some(DialogKind::Machines) => self.pairing_from_welcome(),
+            _ => false,
+        };
         self.details.view.width(self.columns.details).visible(self.columns.details > 0 && !welcome);
         self.threads.set(if beside { self.columns.threads } else { width }, height);
         self.list.set_column(beside);

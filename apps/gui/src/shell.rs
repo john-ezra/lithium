@@ -548,7 +548,11 @@ impl Shell {
         let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
         self.dialog = Some(kind);
-        self.welcoming = matches!(opening, Opening::Welcome { first: true, .. } | Opening::ResumeSetup);
+        self.welcoming = match opening {
+            Opening::Welcome { first: true, .. } | Opening::ResumeSetup | Opening::Plain(DialogKind::Welcome) => true,
+            Opening::Pairing(_) => crate::preferences::setup(cx) == Some(lithium_client::welcome::Setup::Welcome),
+            _ => false,
+        };
         self.give_keys(window, cx);
     }
 
