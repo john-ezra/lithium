@@ -34,7 +34,7 @@ enum Change {
     Kind(MachineKind),
     By(ReachableBy),
     Lan(bool),
-    Pair { kind: MachineKind, serve: bool, tailnet: bool, lan: bool },
+    Pair { kind: MachineKind, serve: bool, tailnet: Option<ReachableBy>, lan: bool },
 }
 
 type ReachableRequest = (Change, oneshot::Sender<Result<(), String>>);
@@ -79,7 +79,7 @@ impl Listeners {
                 None
             } else if lan == Some(true) {
                 Some(ReachableBy::Code)
-            } else if lan.is_none() || kept.lan.is_none() && !self.named.is_empty() {
+            } else if lan.is_none() || kept.lan.is_none() && self.named == [ListenAddress::TailscaleAfterKind] {
                 Some(ReachableBy::Tailscale)
             } else {
                 None
@@ -93,25 +93,25 @@ impl Listeners {
         current: Standing,
         kind: MachineKind,
         serve: bool,
-        tailnet: bool,
+        tailnet: Option<ReachableBy>,
         lan: bool,
     ) -> Result<Own, String> {
         let mut kept = Own { kind, closed: false, ..self.kept };
         if lan {
-            if tailnet || !configurable(&self.named) {
+            if tailnet.is_some() || !configurable(&self.named) {
                 return Err("Local network listening cannot be enabled for this pairing.".into());
             }
             if current.lan != Some(true) {
                 kept.lan = Some(true);
                 kept.by = current.by;
             }
-        } else if serve && !tailnet && current.lan == Some(false) {
+        } else if serve && tailnet.is_none() && current.lan == Some(false) {
             return Err("Enable local network listening on this machine before pairing.".into());
         } else if current.by.is_none() {
             // A service without a saved LAN choice would otherwise default to Tailscale on restart.
             kept.lan = Some(false);
-            if serve && tailnet {
-                kept.by = Some(ReachableBy::Tailscale);
+            if serve {
+                kept.by = tailnet;
             }
         }
         Ok(kept)
@@ -134,10 +134,11 @@ impl Own {
 
 // The service supplies TailscaleAfterKind in the absence of an explicit LITHIUM_LISTEN.
 fn configurable(named: &[ListenAddress]) -> bool {
-    named.is_empty() || named == [ListenAddress::TailscaleAfterKind]
+    matches!(named, [] | [ListenAddress::TailscaleAfterKind | ListenAddress::TailscalePreview])
 }
 
 pub(super) fn places(named: &[ListenAddress], lan: bool) -> Vec<ListenAddress> {
+    let named = if named == [ListenAddress::TailscalePreview] { &[] } else { named };
     if lan && configurable(named) {
         vec![ListenAddress::Lan { port: SHARED_PORT }]
     } else if named.is_empty() && tailscale::installed() {
@@ -283,7 +284,12 @@ impl Machines {
 
     pub(super) async fn prepare_pairing(&self, plan: &PairingPlan) -> Result<(), String> {
         let serve = plan.goal == PairingGoal::FormHere || plan.kind != MachineKind::Controller;
-        self.change_own(Change::Pair { kind: plan.kind, serve, tailnet: plan.code.is_none(), lan: plan.lan }).await?;
+        let tailnet = plan.preview.over_tailscale.then_some(if plan.code.is_some() {
+            ReachableBy::Code
+        } else {
+            ReachableBy::Tailscale
+        });
+        self.change_own(Change::Pair { kind: plan.kind, serve, tailnet, lan: plan.lan }).await?;
         if serve && lock(&self.listening).is_empty() {
             return Err("This machine could not start listening. Check the network and try again.".into());
         }
@@ -383,10 +389,7 @@ impl Machines {
     /// Only the Tailscale review exchange is admitted here. This address is never advertised to the group
     /// or counted as a listener when choosing a hub. An explicit opt-out continues to win.
     fn offer_preview(self: &Arc<Self>, listeners: &mut Listeners) {
-        if listeners.kept.closed
-            || !configurable(&listeners.named)
-            || listeners.named.is_empty() && std::env::var_os("LITHIUM_LISTEN").is_some()
-        {
+        if listeners.kept.closed || listeners.named.is_empty() || !configurable(&listeners.named) {
             return;
         }
         let machines = self.clone();

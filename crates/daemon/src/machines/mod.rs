@@ -781,6 +781,8 @@ pub enum ListenAddress {
         port: u16,
     },
     TailscaleAfterKind,
+    /// When no listening addresses were specified, offer a preview on Tailscale without enabling pairing.
+    TailscalePreview,
     /// Every address of this machine, answering only nearby machines.
     Lan {
         port: u16,
@@ -805,7 +807,7 @@ impl ListenAddress {
             Self::At(address) => {
                 format!("cannot listen for other machines at {address} yet, and will try again: {why}")
             }
-            Self::Tailscale { .. } | Self::TailscaleAfterKind => format!(
+            Self::Tailscale { .. } | Self::TailscaleAfterKind | Self::TailscalePreview => format!(
                 "cannot listen for other machines at this machine's Tailscale address yet, and will try again: {why}"
             ),
             Self::Lan { port } => {
@@ -817,7 +819,7 @@ impl ListenAddress {
         let address = match self {
             Self::At(address) => address,
             Self::Lan { port } => SocketAddr::from(([0, 0, 0, 0], port)),
-            Self::Tailscale { .. } | Self::TailscaleAfterKind => {
+            Self::Tailscale { .. } | Self::TailscaleAfterKind | Self::TailscalePreview => {
                 let port = match self {
                     Self::Tailscale { port } => port,
                     _ => SHARED_PORT,
@@ -834,7 +836,9 @@ impl ListenAddress {
 }
 
 pub fn listen_addresses() -> Result<Vec<ListenAddress>, String> {
-    let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
+    let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else {
+        return Ok(vec![ListenAddress::TailscalePreview]);
+    };
     if listen == AFTER_KIND {
         return Ok(vec![ListenAddress::TailscaleAfterKind]);
     }
