@@ -138,6 +138,7 @@ pub enum Row {
     HubHere,
     HubThere,
     UseAs(MachineKind),
+    PeerName,
     Review,
 }
 
@@ -180,9 +181,11 @@ enum Prompt {
     Link,
     Address,
     Code(SocketAddr),
+    PeerName,
+    InviteName,
     Review,
     Tailnet,
-    Lan(Option<Asked>),
+    Lan(Option<String>),
     CreateGroup,
     TransferHub(String),
     TurnOff(Switch, Asked),
@@ -343,12 +346,11 @@ pub struct MachinesPage<T> {
     release: Option<ReleaseStatus>,
     reading_release: Option<T>,
     startup: Option<Startup<T>>,
-    tailnet: Option<Result<(), String>>,
     /// Waits apart from `waiting`, as Tailscale may be slow to answer and nothing else on the page waits on it.
     listing: Option<T>,
     cursor: Option<Row>,
     choosing: Option<Choosing>,
-    pairing: Option<Asked>,
+    invite_after_access: Option<String>,
     refused: Option<(Choosing, String)>,
     asking: Option<(Prompt, String)>,
     /// A question to confirm that the app asks apart from the page, as a dialog of its own, until it is answered.
@@ -368,12 +370,8 @@ pub struct MachinesPage<T> {
 
 const MOVE_KEYS: &[Hint] = &[Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
-const PAGE_KEYS: &[Hint] = &[
-    Hint::own("p", "paste link"),
-    Hint::own("a", "create link"),
-    Hint::own("r", "refresh"),
-    Hint::own("u", "updates"),
-];
+const PAGE_KEYS: &[Hint] =
+    &[Hint::own("p", "paste link"), Hint::own("a", "named link"), Hint::own("r", "refresh"), Hint::own("u", "updates")];
 
 impl<T: Copy + Eq> Default for MachinesPage<T> {
     fn default() -> Self {
@@ -389,11 +387,10 @@ impl<T: Copy + Eq> Default for MachinesPage<T> {
             release: None,
             reading_release: None,
             startup: None,
-            tailnet: None,
             listing: None,
             cursor: None,
             choosing: None,
-            pairing: None,
+            invite_after_access: None,
             refused: None,
             asking: None,
             apart: None,
@@ -419,7 +416,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
         self.follow(asking);
         self.cursor = self.group.as_ref().map(initial_row);
         match command {
-            Some(Command::CreatePairingLink) => self.make_link(asking),
+            Some(Command::CreatePairingLink) => {
+                self.cursor = Some(Row::MakeLink);
+                self.make_link(self.other_name(2), asking);
+            }
             Some(command) => self.begin(command, asking),
             None => self.send(Asked::Refresh, asking),
         }
@@ -447,10 +447,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
         self.code = None;
         self.flow = Flow::default();
         self.listing = None;
-        self.tailnet = None;
         self.reading_release = None;
-        (self.asking, self.apart, self.choosing, self.refused, self.pairing) = (None, None, None, None, None);
+        (self.asking, self.apart, self.choosing, self.refused, self.invite_after_access) =
+            (None, None, None, None, None);
         self.cancel_read();
+        self.waiting.take_if(|(_, asked)| matches!(asked, Asked::Allow(_)));
     }
 
     /// A question about a member goes once anything of it the view switches changes, so what is confirmed is always
@@ -498,7 +499,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     fn send(&mut self, asked: Asked, asking: &mut impl Asking<Ticket = T>) {
         if self.opened == Some(Destination::Add)
-            && (asked == Asked::Refresh || asked == Asked::Devices && self.tailnet.is_none())
+            && (asked == Asked::Refresh || asked == Asked::Devices && self.flow.tailnet.is_none())
         {
             self.reading_release = Some(asking.release_status());
         }
@@ -519,15 +520,18 @@ impl<T: Copy + Eq> MachinesPage<T> {
     pub fn daemon_lost(&mut self) {
         self.code = None;
         self.flow = Flow::default();
-        self.tailnet = None;
         self.listing = None;
         self.release = None;
         self.reading_release = None;
         self.startup = None;
-        self.pairing = None;
+        self.invite_after_access = None;
         (self.reachable, self.choosing, self.refused, self.apart) = (None, None, None, None);
         self.keeping_cursor(|page| page.lost = true);
-        self.asking.take_if(|(asking, _)| asking.confirms());
+        self.asking = None;
+        if self.opened == Some(Destination::Add) {
+            self.opened = None;
+            self.cursor = Some(Row::Open(Destination::Add));
+        }
         if self.waiting.take().is_some() || self.settling {
             self.said = Some(("The daemon was lost before it answered: ask again once it is back.".to_owned(), true));
         }
@@ -583,14 +587,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
     fn answered(&mut self, ticket: T, response: Response, asking: &mut impl Asking<Ticket = T>, fit: &dyn Fit) {
         let answer = answered(response);
         if self.listing.take_if(|waits_on| *waits_on == ticket).is_some() {
-            self.tailnet = Some(match answer {
+            self.flow.tailnet = Some(match answer {
                 Ok(MachinesResponse::Tailnet(_)) => Ok(()),
                 Err(reason) => Err(reason),
                 Ok(_) => Err(NOT_ASKED.to_owned()),
             });
-            if self.opened == Some(Destination::Add)
-                && matches!(self.flow.stage, Stage::Tailscale)
-                && matches!(self.tailnet, Some(Ok(())))
+            if self.opened == Some(Destination::Add) && matches!(self.flow.stage, Stage::Tailscale) && self.flow.ready()
             {
                 self.ask(Asked::Discover, asking);
             }
@@ -601,13 +603,13 @@ impl<T: Copy + Eq> MachinesPage<T> {
             return self.pairing_answer(asked, answer, fit);
         }
         if matches!(asked, Asked::SetReachability(_) | Asked::SetLan(_)) {
-            let pairing = self.pairing.take();
+            let invite = self.invite_after_access.take();
             let reason = match answer {
                 Ok(MachinesResponse::Reachability { listening, .. }) => {
                     if listening.is_empty() && !matches!(asked, Asked::SetLan(false)) {
                         self.said = Some(("No listening address yet. Check your network and that port 7300 is available, then refresh.".into(), true));
-                    } else if let Some(pairing) = pairing {
-                        self.ask(pairing, asking);
+                    } else if let Some(name) = invite {
+                        self.ask(Asked::Allow(name), asking);
                     } else {
                         self.settling = !self.reached_since_asked;
                         self.said = match asked {
@@ -678,8 +680,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             (Asked::Allow(_), Ok(MachinesResponse::Code { id, code, .. })) => {
                 self.code = Some(Code { id, code });
+                self.flow = Flow::default();
                 self.opened = Some(Destination::Here);
                 self.cursor = Some(Row::CopyLink);
+                self.request_startup(None, asking);
                 None
             }
             (Asked::Switch { name, on }, Ok(MachinesResponse::Switched { told, not_told })) => {
@@ -804,8 +808,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
             {
                 return Some(Leave::Providers(member.name.clone()));
             }
-            () if press.matches("p") => self.paste_shortcut(asking),
-            () if press.matches("a") => self.make_link(asking),
+            () if press.matches("p") => self.paste_shortcut(),
+            () if press.matches("a") => self.asking = Some((Prompt::InviteName, String::new())),
             () if press.matches("enter") => return self.enter(asking),
             () => {}
         }
@@ -865,7 +869,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 false => self.confirm(Prompt::Lan(None)),
             },
             Some(Row::CopyLink) => return Some(Leave::CopyLink),
-            Some(Row::MakeLink) => self.make_link(asking),
+            Some(Row::MakeLink) => self.make_link(self.other_name(2), asking),
             _ => {}
         }
         None
@@ -888,7 +892,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// Text pasted where the page asks for words, on one line.
     pub fn paste(&mut self, text: &str) {
         if self.opened == Some(Destination::Add)
-            && matches!(self.flow.stage, Stage::Local)
+            && self.flow.accepts_link()
             && !self.busy()
             && is_pairing_link(text)
             && self.apart.is_none()
@@ -936,7 +940,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let among = on.among();
         let at = among.iter().position(|each| *each == on).unwrap_or(0);
         match () {
-            () if press.matches("escape") => (self.choosing, self.refused, self.pairing) = (None, None, None),
+            () if press.matches("escape") => {
+                (self.choosing, self.refused, self.invite_after_access) = (None, None, None)
+            }
             () if press.matches("up") => self.choosing = among.get(at.saturating_sub(1)).cloned(),
             () if press.matches("down") => self.choosing = among.get((at + 1).min(among.len() - 1)).cloned(),
             () if press.repeat || self.busy() => {}
@@ -1023,8 +1029,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 let Stage::Review(plan) = &self.flow.stage else { return };
                 Asked::ConfirmPairing(plan.clone())
             }
-            Prompt::Lan(pairing) => {
-                self.pairing = pairing;
+            Prompt::Lan(invite) => {
+                self.invite_after_access = invite;
                 Asked::SetLan(true)
             }
             Prompt::Tailnet => Asked::SetReachability(ReachableBy::Tailscale),
@@ -1034,7 +1040,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Prompt::TurnOff(_, off) => off,
             Prompt::Controller(machine) => Asked::SetKind { machine, kind: MachineKind::Controller },
             Prompt::Revoke(id, _) => Asked::Revoke(id),
-            Prompt::Link | Prompt::Address | Prompt::Code(_) => return,
+            Prompt::Link | Prompt::Address | Prompt::Code(_) | Prompt::InviteName | Prompt::PeerName => return,
         };
         self.ask(confirmed, asking);
     }
@@ -1122,7 +1128,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     }
                 }
             }
-            Prompt::Link | Prompt::Address | Prompt::Code(_) => return None,
+            Prompt::Link | Prompt::Address | Prompt::Code(_) | Prompt::InviteName | Prompt::PeerName => return None,
         };
         Some(Confirming { question, says, go })
     }
@@ -1145,6 +1151,19 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let Some((prompt, typed)) = self.asking.take() else { return };
         let typed = typed.trim();
         let parsed = match prompt {
+            Prompt::PeerName => {
+                if let Stage::Review(plan) = &mut self.flow.stage
+                    && !typed.is_empty()
+                {
+                    plan.preview.name = typed.to_owned();
+                }
+                self.cursor = Some(Row::Review);
+                return;
+            }
+            Prompt::InviteName => {
+                let name = if typed.is_empty() { self.other_name(2) } else { typed.to_owned() };
+                return self.make_link(name, asking);
+            }
             Prompt::Link => read_pairing_link(typed),
             Prompt::Address => match typed.parse() {
                 Ok(address) => {
@@ -1312,6 +1331,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
     pub fn prompt(&self, fit: &dyn Fit) -> Option<(String, String)> {
         let (asking, typed) = self.asking.as_ref().filter(|(prompt, _)| !prompt.confirms())?;
         let question = match asking {
+            Prompt::PeerName => "Name for the other machine  ".to_owned(),
+            Prompt::InviteName => format!("Invite a machine [{}]  ", self.other_name(2)),
             Prompt::Link => "Pairing link  ".to_owned(),
             Prompt::Address => "Address and port  ".to_owned(),
             Prompt::Code(address) => format!("Pairing code from {address}: "),
@@ -1412,8 +1433,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
         }
         lines.drawn.push(Line::Gap);
-        if let Some((listed, code)) = self.invitation() {
-            let name = fit.one_line(&listed.name);
+        if let Some((_, code)) = self.invitation() {
             let address = self.reachable.as_ref().map_or(&[][..], |here| &here.listening[..]);
             lines.action(Row::CopyLink, "Copy pairing link");
             if address.is_empty() {
@@ -1422,9 +1442,14 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 lines.drawn.push(Line::Secret { text: pairing_link(address, code), code: false });
                 let action =
                     if joining(group) { "Form a group with another machine" } else { "Join an existing group" };
-                lines.said(&format!("On {name}, choose {action}, then Local network and paste the link."), 4);
+                let network = if self.reachable.as_ref().is_some_and(|here| here.lan == Some(false)) {
+                    "Tailscale"
+                } else {
+                    "Local network"
+                };
+                lines.said(&format!("On the other machine, choose {action}, then {network} and paste the link."), 4);
                 lines.said("Keep the link private. It works once.", 4);
-                lines.said(&format!("Or enter {} and this code", address[0]), 4);
+                lines.said(&format!("Or enter one of these addresses and the code below. {}", addresses(address)), 4);
             }
             lines.drawn.push(Line::Secret { text: code.written(), code: true });
         }
