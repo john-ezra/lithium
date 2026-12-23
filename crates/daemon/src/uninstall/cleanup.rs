@@ -83,13 +83,15 @@ impl Data {
             unchanged(file, log)?;
         }
 
+        let export = library.filter(|_| choices.library == Library::Export);
+        if let Some(library) = export {
+            library.export(choices.update_links)?;
+            let folder = library.destination.file_name().unwrap().to_string_lossy();
+            println!("\n  Your agent configuration has been exported to");
+            println!("  the {folder} folder in your home directory.");
+            println!("\n  ~/{folder}/");
+        }
         if let Some(library) = library {
-            if choices.library == Library::Export {
-                library.export(choices.update_links)?;
-                let folder = library.destination.file_name().unwrap().to_string_lossy();
-                println!("Your agent configuration has been exported to the {folder} folder in your home directory.");
-                println!("  ~/{folder}/");
-            }
             library.remove()?;
         }
         for item in self.selected(choices) {
@@ -113,13 +115,16 @@ impl Data {
             remove_empty(&self.home.path().join("skills"))?;
         }
         if remove_empty(self.home.path())? {
-            println!("All local Lithium data removed.");
+            if export.is_none() {
+                println!("All local Lithium data removed.");
+            }
         } else {
+            println!();
             let bytes = self.bytes_removed(choices);
             if bytes > 0 {
-                println!("About {} recovered.", review::size(bytes));
+                println!("  About {} recovered.", review::size(bytes));
             }
-            println!("Remaining files kept in {}/", review::location(self.home.path()));
+            println!("  Remaining files kept in {}/", review::location(self.home.path()));
         }
         Ok(())
     }
