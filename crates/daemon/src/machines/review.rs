@@ -31,16 +31,19 @@ enum Decision {
 
 fn agreement(
     goal: PairingGoal,
-    caller: Option<[u8; 16]>,
-    target: Option<[u8; 16]>,
+    here: Option<GroupPreview>,
+    there: Option<[u8; 16]>,
     outgoing: bool,
 ) -> Result<Agreement, String> {
-    let caller_invites = match (goal, caller, target) {
-        (PairingGoal::FormHere, None, None) | (PairingGoal::Add, Some(_), None) => true,
-        (PairingGoal::FormThere, None, None) | (PairingGoal::Join, None, Some(_)) => false,
-        _ => return Err(CHANGED.into()),
-    };
-    Ok(Agreement::Reviewed { host: caller_invites == outgoing, group: caller.or(target) })
+    use PairingGoal::{Add, FormHere, FormThere, Join};
+
+    match (goal, outgoing, here, there) {
+        (FormHere, true, None, None) | (FormThere, false, None, None) => Ok(Agreement::Invite(None)),
+        (FormThere, true, None, None) | (FormHere, false, None, None) => Ok(Agreement::Join(None)),
+        (Add, true, Some(group), None) | (Join, false, Some(group), None) => Ok(Agreement::Invite(Some(group))),
+        (Join, true, None, Some(id)) | (Add, false, None, Some(id)) => Ok(Agreement::Join(Some(id))),
+        _ => Err(CHANGED.into()),
+    }
 }
 
 impl Contact {
@@ -112,7 +115,7 @@ impl Machines {
         if shown != self.describe(code.is_some()).map_err(io::Error::other)? {
             return Err(io::Error::other(CHANGED));
         }
-        let agreement = agreement(goal, caller, shown.group.map(|g| g.id), false).map_err(io::Error::other)?;
+        let agreement = agreement(goal, shown.group, caller, false).map_err(io::Error::other)?;
         if port == Some(0) || (goal == PairingGoal::FormHere && port.is_none()) {
             return Err(io::Error::other("The selected hub needs a listening address."));
         }
@@ -137,7 +140,8 @@ impl Machines {
             None => self.reach_tailnet(address).await?,
         };
         let mut preview = contact.description(plan.code.is_some()).await?;
-        preview.local_group = self.roster()?.group_id();
+        let here = self.roster()?.group_preview();
+        preview.local_group = here.as_ref().map(|g| g.id);
         if !preview.can_pair {
             return Err("Enable Tailscale pairing on the other machine and search again.".into());
         }
@@ -145,7 +149,7 @@ impl Machines {
             return Err(CHANGED.into());
         }
         let caller = preview.local_group;
-        let agreement = agreement(plan.goal, caller, preview.group.map(|g| g.id), true)?;
+        let agreement = agreement(plan.goal, here, preview.group.map(|g| g.id), true)?;
         let Contact { mut stream, mut transport, mut peer } = contact;
         peer.naming = MemberName::Found(preview.name);
         if plan.goal != PairingGoal::Add {
