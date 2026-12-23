@@ -1057,10 +1057,14 @@ main() {
     if [ "$legacy-$owner" = combined-mise ]; then
         fail "Lithium in $versions is one combined package, which cannot hand itself over. Run this without --mise first, which moves it to separate packages, then run it again with --mise"
     fi
-    if moving && [ "$channel" != "$kept" ]; then
-        # A machine follows the channel chosen in Settings, whichever builds are installed, so a move on that channel
-        # may have no release to install from. Choosing the channel first always has one.
-        fail "this machine follows $kept, and this asks for $channel. A move keeps the channel: choose $channel in Settings > Updates first, then run this again"
+    # The release header is the default channel for a script installation. Adding an app must not change it.
+    # Only mise accepts an explicit channel change through the install command.
+    if [ "$action" = install ] && [ -n "$kept" ] && [ "$channel" != "$kept" ]; then
+        if [ -n "$bundle" ]; then
+            fail "this machine follows $kept. Download its $kept desktop installer or change channels in Settings first."
+        elif moving || [ "$owner" != mise ]; then
+            fail "this machine follows $kept. Use the $kept install command or choose $channel in Settings > Updates first."
+        fi
     fi
     if [ "$owner" = mise ] && [ "$action" != plan ]; then
         if ! command -v mise >/dev/null 2>&1; then
@@ -1073,8 +1077,6 @@ main() {
     channel=${channel:-stable}
     case "$channel" in stable|dev) ;; *) fail "unknown update channel" ;; esac
     if [ -n "$bundle" ]; then
-        [ -z "$kept" ] || [ "$channel" = "$kept" ] ||
-            fail "this machine follows $kept. Download its $kept desktop installer or change channels in Settings first."
         gui=$existing/lithium-gui
         if [ "$owner" = mise ]; then gui=$(mise_command lithium-gui); fi
         if [ -n "$holder" ] && [ -x "$gui" ]; then state=installed

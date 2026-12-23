@@ -97,7 +97,7 @@ function check(home) {
     }
     rmSync(root, { recursive: true });
   }
-  execFileSync("sh", ["install.sh", `--${channel}`, "--no-service", "--tui"], { env, stdio: "inherit" });
+  execFileSync("sh", ["install.sh", `--${channel}`, "--no-service"], { env, stdio: "inherit" });
   // An installation can run every program and still have no working path to its next update.
   const installed = { cwd: home, env, encoding: "utf8", timeout: 60_000 };
   execFileSync(join(home, "bin", "lithium"), ["update"], installed);
