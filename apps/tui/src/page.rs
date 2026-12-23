@@ -4,7 +4,8 @@
 
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
-use crate::feature::{self, Ask, Context, Lent, Model, Tone};
+use crate::conversation::Conversation;
+use crate::feature::{self, Answer, Ask, Context, Feature, Model, Tone};
 use crate::find;
 use crate::fit::{Columns, columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::{Lane, Room};
@@ -19,14 +20,13 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, toned};
 use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
 use lithium_client::conversation::words::outcome;
-use lithium_client::daemons::Daemons;
+use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Action, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState};
 use lithium_client::down::{CATCHING_UP, Down, choose_provider};
 use lithium_client::goal;
 use lithium_client::group::NO_PROJECT;
 use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
-use lithium_client::keys::PageLayer;
-use lithium_client::keys::{Command, Hint};
+use lithium_client::keys::{Command, Hint, Owner, PageLayer, ThreadPane, entry_of};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::message_box::recall::Direction;
@@ -174,7 +174,8 @@ impl Left {
 
 /// The page: the thread shown with its conversation, or a new thread with the question that starts it, under a bar
 /// and the session row, over the message box and the rows around it. It holds what it shows and the box, draws all of
-/// it from the model and from the facts the shell works out once per draw, and shares out its own rows.
+/// it from the model and from the facts the shell works out once per draw, and shares out its own rows. A side chat
+/// shows on one of its own, in a pane beside the thread's, as T3 Code shows one in the view its threads show in.
 pub struct Page {
     pub shown: Shown,
     pub message_box: MessageBox,
@@ -184,7 +185,7 @@ pub struct Page {
     /// The keys the page names, which the keys view lists too.
     pub named: KeysLine,
     pub view: View,
-    /// The thread's pane.
+    /// The pane it shows in.
     pub room: Room,
     /// What the conversation, the message box, and the rows around them keep to.
     pub lane: Lane,
@@ -235,7 +236,7 @@ pub struct PageFacts {
     /// The command the table puts on the send button that stands in for sending now, as stopping a turn does.
     pub halts: Option<Command>,
     pub keyed: Keyed,
-    /// Whether the thread's pane is the one the panes give the keys to, which lights the box's edge.
+    /// Whether the page's pane is the one the panes give the keys to, which lights the box's edge.
     pub lit: bool,
     /// Whether a pane beside covers the thread's, which then keeps only its bar and session row.
     pub covered: bool,
@@ -326,14 +327,14 @@ pub enum Part {
 /// Lent to the page as it acts: the context each of its features acts through in turn, which keeps what each asked,
 /// in the order asked.
 pub struct Around<'a> {
-    lent: Lent<'a>,
+    cx: &'a mut dyn Context,
     part: Part,
     asked: Vec<(Part, Vec<Ask>)>,
 }
 
 impl<'a> Around<'a> {
-    pub fn new(lent: Lent<'a>) -> Self {
-        Self { lent, part: Part::MessageBox, asked: Vec::new() }
+    pub fn new(cx: &'a mut dyn Context) -> Self {
+        Self { cx, part: Part::MessageBox, asked: Vec::new() }
     }
 
     fn by(&mut self, part: Part) -> &mut dyn Context {
@@ -349,11 +350,11 @@ impl<'a> Around<'a> {
 
 impl Context for Around<'_> {
     fn model(&self) -> Model<'_> {
-        self.lent.model()
+        self.cx.model()
     }
 
     fn daemons(&mut self) -> &mut Daemons {
-        self.lent.daemons()
+        self.cx.daemons()
     }
 
     fn queue(&mut self, ask: Ask) {
@@ -402,7 +403,7 @@ const STRIP_LEAD: &str = " │ ";
 type SessionLine = Vec<Span<'static>>;
 
 impl Page {
-    /// `room` is the thread's pane, and `lane` what `shown`'s conversation was made in and the box keeps to.
+    /// `room` is the page's pane, and `lane` what `shown`'s conversation was made in and the box keeps to.
     pub fn new(
         app: &App,
         shown: PageContents,
@@ -580,6 +581,42 @@ impl Page {
         // is laid out.
         if self.message_box.menu_shown().is_some() != menu {
             self.draw_once(app, model, facts);
+        }
+    }
+
+    pub fn conversation(&self) -> Option<&Rc<RefCell<Conversation>>> {
+        match &*self.shown {
+            PageContents::Thread(conversation) => Some(conversation),
+            PageContents::New(_) => None,
+        }
+    }
+
+    /// What is open on it, whose layers its keys are offered down.
+    pub fn open(&self) -> ThreadPane {
+        let menu = self.message_box.menu_shown().is_some();
+        let Some(conversation) = self.conversation() else { return ThreadPane { menu, ..ThreadPane::default() } };
+        let conversation = conversation.borrow();
+        ThreadPane {
+            finding: conversation.finding(),
+            menu,
+            choosing: conversation.ending(),
+            reviewing: conversation.holds_keys(),
+        }
+    }
+
+    /// The keyboard goes to find's line while it is open, and else to the message box.
+    pub fn focus(&self) {
+        match self.conversation().filter(|conversation| conversation.borrow().finding()) {
+            Some(conversation) => conversation.borrow().focus_find(),
+            None => self.message_box.focus(),
+        }
+    }
+
+    /// Said under the bar once, however often it is told.
+    pub fn note(&mut self, note: impl Into<Note>) {
+        let note = note.into();
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
         }
     }
 
@@ -1206,6 +1243,53 @@ impl Page {
                 took.then_some(PointerAction::Marked)
             }
             _ => None,
+        }
+    }
+
+    /// What `ask` learns of the feature of its own that does the command: its conversation, or its message box. `None`
+    /// where the command is a conversation's and it shows none.
+    pub fn feature<R>(&self, command: Command, ask: impl FnOnce(&dyn Feature) -> R) -> Option<R> {
+        match entry_of(command).owner {
+            Owner::Conversation => Some(ask(&*self.conversation()?.borrow())),
+            _ => Some(ask(&self.message_box)),
+        }
+    }
+
+    pub fn run(&mut self, app: &App, command: Command, around: &mut Around) {
+        match (entry_of(command).owner, self.conversation()) {
+            (Owner::Conversation, Some(conversation)) => {
+                conversation.borrow_mut().run(app, command, around.by(Part::Conversation));
+            }
+            (Owner::Conversation, None) => {}
+            _ => self.message_box.run(app, command, around.by(Part::MessageBox)),
+        }
+    }
+
+    pub fn refresh(&mut self, app: &App, around: &mut Around) -> bool {
+        let moved = self
+            .conversation()
+            .is_some_and(|conversation| conversation.borrow_mut().refresh(app, around.by(Part::Conversation)));
+        moved | self.message_box.refresh(app, around.by(Part::MessageBox))
+    }
+
+    /// The answer goes to the feature of its own that asked.
+    pub fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, around: &mut Around) {
+        if self.message_box.awaits(ticket) {
+            self.message_box.heard(app, ticket, machine, answer, around.by(Part::MessageBox));
+        } else if let Some(conversation) = self.conversation() {
+            conversation.borrow_mut().heard(app, ticket, machine, answer, around.by(Part::Conversation));
+        }
+    }
+
+    pub fn send(&mut self, how: SendMode, around: &mut Around) {
+        self.message_box.send(how, around.by(Part::MessageBox));
+    }
+
+    /// The conversation marks the waiting message its box edits, if it edits one.
+    pub fn mark_editing(&self, app: &App, unsent: &Unsent, on: Machine) {
+        let editing = self.draft(unsent, on).edit.as_ref().map(|edit| edit.message);
+        if let Some(conversation) = self.conversation() {
+            conversation.borrow_mut().set_editing(app, editing);
         }
     }
 

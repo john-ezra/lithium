@@ -30,6 +30,8 @@ fn redrawn(screen: &Rc<RefCell<Screen>>, typed: impl Fn(&mut Dialogs) + 'static)
 
 struct DialogContext<'a> {
     screen: &'a mut Screen,
+    /// The chat the dialog acts on.
+    chat: Chat,
     queued: Vec<Ask>,
     removal_asked: bool,
 }
@@ -43,7 +45,8 @@ impl Screen {
     ) -> R {
         let (made, asks, removal_asked) = {
             let dialogs = Rc::clone(&self.dialogs);
-            let mut around = DialogContext { screen: self, queued: Vec::new(), removal_asked: false };
+            let chat = self.chat_under(kind);
+            let mut around = DialogContext { screen: self, chat, queued: Vec::new(), removal_asked: false };
             let made = lent(&mut dialogs.borrow_mut(), &mut around);
             (made, around.queued, around.removal_asked)
         };
@@ -152,7 +155,7 @@ impl Screen {
             self.dialogs.borrow_mut().agents.not_stopped(task, reason);
             self.marks.over(app);
         } else {
-            self.tell(id, &agents::not_stopped(reason));
+            self.tell(app, id, &agents::not_stopped(reason));
         }
     }
 
@@ -385,7 +388,7 @@ impl Screen {
 
 impl Context for DialogContext<'_> {
     fn model(&self) -> Model<'_> {
-        self.screen.model()
+        self.screen.model_of(self.chat)
     }
 
     fn daemons(&mut self) -> &mut Daemons {
@@ -414,7 +417,7 @@ impl DialogSurroundings for DialogContext<'_> {
     }
 
     fn reachable(&self) -> bool {
-        self.screen.reachable()
+        self.model().reachable()
     }
 
     fn up(&self, machine: Machine) -> bool {
@@ -442,7 +445,7 @@ impl DialogSurroundings for DialogContext<'_> {
     }
 
     fn thread(&self) -> Option<Arc<Thread>> {
-        self.screen.daemons.thread(self.screen.shown_id()?)
+        self.model().thread_shown()
     }
 
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
@@ -478,7 +481,7 @@ impl DialogSurroundings for DialogContext<'_> {
     }
 
     fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool, prompt: String) {
-        if !self.screen.reachable() {
+        if !self.reachable() {
             return;
         }
         if let Some(ticket) = self.screen.daemons.rewind(id, message, files) {

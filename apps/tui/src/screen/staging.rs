@@ -445,7 +445,7 @@ impl Screen {
                 self.use_project();
                 match clear {
                     None => self.empty_box(app),
-                    Some(true) => self.clear_command(app),
+                    Some(true) => self.clear_command(app, Chat::Main),
                     Some(false) => {}
                 }
                 self.page.notes.clear();

@@ -1,7 +1,7 @@
 //! What the app shows, which the library follows and nothing more, as T3 Code holds a thread's subscription for as
 //! long as a view that reads it is mounted. The app says which thread its page shows and which its panes do; the
-//! library follows those, the unended tasks under the page's thread, and a thread something sent or typed for holds
-//! open, and asks for the models they name.
+//! library follows those, the unended tasks under the page's thread and each side chat's, and a thread something sent
+//! or typed for holds open, and asks for the models they name.
 
 use super::Daemons;
 use crate::machine::{ChildLocator, Machine, ThreadAt};
@@ -92,6 +92,13 @@ impl Daemons {
         delegated(id, |id| self.thread(id))
     }
 
+    /// The threads shown that take messages: the page's, and each side chat's beside it.
+    fn chats_shown(&self) -> Vec<ThreadAt> {
+        let side_chat = |id: &ThreadAt| self.thread(*id).is_some_and(|thread| thread.side_chat_of().is_some());
+        let beside = self.shown.panes.iter().copied().filter(side_chat);
+        self.shown.page.thread().into_iter().chain(beside).collect()
+    }
+
     /// Run whenever what the app shows may have changed, or what it draws from: a thread nothing on screen draws from is
     /// left, but for one held open by a message or a rewind it has yet to show it took or by what was typed for it,
     /// since only the thread's own events settle those or say it has gone.
@@ -100,12 +107,15 @@ impl Daemons {
             self.connect(machine);
         }
         let page = self.shown.page.thread();
-        let under = page.map(|page| self.delegated(page)).unwrap_or_default();
+        let children = |chat: ThreadAt| {
+            self.delegated(chat).into_iter().map(move |child| ThreadAt::new(chat.machine, child)).collect::<Vec<_>>()
+        };
+        let under: Vec<ThreadAt> = self.chats_shown().into_iter().flat_map(children).collect();
         let wanted = |id: &ThreadAt| {
             page == Some(*id)
                 || self.shown.panes.contains(id)
                 || self.shown.answering.contains(id)
-                || page.is_some_and(|page| id.machine == page.machine && under.contains(&id.id))
+                || under.contains(id)
                 || self.unsettled(*id)
                 || self.rewinding(*id)
                 || self.unsent.holds(*id)
@@ -114,25 +124,21 @@ impl Daemons {
         for id in unwanted {
             self.leave(id);
         }
-        if let Some(page) = page {
-            for child in under {
-                let child = ThreadAt::new(page.machine, child);
-                if self.thread(child).is_none() && !self.asked_for(child) {
-                    self.ask_open(child, false);
-                }
+        for child in under {
+            if self.thread(child).is_none() && !self.asked_for(child) {
+                self.ask_open(child, false);
             }
         }
     }
 
-    /// Of the agent the page shows and of each task with a model chosen in the threads shown, as only those are named
+    /// Of the agent each chat on screen runs on and of each task with a model chosen in the threads shown, as only those are named
     /// on screen, and a provider may start its program to list its models.
     fn ask_shown_models(&mut self) {
         let mut named: Vec<(Machine, String)> = Vec::new();
-        let page = match self.shown.page {
-            Page::Thread(id) => self.agent(id).map(|agent| (id.machine, agent)),
-            Page::New(machine) => self.new_agent(machine).map(|agent| (machine, agent)),
-        };
-        named.extend(page);
+        if let Page::New(machine) = self.shown.page {
+            named.extend(self.new_agent(machine).map(|agent| (machine, agent)));
+        }
+        named.extend(self.chats_shown().into_iter().filter_map(|id| Some((id.machine, self.agent(id)?))));
         let shown = self.shown.page.thread().into_iter().chain(self.shown.panes.iter().copied());
         for id in shown.collect::<Vec<_>>() {
             let Some(thread) = self.thread(id) else { continue };
