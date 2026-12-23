@@ -788,6 +788,38 @@ fn a_home_kept_as_reachable_by_nobody_starts_as_a_controller_and_listens_nowhere
     assert_eq!(std::fs::read_to_string(machines.join("reachable.json")).unwrap(), kept);
 }
 
+#[test]
+fn a_failed_join_through_a_member_keeps_the_new_machines_previous_role_and_access() {
+    use lithium_protocol::machines::{PairingGoal, PairingPlan};
+
+    let (hub_path, member_path, laptop_path) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
+    let hub = Daemon::start(&hub_path, "127.0.0.1:0");
+    let member = Daemon::start(&member_path, "127.0.0.1:0");
+    let laptop = Daemon::start(&laptop_path, "");
+    let (code, address) = code_for(&hub, "Desk");
+    let pair = MachinesRequest::Pair { name: "Hub".into(), address, alternates: vec![], code };
+    assert_eq!(member.ask(&pair), MachinesAnswer::Done);
+
+    let before = laptop.ask(&MachinesRequest::Reachability);
+    let (code, address) = code_for(&member, "Laptop");
+    let inspect =
+        MachinesRequest::InspectPairing { name: "Desk".into(), address, alternates: vec![], code: code.clone() };
+    let MachinesAnswer::Preview { preview } = laptop.ask(&inspect) else { panic!("no preview") };
+    let plan = PairingPlan {
+        preview: *preview,
+        kind: MachineKind::Controller,
+        goal: PairingGoal::Join,
+        code: Some(code),
+        lan: false,
+    };
+    hub.stop();
+    let answer = laptop.ask(&MachinesRequest::ConfirmPairing { plan: Box::new(plan) });
+    assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
+    assert_eq!(laptop.ask(&MachinesRequest::Reachability), before);
+    laptop.stop();
+    assert_eq!(Daemon::start(&laptop_path, "").ask(&MachinesRequest::Reachability), before);
+}
+
 #[tokio::test]
 async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_to_each() {
     let paths = [SocketPath::new(), SocketPath::new(), SocketPath::new()];

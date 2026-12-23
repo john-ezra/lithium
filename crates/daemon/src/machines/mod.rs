@@ -258,11 +258,7 @@ impl Machines {
             MachinesRequest::InspectPairing { name, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Inspect).await
             }
-            MachinesRequest::ConfirmPairing { plan } => {
-                tokio::time::timeout(PAIRED_WITHIN, self.confirm_pairing(&plan))
-                    .await
-                    .unwrap_or_else(|_| Err("Pairing did not finish within ten seconds. Check both machines.".into()))
-            }
+            MachinesRequest::ConfirmPairing { plan } => self.confirm_pairing(&plan).await,
             MachinesRequest::Pair { name, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Pair).await
             }
