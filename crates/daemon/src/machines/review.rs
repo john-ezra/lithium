@@ -167,14 +167,7 @@ impl Machines {
         let agreement = agreement(plan.goal, here, preview.group.map(|g| g.id), true)?;
         let Contact { mut stream, mut transport, mut peer } = contact;
         peer.naming = MemberName::Found(preview.name);
-        let settings = if plan.goal == PairingGoal::Add {
-            if plan.lan {
-                return Err("Adding a machine cannot enable local network access here.".into());
-            }
-            None
-        } else {
-            Some(self.prepare_pairing(plan).await?)
-        };
+        let settings = self.prepare_pairing(plan).await?;
         let local = stream.local_addr().map_err(said)?.ip().to_canonical();
         let port_at = |addresses: &[SocketAddr]| {
             addresses

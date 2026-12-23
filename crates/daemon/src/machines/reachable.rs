@@ -111,9 +111,12 @@ impl Listeners {
         tailnet: Option<ReachableBy>,
         lan: bool,
     ) -> Result<Own, String> {
+        if self.kept.closed && !configurable(&self.named) {
+            return Err("Incoming connections are off. Enable them in Settings > Environments before hosting work or becoming the hub.".into());
+        }
         let mut kept = Own { kind, closed: false, ..self.kept };
         if lan {
-            if !serve || tailnet.is_some() || !configurable(&self.named) {
+            if tailnet.is_some() || !configurable(&self.named) {
                 return Err("Local network listening cannot be enabled for this pairing.".into());
             }
             if current.lan != Some(true) {
@@ -294,8 +297,17 @@ impl Machines {
         self.request_change(change)?.await.map_err(|_| NOT_SERVING)?
     }
 
-    pub(super) async fn prepare_pairing(&self, plan: &PairingPlan) -> Result<PreparedPairing, String> {
-        let serve = plan.goal == PairingGoal::FormHere || plan.kind != MachineKind::Controller;
+    pub(super) async fn prepare_pairing(&self, plan: &PairingPlan) -> Result<Option<PreparedPairing>, String> {
+        let serve = plan.needs_listener();
+        if !serve {
+            if plan.lan {
+                return Err("Local network access cannot be enabled for this pairing.".into());
+            }
+            // Rewriting an unchanged controller would erase a legacy opt-out that overrides configured addresses.
+            if plan.goal == PairingGoal::Add || self.standing().kind == plan.kind {
+                return Ok(None);
+            }
+        }
         let tailnet = plan.preview.over_tailscale.then_some(if plan.code.is_some() {
             ReachableBy::Code
         } else {
@@ -310,7 +322,7 @@ impl Machines {
         if serve && listening.is_empty() {
             return Err("This machine could not start listening. Check the network and try again.".into());
         }
-        Ok(PreparedPairing { listening, accept, applied })
+        Ok(Some(PreparedPairing { listening, accept, applied }))
     }
 
     pub(super) fn discovery_only(&self) -> bool {

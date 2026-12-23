@@ -276,7 +276,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Row::UseAs(kind) => {
                 let Stage::Kind(mut plan) = std::mem::take(&mut self.flow.stage) else { return };
                 plan.kind = kind;
-                plan.lan = needs_listener(&plan)
+                plan.lan = plan.needs_listener()
                     && !plan.preview.over_tailscale
                     && self.reachable.as_ref().is_some_and(|here| here.lan == Some(false));
                 self.show(Stage::Review(plan));
@@ -377,10 +377,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
         keys.extend(MOVE_KEYS.iter().cloned());
         keys
     }
-}
-
-fn needs_listener(plan: &PairingPlan) -> bool {
-    plan.goal != PairingGoal::Add && (plan.goal == PairingGoal::FormHere || plan.kind != MachineKind::Controller)
 }
 
 impl<T: Copy + Eq> MachinesPage<T> {
@@ -567,7 +563,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     fn listener_change(&self, plan: &PairingPlan) -> Option<&'static str> {
         if plan.lan {
             Some("This will enable local network access on this machine. Lithium will keep listening after restart.")
-        } else if needs_listener(plan) && plan.preview.over_tailscale && self.reachable.as_ref()?.by.is_none() {
+        } else if plan.needs_listener() && plan.preview.over_tailscale && self.reachable.as_ref()?.by.is_none() {
             Some(if plan.code.is_some() {
                 "Lithium will listen on Tailscale. Pairing will require a code."
             } else {

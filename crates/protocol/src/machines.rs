@@ -558,6 +558,13 @@ pub struct PairingPlan {
     pub lan: bool,
 }
 
+impl PairingPlan {
+    /// Adding a member keeps this machine as it is. An outgoing controller needs no new listener unless it is the hub.
+    pub fn needs_listener(&self) -> bool {
+        self.goal != PairingGoal::Add && (self.goal == PairingGoal::FormHere || self.kind != MachineKind::Controller)
+    }
+}
+
 /// Signed in as the same Tailscale user as this machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailnetDevice {
