@@ -11,9 +11,18 @@ impl Screen {
         self.interface.set_setup(Some(Setup::Later));
     }
 
-    pub(super) fn paired_in_setup(&mut self, app: &App, name: String) {
-        if self.interface.kept().permissions_due() && self.stack().dialog() == Some(DialogKind::Machines) {
-            self.interface.set_setup(Some(Setup::Workspace(Some(name))));
+    pub(super) fn paired_in_setup(&mut self, app: &App, step: Setup) {
+        if self.stack().dialog() != Some(DialogKind::Machines) {
+            return;
+        }
+        if step == Setup::Later {
+            if self.interface.kept().permissions_due() {
+                self.defer_setup();
+            }
+            self.reveal(app);
+            self.show_list(app);
+        } else if self.interface.kept().permissions_due() {
+            self.interface.set_setup(Some(step));
             self.staging.resume_setup = true;
             self.resume_setup(app);
         }

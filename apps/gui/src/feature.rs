@@ -333,7 +333,7 @@ pub enum Opening {
     /// Continue where setup left off, waiting for the chosen machine if necessary.
     ResumeSetup,
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
-    Pairing,
+    Pairing(Command),
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
     /// The agents' view, the group shown whole, as the details column's row that counts the rest opens it.
@@ -368,7 +368,7 @@ impl Opening {
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
             Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
-            Self::Pairing => DialogKind::Machines,
+            Self::Pairing(_) => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
             Self::Agents(_) => DialogKind::Agents,
             Self::LinearKey => DialogKind::Issues,
@@ -392,13 +392,23 @@ pub enum Ask {
     /// The page shows the thread, opening it where the library holds no copy of it.
     Open(ThreadAt),
     /// As [`Ask::Open`], and where `find` names a message, find shows the words there.
-    Found { thread: ThreadAt, find: Option<(String, ItemId)> },
+    Found {
+        thread: ThreadAt,
+        find: Option<(String, ItemId)>,
+    },
     /// The page leaves the thread, where it still shows it, for `to` or, with none, a new thread in its project.
-    Leave { thread: ThreadAt, to: Option<ThreadAt> },
+    Leave {
+        thread: ThreadAt,
+        to: Option<ThreadAt>,
+    },
     /// A new thread's page, in the project of the page shown.
     NewHere,
     /// A new thread's page in the folder, with `text` in its box.
-    New { machine: Machine, folder: String, text: Option<String> },
+    New {
+        machine: Machine,
+        folder: String,
+        text: Option<String>,
+    },
     /// The page shows the new thread put aside, putting aside the one it showed.
     OpenDraft(DraftId),
     /// Where the page's new thread is a draft, the projects list asks whether it goes, on its row and with the keys,
@@ -412,11 +422,19 @@ pub enum Ask {
     Enter(ProjectAt),
     /// Where setup continues after enabling an agent or reaching a newly paired machine.
     FirstWorkspace(Machine, lithium_client::welcome::Next),
+    GroupProjects,
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
-    MoveNew { machine: Machine, folder: String },
+    MoveNew {
+        machine: Machine,
+        folder: String,
+    },
     /// The new thread the page shows starts, with `text` as its first message or else what its box holds: `alone` in
     /// no project, and with `then_new` a new thread's page follows once it has, in place of the thread it makes.
-    Start { alone: bool, then_new: bool, text: Option<String> },
+    Start {
+        alone: bool,
+        then_new: bool,
+        text: Option<String>,
+    },
     /// Said on the page, under its bar.
     Note(String),
     /// What is said on the page goes.

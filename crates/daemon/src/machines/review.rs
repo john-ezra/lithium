@@ -44,7 +44,7 @@ fn agreement(
 }
 
 impl Contact {
-    async fn description(&mut self) -> Result<PairingPreview, String> {
+    async fn description(&mut self, by_code: bool) -> Result<PairingPreview, String> {
         let Description { name, kind, mut group, can_pair } =
             receive::<Description>(&mut self.stream, &mut self.transport)
                 .await
@@ -62,11 +62,24 @@ impl Contact {
             group.members.push(name.clone());
         }
         let address = self.peer.at.ok_or("Missing pairing address.")?;
-        Ok(PairingPreview { peer: self.peer.key.0, name, kind, group, address, can_pair, local_group: None })
+        // A link can carry both addresses. Match the connection that worked, even when the user
+        // pasted the link from a different network or the other machine requires a code on Tailscale.
+        let local = self.stream.local_addr().map_err(said)?.ip().to_canonical();
+        let over_tailscale = !by_code || crate::tailscale::status().await.is_ok_and(|s| s.addresses.contains(&local));
+        Ok(PairingPreview {
+            peer: self.peer.key.0,
+            name,
+            kind,
+            group,
+            address,
+            can_pair,
+            over_tailscale,
+            local_group: None,
+        })
     }
 
-    pub(super) async fn preview(&mut self) -> Result<PairingPreview, String> {
-        let preview = self.description().await?;
+    pub(super) async fn preview(&mut self, by_code: bool) -> Result<PairingPreview, String> {
+        let preview = self.description(by_code).await?;
         if preview.can_pair {
             send(&mut self.stream, &mut self.transport, &Decision::Inspect).await.map_err(said)?;
         }
@@ -123,7 +136,7 @@ impl Machines {
             }
             None => self.reach_tailnet(address).await?,
         };
-        let mut preview = contact.description().await?;
+        let mut preview = contact.description(plan.code.is_some()).await?;
         preview.local_group = self.roster()?.group_id();
         if !preview.can_pair {
             return Err("Enable Tailscale pairing on the other machine and search again.".into());
