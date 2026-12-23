@@ -1,4 +1,4 @@
-//! The machines page every app draws, Settings > Environments: the members of this machine's group, each once with its
+//! The machines page every app draws, Settings > Machines: the members of this machine's group, each once with its
 //! kind and availability; this machine, its kind, how the group reaches it, and the pairing codes it made; a member,
 //! its connections, and its switches; and adding a machine, by one of the user's Tailscale devices or by a code. What
 //! the page shows is what this machine's daemon last told, never what the page asked. What it asks goes through

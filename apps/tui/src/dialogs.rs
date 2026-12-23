@@ -225,6 +225,7 @@ impl Dialogs {
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));
         let machines = mounted(layer, MachinesPage::new(app, room, named(), clicks));
         let settings = mounted(layer, Settings::new(app, room, named(), clicks));
+        layer.add(&settings.navigation.view);
         let private = mounted(layer, PrivateDialog::new(app, room, named()));
         let large = mounted(layer, Large::new(app, room, named(), clicks));
         Self {
@@ -263,6 +264,20 @@ impl Dialogs {
             }
             DialogOpen::Large(set, draft) => self.large.open(set, draft),
             DialogOpen::Private(thread, id) => self.private.open(thread, id),
+        }
+    }
+
+    /// The editors that return to Settings share its frame. The same views reached directly stand alone.
+    pub fn settings_section(&self, kind: DialogKind, under_search: Option<DialogKind>) -> Option<Section> {
+        match kind {
+            DialogKind::Machines if self.machines.opened_from_settings() => Some(Section::Environments),
+            DialogKind::Issues if self.issues.shows_key() => Some(Section::SourceControl),
+            DialogKind::Keys if under_search == Some(DialogKind::Settings) => Some(Section::Keybindings),
+            DialogKind::Schedules => Some(Section::ScheduledTasks),
+            DialogKind::Writer | DialogKind::Accounts => Some(Section::Providers),
+            DialogKind::Setup => Some(Section::Projects),
+            DialogKind::Chooser if self.chooser.in_project() => Some(Section::Projects),
+            _ => None,
         }
     }
 

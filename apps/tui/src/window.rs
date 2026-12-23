@@ -86,6 +86,14 @@ impl<T: Clone + PartialEq> Window<T> {
         self.first.set((self.first.get().0.saturating_add_signed(by), false));
     }
 
+    pub fn start(&self) -> usize {
+        self.first.get().0
+    }
+
+    pub fn restore(&self, first: usize) {
+        self.first.set((first, false));
+    }
+
     pub fn to_first(&self) {
         self.first.set((0, false));
     }

@@ -24,7 +24,7 @@ const MOST_DOTS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Issues,
-    /// The key that connects Linear, as Settings > Source control & issues opens it.
+    /// The key that connects Linear, as Settings > Linear opens it.
     Key,
     /// The teams the page's project is bound to, the cursor on one of all the workspace's.
     Teams {
@@ -426,7 +426,7 @@ impl<T: Copy + PartialEq> Issues<T> {
         let workspace = said.workspace.as_deref().map(|workspace| format!(" · {}", fit.one_line(workspace)));
         let summary = match (&said.account, said.connected) {
             (_, false) if self.stage == Stage::Key => "Not connected.".to_owned(),
-            (_, false) => "Not connected. Add a key in Settings · Source control & issues.".to_owned(),
+            (_, false) => "Not connected. Add a key in Settings · Linear.".to_owned(),
             (None, true) => said.detail.clone().unwrap_or_else(|| "The saved credential was rejected.".to_owned()),
             (Some(account), true) => {
                 let account = fit.one_line(account);

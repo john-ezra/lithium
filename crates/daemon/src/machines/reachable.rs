@@ -112,7 +112,7 @@ impl Listeners {
         lan: bool,
     ) -> Result<Own, String> {
         if self.kept.closed && !configurable(&self.named) {
-            return Err("Incoming connections are off. Enable them in Settings > Environments before hosting work or becoming the hub.".into());
+            return Err("Incoming connections are off. Enable them in Settings > Machines before hosting work or becoming the hub.".into());
         }
         let mut kept = Own { kind, closed: false, ..self.kept };
         if lan {

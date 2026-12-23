@@ -202,6 +202,7 @@ impl Screen {
             on: self.on,
             models: self.daemons.models().clone(),
             machine: self.machine_named(app, self.on),
+            local: group.and_then(|g| g.local_name.as_deref()).map(|name| one_line(app, name)),
             theme: self.look.choice(),
             themes: self.look.offered(),
             notify: self.notifications.mode(),
@@ -322,7 +323,8 @@ impl Screen {
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::Chose(Choice::EditGroup(_))
+            Act::Open(_)
+            | Act::Chose(Choice::EditGroup(_))
             | Act::Chose(Choice::FollowPreset(_))
             | Act::Chose(Choice::ResetPreference(_))
             | Act::Chose(Choice::Provider(..))
@@ -364,21 +366,12 @@ impl Screen {
             Some(offered) => (offered.offered_to_choose(own), offered.default_mode),
             None => Default::default(),
         };
-        self.cover_with_chooser(app, Some(id), ChooserSubject::Defaults { title, agents, defaults, mode });
-    }
-
-    /// `defaults` is the project whose defaults it chooses.
-    fn cover_with_chooser(&mut self, app: &App, defaults: Option<ProjectAt>, choosing: ChooserSubject) {
-        let on = defaults.map_or(self.on, |project| project.machine);
+        let choosing = ChooserSubject::Defaults { title, agents, defaults, mode };
+        let offered = self.offered(id.machine);
+        self.dialogs.borrow_mut().chooser.prepare_defaults(id, choosing, offered.as_ref());
         self.cover(app, DialogKind::Chooser);
-        let offered = self.offered(on);
-        let agents = {
-            let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.chooser.show(app, on, defaults, choosing, offered.as_ref());
-            dialogs.chooser.agents().to_vec()
-        };
-        for agent in agents {
-            let _ = self.daemons.refresh_models(on, agent);
+        for agent in self.dialogs.borrow().chooser.agents().to_vec() {
+            let _ = self.daemons.refresh_models(id.machine, agent);
         }
     }
 }

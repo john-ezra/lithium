@@ -1,4 +1,4 @@
-//! The machines page, Settings > Environments, and pairing, a dialog as the terminal interface's: the group's
+//! The machines page, Settings > Machines, and pairing, a dialog as the terminal interface's: the group's
 //! members, this machine's kind and how it can be reached, a member's connections and switches, and adding a machine by
 //! a Tailscale device or a code. What it shows, what its keys do, what it asks and the words of each are the client
 //! library's ([`lithium_client::machines_page`]); this draws its lines, hands it the keys, and asks the shell to
