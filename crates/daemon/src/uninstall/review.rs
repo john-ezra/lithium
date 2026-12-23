@@ -131,7 +131,7 @@ enum Page {
     Review,
 }
 
-pub(super) fn cleanup(data: &Data) -> Result<Option<Choices>, String> {
+pub(super) fn cleanup(data: &Data, purge: bool) -> Result<Option<Choices>, String> {
     let mut pages = vec![Page::Data];
     if data.library.is_some() {
         pages.push(Page::Library);
@@ -142,7 +142,11 @@ pub(super) fn cleanup(data: &Data) -> Result<Option<Choices>, String> {
     if data.needs_review() {
         pages.push(Page::Review);
     }
-    let mut choices = Choices { library: Library::Export, update_links: true, delete: vec![false; data.work.len()] };
+    let mut choices = Choices {
+        library: if purge { Library::Keep } else { Library::Export },
+        update_links: true,
+        delete: vec![false; data.work.len()],
+    };
     let mut menu = Menu::open()?;
     let mut page = 0;
     while let Some(screen) = pages.get(page) {
@@ -152,6 +156,9 @@ pub(super) fn cleanup(data: &Data) -> Result<Option<Choices>, String> {
                 lines.extend(breakdown(data));
                 lines.push(String::new());
                 lines.push("Keep this data to reopen your threads after reinstalling.".into());
+                if purge {
+                    lines.push("Agent configuration, skills and work folders will stay in place.".into());
+                }
                 let question = if data.needs_review() {
                     lines.push("Review your files before anything is deleted.".into());
                     "Clean up local data?"

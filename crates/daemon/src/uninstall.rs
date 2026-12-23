@@ -32,7 +32,7 @@ pub const COMMAND: &str = "uninstall";
 
 const HELP: &str = "\
 Usage: lithiumd uninstall [--tui | --desktop] [--dry-run | --yes]
-       lithiumd uninstall [--keep-service] [--dry-run | --yes]
+       lithiumd uninstall [--keep-service | --purge] [--dry-run | --yes]
 
 Remove Lithium from this machine: the login service, the command links,
 the desktop launcher entry and the installed programs. A full uninstall
@@ -43,9 +43,11 @@ offers to clean up local data separately. Keeping it is the default.
   --keep-service  Stop the login service but keep its file, for another
                   installation to take over with
                   lithiumd service install --keep-settings
+  --purge         Also remove private data and the macOS service log.
+                  Keep agent configuration, skills and work in place.
   --dry-run       Show what would be removed and what work would end
-  --yes           Remove programs without asking and keep local data.
-                  Required without a terminal
+  --yes           Skip confirmation. Keeps local data unless paired with
+                  --purge. Required without a terminal
 
 Stopping the daemon ends running turns and processes in thread terminals.
 Removing one interface leaves the daemon and its work running.";
@@ -59,6 +61,7 @@ const STOPPED_WITHIN: Duration = Duration::from_secs(30);
 struct Options {
     interface: Option<Interface>,
     keep_service: bool,
+    purge: bool,
     dry_run: bool,
     yes: bool,
 }
@@ -78,6 +81,7 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
             "--tui" => options.interface = Some(Interface::Tui),
             "--desktop" => options.interface = Some(Interface::Desktop),
             "--keep-service" => options.keep_service = true,
+            "--purge" => options.purge = true,
             "--dry-run" => options.dry_run = true,
             "--yes" => options.yes = true,
             _ => mistaken = Some("unexpected argument"),
@@ -85,6 +89,9 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
     }
     if options.keep_service && options.interface.is_some() {
         mistaken = Some("--keep-service goes with removing all of Lithium, which alone stops the service");
+    }
+    if options.purge && (options.interface.is_some() || options.keep_service) {
+        mistaken = Some("--purge requires a full uninstall without --keep-service");
     }
     if options.dry_run && options.yes {
         mistaken = Some("choose --dry-run or --yes");
@@ -134,6 +141,10 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
         None => Home::of_this_user().map_err(|error| error.to_string())?,
     };
 
+    #[cfg(unix)]
+    if options.purge {
+        cleanup::check_purge(&home, installer.home().is_none(), matches!(running, Listening::Here(_)))?;
+    }
     listed.say_left();
     if let Listening::Elsewhere(program) = &running {
         println!("The daemon at {} runs from {program} and will keep running.", local_socket_path().display());
@@ -150,7 +161,18 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
         if let Some(service) = listed.service.as_ref().filter(|_| options.keep_service) {
             println!("The login service {} is stopped, and its file stays: {}", service.name, service.file.display());
         }
-        println!("Local data in {} will be kept.", home.path().display());
+        if options.purge {
+            println!("  private data in {}", home.userdata().display());
+            #[cfg(unix)]
+            if let Some(log) =
+                listed.service.as_ref().and_then(Service::log_file).filter(|path| path.is_file() && !path.is_symlink())
+            {
+                println!("  the background server log {}", log.display());
+            }
+            println!("Agent configuration, skills and work folders will be kept in place.");
+        } else {
+            println!("Local data in {} will be kept.", home.path().display());
+        }
         // The installer reads the active work from here to the end of a --keep-service preview.
         for line in running.warnings() {
             println!("{line}");
@@ -191,9 +213,9 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
     installer.remove_programs()?;
     println!("Lithium uninstalled successfully.");
     #[cfg(unix)]
-    if !options.keep_service && !options.yes {
+    if !options.keep_service && (!options.yes || options.purge) {
         let log = listed.service.and(now.service).and_then(|service| service.log_file());
-        return cleanup::offer(&home, log);
+        return cleanup::offer(&home, log, options);
     }
     if !options.keep_service {
         println!("Local data kept in {}.", home.path().display());

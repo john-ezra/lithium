@@ -1,4 +1,5 @@
 //! Program removal is complete before this offer. Only the items on the review can be removed.
+use super::Options;
 use super::inventory::Snapshot;
 use super::review;
 use super::work::Work;
@@ -30,7 +31,7 @@ pub(super) struct Choices {
 }
 
 impl Data {
-    fn inspect(home: &Home, log: Option<PathBuf>) -> Result<Self, String> {
+    fn inspect(home: &Home, log: Option<PathBuf>, purge: bool) -> Result<Self, String> {
         let home = checked_home(home)?;
         let private = if directory(&home.userdata())? { Some(Snapshot::of(&home.userdata())?) } else { None };
         let log = match log {
@@ -40,8 +41,9 @@ impl Data {
             }
             _ => None,
         };
-        let library = UninstallLibrary::inspect(&home)?;
-        let work = Work::inspect(&home)?;
+        // A scripted purge has no reason to read a skill, inspect an agent profile or run Git.
+        let (library, work) =
+            if purge { (None, Vec::new()) } else { (UninstallLibrary::inspect(&home)?, Work::inspect(&home)?) };
         Ok(Self { home, private, log, library, work })
     }
 
@@ -112,7 +114,7 @@ impl Data {
 
         remove_empty(&self.home.scratch())?;
         remove_empty(&self.home.worktrees())?;
-        if self.library.is_none() {
+        if self.library.is_none() && choices.library != Library::Keep {
             remove_empty(&self.home.path().join("docs"))?;
             remove_empty(&self.home.path().join("skills"))?;
         }
@@ -188,15 +190,36 @@ fn remove_empty(path: &Path) -> Result<bool, String> {
     }
 }
 
-pub(super) fn offer(home: &Home, log: Option<PathBuf>) -> Result<(), String> {
+fn check_other_installation(home: &Home) -> Result<(), String> {
     if home.path().join("versions").symlink_metadata().is_ok() {
         return Err(format!("Another installation uses {}. Local data kept.", home.path().display()));
     }
-    let data = Data::inspect(home, log)?;
+    Ok(())
+}
+
+// Reject an unsafe or busy target before taking the programs away. The installer has its own
+// versions directory until removal, and a daemon we are about to stop still owns its lock.
+pub(super) fn check_purge(home: &Home, outside: bool, stopping: bool) -> Result<(), String> {
+    let home = checked_home(home)?;
+    if outside {
+        check_other_installation(&home)?;
+    }
+    if directory(&home.userdata())? && !stopping {
+        lock(&home.userdata())?;
+    }
+    Ok(())
+}
+
+pub(super) fn offer(home: &Home, log: Option<PathBuf>, options: &Options) -> Result<(), String> {
+    check_other_installation(home)?;
+    let data = Data::inspect(home, log, options.purge)?;
     if data.private.is_none() && data.log.is_none() && !data.needs_review() && !home.path().exists() {
         return Ok(());
     }
-    match review::cleanup(&data)? {
+    if options.purge && options.yes {
+        return data.apply(&Choices { library: Library::Keep, update_links: false, delete: Vec::new() });
+    }
+    match review::cleanup(&data, options.purge)? {
         Some(choices) => data.apply(&choices),
         None => {
             println!("Local data kept in {}/", review::location(home.path()));
