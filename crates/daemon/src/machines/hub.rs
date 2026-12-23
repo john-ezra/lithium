@@ -280,10 +280,15 @@ impl Machines {
             return Err(UNAVAILABLE.into());
         }
         let addresses = roster.of(&hub).ok_or(UNAVAILABLE)?.entry.dialed_at();
+        let unavailable = if matches!(change, Change::Approve { .. }) {
+            "The hub did not approve the invitation. Check that it is online and running an up-to-date version of Lithium."
+        } else {
+            UNAVAILABLE
+        };
         let answer =
             self.ask(&hub, addresses, &Request::Hub { operation: Box::new(Operation::Change { group, change }) }).await;
-        let Ok(Answer::Hub { result }) = answer else { return Err(UNAVAILABLE.into()) };
-        let Outcome::Applied(shared) = result? else { return Err(UNAVAILABLE.into()) };
+        let Ok(Answer::Hub { result }) = answer else { return Err(unavailable.into()) };
+        let Outcome::Applied(shared) = result? else { return Err(unavailable.into()) };
         self.take(hub, *shared)
     }
 

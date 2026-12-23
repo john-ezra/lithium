@@ -5,6 +5,7 @@ use super::hub::{Candidate, Change};
 use super::noise::PublicKey;
 use super::roster::{MemberName, Shared};
 use super::{Machines, named, review, said};
+use lithium_protocol::machines::GroupPreview;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -54,8 +55,13 @@ pub(super) struct Partner {
 }
 
 pub(super) enum Agreement {
-    Automatic { outgoing: bool, replace: bool },
-    Reviewed { host: bool, group: Option<[u8; 16]> },
+    Automatic {
+        outgoing: bool,
+        replace: bool,
+    },
+    /// A new hub has no prior roster. A member inviting through a hub passes on the reviewed roster.
+    Invite(Option<GroupPreview>),
+    Join(Option<[u8; 16]>),
 }
 
 impl Machines {
@@ -94,19 +100,15 @@ impl Machines {
         if replace && (other.group.is_none() || other.group == prior.group_id()) {
             return Err("A replacement group must have a different identity.".into());
         }
-        let host = match agreement {
+        let host = match &agreement {
             Agreement::Automatic { outgoing, .. } => match (group, other.group) {
                 (Some(_), None) => true,
                 (None, Some(_)) => false,
                 _ => !outgoing,
             },
-            Agreement::Reviewed { host, group: expected } => {
-                let (inviting, joining) = if host { (group, other.group) } else { (other.group, group) };
-                if inviting != expected || joining.is_some() {
-                    return Err(review::CHANGED.into());
-                }
-                host
-            }
+            Agreement::Invite(expected) if other.group.is_none() && prior.group_preview() == *expected => true,
+            Agreement::Join(expected) if group.is_none() && other.group == *expected => false,
+            _ => return Err(review::CHANGED.into()),
         };
         if host {
             let candidate = Candidate { key, name: name.clone(), address: at, device };
@@ -127,8 +129,8 @@ impl Machines {
                 })
                 .map(|saved| saved.roster)
             } else {
-                let change = match (agreement, prior.group_preview()) {
-                    (Agreement::Reviewed { .. }, Some(expected)) => Change::Approve { candidate, expected },
+                let change = match agreement {
+                    Agreement::Invite(Some(expected)) => Change::Approve { candidate, expected },
                     _ => Change::Admit(candidate),
                 };
                 self.administer(change).await
@@ -144,7 +146,7 @@ impl Machines {
                 .map_err(said)?
                 .ok_or("Pairing interrupted.")??;
             let result = self.change(|roster| {
-                if let Agreement::Reviewed { group, .. } = agreement {
+                if let Agreement::Join(group) = agreement {
                     let authority = shared.authority.as_ref().ok_or(review::CHANGED)?;
                     if group.map_or(authority.hub != key, |expected| authority.group != expected) {
                         return Err(review::CHANGED.into());
