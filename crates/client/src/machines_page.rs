@@ -498,11 +498,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
     }
 
     fn send(&mut self, asked: Asked, asking: &mut impl Asking<Ticket = T>) {
-        if self.opened == Some(Destination::Add)
-            && (asked == Asked::Refresh || asked == Asked::Devices && self.flow.tailnet.is_none())
-        {
-            self.reading_release = Some(asking.release_status());
-        }
         let ticket = asking.ask(asked.clone());
         match asked {
             Asked::Refresh | Asked::Devices => self.listing = Some(ticket),
@@ -790,6 +785,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
             () if press.matches("up") => self.cursor = rows.get(at.saturating_sub(1)).cloned(),
             () if press.matches("down") => self.cursor = rows.get((at + 1).min(rows.len().saturating_sub(1))).cloned(),
             () if press.repeat => {}
+            () if press.matches("u")
+                && !self.busy()
+                && (self.opened != Some(Destination::Add) || self.flow.offers_updates()) =>
+            {
+                return Some(Leave::Updates);
+            }
             () if self.opened == Some(Destination::Add) => {
                 if !self.busy() {
                     self.flow_key(press, asking);
@@ -802,13 +803,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 self.send(Asked::Refresh, asking);
             }
             () if self.busy() => {}
-            () if press.matches("u") => return Some(Leave::Updates),
             () if press.matches("e")
                 && let Some(member) = self.provider_host() =>
             {
                 return Some(Leave::Providers(member.name.clone()));
             }
-            () if press.matches("p") => self.paste_shortcut(),
+            () if press.matches("p") => self.paste_shortcut(asking),
             () if press.matches("a") => self.asking = Some((Prompt::InviteName, String::new())),
             () if press.matches("enter") => return self.enter(asking),
             () => {}
@@ -1440,16 +1440,18 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 lines.said_in("No address to share. Check the network and refresh.", 4, Tone::Warning);
             } else {
                 lines.drawn.push(Line::Secret { text: pairing_link(address, code), code: false });
-                let action =
-                    if joining(group) { "Form a group with another machine" } else { "Join an existing group" };
+                if joining(group) {
+                    lines.said("On the other machine, choose Form a group with another machine, or Add machine if it's already in a group.", 4);
+                } else {
+                    lines.said("On the other machine, choose Join an existing group.", 4);
+                }
                 let network = if self.reachable.as_ref().is_some_and(|here| here.lan == Some(false)) {
                     "Tailscale"
                 } else {
                     "Local network"
                 };
-                lines.said(&format!("On the other machine, choose {action}, then {network} and paste the link."), 4);
-                lines.said("Keep the link private. It works once.", 4);
-                lines.said(&format!("Or enter one of these addresses and the code below. {}", addresses(address)), 4);
+                lines.said(&format!("Select {network} and paste the link. Keep it private. It works once."), 4);
+                lines.said(&format!("Manual entry · {}", addresses(address)), 4);
             }
             lines.drawn.push(Line::Secret { text: code.written(), code: true });
         }
