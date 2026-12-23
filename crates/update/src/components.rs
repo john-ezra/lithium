@@ -137,15 +137,6 @@ impl Installer {
         }
     }
 
-    /// The tag of the dated release the daemon in use came from. `None` for the older combined package.
-    pub fn collection(&self) -> Result<Option<String>, String> {
-        match self {
-            Self::Mise { .. } => Ok(None),
-            Self::MisePackages { installs, .. } => mise::collection(installs).map(Some),
-            Self::Script { .. } => Ok(self.components()?.map(|components| components.tag)),
-        }
-    }
-
     /// The channel this installation follows, which the install script starts and Settings can change. The
     /// installer's own folders follow the choice kept in `state`. What mise holds follows the channel its own
     /// configuration declares the tools on, as that is where mise takes each next release from whoever asks it, and

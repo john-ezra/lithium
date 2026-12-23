@@ -25,4 +25,6 @@ mod socket;
 mod switching;
 mod terminal;
 mod tools;
+#[cfg(unix)]
+mod uninstall;
 mod worktree;

@@ -337,7 +337,15 @@ By default the command lists what it will remove and waits for you to answer yes
 - the desktop launcher entry
 - the installed programs in `~/.lithium/versions`, with any unfinished install beside them
 
-Everything else in `~/.lithium` is kept: your conversations, projects, settings, pairings, worktrees and agent library. So is a line the installer added to your shell's startup file for [the command directory](#the-command-directory-and-path). No option deletes them. Run the [install command](../README.md#installing) again and Lithium opens the same threads. The command prints the one to use. For a Dev installation that is the command of the dated release it came from, which pins the script and the packages to the same release, and where mise holds the programs it ends with `--mise`.
+After removing the programs, Lithium offers to clean up this machine’s data. Press Enter to keep it. Reinstalling then opens the same threads. A line the installer added to your shell's startup file for [the command directory](#the-command-directory-and-path) stays in place.
+
+The cleanup shows how much space the data takes in Lithium’s home, normally `~/.lithium`. Confirming deletion removes `userdata/`, including conversations, attachments, settings, scheduled prompts, usage history and pairing keys. On macOS it also removes the log for the login service it uninstalled. Other machines and project folders elsewhere stay as they are.
+
+If there is an agent library or work to review, Lithium asks for your choices before a final confirmation. Use the arrow keys to choose, Space to toggle a checkbox, Enter to continue and Escape to go back. You can quit with Q to keep the data. The programs have already been removed.
+
+- For an agent library inside Lithium’s home, the default is to export skills, global instructions and supporting documents. Find the **Lithium-Config** folder in your home directory. An existing folder stays untouched and the new copy gets the first available name, starting with `Lithium-Config-2`. Lithium checks the copy before removing any originals. By default it updates links it still owns so your agents use the exported copy. You can turn off those updates, keep the original library in place or choose to delete it permanently. Links to removed files stop working. Libraries elsewhere are left alone.
+- Scratch folders can hold whole projects. Git worktrees can hold uncommitted changes. Select only the folders you want to delete. All start unchecked. Removing a linked worktree through Git leaves its branch in the repository. Deleting a folder containing its own Git repository also deletes its local branches and history. Unrecognized files and folders outside `userdata/` stay in place.
+- Review what will be deleted, exported and kept. A second copy on the same disk takes space, so the estimated space recovered excludes exported files. Press Enter without typing `y` to cancel the cleanup.
 
 When a daemon is running from the installation, the command first names the active turns and terminals that stopping it ends, as an update's restart does. On yes it stops that daemon, whether the login service, an interface or you started it, and only then removes anything. If new work starts while you decide, the daemon keeps running and nothing is removed. Run the command from a terminal of your own. In a thread's terminal or through an agent it ends with the daemon, having removed nothing. Run it again to finish.
 
@@ -348,7 +356,7 @@ Use `--tui` or `--desktop` with either command to remove one interface. The daem
 | `--tui` | Remove only the terminal interface. |
 | `--desktop` | Remove only the desktop app and its launcher entry. |
 | `--dry-run` | Show what would be removed and what work would end. Nothing changes. |
-| `--yes` | Remove without asking. Required where there is no terminal to ask in. |
+| `--yes` | Remove the programs without asking and keep local data. Required without a terminal. |
 | `--keep-service` | Stop the login service and keep its file, for another installation to take over with `lithiumd service install --keep-settings`. |
 
 The command removes only what leads into the installation it was run from: a service or launcher entry that starts its programs, and command links that point into its folders. It looks for links where it was started from, in `~/.local/bin`, in `LITHIUM_INSTALL_BIN_DIR` and on your `PATH`. What belongs to another installation stays, a running daemon included, and the command says so, even where both use the same home.
@@ -598,7 +606,7 @@ The daemon respects absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. The
 
 A shared search path, another global file or override, an invalid skill or a provider exclusion can block a link. Check the affected row, address the cause and refresh. Lithium leaves built-in, plugin and provider-synced skills in place.
 
-To withdraw a link Lithium created, deselect the skill or the global file and apply the change. Changing the selected global file requires reviewing the switch on each harness. **Stop managing**, **Disconnect** and removing Lithium leave working links and files in place. Moving or manually deleting the source folder can break links or remove your files. To reconnect a moved library, choose **Change folder** and review the new paths.
+To withdraw a link Lithium created, deselect the skill or the global file and apply the change. Changing the selected global file requires reviewing the switch on each harness. **Stop managing**, **Disconnect** and the default uninstall leave working links and files in place. The optional [uninstall cleanup](#uninstalling) lets you export the library and update its links. Moving or manually deleting the source folder can break links or remove your files. To reconnect a moved library, choose **Change folder** and review the new paths.
 
 ### Import personal skills
 

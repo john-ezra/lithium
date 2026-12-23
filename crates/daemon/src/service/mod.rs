@@ -232,6 +232,11 @@ pub(crate) fn service() -> Result<Service, String> {
 }
 
 impl Service {
+    #[cfg(unix)]
+    pub(crate) fn log_file(&self) -> Option<PathBuf> {
+        matches!(self.manager, Manager::Launchd).then(|| self.manager.log_file(&self.home, &self.name))
+    }
+
     fn configure(&self, program: &Path, kind: Option<MachineKind>) -> Result<String, String> {
         // Read as the daemon reads it, so that no service is written whose daemon would refuse to start.
         crate::machines::listen_addresses()?;

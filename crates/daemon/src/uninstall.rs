@@ -1,7 +1,5 @@
-//! `lithiumd uninstall` takes away what Lithium's installer put on this machine, or one interface of it, and keeps
-//! everything the user made. It removes only what leads into the installation it was run from, so that a copy tried in
-//! a home of its own never touches the user's. It lists what it will remove and asks first, and where a daemon runs
-//! from the installation, asks it what its ending would end before asking the user.
+//! A full uninstall offers to clean up local data separately, after removing the programs.
+//! The command checks ownership again after confirmation so it can leave other installations alone.
 //!
 //! The daemon ends its terminals' processes as it stops, and its agents end their commands, either of which may be
 //! this command. So the daemon is stopped before anything is removed: a command that ends with it has removed
@@ -10,7 +8,7 @@
 use crate::service::{self, Service};
 use lithium_local::{LocalUser, Reader, Writer, local_socket_path};
 use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, StopOffer};
-use lithium_protocol::{canonical, decode, encode};
+use lithium_protocol::{Home, canonical, decode, encode};
 use lithium_update::{Installer, Interface, LauncherEntry, PROGRAMS, command_folders};
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -19,6 +17,17 @@ use std::process::ExitCode;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+#[cfg(unix)]
+mod cleanup;
+#[cfg(unix)]
+mod inventory;
+#[cfg(unix)]
+mod menu;
+#[cfg(unix)]
+mod review;
+#[cfg(unix)]
+mod work;
+
 pub const COMMAND: &str = "uninstall";
 
 const HELP: &str = "\
@@ -26,8 +35,8 @@ Usage: lithiumd uninstall [--tui | --desktop] [--dry-run | --yes]
        lithiumd uninstall [--keep-service] [--dry-run | --yes]
 
 Remove Lithium from this machine: the login service, the command links,
-the desktop launcher entry and the installed programs. Conversations,
-projects, settings, pairings and worktrees are kept.
+the desktop launcher entry and the installed programs. A full uninstall
+offers to clean up local data separately. Keeping it is the default.
 
   --tui           Remove only the terminal interface
   --desktop       Remove only the desktop app
@@ -35,12 +44,11 @@ projects, settings, pairings and worktrees are kept.
                   installation to take over with
                   lithiumd service install --keep-settings
   --dry-run       Show what would be removed and what work would end
-  --yes           Remove without asking. Required without a terminal
+  --yes           Remove programs without asking and keep local data.
+                  Required without a terminal
 
 Stopping the daemon ends running turns and processes in thread terminals.
 Removing one interface leaves the daemon and its work running.";
-
-const SCRIPTS: &str = "https://raw.githubusercontent.com/john-ezra/lithium";
 
 const ANSWERED_WITHIN: Duration = Duration::from_secs(10);
 
@@ -120,48 +128,50 @@ fn uninstall(options: &Options) -> Result<(), String> {
 
 fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
     let listed = Installed::of(installer, &PROGRAMS)?;
-    let folders = installer.folders()?;
     let running = Listening::at_socket(installer)?;
-
-    println!("This will remove:");
-    if let Some(service) = listed.service.as_ref().filter(|_| !options.keep_service) {
-        println!("  the login service {}, {}", service.name, service.file.display());
-    }
-    listed.list();
-    for (what, folder) in &folders {
-        println!("  {what} in {}", folder.display());
-    }
-    if let Some(service) = listed.service.as_ref().filter(|_| options.keep_service) {
-        println!("The login service {} is stopped, and its file stays: {}", service.name, service.file.display());
-    }
-    // A package manager holds the programs outside the home, where nothing then goes.
-    let (all, home) = match installer.home() {
-        Some(home) => ("Everything else", Some(home.to_owned())),
-        None => ("Everything", lithium_protocol::Home::of_this_user().ok().map(|home| home.path().to_owned())),
+    let home = match installer.home() {
+        Some(path) => Home::at(path),
+        None => Home::of_this_user().map_err(|error| error.to_string())?,
     };
-    if let Some(home) = home {
-        println!(
-            "{all} in {} is kept: your conversations, projects, settings, pairings, worktrees and agent library.",
-            home.display()
-        );
-    }
-    println!("To install Lithium again: {}", install_command(installer));
-    listed.say_left();
-    match &running {
-        Listening::Here(daemon) => daemon.say_work(),
-        Listening::Elsewhere(program) => println!(
-            "The daemon listening at {} runs from {program}, which is not this installation, so it keeps running.",
-            local_socket_path().display()
-        ),
-        Listening::Nothing => {}
-    }
-    if options.dry_run || !agreed(options, "Remove Lithium from this machine?")? {
-        return Ok(());
-    }
 
+    listed.say_left();
+    if let Listening::Elsewhere(program) = &running {
+        println!("The daemon at {} runs from {program} and will keep running.", local_socket_path().display());
+    }
+    if options.dry_run || options.keep_service {
+        println!("This will remove:");
+        if let Some(service) = listed.service.as_ref().filter(|_| !options.keep_service) {
+            println!("  the login service {}, {}", service.name, service.file.display());
+        }
+        listed.list();
+        for (what, folder) in installer.folders()? {
+            println!("  {what} in {}", folder.display());
+        }
+        if let Some(service) = listed.service.as_ref().filter(|_| options.keep_service) {
+            println!("The login service {} is stopped, and its file stays: {}", service.name, service.file.display());
+        }
+        println!("Local data in {} will be kept.", home.path().display());
+        // The installer reads the active work from here to the end of a --keep-service preview.
+        for line in running.warnings() {
+            println!("{line}");
+        }
+        if options.dry_run || !agreed(options, "Remove Lithium from this machine?")? {
+            return Ok(());
+        }
+    } else if !options.yes {
+        require_terminal()?;
+        #[cfg(unix)]
+        if !review::uninstall(installer, &listed, running.warnings())? {
+            println!("No changes made.");
+            return Ok(());
+        }
+    } else {
+        for line in running.warnings() {
+            println!("{line}");
+        }
+    }
     if let Listening::Here(daemon) = running {
         daemon.stop()?;
-        println!("Stopped the daemon.");
     }
     let now = Installed::of(installer, &PROGRAMS)?;
     match (&listed.service, &now.service) {
@@ -172,26 +182,23 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
             service.stop()?;
             println!("The service {} is stopped, and its file kept.", service.name);
         }
-        (Some(_), Some(service)) => println!("{}", service.uninstall()?),
+        (Some(_), Some(service)) => {
+            service.uninstall()?;
+        }
         (None, _) => {}
     }
     listed.remove(&now)?;
     installer.remove_programs()?;
-    println!("Lithium is uninstalled.");
-    Ok(())
-}
-
-/// The command that installs Lithium again with the owner this installation has. A Dev installation names the
-/// collection it came from, for the script and the packages alike, as a Dev release's notes do: the default script
-/// installs Stable, and may be older than the collection.
-fn install_command(installer: &Installer) -> String {
-    let option = installer.option().map(|option| format!(" -s -- {option}")).unwrap_or_default();
-    match installer.collection() {
-        Ok(Some(tag)) if tag.starts_with("dev-") => {
-            format!("curl -fsSL {SCRIPTS}/{tag}/install.sh | LITHIUM_RELEASE_TAG={tag} sh{option}")
-        }
-        _ => format!("curl -fsSL {SCRIPTS}/main/install.sh | sh{option}"),
+    println!("Lithium uninstalled successfully.");
+    #[cfg(unix)]
+    if !options.keep_service && !options.yes {
+        let log = listed.service.and(now.service).and_then(|service| service.log_file());
+        return cleanup::offer(&home, log);
     }
+    if !options.keep_service {
+        println!("Local data kept in {}.", home.path().display());
+    }
+    Ok(())
 }
 
 fn remove_interface(installer: &Installer, interface: Interface, options: &Options) -> Result<(), String> {
@@ -298,7 +305,6 @@ impl Installed {
     fn remove(&self, now: &Self) -> Result<(), String> {
         let removed = |file: &Path, removed: io::Result<()>| {
             removed.map_err(|error| format!("cannot remove {}: {error}", file.display()))?;
-            println!("Removed {}.", file.display());
             Ok::<(), String>(())
         };
         let kept = |file: &Path| println!("Left {}: it no longer leads to this installation.", file.display());
@@ -317,14 +323,19 @@ impl Installed {
     }
 }
 
-/// Without a terminal there is no one to ask, as in T3 Code's `t3 uninstall`.
+fn require_terminal() -> Result<(), String> {
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        Ok(())
+    } else {
+        Err("this is not a terminal, so nothing was removed. Run it again with --yes to confirm.".to_owned())
+    }
+}
+
 fn agreed(options: &Options, question: &str) -> Result<bool, String> {
     if options.yes {
         return Ok(true);
     }
-    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
-        return Err("this is not a terminal, so nothing was removed. Run it again with --yes to confirm.".to_owned());
-    }
+    require_terminal()?;
     print!("{question} [y/N] ");
     let _ = io::stdout().flush();
     let mut answer = String::new();
@@ -377,21 +388,31 @@ impl Listening {
         }
         Ok(Self::Here(Running { runtime, reader, writer, offer }))
     }
+
+    fn warnings(&self) -> Vec<String> {
+        let Self::Here(daemon) = self else { return Vec::new() };
+        let StopOffer { turns, terminals, threads, .. } = &daemon.offer;
+        let mut ending = Vec::new();
+        if *turns > 0 {
+            let turn = if *turns == 1 { "turn" } else { "turns" };
+            ending.push(format!("{turns} active {turn}"));
+        }
+        if *terminals > 0 {
+            let terminal = if *terminals == 1 { "terminal" } else { "terminals" };
+            ending.push(format!("all processes in {terminals} {terminal}"));
+        }
+        if ending.is_empty() {
+            return Vec::new();
+        }
+        let mut lines = vec![format!("Stopping the daemon ends {}.", ending.join(" and "))];
+        for thread in threads {
+            lines.push(format!("  {}", thread.replace(char::is_control, "")));
+        }
+        lines
+    }
 }
 
 impl Running {
-    /// In the words an update's restart uses.
-    fn say_work(&self) {
-        let StopOffer { turns, terminals, threads, .. } = &self.offer;
-        let turn = if *turns == 1 { "turn" } else { "turns" };
-        let terminal = if *terminals == 1 { "terminal" } else { "terminals" };
-        println!("Stopping the daemon ends {turns} active {turn} and all processes in {terminals} {terminal}.");
-        for thread in threads {
-            // A title is the user's or an agent's words, which the terminal must not take for its own.
-            println!("  {}", thread.chars().filter(|char| !char.is_control()).collect::<String>());
-        }
-    }
-
     /// The daemon ends itself, however it was started, unless work has started that it did not count.
     fn stop(mut self) -> Result<(), String> {
         let ended = async {

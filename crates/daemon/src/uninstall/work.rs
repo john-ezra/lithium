@@ -72,6 +72,10 @@ impl Work {
         Ok(work)
     }
 
+    pub(super) fn contains_repository(&self) -> bool {
+        self.contents.repository
+    }
+
     pub(super) fn validate(&self) -> Result<(), String> {
         let unchanged = |path: &Path, before: &Snapshot| {
             canonical(path).is_ok_and(|real| real == path) && Snapshot::of(path).is_ok_and(|now| now == *before)

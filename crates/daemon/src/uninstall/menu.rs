@@ -8,8 +8,8 @@ pub(super) enum Key {
     Enter,
     Escape,
     Cancel,
-    Yes,
-    No,
+    Letter(char),
+    Erase,
     Other,
 }
 
@@ -113,8 +113,8 @@ impl Menu {
                 3 | 4 | b'q' | b'Q' => Key::Cancel,
                 b' ' => Key::Space,
                 b'\r' | b'\n' => Key::Enter,
-                b'y' | b'Y' => Key::Yes,
-                b'n' | b'N' => Key::No,
+                8 | 127 => Key::Erase,
+                b'!'..=b'~' => Key::Letter(first.to_ascii_lowercase().into()),
                 27 => match escape(&mut input)?.as_slice() {
                     b"" => Key::Escape,
                     b"[A" | b"[D" | b"OA" | b"OD" => Key::Up,
