@@ -1388,7 +1388,7 @@ impl Screen {
                 },
                 Ask::Providers(on) => self.providers(app, on, false),
                 Ask::AgentEnabled(on) => self.enabled(app, on),
-                Ask::Paired(name) => self.paired_in_setup(app, name),
+                Ask::Paired(step) => self.paired_in_setup(app, step),
                 Ask::SkipSetup => self.defer_setup(),
                 Ask::FirstProject(on, project) => self.first_project(app, on, project),
                 Ask::PermissionsSet => self.interface.set_setup(None),

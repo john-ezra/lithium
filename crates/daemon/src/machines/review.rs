@@ -1,0 +1,173 @@
+//! Both transports send a description over an authenticated connection. A preview ends
+//! there. Confirmation opens a fresh connection and checks the description before admission.
+use super::exchange::{receive, send};
+use super::pairing::{Agreement, Contact};
+use super::roster::MemberName;
+use super::{Machines, lock, named, pre_shared_key, said};
+use lithium_protocol::machines::{
+    GroupPreview, MachineKind, MachinesAnswer, PairingGoal, PairingPlan, PairingPreview, ReachableBy,
+};
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::net::SocketAddr;
+
+pub(super) const CODE: u8 = 0x24;
+pub(super) const CHANGED: &str = "The machine or group changed. Review the invitation again.";
+const BUSY: &str = "A group change is already in progress.";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Description {
+    name: Option<String>,
+    kind: MachineKind,
+    group: Option<GroupPreview>,
+    can_pair: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Decision {
+    Inspect,
+    Confirm { goal: PairingGoal, caller: Option<[u8; 16]>, port: Option<u16> },
+}
+
+fn agreement(
+    goal: PairingGoal,
+    caller: Option<[u8; 16]>,
+    target: Option<[u8; 16]>,
+    outgoing: bool,
+) -> Result<Agreement, String> {
+    let caller_invites = match (goal, caller, target) {
+        (PairingGoal::FormHere, None, None) | (PairingGoal::Add, Some(_), None) => true,
+        (PairingGoal::FormThere, None, None) | (PairingGoal::Join, None, Some(_)) => false,
+        _ => return Err(CHANGED.into()),
+    };
+    Ok(Agreement::Reviewed { host: caller_invites == outgoing, group: caller.or(target) })
+}
+
+impl Contact {
+    async fn description(&mut self, by_code: bool) -> Result<PairingPreview, String> {
+        let Description { name, kind, mut group, can_pair } =
+            receive::<Description>(&mut self.stream, &mut self.transport)
+                .await
+                .map_err(said)?
+                .ok_or("Update Lithium on both machines to review pairing.")?;
+        let name = name.unwrap_or_else(|| match &self.peer.naming {
+            MemberName::Typed(name) | MemberName::Found(name) => name.clone(),
+        });
+        named(&name)?;
+        // A group created by the CLI need not have named its hub until the first member joins.
+        if let Some(group) = &mut group
+            && group.hub.is_empty()
+        {
+            group.hub = name.clone();
+            group.members.push(name.clone());
+        }
+        let address = self.peer.at.ok_or("Missing pairing address.")?;
+        // A link can carry both addresses. Match the connection that worked, even when the user
+        // pasted the link from a different network or the other machine requires a code on Tailscale.
+        let local = self.stream.local_addr().map_err(said)?.ip().to_canonical();
+        let over_tailscale = !by_code || crate::tailscale::status().await.is_ok_and(|s| s.addresses.contains(&local));
+        Ok(PairingPreview {
+            peer: self.peer.key.0,
+            name,
+            kind,
+            group,
+            address,
+            can_pair,
+            over_tailscale,
+            local_group: None,
+        })
+    }
+
+    pub(super) async fn preview(&mut self, by_code: bool) -> Result<PairingPreview, String> {
+        let preview = self.description(by_code).await?;
+        if preview.can_pair {
+            send(&mut self.stream, &mut self.transport, &Decision::Inspect).await.map_err(said)?;
+        }
+        Ok(preview)
+    }
+}
+
+impl Machines {
+    fn describe(&self, by_code: bool) -> Result<Description, String> {
+        let own = self.key()?.public();
+        let roster = self.roster()?;
+        let name =
+            roster.of(&own).filter(|m| !m.entry.removed && !m.entry.name.is_empty()).map(|m| m.entry.name.clone());
+        let standing = self.standing();
+        let can_pair = if by_code { !self.discovery_only() } else { standing.by == Some(ReachableBy::Tailscale) };
+        Ok(Description { name, kind: standing.kind, group: roster.group_preview(), can_pair })
+    }
+
+    pub(super) async fn accept_reviewed(&self, contact: Contact, code: Option<[u8; 32]>) -> io::Result<()> {
+        let Contact { mut stream, mut transport, mut peer } = contact;
+        let shown = self.describe(code.is_some()).map_err(io::Error::other)?;
+        send(&mut stream, &mut transport, &shown).await?;
+        if !shown.can_pair {
+            return Ok(());
+        }
+        let Some(Decision::Confirm { goal, caller, port }) = receive(&mut stream, &mut transport).await? else {
+            return Ok(());
+        };
+        let _changing = self.lifecycle.try_lock().map_err(|_| io::Error::other(BUSY))?;
+        if shown != self.describe(code.is_some()).map_err(io::Error::other)? {
+            return Err(io::Error::other(CHANGED));
+        }
+        let agreement = agreement(goal, caller, shown.group.map(|g| g.id), false).map_err(io::Error::other)?;
+        if port == Some(0) || (goal == PairingGoal::FormHere && port.is_none()) {
+            return Err(io::Error::other("The selected hub needs a listening address."));
+        }
+        let source = stream.peer_addr()?.ip().to_canonical();
+        peer.at = port.map(|port| SocketAddr::new(source, port));
+        if let Some(psk) = code
+            && self.consume_code(&psk).is_none()
+        {
+            return Ok(());
+        }
+        self.admit(&mut stream, &mut transport, peer, agreement).await.map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    pub(super) async fn confirm_pairing(&self, plan: &PairingPlan) -> Result<MachinesAnswer, String> {
+        let _changing = self.lifecycle.try_lock().map_err(|_| BUSY)?;
+        let address = plan.preview.address;
+        let mut contact = match &plan.code {
+            Some(code) => {
+                Self::reach_code(address, &self.key()?, &pre_shared_key(code), plan.preview.name.clone(), CODE).await?
+            }
+            None => self.reach_tailnet(address).await?,
+        };
+        let mut preview = contact.description(plan.code.is_some()).await?;
+        preview.local_group = self.roster()?.group_id();
+        if !preview.can_pair {
+            return Err("Enable Tailscale pairing on the other machine and search again.".into());
+        }
+        if preview != plan.preview {
+            return Err(CHANGED.into());
+        }
+        let caller = preview.local_group;
+        let agreement = agreement(plan.goal, caller, preview.group.map(|g| g.id), true)?;
+        let Contact { mut stream, mut transport, mut peer } = contact;
+        peer.naming = MemberName::Found(preview.name);
+        if plan.goal != PairingGoal::Add {
+            self.prepare_pairing(plan).await?;
+        }
+        let local = stream.local_addr().map_err(said)?.ip().to_canonical();
+        let port = if self.discovery_only() {
+            None
+        } else {
+            lock(&self.listening)
+                .iter()
+                .find(|bound| {
+                    bound.ip().to_canonical() == local
+                        || bound.ip().is_unspecified() && bound.ip().is_ipv4() == local.is_ipv4()
+                })
+                .map(SocketAddr::port)
+        };
+        if plan.goal == PairingGoal::FormHere && port.is_none() {
+            return Err("Enable listening on this network before making this machine the hub.".into());
+        }
+        send(&mut stream, &mut transport, &Decision::Confirm { goal: plan.goal, caller, port }).await.map_err(said)?;
+        let name = self.admit(&mut stream, &mut transport, peer, agreement).await?;
+        Ok(MachinesAnswer::Paired { name, address })
+    }
+}

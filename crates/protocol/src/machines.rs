@@ -528,6 +528,8 @@ pub struct PairingPreview {
     pub local_group: Option<[u8; 16]>,
     pub address: SocketAddr,
     pub can_pair: bool,
+    /// The route actually used, independent of whether it required a pairing code.
+    pub over_tailscale: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

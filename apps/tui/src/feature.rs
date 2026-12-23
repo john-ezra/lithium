@@ -397,7 +397,7 @@ pub enum Ask {
     Providers(Machine),
     AgentEnabled(Machine),
     SkipSetup,
-    Paired(String),
+    Paired(lithium_client::welcome::Setup),
     FirstProject(Machine, Option<ProjectAt>),
     PermissionsSet,
     /// The page shows the thread, opening it.

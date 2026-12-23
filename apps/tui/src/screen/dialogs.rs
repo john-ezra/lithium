@@ -234,7 +234,7 @@ impl Screen {
                 self.cover(app, DialogKind::Issues);
             }
             Apart::Machines => {
-                self.lend(app, DialogKind::Machines, |dialogs, around| dialogs.machines.open(false, around));
+                self.lend(app, DialogKind::Machines, |dialogs, around| dialogs.machines.open(app, None, around));
             }
             Apart::Archived => {
                 self.show_list(app);

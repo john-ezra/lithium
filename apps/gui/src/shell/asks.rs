@@ -65,6 +65,14 @@ impl Asked for Shell {
             Ask::DiscardDraft => self.discard_draft(window, cx),
             Ask::ShowNew(machine) => self.turn_to(Page::New(machine), None, true, window, cx),
             Ask::Enter(project) => self.enter(project, window, cx),
+            Ask::GroupProjects => {
+                if self.shows_dialog(by) {
+                    self.close(by, window, cx);
+                    if self.column != Some(Column::Threads) {
+                        self.show_threads(window, cx);
+                    }
+                }
+            }
             Ask::FirstWorkspace(on, next) => self.first_workspace(on, next, window, cx),
             Ask::MoveNew { machine, folder } => self.move_new(machine, folder, window, cx),
             Ask::Start { alone, then_new, text } => self.start(alone, then_new, text, window, cx),

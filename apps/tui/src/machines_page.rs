@@ -51,8 +51,9 @@ impl Asking for Asks<'_> {
             Asked::Refresh => daemons.refresh_machines(),
             Asked::Devices => daemons.list_tailnet(),
             Asked::Allow(name) => daemons.make_pairing_code(name),
-            Asked::Pair { name, link } => daemons.pair_machine(name, link),
-            Asked::PairTailnet(device) => daemons.pair_tailnet_device(device, None, None),
+            Asked::InspectPairing { name, link } => daemons.inspect_pairing(name, link),
+            Asked::Discover => daemons.discover(),
+            Asked::ConfirmPairing(plan) => daemons.confirm_pairing(plan),
             asked @ (Asked::CreateGroup | Asked::TransferHub(_)) => {
                 daemons.hub(asked.hub().expect("a command of the hub"))
             }
@@ -118,8 +119,9 @@ impl MachinesPage {
         }
     }
 
-    pub fn open(&mut self, pairing: bool, cx: &mut dyn Context) {
-        self.model.open(pairing, &mut Asks(cx));
+    pub fn open(&mut self, app: &App, command: Option<Command>, cx: &mut dyn Context) {
+        self.model.open(command, &mut Asks(cx));
+        self.confirm(app);
         cx.cover(DialogKind::Machines);
     }
 
@@ -141,10 +143,14 @@ impl MachinesPage {
             self.model.confirmed(choice != 0, &mut Asks(cx));
             return None;
         }
-        if let Some(confirming) = self.model.confirming(&fit) {
+        self.confirm(app);
+        leave
+    }
+
+    fn confirm(&mut self, app: &App) {
+        if let Some(confirming) = self.model.confirming(&TerminalFit { app, inside: 0 }) {
             self.choice = Confirm::new("Cancel", confirming.go);
         }
-        leave
     }
 
     /// `now` is seconds since the Unix epoch.
@@ -407,16 +413,19 @@ impl MachinesPage {
 }
 
 impl Feature for MachinesPage {
-    fn available(&self, _: &App, _: Command, model: &Model) -> bool {
-        model.up(Machine::HERE) && !model.starting()
+    fn available(&self, _: &App, command: Command, model: &Model) -> bool {
+        model.up(Machine::HERE) && !model.starting() && lithium_client::pairing::available(command, self.model.group())
     }
 
-    fn title(&self, _: &App, _: Command, _: &Model) -> &'static str {
-        self.model.group().map_or("Pair a machine", pairing_title)
+    fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
+        match command {
+            Command::Pair => self.model.group().map_or("Pair a machine", pairing_title),
+            _ => lithium_client::keys::entry_of(command).title,
+        }
     }
 
-    fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
-        self.open(true, cx);
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
+        self.open(app, Some(command), cx);
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, _: Machine, answer: Answer, cx: &mut dyn Context) {
@@ -425,11 +434,15 @@ impl Feature for MachinesPage {
             Answer::Dropped => None,
         };
         let fit = TerminalFit { app, inside: 0 };
+        let confirming = self.model.confirming(&fit).is_some();
         self.model.heard(ticket, answer, &mut Asks(cx), &fit);
-        if let Some(name) = self.model.take_paired()
+        if !confirming {
+            self.confirm(app);
+        }
+        if let Some(step) = self.model.take_paired()
             && !self.model.from_settings()
         {
-            cx.queue(Ask::Paired(name));
+            cx.queue(Ask::Paired(step));
         }
     }
 
