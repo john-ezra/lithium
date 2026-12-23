@@ -207,6 +207,8 @@ pub(crate) enum WorkTree {
     /// The work tree's top.
     Inside(String),
     Outside,
+    /// In a repository, by the `.git` in the folder or above it, that no Git is installed to read.
+    Unread,
     /// Git could not be run to its end, so nothing is known.
     Unsaid,
 }
@@ -291,7 +293,10 @@ impl Git {
                 Some(("true", top)) => WorkTree::Inside(top.strip_suffix('\n').unwrap_or(top).to_owned()),
                 _ => WorkTree::Outside,
             },
-            Err(why) if [NOT_INSTALLED, placeholder::NOT_INSTALLED].contains(&why.as_str()) => WorkTree::Outside,
+            // A repository that no Git is there to read is not a folder outside one.
+            Err(why) if [NOT_INSTALLED, placeholder::NOT_INSTALLED].contains(&why.as_str()) => {
+                if in_repository(folder) { WorkTree::Unread } else { WorkTree::Outside }
+            }
             Err(_) => WorkTree::Unsaid,
         }
     }
@@ -639,8 +644,7 @@ impl Git {
         if !placeholder::stands_alone(path.as_deref()) {
             return None;
         }
-        // Git finds a repository by the `.git` in the folder or above it.
-        if matches!(purpose, Purpose::Reach) || folder.ancestors().any(|above| above.join(".git").exists()) {
+        if matches!(purpose, Purpose::Reach) || in_repository(folder) {
             placeholder::offer();
         }
         Some(placeholder::NOT_INSTALLED)
@@ -678,6 +682,11 @@ impl Git {
         }
         command
     }
+}
+
+/// Without asking Git, which finds a repository by the `.git` in the folder or above it.
+fn in_repository(folder: &Path) -> bool {
+    folder.ancestors().any(|above| above.join(".git").exists())
 }
 
 impl CommandOutput {
