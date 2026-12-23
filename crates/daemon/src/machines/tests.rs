@@ -4,7 +4,7 @@ mod peers;
 use super::*;
 use crate::store::Store;
 use crate::store::tests::TestDirectory;
-use lithium_protocol::machines::{MachineKind, Member};
+use lithium_protocol::machines::{MachineKind, Member, PairingGoal, PairingPlan};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
@@ -69,6 +69,22 @@ impl Daemon {
 
     async fn pair(&self, name: &str, address: SocketAddr, code: &PairingCode) -> MachinesAnswer {
         self.ask(MachinesRequest::Pair { name: name.to_owned(), address, alternates: vec![], code: code.clone() }).await
+    }
+
+    fn serving() -> Self {
+        let mut daemon = Self::new();
+        let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
+        daemon.listening = Some(tokio::spawn(daemon.machines.keep_listening(vec![place], mpsc::unbounded_channel().0)));
+        daemon
+    }
+
+    async fn review(&self, address: SocketAddr, code: &PairingCode, goal: PairingGoal) -> MachinesRequest {
+        let inspect =
+            MachinesRequest::InspectPairing { name: "Desktop".into(), address, alternates: vec![], code: code.clone() };
+        let MachinesAnswer::Preview { preview } = self.ask(inspect).await else { panic!("no preview") };
+        let plan =
+            PairingPlan { preview: *preview, code: Some(code.clone()), goal, kind: MachineKind::Both, lan: false };
+        MachinesRequest::ConfirmPairing { plan: Box::new(plan) }
     }
 
     async fn list(&self) -> Vec<Member> {
@@ -223,6 +239,47 @@ async fn a_code_makes_two_daemons_one_group_and_each_lists_the_other_as_kept() {
     let again = |daemon: &Daemon| Arc::new(Machines::new(&daemon.store, ListSender::new(8), crate::linear::ENDPOINT));
     assert_eq!(listed(said_of(&again(&target), MachinesRequest::List).await), [member("Framework", &[])]);
     assert_eq!(listed(said_of(&again(&caller), MachinesRequest::List).await), [member("Mac mini", &[address])]);
+}
+
+#[tokio::test]
+async fn an_invitation_remains_unused_until_the_current_group_is_approved() {
+    let (hub, _first, address) = paired().await;
+    let joining = Daemon::serving();
+    let code = hub.allow("Laptop").await;
+    let stale = joining.review(address, &code, PairingGoal::Join).await;
+    assert_eq!(hub.list().await.len(), 1);
+    assert!(joining.list().await.is_empty());
+
+    let other = Daemon::new();
+    assert_eq!(other.pair("Mac mini", address, &hub.allow("Desktop").await).await, MachinesAnswer::Done);
+
+    assert!(matches!(joining.ask(stale).await, MachinesAnswer::Refused { .. }));
+    assert!(joining.list().await.is_empty());
+    assert_eq!(hub.list().await.len(), 2);
+    let reviewed = joining.review(address, &code, PairingGoal::Join).await;
+    let answer = joining.ask(reviewed).await;
+    assert!(matches!(answer, MachinesAnswer::Paired { .. }), "{answer:?}");
+    assert_eq!(joining.list().await.len(), 3);
+    assert!(hub.machines.list().unwrap().codes.is_empty());
+}
+
+#[tokio::test]
+async fn the_new_machine_can_be_hub_and_admit_a_third_machine_through_the_first() {
+    let mut first = Daemon::new();
+    let address = first.listen().await;
+    let hub = Daemon::serving();
+    let form = hub.review(address, &first.allow("Laptop").await, PairingGoal::FormHere).await;
+    let paired = hub.ask(form).await;
+    assert!(matches!(paired, MachinesAnswer::Paired { .. }), "{paired:?}");
+    assert!(hub.machines.list().unwrap().is_hub);
+    assert_eq!(first.machines.list().unwrap().hub, "Laptop");
+
+    let third = Daemon::serving();
+    let join = third.review(address, &first.allow("Worker").await, PairingGoal::Join).await;
+    let joined = third.ask(join).await;
+    assert!(matches!(joined, MachinesAnswer::Paired { .. }), "{joined:?}");
+    assert_eq!(third.machines.list().unwrap().hub, "Laptop");
+    assert!(hub.list().await.iter().any(|m| m.name == "Worker"));
 }
 
 #[tokio::test]

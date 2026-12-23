@@ -3,7 +3,8 @@
 
 use crate::client::{Client, SocketPath, temp_folder};
 use lithium_protocol::machines::{
-    Availability, MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, ReachableBy,
+    Availability, MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, Member, PairingCode, PairingGoal,
+    PairingPlan, ReachableBy,
 };
 use lithium_protocol::request::{EditProject, ProjectChange};
 use lithium_protocol::{Defaults, ItemKind, Project, ProjectAction, RuntimeMode, Writer, decode, encode, request};
@@ -119,6 +120,15 @@ fn code_for(target: &Daemon, name: &str) -> (PairingCode, SocketAddr) {
             other => panic!("no code from a listening daemon: {other:?}"),
         }
     }
+}
+
+fn reviewed_controller(laptop: &Daemon, through: &Daemon, goal: PairingGoal) -> MachinesRequest {
+    let (code, address) = code_for(through, "Laptop");
+    let inspect =
+        MachinesRequest::InspectPairing { name: "Desk".into(), address, alternates: vec![], code: code.clone() };
+    let MachinesAnswer::Preview { preview } = laptop.ask(&inspect) else { panic!("no preview") };
+    let plan = PairingPlan { preview: *preview, kind: MachineKind::Controller, goal, code: Some(code), lan: false };
+    MachinesRequest::ConfirmPairing { plan: Box::new(plan) }
 }
 
 fn private_key(path: &SocketPath) -> String {
@@ -456,6 +466,26 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
     }
 }
 
+#[test]
+fn a_tagged_or_shared_machine_cannot_list_a_users_other_devices_as_its_own() {
+    let path = SocketPath::new();
+    let tailnet = tailscale(&path, "desk", Some(1), &[("laptop", 1, false)]);
+    let daemon = Daemon::start_asking(&path, "", Some(&tailnet));
+    let devices = || match daemon.ask(&MachinesRequest::Tailnet) {
+        MachinesAnswer::Tailnet { devices } => devices,
+        _ => panic!("Tailscale status unavailable"),
+    };
+    assert_eq!(devices()[0].name, "laptop");
+    let file = tailnet.join("status.json");
+    let status: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for (field, value) in [("Tags", serde_json::json!(["tag:server"])), ("ShareeNode", true.into())] {
+        let mut restricted = status.clone();
+        restricted["Self"][field] = value;
+        std::fs::write(&file, restricted.to_string()).unwrap();
+        assert!(devices().is_empty(), "{field} retained the user's devices");
+    }
+}
+
 /// Offering a renamed device for pairing again would silently misreport membership.
 #[test]
 fn an_offline_controller_is_still_recognized_after_a_restart_and_tailnet_rename() {
@@ -745,7 +775,7 @@ async fn matching_checkouts_keep_their_paths_and_share_the_latest_settings_acros
 /// What 0.19.2 and earlier wrote for a machine reachable by nobody: such a machine must never listen, even for the
 /// moment before its kind is read.
 #[test]
-fn a_home_kept_as_reachable_by_nobody_starts_as_a_controller_and_listens_nowhere() {
+fn a_home_kept_as_reachable_by_nobody_stays_closed_when_pairing_as_a_controller() {
     let path = SocketPath::new();
     let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let machines = path.state().join("machines");
@@ -755,7 +785,13 @@ fn a_home_kept_as_reachable_by_nobody_starts_as_a_controller_and_listens_nowhere
 
     let daemon = Daemon::start(&path, &address.to_string());
     let stands = daemon.ask(&MachinesRequest::Reachability);
-    let refused = TcpStream::connect(address).is_err();
+    assert!(TcpStream::connect(address).is_err());
+    let host_path = SocketPath::new();
+    let host = Daemon::start(&host_path, "127.0.0.1:0");
+    let confirm = reviewed_controller(&daemon, &host, PairingGoal::FormThere);
+    let answer = daemon.ask(&confirm);
+    assert!(matches!(answer, MachinesAnswer::Paired { .. }), "{answer:?}");
+    assert!(TcpStream::connect(address).is_err());
     let log = daemon.stop();
 
     let controller = MachineKind::Controller;
@@ -763,9 +799,28 @@ fn a_home_kept_as_reachable_by_nobody_starts_as_a_controller_and_listens_nowhere
         matches!(&stands, MachinesAnswer::Reachability { kind, listening, .. } if *kind == controller && listening.is_empty()),
         "{stands:?}"
     );
-    assert!(refused);
     assert!(!log.contains("listening for other machines at"), "{log}");
     assert_eq!(std::fs::read_to_string(machines.join("reachable.json")).unwrap(), kept);
+}
+
+#[test]
+fn a_failed_join_through_a_member_keeps_the_new_machines_previous_role_and_access() {
+    let (hub_path, member_path, laptop_path) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
+    let hub = Daemon::start(&hub_path, "127.0.0.1:0");
+    let member = Daemon::start(&member_path, "127.0.0.1:0");
+    let laptop = Daemon::start(&laptop_path, "");
+    let (code, address) = code_for(&hub, "Desk");
+    let pair = MachinesRequest::Pair { name: "Hub".into(), address, alternates: vec![], code };
+    assert_eq!(member.ask(&pair), MachinesAnswer::Done);
+
+    let before = laptop.ask(&MachinesRequest::Reachability);
+    let confirm = reviewed_controller(&laptop, &member, PairingGoal::Join);
+    hub.stop();
+    let answer = laptop.ask(&confirm);
+    assert!(matches!(answer, MachinesAnswer::Refused { .. }), "{answer:?}");
+    assert_eq!(laptop.ask(&MachinesRequest::Reachability), before);
+    laptop.stop();
+    assert_eq!(Daemon::start(&laptop_path, "").ask(&MachinesRequest::Reachability), before);
 }
 
 #[tokio::test]

@@ -471,6 +471,15 @@ impl Link {
     }
 
     pub(crate) async fn ask(&mut self, request: &MachinesRequest) -> io::Result<MachinesAnswer> {
+        if matches!(
+            request,
+            MachinesRequest::Discover | MachinesRequest::InspectPairing { .. } | MachinesRequest::ConfirmPairing { .. }
+        ) && !self.supports_machine(lithium_protocol::machines::REVIEW_PAIRING)
+        {
+            return Ok(MachinesAnswer::Refused {
+                reason: "Update this machine’s Lithium daemon to review a group before pairing.".into(),
+            });
+        }
         let mut legacy;
         let request = if self.supports_machine(PAIRING_LINKS) {
             request

@@ -293,9 +293,14 @@ impl<'a> Model<'a> {
         self.daemons.machines().several()
     }
 
+    /// The group as this machine's daemon last listed it, once it has.
+    pub fn machines_listed(&self) -> Option<&MachinesListed> {
+        self.daemons.machines_listed()
+    }
+
     /// A controller with no peers needs a machine before it can offer a project.
     pub fn controller_setup(&self) -> Option<&MachinesListed> {
-        home::controller_setup(self.daemons.machines_listed(), &self.daemons.machines().read())
+        home::controller_setup(self.machines_listed(), &self.daemons.machines().read())
     }
 
     /// The models the agent lists on the page's machine, once it has listed them.
@@ -397,7 +402,7 @@ pub enum Ask {
     Providers(Machine),
     AgentEnabled(Machine),
     SkipSetup,
-    Paired(String),
+    Paired(lithium_client::welcome::Setup),
     FirstProject(Machine, Option<ProjectAt>),
     PermissionsSet,
     /// The page shows the thread, opening it.

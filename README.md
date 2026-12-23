@@ -80,7 +80,7 @@ To add the desktop app later, run the same command again. The installer marks th
 
 To remove Lithium, run `lithiumd uninstall`. It lists what it will remove and asks first. Your conversations, projects and settings stay in `~/.lithium`, so installing again opens the same threads. To remove one interface and leave the daemon running, run `lithiumd uninstall --tui` or `lithiumd uninstall --desktop`. The command works the same where mise holds the programs. See [uninstalling](docs/TECHNICAL.md#uninstalling).
 
-For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. Choose it in **Connect to another machine** on your other computer. For a one-time pairing link, install the terminal interface here too.
+For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. On the other computer, [form a group](#connect-your-machines) and choose the daemon-only machine as hub if it stays online. For a one-time pairing link, install the terminal interface here too.
 
 No release carries a Windows archive yet. Until one does, [build the archive](docs/TECHNICAL.md#building) on Windows and unpack it where you want Lithium. Once one does, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.
 
@@ -92,13 +92,13 @@ See [installation options](docs/TECHNICAL.md#the-install-script) for unattended 
 
 ## First launch
 
-![Choose where to work, then select an installed agent or skip setup](docs/FIRST-LAUNCH.png)
+![Lithium offers local work, forming a group with another machine and joining an existing group](docs/FIRST-LAUNCH.png)
 
 Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon automatically. On macOS, set your terminal to send Option as Alt.
 
-1. Choose **Start working on this machine** or [**Connect to another machine**](#connect-your-machines). Connecting needs no local agent.
-2. Choose an installed agent on the computer where you want to work. If you need to sign in, use the agent’s own CLI there.
-3. Add a project folder or press `Esc` to start without a project. If you connected to a computer with existing projects or conversations, Lithium shows them in the project list.
+1. Choose **Start working on this machine**, [**Form a group with another machine**](#connect-your-machines) or [**Join an existing group**](#connect-your-machines). A controller needs no local agent.
+2. If you need an agent, enable one where the work will run. Use the agent’s own CLI there to sign in.
+3. Open an existing project or conversation in the group. On an empty machine, add a project folder or press `Esc` to start without one.
 4. Choose permissions before sending your first message in a new conversation. **Supervised** asks before commands and file changes. The choice sets the default for new conversations on the computer shown.
 
 If you quit during setup, Lithium resumes where you left off. Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
@@ -132,16 +132,21 @@ For a private project request, press `Tab` to check the files and machines invol
 
 ## Connect your machines
 
-Lithium starts on this machine alone. To share work, open **Connect a machine** on each computer. You can find it with `Alt+K` or in **Settings > Environments**. Once connected, the action is **Add machine**.
+On the new computer, choose the path that matches the computers you already use. You can return to these choices with `Alt+K` or in **Settings > Environments**.
 
-- **With Tailscale**, choose **Allow my Tailscale devices** on the computer you usually leave on. On the other computer, select that computer by name. Both must use the same Tailscale account.
-- **On the same local network**, choose **Connect over local network** on both computers and confirm. On the first, choose **Create a pairing link**, give the other computer a name or accept the suggestion, then choose **Copy pairing link**. On the second, choose **Paste a pairing link**, paste and confirm. The link works once for five minutes.
+- **Form a group with another machine** if you’ve been using Lithium on one computer. Pick either computer as the **hub**. It manages membership, settings and projects, so choose one that usually stays online.
+- **Join an existing group** if your computers already work together. Check the hub and member names. You can join through any member that can reach the hub.
+
+Both paths offer two ways to connect.
+
+- **Tailscale (recommended)** finds Lithium on devices signed in to your Tailscale account. If asked, open **Settings > Environments** on the other machine and choose **Allow my Tailscale devices**, then **Check again** on the new one. You can also use a link if you require a code.
+- **Local network** uses a private link. On the other computer dismiss Welcome if needed, press `Alt+K`, choose **Create pairing link**, allow local network access if asked and choose **Copy pairing link**. Paste it on the new computer and press Enter. The link works once for five minutes. Lithium never scans the local network.
 
 Keep the link private. Only connect computers you trust with your files, conversations and terminals. To stop listening on local networks, go to **Settings > Environments**, select this machine and turn off **Local network**.
 
-Lithium creates the group automatically. The first computer manages membership and shared settings. To add a third, connect through either member while the first is available. Each computer can send and run work by default. You can [change that later](docs/TECHNICAL.md#what-a-machine-is-for).
+Choose **Controller** on a laptop you’ll use only to send work to other machines. Choose **Worker** to take delegated tasks, or **Both** to host projects and start conversations here too. Review the group and any changes to network access before you confirm. You can [change the kind later](docs/TECHNICAL.md#what-a-machine-is-for).
 
-For the example above, start on the desktop, then connect the Mac mini and the laptop.
+For the example above, form a group with the desktop and Mac mini, then join it from the laptop as a controller.
 
 Enable Codex on the desktop and Claude on the Mac mini. You can select a linked machine in **Environments** and press `E` to enable its providers. Add the repository folder on the desktop first.
 

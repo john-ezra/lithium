@@ -1388,7 +1388,7 @@ impl Screen {
                 },
                 Ask::Providers(on) => self.providers(app, on, false),
                 Ask::AgentEnabled(on) => self.enabled(app, on),
-                Ask::Paired(name) => self.paired_in_setup(app, name),
+                Ask::Paired(step) => self.paired_in_setup(app, step),
                 Ask::SkipSetup => self.defer_setup(),
                 Ask::FirstProject(on, project) => self.first_project(app, on, project),
                 Ask::PermissionsSet => self.interface.set_setup(None),
@@ -1924,7 +1924,11 @@ impl Screen {
         self.place_companions(height);
         self.beside.set(self.columns.details, height);
         let dialog = self.stack().dialog();
-        let welcome = dialog == Some(DialogKind::Welcome) && self.dialogs.borrow().welcome.first_launch();
+        let welcome = match dialog {
+            Some(DialogKind::Welcome) => self.dialogs.borrow().welcome.first_launch(),
+            Some(DialogKind::Machines) => self.pairing_from_welcome(),
+            _ => false,
+        };
         self.details.view.width(self.columns.details).visible(self.columns.details > 0 && !welcome);
         self.threads.set(if beside { self.columns.threads } else { width }, height);
         self.list.set_column(beside);

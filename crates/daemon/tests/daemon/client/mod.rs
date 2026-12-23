@@ -68,7 +68,7 @@ impl SocketPath {
     }
 
     pub fn set_daemon_paths(&self, command: &mut std::process::Command) {
-        command.env("LITHIUM_HOME", self.home()).env("LITHIUM_SOCKET", &self.0);
+        command.env("LITHIUM_HOME", self.home()).env("LITHIUM_SOCKET", &self.0).env("LITHIUM_LISTEN", "");
         // A Windows runner's temporary folder can be outside its profile, where the daemon refuses a home.
         #[cfg(windows)]
         command.env("USERPROFILE", self.folder());
@@ -80,12 +80,12 @@ impl SocketPath {
 
     /// Stand-ins for each provider's program come first and end at once, failing: a daemon run as a program asks every
     /// provider for the user's usage limits as soon as a client lists, and would otherwise start the user's own
-    /// programs, signed in as the user.
+    /// programs, signed in as the user. Tailscale also has a stand-in so paired daemons do not consult a live tailnet.
     pub fn without_providers(&self) -> std::ffi::OsString {
         let stand_ins = self.folder().join("providers");
         if !stand_ins.exists() {
             std::fs::create_dir(&stand_ins).unwrap();
-            for program in ["claude", "codex", "agy"] {
+            for program in ["claude", "codex", "agy", "tailscale"] {
                 lithium_testing::program(&stand_ins, program, "#!/bin/sh\nexit 1\n");
             }
         }

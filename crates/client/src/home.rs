@@ -102,7 +102,7 @@ pub fn joining(group: &MachinesListed) -> bool {
 }
 
 pub fn pairing_title(group: &MachinesListed) -> &'static str {
-    if joining(group) { "Connect a machine" } else { "Add machine" }
+    if joining(group) { "Form or join a group" } else { "Add machine" }
 }
 
 /// What a new thread's page asks above its message box.

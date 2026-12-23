@@ -140,6 +140,9 @@ pub enum Step {
     Run(Command),
 }
 
+pub(crate) const FORM_HELP: &str = "Already use Lithium on one machine? Choose which machine will be the hub.";
+pub(crate) const JOIN_HELP: &str = "Bring this machine into a group that already has a hub.";
+
 pub struct Row {
     pub name: String,
     pub detail: String,
@@ -155,7 +158,8 @@ enum Page {
 #[derive(Clone, Copy)]
 enum Choice<'a> {
     Here,
-    Connect,
+    Form,
+    Join,
     Agent(&'a Account),
     Skip,
 }
@@ -166,7 +170,8 @@ impl Choice<'_> {
         match self {
             Self::Here if hosts_projects => plain("Start working on this machine"),
             Self::Here => plain("Set up agents on this machine"),
-            Self::Connect => plain("Connect to another machine"),
+            Self::Form => plain("Form a group with another machine"),
+            Self::Join => plain("Join an existing group"),
             Self::Skip => plain("Skip for now"),
             Self::Agent(account) => {
                 let name = provider_name(&account.provider).to_owned();
@@ -234,7 +239,7 @@ impl<T: Copy + PartialEq> Welcome<T> {
 
     fn choices<'a>(&self, accounts: &'a [Account]) -> Vec<Choice<'a>> {
         if self.page == Page::Welcome {
-            return vec![Choice::Here, Choice::Connect];
+            return vec![Choice::Here, Choice::Form, Choice::Join];
         }
         let mut choices: Vec<_> = accounts.iter().map(Choice::Agent).collect();
         if self.first_launch() {
@@ -274,7 +279,8 @@ impl<T: Copy + PartialEq> Welcome<T> {
                     self.page = Page::FirstAgent;
                     self.shown(accounts);
                 }
-                Some(Choice::Connect) => return Step::Run(Command::Pair),
+                Some(Choice::Form) => return Step::Run(Command::FormGroup),
+                Some(Choice::Join) => return Step::Run(Command::JoinGroup),
                 Some(Choice::Skip) => return Step::Close,
                 Some(Choice::Agent(account)) if up && account.missing_programs.is_empty() => {
                     // Another interface may have enabled it while the picker was open.
@@ -335,7 +341,8 @@ impl<T: Copy + PartialEq> Welcome<T> {
         let help = match self.choices(accounts).get(self.cursor) {
             Some(Choice::Here) if self.hosts_projects => "Choose an agent to start a conversation.".to_owned(),
             Some(Choice::Here) => "Choose an agent to run tasks from another machine.".to_owned(),
-            Some(Choice::Connect) => "Connect your machines without setting up a local agent.".to_owned(),
+            Some(Choice::Form) => FORM_HELP.to_owned(),
+            Some(Choice::Join) => JOIN_HELP.to_owned(),
             Some(Choice::Skip) => "You can enable agents later in Settings > Providers.".to_owned(),
             _ if !up => DROPPED.to_owned(),
             None => "Waiting for agents…".to_owned(),

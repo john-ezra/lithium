@@ -4,7 +4,7 @@
 use super::hub::Authority;
 use super::noise::PublicKey;
 use super::{Machines, files, lock, since_epoch};
-use lithium_protocol::machines::{MachineKind, RECOVERED_REMOVAL, latest_group_time};
+use lithium_protocol::machines::{GroupPreview, MachineKind, RECOVERED_REMOVAL, latest_group_time};
 use lithium_protocol::{Favorites, MemberId, Task, ThreadSummary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -272,6 +272,16 @@ impl Roster {
 
     pub fn group_id(&self) -> Option<[u8; 16]> {
         Some(self.authority.as_ref()?.group)
+    }
+
+    /// The group's names, never aliases private to the machine answering a review.
+    pub(super) fn group_preview(&self) -> Option<GroupPreview> {
+        let authority = self.authority.as_ref()?;
+        let hub = self.of(&authority.hub).map(|m| m.entry.name.clone()).unwrap_or_default();
+        let mut members: Vec<_> =
+            self.members.iter().filter(|m| !m.entry.removed).map(|m| m.entry.name.clone()).collect();
+        members.sort();
+        Some(GroupPreview { id: authority.group, hub, members })
     }
 
     pub fn authority_mut(&mut self, own: PublicKey) -> Result<&mut Authority, String> {

@@ -357,7 +357,7 @@ impl View for Threads {
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
-            Heard::Link | Heard::Notice(Notice::Changed(Part::Machines)) => cx.notify(),
+            Heard::Link | Heard::Notice(Notice::Changed(Part::Machines | Part::Group)) => cx.notify(),
             // A new thread put aside, taken up or discarded moves the rows, and the row chosen with them.
             Heard::Notice(Notice::Changed(Part::Drafts | Part::NewThread)) => {
                 self.rows_moved(cx);

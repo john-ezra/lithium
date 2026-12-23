@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
     prelude::*, px,
 };
-use lithium_client::listing::{self, NO_ARCHIVED, NO_PROJECTS, NO_THREADS, Row, Spot};
+use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
 use lithium_client::standing::{SPIN_EVERY, ThreadStanding, pull_requests_word, running_badge};
 use lithium_client::thread_list::branch_named;
@@ -68,7 +68,9 @@ impl Threads {
         let rows = self.ordered(&read, self.listing(&read, cx), cx);
         let empty: Option<&[&str]> = match () {
             () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED),
-            () if read.list().projects.is_empty() && !self.archive => Some(&[NO_PROJECTS]),
+            () if read.list().projects.is_empty() && !self.archive => {
+                Some(listing::empty_projects(read.snapshot().machines_listed().as_ref()))
+            }
             () if rows.is_empty() => Some(&[NO_THREADS]),
             () => None,
         };
