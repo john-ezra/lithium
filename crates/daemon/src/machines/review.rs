@@ -2,8 +2,9 @@
 //! there. Confirmation opens a fresh connection and checks the description before admission.
 use super::exchange::{receive, send};
 use super::pairing::{Agreement, Contact};
+use super::reachable::PreparedPairing;
 use super::roster::MemberName;
-use super::{Machines, lock, named, pre_shared_key, said};
+use super::{Machines, PAIRED_WITHIN, lock, named, pre_shared_key, said};
 use lithium_protocol::machines::{
     GroupPreview, MachineKind, MachinesAnswer, PairingGoal, PairingPlan, PairingPreview, ReachableBy,
 };
@@ -132,6 +133,20 @@ impl Machines {
 
     pub(super) async fn confirm_pairing(&self, plan: &PairingPlan) -> Result<MachinesAnswer, String> {
         let _changing = self.lifecycle.try_lock().map_err(|_| BUSY)?;
+        let (answer, settings) = tokio::time::timeout(PAIRED_WITHIN, self.admit_reviewed(plan))
+            .await
+            .map_err(|_| "Pairing did not finish within ten seconds. Check both machines.")??;
+        if let Some(settings) = settings {
+            settings.apply().await.map_err(|why| {
+                format!(
+                    "This machine joined the group, but Lithium could not apply its role and network settings. {why}"
+                )
+            })?;
+        }
+        Ok(answer)
+    }
+
+    async fn admit_reviewed(&self, plan: &PairingPlan) -> Result<(MachinesAnswer, Option<PreparedPairing>), String> {
         let address = plan.preview.address;
         let mut contact = match &plan.code {
             Some(code) => {
@@ -152,14 +167,17 @@ impl Machines {
         let agreement = agreement(plan.goal, here, preview.group.map(|g| g.id), true)?;
         let Contact { mut stream, mut transport, mut peer } = contact;
         peer.naming = MemberName::Found(preview.name);
-        if plan.goal != PairingGoal::Add {
-            self.prepare_pairing(plan).await?;
-        }
-        let local = stream.local_addr().map_err(said)?.ip().to_canonical();
-        let port = if self.discovery_only() {
+        let settings = if plan.goal == PairingGoal::Add {
+            if plan.lan {
+                return Err("Adding a machine cannot enable local network access here.".into());
+            }
             None
         } else {
-            lock(&self.listening)
+            Some(self.prepare_pairing(plan).await?)
+        };
+        let local = stream.local_addr().map_err(said)?.ip().to_canonical();
+        let port_at = |addresses: &[SocketAddr]| {
+            addresses
                 .iter()
                 .find(|bound| {
                     bound.ip().to_canonical() == local
@@ -167,11 +185,15 @@ impl Machines {
                 })
                 .map(SocketAddr::port)
         };
+        let port = match &settings {
+            Some(settings) => port_at(&settings.listening),
+            None => port_at(&lock(&self.listening)),
+        };
         if plan.goal == PairingGoal::FormHere && port.is_none() {
             return Err("Enable listening on this network before making this machine the hub.".into());
         }
         send(&mut stream, &mut transport, &Decision::Confirm { goal: plan.goal, caller, port }).await.map_err(said)?;
         let name = self.admit(&mut stream, &mut transport, peer, agreement).await?;
-        Ok(MachinesAnswer::Paired { name, address })
+        Ok((MachinesAnswer::Paired { name, address }, settings))
     }
 }

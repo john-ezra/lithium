@@ -29,15 +29,30 @@ pub(crate) struct Standing {
     pub lan: Option<bool>,
 }
 
-#[derive(Clone, Copy)]
 enum Change {
     Kind(MachineKind),
     By(ReachableBy),
     Lan(bool),
-    Pair { kind: MachineKind, serve: bool, tailnet: Option<ReachableBy>, lan: bool },
+    Pair { kind: MachineKind, serve: bool, tailnet: Option<ReachableBy>, lan: bool, ready: Reserved },
 }
 
 type ReachableRequest = (Change, oneshot::Sender<Result<(), String>>);
+type Reserved = oneshot::Sender<(Vec<SocketAddr>, oneshot::Sender<()>)>;
+
+/// The listener task holds any new sockets without serving them. Dropping this on a refusal, timeout or
+/// cancellation releases the reservation without writing the choice or publishing it to other clients.
+pub(super) struct PreparedPairing {
+    pub(super) listening: Vec<SocketAddr>,
+    accept: oneshot::Sender<()>,
+    applied: oneshot::Receiver<Result<(), String>>,
+}
+
+impl PreparedPairing {
+    pub(super) async fn apply(self) -> Result<(), String> {
+        self.accept.send(()).map_err(|_| NOT_SERVING)?;
+        self.applied.await.map_err(|_| NOT_SERVING)?
+    }
+}
 
 pub(super) struct ReachableSetting {
     initial: Option<Own>,
@@ -98,7 +113,7 @@ impl Listeners {
     ) -> Result<Own, String> {
         let mut kept = Own { kind, closed: false, ..self.kept };
         if lan {
-            if tailnet.is_some() || !configurable(&self.named) {
+            if !serve || tailnet.is_some() || !configurable(&self.named) {
                 return Err("Local network listening cannot be enabled for this pairing.".into());
             }
             if current.lan != Some(true) {
@@ -198,14 +213,7 @@ impl Machines {
         let machines = self.clone();
         async move {
             let Some(mut asked) = asked else { return };
-            if standing.by.is_some() {
-                let places = places(&listeners.named, kept.lan.unwrap_or(false));
-                machines.open(&mut listeners, places).await;
-                machines.reachable.standing.send_modify(|_| ());
-            } else {
-                machines.offer_preview(&mut listeners);
-            }
-            machines.publish();
+            machines.resume(&mut listeners).await;
             let mut moved = tokio::time::interval(ADDRESSES_CHECKED_EVERY);
             loop {
                 tokio::select! {
@@ -275,25 +283,34 @@ impl Machines {
         self.change_own(Change::Kind(kind)).await
     }
 
-    /// Carried out to its end whether or not whoever asked stays.
-    async fn change_own(&self, change: Change) -> Result<(), String> {
+    fn request_change(&self, change: Change) -> Result<oneshot::Receiver<Result<(), String>>, String> {
         let (answer, answered) = oneshot::channel();
         self.reachable.asks.send((change, answer)).map_err(|_| NOT_SERVING)?;
-        answered.await.map_err(|_| NOT_SERVING)?
+        Ok(answered)
     }
 
-    pub(super) async fn prepare_pairing(&self, plan: &PairingPlan) -> Result<(), String> {
+    /// Direct settings changes finish whether or not whoever asked stays.
+    async fn change_own(&self, change: Change) -> Result<(), String> {
+        self.request_change(change)?.await.map_err(|_| NOT_SERVING)?
+    }
+
+    pub(super) async fn prepare_pairing(&self, plan: &PairingPlan) -> Result<PreparedPairing, String> {
         let serve = plan.goal == PairingGoal::FormHere || plan.kind != MachineKind::Controller;
         let tailnet = plan.preview.over_tailscale.then_some(if plan.code.is_some() {
             ReachableBy::Code
         } else {
             ReachableBy::Tailscale
         });
-        self.change_own(Change::Pair { kind: plan.kind, serve, tailnet, lan: plan.lan }).await?;
-        if serve && lock(&self.listening).is_empty() {
+        let (ready, reserved) = oneshot::channel();
+        let applied = self.request_change(Change::Pair { kind: plan.kind, serve, tailnet, lan: plan.lan, ready })?;
+        let Ok((listening, accept)) = reserved.await else {
+            applied.await.map_err(|_| NOT_SERVING)??;
+            return Err(NOT_SERVING.into());
+        };
+        if serve && listening.is_empty() {
             return Err("This machine could not start listening. Check the network and try again.".into());
         }
-        Ok(())
+        Ok(PreparedPairing { listening, accept, applied })
     }
 
     pub(super) fn discovery_only(&self) -> bool {
@@ -340,10 +357,13 @@ impl Machines {
     }
 
     async fn put_in_force(self: &Arc<Self>, listeners: &mut Listeners, change: Change) -> Result<(), String> {
+        let requires_listener = matches!(change, Change::By(_) | Change::Pair { serve: true, .. });
+        let mut reserve = None;
         let kept = match change {
             Change::Kind(kind) => listeners.kept.choosing(kind, self.standing().needs_kind),
             Change::By(by) => Own { by: Some(by), closed: false, ..listeners.kept },
-            Change::Pair { kind, serve, tailnet, lan } => {
+            Change::Pair { kind, serve, tailnet, lan, ready } => {
+                reserve = Some(ready);
                 listeners.for_pairing(self.standing(), kind, serve, tailnet, lan)?
             }
             Change::Lan(lan) => {
@@ -361,15 +381,39 @@ impl Machines {
         let standing = listeners.standing(kept, false);
         let rebind = listeners.kept.lan.unwrap_or(false) != kept.lan.unwrap_or(false)
             || self.standing().by.is_some() != standing.by.is_some();
-        let places = (standing.by.is_some() && (rebind || listeners.running.is_empty()))
+        let mut places = (standing.by.is_some() && (rebind || listeners.running.is_empty()))
             .then(|| places(&listeners.named, kept.lan.unwrap_or(false)));
-        if matches!(change, Change::By(_) | Change::Pair { serve: true, .. })
-            && places.as_ref().is_some_and(Vec::is_empty)
-        {
+        if requires_listener && places.as_ref().is_some_and(Vec::is_empty) {
             return Err("No address to listen on. Enable the local network or start Tailscale first.".into());
         }
-        files::write_reachable(&self.directory, kept)
-            .map_err(|error| format!("cannot keep this machine's kind and how it can be reached: {error}"))?;
+        let mut reserved = Vec::new();
+        let decision = if let Some(ready) = reserve {
+            let listening = if let Some(places) = places.take() {
+                // The preview socket and the LAN listener can share a port, so they cannot both be bound.
+                listeners.running.shutdown().await;
+                for place in places {
+                    reserved.push((place, place.bind().await));
+                }
+                reserved.iter().filter_map(|(_, first)| first.as_ref().ok().map(|(_, at)| *at)).collect()
+            } else {
+                lock(&self.listening).clone()
+            };
+            let (accept, accepted) = oneshot::channel();
+            let _ = ready.send((listening, accept));
+            accepted.await.map_err(|_| "Pairing cancelled.".to_owned())
+        } else {
+            Ok(())
+        };
+        if let Err(why) = decision.and_then(|()| {
+            files::write_reachable(&self.directory, kept)
+                .map_err(|error| format!("cannot keep this machine's kind and how it can be reached: {error}"))
+        }) {
+            if !reserved.is_empty() {
+                drop(reserved);
+                self.resume(listeners).await;
+            }
+            return Err(why);
+        }
         listeners.kept = kept;
         if rebind {
             listeners.running.shutdown().await;
@@ -378,12 +422,27 @@ impl Machines {
         if let Some(places) = places {
             self.open(listeners, places).await;
         }
+        for (place, first) in reserved {
+            self.start_listener(listeners, place, first);
+        }
         self.reachable.standing.send_replace(standing);
         if standing.by.is_none() && listeners.running.is_empty() {
             self.offer_preview(listeners);
         }
         self.publish();
         Ok(())
+    }
+
+    async fn resume(self: &Arc<Self>, listeners: &mut Listeners) {
+        if self.standing().by.is_some() {
+            lock(&self.listening).clear();
+            let places = places(&listeners.named, listeners.kept.lan.unwrap_or(false));
+            self.open(listeners, places).await;
+            self.reachable.standing.send_modify(|_| ());
+        } else {
+            self.offer_preview(listeners);
+        }
+        self.publish();
     }
 
     /// Only the Tailscale review exchange is admitted here. This address is never advertised to the group
@@ -409,12 +468,15 @@ impl Machines {
     /// Tells of nothing: [`Self::put_in_force`] tells of the change once.
     async fn open(self: &Arc<Self>, listeners: &mut Listeners, places: Vec<ListenAddress>) {
         for place in places {
-            let first: Bound = place.bind().await;
-            if let Ok((_, bound)) = &first {
-                self.listening_at(*bound);
-            }
-            listeners.running.spawn(self.clone().listen(place, first, listeners.serve.clone()));
+            self.start_listener(listeners, place, place.bind().await);
         }
+    }
+
+    fn start_listener(self: &Arc<Self>, listeners: &mut Listeners, place: ListenAddress, first: Bound) {
+        if let Ok((_, bound)) = &first {
+            self.listening_at(*bound);
+        }
+        listeners.running.spawn(self.clone().listen(place, first, listeners.serve.clone()));
     }
 }
 
