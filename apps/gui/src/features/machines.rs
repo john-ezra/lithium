@@ -159,6 +159,9 @@ impl Machines {
             None => {}
             Some(Leave::Back) => match self.model.from_settings() {
                 true => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings))),
+                false if crate::preferences::setup(cx) == Some(Setup::Welcome) => {
+                    cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Welcome)));
+                }
                 false => cx.emit(Ask::Close),
             },
             Some(Leave::CopyLink) => self.model.copy_link(|link| {

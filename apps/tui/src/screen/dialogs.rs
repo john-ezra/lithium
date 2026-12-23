@@ -73,6 +73,12 @@ impl Screen {
     fn done(&mut self, app: &App, kind: DialogKind, done: DialogOutcome) {
         match done {
             DialogOutcome::Passed | DialogOutcome::Took => {}
+            DialogOutcome::Close
+                if kind == DialogKind::Machines
+                    && self.interface.kept().setup() == Some(lithium_client::welcome::Setup::Welcome) =>
+            {
+                self.cover(app, DialogKind::Welcome);
+            }
             DialogOutcome::Close => self.put_away(app),
             DialogOutcome::Settings(said) => {
                 self.back_to_settings(app);
