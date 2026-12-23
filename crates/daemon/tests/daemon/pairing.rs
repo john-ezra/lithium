@@ -456,6 +456,26 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
     }
 }
 
+#[test]
+fn a_tagged_or_shared_machine_cannot_list_a_users_other_devices_as_its_own() {
+    let path = SocketPath::new();
+    let tailnet = tailscale(&path, "desk", Some(1), &[("laptop", 1, false)]);
+    let daemon = Daemon::start_asking(&path, "", Some(&tailnet));
+    let devices = || match daemon.ask(&MachinesRequest::Tailnet) {
+        MachinesAnswer::Tailnet { devices } => devices,
+        _ => panic!("Tailscale status unavailable"),
+    };
+    assert_eq!(devices()[0].name, "laptop");
+    let file = tailnet.join("status.json");
+    let status: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for (field, value) in [("Tags", serde_json::json!(["tag:server"])), ("ShareeNode", true.into())] {
+        let mut restricted = status.clone();
+        restricted["Self"][field] = value;
+        std::fs::write(&file, restricted.to_string()).unwrap();
+        assert!(devices().is_empty(), "{field} retained the user's devices");
+    }
+}
+
 /// Offering a renamed device for pairing again would silently misreport membership.
 #[test]
 fn an_offline_controller_is_still_recognized_after_a_restart_and_tailnet_rename() {
