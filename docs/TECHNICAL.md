@@ -37,11 +37,11 @@ The daemon looks for these programs on its `PATH`. You can add a program to a di
 
 ### Choosing providers
 
-All providers start off on a new machine. The first time you open either app, choose **Start working on this machine** or [**Connect to another machine**](#pairing-machines). You can connect without installing an agent. A controller goes straight to its home screen, where Enter starts pairing.
+All providers start off on a new machine. The first time you open either app, choose **Start working on this machine**, [**Form a group with another machine**](#pairing-machines) or [**Join an existing group**](#pairing-machines). Neither group path needs a local agent. A machine already configured as a controller goes straight to its home screen, where Enter starts pairing.
 
 To work here, click an installed agent or highlight it and press Enter. This enables just that provider on this machine. **Add project** suggests the folder you started in. Press Enter to add the folder, browse for another one, or press Esc to start without a project. A worker can only take tasks from another machine, so after you enable an agent it offers to connect.
 
-When you connect during setup, Lithium offers to enable an agent on the other computer if needed, then shows its projects and conversations. On an empty computer, add a folder there or start without a project. Existing conversations keep their permissions.
+When you form a group, Lithium offers to enable an agent on the computer hosting projects if needed. On an empty computer, add a folder there or start without a project. Joining an existing group opens its projects and conversations, even if you joined through a worker or controller. Existing conversations keep their permissions.
 
 Both project choices open **Permissions** with **Supervised** highlighted. This asks before commands and file changes. The mode you confirm applies to this conversation and becomes the default for new conversations on the named computer. A project can have its own default. If you dismiss the dialog, the first attempt to send brings it back and keeps your draft. Confirm the mode, then send the message.
 
@@ -845,7 +845,10 @@ The table below gives each command's name, which is what a rule in `keybindings.
 | Hide or show the projects column | `sidebar.collapse` | Alt+; | The page, the list and panes except terminals |
 | Hide or show the details column | `threadPanel.toggle` | Alt+' | The page, the list and panes except terminals |
 | Open settings | `settings.open` | Alt+, | The page, the list and panes except terminals |
-| Connect a machine or add another | `machines.pair` | None | The page and the list |
+| Form or join a group, or add a machine | `machines.pair` | None | The page and the list |
+| Form a group with another machine | `machines.formGroup` | None | The page and the list |
+| Join an existing group | `machines.joinGroup` | None | The page and the list |
+| Create pairing link | `machines.createPairingLink` | None | The page and the list |
 | Check for updates | `settings.updates` | Ctrl+Alt+U | The page, the list and panes except terminals |
 | Show keys | `keybindings.toggle` | Alt+/, F1 | Anywhere but the terminal |
 
@@ -886,7 +889,7 @@ lithiumd service uninstall
 `install` writes a systemd user unit on Linux, `~/.config/systemd/user/lithiumd.service`, in `$XDG_CONFIG_HOME` where that is set, or a launchd agent on macOS, `~/Library/LaunchAgents/lithiumd.plist`. It has the service start at every login and starts it at once. The service manager starts the daemon again five seconds after it ends by itself.
 
 - **Your shell's `PATH`.** A service manager gives a service none of what a terminal's shell sets up. So the service runs `lithiumd --login`, which first asks your login shell for `PATH` and takes it. The daemon then finds `claude`, `codex`, `agy`, `git`, and `gh` as a terminal does, where a tool manager such as mise supplies them.
-- **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. Without `LITHIUM_LISTEN`, a new installation starts locally. If Tailscale is installed, the service records `tailscale-after-kind` so pairing can turn on Tailscale listening. An explicit address enables listening immediately unless a previous installation explicitly disabled it. Local network access always requires an explicit choice.
+- **Settings.** `install` writes `LITHIUM_LISTEN`, `LITHIUM_HOME`, and `LITHIUM_SOCKET` into the service, each as it is set where `install` runs, and the service's daemon takes them from there alone. To change one, run `install` again with every setting the service should have, as `LITHIUM_LISTEN=192.0.2.7:7300 lithiumd service install`. One left out is dropped. Without `LITHIUM_LISTEN`, your own Tailscale devices can discover a fresh installation. If Tailscale is installed, the service records `tailscale-after-kind`. Accepting pairing requires a separate choice. An explicit address enables listening immediately unless a previous installation explicitly disabled it. Local network access always requires an explicit choice.
 - **Taking a service over.** `install --keep-settings` installs the service for the program it is run from and keeps the settings the installed service has, read back from its file. It takes none from where it runs and adds none, so another installation can take the service over from a shell that has none of them set. `LITHIUM_SERVICE` still says which service that is. Whether the service starts at login is kept as well: one that is turned off stays off and is not started, nothing running is stopped, and the daemon starts when an interface opens. The machine's kind stays as it is, so `--kind` does not go with it. Where no service is installed, or its file gives a setting in a form `install` does not write, as one edited by hand may, the command says so and changes nothing. It is not available on Windows yet.
 - **Kind.** `--kind` saves the kind before starting the service. Omit it to keep the current choice. A service installed with `LITHIUM_LISTEN=tailscale` keeps listening across upgrades.
 - **Upgrades.** The service follows the installer’s link through `current`. When you update the daemon and agree to restart it, the service uses the newly selected binary.
@@ -897,17 +900,26 @@ lithiumd service uninstall
 
 ## Pairing machines
 
-Open **Connect a machine** on a new computer or **Add machine** on an existing member. Both are available in **Settings > Environments** and through `Alt+K`. You can also press Enter on an unpaired controller’s home screen. Connect only your own trusted machines. Members can open each other’s conversations, files and terminals.
+On a new machine choose **Form a group with another machine** if you already run Lithium on one computer, or **Join an existing group** if your computers already work together. Find these commands with `Alt+K`, open **Settings > Environments > Form or join a group**, or press Enter on an unpaired controller’s home screen. An existing member offers **Add machine**. Connect only your own trusted machines. Members can open each other’s conversations, files and terminals.
 
-**With Tailscale**, choose **Allow my Tailscale devices** on the machine that will accept connections. On the second machine, select that computer by name and confirm. Both must be signed in as the same Tailscale user. On a machine without an interactive display, installing the service with `lithiumd service install --kind both` enables Tailscale on a fresh installation if Tailscale is installed. For an existing service, run `lithium pair --reachable-by tailscale` to allow devices on your account.
+When forming a group, choose either machine as the **hub**. Pick a machine that stays online. When joining, check the group’s hub and member names. To see the catalogue and open threads, the new machine needs a route to the hub and the computers hosting the work. Then choose [how you’ll use this machine](#what-a-machine-is-for), review any changes to listening and confirm. A new controller can connect out without opening a listener for work unless you make it the hub. A failed join never starts another group.
 
-**If pairing fails**, confirm Lithium is running on the other machine. Check **Settings > Environments > This machine > Listening at** and that the other machine’s firewall allows TCP from this machine on the listed port, normally 7300. Both machines need a route to one another over Tailscale or a shared network. Press `U` in Machines to open [Updates](#upgrading) and compare the running versions. If the group runs Dev and the new machine runs Stable, switch the new machine to Dev, check for updates and install the offered build. Changing the channel alone leaves the old version running.
+**Tailscale (recommended)** lists standalone machines when forming a group and groups when joining. Each group appears once, even when several members answer. A member that accepts pairing takes precedence, with the hub preferred when possible. If Tailscale is unavailable, install or start it, sign in with the same account on both machines and choose **Check again**. You can switch to **Local network** at any time before pairing.
 
-**To pair by link**, choose **Create a pairing link** or press `A`. Enter the other machine’s name or press Enter to use the suggested name. Choose **Copy pairing link**. On the other machine, choose **Paste a pairing link** or press `P`, paste the link, name the first machine and confirm. You can also enter an address and then the code. Each link works once for five minutes. Keep it private.
+A machine can appear here before it accepts pairing. To allow pairing without a code, choose **Allow my Tailscale devices** in **Settings > Environments** there. To keep requiring a code, use a pairing link. On a fresh machine with no display, `lithiumd service install --kind both` enables Tailscale pairing if Tailscale is installed. For an existing service, run `lithium pair --reachable-by tailscale` to allow devices on your account.
 
-**Without Tailscale**, choose **Connect over local network** on each machine before creating the link. When both machines share a trusted local network, this works even if only one has Tailscale. Lithium can also ask to enable local networking when you create or paste a link. It remembers your choice. In **Settings > Environments**, open this machine and turn **Local network** off to stop listening there.
+**If pairing fails**, confirm Lithium is running on the other machine. Check **Settings > Environments > This machine > Listening at** and that the other machine’s firewall allows TCP from this machine on the listed port, normally 7300. Check that the hub is available. Reviewing a pairing requires an updated daemon on both machines and on the hub. Compare the running versions in **Settings > Updates**. If the group runs Dev and the new machine runs Stable, switch the new machine to Dev, check for updates and install the offered build. Changing the channel alone leaves the old version running.
 
-Pairing two ungrouped machines creates a group automatically. The machine accepting the connection becomes the **hub**, regardless of [kind](#what-a-machine-is-for). To choose a hub in advance, open **Settings > Environments** on a machine that [accepts connections](#how-a-machine-can-be-reached) and choose **Create a group**, or run `lithium pair --create-group`.
+**Local network** uses a pairing link. Lithium sends no discovery requests on your LAN and publishes no local discovery service.
+
+1. Connect both machines to the same trusted network. On the new computer, choose **Local network**.
+2. On the other computer, open Lithium and dismiss Welcome with Esc if needed. Press `Alt+K` and choose **Create pairing link**. Choose **Local network** if offered. If prompted, confirm that Lithium can keep listening on local networks.
+3. Choose **Copy pairing link**. Keep it private. It works once for five minutes. To revoke a link, open **Settings > Environments** and select this machine.
+4. Paste the link on the new machine and press Enter. You can also enter the address and code separately. Check the invitation before confirming. Backing out of the review leaves the link usable.
+
+Lithium checks the selected machine and group again when you confirm. If the group changed, review the invitation again. If an attempt fails after confirmation, you may need a fresh link. To stop listening on local networks, open **Settings > Environments**, select this machine and turn off **Local network**.
+
+The command line retains its automatic choice when pairing two standalone machines. The machine accepting the connection becomes the hub regardless of [kind](#what-a-machine-is-for). To designate a hub in advance, open **Settings > Environments** on a machine that [accepts connections](#how-a-machine-can-be-reached) and choose **Make this machine a hub**, or run `lithium pair --create-group`.
 
 The hub publishes membership, [preferences](#shared-preferences) and [projects](#where-a-project-lives). Check the current hub in **Settings > Environments** or with `lithium pair --hub`. A new machine can join through any listening member that can reach the hub. The hub must confirm each addition or removal.
 
@@ -933,13 +945,13 @@ lithium pair --reachable-by (code | tailscale)
 lithium pair --lan (on | off)
 ```
 
-Open Settings with `Alt+,` and choose **Environments**. This page offers **Connect a machine** on a new machine and **Add machine** on an existing member. It lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
+Open Settings with `Alt+,` and choose **Environments**. This page offers **Form or join a group** on a new machine and **Add machine** on an existing member. It lists each member with its kind and availability in the group. The first machine row shows the name the group knows this machine by, followed by **(this machine)**. Until it learns that name, the row reads **This machine**. Click the row or press Enter to change the local kind and pairing settings, see listening addresses or revoke unused codes. Esc returns to the list.
 
 - **Online** means the machine has a live Lithium connection to at least one member. For example, two controllers connected to the same desktop see each other as Online.
 - **Offline** means Lithium can account for every possible connection to the machine and there are none.
 - **Unknown** means Lithium cannot tell. This can happen if a member that could report a connection is unreachable or running an older version.
 
-Open another member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** lists your other Tailscale devices. Online there means Tailscale can see the device, even if it runs no Lithium daemon.
+Open another member to see its known connections, the direct connection to this machine, its addresses and its settings. Switching a member off here still lets you see whether it is online elsewhere. Availability does not change where you can run threads or send work. **Add machine** offers standalone machines running Lithium on your Tailscale account and pairing by link.
 
 Members receive changes from the hub over an encrypted connection. A machine can follow the hub even if it accepts no incoming connections. Press **r** to refresh the list and retry failed connections.
 
@@ -992,7 +1004,7 @@ How another machine proves itself when it pairs with this one is a setting the d
 - `code`. A machine pairs with it by code, and the members of its group link to it.
 - `tailscale`. As `code`, and a device signed in to Tailscale as the same user pairs with it with no code.
 
-`lithium pair --reachable-by <value>` changes the pairing policy immediately and remembers it. With Tailscale installed, first-time setup normally enables Tailscale pairing. A saved choice of `code` still requires a code. An upgrade alone leaves existing listeners and pairing policies unchanged.
+`lithium pair --reachable-by <value>` changes the pairing policy immediately and remembers it. A saved choice of `code` still requires a code. On first launch the apps explain any new listener before pairing. A link over Tailscale can enable code-only listening on Tailscale without enabling LAN access. The command line’s explicit `--kind` on a fresh installation allows your Tailscale devices if Tailscale is installed.
 
 `lithium pair --lan on` lets the daemon listen on local networks. `lithium pair --lan off` returns it to its previous listening addresses. This choice survives restarts. Local network pairing requires a code or a link. When Tailscale pairing is enabled, your own Tailscale devices can still pair without a code. A daemon without the `pairing_links` capability needs an update before you can change this setting.
 
@@ -1004,7 +1016,9 @@ How another machine proves itself when it pairs with this one is a setting the d
 
 What proves that the two machines belong together is Tailscale's word, on each machine, that the other is signed in as the same Tailscale user. That is the price of pairing in one step. Anyone who can add a device to that Tailscale account, and any program running on one of its devices, can pair with these machines and run agents on them as their user. Pairing by code stays for machines that are not on the same tailnet as the same user.
 
-Lithium uses `tailscale status` and `tailscale whois` to list devices, pair, find its listening address and recognize group members. It reads none of Tailscale's files. The list marks paired devices even when they are offline or have no listening address.
+Lithium uses `tailscale status` and `tailscale whois` to list devices, pair, find its listening address and recognize group members. It reads none of Tailscale’s files. When you select Tailscale, the app asks your own online devices on TCP port 7300 which run Lithium. Both ends check Tailscale ownership. Devices tagged or shared from another tailnet are excluded. A fresh daemon can answer these requests on its Tailscale address before pairing is enabled. This listener accepts only discovery. An explicit empty `LITHIUM_LISTEN` disables it.
+
+Discovery returns the machine’s name, public key, kind, pairing availability and, where present, the group identifier, hub and member names over an encrypted connection. The local daemon uses a temporary identity for discovery. No projects or conversations travel in a preview. The command-line device list also shows devices without Lithium and marks paired devices even when they are offline or have no listening address.
 
 Lithium keeps a member's Tailscale device ID alongside its public key in `group.json` and shares it only over encrypted group connections. For older groups and code pairings, Lithium learns missing IDs when the machines next exchange group membership with Tailscale available. Until then it can match known listening addresses. A device ID helps identify a machine after a rename or address change. It grants no access. Removing a member clears its device ID.
 
