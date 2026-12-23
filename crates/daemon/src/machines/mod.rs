@@ -412,10 +412,19 @@ impl Machines {
         if purpose == CodeUse::Pair && self.roster()?.member(&name).is_some() {
             return Err(TAKEN.to_owned());
         }
-        let (own, psk, mut failed) = (self.key()?, pre_shared_key(code), Vec::new());
+        let (first, own) = if purpose == CodeUse::Inspect {
+            // Keep the self-pairing check without saving a new identity just to inspect an invitation.
+            let own = match files::read_key(&self.directory).map_err(said)? {
+                Some(key) => key,
+                None => PrivateKey::generate().map_err(said)?,
+            };
+            (review::CODE, own)
+        } else {
+            (PAIRING, self.key()?)
+        };
+        let (psk, mut failed) = (pre_shared_key(code), Vec::new());
         for address in addresses {
             let call = async {
-                let first = if purpose == CodeUse::Inspect { review::CODE } else { PAIRING };
                 let mut contact = Self::reach_code(address, &own, &psk, name.clone(), first).await?;
                 if purpose == CodeUse::Inspect {
                     let mut preview = contact.preview(true).await?;
