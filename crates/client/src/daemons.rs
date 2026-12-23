@@ -880,7 +880,15 @@ impl Daemons {
             }
             Awaited::Head(folder) => {
                 let standing: GitStanding = replied.read().ok()?;
-                self.daemon(machine).heads.insert(folder, standing);
+                let daemon = self.daemon(machine);
+                let said = matches!(standing, GitStanding::At(_));
+                let before = daemon.heads.insert(folder.clone(), standing);
+                // A list refused while Git could not say where the folder stands, as with none installed, is asked for
+                // again now that it can.
+                let refused = matches!(daemon.branches.get(&folder), Some(BranchList::Unsaid { .. }));
+                if said && refused && !matches!(before, Some(GitStanding::At(_))) {
+                    daemon.branches.remove(&folder);
+                }
                 self.git_revision.bump();
                 None
             }

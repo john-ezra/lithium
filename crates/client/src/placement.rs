@@ -58,21 +58,21 @@ pub fn row(facts: &impl Facts, mode: Option<&str>) -> Option<Row> {
 }
 
 /// The branch the new thread's folder is on, or is moving to; in a new worktree, the one it starts from. Where Git could
-/// not say, that it is unknown.
+/// not say and none of these is known, that it is unknown.
 fn branch(facts: &impl Facts) -> Option<String> {
     let new = facts.new_thread();
     let at = FolderAt { machine: facts.on(), folder: new.working_folder().to_owned() };
-    let head = match facts.head(&at)? {
-        GitStanding::At(head) => head,
+    let on = match facts.head(&at)? {
+        GitStanding::At(head) => Some(branch_named(Some(&head), false)),
         // The branch list says why.
-        GitStanding::Unsaid => return Some(BRANCH_UNKNOWN.to_owned()),
+        GitStanding::Unsaid => None,
         GitStanding::Outside => return None,
     };
+    let unknown = || BRANCH_UNKNOWN.to_owned();
     if new.worktree {
-        let from = facts.new_base().unwrap_or_else(|| branch_named(Some(&head), false));
-        return Some(format!("From {from}"));
+        return Some(facts.new_base().or(on).map_or_else(unknown, |from| format!("From {from}")));
     }
-    Some(facts.switching(&at.folder).unwrap_or_else(|| branch_named(Some(&head), false)))
+    Some(facts.switching(&at.folder).or(on).unwrap_or_else(unknown))
 }
 
 /// The folder whose Git standing the row says, while the page shows a new thread in a project.
@@ -85,7 +85,7 @@ pub fn folder(facts: &impl Facts) -> Option<FolderAt> {
 }
 
 /// Whether the folder's branches are to be asked for: once Git says it is in a repository and they are not yet known,
-/// as they say the branch a new worktree starts from; and once Git could not say, as the list then says why.
+/// as they say the branch a new worktree starts from.
 pub fn wants_branches(head: Option<&GitStanding>, branches: Option<&BranchList>) -> bool {
-    matches!(head, Some(GitStanding::At(_) | GitStanding::Unsaid)) && branches.is_none()
+    matches!(head, Some(GitStanding::At(_))) && branches.is_none()
 }

@@ -207,8 +207,9 @@ pub(crate) enum WorkTree {
     /// The work tree's top.
     Inside(String),
     Outside,
-    /// Git could not be run to its end, or none is installed to read the repository the folder is in, so nothing is
-    /// known.
+    /// In a repository, by the `.git` in the folder or above it, that no Git is installed to read.
+    Unread,
+    /// Git could not be run to its end, so nothing is known.
     Unsaid,
 }
 
@@ -294,7 +295,7 @@ impl Git {
             },
             // A repository that no Git is there to read is not a folder outside one.
             Err(why) if [NOT_INSTALLED, placeholder::NOT_INSTALLED].contains(&why.as_str()) => {
-                if in_repository(folder) { WorkTree::Unsaid } else { WorkTree::Outside }
+                if in_repository(folder) { WorkTree::Unread } else { WorkTree::Outside }
             }
             Err(_) => WorkTree::Unsaid,
         }
