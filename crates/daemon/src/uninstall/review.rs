@@ -54,7 +54,12 @@ fn confirm(menu: &mut Menu, mut lines: Vec<String>, question: &str) -> Result<An
     }
 }
 
-pub(super) fn uninstall(installer: &Installer, listed: &Installed, warnings: Vec<String>) -> Result<bool, String> {
+pub(super) fn uninstall(
+    installer: &Installer,
+    listed: &Installed,
+    leaves_group: bool,
+    warnings: Vec<String>,
+) -> Result<bool, String> {
     let mut lines =
         vec!["Uninstall Lithium".into(), String::new(), "The following will be removed".into(), String::new()];
     lines.push(if listed.service.is_some() {
@@ -79,11 +84,17 @@ pub(super) fn uninstall(installer: &Installer, listed: &Installed, warnings: Vec
         }
     }
     lines.push("  All installed versions and launchers".into());
+    if leaves_group {
+        lines.push("  This machine from its group".into());
+    }
     if !warnings.is_empty() {
         lines.extend([String::new(), "Warning".into()]);
         lines.extend(warnings);
     }
     lines.extend([String::new(), "Your local data will be preserved. You can review it next.".into()]);
+    if leaves_group {
+        lines.push("To rejoin the group after reinstalling, pair this machine again.".into());
+    }
     Ok(matches!(confirm(&mut Menu::open()?, lines, "Uninstall Lithium?")?, Answer::Next))
 }
 

@@ -1,8 +1,8 @@
 //! Program removal is complete before this offer. Only the items on the review can be removed.
-use super::Options;
 use super::inventory::Snapshot;
 use super::review;
 use super::work::Work;
+use super::{Options, check_other_installation};
 use crate::machines::UninstallLibrary;
 use lithium_protocol::{Home, canonical, unfollowed};
 use std::fs::{self, File};
@@ -188,13 +188,6 @@ fn remove_empty(path: &Path) -> Result<bool, String> {
         }
         Err(error) => Err(format!("Cannot remove {}: {error}", path.display())),
     }
-}
-
-fn check_other_installation(home: &Home) -> Result<(), String> {
-    if home.path().join("versions").symlink_metadata().is_ok() {
-        return Err(format!("Another installation uses {}. Local data kept.", home.path().display()));
-    }
-    Ok(())
 }
 
 // Reject an unsafe or busy target before taking the programs away. The installer has its own

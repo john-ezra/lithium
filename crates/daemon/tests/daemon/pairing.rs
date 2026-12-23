@@ -339,6 +339,21 @@ async fn when_a_machine_last_connected_is_told_by_a_daemon_started_again_and_goe
     assert!(paired_again.connected || paired_again.last_connected.is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn uninstalling_takes_the_machine_out_of_its_group_and_keeps_its_threads() {
+    let (hub_path, laptop_path) = (SocketPath::new(), SocketPath::new());
+    let (hub, laptop) = paired(&hub_path, &laptop_path);
+    laptop.stop();
+    let thread = laptop_path.state().join("threads/kept");
+    std::fs::write(&thread, "saved conversation").unwrap();
+
+    crate::uninstall::uninstall(&laptop_path.home(), &laptop_path.0, &[]);
+
+    assert_eq!(hub.members(), []);
+    assert_eq!(std::fs::read_to_string(thread).unwrap(), "saved conversation");
+}
+
 #[tokio::test]
 async fn a_machine_switched_off_is_kept_and_not_linked_to_though_its_daemon_starts_again_until_it_is_switched_on() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
