@@ -32,6 +32,8 @@ Archiving keeps the conversation. Editing or rewinding can leave earlier text on
 
 Hourly token counts and costs remain without message text or thread IDs. Deleting a thread leaves forks, remote subagent threads, results in other conversations and copies providers keep. Project and scratch folders stay on disk. You can choose to remove a worktree. Uninstalling the background service leaves your data in place.
 
+A full `lithium uninstall` keeps local data by default. Its optional cleanup deletes this machine’s saved conversations, attachments, settings, usage records and pairing keys. It can also remove the background server log on macOS. You can export your agent library, leave it in place or delete it. Scratch projects and Git worktrees are kept unless selected for deletion. Cleanup leaves other machines, providers’ copies and project folders elsewhere alone.
+
 ## What paired machines share
 
 Pair only machines you trust. Members connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.

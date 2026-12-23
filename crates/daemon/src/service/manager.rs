@@ -511,7 +511,7 @@ impl Manager {
 
     /// launchd keeps no journal, and this is where macOS keeps a user's logs, as Console shows them. The Task Scheduler
     /// keeps none either, so the daemon's goes beside its task.
-    fn log_file(self, home: &Path, name: &str) -> PathBuf {
+    pub(super) fn log_file(self, home: &Path, name: &str) -> PathBuf {
         match self {
             Self::TaskScheduler => home.join(r"AppData\Local\Lithium").join(format!("{name}.log")),
             Self::Systemd | Self::Launchd => home.join("Library").join("Logs").join(format!("{name}.log")),

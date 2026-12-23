@@ -107,11 +107,6 @@ fn held(installs: &Path) -> Result<Vec<Held>, String> {
     Ok(packages)
 }
 
-/// The tag of the collection the daemon in use came from.
-pub(crate) fn collection(installs: &Path) -> Result<String, String> {
-    held(installs)?[0].tag()
-}
-
 pub(crate) fn installed(installs: &Path) -> Result<Components, String> {
     let held = held(installs)?;
     let versions = held.iter().map(|p| PackageVersion { name: p.name.into(), version: p.version.clone() }).collect();

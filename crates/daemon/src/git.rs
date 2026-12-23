@@ -406,10 +406,28 @@ impl Git {
         Some(UncommittedCounts { changed: changed.len() as u64, untracked: untracked.len() as u64 })
     }
 
+    #[cfg(unix)]
+    pub(crate) async fn uncommitted_files(&self, folder: &Path) -> Option<usize> {
+        let status = ["status", "--porcelain", "--untracked-files=all"];
+        let status = self.run(folder, Purpose::Read, STATUS_PRINTED, status).await.ok()?;
+        (status.code == Some(0)).then(|| status.stdout.lines().count())
+    }
+
+    async fn remove_checkout(&self, repository: &Path, path: &str) -> Result<CommandOutput, String> {
+        self.run(repository, Purpose::Remove, PRINTED, ["worktree", "remove", "--force", "--", path]).await
+    }
+
+    /// Uninstall has no authority to prune any other worktree's record if this one is gone.
+    #[cfg(unix)]
+    pub(crate) async fn remove_linked_checkout(&self, path: &Path) -> Result<(), String> {
+        let name = path.to_str().ok_or("the worktree's path is not UTF-8")?;
+        let removed = self.remove_checkout(path, name).await?;
+        if removed.code == Some(0) { Ok(()) } else { Err("Git would not remove the worktree".to_owned()) }
+    }
+
     pub(crate) async fn remove_worktree(&self, worktree: &Worktree) -> Result<(), String> {
         let repository = Path::new(&worktree.repository);
-        let removing = ["worktree", "remove", "--force", "--", worktree.path.as_str()];
-        let removed = self.run(repository, Purpose::Remove, PRINTED, removing).await?;
+        let removed = self.remove_checkout(repository, &worktree.path).await?;
         if removed.code == Some(0) {
             return Ok(());
         }

@@ -68,11 +68,6 @@ impl Installer {
         versions.parent()
     }
 
-    /// What the install script is told so that it sets up this owner again. Its own folders need nothing said.
-    pub fn option(&self) -> Option<&'static str> {
-        matches!(self, Self::MisePackages { .. }).then_some("--mise")
-    }
-
     /// The install script's links to this installation's programs, for each of `programs` in each of `folders`. mise
     /// puts its tools on `PATH` itself, with what goes when the tools do.
     pub fn links(&self, folders: impl IntoIterator<Item = PathBuf>, programs: &[&str]) -> Vec<PathBuf> {
