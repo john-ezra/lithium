@@ -10,7 +10,8 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
-use crate::click::{Clicks, PointerAction, RowClick};
+use crate::click::{Click, Clicks, PointerAction, RowClick};
+use crate::composer;
 use crate::dialog::{self, AnchoredPopup, Layer};
 use crate::feature::{Answer, Ask, Context, Feature, Model, Tone, down_word};
 use crate::fit::{one_line, shown_reason, wrapped, wrapped_within};
@@ -112,6 +113,7 @@ pub struct List {
     notice: Text,
     keys: Text,
     keys_margin: View,
+    buttons: composer::Row,
     pub named: KeysLine,
     foot_rows: usize,
     /// Whether `named` and `foot_rows` were last worked out with the keyboard, as they stay while the list asks.
@@ -164,6 +166,12 @@ const GUTTER: u16 = 3;
 
 const TITLE_LEAST: usize = 12;
 
+/// The height from which the buttons show, which leaves rows for threads over every key the column names.
+const BUTTONS_FROM: u16 = 20;
+
+/// Their own and a blank one, which parts them from what is above.
+const BUTTON_ROWS: u16 = 2;
+
 pub struct PageContext<'a> {
     pub draft: bool,
     /// The new threads put aside, which the list shows under their projects.
@@ -199,7 +207,7 @@ impl Presentation {
             (true, false) => 4,
             (true, true) => 5,
         };
-        usize::from(list.room.height()).saturating_sub(head)
+        usize::from(list.room.height()).saturating_sub(head + usize::from(list.button_rows()))
     }
 
     fn key_rows(self, list: &List) -> usize {
@@ -250,7 +258,9 @@ impl List {
         let popup = Layer::new(app, clicks, dialog::QUESTION);
         let question = Question::new(app, clicks, &popup, &named);
         let menu = AnchoredPopup::new(app, clicks);
-        let view = View::new(app).column().shrink(0.0).child(&bar).child(&body).child(&foot);
+        let buttons = composer::Row::new(app, clicks);
+        buttons.view.shrink(0.0).padding_edge(Edge::Top, BUTTON_ROWS - 1);
+        let view = View::new(app).column().shrink(0.0).child(&bar).child(&body).child(&foot).child(&buttons.view);
         view.visible(false);
         let window = Window::over(clicks, &view);
         let mut list = Self {
@@ -276,6 +286,7 @@ impl List {
             notice,
             keys,
             keys_margin,
+            buttons,
             copy: daemons.thread_list(),
             rows: Rows::default(),
             grouping: daemons.grouping(),
@@ -305,6 +316,7 @@ impl List {
         self.bar.padding_edge(Edge::Left, left);
         self.notice.padding_edge(Edge::Left, left);
         self.keys_margin.padding_edge(Edge::Left, left - 1);
+        self.buttons.view.padding_edge(Edge::Left, left);
     }
 
     fn margin(&self) -> u16 {
@@ -565,6 +577,10 @@ impl List {
         usize::from(self.room.width().saturating_sub(self.margin() + 1))
     }
 
+    fn button_rows(&self) -> u16 {
+        if self.room.height() < BUTTONS_FROM { 0 } else { BUTTON_ROWS }
+    }
+
     fn live(&self) -> Presentation {
         if !self.keyboard {
             Presentation::Passive
@@ -602,6 +618,7 @@ impl List {
         self.status.fg(theme.foreground);
         self.keys.fg(theme.muted);
         self.draw_foot(app, named, model, presentation);
+        self.draw_buttons(app);
         self.draw_question(app, presentation, model);
         self.menu.view.visible(false);
         let marked = self.draw_rows(app, model, presentation);
@@ -663,6 +680,19 @@ impl List {
         self.notice.set_text(said.join("\n"));
         let rows = presentation.key_rows(self);
         self.keys.height(rows as u16).visible(rows > 0).set_text(if asks { Vec::new() } else { named });
+    }
+
+    fn draw_buttons(&self, app: &App) {
+        self.buttons.view.visible(self.button_rows() > 0);
+        let style = Style::new().fg(app.theme().muted);
+        let buttons = listing::BUTTONS.map(|(name, command)| composer::Label {
+            text: name.to_owned(),
+            style,
+            lead: " · ",
+            click: Some(Click::Command(command)),
+            gives_way: 0,
+        });
+        self.buttons.show(app, buttons.into(), Vec::new(), self.inside());
     }
 }
 
