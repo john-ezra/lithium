@@ -9,6 +9,9 @@ use crate::machine::{FolderAt, Machine};
 use crate::thread_list::branch_named;
 use lithium_protocol::{BranchList, GitStanding};
 
+/// Said where the branch would be, of a folder whose branch Git could not say.
+const BRANCH_UNKNOWN: &str = "Branch unknown";
+
 /// A part of the row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {
@@ -54,16 +57,22 @@ pub fn row(facts: &impl Facts, mode: Option<&str>) -> Option<Row> {
     Some(row)
 }
 
-/// The branch the new thread's folder is on, or is moving to; in a new worktree, the one it starts from.
+/// The branch the new thread's folder is on, or is moving to; in a new worktree, the one it starts from. Where Git could
+/// not say and none of these is known, that it is unknown.
 fn branch(facts: &impl Facts) -> Option<String> {
     let new = facts.new_thread();
     let at = FolderAt { machine: facts.on(), folder: new.working_folder().to_owned() };
-    let Some(GitStanding::At(head)) = facts.head(&at) else { return None };
+    let on = match facts.head(&at)? {
+        GitStanding::At(head) => Some(branch_named(Some(&head), false)),
+        // The branch list says why.
+        GitStanding::Unsaid => None,
+        GitStanding::Outside => return None,
+    };
+    let unknown = || BRANCH_UNKNOWN.to_owned();
     if new.worktree {
-        let from = facts.new_base().unwrap_or_else(|| branch_named(Some(&head), false));
-        return Some(format!("From {from}"));
+        return Some(facts.new_base().or(on).map_or_else(unknown, |from| format!("From {from}")));
     }
-    Some(facts.switching(&at.folder).unwrap_or_else(|| branch_named(Some(&head), false)))
+    Some(facts.switching(&at.folder).or(on).unwrap_or_else(unknown))
 }
 
 /// The folder whose Git standing the row says, while the page shows a new thread in a project.
