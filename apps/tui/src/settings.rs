@@ -293,9 +293,7 @@ impl Settings {
         }
         if section == Section::Updates {
             self.cursor = self.updates.review().map(Act::Manage);
-            if self.updates.refresh_on_entry() {
-                return Some(SettingsChoice::Act(Act::Manage(Manage::Refresh)));
-            }
+            return Some(SettingsChoice::Act(Act::Manage(Manage::Enter)));
         }
         None
     }
@@ -967,7 +965,9 @@ impl Feature for Settings {
                 self.open(Section::Updates, listed.is_some());
                 self.enter(Section::Updates);
                 cx.cover(DialogKind::Settings);
-                if !reviewing {
+                if reviewing {
+                    self.updates.run(Manage::Enter, &mut Releasing(cx));
+                } else {
                     self.updates.look(&mut Releasing(cx));
                 }
             }

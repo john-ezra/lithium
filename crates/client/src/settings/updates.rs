@@ -70,6 +70,8 @@ pub fn availability(member: &Member) -> Result<Availability, &'static str> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Manage {
+    /// The page opens. No row offers it.
+    Enter,
     Refresh,
     Machine(usize),
     All(Channel),
@@ -104,14 +106,17 @@ enum CheckAfter {
 }
 
 enum Outcome {
-    Said(String),
+    /// Nothing newer is left to install.
+    Current(String),
+    /// It could not be asked, or could not answer.
+    Failed(String),
     NotUpdated(String),
 }
 
 impl Outcome {
     fn said(&self) -> &str {
         match self {
-            Self::Said(said) | Self::NotUpdated(said) => said,
+            Self::Current(said) | Self::Failed(said) | Self::NotUpdated(said) => said,
         }
     }
 }
@@ -119,8 +124,12 @@ impl Outcome {
 struct Row<T> {
     machine: Option<String>,
     pending: Option<(T, ReleaseAction)>,
+    /// Asks whether what the row shows is still so. The row goes on showing it until the answer.
+    rereading: Option<T>,
     check_after: Option<CheckAfter>,
     selected: bool,
+    /// Why an update left it as it was, until it is updated or found to have nothing newer.
+    behind: Option<String>,
     result: Option<Outcome>,
     availability: Result<Availability, &'static str>,
     status: Option<ReleaseStatus>,
@@ -131,8 +140,10 @@ impl<T: Copy + Eq> Row<T> {
         let mut row = Row {
             machine: member.map(|m| m.name.clone()),
             pending: None,
+            rereading: None,
             check_after: None,
             selected: false,
+            behind: None,
             result: None,
             availability: member.map_or(Ok(Availability::Online), |member| reached(member, &cx.apart())),
             status: None,
@@ -155,9 +166,7 @@ impl<T: Copy + Eq> Row<T> {
             return;
         }
         if !self.can_ask() || (now == Ok(Availability::Unknown) && self.ready()) {
-            if let Some((ticket, _)) = self.pending.take() {
-                cx.stop_hearing(ticket);
-            }
+            self.stop_asking(cx);
             self.status = None;
             self.selected = false;
             self.check_after = None;
@@ -171,8 +180,12 @@ impl<T: Copy + Eq> Row<T> {
         match self.pending {
             Some((_, ReleaseAction::Status | ReleaseAction::Choose(_))) => self.check_after = Some(CheckAfter::Status),
             None if self.status.is_some() => self.send(ReleaseAction::Check, cx),
-            None if self.availability == Ok(Availability::Offline) => {
-                self.check_after = Some(CheckAfter::ProtocolMismatch)
+            None => {
+                // The last check's answer is none to this one.
+                self.result.take_if(|result| matches!(result, Outcome::Current(_)));
+                if self.availability == Ok(Availability::Offline) {
+                    self.check_after = Some(CheckAfter::ProtocolMismatch);
+                }
             }
             _ => {}
         }
@@ -190,7 +203,55 @@ impl<T: Copy + Eq> Row<T> {
         }
     }
 
+    fn stop_asking(&mut self, cx: &mut dyn Releases<Ticket = T>) {
+        let pending = self.pending.take().map(|(ticket, _)| ticket);
+        for ticket in pending.into_iter().chain(self.rereading.take()) {
+            cx.stop_hearing(ticket);
+        }
+    }
+
+    /// The machine can have been updated from elsewhere since the row last heard from it. What a check found or an
+    /// update did stays for as long as the versions it was said of do.
+    fn reread(&mut self, cx: &mut dyn Releases<Ticket = T>) {
+        if !self.can_ask() || self.pending.is_some() || self.rereading.is_some() {
+            return;
+        }
+        if self.status.is_some() {
+            self.rereading = Some(cx.manage_release(self.machine.clone(), ReleaseAction::Status));
+        } else {
+            self.send(ReleaseAction::Status, cx);
+        }
+    }
+
+    fn reread_as(&mut self, now: Result<&ReleaseStatus, String>) {
+        self.rereading = None;
+        let shown = |status: &ReleaseStatus| (status.running.clone(), status.installed.clone(), status.channel);
+        match now {
+            Ok(now) if self.status.as_ref().map(shown) == Some(shown(now)) => return,
+            Ok(now) => (self.status, self.result, self.behind) = (Some(now.clone()), None, None),
+            Err(why) => (self.status, self.result) = (None, Some(Outcome::Failed(why))),
+        }
+        self.selected = false;
+    }
+
+    /// Why an update of every machine goes on without this one. `None` where nothing newer is left to install on it.
+    fn left_out(&self) -> Option<&'static str> {
+        if self.pending.is_some() || self.check_after == Some(CheckAfter::Status) {
+            return Some("still checking");
+        }
+        match (&self.result, &self.status) {
+            (Some(Outcome::Current(_)), _) => None,
+            _ if self.availability.is_err() => Some("not managed from here"),
+            (_, None) if self.availability == Ok(Availability::Offline) => Some("offline"),
+            (Some(Outcome::Failed(_)), _) => Some("check failed"),
+            (Some(Outcome::NotUpdated(_)), _) => Some("update failed"),
+            (None, Some(status)) if status.update.is_some() => Some("update just found"),
+            (None, _) => Some("not checked"),
+        }
+    }
+
     fn send(&mut self, action: ReleaseAction, cx: &mut dyn Releases<Ticket = T>) {
+        self.stop_asking(cx);
         let ticket = cx.manage_release(self.machine.clone(), action.clone());
         if let Some(status) = &mut self.status {
             status.update = None;
@@ -260,8 +321,22 @@ impl<T: Copy + Eq> Updates<T> {
         reviewing.then_some(Manage::Install((self.rows.len() == 1).then_some(0)))
     }
 
-    pub fn refresh_on_entry(&self) -> bool {
-        !self.busy() && !self.rows.iter().any(|row| row.result.is_some() || row.ready())
+    // The rows outlive the page.
+    fn enter(&mut self, cx: &mut dyn Releases<Ticket = T>) {
+        if self.rows.is_empty() || (self.error.is_some() && !self.busy()) {
+            return self.refresh(cx);
+        }
+        if !self.installing()
+            && let Some(members) = cx.members()
+        {
+            self.rows.retain(|row| {
+                row.machine.as_ref().is_none_or(|name| members.iter().any(|member| &member.name == name))
+            });
+        }
+        self.follow_group(cx, true);
+        for row in &mut self.rows {
+            row.reread(cx);
+        }
     }
 
     pub fn look(&mut self, cx: &mut dyn Releases<Ticket = T>) {
@@ -284,17 +359,18 @@ impl<T: Copy + Eq> Updates<T> {
         self.group_check = false;
         self.listed = (cx.group_told(), cx.apart());
         self.error = None;
+        for row in &mut self.rows {
+            row.stop_asking(cx);
+        }
         self.rows = vec![Row::ask(None, cx)];
         self.listing = Some(cx.list_machines());
     }
 
-    /// What became of each other machine whose update failed, for the interface that takes this one's place to say.
+    /// The other machines an update left as they were, whether it failed there or went on without them, for the
+    /// interface that takes this one's place to say.
     pub fn not_updated(&self) -> Vec<String> {
-        let failed = self.rows.iter().filter_map(|row| match (&row.machine, &row.result) {
-            (Some(machine), Some(Outcome::NotUpdated(why))) => Some(format!("{machine} was not updated: {why}")),
-            _ => None,
-        });
-        failed.collect()
+        let behind = self.rows.iter().filter_map(|row| row.machine.as_ref().zip(row.behind.as_ref()));
+        behind.map(|(machine, why)| format!("{machine} was not updated: {why}")).collect()
     }
 
     pub fn follow_group(&mut self, cx: &mut dyn Releases<Ticket = T>, showing: bool) {
@@ -365,7 +441,7 @@ impl<T: Copy + Eq> Updates<T> {
             let Some(ReleaseStatus { channel, update: Some(update), .. }) =
                 row.status.as_ref().filter(|_| row.selected)
             else {
-                skipped.push(name);
+                skipped.extend(row.left_out().map(|why| format!("{name} ({why})")));
                 continue;
             };
             names.push(format!("{name} to {} ({channel:?})", summary(update)));
@@ -423,11 +499,11 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     pub fn run(&mut self, action: Manage, cx: &mut dyn Releases<Ticket = T>) {
-        if self.installing() {
+        if self.installing() && action != Manage::Enter {
             return;
         }
-        // Reading versions on entry leaves a scheduled check alone. A manual action takes over.
-        if action != Manage::Refresh {
+        // Reading versions leaves a scheduled check alone. A manual action takes over.
+        if !matches!(action, Manage::Enter | Manage::Refresh) {
             self.startup = Startup::Done;
         }
         match action {
@@ -448,6 +524,7 @@ impl<T: Copy + Eq> Updates<T> {
                     row.send(action, cx);
                 }
             }
+            Manage::Enter => self.enter(cx),
             Manage::Reopen => cx.reopen(),
             Manage::Check(Some(i)) => {
                 if let Some(row) = self.rows.get_mut(i) {
@@ -455,7 +532,12 @@ impl<T: Copy + Eq> Updates<T> {
                 }
             }
             Manage::Check(None) => self.check_group(cx),
-            Manage::Install(_) => {
+            Manage::Install(only) => {
+                if only.is_none() {
+                    for row in self.rows.iter_mut().filter(|row| !row.selected) {
+                        row.behind = row.left_out().map(str::to_owned);
+                    }
+                }
                 for row in self.rows.iter_mut().filter(|row| row.selected) {
                     if row.machine.is_none() {
                         self.local_last = true;
@@ -500,6 +582,13 @@ impl<T: Copy + Eq> Updates<T> {
             }
             return true;
         }
+        if let Some(row) = self.rows.iter_mut().find(|row| row.rereading == Some(ticket)) {
+            row.reread_as(match answer {
+                Some(Response::Machines(MachinesResponse::Release(status))) => Ok(status),
+                _ => Err(failure()),
+            });
+            return true;
+        }
         let Some(row) = self.rows.iter_mut().find(|row| row.pending.as_ref().is_some_and(|(t, _)| *t == ticket)) else {
             return false;
         };
@@ -513,13 +602,16 @@ impl<T: Copy + Eq> Updates<T> {
                         }
                         let updated =
                             if changes.is_empty() { status.running.clone() } else { package_versions(&changes) };
-                        Some(Outcome::Said(format!("Updated to {updated}")))
+                        Some(Outcome::Current(format!("Updated to {updated}")))
                     }
                     ReleaseAction::Check if status.update.is_none() => {
-                        Some(Outcome::Said("No newer compatible release".into()))
+                        Some(Outcome::Current("No newer compatible release".into()))
                     }
                     _ => None,
                 };
+                if row.result.is_some() {
+                    row.behind = None;
+                }
                 row.status = Some(status.clone());
             }
             _ => {
@@ -529,8 +621,11 @@ impl<T: Copy + Eq> Updates<T> {
                     row.status = None;
                 }
                 row.result = Some(match action {
-                    ReleaseAction::Install { .. } => Outcome::NotUpdated(failure()),
-                    _ => Outcome::Said(failure()),
+                    ReleaseAction::Install { .. } => {
+                        row.behind = Some(failure());
+                        Outcome::NotUpdated(failure())
+                    }
+                    _ => Outcome::Failed(failure()),
                 });
             }
         }

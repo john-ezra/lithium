@@ -134,24 +134,22 @@ impl Updates {
         }
     }
 
-    /// The page opens: what the check as the app opened found is reviewed, its install marked, as the terminal
-    /// interface's page does, and else the versions are read, where nothing is under way.
+    /// The page opens: the versions are read again, and what the check as the app opened found is reviewed, its
+    /// install marked, as the terminal interface's page does.
     pub fn entered(&mut self, cx: &App) -> Option<Manage> {
         let marked = self.model.review();
-        if self.model.refresh_on_entry() {
-            self.with(cx, |model, releasing| model.run(Manage::Refresh, releasing));
-        }
+        self.with(cx, |model, releasing| model.run(Manage::Enter, releasing));
         marked
     }
 
     /// Opened by its own key: what the check as the app opened found is reviewed, and else every machine is checked
     /// for a newer release. The install to mark, where there is one.
     pub fn opened(&mut self, cx: &App) -> Option<Manage> {
-        let reviewing = self.model.unseen() > 0;
-        let marked = self.entered(cx);
-        if !reviewing {
-            self.with(cx, |model, releasing| model.look(releasing));
-        }
+        let marked = self.model.review();
+        self.with(cx, |model, releasing| match marked {
+            Some(_) => model.run(Manage::Enter, releasing),
+            None => model.look(releasing),
+        });
         marked
     }
 
