@@ -13,8 +13,9 @@ const PLACEHOLDER: &str = "/usr/bin/git";
 /// Asked for the tools' folder, it fails where there are none, and offers nothing.
 const SELECTS_TOOLS: &str = "/usr/bin/xcode-select";
 
-pub(super) const NOT_INSTALLED: &str = "git is not installed: on a Mac it comes with Apple's command line developer \
-                                        tools, which `xcode-select --install` installs";
+/// What to do comes first, as a line with room for only the start of this still says it.
+pub(super) const NOT_INSTALLED: &str = "git is not installed: run `xcode-select --install` to get it with Apple's \
+                                        command line developer tools";
 
 /// Whether the `git` first on `path` is the placeholder with no tools behind it. Asked before each `git`, so the tools
 /// serve from the moment they are installed.
