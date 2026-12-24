@@ -3,7 +3,7 @@
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::feature::{Answer, Context, Feature, Model};
+use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
@@ -27,6 +27,14 @@ pub enum ForkChoice {
     Back,
 }
 
+/// A fork asked for, which the daemon has yet to answer.
+struct Asked {
+    ticket: Ticket,
+    of: ThreadAt,
+    /// The thread whose page the fork takes the place of.
+    leaves: ThreadAt,
+}
+
 pub struct Fork {
     pub view: View,
     title: Text,
@@ -35,12 +43,13 @@ pub struct Fork {
     keys: Text,
     pub named: KeysLine,
     thread: Option<ThreadId>,
+    /// The thread whose page the fork takes the place of.
+    leaves: Option<ThreadId>,
     replies: Vec<(ItemId, String)>,
     cursor: usize,
     window: Window<usize>,
     room: Room,
-    /// Each fork asked for, with the thread it was asked from.
-    asked: Vec<(Ticket, ThreadId)>,
+    asked: Vec<Asked>,
 }
 
 impl Fork {
@@ -60,6 +69,7 @@ impl Fork {
             keys,
             named,
             thread: None,
+            leaves: None,
             replies: Vec::new(),
             cursor: 0,
             window,
@@ -70,6 +80,7 @@ impl Fork {
 
     pub fn show(&mut self, app: &App, thread: &Thread) {
         self.thread = Some(thread.id);
+        self.leaves = Some(fork::leaves(thread));
         self.replies = fork::replies(thread);
         self.cursor = self.replies.len().saturating_sub(1);
         self.view.visible(true);
@@ -155,16 +166,18 @@ impl Dialog for Fork {
         }
     }
 
-    /// The fork shows once the daemon answers, if the thread it was forked from still shows.
+    /// The fork shows once the daemon answers, if the page still shows the thread it was forked from, or the thread a side
+    /// chat it was forked from is beside.
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         match Fork::key(self, app, key, back) {
             Some(ForkChoice::Fork { thread, reply }) => {
-                let at = ThreadAt::new(around.on(), thread);
+                let of = ThreadAt::new(around.on(), thread);
+                let leaves = ThreadAt::new(around.on(), self.leaves.unwrap_or(thread));
                 if around.reachable()
-                    && let Ok(ticket) = around.daemons().fork_thread(at, reply)
+                    && let Ok(ticket) = around.daemons().fork_thread(of, reply)
                 {
                     around.hear(ticket);
-                    self.asked.push((ticket, thread));
+                    self.asked.push(Asked { ticket, of, leaves });
                 }
                 DialogOutcome::Close
             }
@@ -195,20 +208,17 @@ impl Feature for Fork {
 
     /// As T3 Code goes to a fork only from the thread it was forked from.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        let Some(at) = self.asked.iter().position(|(asked, _)| *asked == ticket) else { return };
-        let (_, from) = self.asked.remove(at);
+        let Some(at) = self.asked.iter().position(|asked| asked.ticket == ticket) else { return };
+        let Asked { of, leaves, .. } = self.asked.remove(at);
         let refused = match answer {
             Answer::Response(Response::Thread(ThreadResponse::Opened(thread))) => {
-                if cx.model().shown() == Some(ThreadAt::new(machine, from)) {
-                    cx.show(ThreadAt::new(machine, thread));
-                }
-                return;
+                return cx.queue(Ask::Leave { thread: leaves, to: Some(ThreadAt::new(machine, thread)) });
             }
             Answer::Response(Response::Refused(reason)) => reason,
             Answer::Response(_) => return,
             Answer::Dropped => DROPPED.to_owned(),
         };
-        cx.note(fork::refused(&shown_reason(app, &refused)));
+        cx.queue(Ask::Tell(of, fork::refused(&shown_reason(app, &refused))));
     }
 }
 

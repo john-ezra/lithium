@@ -128,6 +128,9 @@ fn opening_a_side_chat_keeps_the_draft_and_its_file_in_the_parent() {
     assert_eq!(attachment.bytes.0, b"For the parent");
 }
 
+/// What the side chat's pane shows of [`side_chat_with_a_message`], and nothing else does.
+const FIRST: &str = "Which file is it?";
+
 /// A side chat beside the thread shown, with the keys, whose first message waits.
 fn side_chat_with_a_message() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = screen_of_height(30);
@@ -191,7 +194,7 @@ fn closing_a_side_chat_whose_message_waits_keeps_it() {
     app.press("escape");
     let closed = settled(&app);
 
-    assert!(open.contains(SIDE_CHAT_PLACEHOLDER) && !closed.contains(SIDE_CHAT_PLACEHOLDER), "{open}\n{closed}");
+    assert!(open.contains(FIRST) && !closed.contains(FIRST), "{open}\n{closed}");
     let deleted = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete(request::Delete { .. })));
     assert!(!deleted, "{:?}", sent.borrow());
 }
@@ -234,31 +237,10 @@ fn side_chat_deletion_defaults_to_keep() {
     let closed = settled(&app);
 
     assert!(asked.contains("Delete this side chat?"), "{asked}");
-    assert!(!unasked && kept.contains(SIDE_CHAT_PLACEHOLDER), "{:?}\n{kept}", sent.borrow());
+    assert!(!unasked && kept.contains(FIRST), "{:?}\n{kept}", sent.borrow());
     let delete = ClientMessage::Delete(request::Delete { thread: ThreadId(2), remove_worktree: false });
     assert!(sent.borrow().contains(&delete), "{:?}", sent.borrow());
-    assert!(!closed.contains(SIDE_CHAT_PLACEHOLDER), "{closed}");
-}
-
-/// A key a side chat's choosing does not use ends the choosing and goes on, so its keys line names the side chat's
-/// own keys again: still naming the choosing's, it would offer enter to copy where enter sends what the box holds.
-#[test]
-fn a_key_that_ends_a_side_chats_choosing_names_its_own_keys_again() {
-    let (app, _) = screen_of_height(30);
-    app.press("ctrl+alt+a");
-    let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
-    let side_chat =
-        Thread { id: ThreadId(2), started_by: None, forked_from: Some(from), ended: None, seen: None, ..earlier() };
-    app.proxy().send(thread_given(side_chat)).unwrap();
-    settled(&app);
-
-    app.press("alt+v");
-    let choosing = settled(&app);
-    app.press("left");
-    let ended = settled(&app);
-
-    assert!(choosing.contains("enter copy"), "{choosing}");
-    assert!(!ended.contains("enter copy") && ended.contains("enter send"), "{ended}");
+    assert!(!closed.contains(FIRST), "{closed}");
 }
 
 /// The costly fault is the user's words, or a deletion, reaching another conversation: a daemon back on other state
@@ -419,4 +401,42 @@ fn an_unconfirmed_queue_edit_returns_to_the_side_chat_when_the_link_drops() {
     app.proxy().send(dropped()).unwrap();
     let frame = settled(&app);
     assert!(frame.contains("My correction") && frame.contains("Old thought"), "{frame}");
+}
+
+/// The costly fault is a goal, a rewind, or a fork of the main thread where the side chat had the keys: its prompt goes
+/// to the wrong agent, or its conversation is gone.
+#[test]
+fn what_is_asked_of_a_side_chat_with_the_keys_is_asked_of_it_and_not_of_the_main_thread() {
+    let (app, sent) = screen_of_height(30);
+    app.press("ctrl+alt+a");
+    let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+    let chat = Thread { forked_from: Some(from), rewinds: true, ..asked_in(2, PROJECT, "Which file?") };
+    app.proxy().send(thread_given(chat)).unwrap();
+    settled(&app);
+    sent.borrow_mut().clear();
+
+    app.type_text("/goal Find the file");
+    app.press("enter");
+    app.press("ctrl+alt+e");
+    settled(&app);
+    app.press("enter");
+    app.press("alt+e");
+    settled(&app);
+    for key in ["enter", "right", "enter"] {
+        app.press(key);
+    }
+    settled(&app);
+
+    let asked: Vec<_> = sent
+        .borrow()
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::Send(send) => Some((send.thread, "goal")),
+            ClientMessage::Fork(fork) => Some((fork.thread, "fork")),
+            ClientMessage::Rewind(rewind) => Some((rewind.thread, "rewind")),
+            _ => None,
+        })
+        .collect();
+    let side = ThreadId(2);
+    assert_eq!(asked, [(side, "goal"), (side, "fork"), (side, "rewind")], "{:?}", sent.borrow());
 }

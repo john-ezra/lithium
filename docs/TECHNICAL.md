@@ -362,6 +362,8 @@ Message box prefixes:
 | `$` | Insert an agent skill. |
 | `@` | Attach or mention a file. |
 
+In a side chat, commands about a conversation act on the side chat, such as choosing its model, renaming it, or editing from one of its messages. Changes, the pull request, terminals, Git actions, and issues stay with the main thread.
+
 The table below lists every command name for `keybindings.json` and its default shortcuts. The desktop app uses every non-leader binding shown below, without `Ctrl+X` sequences. It replaces `Ctrl+C` with `Ctrl+Q` to quit, drops the `Ctrl+P`/`Ctrl+L`/`Ctrl+N`/`Ctrl+T` aliases in favor of `Alt+K`/`Alt+L`/`Alt+N`/`Alt+T`, and keeps `Ctrl+C` and `Ctrl+V` for copy and paste, including clipboard images in the message box.
 
 | Command | Name | Default shortcuts | Where |
@@ -373,16 +375,16 @@ The table below lists every command name for `keybindings.json` and its default 
 | Stop thread | `thread.stop` | `Ctrl+X Shift+X`, `Ctrl+Alt+X` | Page or running side chat |
 | Queue message | `composer.sendAlternate` | `Ctrl+X d`, `Alt+Enter` | Page and side chats |
 | Start in background | `composer.sendBackground` | `Ctrl+X d`, `Ctrl+X b`, `Alt+Enter`, `Ctrl+Alt+Enter` | New thread page |
-| Send and start new thread | `composer.sendAndNewThread` | `Ctrl+X b`, `Ctrl+Alt+Enter` | Thread page |
+| Send and start new thread | `composer.sendAndNewThread` | `Ctrl+X b`, `Ctrl+Alt+Enter` | Thread page and side chats |
 | Send waiting message now | `thread.steerQueuedMessage` | `Ctrl+X !`, `Alt+Shift+Enter` | Page and side chats |
 | Edit waiting message | `thread.editQueuedMessage` | `Ctrl+X q`, `Alt+Q` | Page, side chat, and list |
 | Show changes | `diff.toggle` | `Ctrl+X c`, `Alt+C` | Page, list, panes except terminals |
 | Show pull request | `pullRequest.toggle` | `Ctrl+X p`, `Alt+P` | Page, list, panes except terminals |
-| Edit from here | `thread.rewind` | `Ctrl+X e`, `Alt+E` | Page and list |
-| Fork from a reply | `thread.fork` | `Ctrl+X Shift+E`, `Ctrl+Alt+E` | Page and list |
+| Edit from here | `thread.rewind` | `Ctrl+X e`, `Alt+E` | Page, side chat, and list |
+| Fork from a reply | `thread.fork` | `Ctrl+X Shift+E`, `Ctrl+Alt+E` | Page, side chat, and list |
 | Show usage and limits | `usage.show` | `Ctrl+X u`, `Alt+U` | Page, list, panes except terminals |
-| Rename this thread | `thread.renameCurrent` | None | Thread page |
-| Manage agent goal | `thread.goal` | None | Page |
+| Rename this thread | `thread.renameCurrent` | None | Thread page and side chats |
+| Manage agent goal | `thread.goal` | None | Page and side chats |
 | Ask agent to compact context | `thread.compact` | None | Idle started thread |
 | Ask agent for a handoff | `thread.handoff` | None | Idle conversation |
 | Start a side chat | `thread.sideChat` | `Ctrl+X Shift+A`, `Ctrl+Alt+A` | Thread page |
@@ -419,8 +421,8 @@ The table below lists every command name for `keybindings.json` and its default 
 | Copy thread reference or PR link | `thread.copyReference` | None | Page, agent or side chat pane, list |
 | Mark thread read or unread | `thread.toggleRead` | None | Page, agent or side chat pane, list |
 | Previous or next turn | `thread.previousTurn`, `thread.nextTurn` | None | Page, agent or side chat pane, list |
-| Git actions | `git.actions` | `Ctrl+X g`, `Alt+G` | Thread page and list |
-| Open issues | `issues.open` | `Ctrl+X i`, `Alt+I` | Page and list |
+| Git actions | `git.actions` | `Ctrl+X g`, `Alt+G` | Thread page, side chat, and list |
+| Open issues | `issues.open` | `Ctrl+X i`, `Alt+I` | Page, side chat, and list |
 | Attach image from clipboard | `composer.pasteImage` | `Ctrl+V`, `Ctrl+Shift+V` in TUI; `Ctrl+V` pastes in desktop | Page and side chats |
 | Preview or remove an attached image | `composer.openImage` | `Ctrl+X Shift+V`, `Ctrl+Alt+V` | Page and side chats |
 | Find in current thread or file | `chat.find` | `Ctrl+F` | Page, agent or side chat pane, file viewer, list |

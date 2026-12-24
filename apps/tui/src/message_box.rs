@@ -1,4 +1,4 @@
-//! The page's message box: the box itself and what shows with it, the `/` and `@` menu that completes it, and the
+//! A page's message box: the box itself and what shows with it, the `/` and `@` menu that completes it, and the
 //! prompts it recalls. What is typed in it, and in every other box, is the client library's: the box tells the library
 //! of each change, and shows what the library holds as a box comes on screen or as the library changes it.
 
@@ -142,6 +142,11 @@ impl MessageBox {
             }
         };
         on_edge && view.selection().ok().flatten().is_none_or(|(start, end)| start == end)
+    }
+
+    /// Whether the answer under the ticket is to something the box asked.
+    pub fn awaits(&self, ticket: Ticket) -> bool {
+        self.menu.rules.files_asked() == Some(ticket) || self.side_chats.iter().any(|(asked, _)| *asked == ticket)
     }
 
     pub fn forget_machine(&mut self, machine: Machine) {
@@ -415,11 +420,6 @@ impl MessageBox {
         self.show(&draft.shown());
         cx.queue(Ask::Typed);
     }
-}
-
-/// A side chat and the thread's box share the queue commands. The box and the queue must belong to the same thread.
-pub fn queue_available(command: Command, model: &Model, message: &Textarea) -> bool {
-    stands(model, &message.text()).available(command)
 }
 
 /// How the page stands for the box holding `text`, as the library reads it.

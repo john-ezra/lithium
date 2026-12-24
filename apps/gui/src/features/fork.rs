@@ -1,4 +1,4 @@
-//! Fork from a reply, Ctrl+Alt+E: a reply of the page's thread to start a new thread from, carrying on the
+//! Fork from a reply, Ctrl+Alt+E: a reply of the chat the user is in to start a new thread from, carrying on the
 //! conversation through that reply's turn. Which replies and what follows are the client library's, in
 //! [`lithium_client::fork`], as the terminal interface's are; this lists the replies and asks for the fork.
 
@@ -21,12 +21,19 @@ pub struct Fork {
     focus: FocusHandle,
     scroll: ScrollHandle,
     follow: bool,
-    /// The thread whose replies it lists, as the page showed it when put up.
+    /// The thread whose replies it lists, as its chat showed it when put up.
     thread: Option<ThreadAt>,
     replies: Vec<(ItemId, String)>,
     cursor: usize,
-    /// Each fork asked for, with the thread it was asked from.
-    asked: Vec<(Ticket, ThreadAt)>,
+    asked: Vec<Forking>,
+}
+
+/// A fork asked for.
+struct Forking {
+    ticket: Ticket,
+    of: ThreadAt,
+    /// The thread whose page the fork takes the place of, where it still shows.
+    leaves: ThreadAt,
 }
 
 impl Fork {
@@ -34,9 +41,10 @@ impl Fork {
     fn fork(&mut self, cx: &mut Context<Self>) {
         let (Some(thread), Some((reply, _))) = (self.thread, self.replies.get(self.cursor)) else { return };
         let daemons = Daemons::global(cx);
-        let follows = daemons.snapshot().thread(thread).is_some_and(|of| of.follows());
-        if let Some(client) = daemons.client().filter(|_| daemons.link() == Link::Linked && follows) {
-            self.asked.push((client.fork_thread(thread, *reply), thread));
+        let of = daemons.snapshot().thread(thread).filter(|of| of.follows() && daemons.link() == Link::Linked);
+        if let (Some(client), Some(of)) = (daemons.client(), of) {
+            let leaves = ThreadAt::new(thread.machine, fork::leaves(&of.thread()));
+            self.asked.push(Forking { ticket: client.fork_thread(thread, *reply), of: thread, leaves });
         }
         cx.emit(Ask::Close);
     }
@@ -49,13 +57,14 @@ impl Fork {
         cx.notify();
     }
 
-    /// As T3 Code goes to a fork only from the thread it was forked from; else the library holds it no longer.
+    /// As T3 Code goes to a fork only from the thread it was forked from, or the one its side chat is beside; else the
+    /// library holds it no longer.
     fn answered(&mut self, at: usize, outcome: &Outcome, cx: &mut Context<Self>) {
-        let (_, from) = self.asked.remove(at);
+        let Forking { of, leaves, .. } = self.asked.remove(at);
         let refused = match outcome {
             Outcome::Response(Response::Thread(ThreadResponse::Opened(thread))) => {
-                let made = ThreadAt::new(from.machine, *thread);
-                match Showing::global(cx).page().thread() == Some(from) {
+                let made = ThreadAt::new(of.machine, *thread);
+                match Showing::global(cx).page().thread() == Some(leaves) {
                     true => cx.emit(Ask::Open(made)),
                     false => {
                         if let Some(client) = Daemons::global(cx).client() {
@@ -69,7 +78,7 @@ impl Fork {
             Outcome::Dropped => DROPPED.to_owned(),
             _ => return,
         };
-        cx.emit(Ask::Note(fork::refused(&refused)));
+        cx.emit(Ask::Tell(of, fork::refused(&refused)));
     }
 }
 
@@ -79,7 +88,7 @@ impl View for Fork {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Fork)];
 
     fn available(&self, _command: Command, cx: &App) -> bool {
-        let Some(at) = Showing::global(cx).page().thread() else { return false };
+        let Some(at) = Showing::global(cx).chat(cx).thread() else { return false };
         let daemons = Daemons::global(cx);
         let Some(of) = daemons.snapshot().thread(at) else { return false };
         fork::available(&of.thread(), daemons.link() == Link::Linked && of.follows())
@@ -89,9 +98,9 @@ impl View for Fork {
         cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Fork)));
     }
 
-    /// The page's thread's replies, the cursor on the last.
+    /// The chat's replies, the cursor on the last.
     fn opened(&mut self, _opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
-        self.thread = Showing::global(cx).page().thread();
+        self.thread = Showing::global(cx).chat(cx).thread();
         let thread = self.thread.and_then(|at| Daemons::global(cx).snapshot().thread(at)).map(|of| of.thread());
         self.replies = thread.as_ref().map(|thread| fork::replies(thread)).unwrap_or_default();
         (self.cursor, self.follow) = (self.replies.len().saturating_sub(1), true);
@@ -131,7 +140,7 @@ impl View for Fork {
 
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         if let Heard::Notice(Notice::Answered { ticket, outcome, .. }) = heard
-            && let Some(at) = self.asked.iter().position(|(asked, _)| asked == ticket)
+            && let Some(at) = self.asked.iter().position(|asked| asked.ticket == *ticket)
         {
             self.answered(at, outcome, cx);
         }

@@ -25,7 +25,7 @@ use crate::features;
 use crate::frame::Frame;
 use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
-    PageLayer, Routed, Shown, Stack, ThreadPane, entry_of, owner_of,
+    PageLayer, Routed, Shown, Stack, entry_of, owner_of,
 };
 use crate::look::{self, HAIRLINE, Look, MARGIN, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
@@ -199,35 +199,21 @@ impl Shell {
 
     /// What can have the keys, as it stands: the dialog, the column, and what the page's views have open.
     fn stack(&self, cx: &App) -> Stack<PaneOf> {
-        let mut thread = ThreadPane::default();
-        for place in [Place::Page, Place::Request, Place::MessageBox] {
-            let Some(view) = self.features.at(place) else { continue };
-            let open = view.key_state(cx).page;
-            thread.finding |= open.finding;
-            thread.menu |= open.menu;
-            thread.choosing = thread.choosing.or(open.choosing);
-            thread.reviewing |= open.reviewing;
-        }
         let pane = match Showing::global(cx).panes().keys() {
             Pane::Companion(pane) => Some(pane),
             Pane::Thread => None,
         };
-        Stack { dialog: self.dialog, column: self.column, pane, thread }
+        Stack { dialog: self.dialog, column: self.column, pane, thread: self.features.open(cx) }
     }
 
-    /// The view that hears the layer's keys. Of the page's, the message box hears its menu, its own keys and recalling
-    /// what was sent, and the page the rest.
+    /// The view that hears the layer's keys.
     fn view_of(&self, layer: Layer<PaneOf>) -> Option<&Registered> {
         match layer {
             Layer::Dialog(kind) => self.dialog_view(kind),
             Layer::Column(Column::Threads) => self.features.at(Place::Threads),
             Layer::Column(Column::Details) => self.features.at(Place::Details),
             Layer::Pane(pane) => self.workspace.view(pane),
-            Layer::Page(PageLayer::Menu | PageLayer::MessageBox | PageLayer::Typing) => {
-                self.features.at(Place::MessageBox)
-            }
-            Layer::Page(PageLayer::Review) => self.features.at(Place::Request),
-            Layer::Page(_) => self.features.at(Place::Page),
+            Layer::Page(layer) => self.features.hearing(layer),
         }
     }
 
@@ -571,8 +557,9 @@ impl Shell {
         let bindings = keys::bindings(cx);
         let snapshot = Daemons::global(cx).snapshot();
         let titled = |at| snapshot.thread(at).map(|of| of.thread().title().into_owned());
-        let thread = Showing::global(cx).page().thread();
-        let page = thread.map_or_else(|| Some("New thread".to_owned()), titled);
+        let showing = Showing::global(cx);
+        let thread = showing.page().thread();
+        let named = |page: Page| page.thread().map_or_else(|| Some("New thread".to_owned()), titled);
         // As the terminal's search has it: a conversation's pane with the keys, and not under the projects list.
         let pane = under.stack().companion().and_then(|pane| Some((pane, under.pane(pane)?)));
         let covered = self.dialog.is_some_and(|kind| !matches!(kind, DialogKind::Search | DialogKind::Keys));
@@ -602,7 +589,9 @@ impl Shell {
                     _ if unavailable.is_some() => None,
                     Some(Answers::Pane(PaneOf::Child(at))) => titled(at),
                     Some(Answers::Pane(_)) => None,
-                    _ if search::acts_on_page(command) => page.clone(),
+                    // These two dialogs act on the chat the user is in, and the rest on the thread it is part of.
+                    _ if matches!(command, Command::Rewind | Command::Fork) => named(showing.chat(cx)),
+                    _ if search::acts_on_page(command) => named(showing.page()),
                     _ => None,
                 };
                 Offered {
@@ -739,10 +728,6 @@ impl Shell {
                     }),
                 ),
         )
-    }
-
-    fn at(&self, place: Place) -> Option<AnyElement> {
-        self.features.at(place).map(|feature| feature.view.clone().into_any_element())
     }
 
     /// The layer over everything: the confirmation asked, or else the dialog shown, over a scrim that dims what it
