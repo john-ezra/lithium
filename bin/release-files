@@ -20,7 +20,7 @@ const forPlatform = p => packages.filter(item => item.platforms.includes(p));
 const platforms = new Set(packages.flatMap(item => item.platforms));
 const desktop = packages.find(item => item.name === "lithium-gui");
 const download = p => `lithium-desktop-${p}.tar.gz`;
-// The oldest glibc, 2.35, that the Linux programs must start on. The installer, the README and the website state it.
+// The oldest glibc, 2.35, that the Linux programs must start on. The installer and the technical manual state it.
 const glibc = 35;
 
 function checksum(dir, file) {
