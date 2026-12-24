@@ -126,8 +126,13 @@ pub fn picture_path(address: &str) -> Option<String> {
         }
         path
     };
-    let (_, kind) = path.rsplit('/').next()?.rsplit_once('.')?;
-    PICTURED.contains(&kind.to_ascii_lowercase().as_str()).then_some(path)
+    is_picture(&path).then_some(path)
+}
+
+/// Whether the file at `path` is, by its name, an image of a kind the interface draws.
+pub fn is_picture(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').is_some_and(|(_, kind)| PICTURED.contains(&kind.to_ascii_lowercase().as_str()))
 }
 
 /// Whether it opens with a scheme, as `https:` and `data:` do.
