@@ -165,19 +165,19 @@ struct Own {
 const fn own(mode: Mode) -> Own {
     match mode {
         Mode::Dark => Own {
-            background: Rgb::hex(0x191919),
-            foreground: Rgb::hex(0xf1eee7),
-            muted: Rgb::hex(0xa6a39d),
-            focus: Rgb::hex(0xff9100),
+            background: Rgb::hex(0x0c0b0c),
+            foreground: Rgb::hex(0xeef1f2),
+            muted: Rgb::hex(0xa0a5a8),
+            focus: Rgb::hex(0x96c6dd),
             success: Rgb::hex(0x68d3a8),
             warning: Rgb::hex(0xf0c674),
             error: Rgb::hex(0xff6b6b),
         },
         Mode::Light => Own {
-            background: Rgb::hex(0xf1eee7),
-            foreground: Rgb::hex(0x232323),
-            muted: Rgb::hex(0x5b5a56),
-            focus: Rgb::hex(0x944800),
+            background: Rgb::hex(0xeef1f2),
+            foreground: Rgb::hex(0x181718),
+            muted: Rgb::hex(0x545b5e),
+            focus: Rgb::hex(0x32657b),
             success: Rgb::hex(0x0f8a64),
             warning: Rgb::hex(0xb7791f),
             error: Rgb::hex(0xc53030),
