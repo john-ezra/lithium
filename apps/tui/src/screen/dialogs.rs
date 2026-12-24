@@ -234,7 +234,7 @@ impl Screen {
 
     fn show_apart(&mut self, app: &App, apart: Apart) {
         match apart {
-            Apart::Keys => self.show_search(app, DialogKind::Keys),
+            Apart::Keys => self.show_search(app, Command::Keys),
             Apart::Schedules => self.cover(app, DialogKind::Schedules),
             Apart::Linear => {
                 self.dialogs.borrow_mut().issues.show_key(self.on);

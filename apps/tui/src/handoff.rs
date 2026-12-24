@@ -49,7 +49,7 @@ mod tests {
         let (app, sent) = handoff_draft();
         app.press("ctrl+u");
         app.press("alt+l");
-        app.press("n");
+        app.press("ctrl+n");
         app.type_text("Unrelated task");
         app.press("enter");
         assert!(

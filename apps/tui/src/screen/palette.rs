@@ -22,9 +22,47 @@ struct Origin {
     row: Option<Spot>,
 }
 
+impl Origin {
+    fn prioritize(&self, palette: &mut searching::Palette) {
+        use Command::*;
+        let (title, actions): (_, &[Command]) = match (self.focus, self.row) {
+            (_, Some(Spot::Project(_))) => {
+                ("Project actions", &[NewThread, RenameProject, Defaults, AddToMachine, RemoveProject])
+            }
+            (_, Some(Spot::Settled)) => ("Settled threads", &[ArchiveSettled]),
+            (_, Some(Spot::Draft(_))) => ("Draft actions", &[NewThread, Delete]),
+            (Layer::Pane(Companion::Terminal(_)), _) => (
+                "Terminal actions",
+                &[TerminalNew, Terminal, TerminalClose, SplitRight, SplitDown, SplitLeft, SplitUp, ZoomPane, PaneMenu],
+            ),
+            (Layer::Pane(Companion::Child(_)), _) => (
+                "Conversation actions",
+                &[RenameCurrent, SettleCurrent, ToggleRead, AddToChat, Steps, Links, DeleteSideChat],
+            ),
+            (Layer::Pane(_), _) => {
+                ("Pane actions", &[PaneMenu, ZoomPane, SplitRight, SplitDown, SplitLeft, SplitUp, ClosePane])
+            }
+            (_, None) if self.thread.is_none() => {
+                ("Draft actions", &[Project, Host, Branch, Worktree, Model, Mode, Delete])
+            }
+            _ => ("Thread actions", lithium_client::asking::THREAD_ACTIONS),
+        };
+        let commands = actions.iter().map(|&action| {
+            if self.row.is_none() && keys::entry_of(action).place == CommandPlace::List {
+                action.counterpart().unwrap_or(action)
+            } else {
+                action
+            }
+        });
+        palette.prioritize(title, commands);
+    }
+}
+
 pub(super) struct SearchTarget {
     origin: Origin,
     destinations: HashMap<Command, Spot>,
+    project: Option<ProjectAt>,
+    placement: Option<lithium_client::data::ThreadPlace>,
     queued: Vec<ItemId>,
     turn: Option<ItemId>,
     unseen: Option<(ItemId, bool)>,
@@ -40,6 +78,16 @@ impl SearchTarget {
                 Command::Review => self.request == current.request,
                 Command::Stop => self.turn == current.turn,
                 Command::ToggleRead => self.unseen == current.unseen,
+                Command::Pin => self.placement.map(|p| p.pinned) == current.placement.map(|p| p.pinned),
+                Command::Settle | Command::SettleCurrent => {
+                    self.placement.map(|p| p.settled) == current.placement.map(|p| p.settled)
+                }
+                Command::AddToMachine
+                | Command::RemoveProject
+                | Command::RenameProject
+                | Command::Defaults
+                | Command::Delete
+                | Command::Rename => self.project == current.project,
                 _ => true,
             }
     }
@@ -47,23 +95,28 @@ impl SearchTarget {
 
 impl Screen {
     /// The other of the palette and the keys view goes first, so that this one shows over what that one covered.
-    pub(super) fn show_search(&mut self, app: &App, which: DialogKind) {
+    pub(super) fn show_search(&mut self, app: &App, command: Command) {
         if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
             self.put_away(app);
         }
         // The keys view lists the keys of what it goes over as they are drawn.
         self.flush(app);
         // Asked before the view covers it, since what works depends on what has the keyboard.
-        let (offered, from) = match which {
-            DialogKind::Keys => (Vec::new(), Some(self.keys_here())),
-            _ => {
-                let mut target = self.search_target(app);
-                let commands = self.palette_commands(app, &mut target);
-                self.searched = Some(target);
-                (commands, None)
+        let (which, palette) = if command == Command::Keys {
+            (DialogKind::Keys, searching::Palette::keys(self.keys_here(), &self.keys.borrow()))
+        } else {
+            let mut target = self.search_target(app);
+            let offered = self.palette_commands(app, &mut target);
+            let pages =
+                if self.works(app, Command::Settings) { crate::settings::Section::searched() } else { Vec::new() };
+            let mut palette = searching::Palette::search(offered, pages, self.shown_id());
+            target.origin.prioritize(&mut palette);
+            if command == Command::Commands {
+                palette.typed(searching::ACTIONS_ONLY);
             }
+            self.searched = Some(target);
+            (DialogKind::Search, palette)
         };
-        let settings = self.works(app, Command::Settings);
         let focused = app.focused();
         if self.stack().covered() {
             match self.stack().keys() {
@@ -77,13 +130,7 @@ impl Screen {
             self.cover.remember_search(dialog, focused);
         }
         self.put_up(app, which);
-        {
-            let search = &mut self.dialogs.borrow_mut().search;
-            match from {
-                Some(from) => search.show_keys(from, &self.keys.borrow()),
-                None => search.show(self.shown_id(), offered, settings),
-            }
-        }
+        self.dialogs.borrow_mut().search.show(palette);
         self.marks.over(app);
     }
 
@@ -197,9 +244,16 @@ impl Screen {
             .iter()
             .flat_map(|t| t.waiting.iter().filter(|item| t.users_waiting(item.id)).map(|item| item.id))
             .collect();
+        let placement = match row {
+            Some(Spot::Thread(id)) => self.list.read().threads.get(&id).map(|thread| thread.place),
+            None => thread.as_ref().map(|thread| thread.place),
+            _ => None,
+        };
         SearchTarget {
+            placement,
             origin,
             destinations: HashMap::new(),
+            project: self.action_project(app),
             queued,
             unseen: thread.as_ref().and_then(|t| Some((t.ended?, t.unseen()))),
             turn: thread.and_then(|thread| thread.running_turn),
@@ -238,7 +292,7 @@ impl Screen {
             thread: self.shown_id().is_some(),
             reachable: self.reachable(),
         };
-        searching::unavailable(command, &standing)
+        searching::unavailable(command, &standing, keys::Host::Terminal)
     }
 
     pub(super) fn action_key(&self, app: &App, command: Command) -> Option<String> {
@@ -251,7 +305,14 @@ impl Screen {
             thread.map_or_else(|| "New thread".to_owned(), |thread| self.list.titled(self.on, &thread))
         };
         let jumps = self.jump_rows();
-        let offered = keys::COMMANDS.iter().filter(|entry| entry.listed).map(|entry| {
+        let project_row = matches!(search.origin.row, Some(Spot::Project(_)));
+        // The older row bindings still work on project rows, which have their own named commands now.
+        let listed = keys::COMMANDS.iter().filter(|entry| {
+            entry.listed
+                && (entry.command.counterpart().is_none() || entry.place.holds(self.stack().place()))
+                && !(project_row && matches!(entry.command, Command::Delete | Command::Rename))
+        });
+        let offered = listed.map(|entry| {
             let command = entry.command;
             let unavailable = self.action_reason(app, command);
             let destination = match command {
@@ -264,8 +325,9 @@ impl Screen {
                     self.list.title_of(spot)
                 }
                 _ if unavailable.is_some() => None,
-                Some(Instance::List) if self.stack().place() == CommandPlace::List => {
-                    search.origin.row.and_then(|spot| self.list.title_of(spot))
+                _ if command == Command::ArchiveSettled => Some("All projects".to_owned()),
+                _ if entry.owner == Owner::List || matches!(command, Command::Defaults | Command::AddToMachine) => {
+                    self.action_row(app, command).and_then(|spot| self.list.title_of(spot))
                 }
                 Some(Instance::Pane(opened)) => match opened.companion {
                     Companion::Child(id) => self.daemons.thread(id).map(|t| t.title().into_owned()),
@@ -290,6 +352,9 @@ impl Screen {
         let entry = keys::entry_of(command);
         if entry.owner == Owner::Shell {
             return self.shell_title(command);
+        }
+        if self.page_list_action(command) {
+            return self.list.title_at(command, self.action_row(app, command));
         }
         let title = self.reading(entry.owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
         title.unwrap_or(entry.title)

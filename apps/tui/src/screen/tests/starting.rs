@@ -111,7 +111,7 @@ fn what_is_typed_and_attached_while_a_new_thread_starts_is_that_threads_and_no_l
     app.press("enter");
     let sent_then = unnamed(&sent.borrow()).last().cloned();
     app.press("alt+l");
-    app.press("n");
+    app.press("ctrl+n");
     let new = settled(&app);
 
     let Some(ClientMessage::Send(request::Send { thread, text, attachments, .. })) = sent_then else {
@@ -271,7 +271,7 @@ fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_st
     app.proxy().send(refusing(reason)).unwrap();
     let refused = settled(&app);
     app.press("alt+l");
-    app.press("n");
+    app.press("ctrl+n");
     let new = settled(&app);
 
     assert_eq!(choice(&refused), "in a new worktree on branch main", "{refused}");
@@ -285,7 +285,7 @@ fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_st
 fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_message_to_reach_it() {
     let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
     app.press("alt+l");
-    app.press("n");
+    app.press("ctrl+n");
     in_repository(&app);
     app.press("alt+w");
     app.type_text("feat/login");
@@ -311,7 +311,7 @@ fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_mess
 fn a_new_worktree_starts_on_the_branch_its_box_shows_after_its_page_comes_back_from_a_thread_let_go() {
     let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
     app.press("alt+l");
-    app.press("n");
+    app.press("ctrl+n");
     in_repository(&app);
     app.press("alt+w");
     app.type_text("feat/login");

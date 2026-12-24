@@ -232,7 +232,7 @@ pub struct PageFacts {
     /// The key of each command [`Page::named_commands`] gives and of [`Self::halts`], where the command works and its
     /// key is its own.
     pub keys: HashMap<Command, String>,
-    pub leader: bool,
+    pub leader: Option<lithium_client::keys::Key>,
     /// The command the table puts on the send button that stands in for sending now, as stopping a turn does.
     pub halts: Option<Command>,
     pub keyed: Keyed,
@@ -268,7 +268,7 @@ impl PageFacts {
     }
 
     fn hint(&self, command: Command, does: &'static str) -> Option<Hint> {
-        Some(Hint { key: self.key(command)?.into(), does, command: Some(command) })
+        Some(Hint::command(command, self.key(command)?, does))
     }
 }
 
@@ -752,8 +752,8 @@ impl Page {
             Some(command) => facts.hint(command, aside.words()),
         });
         let headline_key = match asking.as_ref().and_then(NewPage::chooses) {
-            Some(Command::Pair) => key_named("enter"),
-            _ => facts.key(Command::Project).and_then(|key| key_named(&key)),
+            Some(Command::Pair) => key_named("enter").map(Click::Key),
+            _ => facts.key(Command::Project).map(|_| Click::Command(Command::Project)),
         };
         let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.rules.takes(&hint.key));
@@ -779,7 +779,7 @@ impl Page {
         let room = width.saturating_sub(margins);
         let (asks, chooses) = self.asks(app, model, facts, room);
         self.asks.set_text(asks);
-        let chooses = chooses.zip(headline_key.map(Click::Key));
+        let chooses = chooses.zip(headline_key);
         self.asks_keys.show(vec![keys_line::Line::clickable(chooses.into_iter().collect())]);
         self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
         // The box's sides, which the strip's words keep to as well.
@@ -897,7 +897,7 @@ impl Page {
 
     fn say_composer(&self, app: &App, model: &Model, facts: &PageFacts, primary: Primary, room: usize) {
         let runs_on = self.runs_on(app, model);
-        let key = |command| facts.key(command).and_then(|key| key_named(&key)).map(Click::Key);
+        let key = |command| facts.key(command).map(|_| Click::Command(command));
         let label = |text: &str, color, lead, click, gives_way| {
             let style = Style::new().fg(color);
             (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, click, gives_way })
@@ -913,8 +913,14 @@ impl Page {
                 left.extend(label(mode, theme.muted, " · ", key(Command::Mode), 3));
             }
         }
-        if facts.leader {
-            left.extend(label("ctrl+x shortcuts", theme.muted, STRIP_LEAD, key_named("ctrl+x").map(Click::Key), 4));
+        if let Some(leader) = facts.leader {
+            left.extend(label(
+                &format!("{leader} shortcuts"),
+                theme.muted,
+                STRIP_LEAD,
+                Some(Click::Key(crate::keys::event(leader))),
+                4,
+            ));
         }
         if let Some(search) = facts.key(Command::Palette) {
             left.extend(label(&format!("{search} search"), theme.muted, STRIP_LEAD, key(Command::Palette), 5));

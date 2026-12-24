@@ -22,7 +22,7 @@ pub use lithium_client::keys::{
 /// owner: it needs no row, and must run from the page too.
 pub fn owner_of(command: Command) -> Owner {
     let entry = entry_of(command);
-    if entry.place == CommandPlace::List { Owner::List } else { entry.owner }
+    if entry.place_in(Host::Window) == CommandPlace::List { Owner::List } else { entry.owner }
 }
 
 /// Shared, so that a key can be routed through them while the views it reaches change the app.

@@ -563,7 +563,11 @@ impl Shell {
         // As the terminal's search has it: a conversation's pane with the keys, and not under the projects list.
         let pane = under.stack().companion().and_then(|pane| Some((pane, under.pane(pane)?)));
         let covered = self.dialog.is_some_and(|kind| !matches!(kind, DialogKind::Search | DialogKind::Keys));
-        let listed = COMMANDS.iter().filter(|entry| entry.listed && self.does(entry.command, window, cx).is_some());
+        let listed = COMMANDS.iter().filter(|entry| {
+            entry.supported(lithium_client::keys::Host::Window)
+                && entry.listed
+                && self.does(entry.command, window, cx).is_some()
+        });
         listed
             .map(|entry| {
                 let command = entry.command;
@@ -584,7 +588,7 @@ impl Shell {
                     thread: thread.is_some(),
                     reachable: Daemons::global(cx).link() == Link::Linked,
                 };
-                let unavailable = search::unavailable(command, &standing);
+                let unavailable = search::unavailable(command, &standing, lithium_client::keys::Host::Window);
                 let target = match answers {
                     _ if unavailable.is_some() => None,
                     Some(Answers::Pane(PaneOf::Child(at))) => titled(at),

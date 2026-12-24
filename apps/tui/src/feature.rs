@@ -271,6 +271,10 @@ impl<'a> Model<'a> {
 
     /// The project of the page's thread, or of its new thread, where another machine could be given it.
     pub fn project_to_add(&self) -> Option<ProjectAt> {
+        if let Some(listed) = self.listed() {
+            let Listed::Projects(project) = listed else { return None };
+            return project.filter(|id| self.daemons.can_add(*id));
+        }
         let Some(id) = self.shown else { return self.addable() };
         let project = ProjectAt::new(id.machine, self.thread(id)?.project);
         self.daemons.can_add(project).then_some(project)

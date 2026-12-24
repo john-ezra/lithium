@@ -1063,3 +1063,10 @@ impl TestDirectory {
         self.1.socket(inside)
     }
 }
+
+pub(crate) const LEADER: u8 = if cfg!(target_os = "macos") { 0x18 } else { 0 };
+
+pub(crate) fn shortcut(app: &TestApp, next: &str) {
+    app.feed(&[LEADER]);
+    app.press(next);
+}

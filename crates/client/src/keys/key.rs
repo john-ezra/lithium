@@ -16,6 +16,7 @@ impl Modifiers {
     /// The Super, Windows, or Command key.
     pub const SUPER: Self = Self(1 << 3);
     pub const HYPER: Self = Self(1 << 4);
+    const LEADER: Self = Self(1 << 6);
     pub const META: Self = Self(1 << 5);
 
     pub const fn contains(self, other: Self) -> bool {
@@ -125,6 +126,10 @@ impl Key {
     /// means the same in every app; `cmd` and `meta` are the Super key a terminal reports.
     pub fn parse(text: &str) -> Option<Self> {
         let lower = text.to_lowercase();
+        let (mut modifiers, lower) = match lower.strip_prefix("leader ") {
+            Some(key) => (Modifiers::LEADER, key),
+            None => (Modifiers::NONE, lower.as_str()),
+        };
         let mut tokens: Vec<&str> = lower.split('+').map(str::trim).collect();
         let mut trailing = 0;
         while tokens.last() == Some(&"") {
@@ -139,11 +144,11 @@ impl Key {
         if tokens.is_empty() || tokens.iter().any(|token| token.is_empty()) {
             return None;
         }
-        let (mut modifiers, mut key) = (Modifiers::NONE, None);
+        let mut key = None;
         for token in tokens {
             modifiers |= match token {
                 "mod" | "ctrl" | "control" => Modifiers::CTRL,
-                "cmd" | "meta" => Modifiers::SUPER,
+                "cmd" | "super" | "meta" => Modifiers::SUPER,
                 "shift" => Modifiers::SHIFT,
                 "alt" | "option" => Modifiers::ALT,
                 name if key.is_none() => {
@@ -155,6 +160,13 @@ impl Key {
         }
         let (code, shifted) = code_named(key?)?;
         Some(Self::new(code, if shifted { modifiers | Modifiers::SHIFT } else { modifiers }))
+    }
+
+    /// The physical second key of a shortcut, independent of the configured prefix.
+    pub fn following(self) -> Option<Self> {
+        self.modifiers
+            .contains(Modifiers::LEADER)
+            .then(|| Self::new(self.code, self.modifiers.without(Modifiers::LEADER)))
     }
 
     pub fn code(self) -> KeyCode {
@@ -206,6 +218,9 @@ fn single_uppercase(character: char) -> char {
 /// [`Key::parse`] reads back.
 impl fmt::Display for Key {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(next) = self.following() {
+            return write!(formatter, "leader {next}");
+        }
         let mut modifiers = self.modifiers;
         let name = match self.code {
             KeyCode::Char(' ') => "space".to_owned(),

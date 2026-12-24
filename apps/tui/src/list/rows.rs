@@ -276,7 +276,11 @@ impl List {
     /// The project whose row is chosen, on the page's machine where it has one there.
     pub fn chosen_project(&self) -> Option<ProjectAt> {
         let Spot::Project(key) = self.rows.cursor? else { return None };
-        Some(self.group(&self.copy.read(), key)?.acts_on(self.page.machine).0)
+        self.project_in_group(key, self.page.machine)
+    }
+
+    pub fn project_in_group(&self, key: GroupKey, machine: Machine) -> Option<ProjectAt> {
+        Some(self.group(&self.copy.read(), key)?.acts_on(machine).0)
     }
 
     pub fn shows_archive(&self) -> bool {
@@ -365,7 +369,11 @@ impl List {
     }
 
     pub fn has_row(&self, thread: ThreadAt) -> bool {
-        !self.rows.archive && self.rows(&self.copy.read()).iter().any(|row| row.spot() == Spot::Thread(thread))
+        let list = self.copy.read();
+        let Some(summary) = list.threads.get(&thread) else { return false };
+        !self.rows.archive
+            && list.projects.contains_key(&ProjectAt::new(thread.machine, summary.project))
+            && self.family().lists(thread, summary)
     }
 
     /// Puts the mark on the thread's own row, which a thread shown under another's row does not have.
@@ -390,13 +398,6 @@ impl List {
             Spot::Draft(_) => "New thread".to_owned(),
             Spot::Settled => "Settled".to_owned(),
         })
-    }
-
-    pub(super) fn chosen_thread<'a>(&self, app: &App, list: &'a ThreadList) -> Option<(ThreadAt, &'a ThreadSummary)> {
-        match self.chosen(app)? {
-            Spot::Thread(id) => Some((id, list.threads.get(&id)?)),
-            _ => None,
-        }
     }
 
     pub(super) fn step(&mut self, by: isize) {

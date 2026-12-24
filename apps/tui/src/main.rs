@@ -112,7 +112,7 @@ Usage: lithium [options]
        lithium <command> [options]
 
 Open a new thread in your last project. Press Ctrl+L to choose or add a project.
-Press Ctrl+P to search or Ctrl+X to see available shortcuts.
+Press Ctrl+P to search or F1 to see available shortcuts.
 
 Commands:
   pair            Manage linked machines

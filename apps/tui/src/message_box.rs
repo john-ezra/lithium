@@ -455,6 +455,11 @@ impl Feature for MessageBox {
             {
                 false
             }
+            Command::NewLocal => {
+                !model.starting()
+                    && (model.shown().is_some()
+                        || (!model.unsent().new_thread().folder.is_empty() && !model.draft().is_empty()))
+            }
             Command::Image => self.attaching(editing()),
             Command::OpenImage => pictures::opens(&model.draft()),
             command if slash::name(command).is_some() => slash::reason(command, model).is_none(),

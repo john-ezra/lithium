@@ -26,9 +26,9 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 [![A conversation beside a diff that spaces out webhook retries, with a question on line 13 and test results below.](docs/CODE-REVIEW.svg)](docs/CODE-REVIEW.svg?raw=true)
 
-- **Diff view.** Press `Ctrl+X c` to see changes for one turn or the whole thread, side by side or in one column.
+- **Diff view.** Press `Leader c` to see changes for one turn or the whole thread, side by side or in one column.
 - **Line comments.** Mark lines in the diff and attach a question to your next message.
-- **GitHub pull requests.** Press `Ctrl+X p` to inspect a linked PR's diff and CI checks, reply to reviewers, rerun failed jobs, or merge.
+- **GitHub pull requests.** Press `Leader r` to inspect a linked PR's diff and CI checks, reply to reviewers, rerun failed jobs, or merge.
 - **Files and images.** Open files at the line an agent mentions, preview Markdown, or enlarge screenshots in the thread.
 - **Built-in terminals.** Run tests beside the diff in the same checkout your agent uses, even on another machine.
 
@@ -100,14 +100,15 @@ Run `lithium uninstall`. It previews what it removes, asks first, and keeps loca
 
 Run `lithium` or open the desktop app. The local daemon starts automatically. Press `Esc` at the project step if you want to start without a project.
 
-In the terminal interface, press `Ctrl+X` and release both keys to run shortcuts, or pause to see the live guide. Essential shortcuts:
+The terminal leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release it, then press the next key. Pause after the leader to see available shortcuts. You can [change the leader](docs/TECHNICAL.md#custom-keybindings) independently.
 
-- `Ctrl+P` in the terminal, or `Alt+K` in the desktop app, searches commands, projects, threads, and messages. Prefix with `>` to filter commands.
-- `Ctrl+L` in the terminal, or `Alt+L` in the desktop app, opens projects. Press `a` there to add a folder.
-- `Ctrl+X m` chooses the agent and model, and `Ctrl+X y` changes permissions.
-- `Ctrl+T` toggles a terminal beside the thread. Inside a terminal, `Ctrl+X t` returns to the conversation.
-- `Ctrl+X ,` opens Settings, where typing searches sections and settings.
-- `F1` or `Ctrl+X /` shows all shortcuts for the current view.
+- `Ctrl+P` in the terminal or `Alt+K` in the desktop app searches commands, projects, threads, and messages.
+- `Leader k` opens commands with actions for your current selection first.
+- `Leader p` chooses a project. It carries an unstarted draft with you or resumes work in the chosen project. `Leader +` adds a folder.
+- `Ctrl+N` starts a new thread. `Ctrl+L` opens projects. `Alt+PageUp` and `Alt+PageDown` switch threads.
+- `Leader m` chooses the agent and model. `Leader y` changes permissions.
+- `Ctrl+T` toggles terminals. Inside a terminal, `Leader t` returns to the conversation.
+- `Leader Shift+S` opens Settings. `F1` or `Leader /` shows shortcuts.
 
 In the message box, type `/` for conversation commands (`/model`, `/side`, `/compact`, `/handoff`, `/usage`), `$` for skills, and `@` for files. Use `Shift+Enter` for a newline, or `Ctrl+J` in the terminal, and `Tab` to review an agent's approval or question. See [keys](docs/TECHNICAL.md#keys) for the full table and `keybindings.json`.
 
@@ -127,7 +128,7 @@ Connect only your own machines: each can run agents with the accounts signed in 
 - Start a thread without a project and turn its folder into a project later.
 - Fork from a reply, open a side chat, or switch providers mid-thread with conversation handoff.
 - Track usage limits, loaded skills, and [tokens and estimated API cost](docs/TECHNICAL.md#tokens-and-cost) across machines with `/usage`.
-- Split, resize, move, and zoom panes per thread with `Ctrl+X r`, and run multiple persistent terminals per thread.
+- Split, resize, move, and zoom panes per thread with `Leader Space`, and run multiple persistent terminals per thread.
 - Connect Linear once for the group in **Settings > Linear** to link and manage issues.
 - Add a project to another machine with its private files and setup command, from the machine picker of a new thread.
 - Sync selected Git-ignored project files across checkouts and store missing secrets through a masked dialog in **Settings > Projects**.

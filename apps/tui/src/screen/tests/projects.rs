@@ -99,7 +99,7 @@ fn a_project_removed_from_the_list_while_the_page_drafts_in_it_leaves_the_page_o
     app.proxy().send(listed).unwrap();
     settled(&app);
     app.press("alt+l");
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     app.press("right");
     app.press("enter");
     app.press("escape");
@@ -175,10 +175,10 @@ fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or
     app.press("alt+l");
     let grouped = settled(&app);
     choose(&app, "Read the paper");
-    app.press("g");
+    crate::testing::shortcut(&app, "shift+g");
     let retitled = sent.borrow().last().cloned();
     choose(&app, "No project");
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     app.press("right");
     app.press("enter");
     let removed = sent.borrow().last().cloned();
@@ -188,7 +188,7 @@ fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or
     settled(&app);
     app.press("alt+l");
     choose(&app, "No project");
-    app.press("r");
+    crate::testing::shortcut(&app, "shift+r");
     app.type_text(" of mine");
     app.press("enter");
 
@@ -284,7 +284,7 @@ fn a_project_shows_once_by_its_home_with_a_workers_folder_as_its_checkout_and_a_
     app.press("escape");
     app.press("escape");
     choose(&app, "Port the app");
-    app.press("n");
+    app.press("ctrl+n");
     app.type_text("hello");
     app.press("enter");
     let started = sent.borrow().iter().find_map(|(machine, message)| match message {
@@ -330,7 +330,7 @@ fn choosing_another_checkout_pins_the_new_thread_to_its_folder_when_the_preferre
     settled(&app);
     app.proxy().send(FromMachine { machine: mini, said: dropped() }).unwrap();
     settled(&app);
-    app.press("n");
+    app.press("ctrl+n");
     let alternatives = settled(&app);
     app.press("enter");
     app.type_text("Check the setup");

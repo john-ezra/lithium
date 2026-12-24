@@ -302,10 +302,10 @@ fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
     app.press("alt+l");
     let left = settled(&app);
     choose(&app, "Fix the site");
-    app.press("g");
+    crate::testing::shortcut(&app, "shift+g");
     let retitled = sent.borrow().last().cloned();
     choose(&app, "web");
-    app.press("r");
+    crate::testing::shortcut(&app, "shift+r");
     app.type_text(" two");
     app.press("enter");
     let renamed = sent.borrow().last().cloned();

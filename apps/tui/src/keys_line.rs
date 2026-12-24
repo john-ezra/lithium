@@ -5,7 +5,6 @@ use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys;
 use lithium_client::keys::{Hint, Keys, line};
-use opentui::input::KeyEvent;
 use opentui::prelude::{App, Color, Theme, Widget};
 use opentui::style::{Span, Stylize};
 use std::cell::RefCell;
@@ -34,13 +33,13 @@ impl Line {
     pub fn of<'a>(
         app: &App,
         from: usize,
-        parts: impl IntoIterator<Item = (&'a str, Option<KeyEvent>)>,
+        parts: impl IntoIterator<Item = (&'a str, Option<Click>)>,
         wide: usize,
     ) -> Self {
         let (mut clicks, mut from) = (Vec::new(), from);
         for (part, key) in parts {
             let to = (from + columns(app, part)).min(wide);
-            clicks.extend(key.map(|key| (from..to, Click::Key(key))));
+            clicks.extend(key.map(|key| (from..to, key)));
             from = to + 3;
         }
         Self { clicks }
@@ -51,9 +50,16 @@ impl Line {
     }
 
     pub fn naming(app: &App, from: usize, hints: &[&Hint], wide: usize) -> Self {
-        let named: Vec<(String, Option<KeyEvent>)> =
-            hints.iter().map(|hint| (hint.to_string(), hint.pressed().map(keys::event))).collect();
-        Self::of(app, from, named.iter().map(|(text, key)| (text.as_str(), *key)), wide)
+        let named: Vec<(String, Option<Click>)> = hints
+            .iter()
+            .map(|hint| {
+                (
+                    hint.to_string(),
+                    hint.command.map(Click::Command).or_else(|| hint.pressed().map(|key| Click::Key(keys::event(key)))),
+                )
+            })
+            .collect();
+        Self::of(app, from, named.iter().map(|(text, key)| (text.as_str(), key.clone())), wide)
     }
 }
 
@@ -81,17 +87,14 @@ impl NamedKeys {
     }
 }
 
-// Local shortcuts, such as adding the typed folder, have no command in the table.
 fn terminal_hints(mut hints: Vec<Hint>, bindings: &Keys) -> Vec<Hint> {
     for hint in &mut hints {
         if *hint == Hint::NEWLINE {
             hint.key = "ctrl+j".into();
-        } else if hint.command.is_none()
-            && hint.key.contains("alt+")
-            && bindings.has_leader()
-            && let Some(key) = hint.pressed()
+        } else if let Some(leader) = bindings.leader()
+            && let Some((_, next)) = hint.local_sequence
         {
-            hint.key = key.terminal_label().into();
+            hint.key = format!("{leader} {next}").into();
         }
     }
     hints

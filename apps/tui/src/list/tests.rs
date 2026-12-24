@@ -91,7 +91,7 @@ fn dismissing_actions_after_scrolling_leaves_enter_to_open_the_marked_thread() {
         app.scroll(5, 5, true);
     }
     settled(&app);
-    app.press(".");
+    app.press("alt+.");
     settled(&app);
     app.click(0, 0);
     app.press("enter");
@@ -110,7 +110,10 @@ fn archiving_the_settled_threads_archives_every_settled_thread_and_no_other_what
     let (app, sent) = listing(100, 24, threads);
     app.press("alt+l");
     sent.borrow_mut().clear();
-    app.press("shift+e");
+    app.press("ctrl+p");
+    app.type_text(">archive settled");
+    app.advance(crate::search::PAUSE);
+    app.press("enter");
 
     let mut archived: Vec<u64> = (sent.borrow().iter())
         .filter_map(|message| match message {
@@ -158,7 +161,7 @@ fn every_thread_shows_pinned_above_the_projects_active_in_its_folder_and_settled
 fn confirming(width: u16, height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = listing(width, height, threads());
     app.press("alt+l");
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     (app, sent)
 }
 
@@ -193,11 +196,11 @@ fn deleting_a_thread_requires_a_fresh_choice_and_enter() {
     let (app, sent) = confirming(80, 24);
     app.press("enter");
     assert!(deletes(&sent).is_empty());
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     app.paste("2\r");
     app.press("enter");
     assert!(deletes(&sent).is_empty());
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     app.press("right");
     let enter = KeyEvent::from_shortcut("enter").unwrap();
     app.key(KeyEvent { kind: KeyEventKind::Repeat, ..enter });
@@ -215,7 +218,7 @@ fn a_confirmation_that_cannot_show_whole_never_confirms() {
         app.press("enter");
         let sent_small = deletes(&sent);
         app.resize(80, 24);
-        app.press("d");
+        crate::testing::shortcut(&app, "delete");
         app.press("right");
         app.press("enter");
 
@@ -230,14 +233,14 @@ fn a_thread_deleted_leaves_the_list_and_a_confirmation_that_cannot_be_carried_ou
     app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(4) }).unwrap();
     let unlisted = settled(&app);
     app.press("down");
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     app.proxy().send(WorkspaceUpdate::Unlisted { thread: ThreadId(1) }).unwrap();
     let before = settled(&app);
     app.press("down");
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     app.proxy().send(dropped()).unwrap();
     let disconnected = settled(&app);
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     let pressed_disconnected = settled(&app);
 
     let shown = ["Projects", "project", "› working Fix the flaky test test", "▎ idle Earlier question test", "site"];
@@ -257,7 +260,7 @@ fn a_pending_deletion_takes_no_second_request() {
     let (app, sent) = confirming(80, 24);
     app.press("right");
     app.press("enter");
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     app.press("right");
     app.press("enter");
     assert_eq!(deletes(&sent), [4]);
@@ -268,7 +271,7 @@ fn confirming_worktree(removable: Option<RemovableWorktree>) -> (TestApp, Rc<Ref
     threads[3].worktree = true;
     let (app, sent) = listing(80, 24, threads);
     app.press("alt+l");
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     settled(&app);
     app.proxy().send(replying(|asked| matches!(asked, ClientMessage::Worktree(_)), Ok(removable))).unwrap();
     (app, sent)
@@ -302,7 +305,7 @@ fn only_delete_with_worktree_removes_the_checkout() {
     again.press("enter");
     let (plain, plain_sent) = listing(80, 24, threads());
     plain.press("alt+l");
-    plain.press("d");
+    crate::testing::shortcut(&plain, "delete");
 
     assert_eq!(asked, [ClientMessage::Worktree(request::Worktree { thread: ThreadId(4) })]);
     assert!(offered.contains("2 uncommitted changes") && offered.contains("1 untracked file"), "{offered}");
@@ -325,11 +328,11 @@ fn project_removal_names_the_threads_at_risk_and_defaults_to_keep() {
     let (app, sent) = listing(80, 24, threads());
     app.press("alt+l");
     app.press("up");
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     let asked = settled(&app);
     app.press("enter");
     let sent_early = sent.borrow().clone();
-    app.press("d");
+    crate::testing::shortcut(&app, "delete");
     app.press("right");
     app.press("enter");
     let id = project_of(PROJECT);

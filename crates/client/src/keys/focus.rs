@@ -228,7 +228,10 @@ impl<P: Copy + PartialEq> Stack<P> {
 fn keeps_the_list(entry: &CommandEntry) -> bool {
     // The list hears these keys first, so that a question it asks keeps them.
     let through_the_list = matches!(entry.command, Command::Threads | Command::Jump(_));
-    through_the_list || runs_over_the_list(entry)
+    through_the_list
+        || entry.owner == Owner::List
+        || matches!(entry.command, Command::Defaults | Command::AddToMachine)
+        || runs_over_the_list(entry)
 }
 
 /// Whether a command of the page runs ahead of the list hearing its key, even while the list asks a question.
