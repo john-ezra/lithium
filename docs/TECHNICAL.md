@@ -303,6 +303,10 @@ In either app, open Settings with `Ctrl+X ,` or `Alt+,` and type to search secti
 
 ![The Interface section shows the current value of each preference and whether it comes from the group, a preset or a machine override](SETTINGS.png)
 
+### Theme
+
+In **Settings > Interface > Theme**, the default depends on the app. **Desktop** follows your system's appearance, switching between Lithium's [light](PALETTE-LIGHT.png) and [dark](PALETTE-DARK.png) palettes. **Terminal** uses the colors your terminal reports and leaves its background visible. If it reports no colors, Lithium falls back to the dark palette. Where available, **Omarchy** follows theme changes in both apps.
+
 ### Shared preferences
 
 In a group, preferences resolve from most specific to least: machine override, then named preset, then group default. Change them in **Settings > Interface** or with `lithium preferences`:
