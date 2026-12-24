@@ -139,11 +139,11 @@ esac
 
     const URL: &str = "https://github.com/owner/repo/pull/7";
 
-    fn pull(state: &str, check: Value, reviews: Value) -> String {
+    fn pull(state: &str, checks: &[Value], reviews: Value) -> String {
         let pull = json!({
             "state": state, "title": "Add the greeting", "isDraft": false, "headRefName": "work",
             "baseRefName": "main", "headRefOid": "abc1234", "mergeable": "MERGEABLE", "author": {"login": "me"},
-            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": [check]}}}}]},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": checks}}}}]},
             "comments": {"nodes": []}, "reviews": {"nodes": reviews}, "reviewThreads": {"nodes": []},
         });
         json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": pull}}}).to_string()
@@ -161,7 +161,7 @@ esac
         git(&folder, &["init", "--quiet"]);
         git(&folder, &["remote", "add", "origin", "git@github.com:owner/repo.git"]);
         lithium_testing::program(&bin, "gh", GH);
-        std::fs::write(bin.join("pull.json"), pull("OPEN", running(), json!([]))).unwrap();
+        std::fs::write(bin.join("pull.json"), pull("OPEN", &[running()], json!([]))).unwrap();
         let path = lithium_testing::path_with(&bin);
         let runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let store = Store::open(&directory.0).unwrap();
@@ -226,7 +226,7 @@ esac
                 "id": "r1", "body": "Please rename this.", "submittedAt": "2099-01-01T00:00:00Z", "state": "CHANGES_REQUESTED",
                 "author": {"login": "reviewer"},
             });
-            std::fs::write(bin.join("pull.json"), pull("OPEN", failed, json!([review]))).unwrap();
+            std::fs::write(bin.join("pull.json"), pull("OPEN", &[failed], json!([review]))).unwrap();
             let mut memory = watch::Memory::default();
             watch::look(&daemon, &mut memory, watch::now()).await;
             watch::look(&daemon, &mut memory, watch::now()).await;
@@ -240,6 +240,35 @@ esac
             let text: String = waiting.chain(items).filter(|(id, _)| snapshot.is_wake(*id)).map(|(_, text)| text).collect();
             assert!(text.contains("reviewer") && !text.contains("Please rename this."), "{text}");
             assert_eq!(reads(), 2, "the start read and the first look's alone");
+        });
+    }
+
+    #[test]
+    fn the_last_check_to_finish_wakes_the_thread_though_an_optional_one_failed() {
+        let directory = TestDirectory::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
+            let (daemon, thread, _, bin) = watching(&directory, agents).await;
+            let done = |name: &str, conclusion: &str| {
+                let required = name == "check";
+                json!({"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": conclusion, "isRequired": required})
+            };
+            let (check, build) = (done("check", "SUCCESS"), done("build", "SUCCESS"));
+            let (failed, passed) = (done("optional", "FAILURE"), done("optional", "SUCCESS"));
+            let mut memory = watch::Memory::default();
+            let mut now = watch::now();
+            let reads = [[&check, &failed, &running()], [&check, &failed, &build], [&check, &passed, &build]];
+            for checks in reads.map(|read| read.map(Value::clone)) {
+                std::fs::write(bin.join("pull.json"), pull("OPEN", &checks, json!([]))).unwrap();
+                // The stand-in answers every probe with 304, so only the long refresh reads it again.
+                now += 60 * 60_000;
+                watch::look(&daemon, &mut memory, now).await;
+            }
+
+            // The optional check ran again before the last read.
+            let told = ["#7: checks failed, checks passed", "#7: checks finished", "#7: checks passed"];
+            assert_eq!(summaries(&thread), told);
         });
     }
 
@@ -271,7 +300,7 @@ esac
             let mut memory = watch::Memory::default();
             watch::look(&daemon, &mut memory, watch::now()).await;
 
-            std::fs::write(bin.join("pull.json"), pull("MERGED", running(), json!([]))).unwrap();
+            std::fs::write(bin.join("pull.json"), pull("MERGED", &[running()], json!([]))).unwrap();
             // The stand-in answers every probe with 304, so only the long refresh reads it again.
             watch::look(&daemon, &mut memory, watch::now() + 60 * 60_000).await;
 

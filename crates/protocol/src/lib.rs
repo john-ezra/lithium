@@ -1663,7 +1663,8 @@ pub struct PullRequestWatch {
     /// Whether the checks that gate a merge had all passed; `passed_checks` names them.
     pub passed: bool,
     pub passed_checks: Vec<String>,
-    /// Still running when the others passed or failed; owed one wake once every check has finished.
+    /// Any here owe one wake once every check has finished: the optional ones that had not passed when the required ones
+    /// did, or that failed and ran again since, or every failed one while a failure keeps the required ones from passing.
     pub owed_checks: Vec<String>,
     /// Whether the agent was told that checks of the head wait for a maintainer's approval.
     pub approval_told: bool,
