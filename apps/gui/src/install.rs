@@ -200,7 +200,7 @@ impl Installer {
             .flex()
             .justify_center()
             .items_center()
-            .when(self.startup, |mark| mark.bg(colors.accent).text_color(colors.background).child("✓"));
+            .when(self.startup, |mark| mark.bg(colors.fill).text_color(colors.on_fill).child("✓"));
         let note = if self.startup {
             "The server starts now and runs in the background at login."
         } else {

@@ -128,9 +128,9 @@ pub fn buttons<V: 'static>(
             .line_height(LINE)
             .cursor_pointer()
             .border(HAIRLINE)
-            .border_color(if on { colors.accent } else { colors.border })
-            .bg(if on { colors.accent } else { colors.raised })
-            .text_color(if on { colors.background } else { colors.foreground })
+            .border_color(if on { colors.fill } else { colors.border })
+            .bg(if on { colors.fill } else { colors.raised })
+            .text_color(if on { colors.on_fill } else { colors.foreground })
             .child(label.into())
             .on_click(cx.listener(move |view, _, window, cx| clicked(view, at, window, cx)))
     });

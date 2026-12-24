@@ -425,7 +425,7 @@ impl DiffView {
                 };
                 let gutter = format!("{} {} ", number(old), number(new));
                 let spans: Vec<Span<'static>> = vec![
-                    gutter_span(gutter, is_marked(*at, marked), theme, colors),
+                    gutter_span(gutter, is_marked(*at, marked), colors),
                     sign(*kind, old.is_some() || new.is_some(), colors),
                 ]
                 .into_iter()
@@ -464,13 +464,11 @@ impl DiffView {
                 Some(number) => format!("{number:>digits$} ", digits = laid.digits),
                 None => " ".repeat(laid.digits + 1),
             };
-            let spans: Vec<Span<'static>> = vec![
-                gutter_span(shown, is_marked(*line, marked), &theme, colors),
-                sign(*kind, number.is_some(), colors),
-            ]
-            .into_iter()
-            .chain(text_spans(text, *kind, &theme))
-            .collect();
+            let spans: Vec<Span<'static>> =
+                vec![gutter_span(shown, is_marked(*line, marked), colors), sign(*kind, number.is_some(), colors)]
+                    .into_iter()
+                    .chain(text_spans(text, *kind, &theme))
+                    .collect();
             pane.add(&Text::new(app, spans).wrap(WrapMode::None));
             if let Some(line) = line.filter(|_| marks) {
                 self.change.row(&pane, line);
@@ -503,9 +501,9 @@ fn is_marked(line: Option<usize>, marked: Option<&RangeInclusive<usize>>) -> boo
 }
 
 /// A line marked for a comment shows its numbers the other way round.
-fn gutter_span(gutter: String, marked: bool, theme: &Theme, colors: &DiffColors) -> Span<'static> {
+fn gutter_span(gutter: String, marked: bool, colors: &DiffColors) -> Span<'static> {
     match marked {
-        true => gutter.fg(crate::theme::painted(theme).background).bg(theme.accent),
+        true => gutter.fg(theme::fill().ink).bg(theme::fill().ground),
         false => gutter.fg(colors.line_number),
     }
 }

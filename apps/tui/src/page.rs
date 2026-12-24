@@ -924,9 +924,11 @@ impl Page {
             Primary::Idle => None,
             Primary::Save | Primary::Resume | Primary::Steer | Primary::Send => key_named("enter").map(Click::Key),
         };
-        let fill = if matches!(primary, Primary::Halt(_)) { theme.error } else { theme.accent };
-        // The theme keeps the accent and the error color legible on the page, so the page's color is legible on them.
-        let ink = theme::painted(&theme).background;
+        let theme::Fill { ground: fill, ink } = match primary {
+            // The theme keeps the error color legible on the page, so the page's color is legible on it.
+            Primary::Halt(_) => theme::Fill { ground: theme.error, ink: theme::painted(&theme).background },
+            _ => theme::fill(),
+        };
         // A send that cannot go yet is the same button faded into the box, at the opacity T3 Code gives it.
         let shown = |color| {
             if primary == Primary::Idle { theme::mixed(theme.input_bg, color, IDLE_BUTTON) } else { color }

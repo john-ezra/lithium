@@ -590,7 +590,10 @@ impl Pen<'_, '_> {
     /// Lit where what it opens shows, with its key at the right.
     fn pane(&self, PaneRow { name, command, open }: PaneRow, key: Option<String>) -> (Div, Option<Choice>) {
         let colors = self.colors();
-        let name = div().text_color(if open { colors.accent } else { colors.foreground }).child(name);
+        let name = match open {
+            true => div().text_color(colors.accent).font_weight(FontWeight::SEMIBOLD).child(name),
+            false => div().text_color(colors.foreground).child(name),
+        };
         let key = key.map(|key| div().text_color(colors.muted).child(key));
         (spread(name, key), Some(Choice::Run(command)))
     }

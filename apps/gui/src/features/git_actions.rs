@@ -362,7 +362,7 @@ impl Render for Actions {
                         .flex_none()
                         .border(HAIRLINE)
                         .border_color(if included { colors.accent } else { colors.muted })
-                        .when(included, |check| check.bg(colors.accent))
+                        .when(included, |check| check.bg(colors.fill))
                 });
                 let row = div()
                     .id(("file", at))

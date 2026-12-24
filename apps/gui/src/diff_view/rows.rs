@@ -222,7 +222,7 @@ impl Laid {
         let colors = look.colors;
         let gutter = div().flex_none().whitespace_nowrap().child(gutter);
         let gutter = match marked {
-            true => gutter.bg(colors.accent).text_color(colors.background),
+            true => gutter.bg(colors.fill).text_color(colors.on_fill),
             false => gutter.text_color(colors.muted),
         };
         let sign = match (kind, first) {

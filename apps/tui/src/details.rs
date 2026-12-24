@@ -314,11 +314,12 @@ impl Pen<'_> {
         Section::whole(rows.into_iter().map(|row| vec![row.fg(self.theme.foreground).bold()]).collect(), false)
     }
 
-    /// One that is open is told by its color, and each names the key that does what a click on it does.
+    /// One that is open is lit, and each names the key that does what a click on it does.
     fn panes(&self, panes: Vec<PaneRow>, keys: &Keys) -> Option<Section> {
         let theme = self.theme;
         let entry = |pane: &PaneRow| {
-            let name = pane.name.clone().fg(if pane.open { theme.accent } else { theme.foreground });
+            let name = pane.name.clone();
+            let name = if pane.open { name.fg(theme.accent).bold() } else { name.fg(theme.foreground) };
             let key = keys.key_of(pane.command, |other| other == pane.command);
             vec![self.spread(name, key.map(|key| key.fg(theme.muted)))]
         };
