@@ -19,6 +19,8 @@ struct Choice {
 }
 
 struct Pending {
+    leader: Key,
+    from_commands: bool,
     target: palette::SearchTarget,
     choices: Vec<Choice>,
     timer: Option<TimerId>,
@@ -87,7 +89,10 @@ impl Guide {
         let theme = app.theme();
         let more = if pages > 1 { format!("tab {}/{}   ", pending.page + 1, pages) } else { String::new() };
         let controls = format!("{more}esc cancel");
-        let title = if width >= 21 + controls.len() { "ctrl+x   Shortcuts" } else { "ctrl+x" };
+        let mut title = pending.leader.to_string();
+        if width >= title.len() + 15 + controls.len() {
+            title.push_str("   Shortcuts");
+        }
         let gap = width.saturating_sub(title.len() + controls.len()).max(1);
         self.heading.set_text(vec![
             title.fg(theme.foreground).bold(),
@@ -124,10 +129,22 @@ impl Guide {
 }
 
 impl Screen {
-    pub(super) fn begin_leader(&mut self, app: &App) {
+    pub(super) fn begin_leader(&mut self, app: &App, leader: Key) {
+        // Contextual menus leave shortcuts to the selection underneath them.
+        let from_commands = self.stack().dialog() == Some(DialogKind::Search)
+            && self.seen(app).opened_by(DialogKind::Search) == Some(Command::Commands);
+        if from_commands {
+            self.put_away(app);
+        }
+        if self.stack().place() == CommandPlace::List {
+            self.navigation.keep_list();
+            if self.list.dismiss_actions() {
+                self.marks.list(app);
+            }
+        }
         // A folder picker or a commit review can change its own hints in the same batch of input.
         self.flush(app);
-        let choices = self.following(app);
+        let choices = self.following(app, from_commands);
         let this = self.this.clone();
         let timer = app.set_timeout(PAUSE, move |cx| {
             if let Some(screen) = this.upgrade() {
@@ -140,13 +157,21 @@ impl Screen {
                 }
             }
         });
-        self.guide.pending =
-            Some(Pending { target: self.search_target(app), choices, timer: Some(timer), focus: None, page: 0 });
+        self.guide.pending = Some(Pending {
+            leader,
+            from_commands,
+            target: self.search_target(app),
+            choices,
+            timer: Some(timer),
+            focus: None,
+            page: 0,
+        });
     }
 
     pub(super) fn refresh_guide(&mut self, app: &App) {
         let current = self.search_target(app);
-        let mut choices = self.following(app);
+        let Some(pending) = &self.guide.pending else { return };
+        let mut choices = self.following(app, pending.from_commands);
         let Some(pending) = &mut self.guide.pending else { return };
         choices.retain(|choice| choice.command.is_none_or(|cmd| pending.target.still_applies(cmd, &current)));
         if choices != pending.choices {
@@ -155,7 +180,7 @@ impl Screen {
         }
     }
 
-    fn following(&self, app: &App) -> Vec<Choice> {
+    fn following(&self, app: &App, from_commands: bool) -> Vec<Choice> {
         let mut choices = Vec::new();
         let bindings = self.keys.borrow();
         let seen = self.seen(app);
@@ -163,8 +188,12 @@ impl Screen {
         for (next, binding, command) in bindings.sequences() {
             let works = if self.controls.active() {
                 command == Command::PaneMenu
-                    && self.pressed(&event(binding), |cmd| (cmd == command).then_some(true))
-                        == KeyResolution::Runs(command)
+                    && bindings.pressed(
+                        &keys::Press::of(binding),
+                        self.stack().place(),
+                        |cmd| (cmd == command).then_some(true),
+                        &self.context(),
+                    ) == KeyResolution::Runs(command)
             } else {
                 keys::key_runs(&bindings, binding, command, &seen)
             };
@@ -173,6 +202,7 @@ impl Screen {
             }
             let title = match command {
                 _ if closes == Some(command) || self.controls.active() => "Close",
+                Command::Commands if from_commands => "Close commands",
                 Command::Palette => "Search",
                 Command::NewWithoutProject => "New without project",
                 Command::Steps => "Messages and steps",
@@ -182,16 +212,16 @@ impl Screen {
         }
         if !self.controls.active() {
             for hint in self.keys_here().own {
-                if let Some(binding) = hint.pressed()
-                    && let Some(next) = binding.following()
+                if let Some((binding, next)) = hint.local_sequence
                     && !choices.iter().any(|choice| choice.next == next)
                 {
                     choices.push(Choice { next, binding, command: None, title: capitalized(hint.does) });
                 }
             }
-            if self.stack().in_terminal() {
-                let key = Key::parse("ctrl+x").unwrap();
-                choices.push(Choice { next: key, binding: key, command: None, title: "Send Ctrl+X to shell".into() });
+            if self.stack().in_terminal()
+                && let Some(key) = bindings.leader()
+            {
+                choices.push(Choice { next: key, binding: key, command: None, title: format!("Send {key} to shell") });
             }
         }
         choices.sort_by_key(|choice| {
@@ -226,16 +256,26 @@ impl Screen {
             {
                 return None;
             }
-            Some((choice.binding, choice.command))
+            Some((choice.binding, choice.command, pending.from_commands))
         });
         self.guide.dismiss(app);
-        let Some((binding, command)) = choice else { return true };
-        if self.following(app).iter().any(|now| now.binding == binding && now.command == command) {
-            if key.matches("ctrl+x") {
-                // Leave the real second Ctrl+X for the terminal widget.
-                return self.route_key(app, key);
+        let Some((binding, command, from_commands)) = choice else { return true };
+        if self.following(app, from_commands).iter().any(|now| now.binding == binding && now.command == command) {
+            match command {
+                None if Some(binding) == self.keys.borrow().leader() => return self.route_key(app, key),
+                None => {
+                    self.route_key(app, &event(binding));
+                }
+                Some(_) if self.controls.active() => self.control_key(app, &event(Key::parse("esc").unwrap())),
+                Some(command)
+                    if let Some(kind) = self.stack().dialog()
+                        && self.seen(app).opened_by(kind) == Some(command) =>
+                {
+                    self.drive(app, kind, |dialogs, around| dialogs.get_mut(kind).key(app, key, true, around));
+                }
+                Some(Command::Commands) if from_commands => {}
+                Some(command) => self.run(app, command),
             }
-            self.route_key(app, &event(binding));
         }
         true
     }

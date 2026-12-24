@@ -2,13 +2,12 @@
 //! terminal, and its focus reports, go as replies, which reach the programs only from the client whose room the
 //! terminal takes.
 
-use crate::click::Clicks;
+use crate::click::{Click, Clicks};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::feature::{Answer, Confirmation, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::key_named;
 use crate::keys_line::{self, Line, NamedKeys};
 use lithium_client::beside;
 use lithium_client::commands::terminal::TerminalAt;
@@ -294,9 +293,9 @@ impl TerminalPage {
         let name = self.name();
         let named = |plain| {
             let parts = terminal_pane::bar_parts(&word, session, down.is_some(), asking, keys, plain);
-            parts.into_iter().map(|part| (part.said(), part.key.map(|(key, _)| key))).collect::<Vec<_>>()
+            parts.into_iter().map(|part| (part.said(), part.key)).collect::<Vec<_>>()
         };
-        let said = |parts: &[(String, Option<String>)]| {
+        let said = |parts: &[(String, Option<(String, Command)>)]| {
             parts.iter().map(|(part, _)| part.as_str()).collect::<Vec<_>>().join(" · ")
         };
         let width = usize::from(self.room.width());
@@ -311,13 +310,14 @@ impl TerminalPage {
         let said = said(&parts);
         let (mut keys, mut at) = (Vec::new(), 0);
         for (part, key) in &parts {
-            keys.extend(key.as_ref().filter(|key| part.starts_with(key.as_str())).map(|key| at..at + key.len()));
+            keys.extend(key.as_ref().map(|(key, _)| at..at + key.len()));
             at += part.len() + " · ".len();
         }
         // The bar's margins.
         let status = cut_end(app, &said, width.saturating_sub(2));
         let wide = columns(app, &status);
-        let pressed = parts.iter().map(|(part, key)| (part.as_str(), key.as_deref().and_then(key_named)));
+        let pressed =
+            parts.iter().map(|(part, key)| (part.as_str(), key.as_ref().map(|(_, command)| Click::Command(*command))));
         self.named.show(vec![Line::of(app, 0, pressed, wide)]);
         // Keys are not lit on the warning's fill, where only one color reads.
         let (quiet, lit) = match asking {
@@ -601,7 +601,8 @@ mod tests {
         for key in ["enter", "ctrl+c", "esc", "alt+l", "alt+c", "tab"] {
             app.press(key);
         }
-        app.feed(b"\x10\x0e\x0c\x14\x18\x18");
+        app.feed(b"\x10\x0e\x0c\x14");
+        app.feed(&[crate::testing::LEADER; 2]);
         output(&app, b"\x1b[6n");
         // Twice: the reply is handed on as the output is taken, and reaches the screen a step after.
         settled(&app);
@@ -620,7 +621,7 @@ mod tests {
             b"\x0e",
             b"\x0c",
             b"\x14",
-            b"\x18",
+            &[crate::testing::LEADER],
         ]
         .into_iter()
         .map(|bytes| (bytes.to_vec(), false))

@@ -286,6 +286,12 @@ impl Settings {
         }
     }
 
+    pub fn open_defaults(&mut self, project: ProjectAt, from_list: bool) {
+        self.open(Section::Projects, from_list);
+        self.enter(Section::Projects);
+        self.choose(Act::Project(project));
+    }
+
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
         self.refreshed.clear();
@@ -946,9 +952,7 @@ impl Feature for Settings {
         let listed = cx.model().listed();
         match (command, listed) {
             (Command::Defaults, Some(Listed::Projects(Some(project)))) => {
-                self.open(Section::Projects, true);
-                self.enter(Section::Projects);
-                self.choose(Act::Project(project));
+                self.open_defaults(project, true);
                 cx.cover(DialogKind::Settings);
                 cx.queue(Ask::ChooseDefaults(project));
             }

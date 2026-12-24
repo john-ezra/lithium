@@ -190,7 +190,7 @@ Doctor suggests a repair for each problem. It leaves files and services alone, r
 
 ### Upgrading
 
-Open **Settings > Updates** (`Ctrl+X Shift+U`) to check package versions and switch channels between Stable and Dev for one machine or the whole group. You can also turn on **Check group on startup** for this machine, which starts off by default, and update one or all ready machines. From the terminal, run:
+Open **Settings > Updates** (`Ctrl+Alt+U`) to check package versions and switch channels between Stable and Dev for one machine or the whole group. You can also turn on **Check group on startup** for this machine, which starts off by default, and update one or all ready machines. From the terminal, run:
 
 ```sh
 lithium update [--yes]
@@ -299,7 +299,7 @@ Environment variables:
 
 A daemon run as a login service reads `LITHIUM_*` from the service definition, not your shell.
 
-In either app, open Settings with `Ctrl+X ,` or `Alt+,` and type to search sections and settings.
+Open Settings with `Leader Shift+S` in the terminal or `Alt+,` in the desktop app and type to search sections and settings.
 
 ![The Interface section shows the current value of each preference and whether it comes from the group, a preset or a machine override](SETTINGS.svg)
 
@@ -338,7 +338,7 @@ lithium preferences reset <key>
 - **Private file sharing.** Under **Settings > Projects**, select a project and open **Environment** to sync untracked, Git-ignored regular files up to 1 MiB between participating checkouts over encrypted links. Lithium copies selected files into new worktrees before running setup.
 - **Project secrets.** When you enter a secret in the masked dialog, Lithium writes it to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without putting it in chat history or logs. Any command or agent with file access can still read that file.
 - **Scheduled tasks.** Minimum interval under **Settings > Scheduled tasks** is 1 minute, or `60000` ms.
-- **Linear.** Connect once for the group with a personal API key under **Settings > Linear**, then open Issues with `Ctrl+X i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
+- **Linear.** Connect once for the group with a personal API key under **Settings > Linear**, then open Issues with `Leader i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
 
 ### Agent configuration
 
@@ -358,7 +358,7 @@ The daemon honors absolute `CODEX_HOME` and `CLAUDE_CONFIG_DIR` overrides. When 
 
 ### Tokens and cost
 
-Press `Ctrl+X u`, type `/usage`, or click **Usage** to view live provider limits (**Limits**) and group totals (**Cost**, **Tokens**) over 24 hours, 7 days, 30 days, or 90 days.
+Press `Leader u`, type `/usage`, or click **Usage** to view live provider limits (**Limits**) and group totals (**Cost**, **Tokens**) over 24 hours, 7 days, 30 days, or 90 days.
 
 ![The Cost view of /usage over 30 days, with made-up figures](USAGE.svg)
 
@@ -367,9 +367,13 @@ Press `Ctrl+X u`, type `/usage`, or click **Usage** to view live provider limits
 
 ## Keys
 
-The terminal interface uses `Ctrl+X` leader sequences so shortcuts work on every platform without changing macOS Option key behavior. Press `Ctrl+X`, release both keys, then press the second key, or pause to view the on-screen guide. Terminals that send `Alt` also accept the `Alt` forms. Inside an embedded terminal, the shell keeps `Ctrl+P`, `Ctrl+L`, `Ctrl+N`, `Ctrl+T`, and `Ctrl+C`. Press `Ctrl+X t` to return to the conversation, or press `Ctrl+X` twice to send `Ctrl+X` to the shell.
+The terminal leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release the leader, then press the next key. It works immediately. Pause to see the available shortcuts, use `Tab` to page through them, or press `Esc` to cancel. An embedded shell keeps `Ctrl+P`, `Ctrl+L`, `Ctrl+N`, `Ctrl+T` and `Ctrl+C`. Press `Leader t` to return to the conversation or the leader twice to send it to the shell.
 
-Press `Ctrl+P` in the terminal or `Alt+K` in the desktop app to search commands, projects, threads, and messages, prefixing with `>` to filter commands. Press `F1` or `Ctrl+X /` for the live key guide. Insert a newline in the message box with `Shift+Enter`, or `Ctrl+J` in the terminal. While editing a waiting message or answering an agent question, `Ctrl+G` in the terminal or `Ctrl+X` in the desktop app discards the edit or stops the turn.
+`Ctrl+P` in the terminal or `Alt+K` in the desktop app searches commands, projects, threads and messages. Prefix a query with `>` to search commands. In the terminal, `Leader k` opens that mode directly, with actions for the selected thread, project or pane first. `Leader p` chooses a project. It moves an unstarted draft with its contents or resumes the last thread you visited in the project. Use `Leader n` to start a new thread.
+
+Thread and project shortcuts act on the open conversation or its project. While the projects list has focus, they act on the highlighted row. A command that needs a thread is unavailable on a project row. Press `F1` or `Leader /` for the key guide.
+
+Insert a newline in the message box with `Shift+Enter`, or `Ctrl+J` in the terminal. While editing a waiting message or answering an agent question, `Ctrl+G` in the terminal or `Ctrl+X` in the desktop app discards the edit or stops the turn.
 
 Message box prefixes:
 
@@ -387,101 +391,105 @@ Message box prefixes:
 
 In a side chat, commands about a conversation act on the side chat, such as choosing its model, renaming it, or editing from one of its messages. Changes, the pull request, terminals, Git actions, and issues stay with the main thread.
 
-The table below lists every command name for `keybindings.json` and its default shortcuts. The desktop app uses every non-leader binding shown below, without `Ctrl+X` sequences. It replaces `Ctrl+C` with `Ctrl+Q` to quit, drops the `Ctrl+P`/`Ctrl+L`/`Ctrl+N`/`Ctrl+T` aliases in favor of `Alt+K`/`Alt+L`/`Alt+N`/`Alt+T`, and keeps `Ctrl+C` and `Ctrl+V` for copy and paste, including clipboard images in the message box.
+The table gives terminal defaults. The Where column describes the target. A leader shortcut can reach it from an embedded terminal even when the direct shortcut belongs to the shell. The desktop app uses the direct shortcuts, with the differences indicated below. It uses `Ctrl+Q` to quit and reserves `Ctrl+C` and `Ctrl+V` for copy and paste. Use `Alt+K`, `Alt+L`, `Alt+N` and `Alt+T` there in place of `Ctrl+P`, `Ctrl+L`, `Ctrl+N` and `Ctrl+T`.
 
 | Command | Name | Default shortcuts | Where |
 | --- | --- | --- | --- |
-| Show the palette | `commandPalette.toggle` | `Ctrl+P`, `Ctrl+X k`, `Alt+K` | Anywhere but the terminal |
+| Show shortcuts | `terminal.leader` | `Ctrl+Space` or `Ctrl+X` on macOS | Terminal interface |
+| Search commands | `commandPalette.commands` | `Leader k` | Terminal interface |
+| Universal search | `commandPalette.toggle` | `Ctrl+P`, `Alt+K` | Outside an embedded terminal |
 | Quit Lithium | `app.quit` | `Ctrl+C`; `Ctrl+Q` in desktop | Outside a live terminal |
-| Show projects | `sidebar.toggle` | `Ctrl+L`, `Ctrl+X l`, `Alt+L` | Page, list, panes except terminals |
+| Show projects | `sidebar.toggle` | `Ctrl+L`, `Leader l`, `Alt+L` | Page, list, panes except terminals |
 | Review approval or question | `thread.review` | `Tab` | Message box or side chat with a waiting request |
-| Stop thread | `thread.stop` | `Ctrl+X Shift+X`, `Ctrl+Alt+X` | Page or running side chat |
-| Queue message | `composer.sendAlternate` | `Ctrl+X d`, `Alt+Enter` | Page and side chats |
-| Start in background | `composer.sendBackground` | `Ctrl+X d`, `Ctrl+X b`, `Alt+Enter`, `Ctrl+Alt+Enter` | New thread page |
-| Send and start new thread | `composer.sendAndNewThread` | `Ctrl+X b`, `Ctrl+Alt+Enter` | Thread page and side chats |
-| Send waiting message now | `thread.steerQueuedMessage` | `Ctrl+X !`, `Alt+Shift+Enter` | Page and side chats |
-| Edit waiting message | `thread.editQueuedMessage` | `Ctrl+X q`, `Alt+Q` | Page, side chat, and list |
-| Show changes | `diff.toggle` | `Ctrl+X c`, `Alt+C` | Page, list, panes except terminals |
-| Show pull request | `pullRequest.toggle` | `Ctrl+X p`, `Alt+P` | Page, list, panes except terminals |
-| Edit from here | `thread.rewind` | `Ctrl+X e`, `Alt+E` | Page, side chat, and list |
-| Fork from a reply | `thread.fork` | `Ctrl+X Shift+E`, `Ctrl+Alt+E` | Page, side chat, and list |
-| Show usage and limits | `usage.show` | `Ctrl+X u`, `Alt+U` | Page, list, panes except terminals |
-| Rename this thread | `thread.renameCurrent` | None | Thread page and side chats |
+| Stop thread | `thread.stop` | `Leader Shift+X`, `Ctrl+Alt+X` | Page or running side chat |
+| Queue message for the next turn | `composer.sendAlternate` | `Leader d`, `Alt+Enter` | Page and side chats |
+| Start in background | `composer.sendBackground` | `Leader Shift+B`, `Alt+Enter`, `Ctrl+Alt+Enter` | New thread page |
+| Send and start new thread | `composer.sendAndNewThread` | `Leader Shift+B`, `Ctrl+Alt+Enter` | Thread page and side chats |
+| Send waiting message now | `thread.steerQueuedMessage` | `Leader !`, `Alt+Shift+Enter` | Page and side chats |
+| Edit waiting message | `thread.editQueuedMessage` | `Leader q`, `Alt+Q` | Page, side chat, and list |
+| Show changes | `diff.toggle` | `Leader c`, `Alt+C` | Page, list, panes except terminals |
+| Show pull request | `pullRequest.toggle` | `Leader r`, `Alt+P` | Thread with a pull request |
+| Edit from here | `thread.rewind` | `Leader e`, `Alt+E` | Page, side chat, and list |
+| Fork from a reply | `thread.fork` | `Leader f`, `Ctrl+Alt+E` | Page, side chat, and list |
+| Show usage and limits | `usage.show` | `Leader u`, `Alt+U` | Page, list, panes except terminals |
+| Rename this thread | `thread.renameCurrent` | `Leader Shift+R` | Thread page and side chats |
 | Manage agent goal | `thread.goal` | None | Page and side chats |
 | Ask agent to compact context | `thread.compact` | None | Idle started thread |
 | Ask agent for a handoff | `thread.handoff` | None | Idle conversation |
-| Start a side chat | `thread.sideChat` | `Ctrl+X Shift+A`, `Ctrl+Alt+A` | Thread page |
-| Add side chat to the thread's message | `sideChat.addToChat` | `Ctrl+X Shift+A`, `Ctrl+Alt+A` | Side chat pane |
-| Delete side chat | `sideChat.delete` | `Ctrl+X Shift+D`, `Ctrl+Alt+D` | Side chat pane |
-| Show agents | `thread.agents` | `Ctrl+X a`, `Alt+A` | Page, list, panes except terminals |
+| Start a side chat | `thread.sideChat` | `Leader Shift+A`, `Ctrl+Alt+A` | Thread page |
+| Add side chat to the thread's message | `sideChat.addToChat` | `Leader Shift+A`, `Ctrl+Alt+A` | Side chat pane |
+| Delete side chat | `sideChat.delete` | `Leader Shift+D`, `Ctrl+Alt+D` | Side chat pane |
+| Show agents | `thread.agents` | `Leader a`, `Alt+A` | Page, list, panes except terminals |
 | Show previous agents | `thread.previousAgents` | None | Thread page and list |
-| Choose model | `modelPicker.toggle` | `Ctrl+X m`, `Alt+M` | Page, side chat, and list |
+| Choose model | `modelPicker.toggle` | `Leader m`, `Alt+M` | Page, side chat, and list |
 | Choose reasoning effort | `composer.effort` | None | Page, side chat, and list |
-| Choose permissions | `composer.mode` | `Ctrl+X y`, `Alt+Y` | Page, side chat, and list |
-| Choose project | `composer.project` | `Ctrl+X Shift+K`, `Ctrl+Alt+K` | New thread page and list |
-| Choose machine | `composer.host` | `Ctrl+X h`, `Alt+H` | New thread page and list |
+| Choose permissions | `composer.mode` | `Leader y`, `Alt+Y` | Page, side chat, and list |
+| Choose project | `composer.project` | `Leader p`, `Ctrl+Alt+K` | Conversation or new thread |
+| Choose machine | `composer.host` | `Leader h`, `Alt+H` | New thread page and list |
 | Switch to next machine | `composer.cycleHost` | None | New thread page and list |
-| Choose branch | `composer.branch` | `Ctrl+X j`, `Alt+J` | New thread page and list |
-| Start in a new worktree | `composer.workspace` | `Ctrl+X w`, `Alt+W` | New thread page and list |
-| Toggle terminal | `terminal.toggle` | `Ctrl+T` outside terminal, `Ctrl+X t`, `Alt+T` | Page, panes, and list |
-| Pane menu | `pane.menu` | `Ctrl+X r`, `Alt+R` | Thread, panes, and list |
+| Choose branch | `composer.branch` | `Leader b`, `Alt+J` | New thread page and list |
+| Start in a new worktree | `composer.workspace` | `Leader w`, `Alt+W` | New thread page and list |
+| Toggle terminal | `terminal.toggle` | `Ctrl+T` outside terminal, `Leader t`, `Alt+T` | Page, panes, and list |
+| Pane menu | `pane.menu` | `Leader Space`, `Alt+R` | Thread, panes, and list |
 | Search pane contents | `pane.choose` | `/` | Empty pane |
 | Split left or above | `pane.splitLeft`, `pane.splitUp` | None | Thread, panes, and list |
-| Split right | `pane.splitRight` | `Ctrl+X \`, `Alt+\` | Page, panes, and list |
-| Split below | `pane.splitDown` | `Ctrl+X \|`, `Ctrl+Alt+\` | Page, panes, and list |
-| Close pane | `rightPanel.close` | `Ctrl+X x`, `Alt+X` | Non-terminal panes |
-| New terminal | `terminal.new` | `Ctrl+X n`, `Alt+N` | Terminal |
-| Close terminal | `terminal.close` | `Ctrl+X x`, `Alt+X` | Terminal |
+| Split right | `pane.splitRight` | `Leader \`, `Alt+\` | Page, panes, and list |
+| Split below | `pane.splitDown` | `Leader \|`, `Ctrl+Alt+\` | Page, panes, and list |
+| Close pane | `rightPanel.close` | `Leader x`, `Alt+X` | Non-terminal panes |
+| New terminal | `terminal.new` | `Leader Shift+T` (desktop terminal uses `Alt+N`) | Open thread |
+| Close terminal | `terminal.close` | `Leader x`, `Alt+X` | Terminal |
 | Scroll terminal a page | `terminal.scrollPageUp`, `terminal.scrollPageDown` | `Shift+PageUp`, `Shift+PageDown` | Terminal with history |
 | Scroll terminal to start or end | `terminal.scrollToTop`, `terminal.scrollToBottom` | `Ctrl+Shift+Home`, `Ctrl+Shift+End` | Terminal with history |
-| Zoom pane | `rightPanel.toggleMaximized` | `Ctrl+X z`, `Alt+Z` | Page, panes, and list |
-| Move pane edge | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | `Ctrl+X Shift+Arrow`, `Ctrl+Alt+Arrow` | Page, panes, and list |
-| Focus pane or column | `workspace.focusLeft`, `workspace.focusRight`, `workspace.focusUp`, `workspace.focusDown` | `Ctrl+X Arrow`, `Alt+Arrow` | Page, panes, list, and details |
-| Focus next pane | `workspace.focusNext` | `Ctrl+X o`, `Alt+O` | Page, panes, and list |
-| Focus previous pane | `workspace.focusPrevious` | `Ctrl+X Shift+O`, `Ctrl+Alt+O` | Page, panes, and list |
-| Choose messages, steps, and images | `thread.calls` | `Ctrl+X v`, `Alt+V` | Page, agent or side chat pane, list |
-| Choose links | `thread.links` | `Ctrl+X Shift+F`, `Ctrl+Alt+F` | Page, agent or side chat pane, list |
+| Zoom pane | `rightPanel.toggleMaximized` | `Leader z`, `Alt+Z` | Page, panes, and list |
+| Move pane edge | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | `Leader Shift+Arrow`, `Ctrl+Alt+Arrow` | Page, panes, and list |
+| Focus pane or column | `workspace.focusLeft`, `workspace.focusRight`, `workspace.focusUp`, `workspace.focusDown` | `Leader Arrow`, `Alt+Arrow` | Page, panes, list, and details |
+| Focus next pane | `workspace.focusNext` | `Leader o`, `Alt+O` | Page, panes, and list |
+| Focus previous pane | `workspace.focusPrevious` | `Leader Shift+O`, `Ctrl+Alt+O` | Page, panes, and list |
+| Choose messages, steps, and images | `thread.calls` | `Leader v`, `Alt+V` | Page, agent or side chat pane, list |
+| Choose links | `thread.links` | `Leader Shift+F`, `Ctrl+Alt+F` | Page, agent or side chat pane, list |
 | Copy thread reference or PR link | `thread.copyReference` | None | Page, agent or side chat pane, list |
-| Mark thread read or unread | `thread.toggleRead` | None | Page, agent or side chat pane, list |
+| Mark thread read or unread | `thread.toggleRead` | `Leader Shift+U` | Conversation |
 | Previous or next turn | `thread.previousTurn`, `thread.nextTurn` | None | Page, agent or side chat pane, list |
-| Git actions | `git.actions` | `Ctrl+X g`, `Alt+G` | Thread page, side chat, and list |
-| Open issues | `issues.open` | `Ctrl+X i`, `Alt+I` | Page, side chat, and list |
+| Git actions | `git.actions` | `Leader g`, `Alt+G` | Thread page, side chat, and list |
+| Open issues | `issues.open` | `Leader i`, `Alt+I` | Page, side chat, and list |
 | Attach image from clipboard | `composer.pasteImage` | `Ctrl+V`, `Ctrl+Shift+V` in TUI; `Ctrl+V` pastes in desktop | Page and side chats |
-| Preview or remove an attached image | `composer.openImage` | `Ctrl+X Shift+V`, `Ctrl+Alt+V` | Page and side chats |
+| Preview or remove an attached image | `composer.openImage` | `Leader Shift+V`, `Ctrl+Alt+V` | Page and side chats |
 | Find in current thread or file | `chat.find` | `Ctrl+F` | Page, agent or side chat pane, file viewer, list |
-| Settle or un-settle thread | `thread.settleCurrent` | `Ctrl+X s`, `Alt+S` | Page and side chats |
-| Previous or next thread | `navigation.previousThread`, `navigation.nextThread` | `Ctrl+X [`, `Ctrl+X ]`, `Alt+PageUp`, `Alt+PageDown` | Page, panes, and list |
-| Previous or next project | `navigation.previousProject`, `navigation.nextProject` | `Ctrl+X {`, `Ctrl+X }`, `Ctrl+Alt+PageUp`, `Ctrl+Alt+PageDown` | Page, panes, and list |
-| Go back | `navigation.back` | `Ctrl+X -`, `Alt+-` | Page, list, panes except terminals |
-| Go forward | `navigation.forward` | `Ctrl+X =`, `Alt+=` | Page, list, panes except terminals |
-| Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | `Ctrl+X 1` to `Ctrl+X 9`, `Ctrl+1` to `Ctrl+9` | Page, list, panes except terminals |
-| New thread | `chat.new` | `n` | List |
-| New thread | `chat.newLocal` | `Ctrl+N` in message box, `Ctrl+X n`, `Alt+N` | Page, panes except terminals |
-| New thread without a project | `chat.newWithoutProject` | `Ctrl+X Shift+N`, `Ctrl+Alt+N` | Anywhere but the terminal |
-| Thread actions | `thread.actions` | `.` | List |
-| Thread actions | `thread.actionsCurrent` | `Ctrl+X .`, `Alt+.` | Thread page |
-| Delete thread, draft, or project | `thread.delete` | `d` | List |
-| Rename | `thread.rename` | `r` | List |
-| Regenerate title | `thread.regenerateTitle` | `g` | List |
-| Pin or unpin thread | `thread.pin` | `p` | List |
-| Settle or un-settle thread | `thread.settle` | `s` | List |
-| Set new thread defaults | `project.defaults` | `s` | List, on a project |
-| Archive thread | `thread.archive` | `e` | List |
-| Archive settled threads | `thread.archiveSettled` | `Shift+E` | List |
-| Mark unread | `thread.markUnread` | `u` | List |
-| Turn into project | `thread.turnIntoProject` | `m` | List |
-| Unarchive thread | `thread.unarchive` | `u` | Archive |
-| Add project | `project.add` | `a` | List |
-| Add project to another machine | `project.addToMachine` | None | Page |
-| Hide or show projects column | `sidebar.collapse` | `Ctrl+X ;`, `Alt+;` | Page, list, panes except terminals |
-| Hide or show details column | `threadPanel.toggle` | `Ctrl+X '`, `Alt+'` | Page, list, panes except terminals |
-| Open settings | `settings.open` | `Ctrl+X ,`, `Alt+,` | Page, list, panes except terminals |
+| Settle or un-settle thread | `thread.settleCurrent` | `Leader s`, `Alt+S` | Page and side chats |
+| Previous or next thread | `navigation.previousThread`, `navigation.nextThread` | `Leader [`, `Leader ]`, `Alt+PageUp`, `Alt+PageDown` | Page, panes, and list |
+| Previous or next project | `navigation.previousProject`, `navigation.nextProject` | `Leader {`, `Leader }`, `Ctrl+Alt+PageUp`, `Ctrl+Alt+PageDown` | Page, panes, and list |
+| Go back | `navigation.back` | `Leader -`, `Alt+-` | Page, list, panes except terminals |
+| Go forward | `navigation.forward` | `Leader =`, `Alt+=` | Page, list, panes except terminals |
+| Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | `Leader 1` to `Leader 9`, `Ctrl+1` to `Ctrl+9` | Page, list, panes except terminals |
+| New thread | `chat.new` | `Leader n`, `Ctrl+N`, `Alt+N` (desktop `n`) | Highlighted row |
+| New thread | `chat.newLocal` | `Ctrl+N` in message box, `Leader n`, `Alt+N` | Page, panes except terminals |
+| New thread without a project | `chat.newWithoutProject` | `Leader Shift+N`, `Ctrl+Alt+N` | Anywhere but the terminal |
+| Thread actions | `thread.actions` | `Alt+.` (desktop `.`) | Highlighted thread or draft |
+| Thread actions | `thread.actionsCurrent` | `Alt+.` | Conversation |
+| Delete thread, draft, or selected project | `thread.delete` | `Leader Delete` (desktop `d`) | Active thread, draft or highlighted row |
+| Rename thread or project | `thread.rename` | `Leader Shift+R` (desktop `r`) | Highlighted row |
+| Regenerate title | `thread.regenerateTitle` | `Leader Shift+G` (desktop `g`) | Active or highlighted thread |
+| Pin or unpin thread | `thread.pin` | `Leader Shift+P` (desktop `p`) | Active or highlighted thread |
+| Settle or un-settle thread | `thread.settle` | `Leader s`, `Alt+S` (desktop `s`) | Highlighted thread |
+| Rename project | `project.rename` | None | Active or highlighted project in the terminal interface |
+| Remove project | `project.remove` | None | Active or highlighted project in the terminal interface |
+| Set new thread defaults | `project.defaults` | `Leader Shift+M` (desktop `s`) | Active or highlighted project |
+| Archive thread | `thread.archive` | `Leader Shift+E` (desktop `e`) | Active or highlighted thread |
+| Archive settled threads | `thread.archiveSettled` | None (desktop `Shift+E`) | All projects |
+| Mark unread | `thread.markUnread` | `Leader Shift+U` (desktop `u`) | Highlighted thread |
+| Turn into project | `thread.turnIntoProject` | None (desktop `m`) | Active or highlighted thread without a project |
+| Unarchive thread | `thread.unarchive` | `Leader Shift+E` (desktop `u`) | Archive |
+| Add project | `project.add` | `Leader +` (desktop `a`) | Workspace |
+| Add project to another machine | `project.addToMachine` | None | Active or highlighted project |
+| Hide or show projects column | `sidebar.collapse` | `Leader ;`, `Alt+;` | Page, list, panes except terminals |
+| Hide or show details column | `threadPanel.toggle` | `Leader '`, `Alt+'` | Page, list, panes except terminals |
+| Open settings | `settings.open` | `Leader Shift+S`, `Alt+,` | Workspace |
 | Pair a machine | `machines.pair` | None | Page and list |
 | Form a group | `machines.formGroup` | None | Page and list |
 | Join an existing group | `machines.joinGroup` | None | Page and list |
 | Create pairing link | `machines.createPairingLink` | None | Page and list |
-| Check for updates | `settings.updates` | `Ctrl+X Shift+U`, `Ctrl+Alt+U` | Page, list, panes except terminals |
-| Show keys | `keybindings.toggle` | `Ctrl+X /`, `Alt+/`, `F1` | Anywhere but the terminal |
+| Check for updates | `settings.updates` | `Ctrl+Alt+U` | Workspace |
+| Show keys | `keybindings.toggle` | `Leader /`, `Alt+/`, `F1` | Workspace |
 
 ### Custom keybindings
 
@@ -489,12 +497,15 @@ Put a JSON array in `userdata/keybindings.json`. Lithium reloads changes within 
 
 ```json
 [
-  { "key": "f2", "command": "sidebar.toggle" },
+  { "key": "ctrl+x", "command": "terminal.leader" },
+  { "key": "leader j", "command": "composer.project" },
   { "key": "f3", "command": "commandPalette.toggle", "when": "!terminalFocus" }
 ]
 ```
 
-- `key` joins modifiers (`ctrl` or `control`, `alt` or `option`, `shift`, `cmd` or `meta`, and `mod` for `ctrl`) and a character or key name (`enter`, `esc`, `tab`, `space`, `up`, `f5`) with `+`. Custom rules take single chords, and binding `ctrl+x` turns off the `Ctrl+X` leader sequences.
+- `key` joins modifiers (`ctrl` or `control`, `alt` or `option`, `shift`, `cmd` or `meta`, and `mod` for `ctrl`) and a character or key name (`enter`, `esc`, `tab`, `space`, `up`, `f5`) with `+`. Use `leader` followed by a space and the second key for a terminal sequence. Write `leader shift+s` for uppercase S.
+- Set `terminal.leader` to a modified key or function key on the machine running the terminal interface. Omit `when` for the leader. The first rule above changes the prefix for every sequence. The second changes just project selection. Assigning the default prefix to another command disables sequences until you choose a free prefix.
+- In the terminal, the row and page names for new thread, rename, settle, read status and thread actions share bindings. Either name changes both. The desktop app ignores leader rules and keeps its own list keys.
 - `command` names an entry from the table above. Any rule for a command replaces all of its default keys.
 - `when` is optional. Combine `composerFocus`, `editableFocus`, `composerEmpty`, `terminalFocus`, `terminalOpen`, `turnRunning`, `draftThreadRoute`, `true`, and `false` with `!`, `&&`, `||`, and parentheses. Set `"when": "false"` to unbind a command.
 

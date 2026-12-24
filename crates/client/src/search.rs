@@ -31,7 +31,7 @@ const THREAD_LIMIT: usize = 20;
 const SECONDARY_LIMIT: usize = 3;
 
 /// Typed first, it lists the commands alone.
-const ACTIONS_ONLY: char = '>';
+pub const ACTIONS_ONLY: &str = ">";
 
 const SEARCH_ASKS: &str = "Search commands, projects, and threads. Type > for actions.";
 const KEYS_ASK: &str = "Search keys...";
@@ -158,7 +158,7 @@ struct Answer {
 
 #[derive(Clone, Debug)]
 enum Kind {
-    Search { offered: Vec<Offered>, pages: Vec<SettingsPage> },
+    Search { offered: Vec<Offered>, pages: Vec<SettingsPage>, first: Option<Section> },
     Keys { from: KeysOrigin, listed: Vec<KeySection> },
 }
 
@@ -179,7 +179,20 @@ pub struct Palette {
 impl Palette {
     /// Search, listing the commands as offered and the pages of Settings where Settings can open.
     pub fn search(offered: Vec<Offered>, pages: Vec<SettingsPage>, shown: Option<ThreadAt>) -> Self {
-        Self::of(Kind::Search { offered, pages }, shown)
+        Self::of(Kind::Search { offered, pages, first: None }, shown)
+    }
+
+    /// Put the current target's actions first only in the unfiltered command list. Text searches keep their ranking.
+    pub fn prioritize(&mut self, title: &'static str, commands: impl IntoIterator<Item = Command>) {
+        let Kind::Search { offered, first, .. } = &mut self.kind else { return };
+        let rows = commands
+            .into_iter()
+            .filter_map(|command| {
+                let at = offered.iter().position(|row| row.command == command && row.unavailable.is_none())?;
+                Some(Choice::Command(at))
+            })
+            .collect::<Vec<_>>();
+        *first = (!rows.is_empty()).then_some((title, rows));
     }
 
     pub fn keys(from: KeysOrigin, bindings: &Keys) -> Self {
@@ -303,13 +316,13 @@ impl Palette {
 
     /// Each heading with its rows, in the order shown.
     pub fn sections(&self, list: &dyn Listing) -> Vec<Section> {
-        let (offered, pages) = match &self.kind {
+        let (offered, pages, first) = match &self.kind {
             Kind::Keys { listed, .. } => {
                 let matching = keys::matching(listed, &self.typed).into_iter();
                 let rows = |places: Vec<(usize, usize)>| places.into_iter().map(|(s, at)| Choice::Key(s, at)).collect();
                 return matching.map(|(heading, places)| (heading, rows(places))).collect();
             }
-            Kind::Search { offered, pages } => (offered, pages),
+            Kind::Search { offered, pages, first } => (offered, pages, first),
         };
         let machine = list.machine();
         let (actions_only, query) = match self.typed.strip_prefix(ACTIONS_ONLY) {
@@ -325,6 +338,10 @@ impl Palette {
                 .map(|(at, _)| Choice::Command(at))
                 .collect();
             if actions_only {
+                if let Some((title, rows)) = first {
+                    actions.retain(|choice| !rows.contains(choice));
+                    return vec![(title, rows.clone()), ("More actions", actions)];
+                }
                 return vec![("Actions", actions)];
             }
             let listed = list.listed();

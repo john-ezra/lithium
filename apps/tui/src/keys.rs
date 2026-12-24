@@ -33,7 +33,7 @@ pub fn event(key: Key) -> KeyEvent {
 
 /// The event of a press of the key a keybindings file would write as `name`.
 pub fn key_named(name: &str) -> Option<KeyEvent> {
-    Key::from_hint(name).map(event)
+    Key::parse(name).map(event)
 }
 
 /// Every modifier but the lock keys, which change no key's meaning.

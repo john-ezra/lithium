@@ -1,7 +1,7 @@
 //! The keys view: the keys of where it was asked for, then every command's, by where it works, each with what it does,
 //! filtered by what is typed.
 
-use crate::keys::{BoundKey, COMMANDS, CommandEntry, CommandPlace, Hint, Keys};
+use crate::keys::{BoundKey, COMMANDS, CommandEntry, CommandPlace, Hint, Host, Keys};
 
 /// What the keys view writes for a command no key runs.
 pub const UNASSIGNED: &str = "unassigned";
@@ -99,11 +99,28 @@ pub fn listed(from: &KeysOrigin, bindings: &Keys) -> Vec<KeySection> {
         words: Vec::new(),
     });
     let mut sections = vec![(from.heading, own.collect())];
-    let (navigation, other): (Vec<_>, Vec<_>) =
-        COMMANDS.iter().partition(|entry| entry.name.starts_with("navigation."));
+    let (navigation, other): (Vec<_>, Vec<_>) = COMMANDS
+        .iter()
+        .filter(|entry| entry.supported(bindings.host()))
+        .partition(|entry| entry.name.starts_with("navigation."));
     sections.push(("Navigation", navigation.into_iter().flat_map(listed).collect()));
     for (place, heading) in PLACES {
-        let commands = other.iter().copied().filter(|entry| entry.place == place);
+        let heading = match (bindings.host(), place) {
+            (Host::Terminal, CommandPlace::Anywhere) => "General",
+            (Host::Terminal, CommandPlace::PageOrList) => "Workspace",
+            (Host::Terminal, CommandPlace::List) => "Archive",
+            _ => heading,
+        };
+        let commands = other.iter().copied().filter(|entry| {
+            let mut group = entry.place_in(bindings.host());
+            if bindings.host() == Host::Terminal && entry.command.counterpart().is_some() {
+                if group == CommandPlace::List {
+                    return false;
+                }
+                group = CommandPlace::PageOrList;
+            }
+            group == place
+        });
         sections.push((heading, commands.flat_map(listed).collect()));
     }
     sections

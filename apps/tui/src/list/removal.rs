@@ -363,7 +363,7 @@ impl List {
     pub(super) fn cancel_relisted(&mut self) {
         if let Some(confirming) = self.removal.confirming.take() {
             let not = confirming.not_done();
-            self.tell(format!("{not}, as the daemon listed its threads again as it was asked: d asks again."));
+            self.tell(format!("{not}, as the daemon listed its threads again. Please try again."));
         }
     }
 

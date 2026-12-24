@@ -47,7 +47,8 @@ fn expanding_settled_while_a_thread_opens_keeps_the_next_shortcut_in_the_list() 
     app.proxy().send(opened_as(notes(4))).unwrap();
     let opened = settled(&app);
     sent.borrow_mut().clear();
-    app.press("shift+e");
+    app.press("down");
+    shortcut(&app, "shift+e");
 
     let archive = request::Organize { thread: ThreadId(5), change: lithium_protocol::OrganizeAction::Archive };
     assert!(opened.contains("Write notes.txt"), "{opened}");
@@ -106,7 +107,7 @@ fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
 }
 
 #[test]
-fn n_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_goes_back() {
+fn new_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_goes_back() {
     let mut threads = threads();
     threads[2].agent = "claude".to_owned();
     let (app, sent) = listing(80, 24, threads);
@@ -116,7 +117,7 @@ fn n_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_goe
     let back = settled(&app);
     app.press("alt+l");
     // Past the project of the site, above its thread.
-    for key in ["down", "down", "down", "down", "n"] {
+    for key in ["down", "down", "down", "down", "ctrl+n"] {
         app.press(key);
     }
     let new = settled(&app);
@@ -275,4 +276,19 @@ fn a_refused_palette_action_leaves_the_message_and_its_file_for_the_next_send() 
         panic!("{deliveries:?}");
     };
     assert_eq!(attachment.bytes.0, b"Draft notes");
+}
+
+#[test]
+fn a_shortcut_acts_on_the_marked_thread_only_while_the_list_has_focus() {
+    rebind(r#"[{"key":"ctrl+o","command":"terminal.leader"},{"key":"leader i","command":"thread.pin"}]"#);
+    let (app, sent) = listing(100, 30, threads());
+    app.press("ctrl+l");
+    choose(&app, "Deploy the site");
+    app.feed(b"\x0fi");
+    app.press("escape");
+    app.feed(b"\x0fi");
+
+    let pin =
+        |thread| ClientMessage::Organize(request::Organize { thread, change: lithium_protocol::OrganizeAction::Pin });
+    assert_eq!(besides_visits(&sent.borrow()), [pin(ThreadId(3)), pin(THREAD)]);
 }

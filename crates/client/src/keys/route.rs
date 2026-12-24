@@ -218,6 +218,31 @@ pub fn key_runs<P: Copy + PartialEq>(keys: &Keys, key: Key, command: Command, sh
     let stack = shown.stack();
     let press = &Press::of(key);
     let is = |pressed: KeyResolution| pressed == KeyResolution::Runs(command);
+    // A leader explicitly addresses the app. A shell or an editor keeps its direct keys.
+    if key.following().is_some() {
+        let dialog = stack.dialog();
+        let closes = dialog.and_then(|kind| shown.opened_by(kind));
+        let context = shown.context();
+        let available = |cmd: Command| {
+            if closes == Some(cmd) {
+                return Some(true);
+            }
+            let entry = entry_of(cmd);
+            if (dialog.is_some() && !Ahead::Anywhere.holds(entry))
+                || (shown.list_asks() && !runs_over_the_list(entry) && !Ahead::Anywhere.holds(entry))
+                || (cmd.sends() && !context.composer)
+                || stack.companion().and_then(|pane| shown.pane(pane)).is_some_and(|pane| Reaches::of(pane).lacks(cmd))
+            {
+                return None;
+            }
+            Some(if matches!(cmd, Command::Keys | Command::Palette | Command::NewWithoutProject) {
+                shown.available(cmd)
+            } else {
+                works(cmd, shown)
+            })
+        };
+        return is(keys.pressed(press, stack.place(), available, &context));
+    }
     for (layer, ahead) in stack.walk() {
         for ahead in ahead {
             match resolve(keys, press, shown, |entry| ahead.holds(entry)) {

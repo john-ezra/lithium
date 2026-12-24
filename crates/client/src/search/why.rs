@@ -1,6 +1,6 @@
 //! Why a command search lists cannot run from where search was asked for, and what one that can acts on.
 
-use crate::keys::{Command, CommandPlace, Owner, entry_of};
+use crate::keys::{Command, CommandPlace, Host, Owner, entry_of};
 
 /// What is true, where search was asked for, of one command it lists.
 #[derive(Clone, Copy, Debug)]
@@ -26,10 +26,10 @@ pub struct Standing {
 }
 
 /// Why the command cannot run, the first thing in its way first, or `None` where it can.
-pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str> {
+pub fn unavailable(command: Command, standing: &Standing, host: Host) -> Option<&'static str> {
     let entry = entry_of(command);
-    if !entry.offered(standing.place) {
-        return Some(if entry.place == CommandPlace::List {
+    if !entry.offered(host, standing.place) {
+        return Some(if entry.place_in(host) == CommandPlace::List {
             "Open the projects list"
         } else {
             "Focus the conversation"

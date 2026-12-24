@@ -109,6 +109,11 @@ impl ProjectPicker {
     }
 }
 
+fn offered(around: &dyn DialogSurroundings) -> Vec<PickableProject> {
+    let current = around.here().2.or_else(|| around.new_project());
+    around.list().pickable(around.on(), current)
+}
+
 impl Dialog for ProjectPicker {
     fn view(&self) -> &View {
         &self.view
@@ -131,14 +136,17 @@ impl Dialog for ProjectPicker {
     }
 
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let offered = around.list().pickable(around.on(), around.new_project());
-        let Some(chose) = ProjectPicker::key(self, key, &offered, back) else { return DialogOutcome::Passed };
+        let Some(chose) = ProjectPicker::key(self, key, &offered(around), back) else { return DialogOutcome::Passed };
         match chose {
             None => DialogOutcome::Took,
             Some(Chosen::Back) => DialogOutcome::Close,
             Some(Chosen::Project(project)) => {
                 around.close();
-                if let Some(found) = around.model().project(project) {
+                if around.model().shown().is_some() {
+                    if let Some(key) = around.list().key_of(project) {
+                        around.queue(Ask::ResumeProject(key));
+                    }
+                } else if let Some(found) = around.model().project(project) {
                     around.queue(Ask::MoveNew { machine: project.machine, folder: found.folder });
                 }
                 DialogOutcome::Took
@@ -153,14 +161,13 @@ impl Dialog for ProjectPicker {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
-        let offered = around.list().pickable(around.on(), around.new_project());
-        ProjectPicker::draw(self, app, &offered);
+        ProjectPicker::draw(self, app, &offered(around));
     }
 }
 
 impl Feature for ProjectPicker {
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
-        project_picker::available(model.shown().is_some(), model.unsent().starting())
+        !model.unsent().starting()
     }
 
     /// With no project to choose, the headline adds one, as T3 Code's does.

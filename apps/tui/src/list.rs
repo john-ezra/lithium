@@ -374,6 +374,7 @@ impl List {
 
     pub fn hide(&mut self) {
         self.keyboard = false;
+        self.unsay();
         self.first_project = false;
         self.left_list();
         self.removal.hide();
@@ -391,6 +392,15 @@ impl List {
     pub fn shown_again(&mut self) {
         self.covered = false;
         self.removal.shown_again();
+    }
+
+    pub fn dismiss_actions(&mut self) -> bool {
+        if matches!(self.asking, Some(ListPrompt::Actions(_))) {
+            self.asking = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn asks_the_user(&self) -> bool {
@@ -478,6 +488,11 @@ impl List {
         self.said = None;
     }
 
+    /// A passive list draws no status line. Return a command's result to the page that can show it.
+    pub fn page_notice(&mut self) -> Option<String> {
+        if self.keyboard { None } else { self.said.take().map(|line| line.text) }
+    }
+
     /// `elsewhere` is the command of another feature's that the key runs, if one does, which the list gives it to run.
     pub fn key(
         &mut self,
@@ -549,18 +564,25 @@ impl List {
 
     /// Of its own commands that act on the row chosen, whether one would while the list has the keys.
     fn offers(&self, app: &App, command: Command) -> bool {
+        self.offers_at(command, self.chosen(app))
+    }
+
+    pub fn offers_at(&self, command: Command, spot: Option<Spot>) -> bool {
         let list = self.copy.read();
-        let mut chosen = self.chosen_for(app, &list);
+        let mut chosen = self.chosen_for(spot, &list);
         // Ordering every row to count the shelf is left to the one command that needs it.
         chosen.shelf = command == Command::ArchiveSettled && !self.on_shelf().is_empty();
         listing::offers(command, &chosen)
     }
 
     /// The row chosen, as its commands act on it.
-    fn chosen_for<'a>(&self, app: &App, list: &'a ThreadList) -> Chosen<'a> {
-        let thread = self.chosen_thread(app, list);
+    fn chosen_for<'a>(&self, spot: Option<Spot>, list: &'a ThreadList) -> Chosen<'a> {
+        let thread = match spot {
+            Some(Spot::Thread(id)) => list.threads.get(&id).map(|thread| (id, thread)),
+            _ => None,
+        };
         Chosen {
-            spot: self.chosen(app),
+            spot,
             thread: thread.map(|(_, thread)| thread),
             alone: thread.is_some_and(|(at, _)| self.alone(at)),
             archive: self.shows_archive(),
@@ -570,7 +592,11 @@ impl List {
     }
 
     pub fn title(&self, app: &App, command: Command) -> &'static str {
-        listing::title(command, &self.chosen_for(app, &self.copy.read()))
+        self.title_at(command, self.chosen(app))
+    }
+
+    pub fn title_at(&self, command: Command, spot: Option<Spot>) -> &'static str {
+        listing::title(command, &self.chosen_for(spot, &self.copy.read()))
     }
 
     fn inside(&self) -> usize {
@@ -643,7 +669,7 @@ impl List {
     /// The word its keys line names one of its own commands by, where it would act on the row chosen.
     fn word(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         let list = self.copy.read();
-        let mut chosen = self.chosen_for(app, &list);
+        let mut chosen = self.chosen_for(self.chosen(app), &list);
         // Its project's row names its commands whether or not a row fits.
         chosen.spot = self.cursor().filter(|cursor| matches!(cursor, Spot::Project(_))).or(chosen.spot);
         listing::hint(command, &chosen, self.lists_projects(), self.works(app, command, model))
@@ -807,9 +833,47 @@ impl List {
             cx.queue(Ask::Tell(thread, said));
         }
     }
+
+    pub fn run_at(&mut self, app: &App, command: Command, spot: Option<Spot>, cx: &mut dyn Context) {
+        self.said = None;
+        match (command, spot) {
+            (Command::NewWithoutProject, _) => {
+                let Some(machine) = cx.model().starts_alone() else { return };
+                if let Ok(ticket) = cx.daemons().open_scratch_project(machine) {
+                    cx.hear(ticket);
+                    self.awaiting.insert(ticket, Awaiting::NoProject);
+                }
+            }
+            _ if !self.offers_at(command, spot) => {}
+            (Command::NewThread, chosen) => {
+                let (on, avoided) = (cx.model().on(), cx.model().avoided());
+                let Some((machine, folder)) = self.starts_in(chosen, on, &avoided) else { return };
+                cx.queue(Ask::New { machine, folder, text: None });
+            }
+            (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
+            (Command::AddProject, _) if cx.model().controller_setup().is_some() => cx.queue(Ask::Run(Command::Pair)),
+            (Command::AddProject, _) => self.ask_to_add(),
+            (Command::Rename | Command::RenameProject, Some(Spot::Project(key))) => {
+                let list = self.copy.read();
+                let Some(group) = self.group(&list, key) else { return };
+                let (id, project) = group.acts_on(cx.model().on());
+                let title = project.title.clone();
+                self.ask_rename(Target::Project(id), &title);
+            }
+            (Command::ThreadActions, Some(row)) => self.open_menu(app, row),
+            (Command::Delete, Some(Spot::Draft(id))) => self.ask_delete(app, Target::Draft(id), cx),
+            (Command::Delete | Command::RemoveProject, Some(Spot::Project(key))) => {
+                let list = self.copy.read();
+                let Some(group) = self.group(&list, key) else { return };
+                let (id, _) = group.acts_on(cx.model().on());
+                self.ask_delete(app, Target::Project(id), cx);
+            }
+            (command, Some(Spot::Thread(id))) => self.act_on(app, id, command, cx),
+            _ => {}
+        }
+    }
 }
 
-/// Its commands act on the row chosen, so only while it has the keys, but for starting a thread without a project.
 impl Feature for List {
     fn available(&self, app: &App, command: Command, model: &Model) -> bool {
         match command {
@@ -827,41 +891,7 @@ impl Feature for List {
     }
 
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
-        match (command, self.chosen(app)) {
-            (Command::NewWithoutProject, _) => {
-                let Some(machine) = cx.model().starts_alone() else { return };
-                if let Ok(ticket) = cx.daemons().open_scratch_project(machine) {
-                    cx.hear(ticket);
-                    self.awaiting.insert(ticket, Awaiting::NoProject);
-                }
-            }
-            _ if !self.offers(app, command) => {}
-            (Command::NewThread, chosen) => {
-                let (on, avoided) = (cx.model().on(), cx.model().avoided());
-                let Some((machine, folder)) = self.starts_in(chosen, on, &avoided) else { return };
-                cx.queue(Ask::New { machine, folder, text: None });
-            }
-            (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
-            (Command::AddProject, _) if cx.model().controller_setup().is_some() => cx.queue(Ask::Run(Command::Pair)),
-            (Command::AddProject, _) => self.ask_to_add(),
-            (Command::Rename, Some(Spot::Project(key))) => {
-                let list = self.copy.read();
-                let Some(group) = self.group(&list, key) else { return };
-                let (id, project) = group.acts_on(cx.model().on());
-                let title = project.title.clone();
-                self.ask_rename(Target::Project(id), &title);
-            }
-            (Command::ThreadActions, Some(row)) => self.open_menu(app, row),
-            (Command::Delete, Some(Spot::Draft(id))) => self.ask_delete(app, Target::Draft(id), cx),
-            (Command::Delete, Some(Spot::Project(key))) => {
-                let list = self.copy.read();
-                let Some(group) = self.group(&list, key) else { return };
-                let (id, _) = group.acts_on(cx.model().on());
-                self.ask_delete(app, Target::Project(id), cx);
-            }
-            (command, Some(Spot::Thread(id))) => self.act_on(app, id, command, cx),
-            _ => {}
-        }
+        self.run_at(app, command, self.chosen(app), cx);
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {

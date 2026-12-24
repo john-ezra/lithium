@@ -40,6 +40,7 @@ struct Binding {
 #[derive(Clone, Debug)]
 pub struct Keys {
     host: Host,
+    leader: Option<Key>,
     bindings: Vec<Binding>,
     /// With the file's modification time when it was last read.
     file: Option<(PathBuf, Option<SystemTime>)>,
@@ -73,14 +74,17 @@ impl Keys {
     /// [`Keys::read_again`] reads again once it changes. A rule rebinds a command in every kind of app.
     pub fn of(host: Host, state: Option<&Path>) -> Self {
         let file = state.map(|state| (state.join("keybindings.json"), None));
-        let mut keys = Self { host, bindings: defaults(host), file };
+        let mut keys = Self { host, leader: None, bindings: Vec::new(), file };
+        keys.bind(Vec::new());
         keys.read_again();
         keys
     }
 
     /// A terminal's, as a keybindings file holding `text` would set them, read from no file.
     pub fn with_rules(text: &str) -> Self {
-        Self { host: Host::Terminal, bindings: merged(Host::Terminal, rules(text)), file: None }
+        let mut keys = Self { host: Host::Terminal, leader: None, bindings: Vec::new(), file: None };
+        keys.bind(rules(text));
+        keys
     }
 
     /// Whether the file had changed and was read.
@@ -92,8 +96,42 @@ impl Keys {
         }
         *read = changed;
         let text = std::fs::read_to_string(&*file).unwrap_or_default();
-        self.bindings = merged(self.host, rules(&text));
+        self.bind(rules(&text));
         true
+    }
+
+    pub fn host(&self) -> Host {
+        self.host
+    }
+
+    fn bind(&mut self, mut rules: Vec<Binding>) {
+        let host = self.host;
+        rules.retain(|rule| {
+            entry_of(rule.command).supported(host) && (host == Host::Terminal || rule.key.following().is_none())
+        });
+        if host == Host::Terminal {
+            rules = rules
+                .into_iter()
+                .flat_map(|rule| {
+                    let other = rule.command.counterpart().map(|command| Binding { command, ..rule.clone() });
+                    std::iter::once(rule).chain(other)
+                })
+                .collect();
+        }
+        let mut bindings = defaults(host);
+        bindings.retain(|binding| !rules.iter().any(|rule| rule.command == binding.command));
+        bindings.extend(rules);
+        self.leader = leader::resolve(&bindings);
+        bindings.retain(|binding| {
+            if binding.command == Command::Leader {
+                Some(binding.key) == self.leader
+            } else if let Some(next) = binding.key.following() {
+                self.leader.is_some_and(|leader| next != leader)
+            } else {
+                Some(binding.key) != self.leader
+            }
+        });
+        self.bindings = bindings;
     }
 
     /// What the press runs where the keys are, the latest rule first. `works` says whether a command bound to the key
@@ -107,7 +145,10 @@ impl Keys {
     ) -> KeyResolution {
         let mut bound = false;
         for binding in self.bindings.iter().rev() {
-            if !press.is(binding.key) || !entry_of(binding.command).place.holds(place) {
+            if binding.command == Command::Leader
+                || !press.is(binding.key)
+                || !entry_of(binding.command).place_in(self.host).holds(place)
+            {
                 continue;
             }
             if !binding.when.as_ref().is_none_or(|(when, _)| when.holds(context)) {
@@ -135,7 +176,7 @@ impl Keys {
     /// Each key that runs the command and that no later rule, for a command that works now where the two meet, takes
     /// from it, the latest first.
     pub fn bounds(&self, command: Command, works: impl Fn(Command) -> bool) -> Vec<BoundKey> {
-        let place = entry_of(command).place;
+        let place = entry_of(command).place_in(self.host);
         let mut taken: Vec<Key> = Vec::new();
         let mut bounds = Vec::new();
         // Only a binding on one of the command's own keys can take that key from it, so no other is asked whether it
@@ -143,7 +184,7 @@ impl Keys {
         let own: Vec<Key> =
             self.bindings.iter().filter(|binding| binding.command == command).map(|binding| binding.key).collect();
         for binding in self.bindings.iter().rev().filter(|binding| own.contains(&binding.key)) {
-            let other = entry_of(binding.command).place;
+            let other = entry_of(binding.command).place_in(self.host);
             let shares = other.holds(place) || place.holds(other);
             let other_idle = || binding.command != command && !works(binding.command);
             let never = binding.when.as_ref().is_some_and(|(when, _)| when.never());
@@ -169,7 +210,7 @@ impl Keys {
 
     pub fn hint(&self, command: Command, does: &'static str, works: impl Fn(Command) -> bool) -> Option<Hint> {
         let key = self.key_of(command, works)?;
-        Some(Hint { key: key.into(), does, command: Some(command) })
+        Some(Hint::command(command, key, does))
     }
 }
 
@@ -187,18 +228,29 @@ pub struct Hint {
     pub does: &'static str,
     /// `None` for a key of the view's own, which no command in the table runs.
     pub command: Option<Command>,
+    /// For a local action with no command, keep the raw key even when showing its sequence.
+    pub local_sequence: Option<(Key, Key)>,
 }
 
 impl Hint {
     pub const NEWLINE: Self = Self::own("shift+enter", "new line");
 
     pub const fn own(key: &'static str, does: &'static str) -> Self {
-        Self { key: Cow::Borrowed(key), does, command: None }
+        Self { key: Cow::Borrowed(key), does, command: None, local_sequence: None }
+    }
+
+    pub fn command(command: Command, key: String, does: &'static str) -> Self {
+        Self { key: key.into(), does, command: Some(command), local_sequence: None }
+    }
+
+    pub fn local(key: &'static str, next: &'static str, does: &'static str) -> Self {
+        let pair = (Key::parse(key).expect("a local shortcut"), Key::parse(next).expect("a second key"));
+        Self { local_sequence: Some(pair), ..Self::own(key, does) }
     }
 
     /// The key a click on the hint presses.
     pub fn pressed(&self) -> Option<Key> {
-        Key::from_hint(&self.key)
+        self.local_sequence.map(|(key, _)| key).or_else(|| Key::parse(&self.key))
     }
 }
 
@@ -217,7 +269,7 @@ pub enum KeyResolution {
 }
 
 fn defaults(host: Host) -> Vec<Binding> {
-    let bindings = COMMANDS.iter().flat_map(|entry| {
+    let bindings = COMMANDS.iter().filter(|entry| entry.supported(host)).flat_map(|entry| {
         entry.keys_in(host).iter().map(|key| Binding {
             key: Key::parse(key).expect("the table's keys are keys"),
             command: entry.command,
@@ -230,15 +282,6 @@ fn defaults(host: Host) -> Vec<Binding> {
         })
     });
     bindings.collect()
-}
-
-fn merged(host: Host, rules: Vec<Binding>) -> Vec<Binding> {
-    let ruled = |command: Command| rules.iter().any(|rule| rule.command == command);
-    let mut bindings: Vec<Binding> = defaults(host).into_iter().filter(|binding| !ruled(binding.command)).collect();
-    bindings.extend(rules);
-    let extra = bindings.len().saturating_sub(MOST_RULES);
-    bindings.drain(..extra);
-    bindings
 }
 
 fn rules(text: &str) -> Vec<Binding> {
@@ -255,7 +298,15 @@ fn rules(text: &str) -> Vec<Binding> {
             Some(when) if when.is_empty() || when.chars().count() > WHEN_MOST => return None,
             Some(when) => Some((When::parse(when)?, when.to_owned())),
         };
-        Some(Binding { key: Key::parse(key)?, command, when })
+        let key = Key::parse(key)?;
+        if command == Command::Leader && (when.is_some() || !leader::valid(key)) {
+            return None;
+        }
+        if key.following().is_some_and(|next| matches!(next.code(), KeyCode::Escape | KeyCode::Tab | KeyCode::Other(_)))
+        {
+            return None;
+        }
+        Some(Binding { key, command, when })
     });
     let mut read: Vec<Binding> = read.collect();
     let extra = read.len().saturating_sub(MOST_RULES);

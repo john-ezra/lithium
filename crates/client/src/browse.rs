@@ -189,7 +189,7 @@ impl<T: Copy + PartialEq> Browser<T> {
             (false, _) => vec![Hint::own("enter", adds)],
             (true, false) => vec![Hint::own("enter", adds), Hint::own("tab", "complete"), Hint::own("↑↓", "choose")],
             (true, true) => {
-                vec![Hint::own("enter", "select"), Hint::own("alt+enter", adds), Hint::own("↑↓", "choose")]
+                vec![Hint::own("enter", "select"), Hint::local("alt+enter", "d", adds), Hint::own("↑↓", "choose")]
             }
         };
         keys.into_iter().chain([Hint::own("esc", "cancel")]).collect()

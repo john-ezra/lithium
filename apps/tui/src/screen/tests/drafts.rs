@@ -140,7 +140,7 @@ fn returning_to_a_draft_after_visiting_another_machine_keeps_its_input_and_desti
     settled(&app);
     app.press("alt+l");
     choose(&app, "Remote notes");
-    app.press("n");
+    app.press("ctrl+n");
     app.type_text("An idea for later");
     app.press("alt+l");
     choose(&app, "Local notes");
