@@ -8,9 +8,9 @@ use lithium_protocol::machines::{
     HubAction, MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, PAIRING_LINKS, ReleaseAction,
 };
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, PROTOCOL_VERSION, Project, ProjectId,
-    Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace,
-    WorkspaceUpdate, decode, encode, request,
+    Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello, PROTOCOL_VERSION,
+    PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId, StreamNumbers, Streamed, Thread,
+    ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -706,6 +706,9 @@ impl Link {
     /// reply is held for the app.
     pub async fn call<C: Call>(&mut self, asked: C) -> io::Result<C::Reply> {
         let asked = asking(asked);
+        if let Some(reply) = unsupported(&self.threads, &asked) {
+            return reply.read().map_err(|failed| refusal(&failed.message));
+        }
         self.writer.write_all(&encode(&asked)).await?;
         loop {
             match self.read().await? {
@@ -738,9 +741,15 @@ impl Link {
 
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
     async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientLine>, told: &Told) -> Option<String> {
-        let Self { mut lines, received, mut writer, numbering, .. } = self;
+        let Self { mut lines, received, mut writer, numbering, threads, .. } = self;
         let transmit = async {
             while let Some(line) = queue.recv().await {
+                if let Some(reply) = unsupported(&threads, &line) {
+                    if !told.tell(Heard::Said(Box::new(DaemonLine::Reply(reply)))).await {
+                        break;
+                    }
+                    continue;
+                }
                 if let Err(error) = writer.write_all(&encode(&line)).await {
                     return format!("the connection to the daemon failed: {error}");
                 }
@@ -752,6 +761,17 @@ impl Link {
             reason = receive(&mut lines, received, numbering, told) => reason,
             reason = transmit => Some(reason),
         }
+    }
+}
+
+/// An unknown request would close an older daemon's connection, including its running conversations.
+fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
+    match &line.message {
+        ClientMessage::ProviderSignIn(ask) if !hello.capabilities.iter().any(|name| name == PROVIDER_SIGN_IN) => {
+            let reason = Failure::refused("Update this machine's daemon to check accounts.");
+            Some(ask.replier(line.id).reply(Err(reason)))
+        }
+        _ => None,
     }
 }
 

@@ -1,6 +1,21 @@
 use crate::Limits;
 use serde::{Deserialize, Serialize};
 
+/// Returned only to the interface that asked. A launch preset and the workspace listing never hold a login.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignIn {
+    Email(String),
+    SignedIn,
+    SignedOut,
+    ApiKey,
+    AmazonBedrock,
+    GoogleCloud,
+    CloudProvider,
+    NotRequired,
+    Unavailable,
+}
+
 /// A thread names its account by `id` as its agent; a provider's first account has the provider's name, `claude`,
 /// `codex`, or `antigravity`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

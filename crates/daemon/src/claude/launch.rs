@@ -116,7 +116,7 @@ pub(super) fn configure(
     if let Some(fast) = on.fast {
         settings["fastMode"] = json!(fast);
     }
-    if matches!(purpose, Purpose::Limits) {
+    if matches!(purpose, Purpose::Account) {
         command.args(["--no-session-persistence", "--strict-mcp-config"]).env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
         settings["disableAllHooks"] = json!(true);
     }

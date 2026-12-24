@@ -337,8 +337,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
             let writer = Some(claude_writer(&claude_git, launching.clone()));
             let claude = claude.on(launching);
             let (lister, commander, asker) = (claude.lister(), claude.commander(), Some(claude.asker()));
+            let sign_in = Some(claude.sign_in());
             let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
-            ProviderParts { constructor, lister, commander, asker, changed: None, live: false, writer }
+            ProviderParts { constructor, lister, commander, asker, sign_in, changed: None, live: false, writer }
         }),
     };
     let codex = Provider {
@@ -351,9 +352,10 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
             let writer = Some(codex_writer(&codex_git, launching.clone()));
             let codex = codex.on(launching);
             let (lister, commander, asker) = (codex.lister(), codex.commander(), Some(codex.asker()));
+            let sign_in = Some(codex.sign_in());
             let constructor =
                 Arc::new(move |folder: &Path, conversation| Box::new(codex.agent(folder, conversation)) as _);
-            ProviderParts { constructor, lister, commander, asker, changed: None, live: false, writer }
+            ProviderParts { constructor, lister, commander, asker, sign_in, changed: None, live: false, writer }
         }),
     };
     let antigravity = Provider {
@@ -367,8 +369,9 @@ fn registered(agents: Agents, claude: &Claude, codex: &Codex, antigravity: &Anti
             let (lister, commander) = (antigravity.lister(), antigravity.commander());
             let (changed, writer) = (Some(antigravity.changed_commands()), Some(antigravity.writer()));
             let asker = antigravity.asker();
+            let sign_in = antigravity.sign_in();
             let constructor = Arc::new(move |folder: &Path, session| Box::new(antigravity.agent(folder, session)) as _);
-            ProviderParts { constructor, lister, commander, asker, changed, live: true, writer }
+            ProviderParts { constructor, lister, commander, asker, sign_in, changed, live: true, writer }
         }),
     };
     agents.provide("claude", claude).provide("codex", codex).provide("antigravity", antigravity).register_choosing(

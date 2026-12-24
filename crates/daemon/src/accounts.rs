@@ -2,7 +2,7 @@
 //! still resolve the same agent. All sign-in belongs to the provider's CLI.
 
 use crate::account::Account;
-use crate::agent::{Agent, Asker, Commander, Constructor, Lister};
+use crate::agent::{Agent, Asker, Commander, Constructor, Lister, SignInCheck};
 use crate::agents::Agents;
 use crate::limits::LimitsPoller;
 use crate::remembered::Remembered;
@@ -65,6 +65,7 @@ pub struct ProviderParts {
     pub lister: Lister,
     pub commander: Commander,
     pub asker: Option<Asker>,
+    pub sign_in: Option<SignInCheck>,
     /// The folders in which the provider says the commands it offers have changed.
     pub changed: Option<broadcast::Receiver<PathBuf>>,
     /// Its provider learns the models it offers as it goes, so they are listed anew each time.

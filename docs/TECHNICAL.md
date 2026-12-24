@@ -37,10 +37,12 @@ A built-in `test` agent is always available for local checks and needs no accoun
 
 All providers start disabled on a new machine. Enable them during first launch or in **Settings > Providers** on the machine that runs them. Sign in and change subscriptions through each provider's own CLI, then choose **Refresh providers** under that machine in **Settings > Providers** to recheck `PATH`, models, and usage limits.
 
-![Provider choices on two machines, with Codex enabled locally and Claude and Antigravity enabled on a worker](PROVIDERS.svg)
+**Show accounts** checks each enabled, installed provider on the selected machine. It shows the email address or, when the provider omits it, the sign-in method or status. **Account unavailable** means the check failed. While accounts are visible, **Refresh providers** checks them again. **Hide accounts** or leaving the page clears the results.
+
+![Provider settings showing the accounts on a connected machine](PROVIDERS.svg)
 
 - **Text generation model.** Under **Settings > Providers**, pick which enabled provider writes automatic thread titles, branch names, commit messages, and pull request descriptions. It defaults to Codex even when a thread uses another agent.
-- **Launch options.** Under **Settings > Providers**, define named CLI argument presets for Claude or Codex. Presets share the CLI's sign-in and are visible to linked machines, so keep credentials out of launch arguments.
+- **Launch options.** Under **Settings > Providers**, define named CLI argument presets for Claude or Codex. **Show accounts** checks each preset separately. Linked machines can see the arguments, so keep credentials out of them.
 - **Fast mode for subagents.** Under **Settings > Threads**, this starts off by default. Delegated threads run at standard speed unless you enable it on that machine.
 
 ### The desktop download

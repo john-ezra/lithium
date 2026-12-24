@@ -296,6 +296,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let request::Organize { thread, change } = asked;
                 Replying::Now(reply.reply(done_at(daemon.organize(thread, change).map_err(Failure::refused))))
             }
+            ClientMessage::ProviderSignIn(asked) => {
+                let daemon = daemon.clone();
+                Replying::read(asked.replier(request), async move { Ok(daemon.agents().sign_in(&asked.agent).await) })
+            }
             ClientMessage::RefreshProviders(asked) => {
                 let daemon = daemon.clone();
                 Replying::run(asked.replier(request), async move {

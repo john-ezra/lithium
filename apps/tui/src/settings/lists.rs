@@ -35,9 +35,12 @@ impl Detail {
             Act::Project(at) | Act::Setup(at) | Act::Home(at) | Act::Remove(at) | Act::Environment(Edit::Open(at)) => {
                 Some(Self::Project(at))
             }
-            Act::Chose(Choice::Connect(machine) | Choice::Provider(machine, _) | Choice::RefreshProviders(machine)) => {
-                Some(Self::Host(machine))
-            }
+            Act::Chose(
+                Choice::Connect(machine)
+                | Choice::Provider(machine, _)
+                | Choice::ShowAccounts(machine)
+                | Choice::RefreshProviders(machine),
+            ) => Some(Self::Host(machine)),
             Act::Chose(Choice::Accounts | Choice::Writer) => Some(Self::Host(on)),
             _ => None,
         }
@@ -99,6 +102,7 @@ impl Settings {
     pub(super) fn providers(&self, held: &SettingsValues, fit: &dyn Fit, indexing: bool) -> Vec<Line> {
         let page = Providers {
             hosts: &held.providers,
+            sign_ins: &self.sign_ins,
             on: held.on,
             writer: held.writer.as_ref(),
             refreshed: &self.refreshed,

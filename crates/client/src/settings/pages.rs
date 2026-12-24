@@ -1,7 +1,7 @@
 //! The pages every app draws alike, made from what Settings holds as it draws: their settings, in order, with the
 //! words of each and its choices, the one in force marked chosen.
 
-use super::{Choice, Line, Mark};
+use super::{Choice, Line, Mark, SignIns};
 use crate::chooser::{mode_description, mode_name};
 use crate::data::{Account, Preference, Profile, RuntimeMode, ToolCalls, Values, Writer};
 use crate::machine::Machine;
@@ -217,8 +217,9 @@ impl Host {
 }
 
 /// What the providers page shows.
-pub struct Providers<'a> {
+pub struct Providers<'a, T> {
     pub hosts: &'a [Host],
+    pub sign_ins: &'a SignIns<T>,
     /// The machine Settings is on, whose launch options and writer show.
     pub on: Machine,
     /// The model that writes titles and commit messages on `on`, once its daemon has said.
@@ -231,7 +232,7 @@ pub struct Providers<'a> {
     pub model_name: &'a dyn Fn(&str, &str) -> String,
 }
 
-pub fn providers<A: From<Choice>>(page: &Providers<'_>, fit: &dyn Fit) -> Vec<Line<A>> {
+pub fn providers<A: From<Choice>, T>(page: &Providers<'_, T>, fit: &dyn Fit) -> Vec<Line<A>> {
     let mut lines = Vec::new();
     for host in page.hosts {
         lines.push(Line::Heading(host.name.clone()));
@@ -243,7 +244,7 @@ pub fn providers<A: From<Choice>>(page: &Providers<'_>, fit: &dyn Fit) -> Vec<Li
     lines
 }
 
-impl Providers<'_> {
+impl<T> Providers<'_, T> {
     pub fn switches<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Vec<Line<A>> {
         if let Some(reason) = host.unavailable() {
             return vec![Line::Said(reason.to_owned())];
@@ -254,8 +255,16 @@ impl Providers<'_> {
         let mut lines = Vec::new();
         for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
             let act = Choice::Provider(host.machine, index);
+            let presets = accounts.iter().filter(|other| other.provider == account.provider);
+            let showing = self.sign_ins.showing(host.machine) && account.active();
+            let multiple = showing && presets.clone().nth(1).is_some();
             let said = if (self.pending)(act) {
                 "Saving…".to_owned()
+            } else if showing
+                && !multiple
+                && let Some(label) = self.sign_ins.label(host.machine, &account.id)
+            {
+                format!("On · {}", fit.one_line(label))
             } else {
                 let state = if account.enabled { "On" } else { "Off" };
                 match account.missing_programs.is_empty() {
@@ -264,6 +273,17 @@ impl Providers<'_> {
                 }
             };
             lines.push(choice(act, provider_name(&account.provider), said, account.enabled));
+            if multiple {
+                for preset in presets {
+                    if let Some(label) = self.sign_ins.label(host.machine, &preset.id) {
+                        lines.push(Line::Status { name: fit.one_line(&preset.name), said: fit.one_line(label) });
+                    }
+                }
+            }
+        }
+        if accounts.iter().any(Account::active) {
+            let name = if self.sign_ins.showing(host.machine) { "Hide accounts" } else { "Show accounts" };
+            lines.push(choice(Choice::ShowAccounts(host.machine), name, "", false));
         }
         let refresh = Choice::RefreshProviders(host.machine);
         let result = self.refreshed.get(&host.machine);
@@ -293,7 +313,7 @@ impl Providers<'_> {
     }
 }
 
-fn writes(page: &Providers<'_>, accounts: &[Account], fit: &dyn Fit) -> String {
+fn writes<T>(page: &Providers<'_, T>, accounts: &[Account], fit: &dyn Fit) -> String {
     let Some(writer) = page.writer else { return "Asking the daemon".to_owned() };
     let account = accounts.iter().find(|account| account.id == writer.agent);
     if account.is_some_and(|account| !account.active()) {
