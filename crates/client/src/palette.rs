@@ -155,6 +155,7 @@ pub struct Hues {
 struct Own {
     background: Rgb,
     foreground: Rgb,
+    muted: Rgb,
     focus: Rgb,
     success: Rgb,
     warning: Rgb,
@@ -164,17 +165,19 @@ struct Own {
 const fn own(mode: Mode) -> Own {
     match mode {
         Mode::Dark => Own {
-            background: Rgb::hex(0x12161c),
-            foreground: Rgb::hex(0xdbe2ea),
-            focus: Rgb::hex(0x5fb3ff),
+            background: Rgb::hex(0x191919),
+            foreground: Rgb::hex(0xf1eee7),
+            muted: Rgb::hex(0xa6a39d),
+            focus: Rgb::hex(0xff9100),
             success: Rgb::hex(0x68d3a8),
             warning: Rgb::hex(0xf0c674),
             error: Rgb::hex(0xff6b6b),
         },
         Mode::Light => Own {
-            background: Rgb::hex(0xf7f8fa),
-            foreground: Rgb::hex(0x1f2933),
-            focus: Rgb::hex(0x1f6feb),
+            background: Rgb::hex(0xf1eee7),
+            foreground: Rgb::hex(0x232323),
+            muted: Rgb::hex(0x5b5a56),
+            focus: Rgb::hex(0x944800),
             success: Rgb::hex(0x0f8a64),
             warning: Rgb::hex(0xb7791f),
             error: Rgb::hex(0xc53030),
@@ -195,10 +198,8 @@ impl Palette {
         let mode = given.mode.or_else(|| background.map(Mode::of_background)).unwrap_or_default();
         let fixed = own(mode);
         let base = background.unwrap_or(fixed.background);
-        let text = given
-            .foreground
-            .or_else(|| slot(7).filter(|color| color.contrast(base) >= LEGIBLE))
-            .unwrap_or(fixed.foreground);
+        let foreground = given.foreground.or_else(|| slot(7).filter(|color| color.contrast(base) >= LEGIBLE));
+        let text = foreground.unwrap_or(fixed.foreground);
         let raised = base.mixed(text, RAISED);
         let track = base.mixed(text, TRACK);
         let thumb = base.mixed(text, THUMB).legible(text, track);
@@ -211,8 +212,9 @@ impl Palette {
         let blue = hue(BLUE, given.accent.unwrap_or_else(|| fallback(fixed.focus)));
         let accent = given.accent.unwrap_or(blue).legible(text, base);
         let highlight = raised.mixed(accent, CHOSEN);
-        // Commands and descriptions keep their muted color even on the highlighted row.
-        let muted = slot(MUTED).unwrap_or(thumb).legible(text, highlight);
+        // Derive a missing muted color from the supplied palette so it shares that palette's tint.
+        let secondary = if has_colors || foreground.is_some() || background.is_some() { thumb } else { fixed.muted };
+        let muted = slot(MUTED).unwrap_or(secondary).legible(text, highlight);
         let hues = Hues {
             muted,
             red: hue(RED, fallback(fixed.error)),
