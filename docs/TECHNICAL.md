@@ -31,7 +31,7 @@ A controller needs only Lithium. Any machine that runs agents or holds repositor
 | `git` | Repository checkouts, diffs, and worktrees; on macOS, `xcode-select --install` installs Apple's command line tools |
 | `gh` | GitHub pull requests and CI checks, signed in on the machine running the thread |
 
-A built-in `test` agent is always available for local checks and needs no account. On Linux and macOS, a daemon started by an app or the [login service](#running-as-a-service) reads `PATH` from your login shell at startup.
+A built-in `test` agent is always available for local checks and needs no account. On Linux and macOS, a daemon started by an app or the [login service](#running-as-a-service) reads `PATH` from your login shell at startup and also looks in `~/.local/bin`, where the agents' own installers put them.
 
 ### Choosing providers
 
