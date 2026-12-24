@@ -232,6 +232,61 @@ pub(crate) fn service() -> Result<Service, String> {
 }
 
 impl Service {
+    pub(crate) fn log(&self) -> String {
+        self.manager.log(&self.home, &self.name)
+    }
+
+    pub(crate) async fn check_startup(&self) -> Result<bool, String> {
+        if !self.file.try_exists().map_err(|error| format!("Cannot check the login service ({error})"))? {
+            return Ok(false);
+        }
+        let mut command = tokio::process::Command::from(self.manager.query(&self.name));
+        let output = command
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|error| format!("Cannot check startup at login ({error})"))?;
+        self.manager.startup_state(&self.name, output)
+    }
+
+    /// An enabled service starts with its saved paths, even when a shell points the apps elsewhere.
+    #[cfg(unix)]
+    pub(crate) fn check_paths(&self, home: &Path, socket: &Path) -> Result<(), (String, &'static str)> {
+        let review =
+            "Review the service file. To replace it, run lithiumd service install with all desired settings when idle.";
+        let text = std::fs::read_to_string(&self.file)
+            .map_err(|error| (format!("Cannot read the service file ({error})"), review))?;
+        let program =
+            self.manager.program(&text).ok_or_else(|| ("Cannot identify the service's lithiumd.".into(), review))?;
+        let settings = self
+            .manager
+            .settings(text.as_bytes())
+            .map_err(|_| ("Cannot read the login service settings.".into(), review))?;
+        let same = |a: &Path, b: &Path| a == b || matches!((canonical(a), canonical(b)), (Ok(a), Ok(b)) if a == b);
+        if !std::env::current_exe().is_ok_and(|daemon| same(&program, &daemon)) {
+            return Err((
+                format!("The login service starts a different or missing daemon at {}", program.display()),
+                "To use this installation, finish active work and run lithiumd service install --keep-settings from your terminal.",
+            ));
+        }
+        let saved = |key| settings.iter().find(|(name, _)| *name == key).map(|(_, value)| PathBuf::from(value));
+        let kept = saved("LITHIUM_HOME").unwrap_or_else(|| self.home.join(".lithium"));
+        if !same(&kept, home) {
+            return Err((
+                format!("The service uses a different LITHIUM_HOME ({})", kept.display()),
+                "Set LITHIUM_HOME in this shell to the service's data folder and check again.",
+            ));
+        }
+        let kept = saved("LITHIUM_SOCKET").unwrap_or_else(lithium_local::usual_socket_path);
+        if !same(&kept, socket) {
+            return Err((
+                format!("The service uses a different LITHIUM_SOCKET ({})", kept.display()),
+                "Use the service's socket in this shell and check again.",
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     pub(crate) fn log_file(&self) -> Option<PathBuf> {
         matches!(self.manager, Manager::Launchd).then(|| self.manager.log_file(&self.home, &self.name))
@@ -307,7 +362,7 @@ impl Service {
              the daemon starts when an interface opens. Its log: {}\nOnce turned on, it runs with {kept}",
             self.name,
             program.display(),
-            self.manager.log(&self.home, &self.name)
+            self.log()
         ))
     }
 
@@ -317,7 +372,7 @@ impl Service {
             "The service {} starts {} now and at login. Its log: {}\n{}",
             self.name,
             program.display(),
-            self.manager.log(&self.home, &self.name),
+            self.log(),
             settings
         ))
     }

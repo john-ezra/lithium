@@ -30,7 +30,7 @@ pub(crate) struct Projects {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct ProjectsFile {
+pub(crate) struct ProjectsFile {
     version: u32,
     /// The id the next project takes, above every project's there has been, so that a client holding a removed one's
     /// id never acts on another by it.
@@ -85,15 +85,13 @@ pub(crate) struct SharedProject {
     pub(crate) preferred: bool,
 }
 
-impl Projects {
-    /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
-    /// holds.
-    pub(crate) fn open(path: PathBuf, list: ListSender, standing: watch::Receiver<Standing>) -> io::Result<Self> {
-        let held = match std::fs::read(&path) {
+impl ProjectsFile {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        match std::fs::read(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                ProjectsFile { version: VERSION, next: 1, ..ProjectsFile::default() }
+                Ok(ProjectsFile { version: VERSION, next: 1, ..ProjectsFile::default() })
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
             Ok(bytes) => {
                 let unreadable = |why: String| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("projects.json cannot be read: {why}"))
@@ -105,9 +103,17 @@ impl Projects {
                         format!("it is of version {}, and this lithiumd reads only version {VERSION}", held.version);
                     return Err(unreadable(why));
                 }
-                held
+                Ok(held)
             }
-        };
+        }
+    }
+}
+
+impl Projects {
+    /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
+    /// holds.
+    pub(crate) fn open(path: PathBuf, list: ListSender, standing: watch::Receiver<Standing>) -> io::Result<Self> {
+        let held = ProjectsFile::read(&path)?;
         Ok(Self { path, held: Mutex::new(held), registration: Mutex::new(()), list, standing })
     }
 

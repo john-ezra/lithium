@@ -1,9 +1,9 @@
 use lithium_local::local_socket_path;
 use lithium_protocol::{Home, ON_OPEN, RESTART_PENDING, canonical, log_panics_by_place_only, refuse_unread_settings};
 use lithiumd::{
-    Agents, Antigravity, Bridge, Claude, Codex, Git, LOGIN, LocalSocket, Provider, ProviderParts, SERVICE_COMMAND,
-    Store, TOOLS_MODE, Terminals, TestAgent, UNINSTALL_COMMAND, bridge, claude_writer, codex_writer,
-    end_on_panics_outside_agents, name_this_program_anew, serve, service, take_login_environment, uninstall,
+    Agents, Antigravity, Bridge, Claude, Codex, DOCTOR_COMMAND, Git, LOGIN, LocalSocket, Provider, ProviderParts,
+    SERVICE_COMMAND, Store, TOOLS_MODE, Terminals, TestAgent, UNINSTALL_COMMAND, bridge, claude_writer, codex_writer,
+    doctor, end_on_panics_outside_agents, name_this_program_anew, serve, service, take_login_environment, uninstall,
 };
 use std::env::consts::EXE_SUFFIX;
 use std::io::Write;
@@ -21,6 +21,7 @@ const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
 const HELP: &str = "\
 Usage: lithiumd [--login]
+       lithiumd doctor
        lithiumd service <command>
        lithiumd uninstall [options]
 
@@ -30,6 +31,7 @@ Run the daemon in the foreground.
   -h, --help     Show help
   -V, --version  Show the daemon version
 
+Run 'lithiumd doctor' to check this installation and get repair advice.
 Run 'lithiumd service --help' to manage the login service.
 Run 'lithiumd uninstall --help' to remove Lithium or one interface.";
 
@@ -40,6 +42,9 @@ fn main() -> ExitCode {
     let first = args.next();
     if first.as_deref().is_some_and(|word| word == TOOLS_MODE) {
         return bridge();
+    }
+    if first.as_deref().is_some_and(|word| word == DOCTOR_COMMAND) {
+        return doctor(args);
     }
     if first.as_deref().is_some_and(|word| word == SERVICE_COMMAND) {
         return service(args);

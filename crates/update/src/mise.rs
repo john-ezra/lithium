@@ -47,6 +47,7 @@ struct Held {
     name: &'static str,
     version: String,
     threads: u32,
+    machines: u32,
     /// Of the version `latest` leads to, which mise names for the collection's date.
     folder: PathBuf,
 }
@@ -93,9 +94,10 @@ fn held(installs: &Path) -> Result<Vec<Held>, String> {
         let info = String::from_utf8_lossy(&answered.stdout);
         let fields = info.split_ascii_whitespace().collect::<Vec<_>>();
         match fields[..] {
-            [package, version, threads, _] if answered.status.success() && package == name => {
+            [package, version, threads, machines] if answered.status.success() && package == name => {
                 let threads = threads.parse().map_err(|_| format!("Invalid thread protocol for {name}"))?;
-                packages.push(Held { name, version: version.to_owned(), threads, folder });
+                let machines = machines.parse().map_err(|_| format!("Invalid machines protocol for {name}"))?;
+                packages.push(Held { name, version: version.to_owned(), threads, machines, folder });
             }
             [package, ..] if answered.status.success() && package != name => {}
             _ => return Err(format!("Cannot read the installed version of {}", program.display())),
@@ -110,7 +112,7 @@ fn held(installs: &Path) -> Result<Vec<Held>, String> {
 pub(crate) fn installed(installs: &Path) -> Result<Components, String> {
     let held = held(installs)?;
     let versions = held.iter().map(|p| PackageVersion { name: p.name.into(), version: p.version.clone() }).collect();
-    Components::held(versions, held[0].threads)
+    Components::held(versions, held[0].threads, held[0].machines)
 }
 
 /// The install script that came with the daemon in use, asked about the channel mise's configuration declares.

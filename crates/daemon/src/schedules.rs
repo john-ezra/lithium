@@ -13,7 +13,7 @@ use lithium_protocol::{ProjectId, RunStatus, ScheduleId, ScheduledTask, SendId, 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tokio::sync::watch;
 
@@ -32,7 +32,7 @@ pub(crate) struct Schedules {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct SchedulesFile {
+pub(crate) struct SchedulesFile {
     version: u32,
     /// Above every task's there has been.
     next: u64,
@@ -70,14 +70,13 @@ impl Drop for Reservation<'_> {
     }
 }
 
-impl Schedules {
-    /// A file that is there but cannot be read is left as it is, since writing over it would lose every task it holds.
-    pub(crate) fn open(path: PathBuf) -> io::Result<Self> {
-        let held = match std::fs::read(&path) {
+impl SchedulesFile {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        match std::fs::read(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                SchedulesFile { version: VERSION, next: 1, ..SchedulesFile::default() }
+                Ok(SchedulesFile { version: VERSION, next: 1, ..SchedulesFile::default() })
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
             Ok(bytes) => {
                 let unreadable = |why: String| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("schedules.json cannot be read: {why}"))
@@ -89,9 +88,16 @@ impl Schedules {
                         format!("it is of version {}, and this lithiumd reads only version {VERSION}", held.version);
                     return Err(unreadable(why));
                 }
-                held
+                Ok(held)
             }
-        };
+        }
+    }
+}
+
+impl Schedules {
+    /// A file that is there but cannot be read is left as it is, since writing over it would lose every task it holds.
+    pub(crate) fn open(path: PathBuf) -> io::Result<Self> {
+        let held = SchedulesFile::read(&path)?;
         let schedules = Self { path, held: Mutex::new(held), changed: watch::channel(0).0, running: Mutex::default() };
         let now = time::now();
         let interrupted = |kept: &StoredTask| kept.task.last_run_status == RunStatus::Running;

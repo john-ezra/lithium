@@ -26,6 +26,12 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 const FORMAT: &str = "lithium-thread";
 
+pub(crate) const ACCOUNTS: &str = "accounts.json";
+pub(crate) const PROJECTS: &str = "projects.json";
+pub(crate) const SCHEDULES: &str = "schedules.json";
+pub(crate) const LAST_THREAD: &str = "last-thread";
+const LOCK: &str = "lock";
+
 /// Raise it for any change this daemon's readers would misread, including to how the protocol writes a `ThreadEvent`. A
 /// member a reader of the same version can do without raises nothing, since readers pass over what they do not know of
 /// a line.
@@ -308,7 +314,7 @@ impl Store {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(directory.join("lock"))
+            .open(directory.join(LOCK))
             .map_err(|error| io::Error::new(error.kind(), format!("lock in it cannot be opened: {error}")))?;
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => io::Error::new(
@@ -321,13 +327,13 @@ impl Store {
         let threads = private_directory(directory, "threads")?;
         let content = private_directory(directory, "content")?;
         let machines = private_directory(directory, "machines")?;
-        let projects = directory.join("projects.json");
-        let accounts = directory.join("accounts.json");
-        let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
+        let projects = directory.join(PROJECTS);
+        let accounts = directory.join(ACCOUNTS);
+        let (last_thread, remembered) = (directory.join(LAST_THREAD), directory.join("remembered"));
         let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
         let writer = directory.join("writer.json");
-        let schedules = directory.join("schedules.json");
+        let schedules = directory.join(SCHEDULES);
         let used = directory.join("usage.json");
         // Left by a daemon that died as it wrote one of them.
         let _ = std::fs::remove_file(incoming(&projects));
@@ -740,8 +746,21 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
+/// A lock file remains after shutdown. Only the exclusive lock held by an open store counts.
+pub(crate) fn in_use(home: &Home) -> io::Result<bool> {
+    let file = match File::open(home.userdata().join(LOCK)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 /// Anything else unreadable is refused, since a guess could give a deleted thread's id to another.
-fn read_last_thread(path: &Path) -> io::Result<u64> {
+pub(crate) fn read_last_thread(path: &Path) -> io::Result<u64> {
     let why = match std::fs::read(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Ok(bytes) => match std::str::from_utf8(&bytes)

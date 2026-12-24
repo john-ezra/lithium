@@ -118,6 +118,7 @@ Commands:
   pair            Manage linked machines
   preferences     Manage group defaults, presets and local overrides
   thread          Send a message or read a thread
+  doctor          Check this installation and suggest repairs
   update          Upgrade Lithium
   uninstall       Remove Lithium or one interface (lithiumd uninstall)
 
@@ -162,7 +163,7 @@ fn main() -> ExitCode {
         }
         ["thread", rest @ ..] => invoke("lithium thread", thread_command::HELP, rest, thread_command::command, thread),
         ["update", rest @ ..] => invoke("lithium update", update::HELP, rest, update::command, update),
-        ["uninstall", ..] => uninstall(&args),
+        ["doctor" | "uninstall", ..] => installation_command(&args),
         _ => invoke("lithium", HELP, &args, Request::from_args, open),
     }
 }
@@ -247,12 +248,20 @@ fn thread((on, command): (Option<String>, thread_command::ThreadCommand)) -> Exi
     }
 }
 
-fn uninstall(args: &[&str]) -> ExitCode {
+fn installation_command(args: &[&str]) -> ExitCode {
     let run = || {
         // A link beside the one we started through can lead to a different installation. Find the daemon
         // from the program itself, but let it find the command links even outside PATH.
         let started = started_as()?;
-        let daemon = lithium_update::daemon_for(&canonical(&started)?);
+        let program = canonical(&started)?;
+        // Normal mise startup asks every installed program for its version. A broken
+        // interface must not keep doctor from reaching the daemon that can diagnose it.
+        let daemon = match (args[0], lithium_update::Installer::at(&program)) {
+            ("doctor", Some(installer @ lithium_update::Installer::MisePackages { .. })) => {
+                installer.program("lithiumd").map_err(io::Error::other)?
+            }
+            _ => lithium_update::daemon_for(&program),
+        };
         let mut command = Command::new(&daemon);
         command.args(args);
         if std::env::var_os("LITHIUM_INSTALL_BIN_DIR").is_none()
@@ -266,7 +275,11 @@ fn uninstall(args: &[&str]) -> ExitCode {
         Ok(status) if status.success() => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(error) => {
-            report(&failure(&format!("cannot run lithiumd uninstall: {error}")));
+            let mut why = format!("cannot run lithiumd {}: {error}", args[0]);
+            if args[0] == "doctor" {
+                why.push_str(". Check the daemon package for this install. If lithiumd is on PATH, try 'lithiumd doctor' directly.");
+            }
+            report(&failure(&why));
             ExitCode::FAILURE
         }
     }
