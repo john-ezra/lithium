@@ -301,7 +301,7 @@ A daemon run as a login service reads `LITHIUM_*` from the service definition, n
 
 In either app, open Settings with `Ctrl+X ,` or `Alt+,` and type to search sections and settings.
 
-![The Interface section shows the current value of each preference and whether it comes from the group, a preset or a machine override](SETTINGS.png)
+![The Interface section shows the current value of each preference and whether it comes from the group, a preset or a machine override](SETTINGS.svg)
 
 ### Shared preferences
 
