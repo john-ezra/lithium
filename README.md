@@ -60,7 +60,7 @@ Both installers share one background server, `lithiumd`, so you can add the othe
 
 ### Linux desktop app (experimental)
 
-Download Lithium for [Linux x64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-x64.tar.gz) or [Linux ARM64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-arm64.tar.gz). Requires glibc 2.35 or newer.
+Download Lithium for [Linux x64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-x64.tar.gz) or [Linux ARM64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-arm64.tar.gz).
 
 Extract the archive, open **Install Lithium**, and choose **Install and open**. Launch Lithium from your app launcher afterwards. See [the desktop download](docs/TECHNICAL.md#the-desktop-download) for Dev builds and existing installs.
 
