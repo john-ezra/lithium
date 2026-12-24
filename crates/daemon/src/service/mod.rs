@@ -16,6 +16,7 @@ pub use login::take_login_environment;
 use crate::machines::Own;
 use lithium_protocol::machines::{MachineKind, ReachableBy, SHARED_PORT};
 use lithium_protocol::{canonical, started_as};
+use lithium_update::command_name;
 use manager::Manager;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -25,8 +26,10 @@ pub const COMMAND: &str = "service";
 
 pub const LOGIN: &str = "--login";
 
-const HELP: &str = "\
-Usage: lithiumd service <command>
+fn help(lithium: &str) -> String {
+    format!(
+        "\
+Usage: {lithium} service <command>
 
   install [--kind <kind>]  Start the daemon now and at login
   install --keep-settings  Take over the installed service, settings kept
@@ -44,7 +47,9 @@ ones the installed service has, for an installation that takes it over. A
 service turned off at login stays off, and is not started.
 
 Installing again restarts the service. A restart ends running turns and
-processes in thread terminals.";
+processes in thread terminals."
+    )
+}
 
 const KEEP_SETTINGS: &str = "--keep-settings";
 
@@ -54,10 +59,11 @@ const SETTINGS: [&str; 4] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET",
 const PATHS: [&str; 2] = ["LITHIUM_HOME", "LITHIUM_SOCKET"];
 
 pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let lithium = command_name();
     let args: Vec<_> = args.collect();
     let words: Vec<_> = args.iter().map(|word| word.to_str().unwrap_or_default()).collect();
     if words.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-        println!("{HELP}");
+        println!("{}", help(lithium));
         return ExitCode::SUCCESS;
     }
     let done = match words[..] {
@@ -78,7 +84,7 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
                 ["install" | "restart" | "uninstall", ..] => "unexpected service argument",
                 _ => "unknown service command",
             };
-            eprintln!("lithiumd: {reason}\n\nRun 'lithiumd service --help' for usage.");
+            eprintln!("{lithium}: {reason}\n\nRun '{lithium} service --help' for usage.");
             return ExitCode::FAILURE;
         }
     };
@@ -88,7 +94,7 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("lithiumd: {error}");
+            eprintln!("{lithium}: {error}");
             ExitCode::FAILURE
         }
     }
@@ -160,7 +166,7 @@ pub(crate) fn require_restartable() -> Result<(), String> {
         return Ok(());
     }
     if !running_as_service() {
-        return Err("Finish active work, stop the foreground daemon and start lithiumd again after updating.".into());
+        return Err("Finish active work, stop the foreground daemon and start it again after updating.".into());
     }
     service()?.installed()
 }
@@ -251,22 +257,30 @@ impl Service {
 
     /// An enabled service starts with its saved paths, even when a shell points the apps elsewhere.
     #[cfg(unix)]
-    pub(crate) fn check_paths(&self, home: &Path, socket: &Path) -> Result<(), (String, &'static str)> {
-        let review =
-            "Review the service file. To replace it, run lithiumd service install with all desired settings when idle.";
+    pub(crate) fn check_paths(&self, home: &Path, socket: &Path) -> Result<(), (String, String)> {
+        let lithium = command_name();
+        let review = || {
+            format!(
+                "Review the service file. To replace it, run '{lithium} service install' with all desired settings \
+                 when idle."
+            )
+        };
         let text = std::fs::read_to_string(&self.file)
-            .map_err(|error| (format!("Cannot read the service file ({error})"), review))?;
+            .map_err(|error| (format!("Cannot read the service file ({error})"), review()))?;
         let program =
-            self.manager.program(&text).ok_or_else(|| ("Cannot identify the service's lithiumd.".into(), review))?;
+            self.manager.program(&text).ok_or_else(|| ("Cannot identify the service's lithiumd.".into(), review()))?;
         let settings = self
             .manager
             .settings(text.as_bytes())
-            .map_err(|_| ("Cannot read the login service settings.".into(), review))?;
+            .map_err(|_| ("Cannot read the login service settings.".into(), review()))?;
         let same = |a: &Path, b: &Path| a == b || matches!((canonical(a), canonical(b)), (Ok(a), Ok(b)) if a == b);
         if !std::env::current_exe().is_ok_and(|daemon| same(&program, &daemon)) {
             return Err((
                 format!("The login service starts a different or missing daemon at {}", program.display()),
-                "To use this installation, finish active work and run lithiumd service install --keep-settings from your terminal.",
+                format!(
+                    "To use this installation, finish active work and run '{lithium} service install {KEEP_SETTINGS}' \
+                     from your terminal."
+                ),
             ));
         }
         let saved = |key| settings.iter().find(|(name, _)| *name == key).map(|(_, value)| PathBuf::from(value));
@@ -274,14 +288,14 @@ impl Service {
         if !same(&kept, home) {
             return Err((
                 format!("The service uses a different LITHIUM_HOME ({})", kept.display()),
-                "Set LITHIUM_HOME in this shell to the service's data folder and check again.",
+                "Set LITHIUM_HOME in this shell to the service's data folder and check again.".into(),
             ));
         }
         let kept = saved("LITHIUM_SOCKET").unwrap_or_else(lithium_local::usual_socket_path);
         if !same(&kept, socket) {
             return Err((
                 format!("The service uses a different LITHIUM_SOCKET ({})", kept.display()),
-                "Use the service's socket in this shell and check again.",
+                "Use the service's socket in this shell and check again.".into(),
             ));
         }
         Ok(())
@@ -329,9 +343,9 @@ impl Service {
             Ok(had) => had,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(format!(
-                    "the service {} is not installed, so it has no settings to keep: lithiumd service install \
-                     installs it",
-                    self.name
+                    "the service {} is not installed, so it has no settings to keep: {} service install installs it",
+                    self.name,
+                    command_name()
                 ));
             }
             Err(error) => return Err(format!("cannot read {}: {error}", self.file.display())),
@@ -339,9 +353,10 @@ impl Service {
         let settings = self.manager.settings(&had).map_err(|why| {
             format!(
                 "cannot keep the settings of the service {}, written in {}: {why}. Nothing was changed. To write the \
-                 service anew, run lithiumd service install with every setting it should have.",
+                 service anew, run {} service install with every setting it should have.",
                 self.name,
-                self.file.display()
+                self.file.display(),
+                command_name()
             )
         })?;
         let at_login = self.manager.enabled(&self.name).map_err(|why| {
@@ -404,9 +419,11 @@ impl Service {
     fn installed(&self) -> Result<(), String> {
         match self.file.try_exists() {
             Ok(true) => Ok(()),
-            Ok(false) => {
-                Err(format!("the service {} is not installed: lithiumd service install installs it", self.name))
-            }
+            Ok(false) => Err(format!(
+                "the service {} is not installed: {} service install installs it",
+                self.name,
+                command_name()
+            )),
             Err(error) => Err(format!("cannot tell whether {} is there: {error}", self.file.display())),
         }
     }

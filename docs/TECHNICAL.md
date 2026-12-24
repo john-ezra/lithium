@@ -138,7 +138,7 @@ os = ["linux"]
 
 Stable uses `version_prefix = "stable-"` and `prerelease = false`. The `versions_host_exclude` setting keeps this repository off `mise-versions.jdx.dev` during your own mise runs. When Lithium runs mise itself, it sets `MISE_USE_VERSIONS_HOST=false` and `MISE_DISABLE_UPDATE_WARNING=1`.
 
-To set up another machine from the same config, run `mise install`, then `lithiumd service install`, and `lithium-gui launcher install` if you use the desktop app.
+To set up another machine from the same config, run `mise install`, then `lithium service install`, and `lithium-gui launcher install` if you use the desktop app.
 
 Lithium recognizes mise ownership from each binary's location beside its `latest` symlink under `<mise data>/installs/<tool>/`. Changing the channel in **Settings > Updates** updates `version_prefix` and `prerelease` for Lithium's tools in your global mise config. After a channel switch under mise, each package waits for a release that is newer in both version and release date.
 
@@ -148,9 +148,9 @@ To move an existing installation between the install script and mise without dis
 
 Earlier releases shipped every binary in one archive or one mise tool, `github:john-ezra/lithium`. Finish active turns and terminal work, close open interfaces, and run the install command from the [dated release](https://github.com/john-ezra/lithium/releases) for your channel. Pass `--migrate` if there is no interactive terminal.
 
-- **Old script install.** Installs the separate packages in the same folders and keeps your service. Restart the daemon with `lithiumd service restart` when idle, or run again with `--mise` afterwards to hand it to mise.
-- **Old mise tool, staying with mise.** Declares and installs the separate tools, removes `github:john-ezra/lithium` from global config via `mise unuse`, and updates the login service with `lithiumd service install --keep-settings`. Once no daemon runs from the old tool, remove its leftover versions with `mise uninstall --all github:john-ezra/lithium`.
-- **Old mise tool to the install script.** Run with `--no-mise` to install the separate packages into `~/.lithium/versions/` and `~/.local/bin/` without changing mise. Check `~/.local/bin/lithiumd --version`, run `~/.local/bin/lithiumd service install --keep-settings`, remove `github:john-ezra/lithium` from mise config, and confirm `command -v lithiumd` in a new shell.
+- **Old script install.** Installs the separate packages in the same folders and keeps your service. Restart the daemon with `lithium service restart` when idle, or run again with `--mise` afterwards to hand it to mise.
+- **Old mise tool, staying with mise.** Declares and installs the separate tools, removes `github:john-ezra/lithium` from global config via `mise unuse`, and updates the login service with `lithium service install --keep-settings`. Once no daemon runs from the old tool, remove its leftover versions with `mise uninstall --all github:john-ezra/lithium`.
+- **Old mise tool to the install script.** Run with `--no-mise` to install the separate packages into `~/.lithium/versions/` and `~/.local/bin/` without changing mise. Check `~/.local/bin/lithium --version`, run `~/.local/bin/lithium service install --keep-settings`, remove `github:john-ezra/lithium` from mise config, and confirm `command -v lithium` in a new shell.
 
 ### Windows
 
@@ -172,15 +172,15 @@ Known gaps:
 
 - Stopping, restarting, or updating kills the daemon process tree instead of shutting it down in order.
 - Updates can report a failed restart or remove the previous version early. Check the running version after updating.
-- Turning login startup on in Settings requires registering the task first with `lithiumd service install`.
+- Turning login startup on in Settings requires registering the task first with `lithium service install`.
 - ConPTY terminals block on writes and poll output. Windows paths and drive letters such as `C:` do not cross to Linux interfaces.
 - Local [agent configuration](#agent-configuration) libraries, private project file sync, and project secrets are unsupported. A Windows hub can still manage sharing and relay library updates between Linux and macOS peers.
-- Neither `lithium uninstall` nor `lithiumd uninstall` works on Windows. Run `lithiumd service uninstall`, or `schtasks /Delete /TN lithiumd` if installed from an administrator shell, then delete `~\.lithium\versions`.
+- `lithium uninstall` does not work on Windows. Run `lithium service uninstall`, or `schtasks /Delete /TN lithiumd` if installed from an administrator shell, then delete `~\.lithium\versions`.
 - Signed-in providers and pairing on Windows are untried. The service ignores PowerShell profile `PATH` additions.
 
 ### Checking an installation
 
-Run `lithium doctor` on the machine you want to check. If the terminal app is missing or won't start, `lithiumd doctor` runs the same checks. On a desktop-only install you may need to run `~/.local/bin/lithiumd doctor`.
+Run `lithium doctor` on the machine you want to check. If the terminal app won't start, `lithiumd doctor` runs the same checks. Use that [without the terminal app](#without-the-terminal-app) too.
 
 Doctor checks the selected packages and their protocol versions, the data folder and startup settings, the login service and the local daemon connection. It checks command links in the install script's command directory. If you moved the links, set `LITHIUM_INSTALL_BIN_DIR` to that directory. For a standalone build it skips the package checks.
 
@@ -204,10 +204,9 @@ Lithium removes unused version sets, or unused mise versions of Lithium's tools,
 
 ```sh
 lithium uninstall [--tui | --desktop | --keep-service | --purge] [--dry-run | --yes]
-lithiumd uninstall [--tui | --desktop | --keep-service | --purge] [--dry-run | --yes]
 ```
 
-On a desktop-only install whose bin directory is not on `PATH`, run `~/.local/bin/lithiumd uninstall`.
+Use `lithiumd uninstall` [without the terminal app](#without-the-terminal-app).
 
 | Option | Effect |
 | --- | --- |
@@ -216,7 +215,7 @@ On a desktop-only install whose bin directory is not on `PATH`, run `~/.local/bi
 | `--dry-run` | Preview what would be removed and what active work would end, without changing anything. |
 | `--purge` | Also delete `userdata/` and, on macOS, the service log during a full uninstall. Keeps agent libraries, scratch folders, and worktrees. |
 | `--yes` | Skip confirmation prompts. Required without a terminal. Keeps local data unless paired with `--purge`. |
-| `--keep-service` | Stop the login service but keep its unit or plist file for `lithiumd service install --keep-settings`. |
+| `--keep-service` | Stop the login service but keep its unit or plist file for `lithium service install --keep-settings`. |
 
 A full uninstall stops the daemon for that installation, removes its login service, command links, launcher entry, and installed binaries, and asks the hub to remove this machine from its group. Under mise it unuses and uninstalls Lithium's tools instead. Run it from your own terminal, not from a thread terminal or an agent. Transfer the hub before uninstalling a hub machine.
 
@@ -242,6 +241,8 @@ lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
 lithium pair ...
 lithium preferences ...
 lithium doctor
+lithium serve
+lithium service ...
 lithium update ...
 lithium uninstall ...
 
@@ -251,15 +252,18 @@ lithium-gui --resume <file>
 lithium-gui launcher (install | uninstall)
 
 lithiumd [--login]
-lithiumd doctor
-lithiumd service ...
-lithiumd uninstall ...
 ```
 
 Every binary accepts `-h`, `--help`, `-V`, `--version`, and `--package-info`, which prints the package name, version, thread protocol, and machines protocol. Pass `--help` after any subcommand for details.
 
 - Neither `lithium` nor `lithium-gui` accepts folder arguments. Add projects inside the app with `Ctrl+L` then `a`.
 - `lithium thread send` reads from stdin when `<message>` is `-`. With `--wait`, it prints the reply and exits `0` on completion, `1` if the turn did not complete, or `2` if the thread needs user input.
+
+`lithium serve` runs the daemon in your terminal, with its log on screen, until you press Ctrl+C. Use it to see why a daemon does not start, or on a machine where the login service is off and no interface opens.
+
+### Without the terminal app
+
+A `--headless` or desktop-only installation has no `lithium` command. There, `lithiumd` takes `doctor`, `serve`, `service`, and `uninstall` itself, with the same options, such as `lithiumd service restart`. Use `~/.local/bin/lithiumd` if the command directory is not on `PATH`.
 
 ### Where things are
 
@@ -493,10 +497,10 @@ Put a JSON array in `userdata/keybindings.json`. Lithium reloads changes within 
 Toggle **Start server at login** for this machine or a reachable group member in **Settings > Machines**, or manage the service from the command line:
 
 ```sh
-lithiumd service install [--kind (controller | worker | both)]
-lithiumd service install --keep-settings
-lithiumd service restart
-lithiumd service uninstall
+lithium service install [--kind (controller | worker | both)]
+lithium service install --keep-settings
+lithium service restart
+lithium service uninstall
 ```
 
 | Platform | Service file | Log |
@@ -508,7 +512,7 @@ lithiumd service uninstall
 - `install` records `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from the shell where you run it, dropping any that are unset. Run `install` again with every variable you want to keep, or pass `--keep-settings` to take over an existing service file without changing its settings or login startup state.
 - On a fresh machine with Tailscale installed, `install --kind <kind>` enables Tailscale pairing.
 - `restart` ends running turns and thread terminal processes.
-- On macOS, run `lithiumd service install` from your own terminal, not through an agent. launchd unloads the running daemon before loading the updated plist.
+- On macOS, run `lithium service install` from your own terminal, not through an agent. launchd unloads the running daemon before loading the updated plist.
 
 ## Pairing machines
 

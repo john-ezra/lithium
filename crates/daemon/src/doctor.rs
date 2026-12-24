@@ -8,6 +8,7 @@ use crate::{accounts, machines, projects, schedules, service, store};
 use lithium_local::local_socket_path;
 use lithium_protocol::machines::{Channel, MACHINES_VERSION, MachinesAnswer, MachinesRequest, ReleaseAction};
 use lithium_protocol::{Home, PACKAGE_VERSION, PROTOCOL_VERSION, refuse_unread_settings};
+use lithium_update::command_name;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
@@ -17,35 +18,39 @@ use tokio::time::timeout;
 
 pub const COMMAND: &str = "doctor";
 
-const HELP: &str = "\
-Usage: lithium doctor
-       lithiumd doctor
+fn help(lithium: &str) -> String {
+    format!(
+        "\
+Usage: {lithium} doctor
 
 Check the local packages, settings, login service and daemon connection.
 Suggest repairs without changing files, starting the daemon or contacting
-other machines. Run lithiumd doctor on a machine without the terminal app.
+other machines. If the terminal app won't start, run lithiumd doctor.
 
-Exit 1 if a problem is found. An on-demand daemon can be idle.";
+Exit 1 if a problem is found. An on-demand daemon can be idle."
+    )
+}
 
 const WITHIN: Duration = Duration::from_secs(5);
 
 pub fn command(mut args: impl Iterator<Item = OsString>) -> ExitCode {
+    let lithium = command_name();
     if let Some(first) = args.next() {
         if first == "-h" || first == "--help" {
-            println!("{HELP}");
+            println!("{}", help(lithium));
             return ExitCode::SUCCESS;
         }
-        eprintln!("lithiumd doctor: unexpected argument\n\nRun 'lithiumd doctor --help' for usage.");
+        eprintln!("{lithium} doctor: unexpected argument\n\nRun '{lithium} doctor --help' for usage.");
         return ExitCode::FAILURE;
     }
     if let Err(why) = refuse_unread_settings() {
-        eprintln!("lithiumd doctor: {why}");
+        eprintln!("{lithium} doctor: {why}");
         return ExitCode::FAILURE;
     }
     match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => runtime.block_on(check()),
         Err(error) => {
-            eprintln!("lithiumd doctor: cannot start the checks ({error})");
+            eprintln!("{lithium} doctor: cannot start the checks ({error})");
             ExitCode::FAILURE
         }
     }
@@ -183,7 +188,7 @@ async fn login(report: &mut Report, home: Option<&Home>, socket: &Path) -> Optio
             if let Some(home) = home
                 && let Err((why, remedy)) = service.check_paths(home.path(), socket)
             {
-                report.problem(&why, remedy);
+                report.problem(&why, &remedy);
                 return Some(service);
             }
             line("OK", &format!("Startup at login is on  {}", service.file.display()));
@@ -215,11 +220,12 @@ async fn status(socket: &Path) -> Result<Status, String> {
 async fn daemon(report: &mut Report, home: Option<&Home>, socket: &Path, service: Option<&service::Service>) {
     let at = socket.display();
     let remedy = service.map_or_else(
-        || "Check LITHIUM_SOCKET. Run lithiumd in a terminal for startup errors.".to_owned(),
+        || format!("Check LITHIUM_SOCKET. Run '{} serve' in a terminal for startup errors.", command_name()),
         |service| {
             format!(
-                "Check LITHIUM_SOCKET and the service log ({}). When idle, run 'lithiumd service restart'.",
-                service.log()
+                "Check LITHIUM_SOCKET and the service log ({}). When idle, run '{} service restart'.",
+                service.log(),
+                command_name()
             )
         },
     );
@@ -258,7 +264,7 @@ async fn daemon(report: &mut Report, home: Option<&Home>, socket: &Path, service
                 return;
             }
             line("Idle", &format!("No daemon listening at {at}."));
-            line("", "Open Lithium or run lithiumd to start it.");
+            line("", &format!("Open Lithium or run '{} serve' to start it.", command_name()));
         }
         Ok(Status::Incompatible { threads, machines }) => {
             let older = if threads < PROTOCOL_VERSION || machines < MACHINES_VERSION {

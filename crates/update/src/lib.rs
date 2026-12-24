@@ -282,6 +282,17 @@ pub fn daemon_for(started: &Path) -> PathBuf {
     canonical(started).ok().and_then(|program| mise::daemon_beside(&program)).unwrap_or(beside)
 }
 
+/// What a person types to manage this installation: `lithium`, which hands the daemon's own commands to it. `lithiumd`
+/// takes those itself, for a machine without the terminal interface, where there is no `lithium`.
+pub fn command_name() -> &'static str {
+    let installer = std::env::current_exe().and_then(canonical).ok().and_then(|program| Installer::at(&program));
+    match installer {
+        Some(installer) if !installer.program("lithium").is_ok_and(|program| program.is_file()) => "lithiumd",
+        // The combined package and a build in the repository have both.
+        _ => "lithium",
+    }
+}
+
 /// Keeps the set this program started from, for as long as what is returned is held: a shared lock on the set's
 /// [`IN_USE`] file, which [`Installer::remove_unused`] finds taken. Every program holds it until it ends. The lock
 /// ends with the program, and passes neither to the programs it starts nor to one that takes its place. `None` where

@@ -46,7 +46,7 @@ impl Installer {
         let Self::Mise { tool, .. } = self else { return Ok(()) };
         Err(format!(
             "mise installed this copy of Lithium, as {tool}, and removes its programs: use mise unuse or mise \
-             uninstall. lithiumd service uninstall removes the login service."
+             uninstall. lithium service uninstall removes the login service."
         ))
     }
 

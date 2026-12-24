@@ -119,8 +119,10 @@ Commands:
   preferences     Manage group defaults, presets and local overrides
   thread          Send a message or read a thread
   doctor          Check this installation and suggest repairs
+  service         Manage the daemon's login service
+  serve           Run the daemon in this terminal
   update          Upgrade Lithium
-  uninstall       Remove Lithium or one interface (lithiumd uninstall)
+  uninstall       Remove Lithium or one interface
 
 Options:
   --on <machine>  Open on a linked machine
@@ -163,7 +165,7 @@ fn main() -> ExitCode {
         }
         ["thread", rest @ ..] => invoke("lithium thread", thread_command::HELP, rest, thread_command::command, thread),
         ["update", rest @ ..] => invoke("lithium update", update::HELP, rest, update::command, update),
-        ["doctor" | "uninstall", ..] => installation_command(&args),
+        ["doctor" | "serve" | "service" | "uninstall", ..] => daemon_command(&args),
         _ => invoke("lithium", HELP, &args, Request::from_args, open),
     }
 }
@@ -248,8 +250,15 @@ fn thread((on, command): (Option<String>, thread_command::ThreadCommand)) -> Exi
     }
 }
 
-fn installation_command(args: &[&str]) -> ExitCode {
+/// The daemon has these commands, as a machine without this interface needs them too.
+fn daemon_command(args: &[&str]) -> ExitCode {
     let run = || {
+        if matches!(args[0], "serve" | "service") {
+            // The login service's file names the daemon by this path, so an update must not take it away.
+            let mut command = Command::new(lithium_client::startup::daemon()?);
+            command.args(args);
+            return run_in_place(command);
+        }
         // A link beside the one we started through can lead to a different installation. Find the daemon
         // from the program itself, but let it find the command links even outside PATH.
         let started = started_as()?;
@@ -269,11 +278,10 @@ fn installation_command(args: &[&str]) -> ExitCode {
         {
             command.env("LITHIUM_INSTALL_BIN_DIR", folder);
         }
-        command.status()
+        run_in_place(command)
     };
     match run() {
-        Ok(status) if status.success() => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::FAILURE,
+        Ok(ended) => ended,
         Err(error) => {
             let mut why = format!("cannot run lithiumd {}: {error}", args[0]);
             if args[0] == "doctor" {
@@ -283,6 +291,15 @@ fn installation_command(args: &[&str]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `command` takes this program's place, so that it alone has the terminal's keys and signals. Windows replaces no
+/// running program, so there this one waits.
+fn run_in_place(mut command: Command) -> io::Result<ExitCode> {
+    #[cfg(unix)]
+    return Err(std::os::unix::process::CommandExt::exec(&mut command));
+    #[cfg(windows)]
+    command.status().map(|status| if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 fn update(yes: bool) -> ExitCode {

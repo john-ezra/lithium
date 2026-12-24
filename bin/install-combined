@@ -228,7 +228,7 @@ main() {
         printf 'Startup at login is unchanged.\n'
     elif [ "$login" = --service ]; then
         "$bin_dir/lithiumd" service install ||
-            fail "the commands are installed. Check the error above, then retry with lithiumd service install"
+            fail "the commands are installed. Check the error above, then retry with lithium service install"
     fi
     case "$mode" in
         install) printf 'Run %s to open Lithium.\n' "$bin_dir/lithium" ;;

@@ -17,7 +17,7 @@ pub(super) enum Manager {
 
 const LAUNCHD_ENVIRONMENT: &str = "<key>EnvironmentVariables</key>";
 
-const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, LITHIUM_SERVICE and \
+const WRITTEN_BY: &str = "Written by Lithium's `service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, LITHIUM_SERVICE and \
                           LITHIUM_SOCKET that was set where it ran, and LITHIUM_LISTEN=tailscale-after-kind where that was not \
                           set and Tailscale is installed, or with --keep-settings those of the service it replaced: to \
                           change them, run it again with every one the service should have. The daemon takes PATH from \
@@ -261,7 +261,7 @@ impl Manager {
         let written = self.environment(&settings);
         let mut written = written.lines();
         match had.iter().find(|line| Some(**line) != written.next()) {
-            Some(line) => Err(format!("{line:?} is not as lithiumd service install writes a setting")),
+            Some(line) => Err(format!("{line:?} is not as Lithium's service install writes a setting")),
             None => Ok(settings),
         }
     }
