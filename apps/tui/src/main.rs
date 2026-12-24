@@ -58,6 +58,7 @@ mod rewind;
 mod schedules;
 mod screen;
 mod search;
+mod selecting;
 mod settings;
 mod setup;
 mod shown;

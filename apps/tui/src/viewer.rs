@@ -1,6 +1,6 @@
 //! The file viewer drawn in a terminal. What it shows and what its keys do are the client library's, in
-//! [`lithium_client::viewer`]. Source draws only the rows that fit, so even a large file costs a screenful to draw. An
-//! image is as large as the pane allows, as the large view has one as large as the terminal does.
+//! [`lithium_client::viewer`]. Source draws the rows in sight and keeps those a drag selects. An image is as large as
+//! the pane allows, as the large view has one as large as the terminal does.
 
 mod preview;
 
@@ -15,6 +15,7 @@ use crate::highlight;
 use crate::keys_line::KeysLine;
 use crate::links::{self, Target};
 use crate::picture::{Picture, Shape};
+use crate::selecting::{Rows, Selecting};
 use lithium_client::conversation::links::is_picture;
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::keys::{Command, Hint, Reach};
@@ -101,10 +102,12 @@ struct Top {
     row: usize,
 }
 
-/// OpenTUI anchors a drag to one widget and remembers the selected cells when its styles change.
-/// Keep that widget for as long as those cells address the same part of the file.
+/// A drag stays on one text widget even as the window grows to include the rows it has passed.
 struct SourceWindow {
     area: SourceArea,
+    /// Which part of the file the cells of the original selection refer to.
+    origin: Top,
+    selection: Rows<Top>,
     gutter: Text,
     text: Text,
     mark: View,
@@ -113,20 +116,19 @@ struct SourceWindow {
 #[derive(PartialEq, Eq)]
 struct SourceArea {
     read: Option<Ticket>,
-    top: Top,
     width: usize,
     rows: usize,
 }
 
 impl SourceWindow {
-    fn new(app: &App, parent: &View, area: SourceArea, digits: usize) -> Self {
+    fn new(app: &App, parent: &View, area: SourceArea, origin: Top, digits: usize, selecting: &Selecting) -> Self {
         let gutter = Text::new(app, "").selectable(false).width(digits + 1).wrap(WrapMode::None);
-        let text = Text::new(app, "").width(area.width).wrap(WrapMode::Char);
+        let text = Text::new(app, "").width(area.width).height(area.rows).wrap(WrapMode::Char);
         let mark = View::new(app).absolute().z_index(-1).position(Edge::Left, 0).position(Edge::Right, 0);
         parent
             .clear()
             .add(&View::new(app).row().padding_x(1).height(area.rows).child(&mark).child(&gutter).child(&text));
-        Self { area, gutter, text, mark }
+        Self { area, origin, selection: selecting.rows(&text, origin), gutter, text, mark }
     }
 }
 
@@ -137,6 +139,7 @@ pub struct FilePane {
     title: Text,
     status: Text,
     rows: View,
+    selecting: Selecting,
     window: Option<SourceWindow>,
     preview: Option<Preview>,
     lane: Lane,
@@ -177,6 +180,7 @@ impl FilePane {
         let view = View::new(app).column().child(&bar).child(&across).visible(false);
         let preview = Preview::for_path(app, &id.path());
         if let Some(preview) = &preview {
+            clicks.selecting.scroll_box(&preview.scroll);
             body.add(&preview.scroll);
         }
         body.add(&finding_line).add(&keys);
@@ -191,6 +195,7 @@ impl FilePane {
             bar,
             title,
             status,
+            selecting: clicks.selecting.clone(),
             rows,
             window: None,
             preview,
@@ -607,40 +612,61 @@ impl FilePane {
         let mut numbers = Vec::new();
         let mut text = Vec::new();
         let mut mark = None;
-        let (mut number, mut skip, mut left) = (self.top.line, self.top.row, rows);
+        // Widening the pane can leave the first line with fewer rows than were scrolled past.
+        if self.top.row > 0 {
+            self.top.row = self.top.row.min(self.rows_of(app, read, self.top.line) - 1);
+        }
+        let area = SourceArea { read: self.read, width, rows };
+        self.window.take_if(|window| window.area != area);
+        let pressed_at = self.window.as_ref().and_then(|window| window.selection.show(app, self.top));
+        self.window.take_if(|window| pressed_at.is_none() && window.origin != self.top);
+        let anchor = pressed_at.unwrap_or(self.top);
+        let (first, last) = (anchor.min(self.top), anchor.max(self.top));
+        let distance =
+            (first.line..last.line).map(|n| self.rows_of(app, read, n)).sum::<usize>() + last.row - first.row;
+        let (pressed, offset) = if anchor < self.top { (0, distance) } else { (distance, 0) };
+        let total = rows + distance;
+        let (mut number, mut skip, mut left) = (first.line, first.row, total);
+        self.shown = self.top.line..self.top.line;
         while left > 0 && number < read.count() {
-            let pieces = broken(app, &read.line(number), width);
-            // Widening the pane can leave the first line with fewer rows than were scrolled past.
-            if skip >= pieces.len() {
-                skip = pieces.len() - 1;
-                self.top.row = skip;
-            }
+            let line = read.line(number);
+            let pieces = broken(app, &line, width);
             let count = (pieces.len() - skip).min(left);
-            let here = marked == Some(number);
-            if here {
-                mark = Some((rows - left, count));
-            }
-            let mut label = if skip == 0 { format!("{:>digits$}", number + 1) } else { String::new() };
-            label.push_str(&"\n".repeat(count));
-            let color = if here { theme.foreground } else { theme.muted };
-            numbers.push(Span::styled(label, Style::new().fg(color)));
-
-            // Let the widget wrap the visible text. Only real line breaks belong in a copy.
-            if left < rows {
-                text.push(Span::raw("\n"));
-            }
             let start = pieces[..skip].iter().map(String::len).sum::<usize>();
             let end = start + pieces[skip..skip + count].iter().map(String::len).sum::<usize>();
-            text.extend(within(&self.marked_spans(&look, read, number), start..end));
+            // Let the widget wrap the text. Only real line breaks belong in a copy.
+            if left < total {
+                text.push(Span::raw("\n"));
+            }
+            let row = total - left;
+            let from = row.saturating_sub(offset);
+            let to = (row + count).saturating_sub(offset).min(rows);
+            if from < to {
+                self.shown.end = number + 1;
+                let here = marked == Some(number);
+                if here {
+                    mark = Some((from, to - from));
+                }
+                let mut label =
+                    if skip == 0 && row >= offset { format!("{:>digits$}", number + 1) } else { String::new() };
+                label.push_str(&"\n".repeat(to - from));
+                let color = if here { theme.foreground } else { theme.muted };
+                numbers.push(Span::styled(label, Style::new().fg(color)));
+                text.extend(within(&self.marked_spans(&look, read, number), start..end));
+            } else {
+                text.push(Span::raw(line[start..end].to_owned()));
+            }
             left -= count;
             (skip, number) = (0, number + 1);
         }
-        self.shown = self.top.line..number;
-        let area = SourceArea { read: self.read, top: self.top, width, rows };
-        self.window.take_if(|window| window.area != area);
-        let window = self.window.get_or_insert_with(|| SourceWindow::new(app, &self.rows, area, digits));
+        let window = self
+            .window
+            .get_or_insert_with(|| SourceWindow::new(app, &self.rows, area, anchor, digits, &self.selecting));
+        window.origin = anchor;
         window.gutter.set_text(numbers);
-        window.text.fg(theme.foreground).set_text(text);
+        // OpenTUI reapplies a selection at the cells where it began on set_text. Show those rows for the reset,
+        // then scroll to the rows now under the pointer.
+        window.text.fg(theme.foreground).scroll_to(0.0, pressed as f64).set_text(text).scroll_to(0.0, offset as f64);
         window.mark.visible(mark.is_some());
         if let Some((top, height)) = mark {
             window.mark.bg(theme.surface).position(Edge::Top, top).height(height);
@@ -825,7 +851,11 @@ mod tests {
     use lithium_protocol::request;
 
     #[test]
-    fn dragging_in_an_unfocused_source_pane_copies_the_files_line_breaks() {
+    fn scrolling_a_selection_in_an_unfocused_source_pane_copies_the_files_line_breaks() {
+        use opentui::input::{
+            MouseButton::Left,
+            MouseEventKind::{Down, Drag, Up},
+        };
         use std::cell::Cell;
         use std::rc::Rc;
 
@@ -834,14 +864,14 @@ mod tests {
         let (app, _) = showing(160, 24, thread);
         app.press("ctrl+alt+f");
         app.press("enter");
-        let passage = format!("**Start**\n\n{}\nEnd!", "long paragraph ".repeat(12));
+        let passage = format!("**Start**\n\n{}\n{}End!", "long paragraph ".repeat(12), "another line\n".repeat(32));
         let file = format!("# Notes\nBefore {passage} after");
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::File(_)), Ok(file))).unwrap();
         settled(&app);
         app.press("p");
         app.press("alt+o");
         let frame = settled(&app);
-        let at = |word: &str| {
+        let at = |frame: &str, word: &str| {
             frame
                 .lines()
                 .enumerate()
@@ -859,7 +889,14 @@ mod tests {
                 copied.set(text.to_owned());
             }
         });
-        app.drag(at("**Start**"), at("! after"));
+        let (x, y) = at(&frame, "**Start**");
+        app.mouse(Down(Left), x, y);
+        app.mouse(Drag(Left), x, y + 1);
+        for _ in passage.lines() {
+            app.scroll(x, y + 1, true);
+        }
+        let (x, y) = at(&settled(&app), "! after");
+        app.mouse(Up(Left), x, y);
 
         assert_eq!(copied.take(), passage);
     }
