@@ -5,6 +5,7 @@
 //! made, and saying why where it is not.
 
 mod accounts;
+mod adding;
 mod asked;
 mod configuration;
 mod environment;
@@ -29,6 +30,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use lithium_client::client::{Notice, Part};
 use lithium_client::data::MachineKind;
 use lithium_client::machine::Machine;
+use lithium_client::settings::adding::Add;
 use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
@@ -50,6 +52,8 @@ pub enum Act {
     Project(ProjectRow),
     /// A row of a checkout's environment.
     Environment(Edit),
+    /// A row of the page that adds a project to another machine.
+    Adding(Add),
 }
 
 impl From<ConfigAction> for Act {
@@ -70,6 +74,12 @@ impl From<Edit> for Act {
     }
 }
 
+impl From<Add> for Act {
+    fn from(add: Add) -> Self {
+        Act::Adding(add)
+    }
+}
+
 impl From<Choice> for Act {
     fn from(choice: Choice) -> Self {
         Act::Chose(choice)
@@ -85,7 +95,7 @@ impl Act {
             Act::Updates(act) => act.does(),
             Act::Notify(_) | Act::Configure(_) => "choose",
             Act::Project(row) => row.does(),
-            Act::Environment(_) => "open",
+            Act::Environment(_) | Act::Adding(_) => "open",
         }
     }
 }
@@ -433,6 +443,10 @@ impl Settings {
                 let focus = self.focus.clone();
                 self.said = self.projects.edit(edit, &mut self.cursor, &focus, window, cx);
             }
+            Act::Adding(add) => {
+                let focus = self.focus.clone();
+                self.said = self.projects.add(add, &mut self.cursor, &focus, window, cx);
+            }
         }
         let _ = window;
         cx.notify();
@@ -512,14 +526,23 @@ fn hosts(cx: &App) -> Vec<Host> {
 impl View for Settings {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Settings)];
 
-    fn available(&self, command: Command, _cx: &App) -> bool {
-        matches!(command, Command::Settings | Command::Updates)
+    fn available(&self, command: Command, cx: &App) -> bool {
+        match command {
+            Command::Settings | Command::Updates => true,
+            Command::AddToMachine => projects::addable(cx).is_some(),
+            _ => false,
+        }
     }
 
     fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
         match command {
             Command::Settings => cx.emit(Ask::PutUp(Opening::Settings(Section::General))),
             Command::Updates => cx.emit(Ask::PutUp(Opening::Settings(Section::Updates))),
+            Command::AddToMachine => {
+                if let Some(project) = projects::addable(cx) {
+                    cx.emit(Ask::PutUp(Opening::AddProject(project)));
+                }
+            }
             _ => {}
         }
     }
@@ -563,6 +586,11 @@ impl View for Settings {
         if let Opening::ProjectDefaults(project) = opening {
             let focus = self.focus.clone();
             self.said = self.projects.chose(ProjectRow::Defaults(*project), &mut self.cursor, &focus, window, cx);
+        }
+        if let Opening::AddProject(project) = opening {
+            self.enter(Section::Projects, window, cx);
+            let focus = self.focus.clone();
+            self.said = self.projects.chose(ProjectRow::Add(*project), &mut self.cursor, &focus, window, cx);
         }
         self.scroll.scroll_to_item(0);
         cx.notify();
@@ -736,7 +764,8 @@ impl View for Settings {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
-                if let Some(said) = self.projects.answered(*ticket, outcome, cx) {
+                if self.projects.heard_adding(*ticket, outcome, &mut self.cursor, cx) {
+                } else if let Some(said) = self.projects.answered(*ticket, outcome, cx) {
                     self.said = Some(said);
                 } else if let Some(said) = self.asked.answered(*ticket, outcome, &mut self.refreshed, cx) {
                     self.said = Some(said);

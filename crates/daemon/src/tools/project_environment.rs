@@ -6,7 +6,9 @@ use crate::private_files;
 use crate::private_prompt::{PrivatePrompt, ask};
 use crate::setup::AskedBy;
 use crate::thread::Thread;
-use lithium_protocol::environment::{EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment};
+use lithium_protocol::environment::{
+    EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment, suggested_file,
+};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -174,7 +176,7 @@ fn propose(caller: Caller, args: Map<String, Value>) -> CallFuture {
                 files.extend(
                     view.candidates
                         .iter()
-                        .filter(|file| private_files::suggested(file) && !choices.local.contains(*file))
+                        .filter(|file| suggested_file(file) && !choices.local.contains(*file))
                         .cloned(),
                 );
             }

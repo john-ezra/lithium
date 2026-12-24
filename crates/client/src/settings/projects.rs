@@ -3,6 +3,7 @@
 //! checkouts with the way to remove it; and the page that chooses the preferred machine. What the projects are is read
 //! from the list as [`held`] gathers it; an app draws the rows and does what a chosen row says.
 
+use super::adding::{self, Offer};
 use super::{Fit, Line, Mark};
 use crate::chooser::mode_name;
 use crate::data::{DefaultModel, Defaults, Project, ProjectAction};
@@ -21,6 +22,10 @@ pub struct ProjectHeld {
     pub checkouts: Vec<CheckoutHeld>,
     /// An empty list means there is no choice to make.
     pub homes: Vec<HomeOffered>,
+    /// None where there is no machine to add it to.
+    pub offer: Option<Offer>,
+    /// The row back to the page adding it, while [`adding::Kept::follow`] says one is kept.
+    pub adding: Option<(ProjectAt, String)>,
 }
 
 impl ProjectHeld {
@@ -77,6 +82,8 @@ pub enum ProjectRow {
     Environment(ProjectAt),
     /// Choose the preferred checkout for new threads, on a page of its own.
     Home(ProjectAt),
+    /// Add the project to another machine, on a page of its own.
+    Add(ProjectAt),
     /// Chosen only once its question is answered.
     Remove(ProjectAt),
     /// As [`ProjectRow::Home`] names the project, with the folder on the machine chosen. Chosen only once its question
@@ -88,7 +95,11 @@ impl ProjectRow {
     /// What Enter does to the row, for the keys line.
     pub fn does(self) -> &'static str {
         match self {
-            ProjectRow::Defaults(_) | ProjectRow::Setup(_) | ProjectRow::Environment(_) | ProjectRow::Home(_) => "open",
+            ProjectRow::Defaults(_)
+            | ProjectRow::Setup(_)
+            | ProjectRow::Environment(_)
+            | ProjectRow::Home(_)
+            | ProjectRow::Add(_) => "open",
             ProjectRow::Remove(_) => "remove",
             ProjectRow::MakeHome { .. } => "choose",
         }
@@ -130,7 +141,8 @@ pub fn held(
                 })
                 .collect();
             let homes = homes_offered(group, preferred, roster, home, up, fit);
-            ProjectHeld { name: fit.one_line(group.title()), home: home_held, checkouts, homes }
+            let offer = adding::offer(group, roster, up, fit);
+            ProjectHeld { name: fit.one_line(group.title()), home: home_held, checkouts, homes, offer, adding: None }
         })
         .collect()
 }
@@ -164,7 +176,7 @@ fn homes_offered(
 }
 
 /// A machine's name where it begins a row or a sentence: only this machine's is in words of Lithium's own.
-fn beginning(name: &str) -> String {
+pub(super) fn beginning(name: &str) -> String {
     if name == "this machine" { crate::search::capitalized(name) } else { name.to_owned() }
 }
 
@@ -186,7 +198,7 @@ pub fn projects<A: From<ProjectRow>>(
     for project in held {
         lines.push(Line::Heading(project.name.clone()));
         lines.extend(project.settings(starts_on, fit));
-        lines.extend(project.removals());
+        lines.extend(project.places());
     }
     lines
 }
@@ -218,15 +230,22 @@ impl ProjectHeld {
         lines
     }
 
-    pub fn removals<A: From<ProjectRow>>(&self) -> impl Iterator<Item = Line<A>> {
-        self.checkouts.iter().map(|CheckoutHeld { at, machine, folder, checkout }| {
+    /// Where it is: the way to add it to another machine, and to remove each checkout.
+    pub fn places<A: From<ProjectRow>>(&self) -> impl Iterator<Item = Line<A>> {
+        let offered = self.offer.as_ref().map(|offer| {
+            let machines: Vec<_> = offer.targets.iter().map(|target| beginning(&target.name)).collect();
+            (offer.from, machines.join(", "))
+        });
+        let add = self.adding.clone().or(offered);
+        let add = add.map(|(from, said)| row(ProjectRow::Add(from), "Add to another machine", said, false));
+        add.into_iter().chain(self.checkouts.iter().map(|CheckoutHeld { at, machine, folder, checkout }| {
             let label = match (*checkout, at.machine) {
                 (true, _) => format!("Remove checkout on {machine}"),
                 (false, Machine::HERE) => "Remove project here".to_owned(),
                 (false, _) => format!("Remove project on {machine}"),
             };
             row(ProjectRow::Remove(*at), &label, folder.clone(), false)
-        })
+        }))
     }
 }
 
@@ -293,8 +312,9 @@ pub fn starts_on(defaults: &Defaults, named: impl Fn(&DefaultModel) -> String) -
 }
 
 /// What the setup command is, under its page's title.
-pub const SETUP_SAID: &str = "Runs in each new worktree made for a thread of this project, with LITHIUM_PROJECT_ROOT and \
-                              LITHIUM_WORKTREE_PATH set. Leave it empty to run nothing.";
+pub const SETUP_SAID: &str = "Runs in each new worktree made for a thread of this project, and in the project when it \
+                              is added to another machine, with LITHIUM_PROJECT_ROOT and LITHIUM_WORKTREE_PATH set. \
+                              Leave it empty to run nothing.";
 
 /// The setting beside the command.
 pub const SETUP_WAITS: &str = "Wait for it to finish before the agent starts";

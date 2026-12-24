@@ -1,3 +1,4 @@
+mod adding;
 mod configuration;
 mod controls;
 mod display;
@@ -5,6 +6,7 @@ mod environment;
 mod lists;
 mod navigation;
 mod updates;
+use adding::Add;
 use configuration::AgentSettings;
 use environment::{Edit, Environment};
 pub use lists::Detail;
@@ -13,11 +15,12 @@ use lithium_client::settings::configuration::Action as ConfigAction;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
 use crate::fit::{cut_end, one_line, pre_wrapped, shown_reason, wrapped};
 use crate::frame::{LANE, Room};
 use crate::home::Preferences;
+use crate::keys::press;
 use crate::keys_line::KeysLine;
 use crate::list::{List, REMOVE_DROPPED};
 use crate::notify;
@@ -56,6 +59,7 @@ pub enum Act {
     Project(ProjectAt),
     Setup(ProjectAt),
     Environment(Edit),
+    Adding(Add),
     /// Choose the preferred checkout for new threads.
     Home(ProjectAt),
     /// Chosen only once its question is answered.
@@ -93,6 +97,7 @@ impl From<ProjectRow> for Act {
             ProjectRow::Setup(at) => Act::Setup(at),
             ProjectRow::Environment(at) => Act::Environment(Edit::Open(at)),
             ProjectRow::Home(at) => Act::Home(at),
+            ProjectRow::Add(at) => Act::Adding(Add::Open(at)),
             ProjectRow::Remove(at) => Act::Remove(at),
             ProjectRow::MakeHome { of, to } => Act::MakeHome { of, to },
         }
@@ -102,6 +107,12 @@ impl From<ProjectRow> for Act {
 impl From<Edit> for Act {
     fn from(edit: Edit) -> Self {
         Act::Environment(edit)
+    }
+}
+
+impl From<Add> for Act {
+    fn from(add: Add) -> Self {
+        Act::Adding(add)
     }
 }
 
@@ -131,7 +142,7 @@ impl Act {
             Act::Configure(action) if action.turns_page() => "open",
             Act::Notify(_) | Act::Configure(_) | Act::MakeHome { .. } => "choose",
             Act::StartupChecks => "toggle",
-            Act::Environment(_) | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
+            Act::Environment(_) | Act::Adding(_) | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
         }
     }
@@ -196,6 +207,7 @@ pub struct Settings {
     pub updates: Updates,
     pub configuration: AgentSettings,
     environment: Option<Environment>,
+    adding: adding::Kept,
     page: Option<Section>,
     /// The row marked while no page shows, the first row where none is.
     at: Option<Mark>,
@@ -251,6 +263,7 @@ impl Settings {
             updates: Updates::default(),
             configuration: AgentSettings::default(),
             environment: None,
+            adding: Default::default(),
             page: None,
             at: None,
             cursor: None,
@@ -411,6 +424,14 @@ impl Settings {
                 if key.matches("up") || key.matches("down") {
                     self.window.scroll(if key.matches("up") { -1 } else { 1 });
                 }
+                return None;
+            }
+        }
+        if let Some(page) = self.adding.page_mut() {
+            if let Some(add) = page.key(&press(key), back) {
+                return Some(SettingsChoice::Act(Act::Adding(add)));
+            }
+            if page.typing() {
                 return None;
             }
         }
@@ -651,12 +672,15 @@ impl Fit for TerminalFit<'_> {
 
 impl Dialog for Settings {
     fn has_input(&self) -> bool {
-        self.configuration.input.is_some() || self.environment.as_ref().is_some_and(Environment::editing)
+        self.configuration.input.is_some()
+            || self.environment.as_ref().is_some_and(Environment::editing)
+            || self.adding.page().is_some_and(|page| page.typing())
     }
 
     fn hidden(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
         self.sign_ins.hide();
         self.close_environment(around);
+        self.close_adding(around);
     }
 
     fn view(&self) -> &View {
@@ -709,6 +733,10 @@ impl Dialog for Settings {
                 self.edit_environment(edit, around);
                 DialogOutcome::Took
             }
+            Some(SettingsChoice::Act(Act::Adding(add))) => {
+                self.add(app, add, around);
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(Act::Chose(Choice::EditGroup(group)))) => {
                 self.group_defaults = group;
                 DialogOutcome::Took
@@ -739,6 +767,8 @@ impl Dialog for Settings {
     fn paste(&mut self, _app: &App, text: &str) -> DialogOutcome {
         if let Some(editor) = &mut self.environment {
             editor.paste(text);
+        } else if let Some(page) = self.adding.page_mut() {
+            page.paste(text);
         } else if let Some(input) = &mut self.configuration.input {
             input.path.extend(text.chars().filter(|c| !c.is_control()));
         }
@@ -746,7 +776,10 @@ impl Dialog for Settings {
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        if self.asking.is_some() || self.environment.as_ref().is_some_and(Environment::typing) {
+        if self.asking.is_some()
+            || self.environment.as_ref().is_some_and(Environment::typing)
+            || self.adding.page().is_some_and(|page| page.typing())
+        {
             return None;
         }
         let mark = self.window.pointed(row)?;
@@ -760,7 +793,9 @@ impl Dialog for Settings {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
-        Settings::draw(self, app, &around.held(app), around.list());
+        let mut held = around.held(app);
+        self.adding.follow(&mut held.projects);
+        Settings::draw(self, app, &held, around.list());
     }
 }
 
@@ -834,6 +869,7 @@ impl Feature for Settings {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         match command {
             Command::Defaults => matches!(model.listed(), Some(Listed::Projects(Some(_)))),
+            Command::AddToMachine => !model.starting() && model.project_to_add().is_some(),
             _ => !model.starting(),
         }
     }
@@ -908,6 +944,11 @@ impl Feature for Settings {
                 cx.cover(DialogKind::Settings);
                 cx.queue(Ask::ChooseDefaults(project));
             }
+            (Command::AddToMachine, _) => {
+                if let Some(project) = cx.model().project_to_add() {
+                    cx.queue(Ask::OpenDialog(DialogOpen::AddProject(project)));
+                }
+            }
             (Command::Settings, _) => {
                 self.open(Section::General, listed.is_some());
                 cx.cover(DialogKind::Settings);
@@ -933,6 +974,9 @@ impl Feature for Settings {
             && editor.waiting_for(ticket)
         {
             self.said = environment::heard(editor, app, answer);
+            return;
+        }
+        if self.heard_adding(app, ticket, machine, &answer, cx) {
             return;
         }
         if self.preference_request == Some(ticket) {

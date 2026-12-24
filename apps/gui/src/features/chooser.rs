@@ -125,6 +125,10 @@ impl Facts for Page<'_> {
         self.snapshot.new_thread().run_on
     }
 
+    fn addable(&self) -> Option<ProjectAt> {
+        if self.shown.is_some() { None } else { self.snapshot.new_thread().addable }
+    }
+
     fn offers_worktree(&self) -> bool {
         self.shown.is_none() && self.snapshot.new_thread().offers_worktree
     }
@@ -202,6 +206,7 @@ impl Chooser {
                     cx.emit(Ask::MoveNew { machine, folder });
                 }
             }
+            Taken::Add(project) => cx.emit(Ask::PutUp(Opening::AddProject(project))),
             Taken::Worktree(worktree) => {
                 cx.emit(Ask::Close);
                 let page = Page::of(None, cx);

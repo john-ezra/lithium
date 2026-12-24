@@ -45,6 +45,8 @@ pub enum DialogOpen {
     FirstPermissions,
     /// At the section.
     Settings(Section),
+    /// Settings, at adding the project to another machine.
+    AddProject(ProjectAt),
     Private(ThreadAt, SendId),
     Large(large::Set, Option<DraftImages>),
 }
@@ -53,7 +55,7 @@ impl DialogOpen {
     pub fn kind(&self) -> DialogKind {
         match self {
             Self::Chooser(..) | Self::FirstPermissions => DialogKind::Chooser,
-            Self::Settings(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::AddProject(_) => DialogKind::Settings,
             Self::Private(..) => DialogKind::Private,
             Self::Large(..) => DialogKind::Large,
         }
@@ -261,6 +263,10 @@ impl Dialogs {
             DialogOpen::Settings(section) => {
                 let chosen = self.settings.enter(section);
                 self.settings.chose(chosen)
+            }
+            DialogOpen::AddProject(project) => {
+                self.settings.open_adding(app, project, around);
+                DialogOutcome::Took
             }
             DialogOpen::Large(set, draft) => self.large.open(set, draft),
             DialogOpen::Private(thread, id) => self.private.open(thread, id),

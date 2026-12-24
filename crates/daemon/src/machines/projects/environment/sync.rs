@@ -11,6 +11,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// What the checkout holds is what the group has, already or as of now.
+pub(super) const CURRENT: &str = "Current";
+pub(super) const PUBLISHED: &str = "Published";
+pub(super) const CONFLICT: &str = "Conflict. Local changes preserved. Keep local or reconcile the copies.";
+
 // Save the proposed mark before contacting the hub. Losing the reply cannot turn a successful publication
 // into an unknown revision or make the next local edit look like a concurrent one.
 #[derive(Default, Serialize, Deserialize)]
@@ -171,11 +176,11 @@ impl Machines {
         let known = revision.and_then(|r| copy?.at(r.token));
         if let Some(hash) = local {
             if known.is_some_and(|mark| mark.digest == hash) {
-                return Ok(("Current", None));
+                return Ok((CURRENT, None));
             }
             if revision.is_none() || known.is_some() {
                 self.publish_file(view, file, hash, token).await?;
-                return Ok(("Published", None));
+                return Ok((PUBLISHED, None));
             }
         }
         let revision = revision.ok_or("Missing. Waiting for the first copy.")?;
@@ -184,7 +189,7 @@ impl Machines {
         if bytes.as_ref() != Some(&incoming) {
             if local.is_some_and(|hash| copy.and_then(|held| held.base.as_ref()).is_none_or(|base| base.digest != hash))
             {
-                return Ok(("Conflict. Local changes preserved. Keep local or reconcile the copies.", None));
+                return Ok((CONFLICT, None));
             }
             view.verify(git).await?;
             written = Some(private_files::write(git, root, file, bytes.as_deref(), &incoming).await?);
@@ -192,7 +197,7 @@ impl Machines {
         let base = Mark { token: revision.token, digest: digest(&incoming) };
         view.local.copies.insert(file.into(), Copy { base: Some(base), pending: None });
         view.local.save(&self.directory, view.here.project)?;
-        Ok(("Current", written))
+        Ok((CURRENT, written))
     }
 
     pub(super) async fn reconcile(&self, view: &mut View, paths: BTreeSet<String>) -> BTreeMap<String, String> {

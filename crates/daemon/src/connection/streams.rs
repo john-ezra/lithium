@@ -1,8 +1,10 @@
 use super::Connection;
+use crate::adding::Told;
+use lithium_protocol::environment::{CheckoutAdded, CheckoutStep};
 use lithium_protocol::{DaemonLine, Ended, Failure, Replied, Replier, Replies, RequestId, Sourced, Streamed, Streamer};
 use serde::Serialize;
 use std::convert::Infallible;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// What a stream's items come from, until it says how the stream ends. A stream numbered by what it follows has each
 /// item said with its number, as `(number, item)`.
@@ -15,6 +17,16 @@ impl<I: Send + 'static, O: Send + 'static> Source<I, O> for mpsc::UnboundedRecei
     async fn next(&mut self) -> Streamed<I, O> {
         let cut_short = || Streamed::End(Ended::Failed(Failure::failed("the daemon failed part way through")));
         self.recv().await.unwrap_or_else(cut_short)
+    }
+}
+
+/// Only how it stands: a step its follower was too slow to be told of goes unsaid.
+impl Source<CheckoutStep, CheckoutAdded> for watch::Receiver<Told> {
+    async fn next(&mut self) -> Told {
+        if self.changed().await.is_err() {
+            return Streamed::End(Ended::Failed(Failure::failed("the daemon failed part way through")));
+        }
+        self.borrow_and_update().clone()
     }
 }
 

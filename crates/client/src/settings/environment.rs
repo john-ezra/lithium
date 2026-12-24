@@ -92,7 +92,7 @@ fn toggle<V: Ord>(set: &mut BTreeSet<V>, item: V) {
 }
 
 /// A reason a daemon gave, on one line, as an app shows it.
-fn reason_shown(fit: &dyn Fit, reason: &str) -> String {
+pub(super) fn reason_shown(fit: &dyn Fit, reason: &str) -> String {
     match fit.one_line(reason) {
         reason if reason.is_empty() => "the reason given shows as nothing".to_owned(),
         reason => reason,

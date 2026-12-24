@@ -55,6 +55,7 @@ pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str
     }
     Some(match command {
         Command::FormGroup | Command::JoinGroup if standing.reachable => "This machine already belongs to a group",
+        Command::AddToMachine => "No other machine can take this project",
         Command::Back | Command::Forward => "No further history",
         Command::PreviousThread | Command::NextThread => "No other thread to open",
         Command::PreviousProject | Command::NextProject => "No other project to open",

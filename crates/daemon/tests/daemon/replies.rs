@@ -1,8 +1,9 @@
 use crate::client::{Client, SocketPath, start_daemon, temp_folder};
+use lithium_protocol::environment::CheckoutId;
 use lithium_protocol::{
-    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, ItemId, LinearAsk, MergeMethod,
-    OrganizeAction, ProjectId, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct, ScheduleId, SendId,
-    TerminalId, TerminalNumber, TerminalSize, ThreadId, Writer, request,
+    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, ItemId, LinearAsk, MemberId,
+    MergeMethod, OrganizeAction, ProjectId, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct, ScheduleId,
+    SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, Writer, request,
 };
 use lithiumd::{Agents, TestAgent};
 use std::collections::HashMap;
@@ -81,10 +82,12 @@ fn kind(asked: &ClientMessage) -> usize {
         M::ProviderSignIn(_) => 67,
         M::Usage(_) => 62,
         M::LetAgentsStartFast(_) => 63,
+        M::AddCheckout(_) => 68,
+        M::StopCheckout(_) => 69,
     }
 }
 
-const KINDS: usize = 68;
+const KINDS: usize = 70;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -176,6 +179,17 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::ResizeTerminal { thread, number, size }.into(),
         request::AddProject { folder: folder() }.into(),
         request::ProjectCheckout { remote: "https://example.org/team/project.git".into(), folder: None }.into(),
+        // Refused by its address before the folder is looked at.
+        request::AddCheckout {
+            remote: "elsewhere".to_owned(),
+            within: None,
+            folder: folder(),
+            from: CheckoutId { member: MemberId("nobody".to_owned()), project },
+            files: None,
+            setup: None,
+        }
+        .into(),
+        request::StopCheckout { folder: folder() }.into(),
         request::Browse { path: folder(), from: None }.into(),
         request::EditProject { machine: None, project, change: request::ProjectChange::Rename("Renamed".to_owned()) }
             .into(),

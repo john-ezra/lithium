@@ -189,6 +189,10 @@ impl Facts for feature::Model<'_> {
         feature::Model::run_on(self)
     }
 
+    fn addable(&self) -> Option<ProjectAt> {
+        feature::Model::addable(self)
+    }
+
     fn offers_worktree(&self) -> bool {
         feature::Model::offers_worktree(self)
     }
@@ -324,6 +328,9 @@ impl Dialog for Chooser {
                 if let Some(FolderAt { machine, folder }) = run_on.into_iter().find(|at| at.machine == machine) {
                     around.queue(Ask::MoveNew { machine, folder });
                 }
+            }
+            Some(Taken::Add(project)) => {
+                around.queue(Ask::OpenDialog(DialogOpen::AddProject(project)));
             }
             Some(Taken::Worktree(worktree)) => {
                 around.close();

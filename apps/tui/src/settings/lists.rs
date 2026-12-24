@@ -1,6 +1,6 @@
 //! Projects and providers open one item at a time. Search reads the same rows for every item.
 
-use super::{Act, Edit, Line, Mark, Section, Settings, SettingsValues};
+use super::{Act, Add, Edit, Line, Mark, Section, Settings, SettingsValues};
 use lithium_client::data::Defaults;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::settings::projects::{self, ProjectHeld};
@@ -32,9 +32,12 @@ impl Detail {
 
     fn of(act: Act, on: Machine) -> Option<Self> {
         match act {
-            Act::Project(at) | Act::Setup(at) | Act::Home(at) | Act::Remove(at) | Act::Environment(Edit::Open(at)) => {
-                Some(Self::Project(at))
-            }
+            Act::Project(at)
+            | Act::Setup(at)
+            | Act::Home(at)
+            | Act::Remove(at)
+            | Act::Environment(Edit::Open(at))
+            | Act::Adding(Add::Open(at)) => Some(Self::Project(at)),
             Act::Chose(
                 Choice::Connect(machine)
                 | Choice::Provider(machine, _)
@@ -90,7 +93,7 @@ impl Settings {
             let mut lines = vec![Line::Heading("Defaults and setup".into())];
             lines.extend(project.settings(&starts_on, fit));
             lines.push(Line::Heading("Checkouts".into()));
-            lines.extend(project.removals());
+            lines.extend(project.places());
             return lines;
         }
         held.projects

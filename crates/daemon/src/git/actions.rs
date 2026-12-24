@@ -502,15 +502,15 @@ impl Git {
         command
     }
 
-    /// In a session of its own, ended as the daemon stops, as Git's own are, or with the thread's others by
-    /// [`Self::end_all_of`].
+    /// In a session of its own, ended as the daemon stops, as Git's own are, or, of a thread, with the thread's others
+    /// by [`Self::end_all_of`].
     pub(crate) fn start_own(
         &self,
-        thread: ThreadId,
+        thread: Option<ThreadId>,
         named: &'static str,
         command: &mut tokio::process::Command,
     ) -> io::Result<RunningGroup> {
-        self.groups.start_session_of(Some(thread), named, command)
+        self.groups.start_session_of(thread, named, command)
     }
 
     pub(crate) async fn end_all_of(&self, thread: ThreadId) {

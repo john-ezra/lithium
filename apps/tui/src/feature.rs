@@ -264,6 +264,18 @@ impl<'a> Model<'a> {
         self.daemons.run_on(self.on)
     }
 
+    /// The new thread's project, where another machine could be given it; nothing for a thread.
+    pub fn addable(&self) -> Option<ProjectAt> {
+        if self.shown.is_some() { None } else { self.daemons.new_addable(self.on) }
+    }
+
+    /// The project of the page's thread, or of its new thread, where another machine could be given it.
+    pub fn project_to_add(&self) -> Option<ProjectAt> {
+        let Some(id) = self.shown else { return self.addable() };
+        let project = ProjectAt::new(id.machine, self.thread(id)?.project);
+        self.daemons.can_add(project).then_some(project)
+    }
+
     pub fn can_change_host(&self) -> bool {
         self.run_on().iter().any(|at| at.machine != self.on)
     }

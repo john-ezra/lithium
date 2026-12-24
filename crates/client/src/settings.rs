@@ -7,6 +7,7 @@
 //! `A`, since each app has rows of its own beside the shared ones; a row the library makes is marked by a [`Choice`],
 //! which the app's type is made from.
 
+pub mod adding;
 pub mod configuration;
 pub mod environment;
 mod index;
@@ -103,7 +104,7 @@ impl Section {
             Section::Providers => "Providers by machine, launch options and text generation",
             Section::Threads => "Permissions and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
-            Section::Projects => "Defaults, setup, private files, secrets and checkouts",
+            Section::Projects => "Defaults, setup, private files, secrets and machines",
             Section::SourceControl => "Connect Linear for the group",
             Section::Environments => "Form or join a group, add machines and manage connections",
             Section::Archive => "Archived threads",
@@ -195,6 +196,8 @@ impl Section {
                 "environment",
                 "secrets",
                 ".env",
+                "clone",
+                "add to another machine",
             ],
             Section::SourceControl => &["source control & issues", "issues", "tracker", "api key", "teams"],
             Section::Environments => &[

@@ -129,6 +129,7 @@ Connect only your own machines: each can run agents with the accounts signed in 
 - Track usage limits, loaded skills, and [tokens and estimated API cost](docs/TECHNICAL.md#tokens-and-cost) across machines with `/usage`.
 - Split, resize, move, and zoom panes per thread with `Ctrl+X r`, and run multiple persistent terminals per thread.
 - Connect Linear once for the group in **Settings > Linear** to link and manage issues.
+- Add a project to another machine with its private files and setup command, from the machine picker of a new thread.
 - Sync selected Git-ignored project files across checkouts and store missing secrets through a masked dialog in **Settings > Projects**.
 - Schedule recurring agent prompts in **Settings > Scheduled tasks**.
 - Share favorite models and [display preferences](docs/TECHNICAL.md#shared-preferences) across machines.

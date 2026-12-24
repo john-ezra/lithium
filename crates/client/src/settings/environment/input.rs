@@ -65,14 +65,14 @@ impl Input {
         }
     }
 
-    pub(super) fn set_typed(&mut self, text: &str) {
+    pub(in crate::settings) fn set_typed(&mut self, text: &str) {
         if let Some(typed) = self.typed() {
             *typed = text.to_owned();
         }
     }
 
     /// Ctrl+U clears it, Backspace takes off the last character, and a character typed is added.
-    pub(super) fn key(&mut self, press: &Press) {
+    pub(in crate::settings) fn key(&mut self, press: &Press) {
         let text = match self {
             Self::Value { value, .. } => return value.key(press),
             other => other.typed().expect("only the value is not typed as text"),
@@ -95,7 +95,7 @@ impl Input {
 
     /// Pasted as one line, the line break a copy often ends with left off; the value as [`SecretInput::paste`] takes
     /// it.
-    pub(super) fn paste(&mut self, text: &str) {
+    pub(in crate::settings) fn paste(&mut self, text: &str) {
         match self {
             Self::Value { value, .. } => value.paste(text),
             other => {

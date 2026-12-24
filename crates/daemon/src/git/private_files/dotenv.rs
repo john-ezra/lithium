@@ -1,12 +1,8 @@
 use super::{LIMIT, TOO_LARGE, validate};
+use lithium_protocol::environment::is_dotenv;
 use std::io;
 
 const UNSUPPORTED: &str = "Use a UTF-8 environment file with one assignment per line and only one entry for this name.";
-
-pub(super) fn destination(path: &str) -> bool {
-    let file = path.rsplit('/').next().unwrap();
-    matches!(file, ".env" | ".dev.vars") || file.strip_prefix(".env.").is_some_and(|suffix| !suffix.is_empty())
-}
 
 fn variable(name: &str) -> bool {
     name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
@@ -15,7 +11,7 @@ fn variable(name: &str) -> bool {
 
 pub(crate) fn validate_secret(path: &str, name: &str) -> Result<(), String> {
     validate(path)?;
-    if !destination(path) {
+    if !is_dotenv(path) {
         return Err("Choose .env, .env.local, another .env.* file or .dev.vars.".into());
     }
     if !variable(name) || name.len() > LIMIT {

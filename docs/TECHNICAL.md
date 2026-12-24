@@ -333,7 +333,8 @@ lithium preferences reset <key>
 
 ### Project setup, environments, and integrations
 
-- **Worktree setup command.** Set under **Settings > Projects**. The daemon runs it in your login shell for each new worktree with `LITHIUM_PROJECT_ROOT`, `LITHIUM_WORKTREE_PATH`, `NO_COLOR=1`, and `FORCE_COLOR=0` set, and stdin closed.
+- **Adding a project to another machine.** Choose **Add to another machine** where a new thread picks its machine, or under **Settings > Projects**. The other machine clones the project's Git remote with its own Git sign-in, including submodules, and suggests the same place under your home folder. If an SSH remote refuses the sign-in it tries HTTPS, and for GitHub the other way round. The private files you choose then join private file sharing, and the setup command runs last. A checkout that is already in the folder is used as it is, and a private file there that differs is kept and reported. That machine finishes the work even if you close Lithium, but only an open Lithium can say how it went. Commits you have not pushed stay behind.
+- **Setup command.** Set under **Settings > Projects**. The daemon runs it in your login shell for each new worktree, and in a project added from another machine unless you turn it off there, with `LITHIUM_PROJECT_ROOT`, `LITHIUM_WORKTREE_PATH`, `NO_COLOR=1`, and `FORCE_COLOR=0` set, and stdin closed.
 - **Private file sharing.** Under **Settings > Projects**, select a project and open **Environment** to sync untracked, Git-ignored regular files up to 1 MiB between participating checkouts over encrypted links. Lithium copies selected files into new worktrees before running setup.
 - **Project secrets.** When you enter a secret in the masked dialog, Lithium writes it to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without putting it in chat history or logs. Any command or agent with file access can still read that file.
 - **Scheduled tasks.** Minimum interval under **Settings > Scheduled tasks** is 1 minute, or `60000` ms.
@@ -471,6 +472,7 @@ The table below lists every command name for `keybindings.json` and its default 
 | Turn into project | `thread.turnIntoProject` | `m` | List |
 | Unarchive thread | `thread.unarchive` | `u` | Archive |
 | Add project | `project.add` | `a` | List |
+| Add project to another machine | `project.addToMachine` | None | Page |
 | Hide or show projects column | `sidebar.collapse` | `Ctrl+X ;`, `Alt+;` | Page, list, panes except terminals |
 | Hide or show details column | `threadPanel.toggle` | `Ctrl+X '`, `Alt+'` | Page, list, panes except terminals |
 | Open settings | `settings.open` | `Ctrl+X ,`, `Alt+,` | Page, list, panes except terminals |

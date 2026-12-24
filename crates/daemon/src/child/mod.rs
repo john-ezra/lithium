@@ -1,4 +1,5 @@
 pub(crate) mod group;
+pub(crate) mod watched;
 
 use group::Groups;
 use lithium_protocol::ThreadId;
