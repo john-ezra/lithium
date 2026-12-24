@@ -4,7 +4,8 @@
 //!
 //! Source shows the file's lines, numbered. A Markdown file opens in Preview unless a link names a line, which belongs
 //! to Source, and the user switches between the two. Find searches the original text once per change, without keeping
-//! a list of matches.
+//! a list of matches. An image opens as its picture, fitted to the pane, by its name alone, as T3 Code's viewer judges
+//! one with [`links::is_picture`](crate::conversation::links::is_picture).
 
 use crate::data::folded;
 use crate::find;
@@ -22,6 +23,9 @@ pub const FORMATTED_MOST: usize = 4 * 1024 * 1024;
 
 /// Said where the file shows, while its daemon reads it.
 pub const READING: &str = "Reading the file…";
+
+/// Why a file named as an image does not show, where what it holds cannot be drawn.
+pub const UNDRAWN: &str = "it does not hold an image that can be shown";
 
 /// Said where the file would show, of a read that failed for `reason`, in the daemon's words or the link's.
 pub fn refused(reason: &str) -> String {
@@ -239,7 +243,7 @@ impl Finding {
 pub struct Standing {
     /// Find is open.
     pub finding: bool,
-    /// The file is read.
+    /// The file is read, and shows as lines: a picture has none to scroll or to find in.
     pub read: bool,
     /// Find looks through it.
     pub searchable: bool,
@@ -360,10 +364,12 @@ pub enum Read {
     Refused,
     /// Read, with this many lines.
     Lines(usize),
+    /// Read, and shown as its picture, this many pixels wide and high.
+    Picture(u32, u32),
 }
 
-/// What the pane's bar says of the file at its right: how its read stands, which view shows, or how many lines it
-/// has; and `on`, the machine it is on, where that is another than the thread shown's, as the page's bar names a
+/// What the pane's bar says of the file at its right: how its read stands, which view shows, how many lines it has, or
+/// how large its picture is, as T3 Code says it; and `on`, the machine it is on, where that is another than the thread shown's, as the page's bar names a
 /// thread's. `down` stands in for what it says of the file, where its daemon cannot be reached.
 pub fn status(read: Read, standing: &Standing, on: Option<&str>, down: Option<&str>) -> String {
     let status = match (down, read) {
@@ -373,6 +379,7 @@ pub fn status(read: Read, standing: &Standing, on: Option<&str>, down: Option<&s
         (None, Read::Lines(_)) if standing.previews => if standing.source { "Source" } else { "Preview" }.to_owned(),
         (None, Read::Lines(1)) => "1 line".to_owned(),
         (None, Read::Lines(count)) => format!("{count} lines"),
+        (None, Read::Picture(wide, high)) => format!("{wide} × {high}"),
     };
     match on {
         Some(on) if status.is_empty() => format!("on {on}"),

@@ -1,5 +1,6 @@
 //! The file viewer drawn in a terminal. What it shows and what its keys do are the client library's, in
-//! [`lithium_client::viewer`]. Source draws only the rows that fit, so even a large file costs a screenful to draw.
+//! [`lithium_client::viewer`]. Source draws only the rows that fit, so even a large file costs a screenful to draw. An
+//! image is as large as the pane allows, as the large view has one as large as the terminal does.
 
 mod preview;
 
@@ -13,7 +14,9 @@ use crate::frame::{Lane, Room};
 use crate::highlight;
 use crate::keys_line::KeysLine;
 use crate::links::{self, Target};
-use lithium_client::daemons::Ticket;
+use crate::picture::{Picture, Shape};
+use lithium_client::conversation::links::is_picture;
+use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::keys::{Command, Hint, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
@@ -22,7 +25,7 @@ use lithium_client::response::Response;
 use lithium_client::response::files::FilesResponse;
 use lithium_client::viewer::{self, Does, FileText, Finding, Read, Scroll, Standing, shown};
 use opentui::input::{KeyCode, KeyEvent, Modifiers};
-use opentui::native::WrapMode;
+use opentui::native::{Image, WrapMode};
 use opentui::prelude::*;
 use opentui::style::{Span, Style};
 use opentui::syntax::Capture;
@@ -43,7 +46,16 @@ pub enum ViewerRequest {
 enum State {
     Reading,
     Read(LoadedFile),
+    Picture(LoadedPicture),
     Refused(String),
+}
+
+struct LoadedPicture {
+    picture: Picture,
+    /// Its own size, in pixels.
+    size: (u32, u32),
+    /// The shape of the terminal's cells as it was last fitted by.
+    cells: f64,
 }
 
 /// What colors the lines of the file a read brought, found apart from the interface. Taken by the pane that asked.
@@ -207,12 +219,9 @@ impl FilePane {
         (self.line, self.reveal) = (Some(line), true);
     }
 
-    /// Only the latest request's answer is taken. One that failed leaves no earlier read in place, since the file may
-    /// be gone. `named` is the file's path, which says its language.
-    pub fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&str, &str>, named: &str) {
-        if self.asked != Some(ticket) {
-            return;
-        }
+    /// One that failed leaves no earlier read in place, since the file may be gone. `named` is the file's path, which
+    /// says its language.
+    fn answered(&mut self, app: &App, ticket: Ticket, said: Result<&str, &str>, named: &str) {
         (self.asked, self.read) = (None, Some(ticket));
         self.state = match said {
             Ok(text) => {
@@ -225,6 +234,27 @@ impl FilePane {
             Err(why) => State::Refused(viewer::refused(&one_line(app, why))),
         };
         self.search(app);
+    }
+
+    /// As [`FilePane::answered`], of an image.
+    fn pictured(&mut self, app: &App, ticket: Ticket, said: Result<&[u8], &str>, named: &str) {
+        (self.asked, self.read) = (None, Some(ticket));
+        let drawn = said.and_then(|bytes| {
+            let image = Image::decode(app.session().context(), bytes).map_err(|_| viewer::UNDRAWN)?;
+            let size = image.info().map(|info| (info.width, info.height)).map_err(|_| viewer::UNDRAWN)?;
+            Ok((image, size))
+        });
+        let (image, size) = match drawn {
+            Ok(drawn) => drawn,
+            Err(why) => return self.not_read(app, why),
+        };
+        let label = one_line(app, named.rsplit(['/', '\\']).next().unwrap_or(named));
+        let picture = Picture::new(app, &label, Shape::whole(app));
+        picture.show(&image);
+        self.window = None;
+        let stage = View::new(app).column().grow(1.0).align_items(Align::Center).justify(Justify::Center);
+        self.rows.clear().add(&stage.child(picture.view()));
+        self.state = State::Picture(LoadedPicture { picture, size, cells: app.session().cell_aspect() });
     }
 
     /// Only what colors the file this pane last read.
@@ -489,6 +519,7 @@ impl FilePane {
             State::Reading => Read::Reading,
             State::Refused(_) => Read::Refused,
             State::Read(read) => Read::Lines(read.count()),
+            State::Picture(LoadedPicture { size: (wide, high), .. }) => Read::Picture(*wide, *high),
         };
         let previewing = self.active_preview().is_some();
         let readable = previewing && *self.readable.get_or_insert(drawing.readable);
@@ -544,10 +575,16 @@ impl FilePane {
         }
         let inside = usize::from(self.room.width()).saturating_sub(2);
         let rows = self.body_rows();
+        if let State::Picture(shown) = &mut self.state {
+            shown.cells = app.session().cell_aspect();
+            let [columns, rows] = [inside, rows].map(|cells| u16::try_from(cells.max(1)).unwrap_or(u16::MAX));
+            shown.picture.reshape(Shape::Within { columns, rows });
+            return;
+        }
         let said = match &self.state {
-            State::Reading => Some(("Reading the file…".to_owned(), theme.muted)),
+            State::Reading => Some((viewer::READING.to_owned(), theme.muted)),
             State::Refused(why) => Some((why.clone(), theme.error)),
-            State::Read(_) => None,
+            State::Read(_) | State::Picture(_) => None,
         };
         if let Some((said, color)) = said {
             self.window = None;
@@ -652,10 +689,10 @@ fn digits(count: usize) -> usize {
     count.max(1).to_string().len()
 }
 
-/// Its find is its own, as the page's is the page's.
+/// Its find is its own, as the page's is the page's. A picture has none.
 impl Feature for FilePane {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
-        command == Command::Find && model.shown().is_some()
+        command == Command::Find && model.shown().is_some() && !is_picture(&self.id.path())
     }
 
     fn run(&mut self, app: &App, command: Command, _: &mut dyn Context) {
@@ -664,16 +701,27 @@ impl Feature for FilePane {
         }
     }
 
+    /// The terminal says how large its cells are a moment after each resize, and a picture is fitted by it.
+    fn refresh(&mut self, app: &App, _: &mut dyn Context) -> bool {
+        matches!(&self.state, State::Picture(shown) if shown.cells != app.session().cell_aspect())
+    }
+
+    /// Only the latest request's answer is taken.
     fn heard(&mut self, app: &App, ticket: Ticket, _machine: Machine, answer: Answer, _: &mut dyn Context) {
         if self.asked != Some(ticket) {
             return;
         }
-        let read = match answer {
-            Answer::Response(Response::Files(FilesResponse::File(read))) => read,
-            Answer::Response(_) => return,
-            Answer::Dropped => return self.unanswered(app, DROPPED),
-        };
-        self.answered(app, ticket, read.as_deref().map_err(String::as_str), &self.id.path());
+        let named = self.id.path();
+        match answer {
+            Answer::Response(Response::Files(FilesResponse::File(read))) => {
+                self.answered(app, ticket, read.as_deref().map_err(String::as_str), &named);
+            }
+            Answer::Response(Response::Files(FilesResponse::Picture(read))) => {
+                self.pictured(app, ticket, read.as_ref().map(|bytes| &*bytes.0).map_err(String::as_str), &named);
+            }
+            Answer::Response(_) => {}
+            Answer::Dropped => self.unanswered(app, DROPPED),
+        }
     }
 }
 
@@ -755,7 +803,12 @@ impl FilePane {
         if let Some(replaced) = self.asked.take() {
             cx.stop_hearing(replaced);
         }
-        self.asked = up.then(|| cx.daemons().read_file(thread, self.id.path()).ok()).flatten();
+        let path = self.id.path();
+        let ask = |daemons: &mut Daemons| match is_picture(&path) {
+            true => daemons.read_picture(thread, path),
+            false => daemons.read_file(thread, path),
+        };
+        self.asked = up.then(|| ask(cx.daemons()).ok()).flatten();
         if let Some(asked) = self.asked {
             cx.hear(asked);
         }
