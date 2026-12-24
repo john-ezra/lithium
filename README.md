@@ -24,7 +24,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 ## Check your agent's work
 
-[![A side-by-side diff that spaces out webhook retries, with a question on line 6, above a conversation and test results.](docs/CODE-REVIEW.svg)](docs/CODE-REVIEW.svg?raw=true)
+[![A conversation beside a diff that spaces out webhook retries, with a question on line 13 and test results below.](docs/CODE-REVIEW.svg)](docs/CODE-REVIEW.svg?raw=true)
 
 - **Diff view.** Press `Ctrl+X c` to see changes for one turn or the whole thread, side by side or in one column.
 - **Line comments.** Mark lines in the diff and attach a question to your next message.
