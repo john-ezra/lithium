@@ -866,6 +866,32 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     let owner = task.member.clone().expect("reconnecting a task needs its original owner");
     let named = RemoteChild { machine: "Mac mini".to_owned(), member: Some(owner), thread: child.id };
     assert_eq!(here[0].remote_children, [named]);
+
+    client.call(request::RemoveProject { project: thread.project }).await.unwrap();
+    let archived = Client::join(&far.0).await.open(child.id).await;
+    assert!(archived.place.archived.is_some(), "the remote subagent became a standalone thread");
+    assert_eq!(archived.items, child.items);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_completed_remote_subagents_preserves_a_terminal_in_a_side_chat() {
+    use lithium_protocol::{TerminalNumber, TerminalSize};
+
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (_claude, mut there, project) = reaching(&path, &far).await;
+    let mut child = there.start("test", &project.folder).await;
+    there.exchange(&mut child, "Say hello.").await;
+    let mut chat = there.opened(request::SideChat { thread: child.id, send_id: SendId::new().unwrap() }).await.unwrap();
+    let shell =
+        request::OpenTerminal { thread: chat.id, number: TerminalNumber(1), size: TerminalSize { cols: 80, rows: 24 } };
+    let mut terminal = Client::join(&far.0).await;
+    terminal.send(shell).await;
+    there.follow_until(&mut chat, |t| !t.terminals.is_empty()).await;
+
+    let mut from_parent = Client::join_on(&path.0, "Mac mini").await;
+    from_parent.call(request::ArchiveSubagents { threads: vec![child.id] }).await.unwrap();
+    let chat = Client::join(&far.0).await.open(chat.id).await;
+    assert!(chat.place.archived.is_none() && !chat.terminals.is_empty());
 }
 
 /// What an agent reads goes on to its provider, so a paired machine's address must be in none of it.

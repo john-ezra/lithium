@@ -119,6 +119,8 @@ pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 
 pub const ADD_CHECKOUT: &str = "add_checkout";
 
+pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
+
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -129,7 +131,10 @@ pub struct Hello {
 
 impl Hello {
     pub fn current() -> Self {
-        Self { protocol: PROTOCOL_VERSION, capabilities: vec![PROVIDER_SIGN_IN.into(), ADD_CHECKOUT.into()] }
+        Self {
+            protocol: PROTOCOL_VERSION,
+            capabilities: vec![PROVIDER_SIGN_IN.into(), ADD_CHECKOUT.into(), ARCHIVE_SUBAGENTS.into()],
+        }
     }
 
     pub fn is_compatible(&self) -> bool {
@@ -241,6 +246,7 @@ requests! {
         Seen => (),
         MarkUnread => (),
         Organize => (),
+        ArchiveSubagents => (),
         RegenerateTitle => Retitled,
         PullRequestAct => PullRequestActOutcome,
         PullRequest => PullRequestDetail,

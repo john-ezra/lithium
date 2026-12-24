@@ -581,7 +581,7 @@ pub fn deleted_with(list: &ThreadList, id: ThreadAt) -> usize {
     found.len() - 1
 }
 
-/// A task delegated to another machine has its thread there, which no deletion here reaches.
+/// Deleting the parent leaves tasks still running on other machines alone.
 pub fn running_elsewhere(list: &ThreadList, family: &Family, id: ThreadAt) -> usize {
     let running = |child: &&ThreadAt| {
         child.machine != id.machine

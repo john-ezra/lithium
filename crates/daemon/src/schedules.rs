@@ -120,6 +120,10 @@ impl Schedules {
         Ok(schedules)
     }
 
+    pub(crate) fn enabled_threads(&self) -> HashSet<ThreadId> {
+        self.lock().tasks.iter().filter(|kept| kept.task.enabled).filter_map(|kept| kept.task.thread).collect()
+    }
+
     pub(crate) fn list(&self) -> Vec<ScheduledTask> {
         self.counted().1
     }
