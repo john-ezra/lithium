@@ -94,7 +94,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
             _ => self.target.name(),
         };
         match name {
-            Some(name) => format!("{} · Skills & Instructions", fit.one_line(name)),
+            Some(name) => format!("Skills & Instructions / {}", fit.one_line(name)),
             None => "Skills & Instructions".into(),
         }
     }
@@ -363,10 +363,10 @@ impl<T: Copy + Eq> Group<T> {
                     {
                         lines.push(choice(Action::Select(machine), "Open library", &name, false));
                     } else {
-                        say(fit, lines, &name);
+                        lines.push(Line::Status { name: "Source".into(), said: name });
                     }
                     if let Some(folder) = source.folder() {
-                        say(fit, lines, &folder.path);
+                        lines.push(Line::Status { name: "Folder".into(), said: fit.one_line(&folder.path) });
                     }
                     lines.push(row(
                         Edit::Enabled,
@@ -400,9 +400,10 @@ impl<T: Copy + Eq> Group<T> {
                     if let Some(machine) = r.configurable() {
                         lines.push(row(Edit::Status(machine), &name, &fit.one_line(&description), false));
                     } else {
-                        say(fit, lines, &format!("{name} · {description}"));
+                        lines.push(Line::Status { name, said: fit.one_line(&description) });
                     }
                 }
+                lines.push(Line::Heading("Actions".into()));
                 lines.push(choice(Action::Open, "Refresh", "Check all machines", false));
             }
             Page::Folders => {
@@ -420,7 +421,7 @@ impl<T: Copy + Eq> Group<T> {
                             false,
                         ));
                     } else {
-                        say(fit, lines, &format!("{name} · {}", r.description(catalogue, false)));
+                        lines.push(Line::Status { name, said: fit.one_line(&r.description(catalogue, false)) });
                     }
                 }
                 lines.push(row(Edit::Back, "Back", "", false));

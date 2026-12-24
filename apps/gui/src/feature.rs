@@ -1,5 +1,5 @@
 //! What a part of the window is, and what it may ask of the shell around it: the contract every feature slice builds
-//! to. `docs/TECHNICAL.md` says the same in short.
+//! to.
 //!
 //! # Views and features
 //!
@@ -327,7 +327,7 @@ pub enum Opening {
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
-    /// Issues, at the personal API key that connects Linear, as Settings > Source control & issues opens it.
+    /// Issues, at the personal API key that connects Linear, as Settings > Linear opens it.
     LinearKey,
     /// First launch offers where to work. Other openings go straight to the agent picker.
     Welcome { on: Machine, first: bool },

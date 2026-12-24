@@ -47,6 +47,12 @@ pub enum Placement {
     Top,
     Center,
     FullScreen,
+    /// A stable frame for related views. The navigation uses the reserved columns on the left.
+    Fixed {
+        width: u16,
+        height: u16,
+        left: u16,
+    },
 }
 
 pub struct Layer {
@@ -100,20 +106,29 @@ impl Layer {
         let top = (height / 4).min(height.saturating_sub(LEAST + SPACING + CLEAR)).max(CLEAR);
         let (above, justify) = match placement {
             Placement::Top => (top, Justify::Start),
-            Placement::Center => (0, Justify::Center),
+            Placement::Center | Placement::Fixed { .. } => (0, Justify::Center),
             Placement::FullScreen => (0, Justify::Start),
         };
         self.view.bg(theme.background.with_alpha(theme::SCRIM_ALPHA)).padding_edge(Edge::Top, above).justify(justify);
         fill(&theme, &self.panel);
         let fills = placement == Placement::FullScreen;
         self.fills.set(fills);
+        let sides = if fills { 0 } else { SIDES };
+        let left = if let Placement::Fixed { left, .. } = placement { left } else { 0 };
+        // A physical edge overrides horizontal padding even after the next dialog opens.
+        self.panel.padding_edge(Edge::Left, sides + left).padding_edge(Edge::Right, sides).padding_y(u16::from(!fills));
         if fills {
-            self.panel.size(width, height).padding_x(0).padding_y(0);
+            self.panel.size(width, height);
             self.room.set(width, height);
             return;
         }
+        if let Placement::Fixed { width, height, left } = placement {
+            self.panel.size(width, height);
+            self.room.set(width.saturating_sub(2 * SIDES + left), height.saturating_sub(SPACING));
+            return;
+        }
         let panel = self.width.min(width.saturating_sub(2 * MARGIN));
-        self.panel.size(panel, Length::Auto).padding_x(SIDES).padding_y(1);
+        self.panel.size(panel, Length::Auto);
         self.room.set(panel.saturating_sub(2 * SIDES), height.saturating_sub(top + SPACING + CLEAR));
     }
 }
@@ -168,7 +183,8 @@ pub fn content(app: &App, title: &Text, aside: Option<&Text>, body: &View, keys:
         header.add(aside);
     }
     let keys = keys.margin_edge(Edge::Top, 1);
-    View::new(app).column().child(&header).child(body).child(&keys).visible(false)
+    let footer = View::new(app).margin_edge(Edge::Top, Length::Auto).child(&keys);
+    View::new(app).column().grow(1.0).basis(Length::Auto).child(&header).child(body).child(&footer).visible(false)
 }
 
 pub fn apply_theme(app: &App, title: &Text, aside: Option<&Text>, keys: &Text) {

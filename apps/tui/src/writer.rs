@@ -196,7 +196,7 @@ mod tests {
         let (app, sent) = showing(100, 24, earlier());
         let writers = vec!["antigravity".to_owned(), "claude".to_owned(), "codex".to_owned()];
         app.proxy().send(WorkspaceUpdate::Writer { writer: Writer::default(), writers }).unwrap();
-        in_settings(&app, &["Providers", "Text generation model"]);
+        in_settings(&app, &["Providers", "This machine", "Text generation model"]);
         let model =
             |id: &str, name: &str| Model { id: id.to_owned(), name: name.to_owned(), description: String::new() };
         let models = vec![model("gpt-6-luna", "GPT-6 Luna"), model("gpt-6", "GPT-6")];

@@ -160,7 +160,7 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
             others.join(", ")
         ));
         warnings.push(
-            "To keep their group, transfer the hub first in Settings > Environments, or with lithium pair --move-hub \
+            "To keep their group, transfer the hub first in Settings > Machines, or with lithium pair --move-hub \
              <name>."
                 .to_owned(),
         );
@@ -257,7 +257,7 @@ fn leave(departure: Departure) {
     let left = runtime.map_err(|error| error.to_string()).and_then(|runtime| runtime.block_on(departure.leave()));
     if let Err(why) = left {
         println!(
-            "The group still lists this machine: {}. Remove {name} on another machine, in Settings > Environments or \
+            "The group still lists this machine: {}. Remove {name} on another machine, in Settings > Machines or \
              with lithium pair --forget {name:?}.",
             why.trim_end_matches('.')
         );

@@ -91,7 +91,25 @@ impl Action {
     pub fn turns_page(self) -> bool {
         matches!(
             self,
-            Action::Select(_) | Action::Group(_) | Action::Preview(_) | Action::Native(_) | Action::Conflict(_)
+            Action::Select(_)
+                | Action::Group(
+                    machines::Edit::Folders
+                        | machines::Edit::Status(_)
+                        | machines::Edit::Review(_)
+                        | machines::Edit::Enabled
+                )
+                | Action::Peers(peers::Edit::Open | peers::Edit::Manage)
+                | Action::Preview(
+                    preview::Page::Open
+                        | preview::Page::Locations
+                        | preview::Page::Issues
+                        | preview::Page::Skill(_)
+                        | preview::Page::Compare
+                        | preview::Page::Review
+                        | preview::Page::Files
+                )
+                | Action::Native(native::Page::Open(_) | native::Page::Review)
+                | Action::Conflict(conflict::Page::Open(_))
         )
     }
 
@@ -443,7 +461,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
             return peers::lines(fit, lines, folder, peers, (!enabled).then_some(draft));
         }
         lines.push(Line::Heading(heading.into()));
-        say(lines, &fit.one_line(&folder.path));
+        lines.push(Line::Status { name: "Folder".into(), said: fit.one_line(&folder.path) });
         if self.choosing_directory()
             && let Target::Selected(target) = &self.target
             && !target.worker
