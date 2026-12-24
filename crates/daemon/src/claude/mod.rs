@@ -951,11 +951,13 @@ impl ClaudeAgent {
                 self.kept = Some(kept);
                 return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));
             }
+            // Letting go of this Claude would end what it runs in the background.
+            let stoppable = (!kept.background).then_some(&mut *turn);
             let readying = async {
                 let (model, flags) = (kept.set_model(&on.model).await?, kept.set_flags(&on).await?);
                 Some((model, flags, kept.content(prompt).await))
             };
-            if reuse && let Some((model, flags, content)) = unless_stopped(Some(&mut *turn), readying).await? {
+            if reuse && let Some((model, flags, content)) = unless_stopped(stoppable, readying).await? {
                 let content = match attach::content(content, turn.attachments(), &mut self.sent).await {
                     Ok(content) => content,
                     Err(failed) => {
