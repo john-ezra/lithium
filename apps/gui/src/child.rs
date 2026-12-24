@@ -1,42 +1,39 @@
 //! A thread in a pane beside the page's, as the terminal interface shows one. A subagent's conversation is there to
-//! read as it streams, and Enter opens it as the page's thread to write to it. A side chat lives inside its thread and is
-//! never the page's, so, as T3 Code's side chat pane has its own composer, its pane has a message box of its own, and
-//! shows what it asks for review in the box's place, as the page does. Its bar names the thread, whose it is and the
-//! agent it runs on, and says how it stands.
+//! read as it streams, and Enter opens it as the page's thread to write to it; its bar names the thread, whose it is and
+//! the agent it runs on, and says how it stands. A side chat lives inside its thread and is never the page's, so, as T3
+//! Code shows one in the view its threads show in, it shows here on a page of its own.
 //!
-//! What it shows are the page's own views made for its thread: [`Conversation`], [`Request`] and [`MessageBox`]. It
-//! offers each key down their layers in the order the thread's pane has them, so that a side chat takes keys as the
-//! page does. How the bar names it, what it says, and when a side chat may be added to the thread's message or goes
-//! unused are the client library's, in [`lithium_client::beside`].
+//! That page is the window's own, each of its views made for the side chat: [`Page`], [`Activity`], [`Request`] and
+//! [`MessageBox`], held as the shell holds the window's, in a [`Features`] that draws them and says which hears a key.
+//! So a side chat looks and works as the thread does. How a subagent's bar names it, what it says, and when a side chat
+//! may be added to the thread's message or goes unused are the client library's, in [`lithium_client::beside`].
 
 use crate::conversation::Conversation;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, Opening, PaneBar, View, Word};
-use crate::features::{MessageBox, Request, chooses};
+use crate::feature::{
+    Ask, Asked, BarPart, Confirmation, Features, Heard, KeyState, Opening, PaneBar, Registered, View, Word,
+};
+use crate::features::{Activity, MessageBox, Page, Request, chooses};
 use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::look::{self, Look, MARGIN};
 use crate::shown::Showing;
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke,
-    ParentElement, Render, StyleRefinement, Styled, Subscription, Window, div,
+    App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke,
+    ParentElement, Render, StyleRefinement, Styled, Window, div,
 };
-use lithium_client::beside::{self, Pressed};
+use lithium_client::beside::{self, Doing, Pressed};
 use lithium_client::client::{Notice, OfThread, Outcome, Ticket};
 use lithium_client::keys::PaneKeys;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::ThreadAt;
-use lithium_client::panes::kept;
 use lithium_client::response::Response;
-use lithium_client::unsent::DraftOf;
+use lithium_client::unsent::{DraftOf, EDIT_IN_BOX, EditTakenUp};
 use std::sync::Arc;
 
 pub struct ChildPane {
     at: ThreadAt,
     focus: FocusHandle,
-    conversation: (Entity<Conversation>, Subscription),
-    /// A side chat's own request and message box, made once its thread is known to be one.
-    side_chat: Option<SideChat>,
+    shows: Shows,
     /// Its thread asked for, where the library held no copy of it, until the daemon answers.
     opening: Option<Ticket>,
     /// Why its thread could not be opened, said until it is.
@@ -45,22 +42,45 @@ pub struct ChildPane {
     deleting: bool,
 }
 
+enum Shows {
+    /// A subagent's conversation, or that of a thread the library does not hold yet.
+    Reading(Registered),
+    SideChat(SideChat),
+}
+
 struct SideChat {
-    request: (Entity<Request>, Subscription),
-    writing: (Entity<MessageBox>, Subscription),
+    page: Features,
+    /// The page's, for what is typed in it now.
+    message_box: Entity<MessageBox>,
+}
+
+impl SideChat {
+    fn new(at: ThreadAt, window: &mut Window, cx: &mut Context<ChildPane>) -> Self {
+        let mut page = Features::default();
+        let message_box = cx.new(|cx| MessageBox::of(at, window, cx));
+        let shown = cx.new(|cx| Page::of(at, window, cx));
+        page.hold(shown, window, cx);
+        let activity = cx.new(|cx| Activity::of(at, cx));
+        page.hold(activity, window, cx);
+        let request = cx.new(|cx| Request::of(at, window, cx));
+        page.hold(request, window, cx);
+        page.hold(message_box.clone(), window, cx);
+        Self { page, message_box }
+    }
+
+    /// The view of its page that has the keys.
+    fn keyed(&self, cx: &App) -> Option<&Registered> {
+        self.page.hearing(self.page.open(cx).layers().next()?)
+    }
 }
 
 impl ChildPane {
     pub fn new(at: ThreadAt, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let conversation = cx.new(|cx| Conversation::new(at, window, cx));
-        let asks = cx.subscribe_in(&conversation, window, |pane: &mut Self, _, ask: &Ask, window, cx| {
-            pane.asked(ask, window, cx);
-        });
         let mut pane = Self {
             at,
             focus: cx.focus_handle(),
-            conversation: (conversation, asks),
-            side_chat: None,
+            shows: Shows::Reading(Registered::of(conversation, None, window, cx)),
             opening: None,
             unopened: None,
             deleting: false,
@@ -84,61 +104,38 @@ impl ChildPane {
         cx.notify();
     }
 
-    /// A side chat, once the list or its copy says it is one, takes messages in a box of its own from then on.
+    /// A side chat, once the library holds it, shows on a page of its own from then on, whose box takes the keys the pane
+    /// had while it opened.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.side_chat.is_some() {
+        if self.side_chat().is_some() || self.of(cx).and_then(|of| of.thread().side_chat_of()).is_none() {
             return;
         }
-        let snapshot = Daemons::global(cx).snapshot();
-        let held = snapshot.thread(self.at).map(|of| of.thread());
-        if kept::side_chat_parent(self.at, &snapshot.list(), held.as_deref()).is_none() {
-            return;
+        // As the window's page takes up an edit of a waiting message its thread's box held, as it turns to the thread.
+        // The pane may be being made, before anything hears what it asks.
+        if let Some(client) = Daemons::global(cx).client()
+            && client.take_up_edit(self.at) == Some(EditTakenUp::InBox)
+        {
+            cx.defer_in(window, |pane, _, cx| cx.emit(Ask::Tell(pane.at, EDIT_IN_BOX.to_owned())));
         }
-        let at = self.at;
-        let request = cx.new(|cx| Request::of(at, window, cx));
-        let writing = cx.new(|cx| MessageBox::of(at, window, cx));
-        let request_asks = cx.subscribe_in(&request, window, |pane: &mut Self, _, ask: &Ask, window, cx| {
-            pane.asked(ask, window, cx);
-        });
-        let writing_asks = cx.subscribe_in(&writing, window, |pane: &mut Self, _, ask: &Ask, window, cx| {
-            pane.asked(ask, window, cx);
-        });
-        self.side_chat = Some(SideChat { request: (request, request_asks), writing: (writing, writing_asks) });
+        self.shows = Shows::SideChat(SideChat::new(self.at, window, cx));
         if self.focus.contains_focused(window, cx) {
             self.give_keys(window, cx);
         }
         cx.notify();
     }
 
-    /// What a view within asks, as the pane's own, but that what one had up closed gives the keys back to the pane
-    /// rather than closing it.
-    fn asked(&mut self, ask: &Ask, window: &mut Window, cx: &mut Context<Self>) {
-        match ask {
-            Ask::Close => self.give_keys(window, cx),
-            Ask::Confirm(_) => {
-                self.deleting = false;
-                cx.emit(ask.clone());
-            }
-            ask => cx.emit(ask.clone()),
-        }
-    }
-
     fn give_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.writing(cx), cx);
     }
 
-    /// Where the pane is writing, which has its keys: find's line while it is open, the request while it is reviewed,
-    /// a side chat's box while it shows, and else the pane itself.
+    /// Where the pane is writing, which has its keys: what has them on a side chat's page, or a subagent's find line
+    /// while it is open, and else the pane itself.
     fn writing(&self, cx: &App) -> FocusHandle {
-        let conversation = self.conversation(cx).focus(cx);
-        let side_chat = self.side_chat.as_ref().filter(|_| self.held(cx)).and_then(|side_chat| {
-            let request = side_chat.request.0.read(cx);
-            match request.key_state(cx).page.reviewing {
-                true => request.focus(cx),
-                false => side_chat.writing.0.read(cx).focus(cx),
-            }
-        });
-        conversation.or(side_chat).unwrap_or_else(|| self.focus.clone())
+        let keyed = match &self.shows {
+            Shows::Reading(conversation) => Some(conversation),
+            Shows::SideChat(side_chat) => side_chat.keyed(cx),
+        };
+        keyed.and_then(|view| view.focus(cx)).unwrap_or_else(|| self.focus.clone())
     }
 
     /// Of the thread asked for: why the daemon would not open it.
@@ -156,8 +153,26 @@ impl ChildPane {
         cx.notify();
     }
 
-    fn conversation<'a>(&self, cx: &'a App) -> &'a Conversation {
-        self.conversation.0.read(cx)
+    fn side_chat(&self) -> Option<&SideChat> {
+        match &self.shows {
+            Shows::SideChat(side_chat) => Some(side_chat),
+            Shows::Reading(_) => None,
+        }
+    }
+
+    fn views(&self) -> Vec<&Registered> {
+        match &self.shows {
+            Shows::Reading(conversation) => vec![conversation],
+            Shows::SideChat(side_chat) => side_chat.page.all().collect(),
+        }
+    }
+
+    /// The view that does the command, of those that are not the pane's own.
+    fn doing(&self, command: Command, cx: &App) -> Option<&Registered> {
+        match &self.shows {
+            Shows::Reading(conversation) => Some(conversation),
+            Shows::SideChat(side_chat) => side_chat.page.doing(entry_of(command).owner, command, cx),
+        }
     }
 
     fn of(&self, cx: &App) -> Option<Arc<OfThread>> {
@@ -171,18 +186,27 @@ impl ChildPane {
 
     /// What is open on it, as the thread's pane says what is open on the page.
     fn open_on_it(&self, cx: &App) -> ThreadPane {
-        let mut open = self.conversation(cx).key_state(cx).page;
-        if let Some(side_chat) = &self.side_chat {
-            open.reviewing = side_chat.request.0.read(cx).key_state(cx).page.reviewing;
-            open.menu = side_chat.writing.0.read(cx).key_state(cx).page.menu;
+        match &self.shows {
+            Shows::Reading(conversation) => conversation.key_state(cx).page,
+            Shows::SideChat(side_chat) => side_chat.page.open(cx),
         }
-        open
+    }
+
+    /// The view that hears the layer, where the pane has one: a subagent's conversation all but a message box's.
+    fn hearing(&self, layer: PageLayer) -> Option<&Registered> {
+        match (&self.shows, layer) {
+            (Shows::SideChat(side_chat), layer) => side_chat.page.hearing(layer),
+            (Shows::Reading(conversation), PageLayer::Find | PageLayer::Choosing(_) | PageLayer::Shown) => {
+                Some(conversation)
+            }
+            (Shows::Reading(_), _) => None,
+        }
     }
 
     /// The side chat's title, once it has been sent a message, beside the thread shown, as T3 Code offers "Add to chat"
     /// only then.
     fn added(&self, cx: &App) -> Option<String> {
-        self.side_chat.as_ref()?;
+        self.side_chat()?;
         beside::added(self.at, &self.of(cx)?.thread(), Showing::global(cx).page().thread())
     }
 
@@ -193,8 +217,8 @@ impl ChildPane {
 
     /// A side chat that has never run, with no message or draft, which closing its pane deletes.
     fn unused(&self, cx: &App) -> bool {
-        let (Some(side_chat), Some(of)) = (&self.side_chat, self.of(cx)) else { return false };
-        let typed = side_chat.writing.0.read(cx).typed_now(cx);
+        let (Some(side_chat), Some(of)) = (self.side_chat(), self.of(cx)) else { return false };
+        let typed = side_chat.message_box.read(cx).typed_now(cx);
         let draft = Daemons::global(cx).snapshot().draft(DraftOf::Thread(self.at));
         beside::unused(&of.thread(), of.unsettled(), &typed, &draft)
     }
@@ -206,43 +230,52 @@ impl ChildPane {
                 client.delete_thread(self.at, false);
                 cx.emit(Ask::Close);
             }
-            None => cx.emit(Ask::Note(beside::NOT_DELETED.to_owned())),
+            None => cx.emit(Ask::Tell(self.at, beside::NOT_DELETED.to_owned())),
         }
     }
 }
 
 impl EventEmitter<Ask> for ChildPane {}
 
+/// What a view within asks, as the pane's own, but that what one had up closed gives the keys back to the pane rather
+/// than closing it, and that what a side chat's says is said on its own page.
+impl Asked for ChildPane {
+    fn asked(&mut self, _by: EntityId, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+        match ask {
+            Ask::Close => self.give_keys(window, cx),
+            Ask::Note(said) if self.side_chat().is_some() => cx.emit(Ask::Tell(self.at, said)),
+            Ask::Confirm(_) => {
+                self.deleting = false;
+                cx.emit(ask);
+            }
+            ask => cx.emit(ask),
+        }
+    }
+}
+
 impl View for ChildPane {
-    /// A side chat's own commands, its box's and its choosers', and its conversation's; a subagent's conversation's.
+    /// A side chat's own commands, its choosers', and its page's; a subagent's conversation's.
     fn available(&self, command: Command, cx: &App) -> bool {
-        let side_chat = self.side_chat.as_ref();
         match (command, entry_of(command).owner) {
             (Command::AddToChat, _) => self.added(cx).is_some(),
-            (Command::DeleteSideChat, _) => side_chat.is_some() && self.reachable(cx),
-            (command, Owner::Dialog(DialogKind::Chooser)) => side_chat.is_some() && chooses(self.at, command, cx),
-            (command, Owner::MessageBox) => side_chat.is_some_and(|it| it.writing.0.read(cx).available(command, cx)),
-            (Command::Review, _) => side_chat.is_some_and(|it| it.request.0.read(cx).available(command, cx)),
-            (command, _) => self.conversation(cx).available(command, cx),
+            (Command::DeleteSideChat, _) => self.side_chat().is_some() && self.reachable(cx),
+            (command, Owner::Dialog(DialogKind::Chooser)) => {
+                self.side_chat().is_some() && chooses(self.at, command, cx)
+            }
+            (command, _) => self.doing(command, cx).is_some_and(|view| view.available(command, cx)),
         }
     }
 
     /// A side chat's box says it for the slash commands it sends to the side chat.
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
-        self.side_chat.as_ref()?.writing.0.read(cx).why_not(command, cx)
+        self.doing(command, cx)?.why_not(command, cx)
     }
 
     fn title(&self, command: Command, cx: &App) -> &'static str {
-        match entry_of(command).owner {
-            Owner::Conversation => self.conversation(cx).title(command, cx),
-            _ => entry_of(command).title,
-        }
+        self.doing(command, cx).map_or(entry_of(command).title, |view| view.title(command, cx))
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(side_chat) = &self.side_chat else {
-            return self.conversation.0.update(cx, |conversation, cx| conversation.run(command, window, cx));
-        };
         match (command, entry_of(command).owner) {
             // As T3 Code's "Add to chat": the side chat goes on the thread's message box as a reference to read, after
             // what is typed, and once only.
@@ -262,11 +295,11 @@ impl View for ChildPane {
             (command, Owner::Dialog(DialogKind::Chooser)) => {
                 cx.emit(Ask::PutUp(Opening::Chooser(command, Some(self.at))));
             }
-            (command, Owner::MessageBox) => {
-                side_chat.writing.0.update(cx, |writing, cx| writing.run(command, window, cx));
+            (command, _) => {
+                if let Some(view) = self.doing(command, cx) {
+                    view.run(command, window, cx);
+                }
             }
-            (Command::Review, _) => side_chat.request.0.update(cx, |request, cx| request.run(command, window, cx)),
-            (command, _) => self.conversation.0.update(cx, |conversation, cx| conversation.run(command, window, cx)),
         }
     }
 
@@ -274,17 +307,7 @@ impl View for ChildPane {
     /// thread as the page's, which takes messages.
     fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         for layer in self.open_on_it(cx).layers() {
-            let took = match (layer, &self.side_chat) {
-                (PageLayer::Menu | PageLayer::MessageBox | PageLayer::Typing, Some(side_chat)) => {
-                    side_chat.writing.0.update(cx, |writing, cx| writing.key_at(layer, keystroke, window, cx))
-                }
-                (PageLayer::Review, Some(side_chat)) => {
-                    side_chat.request.0.update(cx, |request, cx| request.key_at(layer, keystroke, window, cx))
-                }
-                (PageLayer::Menu | PageLayer::MessageBox | PageLayer::Typing | PageLayer::Review, None) => false,
-                (layer, _) => self.conversation.0.update(cx, |shown, cx| shown.key_at(layer, keystroke, window, cx)),
-            };
-            if took {
+            if self.hearing(layer).is_some_and(|view| view.key_at(layer, keystroke, window, cx)) {
                 return true;
             }
             if layer.holds_keys() {
@@ -294,7 +317,7 @@ impl View for ChildPane {
         if keystroke.modifiers.modified() {
             return false;
         }
-        match beside::pressed(&keystroke.key, self.side_chat.is_some(), self.held(cx)) {
+        match beside::pressed(&keystroke.key, self.side_chat().is_some(), self.held(cx)) {
             Some(Pressed::Open) => cx.emit(Ask::Open(self.at)),
             Some(Pressed::Close) => cx.emit(Ask::Close),
             None => return false,
@@ -304,41 +327,26 @@ impl View for ChildPane {
 
     /// A side chat's pane or a subagent's, with what is open on it.
     fn key_state(&self, cx: &App) -> KeyState {
-        let pane = PaneKeys::conversation(self.side_chat.is_some(), self.open_on_it(cx));
+        let pane = PaneKeys::conversation(self.side_chat().is_some(), self.open_on_it(cx));
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 
-    /// As the terminal's pane names its keys: find's, the choosing's, the review's or the menu's while one is open, and
-    /// else its own.
+    /// A side chat's are its page's. As the terminal's pane names a subagent's: find's or the choosing's while one is
+    /// open, and else the pane's own.
     fn hints(&self, cx: &App) -> Vec<Hint> {
-        let conversation = self.conversation(cx);
+        let conversation = match &self.shows {
+            Shows::SideChat(side_chat) => {
+                return side_chat.keyed(cx).map(|view| view.hints(cx)).unwrap_or_default();
+            }
+            Shows::Reading(conversation) => conversation,
+        };
         let open = conversation.hints(cx);
         if !open.is_empty() {
             return open;
         }
-        let writing = self.side_chat.as_ref().map(|side_chat| side_chat.writing.0.read(cx));
-        if let Some(side_chat) = &self.side_chat {
-            let request = side_chat.request.0.read(cx);
-            if request.key_state(cx).page.reviewing {
-                return request.hints(cx);
-            }
-        }
-        if let Some(writing) = writing.filter(|writing| writing.key_state(cx).page.menu) {
-            return writing.hints(cx);
-        }
-        let doing = beside::Doing {
-            writing: writing.map(|writing| writing.stands(cx)),
-            held: self.held(cx),
-            unattaches: writing.is_some_and(|writing| writing.unattaches(cx)),
-            stops: conversation.available(Command::Stop, cx).then_some(entry_of(Command::Stop).hint),
-            adds: self.added(cx).is_some(),
-            steps: conversation.available(Command::Steps, cx),
-            ..beside::Doing::default()
-        };
-        let bindings = keys::bindings(cx);
-        beside::hints(doing, lithium_client::keys::Host::Window, |command, does| {
-            bindings.hint(command, does, |other| self.available(other, cx))
-        })
+        let steps = conversation.available(Command::Steps, cx);
+        let doing = Doing { held: self.held(cx), steps, ..Doing::default() };
+        beside::hints(doing, |command, does| self.named(command, does, cx))
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -349,9 +357,9 @@ impl View for ChildPane {
         if !keyed {
             return;
         }
-        self.conversation(cx).context(context, keyed, cx);
-        if let Some(side_chat) = &self.side_chat {
-            side_chat.writing.0.read(cx).context(context, keyed, cx);
+        let with_keys = self.side_chat().and_then(|side_chat| side_chat.keyed(cx)).map(|view| view.id);
+        for view in self.views() {
+            view.context(context, with_keys.is_none_or(|id| id == view.id), cx);
         }
     }
 
@@ -360,10 +368,8 @@ impl View for ChildPane {
             self.deleting = false;
             return self.delete(cx);
         }
-        self.conversation.0.update(cx, |conversation, cx| conversation.heard(heard, window, cx));
-        if let Some(side_chat) = &self.side_chat {
-            side_chat.request.0.update(cx, |request, cx| request.heard(heard, window, cx));
-            side_chat.writing.0.update(cx, |writing, cx| writing.heard(heard, window, cx));
+        for view in self.views() {
+            view.heard(heard, window, cx);
         }
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => self.answered(*ticket, outcome, cx),
@@ -387,9 +393,7 @@ impl View for ChildPane {
         let (title, agent) = beside::titled(&snapshot.list(), on, self.at, thread.as_deref());
         let offer = snapshot.offer(self.at.machine);
         let name = |id: &str| offer.as_ref().map_or_else(|| id.to_owned(), |offered| offered.name_of(id));
-        let next = self.side_chat.as_ref().and_then(|_| of.as_ref()?.agent());
-        let running = thread.as_ref().is_some_and(|thread| thread.running_turn.is_some());
-        let named = look::one_line(&beside::named(&title, &agent, next.as_deref(), running, name));
+        let named = look::one_line(&beside::named(&title, &agent, name));
         let down = daemons.down_word(self.at.machine, cx).map(|(word, _)| word);
         let follows = of.as_ref().is_some_and(|of| of.follows());
         let status = look::one_line(&beside::status(down, thread.as_deref(), follows));
@@ -398,10 +402,19 @@ impl View for ChildPane {
         Some(PaneBar { title: Some(named), detail: None, parts: parts.into_iter().collect(), asking })
     }
 
+    fn shows_page(&self, cx: &App) -> bool {
+        self.side_chat().is_some() && self.held(cx)
+    }
+
+    /// An answer begun to what the side chat asks.
+    fn has_input(&self, cx: &App) -> bool {
+        self.views().into_iter().any(|view| view.has_input(cx))
+    }
+
     /// What the user began of an answer to what the side chat asks outlives the pane.
     fn put_away(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(side_chat) = &self.side_chat {
-            side_chat.request.0.update(cx, |request, cx| request.put_away(window, cx));
+        for view in self.views() {
+            view.put_away(window, cx);
         }
     }
 
@@ -414,32 +427,26 @@ impl View for ChildPane {
     }
 }
 
+impl ChildPane {
+    /// The command's key as doing what it says, where it works in the pane.
+    fn named(&self, command: Command, does: &'static str, cx: &App) -> Option<Hint> {
+        keys::bindings(cx).hint(command, does, |other| self.available(other, cx))
+    }
+}
+
 impl Render for ChildPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
-        let shown = match self.held(cx) {
-            true => AnyView::from(self.conversation.0.clone())
-                .cached(StyleRefinement::default().size_full())
-                .into_any_element(),
-            false => {
+        let pane = div().track_focus(&self.focus).size_full().flex().flex_col();
+        match &self.shows {
+            _ if !self.held(cx) => {
                 let said = self.unopened.clone().unwrap_or_else(|| beside::OPENING.to_owned());
-                div().p(MARGIN).text_color(colors.muted).child(said).into_any_element()
+                pane.child(div().p(MARGIN).text_color(colors.muted).child(said))
             }
-        };
-        // As on the page, while the user reviews what asks, the request takes the box's place, which keeps its draft.
-        let foot = self.side_chat.as_ref().filter(|_| self.held(cx)).map(|side_chat| {
-            let reviewing = side_chat.request.0.read(cx).key_state(cx).page.reviewing;
-            div()
-                .flex_none()
-                .child(side_chat.request.0.clone())
-                .when(!reviewing, |foot| foot.child(side_chat.writing.0.clone()))
-        });
-        div()
-            .track_focus(&self.focus)
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(div().flex_1().min_h_0().child(shown))
-            .children(foot)
+            Shows::Reading(conversation) => {
+                pane.child(conversation.view.clone().cached(StyleRefinement::default().size_full()))
+            }
+            Shows::SideChat(side_chat) => pane.child(side_chat.page.page()).children(side_chat.page.page_foot(cx)),
+        }
     }
 }

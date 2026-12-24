@@ -772,7 +772,7 @@ In the message box, Ctrl+Left and Ctrl+Right move by word. If your terminal send
 
 Ctrl+F searches the conversation with the keyboard, including a side chat or a subagent. Enter moves to the next match, Shift+Enter to the previous one and Esc closes Find. Each open conversation keeps its own search.
 
-In a side chat, `Ctrl+X m`, `Ctrl+X y` and the typed commands `/model`, `/effort` and `/permissions` set up the next message in that chat. The header names the provider. If a different provider is still working, the header names both. `Ctrl+X s` settles the side chat, and its header then says so. Press it again to un-settle it, or send it a message.
+A side chat’s pane shows the same page as the main thread. With the keyboard in it, shortcuts, search and typed commands about a conversation act on the side chat. For example, `Ctrl+X m` chooses its model, `Ctrl+X e` edits from one of its messages and `/rename` names it. What belongs to the whole thread, such as Changes, the pull request, terminals and Git actions, stays with the main thread. `Ctrl+X s` settles the side chat, and its header then says so. Press it again to un-settle it, or send it a message.
 
 `Ctrl+X q` edits the most recent waiting message. Press it again to reach earlier messages until you change the text. Enter saves, Esc cancels, `Ctrl+G` removes the message and `Ctrl+X !` sends it into the running turn. If a message starts running as you edit it, the changed words go above your draft. Check the queue before resending an edit that a dropped connection left unconfirmed.
 
@@ -804,16 +804,16 @@ The table lists each command’s name in `keybindings.json` and its default term
 | Stop thread | `thread.stop` | `Ctrl+X Shift+X`, Ctrl+Alt+X | The page or a running side chat |
 | Queue message | `composer.sendAlternate` | `Ctrl+X d`, Alt+Enter | The page and side chats |
 | Start in background | `composer.sendBackground` | `Ctrl+X d`, `Ctrl+X b`, Alt+Enter, Ctrl+Alt+Enter | A new thread's page |
-| Send and start new thread | `composer.sendAndNewThread` | `Ctrl+X b`, Ctrl+Alt+Enter | A thread's page |
+| Send and start new thread | `composer.sendAndNewThread` | `Ctrl+X b`, Ctrl+Alt+Enter | A thread's page and side chats |
 | Send waiting message now | `thread.steerQueuedMessage` | `Ctrl+X !`, Alt+Shift+Enter | The page and side chats |
 | Edit waiting message | `thread.editQueuedMessage` | `Ctrl+X q`, Alt+Q | The page, a side chat, and the list |
 | Show changes | `diff.toggle` | `Ctrl+X c`, Alt+C | The page, the list and panes except terminals |
 | Show pull request | `pullRequest.toggle` | `Ctrl+X p`, Alt+P | The page, the list and panes except terminals |
-| Edit from here | `thread.rewind` | `Ctrl+X e`, Alt+E | The page and the list |
-| Fork from a reply | `thread.fork` | `Ctrl+X Shift+E`, Ctrl+Alt+E | The page and the list |
+| Edit from here | `thread.rewind` | `Ctrl+X e`, Alt+E | The page, a side chat, and the list |
+| Fork from a reply | `thread.fork` | `Ctrl+X Shift+E`, Ctrl+Alt+E | The page, a side chat, and the list |
 | Show usage and limits | `usage.show` | `Ctrl+X u`, Alt+U | The page, the list and panes except terminals |
-| Rename this thread | `thread.renameCurrent` | None | A thread's page |
-| Manage agent goal | `thread.goal` | None | The page |
+| Rename this thread | `thread.renameCurrent` | None | A thread's page and side chats |
+| Manage agent goal | `thread.goal` | None | The page and side chats |
 | Ask agent to compact context | `thread.compact` | None | An idle conversation the agent already has |
 | Ask agent for a handoff | `thread.handoff` | None | An idle conversation |
 | Start a side chat | `thread.sideChat` | `Ctrl+X Shift+A`, Ctrl+Alt+A | A thread's page |
@@ -850,8 +850,8 @@ The table lists each command’s name in `keybindings.json` and its default term
 | Copy thread reference or pull request link | `thread.copyReference` | Unbound | The page, an agent's or side chat's pane, and the list |
 | Mark thread read or unread | `thread.toggleRead` | Unbound | The page, an agent's or side chat's pane, and the list |
 | Previous or next turn | `thread.previousTurn`, `thread.nextTurn` | Unbound | The page, an agent's or side chat's pane, and the list |
-| Git actions | `git.actions` | `Ctrl+X g`, Alt+G | A thread's page and the list |
-| Open issues | `issues.open` | `Ctrl+X i`, Alt+I | The page and the list |
+| Git actions | `git.actions` | `Ctrl+X g`, Alt+G | A thread's page, a side chat, and the list |
+| Open issues | `issues.open` | `Ctrl+X i`, Alt+I | The page, a side chat, and the list |
 | Attach image from clipboard | `composer.pasteImage` | Ctrl+V, Ctrl+Shift+V; none in the desktop app, where Ctrl+V pastes and attaches an image pasted | The page and side chats |
 | Preview or remove an attached image | `composer.openImage` | `Ctrl+X Shift+V`, Ctrl+Alt+V | The page and side chats |
 | Find in current thread | `chat.find` | Ctrl+F | The page, an agent's or side chat's pane, a file, and the list |
@@ -1174,7 +1174,7 @@ For each Linux release, `bin/release-files check` combines the verified daemon a
 
 `lithium-gui launcher install` lists the app in the desktop's app launcher, with `lithium-gui.desktop` in `$XDG_DATA_HOME/applications`, or `~/.local/share/applications`. Its entry starts the app by the path the command was run by, links kept, as `lithiumd service install` names the daemon to the service, so run it through the link an install keeps, not a version's folder. The entry has no icon, as the app has none yet. `lithium-gui launcher uninstall` removes the entry where it starts this app, and leaves one that starts another.
 
-The window is a shell and the views that fill it. The shell, `apps/gui/src/shell.rs`, lays the frame out as the terminal interface lays out its screen, offers each key to the shared command table (`keys.rs`) and then to what has the keys, runs its own commands, names the keys of what has the keys where that view is, as the terminal interface does (inside the projects column, under a dialog's panel, or at the foot of the pane the view is in: the page's and the details column's on one line under the message box, and a pane beside the thread its own, whether or not it has the keys), draws confirmations, and carries out what views ask (`shell/asks.rs`). `apps/gui/src/feature.rs` holds the contract every view is built to, and its module doc is the guide to building one. In short:
+The window is a shell and the views that fill it. The shell, `apps/gui/src/shell.rs`, lays the frame out as the terminal interface lays out its screen, offers each key to the shared command table (`keys.rs`) and then to what has the keys, runs its own commands, names the keys of what has the keys where that view is, as the terminal interface does (inside the projects column, under a dialog's panel, or at the foot of the pane the view is in: the page's and the details column's on one line under the message box, a side chat's the same way while it has the keys, and any other pane beside the thread its own, whether or not it has them), draws confirmations, and carries out what views ask (`shell/asks.rs`). `apps/gui/src/feature.rs` holds the contract every view is built to, and its module doc is the guide to building one. In short:
 
 - **A view** is a GPUI entity that draws itself and implements `View`, whose every method has a default. **A feature** is a view the window has one of in one place, the projects column, the page, the activity line, the request that asks over the message box, the message box, the details column or a dialog: it also implements `Feature`, which names its `Place` and makes it, and it is added with one line in `apps/gui/src/features/mod.rs`. Two views may own one owner's commands, as the page's conversation and the request share the conversation's, each running those it can (`available`).
 - **A view that shows more than once**, a conversation, a diff, a terminal or a file, implements `View` only and is made with a constructor that takes what it shows. The page or a pane holds it as a child view. A kind of pane meets the view that draws it in one place, `apps/gui/src/panes.rs`, whose module doc says how to add one: a view, its pane keys in `key_state`, a focus handle it keeps, its keys in `key`, and one arm in `view_of`. The `match` there names every kind. Panes are opened with `Ask::OpenPane` and found by what they show (`PaneOf`). While a pane has the keys, the commands its kind reaches run on its view before the page's, and a command of the thread's that it lets through takes the keys back to the thread's pane, by the rule both apps read from the client library (`Answers` and `returns_to_thread` in `crates/client/src/keys`). The shell holds every view by its entity, never by its type.

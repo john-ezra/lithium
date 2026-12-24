@@ -1,7 +1,7 @@
 //! The goal dialog, which `/goal` on its own puts up, as the terminal interface's does: it sets the agent's goal, or
-//! saves, pauses, resumes or clears the goal the page's thread has, and on a new thread's page sets the goal its first
-//! message starts with. What each choice sends is the client library's, in [`lithium_client::goal`]; the message box
-//! sends it, as a [`Word::Goal`], as it sends a `/goal` typed in full.
+//! saves, pauses, resumes or clears the goal the thread of the chat the user is in has, and on a new thread's page sets
+//! the goal its first message starts with. What each choice sends is the client library's, in
+//! [`lithium_client::goal`]; the chat's message box sends it, as a [`Word::Goal`], as it sends a `/goal` typed in full.
 
 use crate::daemons::Daemons;
 use crate::dialog;
@@ -22,7 +22,7 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::DraftOf;
 
-/// What the dialog opened on, which it acts on only while the page still shows it as it was.
+/// What the dialog opened on, which it acts on only while the chat still shows it as it was.
 #[derive(Clone, PartialEq)]
 enum Target {
     New(Machine, Box<NewThread>),
@@ -31,8 +31,8 @@ enum Target {
 
 impl Target {
     fn read(cx: &App) -> Option<Self> {
-        let (page, snapshot) = (Showing::global(cx).page(), Daemons::global(cx).snapshot());
-        match page {
+        let (chat, snapshot) = (Showing::global(cx).chat(cx), Daemons::global(cx).snapshot());
+        match chat {
             Page::New(machine) => Some(Self::New(machine, Box::new(snapshot.new_thread().choices))),
             Page::Thread(at) => Some(Self::Thread(at, snapshot.thread(at)?.thread().goal.clone())),
         }
@@ -63,7 +63,7 @@ impl Goal {
     }
 
     fn running(cx: &App) -> Option<ItemId> {
-        let at = Showing::global(cx).page().thread()?;
+        let at = Showing::global(cx).chat(cx).thread()?;
         Daemons::global(cx).snapshot().thread(at)?.thread().running_turn
     }
 
@@ -91,7 +91,7 @@ impl Goal {
             Ok(text) => {
                 cx.emit(Ask::Close);
                 if let Some(text) = text {
-                    cx.emit(Ask::Say(Word::Goal(text)));
+                    cx.emit(Ask::Say(Word::Goal(Showing::global(cx).chat(cx), text)));
                 }
             }
         }
@@ -147,12 +147,12 @@ impl View for Goal {
         })
     }
 
-    /// Opens on the page's goal, or on an objective the daemon did not take, to try again.
+    /// Opens on the chat's goal, or on an objective the daemon did not take, to try again.
     fn opened(&mut self, _opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
         self.target = Target::read(cx);
         self.turn = Self::running(cx);
-        let page = Showing::global(cx).page();
-        let of = page.thread().map_or(DraftOf::New, DraftOf::Thread);
+        let chat = Showing::global(cx).chat(cx);
+        let of = chat.thread().map_or(DraftOf::New, DraftOf::Thread);
         let refused = Daemons::global(cx).snapshot().refused_action(of);
         let text = match goal::refused(refused.as_deref()) {
             Some(objective) => objective.to_owned(),

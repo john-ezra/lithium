@@ -26,8 +26,10 @@ mod usage;
 mod welcome;
 mod writer;
 
+pub use activity::Activity;
 pub use chooser::chooses;
 pub use message_box::MessageBox;
+pub use page::Page;
 pub use request::{Request, answering};
 
 use crate::feature::{Asked, Features};

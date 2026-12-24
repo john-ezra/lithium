@@ -216,14 +216,8 @@ pub fn stopping(thread: &Thread, reachable: bool, editing: bool) -> Option<Stopp
     match () {
         () if !reachable || editing => None,
         () if thread.allows(Action::Stop) => Some(Stopping::Stop),
-        () => interrupting(thread),
+        () => thread.interrupting().filter(|_| thread.allows(Action::Interrupt)).map(Stopping::Interrupt),
     }
-}
-
-/// How a turn is stopped where the thread itself is not, as in a side chat's pane: by interrupting it, where the thread
-/// allows that.
-pub fn interrupting(thread: &Thread) -> Option<Stopping> {
-    thread.interrupting().filter(|_| thread.allows(Action::Interrupt)).map(Stopping::Interrupt)
 }
 
 /// What the line under the box says the next message runs on: its model, the options chosen for it, and its mode.

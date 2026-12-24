@@ -20,7 +20,7 @@ use crate::shown::PageContents;
 use crate::theme::{self, RIGHT};
 use lithium_client::beside::{self, Pressed};
 use lithium_client::daemons::Ticket;
-use lithium_client::keys::{Command, Hint, Host, Keys, Owner, PageLayer, Reach, ThreadPane, entry_of};
+use lithium_client::keys::{Command, Hint, Keys, Owner, PageLayer, Reach, ThreadPane, entry_of};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::DraftOf;
 use opentui::input::KeyEvent;
@@ -429,7 +429,7 @@ impl Reading {
             drawing.named.get(&id).map(|(title, agent)| (title.as_str(), agent.as_str())).unwrap_or_default();
         let offer = model.offered(id.machine);
         let name = |id: &str| offer.as_ref().map_or(id.to_owned(), |offered| offered.name_of(id).to_owned());
-        let title = one_line(app, &beside::named(title, agent, None, false, name));
+        let title = one_line(app, &beside::named(title, agent, name));
         let down = model.down(id.machine);
         let status = one_line(app, &beside::status(down, thread.as_deref(), model.follows(id)));
         let asking = thread.as_ref().is_some_and(|thread| beside::asking(thread, down.is_some()));
@@ -443,9 +443,8 @@ impl Reading {
                     away: conversation.away_from_end(),
                     scrolls: conversation.scrolls(),
                     steps: conversation.has_steps(),
-                    ..beside::Doing::default()
                 });
-                beside::hints(doing, Host::Terminal, |command, does| drawing.hint(command, does))
+                beside::hints(doing, |command, does| drawing.hint(command, does))
             }
         };
         // Drawing fits the conversation to its rows.
