@@ -3,6 +3,7 @@ use crate::adding::Adding;
 use crate::agent::{Conversation, ListFuture};
 use crate::agents::Agents;
 use crate::checkpoint::Checkpoints;
+use crate::delegation::remote::Archives;
 use crate::git::{CreatedWorktree, Git, WorkTree};
 use crate::git_actions::ActionContext;
 use crate::head::Heads;
@@ -837,6 +838,13 @@ impl Daemon {
         if self.projects.get(id).is_none() {
             return Err(no_such_project(id));
         }
+        let mut archives = Archives::default();
+        let removed = self.remove_project_here(id, &mut archives).await;
+        archives.send(&self.machines).await;
+        removed
+    }
+
+    async fn remove_project_here(&self, id: ProjectId, archives: &mut Archives) -> Result<At, String> {
         let mut threads: Vec<ThreadId> = self
             .lock()
             .iter()
@@ -847,7 +855,7 @@ impl Daemon {
         threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.0));
         let mut at = At::default();
         for thread in threads {
-            match self.delete(thread, false).await {
+            match self.delete_tree(thread, false, archives).await {
                 // One another client deleted meanwhile is gone already.
                 Err(_) if self.thread(thread).is_none() => {}
                 Err(reason) => return Err(format!("thread {} was not deleted, nor the project: {reason}", thread.0)),
@@ -978,13 +986,52 @@ impl Daemon {
         self.agents.writer(self.remembered.writer()).for_machine(self.machines.standing())
     }
 
+    /// A task can finish with other work still running. Check that work here, including side chats, since
+    /// ordinary archiving tears down terminals, ends watches and prevents scheduled messages from arriving.
+    pub(crate) fn archive_subagents(&self, threads: Vec<ThreadId>) -> At {
+        let scheduled = self.schedules.enabled_threads();
+        let idle = |thread: &Thread| {
+            !scheduled.contains(&thread.id())
+                && thread.glance(|t| {
+                    t.settled()
+                        && t.waiting.is_empty()
+                        && t.commands.is_empty()
+                        && t.terminals.is_empty()
+                        && t.watched().next().is_none()
+                }) == Some(true)
+        };
+        let mut at = At::default();
+        for id in threads {
+            let Some(thread) = self.thread(id) else { continue };
+            if !idle(&thread) {
+                continue;
+            }
+            let chats = self.side_chats_of(id);
+            if chats.iter().all(|chat| idle(chat))
+                && let Ok(archived) = self.organize_with_chats(&thread, chats, OrganizeAction::Archive)
+            {
+                at = at.and(archived);
+            }
+        }
+        at
+    }
+
     /// As T3 Code archives a thread, its side chats go with it, and an unarchive brings back those its archive took,
     /// not one archived before it.
     pub(crate) fn organize(&self, id: ThreadId, change: OrganizeAction) -> Result<At, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
+        self.organize_with_chats(&thread, self.side_chats_of(id), change)
+    }
+
+    fn organize_with_chats(
+        &self,
+        thread: &Thread,
+        chats: Vec<Arc<Thread>>,
+        change: OrganizeAction,
+    ) -> Result<At, String> {
         let archived = thread.glance(|thread| thread.place.archived).flatten();
-        let mut at = self.organize_one(&thread, change.clone())?;
-        for chat in self.side_chats_of(id) {
+        let mut at = self.organize_one(thread, change.clone())?;
+        for chat in chats {
             let took = chat.glance(|chat| chat.place.archived).flatten();
             let follows = match &change {
                 OrganizeAction::Archive => took.is_none(),
@@ -1047,15 +1094,27 @@ impl Daemon {
     /// with it, as T3 Code's do: a child deleted after its parent ends a task of a thread already gone, and wakes
     /// nothing. Also returns where those deleted left the list.
     pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<(Option<String>, At), String> {
+        let mut archives = Archives::default();
+        let deleted = self.delete_tree(id, remove_worktree, &mut archives).await?;
+        archives.send(&self.machines).await;
+        Ok(deleted)
+    }
+
+    async fn delete_tree(
+        &self,
+        id: ThreadId,
+        remove_worktree: bool,
+        archives: &mut Archives,
+    ) -> Result<(Option<String>, At), String> {
         let (worktree, inside) = {
             let threads = self.lock();
             let served = threads.get(&id).ok_or_else(|| no_such_thread(id))?;
             (served.origin.worktree.clone().filter(|_| remove_worktree), within(&threads, id))
         };
-        let (ended, mut at) = self.delete_one(id).await?;
+        let (ended, mut at) = self.delete_one(id, archives).await?;
         let mut ending = vec![ended];
         for inside in inside {
-            match self.delete_one(inside).await {
+            match self.delete_one(inside, archives).await {
                 Ok((ended, unlisted)) => {
                     ending.push(ended);
                     at = at.and(unlisted);
@@ -1073,9 +1132,10 @@ impl Daemon {
 
     /// Returns once the thread is gone from disk, with where it left the list. What it returns ends once nothing the
     /// thread started still runs.
-    async fn delete_one(&self, id: ThreadId) -> Result<(JoinHandle<()>, At), String> {
+    async fn delete_one(&self, id: ThreadId, archives: &mut Archives) -> Result<(JoinHandle<()>, At), String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         let at = thread.delete(self.store.clone()).await.map_err(|error| error.to_string())?;
+        archives.include(&thread);
         let served = self.lock().remove(&id);
         let at = match self.schedules.forget_thread(id) {
             Some(count) => at.and(At::of(Source::Schedules, count)),

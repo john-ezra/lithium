@@ -573,6 +573,13 @@ pub struct Organize {
     pub change: OrganizeAction,
 }
 
+/// A parent was deleted on a linked machine. Archive the completed children that are still idle here.
+/// Only of a daemon that offers [`crate::ARCHIVE_SUBAGENTS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveSubagents {
+    pub threads: Vec<ThreadId>,
+}
+
 /// Answered once the daemon's file of accounts holds the change, which [`WorkspaceUpdate::Accounts`] tells; refused
 /// when nothing changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

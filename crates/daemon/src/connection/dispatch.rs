@@ -299,6 +299,17 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let set = daemon.remembered().let_agents_start_fast(asked.allowed);
                 Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
             }
+            ClientMessage::ArchiveSubagents(asked) => {
+                let reply = asked.replier(request);
+                if !self.linked {
+                    return Ok(Replying::Now(reply.reply(done_at(Err(Failure::refused("Only for linked machines."))))));
+                }
+                let daemon = daemon.clone();
+                Replying::run(reply, async move {
+                    let archiving = tokio::task::spawn_blocking(move || daemon.archive_subagents(asked.threads));
+                    done_at(archiving.await.map_err(|_| Failure::failed("Could not archive subagents.")))
+                })
+            }
             ClientMessage::Organize(asked) => {
                 let reply = asked.replier(request);
                 let request::Organize { thread, change } = asked;

@@ -9,11 +9,12 @@ use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, MemberId, ModelList, OrganizeAction, Project,
-    ProjectFolder, ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers, Streamed, Subscription,
-    Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode,
-    request,
+    ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, MemberId, ModelList,
+    OrganizeAction, Project, ProjectFolder, ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers,
+    Streamed, Subscription, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace,
+    WorkspaceUpdate, decode, request,
 };
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +57,7 @@ impl FarThread {
 }
 
 pub(crate) struct RemoteDaemon {
+    hello: Hello,
     member: MemberId,
     lines: Lines<ReadHalf<DuplexStream>>,
     writer: Writer<WriteHalf<DuplexStream>>,
@@ -107,20 +109,15 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
     // Ends once the connection is dropped, or the link fails, which ends the connection.
     tokio::spawn(async move { carry(channel, reader, writer).await });
     let (reader, writer) = tokio::io::split(far);
-    let mut far = RemoteDaemon {
-        member,
-        lines: Lines::new(reader),
-        writer: Writer::new(writer),
-        asked: 0,
-        numbers: StreamNumbers::default(),
-    };
+    let mut lines = Lines::new(reader);
+    let mut writer = Writer::new(writer);
     let dropped = || ReachFailure { reason: format!("the link to {machine} dropped"), lasting: false };
-    let hello = far.lines.next_line().await.map_err(|_| dropped())?.ok_or_else(dropped)?;
-    if !decode::<Hello>(&hello).is_ok_and(|hello| hello.is_compatible()) {
+    let hello = lines.next_line().await.map_err(|_| dropped())?.ok_or_else(dropped)?;
+    let Some(hello) = decode::<Hello>(&hello).ok().filter(Hello::is_compatible) else {
         return Err(ReachFailure { reason: format!("the daemon of {machine} speaks another protocol"), lasting: true });
-    }
-    far.writer.send(&Hello::current()).await.map_err(|_| dropped())?;
-    Ok(far)
+    };
+    writer.send(&Hello::current()).await.map_err(|_| dropped())?;
+    Ok(RemoteDaemon { member, lines, writer, hello, asked: 0, numbers: StreamNumbers::default() })
 }
 
 impl RemoteDaemon {
@@ -571,6 +568,57 @@ async fn watch(mut far: RemoteDaemon, mut thread: FarThread, parent: &Thread, ta
                 Err(RecvError::Closed) => return Followed::EndedHere,
             },
         }
+    }
+}
+
+/// Collect only from parents actually deleted, and reach each owner once even for a whole project.
+#[derive(Default)]
+pub(crate) struct Archives(BTreeMap<MemberId, HashSet<ThreadId>>);
+
+impl Archives {
+    pub(crate) fn include(&mut self, parent: &Thread) {
+        for (owner, child) in parent.tasks().completed_remote() {
+            self.0.entry(owner).or_default().insert(child);
+        }
+    }
+
+    pub(crate) async fn send(self, machines: &Arc<Machines>) {
+        let mut sending = JoinSet::new();
+        for (owner, children) in self.0 {
+            let asked = request::ArchiveSubagents { threads: children.into_iter().collect() };
+            sending.spawn(archive_children(machines.clone(), owner, asked));
+        }
+        // A disconnected owner must not hold up deletion. The retry lives only as long as this daemon.
+        let drain = async { while sending.join_next().await.is_some() {} };
+        let _ = tokio::time::timeout(TOLD_WITHIN, drain).await;
+        sending.detach_all();
+    }
+}
+
+async fn archive_children(machines: Arc<Machines>, owner: MemberId, asked: request::ArchiveSubagents) {
+    let mut wait = FIRST_RETRY;
+    loop {
+        let Ok(group) = machines.list() else { return };
+        let Some(Some(machine)) = group.member_names.get(&owner) else { return };
+        match connect(&machines, machine).await {
+            Ok(mut far) => {
+                if far.check_owner(Some(&owner)).is_err()
+                    || !far.hello.capabilities.iter().any(|name| name == ARCHIVE_SUBAGENTS)
+                {
+                    return;
+                }
+                if let Ok(Ok(reply)) = tokio::time::timeout(TOLD_WITHIN, far.call(asked.clone(), None)).await {
+                    if let Err(why) = reply {
+                        eprintln!("lithiumd: could not archive subagents on {machine}: {}", why.message);
+                    }
+                    return;
+                }
+            }
+            Err(failure) if failure.lasting => return,
+            Err(_) => {}
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(LONGEST_RETRY);
     }
 }
 

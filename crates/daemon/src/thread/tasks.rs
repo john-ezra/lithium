@@ -3,7 +3,7 @@
 
 use super::log::{Log, Shown};
 use super::{Record, Thread};
-use lithium_protocol::{Attachment, ItemId, Selection, Task, TaskStatus, ThreadEvent, ThreadId};
+use lithium_protocol::{Attachment, ItemId, MemberId, Selection, Task, TaskStatus, ThreadEvent, ThreadId};
 
 pub(crate) enum TaskStart {
     New(Task),
@@ -37,6 +37,21 @@ impl Tasks<'_> {
 
     pub(crate) fn unended(&self) -> Vec<Task> {
         self.0.record.peek().log.thread().tasks.iter().filter(|task| task.ended.is_none()).cloned().collect()
+    }
+
+    /// The last task record remains available after a successful deletion. A machine name alone can be reused.
+    pub(crate) fn completed_remote(&self) -> Vec<(MemberId, ThreadId)> {
+        let state = self.0.record.peek();
+        state
+            .log
+            .thread()
+            .tasks
+            .iter()
+            .filter_map(|task| {
+                let owner = task.member.as_ref()?;
+                (task.ended.as_ref()?.status == TaskStatus::Completed).then(|| (owner.clone(), task.child))
+            })
+            .collect()
     }
 
     pub(crate) fn open_of(&self, child: ThreadId) -> Option<u32> {
