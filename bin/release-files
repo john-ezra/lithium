@@ -3,7 +3,8 @@
 const { execFileSync } = require("node:child_process");
 const { hash } = require("node:crypto");
 const {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  copyFileSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync,
+  writeFileSync,
 } = require("node:fs");
 const { join } = require("node:path");
 const { tmpdir } = require("node:os");
@@ -19,6 +20,8 @@ const forPlatform = p => packages.filter(item => item.platforms.includes(p));
 const platforms = new Set(packages.flatMap(item => item.platforms));
 const desktop = packages.find(item => item.name === "lithium-gui");
 const download = p => `lithium-desktop-${p}.tar.gz`;
+// The oldest glibc, 2.35, that the Linux programs must start on. The installer, the README and the website state it.
+const glibc = 35;
 
 function checksum(dir, file) {
   const sha = digest(join(dir, file));
@@ -39,6 +42,18 @@ function manifest(rows) {
   const protocols = new Set(rows.map(r => r.split(" ").slice(2, 4).join(" ")));
   if (protocols.size !== 1) throw Error(`Incompatible packages:\n${rows.join("\n")}`);
   return [header, ...rows].join("\n") + "\n";
+}
+
+// A program refuses to start on a glibc without a version it records as required, and every runner has a newer glibc
+// than the oldest one promised, so running it here cannot show that. One recorded as weak may be missing.
+function checkGlibc(file) {
+  const env = { ...process.env, LC_ALL: "C" };
+  const table = execFileSync("readelf", ["--version-info", file], { encoding: "utf8", env });
+  const needs = [...table.matchAll(/Name: GLIBC_(\S+)\s+Flags: (.+?)\s+Version:/g)];
+  if (!needs.length) throw Error(`No glibc versions found in ${file}`);
+  const newer = needs.filter(([, version, flags]) =>
+    !flags.includes("WEAK") && !(version.startsWith("2.") && Number(version.split(".")[1]) <= glibc));
+  if (newer.length) throw Error(`${file} needs glibc ${newer.map(n => n[1]).join(", ")}, newer than 2.${glibc}`);
 }
 
 // Reuse the two tested programs and their notices. The desktop app draws its own installer, with the same
@@ -78,7 +93,12 @@ function check(home) {
     const file = archive(item, platform);
     const sha = checksum(dir, file);
     execFileSync("tar", ["-xzf", join(dir, file), "-C", home]);
-    const program = join(home, file.slice(0, -7), "bin", item.name);
+    const root = join(home, file.slice(0, -7));
+    const program = join(root, "bin", item.name);
+    if (platform.startsWith("linux-")) {
+      const libraries = globSync("lib/**/*.so", { cwd: root }).map(library => join(root, library));
+      [program, ...libraries].forEach(checkGlibc);
+    }
     const version = execFileSync(program, ["--version"], { encoding: "utf8", env }).trim();
     if (version !== `${item.name} ${item.version}`) throw Error(`Wrong version in ${file}`);
     return checkRow(item, platform, info(program), sha);
