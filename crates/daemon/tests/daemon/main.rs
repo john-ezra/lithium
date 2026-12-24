@@ -1,6 +1,8 @@
 //! One integration test binary for the daemon, so that its helper modules compile once and the linker links one
 //! executable instead of twenty-two. Only `open_files.rs` stays apart, because it lowers the process's open-file limit.
 
+#[cfg(unix)]
+mod adding;
 mod antigravity;
 mod choosing;
 mod claude;

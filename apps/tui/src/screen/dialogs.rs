@@ -335,6 +335,7 @@ impl Screen {
             | Act::Chose(Choice::RefreshProviders(_))
             | Act::Remove(_)
             | Act::Environment(_)
+            | Act::Adding(_)
             | Act::Home(_)
             | Act::MakeHome { .. } => {}
         }

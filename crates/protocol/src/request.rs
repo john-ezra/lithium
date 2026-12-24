@@ -3,6 +3,7 @@
 //! with a [`crate::Failure`], whichever it is, exactly once; one that opens a stream says by
 //! [`crate::Subscription`] what the stream carries.
 
+use crate::environment::CheckoutId;
 use crate::{
     AccountChange, Bytes, ContentHash, Defaults, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
     ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, TerminalId, TerminalNumber, TerminalSize,
@@ -11,6 +12,7 @@ use crate::{
 #[cfg(doc)]
 use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, WorkspaceUpdate};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// `agent` names one of the daemon's agents, its first when absent; `folder` is absolute on the daemon's machine.
 /// Replied to once the thread is made, and then the thread's stream, as [`Open`]'s. A `send_id` whose thread the daemon
@@ -453,6 +455,32 @@ pub struct AddProject {
 pub struct ProjectCheckout {
     pub remote: String,
     pub folder: Option<String>,
+}
+
+/// Adds a project of another machine's to this one: clones it into `folder`, as for [`AddProject`], unless that is a
+/// checkout of it already, keeps it as a project, brings its private files and runs its setup command. Opens a stream
+/// of where that stands, which completes once there is nothing left to do, or fails where there is no checkout. Runs on
+/// if the connection drops or leaves the stream, and asked again with the same folder, it follows what is under way.
+/// Only of a daemon that offers [`crate::ADD_CHECKOUT`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddCheckout {
+    /// As [`crate::environment::ProjectSource`] gives it.
+    pub remote: String,
+    pub within: Option<String>,
+    pub folder: String,
+    /// The checkout it is added from, which has the private files.
+    pub from: CheckoutId,
+    /// Takes part in the project's shared private files, with these shared from `from` as well. None takes no part.
+    pub files: Option<BTreeSet<String>>,
+    /// Run in the new checkout once its files are there.
+    pub setup: Option<String>,
+}
+
+/// Ends the adding under way for that folder, as [`AddCheckout`] named it. A clone cut short leaves nothing behind, and
+/// a checkout already made stays. Does nothing where none is under way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopCheckout {
+    pub folder: String,
 }
 
 /// `~` names the home directory on the daemon's machine, a path from `.` or `..` starts from `from`, and any other is

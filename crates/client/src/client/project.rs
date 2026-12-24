@@ -8,6 +8,7 @@ use crate::group::GroupKey;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::revision::Revision;
 use crate::thread_list::ThreadList;
+use lithium_protocol::request::AddCheckout;
 use lithium_protocol::{Defaults, ProjectAction};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,6 +33,14 @@ impl Client {
 
     pub fn browse_folders(&self, machine: Machine, path: String, from: Option<String>) -> Ticket {
         self.ask(move |daemons| daemons.browse_folders(machine, path, from))
+    }
+
+    pub fn add_checkout(&self, machine: Machine, asked: AddCheckout) -> Ticket {
+        self.ask(move |daemons| daemons.add_checkout(machine, asked))
+    }
+
+    pub fn stop_checkout(&self, machine: Machine, folder: String) {
+        self.change(move |daemons| _ = daemons.stop_checkout(machine, folder));
     }
 
     pub fn set_project_defaults(&self, at: ProjectAt, defaults: Defaults) -> Ticket {

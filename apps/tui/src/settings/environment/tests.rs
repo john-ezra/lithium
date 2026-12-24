@@ -29,6 +29,7 @@ fn editor() -> (TestApp, ProjectEnvironment) {
         },
         candidates: vec![".env".into(), ".env.local".into(), "config/development.json".into()],
         status: [(".env".into(), "Current".into()), (".env.local".into(), "Local only".into())].into(),
+        source: None,
     };
     let machine = machines.named("Studio").unwrap();
     app.proxy()

@@ -1,4 +1,5 @@
 //! The hub orders revisions. Only a participating checkout knows which bytes a revision names.
+mod joining;
 mod sync;
 pub(in crate::machines) use sync::Transfer;
 
@@ -286,6 +287,7 @@ impl Machines {
         let roster = self.roster()?;
         let fresh = self.environment_view(project, &roster)?;
         let candidates = private_files::candidates(git, Path::new(&fresh.folder)).await?;
+        let source = git.source(Path::new(&fresh.folder)).await;
         Ok(ProjectEnvironment {
             here: fresh.here.id(),
             grouped: fresh.grouped,
@@ -294,6 +296,7 @@ impl Machines {
             folder: fresh.folder,
             candidates,
             status,
+            source,
         })
     }
 

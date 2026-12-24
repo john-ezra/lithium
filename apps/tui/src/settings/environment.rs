@@ -135,7 +135,7 @@ pub(super) fn lines(
 }
 
 /// What is asked to be typed, the field marked where typing goes on.
-fn asking(app: &App, width: usize, rows: Vec<InputRow>) -> Vec<Line> {
+pub(super) fn asking(app: &App, width: usize, rows: Vec<InputRow>) -> Vec<Line> {
     let field = |text: &str| Line::Said(cut_start(app, &format!("{}▏", one_line(app, text)), width));
     let mut lines = Vec::new();
     for row in rows {

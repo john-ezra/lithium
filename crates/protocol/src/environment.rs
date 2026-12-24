@@ -53,6 +53,49 @@ pub struct ProjectEnvironment {
     pub choices: EnvironmentChoices,
     pub candidates: Vec<String>,
     pub status: BTreeMap<String, String>,
+    /// None where another machine cannot clone it: it has no Git remote, or one only this machine can reach. An older
+    /// daemon also says none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ProjectSource>,
+}
+
+/// Whether a file that Git ignores, by its path in the project, is one a new machine is likely to need: a file of
+/// environment variables, as [`is_dotenv`] tells it, or one for direnv.
+pub fn suggested_file(path: &str) -> bool {
+    is_dotenv(path) || path.rsplit('/').next() == Some(".envrc")
+}
+
+pub fn is_dotenv(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    matches!(file, ".env" | ".dev.vars") || file.strip_prefix(".env.").is_some_and(|suffix| !suffix.is_empty())
+}
+
+/// What another machine clones to have the project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSource {
+    /// Carries no credentials.
+    pub remote: String,
+    /// The project's folder below the repository's top, where it is not the top itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
+    /// Where to suggest another machine keeps the repository: the same place under its home directory, `~`, or in that
+    /// directory by the repository's name where it is not under this machine's.
+    pub folder: String,
+}
+
+/// Where adding a checkout stands: what is being done, and the last line it printed, which is empty before the first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutStep {
+    pub doing: String,
+    pub said: String,
+}
+
+/// The machine has the project. `unfinished` says, a sentence or more each, what else was asked and did not come about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutAdded {
+    /// The project's folder, absolute on the daemon's machine.
+    pub folder: String,
+    pub unfinished: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,4 +1,5 @@
 use crate::accounts::Accounts;
+use crate::adding::Adding;
 use crate::agent::{Conversation, ListFuture};
 use crate::agents::Agents;
 use crate::checkpoint::Checkpoints;
@@ -51,6 +52,7 @@ pub(crate) struct Daemon {
     list: ListSender,
     /// Never taken while `threads` is held, but by [`Self::list`].
     projects: Arc<Projects>,
+    pub(crate) adding: Adding,
     accounts: Arc<Accounts>,
     remembered: Remembered,
     schedules: Schedules,
@@ -360,6 +362,7 @@ impl Daemon {
             starting: Mutex::default(),
             list,
             projects,
+            adding: Adding::default(),
             accounts,
             schedules,
             syncing,

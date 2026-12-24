@@ -10,7 +10,7 @@ use crate::change::ThreadChange;
 use crate::chooser;
 use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
-use crate::group::{GroupKey, Grouping};
+use crate::group::{self, GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Outage, Transport, next_request};
 use crate::listing::DraftId;
@@ -20,6 +20,7 @@ use crate::new_thread::{self, NewThread};
 use crate::response::{self, Response};
 use crate::revision::Revision;
 use crate::schedules::Schedules;
+use crate::settings::adding;
 use crate::thread_list::ListCopy;
 use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
@@ -1344,6 +1345,25 @@ impl Daemons {
         let name = |machine: Machine| self.machines.name(machine).to_lowercase();
         machines.sort_by_key(|at| (at.machine != Machine::HERE, name(at.machine)));
         machines
+    }
+
+    /// The project of the new thread on `machine`, where another machine could be given it as [`Self::can_add`] says.
+    pub fn new_addable(&self, machine: Machine) -> Option<ProjectAt> {
+        let new = self.unsent.new_thread();
+        if new.handoff.is_some() {
+            return None;
+        }
+        let at = ProjectAt::new(machine, self.list.read().project_in(machine, &new.folder)?.id);
+        self.can_add(at).then_some(at)
+    }
+
+    /// Whether another machine could be given the project, as [`adding::targets`] has it.
+    pub fn can_add(&self, at: ProjectAt) -> bool {
+        let list = self.list.read();
+        let key_of = |at, project: &Project| self.grouping.key_of(at, &project.folder);
+        let Some(project) = list.projects.get(&at) else { return false };
+        let group = group::group(&list.projects, key_of, key_of(at, project));
+        group.is_some_and(|group| adding::targets(&group, &self.machines.read(), &|on| self.up(on)).is_some())
     }
 
     /// One folder per machine, preferring the project's chosen checkout where there are several.

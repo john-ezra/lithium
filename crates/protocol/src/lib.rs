@@ -94,6 +94,7 @@ pub use terminal::{
 };
 pub use usage::{CachedUsage, Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, UsageReport};
 
+use environment::{CheckoutAdded, CheckoutStep};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -116,6 +117,8 @@ pub const PROTOCOL_VERSION: u32 = 119;
 
 pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 
+pub const ADD_CHECKOUT: &str = "add_checkout";
+
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -126,7 +129,7 @@ pub struct Hello {
 
 impl Hello {
     pub fn current() -> Self {
-        Self { protocol: PROTOCOL_VERSION, capabilities: vec![PROVIDER_SIGN_IN.into()] }
+        Self { protocol: PROTOCOL_VERSION, capabilities: vec![PROVIDER_SIGN_IN.into(), ADD_CHECKOUT.into()] }
     }
 
     pub fn is_compatible(&self) -> bool {
@@ -281,6 +284,7 @@ requests! {
         Repositories => Vec<ProjectRepository>,
         Switch => GitStanding,
         LeaveStream => (),
+        StopCheckout => (),
     }
     // Each replied to once, then the stream it opens carries the first type, and the second is what it comes to.
     streamed {
@@ -294,6 +298,7 @@ requests! {
         FollowTerminal => (TerminalEvent, ()),
         GitStatus => (GitStatus, ()),
         GitAct => (String, GitDone),
+        AddCheckout => (CheckoutStep, CheckoutAdded),
         Workspace => (WorkspaceUpdate, ()),
         Group => (GroupUpdate, ()),
         Schedules => (ScheduleList, ()),

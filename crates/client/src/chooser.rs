@@ -100,6 +100,8 @@ pub trait Facts {
     fn thread_shown(&self) -> Option<Arc<Thread>>;
     /// Where the new thread the page shows could run, with its folder on each machine; nothing for a thread.
     fn run_on(&self) -> Vec<FolderAt>;
+    /// The project of the new thread the page shows, where another machine could be given it; nothing for a thread.
+    fn addable(&self) -> Option<ProjectAt>;
     /// Whether the page shows a new thread that can start in a new worktree.
     fn offers_worktree(&self) -> bool;
     /// The machines no new thread starts on unless the user picks them.
@@ -139,7 +141,8 @@ pub fn available(facts: &impl Facts, command: Command) -> bool {
     match command {
         Command::Model | Command::Effort | Command::Mode => can_choose(facts, command),
         Command::Worktree => !facts.starting() && facts.offers_worktree(),
-        Command::Host | Command::CycleHost => !facts.starting() && can_change_host(facts),
+        Command::Host => !facts.starting() && can_choose_host(facts),
+        Command::CycleHost => !facts.starting() && can_change_host(facts),
         _ => false,
     }
 }
@@ -159,8 +162,13 @@ pub fn can_choose(facts: &impl Facts, command: Command) -> bool {
             && (facts.shown().is_none() || facts.thread_shown().is_some_and(|thread| thread.allows(Action::Send))))
 }
 
-pub(crate) fn can_change_host(facts: &impl Facts) -> bool {
+fn can_change_host(facts: &impl Facts) -> bool {
     facts.run_on().iter().any(|at| at.machine != facts.on())
+}
+
+/// Whether there is a machine to choose for the new thread: one with its project, or one that could be given it.
+pub(crate) fn can_choose_host(facts: &impl Facts) -> bool {
+    can_change_host(facts) || facts.addable().is_some()
 }
 
 /// Whether the new thread the page shows is to start in a new worktree.
@@ -234,11 +242,12 @@ pub enum Subject {
         defaults: Defaults,
         mode: RuntimeMode,
     },
-    /// `worktree` is `None` where the folder offers no workspace.
+    /// `worktree` is `None` where the folder offers no workspace, and `addable` is as [`Facts::addable`] says.
     RunOn {
         machines: Vec<(Machine, String)>,
         on: Machine,
         worktree: Option<bool>,
+        addable: Option<ProjectAt>,
     },
 }
 
@@ -259,6 +268,8 @@ pub enum Taken {
     /// The project's defaults, as now chosen.
     Defaults(ProjectAt, Defaults),
     Machine(Machine),
+    /// Another machine is to be given the project, on the page Settings has for it.
+    Add(ProjectAt),
     /// `true` for a new worktree, `false` for the folder's own checkout.
     Worktree(bool),
 }
@@ -287,6 +298,7 @@ enum Shows {
         machines: Vec<(Machine, String)>,
         on: Machine,
         worktree: Option<bool>,
+        addable: Option<ProjectAt>,
     },
 }
 
@@ -301,6 +313,8 @@ pub enum Choice {
     NoModel,
     NoMode,
     Machine(Machine),
+    /// Another machine for the project, by its checkout here.
+    Add(ProjectAt),
     /// `true` for a new worktree, `false` for the folder's own checkout.
     Worktree(bool),
 }
@@ -381,7 +395,7 @@ impl Chooser {
             (Command::Host, _) => {
                 let machines = checkouts(facts);
                 let worktree = (facts.reachable() && facts.offers_worktree()).then(|| wants_worktree(facts));
-                Subject::RunOn { machines, on, worktree }
+                Subject::RunOn { machines, on, worktree, addable: facts.addable() }
             }
             (_, None) => return false,
             (Command::Mode, Some((selection, agent))) => Subject::Mode { agent, selection },
@@ -438,12 +452,12 @@ impl Chooser {
                 (self.agents, self.agent, self.selection, self.reported) = (agents, agent, selection, None);
                 self.shows = Shows::Defaults { title, own: defaults.mode, all: mode };
             }
-            Subject::RunOn { machines, on, worktree } => {
+            Subject::RunOn { machines, on, worktree, addable } => {
                 let current = machines.iter().find(|(machine, _)| *machine == on).or_else(|| machines.first());
                 (self.cursor, self.placed) = (current.map(|(machine, _)| Choice::Machine(*machine)), true);
                 (self.agents, self.agent, self.selection, self.reported) =
                     (Vec::new(), None, Selection::default(), None);
-                self.shows = Shows::RunOn { machines, on, worktree };
+                self.shows = Shows::RunOn { machines, on, worktree, addable };
             }
         }
     }
@@ -588,6 +602,7 @@ impl Chooser {
                 *own = None;
             }
             Choice::Machine(machine) => return Some(Taken::Machine(*machine)),
+            Choice::Add(project) => return Some(Taken::Add(*project)),
             Choice::Worktree(worktree) => return Some(Taken::Worktree(*worktree)),
         }
         let Shows::Defaults { own, .. } = &self.shows else {
@@ -694,9 +709,10 @@ impl Chooser {
                 rows.extend([heading(), Row::Choice(Choice::NoMode)]);
                 rows.extend(modes(Choice::Mode));
             }
-            Shows::RunOn { machines, worktree, .. } => {
+            Shows::RunOn { machines, worktree, addable, .. } => {
                 rows.push(Row::Heading("Run on".to_owned()));
                 rows.extend(machines.iter().map(|(machine, _)| Row::Choice(Choice::Machine(*machine))));
+                rows.extend(addable.map(|project| Row::Choice(Choice::Add(project))));
                 if worktree.is_some() {
                     rows.push(Row::Heading("Workspace".to_owned()));
                     rows.extend([false, true].map(|worktree| Row::Choice(Choice::Worktree(worktree))));
@@ -779,6 +795,7 @@ impl Chooser {
             Choice::Plan => self.selection.plan,
             Choice::NoModel => self.agent.is_none(),
             Choice::NoMode => matches!(self.shows, Shows::Defaults { own: None, .. }),
+            Choice::Add(_) => false,
             Choice::Machine(machine) => matches!(self.shows, Shows::RunOn { on, .. } if on == *machine),
             Choice::Worktree(chosen) => {
                 matches!(self.shows, Shows::RunOn { worktree: Some(worktree), .. } if worktree == *chosen)
@@ -819,6 +836,9 @@ impl Chooser {
                 let Shows::RunOn { machines, .. } = &self.shows else { return Default::default() };
                 let name = machines.iter().find(|(listed, _)| listed == machine).map(|(_, name)| name.clone());
                 (name.unwrap_or_default(), String::new())
+            }
+            Choice::Add(_) => {
+                ("Add to another machine".to_owned(), "Clone the project there and set it up.".to_owned())
             }
             Choice::Worktree(false) => (CURRENT_CHECKOUT.to_owned(), "Work in the folder as it is.".to_owned()),
             Choice::Worktree(true) => {

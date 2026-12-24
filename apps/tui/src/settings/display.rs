@@ -64,6 +64,7 @@ impl Settings {
         };
         let title = match () {
             _ if let Some(editor) = &self.environment => environment::title(editor, app, held),
+            _ if let Some(page) = self.adding.page() => page.title(),
             _ if let Some(homing) = self.homing.and_then(|of| projects::homing(&held.projects, of)) => {
                 projects::homes_title(homing)
             }
@@ -129,6 +130,9 @@ impl Settings {
             None if let Some(editor) = &self.environment => {
                 self.named.row(app, environment::hints(editor, self.cursor), width)
             }
+            None if let Some(page) = self.adding.page() => {
+                self.named.row(app, page.hints(adding::add_of(self.cursor)), width)
+            }
             None if self.configuration.input.is_some() => self.named.row(
                 app,
                 vec![Hint::own("enter", "confirm"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")],
@@ -167,6 +171,7 @@ impl Settings {
         if wide || preview {
             let clickable = self.asking.is_none()
                 && self.environment.is_none()
+                && self.adding.page().is_none()
                 && self.configuration.input.is_none()
                 && (self.page != Some(Section::Configuration) || self.positions.is_empty());
             self.navigation.draw(app, &nav, at, preview, clickable);
@@ -197,6 +202,7 @@ impl Settings {
         let mut lines = match page {
             _ if standalone => vec![],
             _ if let Some(editor) = &self.environment => environment::lines(editor, app, held, inside, self.cursor),
+            _ if let Some(page) = self.adding.page() => adding::lines(page, app, inside),
             Some(section) if preview && !section.read_before_opening() => {
                 wrapped(app, section.holds(), inside).into_iter().map(Line::Said).collect()
             }

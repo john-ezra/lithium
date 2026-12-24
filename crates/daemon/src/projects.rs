@@ -1,6 +1,7 @@
 //! Folders and IDs stay where the files are. Once the group has registered a folder, the shared
 //! settings overlay its local record. Detaching from the group restores that record unchanged.
 
+use crate::child::watched::Stopping;
 use crate::git::Git;
 use crate::git::checkout::Remote;
 use crate::machines::Standing;
@@ -83,6 +84,16 @@ impl ProjectSettings {
 pub(crate) struct SharedProject {
     pub(crate) settings: ProjectSettings,
     pub(crate) preferred: bool,
+}
+
+/// A project in a checkout of its repository.
+pub(crate) struct Cloned {
+    pub(crate) at: ProjectFolder,
+    /// The repository's top.
+    pub(crate) top: String,
+    /// Cloned just now.
+    pub(crate) new: bool,
+    listed: u64,
 }
 
 impl ProjectsFile {
@@ -270,10 +281,8 @@ impl Projects {
         asked: ProjectCheckout,
     ) -> Result<(Vec<ProjectFolder>, u64), String> {
         self.standing.borrow().require_work()?;
-        let remote = Remote::parse(&asked.remote)
-            .filter(|remote| remote.url == asked.remote)
-            .ok_or("This project needs a supported Git remote.")?;
         let Some(folder) = asked.folder else {
+            let remote = given_remote(&asked.remote)?;
             let matches = self.repositories(git).await.into_iter().filter_map(|entry| {
                 if entry.repository.as_ref() != Some(&remote.repository) {
                     return None;
@@ -283,12 +292,39 @@ impl Projects {
             });
             return Ok((matches.collect(), self.list.count()));
         };
-        let folder = self.off("opening the folder", move |_| made_folder(&folder)).await?;
-        git.checkout(&folder, &remote).await?;
+        let cloned = self.clone_from(git, &asked.remote, None, folder, &Stopping::never(), &|_| {}).await?;
+        Ok((vec![cloned.at], cloned.listed))
+    }
+
+    /// Makes the project of `within` the repository, or of its top: in a checkout of it at `folder`, cloned there where
+    /// the folder is empty or not there yet.
+    pub(crate) async fn clone_from(
+        self: &Arc<Self>,
+        git: &Git,
+        remote: &str,
+        within: Option<&str>,
+        folder: String,
+        stop: &Stopping,
+        say: &(dyn Fn(String) + Sync),
+    ) -> Result<Cloned, String> {
+        self.standing.borrow().require_work()?;
+        let remote = given_remote(remote)?;
+        let top = self.off("opening the folder", move |_| made_folder(&folder)).await?;
+        let new = git.checkout(&top, &remote, stop, say).await?;
+        let within = within.map(str::to_owned);
         self.off("registering the checkout", move |projects| {
             projects.standing.borrow().require_work()?;
-            let (project, at) = projects.register(&folder)?;
-            Ok((vec![ProjectFolder { project, folder }], at))
+            let folder = match within {
+                None => top.clone(),
+                Some(within) => resolve_folder(&format!("{top}/{within}"))
+                    .ok()
+                    .filter(|folder| Path::new(folder).starts_with(&top))
+                    .ok_or_else(|| {
+                        format!("The repository is in {top}, but its default branch has no {within} folder.")
+                    })?,
+            };
+            let (project, listed) = projects.register(&folder)?;
+            Ok(Cloned { at: ProjectFolder { project, folder }, top, new, listed })
         })
         .await
     }
@@ -387,6 +423,11 @@ pub(crate) fn now() -> u64 {
 
 pub(crate) fn no_such_project(id: ProjectId) -> String {
     format!("this daemon has no project {}", id.0)
+}
+
+fn given_remote(url: &str) -> Result<Remote, String> {
+    let remote = Remote::parse(url).filter(|remote| remote.url == url);
+    remote.ok_or_else(|| "This project needs a supported Git remote.".to_owned())
 }
 
 /// Made, with those above it, if it is not there. `~` names the home directory.

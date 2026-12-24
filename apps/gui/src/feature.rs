@@ -347,6 +347,8 @@ pub enum Opening {
     /// Settings as [`Opening::Project`] opens it, choosing the project's defaults there at once, as setting a project's
     /// defaults from the projects column does.
     ProjectDefaults(ProjectAt),
+    /// Settings, adding the project to another machine.
+    AddProject(ProjectAt),
     /// Pictures shown large, one at a time.
     Large(Enlarged),
 }
@@ -367,7 +369,9 @@ impl Opening {
         match self {
             Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
-            Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) | Self::AddProject(_) => {
+                DialogKind::Settings
+            }
             Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
             Self::Pairing(_) => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,

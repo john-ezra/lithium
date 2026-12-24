@@ -5,7 +5,7 @@ use super::snapshot::{Read, moved};
 use super::{Client, Part, Snapshot, Ticket};
 use crate::daemons::{Daemons, Page, Shown};
 use crate::listing::DraftId;
-use crate::machine::{FolderAt, Machine};
+use crate::machine::{FolderAt, Machine, ProjectAt};
 use crate::new_thread::NewThread;
 use crate::unsent::{Aside, Draft};
 use lithium_protocol::{RuntimeMode, Selection};
@@ -95,6 +95,8 @@ pub struct NewThreadState {
     pub selection: Option<Selection>,
     /// Where it could run instead, with its folder on each machine, this machine first and then by name.
     pub run_on: Vec<FolderAt>,
+    /// Its project, where another machine could be given it.
+    pub addable: Option<ProjectAt>,
     /// The machine a thread without a project would start on.
     pub starts_alone: Option<Machine>,
     /// Whether it can start in a new worktree.
@@ -122,6 +124,7 @@ impl Read for NewThreadState {
             agent: daemons.new_agent(machine),
             selection: daemons.new_selection(machine),
             run_on: daemons.run_on(machine),
+            addable: daemons.new_addable(machine),
             starts_alone: daemons.starts_alone(machine),
             offers_worktree: daemons.offers_worktree(machine),
             base: daemons.new_base(machine),

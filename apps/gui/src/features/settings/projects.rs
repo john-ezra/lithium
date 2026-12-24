@@ -4,6 +4,7 @@
 //! its preferred machine each show in the page's place until Escape; a removal or a new preferred machine is confirmed
 //! first.
 
+use super::adding::Page as AddingPage;
 use super::environment::Page as EnvironmentPage;
 use super::setup::{Setup, SetupKey};
 use super::{Act, DesktopFit, Line, Settings};
@@ -12,6 +13,7 @@ use crate::feature::{Ask, Confirmation, Opening, SaidIn, Word};
 use crate::keys::Hint;
 use crate::listing::Listed;
 use crate::look::one_line;
+use crate::shown::Showing;
 use gpui::{AnyElement, App, Context, FocusHandle, Keystroke, Window};
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::Defaults;
@@ -21,6 +23,7 @@ use lithium_client::local::home;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
+use lithium_client::settings::adding::{self, Add};
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::{self, ProjectHeld, ProjectRow};
 
@@ -36,6 +39,7 @@ pub struct Projects {
     /// The project whose preferred checkout is being chosen, by what it is named by.
     homing: Option<ProjectAt>,
     environment: Option<EnvironmentPage>,
+    adding: AddingPage,
     setup: Option<Setup>,
     /// What the confirmation shown asks.
     asking: Option<ProjectRow>,
@@ -58,13 +62,30 @@ fn held(cx: &App) -> Vec<ProjectHeld> {
 
 /// The page with nothing open on it, which search also reads.
 pub fn page(cx: &App) -> Vec<Line> {
+    rows(&held(cx), cx)
+}
+
+fn rows(held: &[ProjectHeld], cx: &App) -> Vec<Line> {
     let snapshot = Daemons::global(cx).snapshot();
     let starts_on = |machine, defaults: &Defaults| {
         projects::starts_on(defaults, |model| {
             one_line(&snapshot.model_name(machine, model.agent.clone(), model.model.clone()))
         })
     };
-    projects::projects(&held(cx), &starts_on, &DesktopFit)
+    projects::projects(held, &starts_on, &DesktopFit)
+}
+
+/// The project of the page's thread, or of its new thread, where another machine could be given it.
+pub fn addable(cx: &App) -> Option<ProjectAt> {
+    let read = Listed::of(cx);
+    let snapshot = read.snapshot();
+    let Some(thread) = Showing::global(cx).page().thread() else {
+        let new = snapshot.new_thread();
+        return new.addable.filter(|_| !new.starting);
+    };
+    let project = ProjectAt::new(thread.machine, snapshot.thread(thread)?.thread().project);
+    let group = read.group(read.group_of(project))?;
+    adding::targets(&group, &snapshot.roster(), &|machine| snapshot.up(machine)).map(|_| project)
 }
 
 /// What a reason the daemon gave reads as.
@@ -79,7 +100,8 @@ fn refused(outcome: &Outcome) -> Option<String> {
 impl Projects {
     /// The page is entered afresh: the models its defaults name are asked for, so that they show by name.
     pub fn entered(&mut self, cx: &App) {
-        *self = Self { removals: std::mem::take(&mut self.removals), ..Self::default() };
+        let adding = std::mem::take(&mut self.adding);
+        *self = Self { removals: std::mem::take(&mut self.removals), adding, ..Self::default() };
         self.ask_models(cx);
     }
 
@@ -101,6 +123,7 @@ impl Projects {
         if let Some(environment) = self.environment.take() {
             environment.put_away(cx);
         }
+        self.adding.close(&mut None, cx);
         (self.setup, self.homing, self.asking, self.waiting) = (None, None, None, None);
     }
 
@@ -108,6 +131,7 @@ impl Projects {
     pub fn has_input(&self, cx: &App) -> bool {
         self.setup.as_ref().is_some_and(|setup| setup.has_input(cx))
             || self.environment.as_ref().is_some_and(EnvironmentPage::has_input)
+            || self.adding.has_input()
     }
 
     pub fn setup_mut(&mut self) -> Option<&mut Setup> {
@@ -115,6 +139,9 @@ impl Projects {
     }
 
     pub fn lines(&self, cx: &App) -> Vec<Line> {
+        if let Some(adding) = self.adding.lines() {
+            return adding;
+        }
         if let Some(environment) = &self.environment {
             return environment.lines(&held(cx));
         }
@@ -122,10 +149,15 @@ impl Projects {
             let held = held(cx);
             return projects::homing(&held, homing).map(projects::homes).unwrap_or_default();
         }
-        page(cx)
+        let mut held = held(cx);
+        self.adding.follow(&mut held);
+        rows(&held, cx)
     }
 
     pub fn title(&self, cx: &App) -> Option<String> {
+        if let Some(title) = self.adding.title() {
+            return Some(title);
+        }
         if let Some(environment) = &self.environment {
             return Some(environment.title(&held(cx)));
         }
@@ -141,7 +173,7 @@ impl Projects {
         if let Some(setup) = &self.setup {
             return Some(setup.body(cx));
         }
-        self.environment.as_ref().and_then(|environment| environment.body(cx))
+        self.environment.as_ref().and_then(|environment| environment.body(cx)).or_else(|| self.adding.body(cx))
     }
 
     /// The keys of what is open, where it names its own.
@@ -149,14 +181,15 @@ impl Projects {
         if let Some(setup) = &self.setup {
             return Some(setup.hints());
         }
-        self.environment.as_ref().map(|environment| environment.hints(cursor))
+        self.environment.as_ref().map(|environment| environment.hints(cursor)).or_else(|| self.adding.hints(cursor))
     }
 
     pub fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
         if let Some(setup) = &self.setup {
             return setup.field_focus(cx);
         }
-        self.environment.as_ref().and_then(|environment| environment.field_focus(cx))
+        let environment = self.environment.as_ref().and_then(|environment| environment.field_focus(cx));
+        environment.or_else(|| self.adding.field_focus(cx))
     }
 
     /// A key, while the page shows: what is open takes it first, and Escape closes it. Says whether it took the key,
@@ -201,6 +234,9 @@ impl Projects {
             }
             return Some((taken, said));
         }
+        if self.adding.shows() {
+            return self.adding.key(keystroke, cursor, focus, window, cx);
+        }
         if let Some(of) = self.homing
             && keystroke.key == "escape"
             && !keystroke.modifiers.modified()
@@ -236,6 +272,29 @@ impl Projects {
         said
     }
 
+    /// A row of the page that adds a project, or a key on it.
+    pub fn add(
+        &mut self,
+        add: Add,
+        cursor: &mut Option<Act>,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Settings>,
+    ) -> Option<String> {
+        self.adding.step(add, cursor, focus, window, cx)
+    }
+
+    /// Whether the answer was to adding a project.
+    pub fn heard_adding(
+        &mut self,
+        ticket: Ticket,
+        outcome: &Outcome,
+        cursor: &mut Option<Act>,
+        cx: &mut Context<Settings>,
+    ) -> bool {
+        self.adding.answered(ticket, outcome, cursor, cx)
+    }
+
     /// A row of the page is chosen. Says what to say, where something stands in the way.
     pub fn chose(
         &mut self,
@@ -268,6 +327,7 @@ impl Projects {
                 (self.homing, *cursor) = (Some(of), None);
                 None
             }
+            ProjectRow::Add(at) => self.adding.open(at, &held(cx), cursor, focus, window, cx),
             ProjectRow::Remove(at) => self.ask_removal(at, cx),
             ProjectRow::MakeHome { of, to } => {
                 let held = held(cx);

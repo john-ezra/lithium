@@ -3,20 +3,17 @@
 //! action says the agent waits, and beside the agent otherwise. T3 Code types it into a terminal; the daemon runs it in
 //! the user's login shell and shows what it prints in the conversation.
 
-use crate::child::group::{ending_signal, output_pipe};
+use crate::child::watched::{OutputTail, failure, watched};
 use crate::git::Git;
 use crate::store::Store;
 use crate::terminal::{login_shell, runs};
 use crate::thread::Thread;
 use lithium_protocol::{Attachment, ItemId, ProjectAction, RuntimeMode, Selection};
 use std::io;
-use std::pin::pin;
-use std::process::{ExitStatus, Stdio};
+use std::process::ExitStatus;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 use tokio::sync::oneshot;
-use tokio::time::Instant;
 
 /// T3 Code's `T3CODE_PROJECT_ROOT` and `T3CODE_WORKTREE_PATH`, under Lithium's name.
 const PROJECT_ROOT: &str = "LITHIUM_PROJECT_ROOT";
@@ -25,17 +22,7 @@ const WORKTREE_PATH: &str = "LITHIUM_WORKTREE_PATH";
 /// What it prints is shown as text, not drawn in a terminal, as T3 Code asks of its setup terminal.
 const PLAIN: [(&str, &str); 2] = [("NO_COLOR", "1"), ("FORCE_COLOR", "0")];
 
-/// As many as T3 Code's setup card shows, each cut to its length.
-const PRINTED_LINES: usize = 4;
-const PRINTED_LINE: usize = 400;
-
-/// The end of what it printed, where a command fails, is kept past this.
-const KEPT: usize = 1 << 20;
-
-/// So that a command printing without pause does not send its clients a change for every write.
-const PRINTED_EVERY: Duration = Duration::from_millis(200);
-
-const NAMED: &str = "a project's setup command";
+pub(crate) const NAMED: &str = "a project's setup command";
 
 /// Who asked for a thread, which decides by T3 Code's rule whether the project's setup command runs in the worktree
 /// made for it: an agent's asking runs it only where that agent works in full access and does not plan, since below
@@ -92,7 +79,8 @@ impl SetupRun {
             return;
         }
         let (printed, failed) = match ran {
-            Ok((status, printed)) => (printed, failure(status, &asked)),
+            Ok((_, printed)) if matches!(asked, StopRequest::Stopped) => (printed, Some("was stopped".to_owned())),
+            Ok((status, printed)) => (printed, failure(status)),
             Err(error) => (OutputTail::default(), Some(format!("could not be started: {error}"))),
         };
         let (last, printed) = (printed.lines(), printed.whole());
@@ -123,150 +111,29 @@ impl SetupRun {
         stop: oneshot::Receiver<()>,
         asked: &mut StopRequest,
     ) -> io::Result<(ExitStatus, OutputTail)> {
-        let (writer, mut reader) = output_pipe().await?;
-        let shell = login_shell();
-        let mut command = self.git.own_program(&shell);
-        runs(&mut command, &shell, &self.command).current_dir(folder);
-        command.env(PROJECT_ROOT, &self.root).env(WORKTREE_PATH, folder).envs(PLAIN);
-        command.stdin(Stdio::null()).stdout(Stdio::from(writer.try_clone()?)).stderr(Stdio::from(writer));
-        let started = self.git.start_own(self.thread.id(), NAMED, &mut command);
-        // Its copies of the pipe's end close here, so that the pipe ends once the command's processes have.
-        drop(command);
-        let started = started?;
         let asking = async {
             *asked = match stop.await {
                 Ok(()) => StopRequest::Stopped,
                 Err(_) => StopRequest::Gone,
             };
         };
-        let mut ending = pin!(started.end_when(asking));
-        let (mut printed, mut chunk) = (OutputTail::default(), vec![0_u8; 64 * 1024]);
-        let (mut reading, mut said_at) = (true, Instant::now());
-        let status = loop {
-            let due = said_at + PRINTED_EVERY;
-            tokio::select! {
-                status = &mut ending => break status?,
-                read = reader.read(&mut chunk), if reading => match read {
-                    Ok(0) | Err(_) => reading = false,
-                    Ok(read) => printed.take(&chunk[..read]),
-                },
-                () = tokio::time::sleep_until(due), if printed.unsaid => {
-                    self.thread.setup().printed(printed.lines());
-                    printed.unsaid = false;
-                    said_at = Instant::now();
-                }
-            }
-        };
-        // What it wrote before exiting, without waiting for a process it left behind to close the pipe.
-        while let Ok(read) = reader.try_read(&mut chunk) {
-            if read == 0 {
-                break;
-            }
-            printed.take(&chunk[..read]);
-        }
-        Ok((status, printed))
+        let start = |command: &mut Command| self.git.start_own(Some(self.thread.id()), NAMED, command);
+        let printed = |lines| self.thread.setup().printed(lines);
+        watched(command(&self.git, &self.command, &self.root, folder), start, asking, printed).await
     }
 }
 
-fn failure(status: ExitStatus, asked: &StopRequest) -> Option<String> {
-    if let StopRequest::Stopped = asked {
-        return Some("was stopped".to_owned());
-    }
-    match (status.code(), ending_signal(status)) {
-        (Some(0), _) => None,
-        (Some(code), _) => Some(format!("exited with {code}")),
-        (None, Some(signal)) => Some(format!("was ended by signal {signal}")),
-        (None, None) => Some("ended without an exit status".to_owned()),
-    }
+/// The project's setup command, to run in `folder`, which is the project's own folder `root` or a worktree of it.
+pub(crate) fn command(git: &Git, line: &str, root: &str, folder: &str) -> Command {
+    let shell = login_shell();
+    let mut command = git.own_program(&shell);
+    runs(&mut command, &shell, line).current_dir(folder);
+    command.env(PROJECT_ROOT, root).env(WORKTREE_PATH, folder).envs(PLAIN);
+    command
 }
 
 fn said(text: String) -> Attachment {
     Attachment::Inline { media_type: "text/plain".to_owned(), text }
-}
-
-/// The last [`KEPT`] bytes of what the command printed, and how much came before them.
-#[derive(Default)]
-struct OutputTail {
-    kept: Vec<u8>,
-    dropped: usize,
-    unsaid: bool,
-}
-
-impl OutputTail {
-    fn take(&mut self, bytes: &[u8]) {
-        self.kept.extend_from_slice(bytes);
-        if self.kept.len() > KEPT {
-            let over = self.kept.len() - KEPT;
-            self.kept.drain(..over);
-            self.dropped += over;
-        }
-        self.unsaid = true;
-    }
-
-    /// A carriage return redraws a line in place, as a progress bar does, so it ends a line as a newline does. A line
-    /// that is only terminal control, as an installer prints even with colour off, takes no place.
-    fn lines(&self) -> Vec<String> {
-        let text = without_terminal_control(&String::from_utf8_lossy(&self.kept));
-        let lines = text.split(['\n', '\r']).map(str::trim_end).filter(|line| !line.is_empty());
-        let mut last: Vec<String> = lines.rev().take(PRINTED_LINES).map(|line| cut(line, PRINTED_LINE)).collect();
-        last.reverse();
-        last
-    }
-
-    fn whole(self) -> Vec<u8> {
-        match self.dropped {
-            0 => self.kept,
-            dropped => {
-                let mut whole = format!("[{dropped} bytes printed before this were not kept]\n").into_bytes();
-                whole.extend(self.kept);
-                whole
-            }
-        }
-    }
-}
-
-/// As T3 Code's `stripTerminalControl`: escape sequences, one cut off at the end included, and every control character
-/// but a tab and the ends of lines.
-fn without_terminal_control(text: &str) -> String {
-    let (mut kept, mut chars) = (String::with_capacity(text.len()), text.chars().peekable());
-    while let Some(char) = chars.next() {
-        match char {
-            ESCAPE if chars.next_if_eq(&'[').is_some() => {
-                skip(&mut chars, |char| ('0'..='?').contains(&char));
-                skip(&mut chars, |char| (' '..='/').contains(&char));
-                chars.next_if(|char| ('@'..='~').contains(char));
-            }
-            // Ended by a bell, or by an escape and a backslash.
-            ESCAPE if chars.next_if_eq(&']').is_some() => {
-                skip(&mut chars, |char| char != BELL && char != ESCAPE);
-                if chars.next_if_eq(&BELL).is_none() && chars.next_if_eq(&ESCAPE).is_some() {
-                    chars.next_if_eq(&'\\');
-                }
-            }
-            ESCAPE => {
-                skip(&mut chars, |char| (' '..='/').contains(&char));
-                chars.next_if(|char| ('0'..='~').contains(char));
-            }
-            '\t' | '\n' | '\r' => kept.push(char),
-            char if char.is_control() => {}
-            char => kept.push(char),
-        }
-    }
-    kept
-}
-
-const ESCAPE: char = '\u{1b}';
-const BELL: char = '\u{7}';
-
-fn skip(chars: &mut std::iter::Peekable<std::str::Chars>, within: impl Fn(char) -> bool) {
-    while chars.next_if(|char| within(*char)).is_some() {}
-}
-
-fn cut(line: &str, most: usize) -> String {
-    match line.char_indices().nth(most) {
-        Some((at, _)) => line[..at].to_owned(),
-        None => line.to_owned(),
-    }
 }
 
 #[cfg(test)]

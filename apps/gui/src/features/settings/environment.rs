@@ -224,39 +224,27 @@ impl Page {
 
     /// What is asked to be typed, in place of the rows, while it is.
     pub fn body(&self, cx: &mut Context<Settings>) -> Option<AnyElement> {
-        let rows = self.model.asking()?;
-        let colors = Look::global(cx).colors;
-        let drawn: Vec<AnyElement> = rows
-            .into_iter()
-            .map(|row| match row {
-                InputRow::Heading(heading) => dialog::heading(one_line(&heading)).into_any_element(),
-                InputRow::Named(named) => dialog::note(one_line(&named), cx).truncate().into_any_element(),
-                InputRow::Help(help) => dialog::note(help, cx).into_any_element(),
-                InputRow::Field { .. } => div()
-                    .mx(MARGIN)
-                    .my(UNIT)
-                    .px(UNIT * 2.)
-                    .py(UNIT)
-                    .border(HAIRLINE)
-                    .border_color(colors.accent)
-                    .child(Input::new(&self.field).appearance(false))
-                    .into_any_element(),
-                InputRow::Value(value) => div()
-                    .mx(MARGIN)
-                    .my(UNIT)
-                    .px(UNIT * 2.)
-                    .py(UNIT)
-                    .border(HAIRLINE)
-                    .border_color(colors.accent)
-                    .flex()
-                    .gap(UNIT * 4.)
-                    .line_height(LINE)
-                    .child(div().flex_none().text_color(colors.muted).child("Value"))
-                    .child(div().min_w_0().truncate().child(format!("{}▏", value.masked(64))))
-                    .into_any_element(),
-                InputRow::Gap => div().h(UNIT * 2.).into_any_element(),
-            })
-            .collect();
-        Some(div().pb(UNIT * 2.).flex().flex_col().children(drawn).into_any_element())
+        Some(field_rows(self.model.asking()?, &self.field, cx))
     }
+}
+
+/// The rows of what is asked to be typed, where a text is typed in `field`.
+pub(super) fn field_rows(rows: Vec<InputRow>, field: &Entity<InputState>, cx: &App) -> AnyElement {
+    let colors = Look::global(cx).colors;
+    let framed = || div().mx(MARGIN).my(UNIT).px(UNIT * 2.).py(UNIT).border(HAIRLINE).border_color(colors.accent);
+    let drawn = rows.into_iter().map(|row| match row {
+        InputRow::Heading(heading) => dialog::heading(one_line(&heading)).into_any_element(),
+        InputRow::Named(named) => dialog::note(one_line(&named), cx).truncate().into_any_element(),
+        InputRow::Help(help) => dialog::note(help, cx).into_any_element(),
+        InputRow::Field { .. } => framed().child(Input::new(field).appearance(false)).into_any_element(),
+        InputRow::Value(value) => framed()
+            .flex()
+            .gap(UNIT * 4.)
+            .line_height(LINE)
+            .child(div().flex_none().text_color(colors.muted).child("Value"))
+            .child(div().min_w_0().truncate().child(format!("{}▏", value.masked(64))))
+            .into_any_element(),
+        InputRow::Gap => div().h(UNIT * 2.).into_any_element(),
+    });
+    div().pb(UNIT * 2.).flex().flex_col().children(drawn).into_any_element()
 }

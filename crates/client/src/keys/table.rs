@@ -98,6 +98,7 @@ pub enum Command {
     Delete,
     Defaults,
     AddProject,
+    AddToMachine,
 }
 
 impl Command {
@@ -421,6 +422,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     in_list(entry(Command::TurnIntoProject, Owner::List, "thread.turnIntoProject", &["m"], CommandPlace::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"])),
     in_list(entry(Command::Unarchive, Owner::List, "thread.unarchive", &["u"], CommandPlace::List, "unarchive", "Unarchive thread", &["unarchive", "restore"])),
     in_list(from_page(entry(Command::AddProject, Owner::List, "project.add", &["a"], CommandPlace::List, "add project", "Add project", &["add project", "folder", "directory", "browse"]))),
+    first(entry(Command::AddToMachine, Owner::Dialog(DialogKind::Settings), "project.addToMachine", &[], CommandPlace::Page, "add to machine", "Add project to another machine", &["add project", "machine", "clone", "copy", "set up"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::ThreadsColumn, Owner::Shell, "sidebar.collapse", &["alt+;"], CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]))),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::DetailsColumn, Owner::Shell, "threadPanel.toggle", &["alt+'"], CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]))),
     reaching(Reach::BUT_TERMINAL, in_list(first(entry(Command::Settings, Owner::Dialog(DialogKind::Settings), "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"])))),

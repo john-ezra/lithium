@@ -72,6 +72,14 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let daemon = daemon.clone();
                 Replying::run(reply, async move { listed(daemon.projects().checkout(daemon.git(), asked).await) })
             }
+            ClientMessage::AddCheckout(asked) => {
+                let (reply, streamer) = (asked.replier(request), asked.streamer(request));
+                Replying::Now(self.open_stream(reply, streamer, Ok(crate::adding::begin(daemon, asked))))
+            }
+            ClientMessage::StopCheckout(asked) => {
+                daemon.adding.stop(&asked.folder);
+                Replying::Now(asked.replier(request).reply(Ok(())))
+            }
             ClientMessage::NoProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 Replying::run(reply, async move {

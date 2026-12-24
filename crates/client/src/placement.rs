@@ -38,14 +38,14 @@ pub fn row(facts: &impl Facts, mode: Option<&str>) -> Option<Row> {
     let on = facts.on();
     let part = |said: String, opens, gives_way| (!said.is_empty()).then_some(Part { said, opens, gives_way });
     let mut row = Row::default();
-    let hosts = chooser::can_change_host(facts);
+    let hosts = chooser::can_choose_host(facts);
     if on != Machine::HERE || hosts {
         row.left.extend(part(facts.machine_name(on), Command::Host, 0));
     }
     let offers_worktree = facts.offers_worktree();
     if offers_worktree {
         let workspace = if new.worktree { NEW_WORKTREE } else { CURRENT_CHECKOUT };
-        // The machine chooser chooses the workspace with the machine; with no other machine it cannot open, and the
+        // The machine chooser chooses the workspace with the machine; with none to choose it cannot open, and the
         // click turns the worktree on or off.
         let opens = if hosts { Command::Host } else { Command::Worktree };
         row.left.extend(part(workspace.to_owned(), opens, 2));

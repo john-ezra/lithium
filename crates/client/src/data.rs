@@ -11,7 +11,8 @@ pub use lithium_protocol::configuration::{
     SkillDistribution, SkillFolder, SkillLocation, SkillPlan, SkillSelection, SkillVersion,
 };
 pub use lithium_protocol::environment::{
-    CheckoutId, EnvironmentAction, EnvironmentCheckout, EnvironmentChoices, ProjectEnvironment, SharedFiles,
+    CheckoutAdded, CheckoutId, CheckoutStep, EnvironmentAction, EnvironmentCheckout, EnvironmentChoices,
+    ProjectEnvironment, ProjectSource, SharedFiles, suggested_file,
 };
 pub use lithium_protocol::machines::{
     Availability, Channel, GroupPreview, HubAction, MachineKind, Member, PackageVersion, PairingCode, PairingGoal,

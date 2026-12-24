@@ -8,7 +8,7 @@ use lithium_protocol::machines::{
     HubAction, MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, PAIRING_LINKS, ReleaseAction,
 };
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello, PROTOCOL_VERSION,
+    ADD_CHECKOUT, Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello, PROTOCOL_VERSION,
     PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId, StreamNumbers, Streamed, Thread,
     ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
 };
@@ -770,6 +770,10 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
     match &line.message {
         ClientMessage::ProviderSignIn(ask) if !hello.capabilities.iter().any(|name| name == PROVIDER_SIGN_IN) => {
             let reason = Failure::refused("Update this machine's daemon to check accounts.");
+            Some(ask.replier(line.id).reply(Err(reason)))
+        }
+        ClientMessage::AddCheckout(ask) if !hello.capabilities.iter().any(|name| name == ADD_CHECKOUT) => {
+            let reason = Failure::refused("Update Lithium on that machine to add a project to it from here.");
             Some(ask.replier(line.id).reply(Err(reason)))
         }
         _ => None,

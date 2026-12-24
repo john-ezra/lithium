@@ -6,9 +6,9 @@
 
 use super::Shell;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Asked, Heard, Opening, Place, Word};
+use crate::feature::{Ask, Asked, Heard, Opening, Place, SaidIn, Word};
 use crate::features::ChooserPage;
-use crate::keys::{Column, Owner};
+use crate::keys::{Column, DialogKind, Owner};
 use crate::look;
 use crate::shown::{PaneOf, Showing};
 use gpui::{App, Context, EntityId, Window};
@@ -86,6 +86,9 @@ impl Asked for Shell {
                 if Showing::global(cx).page().thread().is_some() {
                     self.open_pane(pane, window, cx);
                 }
+            }
+            Ask::Say(Word::Say(SaidIn::Settings, said)) if self.dialog != Some(DialogKind::Settings) => {
+                self.showing(|showing| showing.note(said), window, cx);
             }
             Ask::Say(word) => self.tell_all(Heard::Word(&word), window, cx),
             Ask::Reopen => self.reopen(window, cx),

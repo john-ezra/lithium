@@ -4,6 +4,7 @@
 
 mod account;
 mod accounts;
+mod adding;
 mod agent;
 mod agents;
 mod antigravity;
