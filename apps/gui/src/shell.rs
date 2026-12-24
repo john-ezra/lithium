@@ -733,7 +733,7 @@ impl Shell {
     /// The layer over everything: the confirmation asked, or else the dialog shown, over a scrim that dims what it
     /// covers and keeps the pointer from it.
     fn layer(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let shown: AnyElement = match self.confirmation(cx) {
+        let shown: AnyElement = match self.confirmation(window, cx) {
             Some(confirmation) => confirmation.into_any_element(),
             None => self.dialog_view(self.dialog?)?.view.clone().into_any_element(),
         };

@@ -91,7 +91,6 @@ impl Settings {
     fn question(&self, app: &App, list: &List, inside: usize) -> Option<Vec<String>> {
         let fit = TerminalFit { app, inside };
         match self.asking.as_ref()?.act {
-            Act::Manage(action) => self.updates.question(action, &fit),
             Act::Remove(project) if list.has_listed(project.machine) => list.removal_asked(app, project, inside),
             Act::Configure(action) => self.configuration.question(action, &fit).map(|asked| {
                 let mut rows = wrapped(app, &asked.question, inside);
@@ -194,6 +193,14 @@ impl Settings {
             Some(Mark::Section(section) | Mark::Setting(section, _)) => Some(section),
             _ => None,
         };
+        if let Some(Act::Manage(Manage::Install(only))) = self.asking.as_ref().map(|a| a.act)
+            && let Some(review) = self.updates.install_asked(only)
+        {
+            self.footer(app, width, height.saturating_sub(2));
+            let room = height.saturating_sub(1 + self.named.rows());
+            self.draw_review(&TerminalFit { app, inside }, review, room);
+            return;
+        }
         let asked = self.question(app, list, inside);
         if asked.is_none() {
             self.asking = None;

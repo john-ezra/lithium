@@ -2,6 +2,9 @@
 //! packages it has installed. An offer that includes the daemon must explain the cost of restarting.
 //! The apps ask through [`Releases`] and pass each answer to [`Updates::heard`].
 
+mod review;
+pub use review::UpdateReview;
+
 use super::pages::Fit;
 use super::{Line, Mark};
 use crate::data::{Availability, Channel, Member, PackageVersion, ReleaseAction, ReleaseStatus, UpdateOffer};
@@ -10,13 +13,10 @@ use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
 use std::time::Duration;
 
+const PACKAGES: [(&str, &str); 3] = [("lithiumd", "Daemon"), ("lithium", "TUI"), ("lithium-gui", "Desktop")];
+
 fn package_name(package: &PackageVersion) -> &str {
-    match package.name.as_str() {
-        "lithiumd" => "Daemon",
-        "lithium" => "TUI",
-        "lithium-gui" => "Desktop",
-        name => name,
-    }
+    PACKAGES.iter().find(|(name, _)| *name == package.name).map_or(&package.name, |(_, label)| *label)
 }
 
 fn package_version(package: &PackageVersion) -> String {
@@ -311,7 +311,7 @@ impl<T: Copy + Eq> Row<T> {
             (Some(Outcome::Current(_)), _) => None,
             _ if self.availability.is_err() => Some("not managed from here"),
             (_, None) if self.availability == Ok(Availability::Offline) => Some("offline"),
-            (Some(Outcome::Failed(_)), _) => Some("check failed"),
+            (Some(Outcome::Failed(_)), _) => Some("update check failed"),
             (Some(Outcome::NotUpdated(_)), _) => Some("update failed"),
             (None, Some(status)) if status.update.is_some() => Some("update just found"),
             (None, _) => Some("not checked"),
@@ -515,78 +515,6 @@ impl<T: Copy + Eq> Updates<T> {
         }
     }
 
-    /// What installing the selected updates asks before it goes on: the question, and what going on costs. `only` is
-    /// the row asked of, where one is.
-    pub fn install_asked(&self, only: Option<usize>) -> Option<(String, String)> {
-        let mut names = Vec::new();
-        let mut skipped = Vec::new();
-        let mut threads = Vec::new();
-        let mut restarts = Vec::new();
-        let mut impacts = Vec::new();
-        let mut reopening = false;
-        let (mut turns, mut terminals) = (0, 0);
-        for row in &self.rows {
-            let name = row.machine.as_deref().unwrap_or("this machine");
-            let Some(ReleaseStatus { channel, update: Some(update), .. }) =
-                row.status.as_ref().filter(|_| row.selected)
-            else {
-                skipped.extend(row.left_out().map(|why| format!("{name} ({why})")));
-                continue;
-            };
-            names.push(format!("{name} to {} ({channel:?})", summary(update)));
-            if update.restarts() {
-                restarts.push(name);
-            }
-            if !update.affected.is_empty() {
-                impacts.push(format!(
-                    "Conversations between {name} and {} may need matching protocol updates.",
-                    update.affected.join(", ")
-                ));
-            }
-            if row.machine.is_none() && (update.changes.is_empty() || crate::reopen::changed(&update.changes)) {
-                reopening = true;
-            }
-            turns += update.turns;
-            terminals += update.terminals;
-            threads.extend(update.threads.iter().map(String::as_str));
-        }
-        if names.is_empty() {
-            return None;
-        }
-        let turn = if turns == 1 { "turn" } else { "turns" };
-        let terminal = if terminals == 1 { "terminal" } else { "terminals" };
-        let question = format!("Update {}?", names.join(", "));
-        let mut costs = if restarts.is_empty() {
-            "The daemon, running agents and terminals stay open.".to_owned()
-        } else {
-            format!(
-                "Restarting the daemon on {} ends {turns} active {turn} and all processes in {terminals} {terminal}.",
-                restarts.join(", ")
-            )
-        };
-        for impact in impacts {
-            costs.push(' ');
-            costs.push_str(&impact);
-        }
-        if only.is_none() && !skipped.is_empty() {
-            costs.push_str(&format!(" Skipping {}.", skipped.join(", ")));
-        }
-        if !threads.is_empty() {
-            threads.truncate(4);
-            costs.push_str(&format!(" Affected threads include {}.", threads.join(", ")));
-        }
-        if reopening {
-            costs.push_str(" This interface reopens where you are and keeps what you typed.");
-        }
-        Some((question, costs))
-    }
-
-    pub fn question(&self, action: Manage, fit: &dyn Fit) -> Option<Vec<String>> {
-        let Manage::Install(only) = action else { return None };
-        let (question, costs) = self.install_asked(only)?;
-        Some(fit.wrapped(&fit.one_line(&format!("{question} {costs}"))))
-    }
-
     pub fn run(&mut self, action: Manage, cx: &mut dyn Releases<Ticket = T>) {
         if self.installing() && action != Manage::Enter && !action.turns_page() {
             return;
@@ -732,9 +660,9 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     /// The startup switch belongs to the interface, even when checking the whole group.
-    pub fn lines<A: From<Manage>>(&self, fit: &dyn Fit, confirming_all: bool, startup: (A, bool)) -> Vec<Line<A>> {
+    pub fn lines<A: From<Manage>>(&self, fit: &dyn Fit, startup: (A, bool)) -> Vec<Line<A>> {
         match &self.page {
-            Page::Overview => self.overview(fit, confirming_all, startup),
+            Page::Overview => self.overview(fit, startup),
             Page::Machine(machine) => {
                 let Some(i) = self.rows.iter().position(|row| &row.machine == machine) else {
                     return vec![Line::Said("No longer in this group".into())];
@@ -745,7 +673,7 @@ impl<T: Copy + Eq> Updates<T> {
         }
     }
 
-    fn overview<A: From<Manage>>(&self, fit: &dyn Fit, confirming_all: bool, startup: (A, bool)) -> Vec<Line<A>> {
+    fn overview<A: From<Manage>>(&self, fit: &dyn Fit, startup: (A, bool)) -> Vec<Line<A>> {
         let mut lines = Vec::new();
         let group = self.rows.len() > 1;
         if group {
@@ -764,14 +692,13 @@ impl<T: Copy + Eq> Updates<T> {
                 (false, false) => "On this machine",
             };
             lines.push(choice(Manage::Check(None), "Check for updates", scope));
-            let ready = self.rows.iter().filter(|r| r.ready() && (!confirming_all || r.selected)).count();
+            let ready = self.rows.iter().filter(|r| r.ready()).count();
             if ready > 0 {
                 if group {
-                    let state = if confirming_all { "selected" } else { "ready" };
                     lines.push(choice(
                         Manage::Install(None),
                         "Update all",
-                        format!("{ready} of {} machines {state}", self.rows.len()),
+                        format!("{ready} of {} machines ready", self.rows.len()),
                     ));
                 } else {
                     lines.push(choice(Manage::Install(Some(0)), "Update", "This machine"));
