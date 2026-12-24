@@ -29,9 +29,9 @@
 //!      anything else, as a reply's text.
 //!    - [`View::key`] takes the keys the view uses itself. A pane is offered keys there, never through
 //!      [`View::key_at`], which is the page's.
-//!    - [`View::hints`] names its keys, which the shell draws at the pane's foot whether or not it has the keys; a
-//!      kind that names them in its bar, as the terminal does, names none. [`View::available`] and [`View::run`]
-//!      answer for the commands that come to it, below.
+//!    - [`View::hints`] names its keys, which the shell draws at the pane's foot whether or not it has the keys, but
+//!      for a pane that shows a page, whose foot is the page's; a kind that names them in its bar, as the terminal
+//!      does, names none. [`View::available`] and [`View::run`] answer for the commands that come to it, below.
 //!    - A terminal sets `context.terminal_focus` in [`View::context`] while `keyed` is true, so that a rule with
 //!      `"when": "terminalFocus"` in `keybindings.json` holds while it has the keys.
 //!    - [`View::bar`] says what the pane's bar says beyond its name, where the terminal interface's bar for that kind
@@ -44,9 +44,10 @@
 //! Nothing else changes: not the shell, the traits, the layout or the keys. The `match` names every kind, so a new kind
 //! of pane does not compile until it has its arm.
 //!
-//! A subagent's or a side chat's pane, [`ChildPane`], holds the page's own views made for its thread: the
-//! conversation, and a side chat's request and message box. It offers each key down their layers in the order the
-//! thread's pane has them, [`lithium_client::keys::ThreadPane::layers`], as the shell does for the page.
+//! A subagent's pane, [`ChildPane`], holds the conversation made for its thread. A side chat's holds the whole page made
+//! for its thread, the same features the shell holds for the main one, and says so with [`View::shows_page`]. Either
+//! offers each key down their layers in the order the thread's pane has them,
+//! [`lithium_client::keys::ThreadPane::layers`], as the shell does for the page.
 //!
 //! # The commands that come to a pane's view
 //!
@@ -74,7 +75,7 @@
 //! - It lays the pane out where the library's arrangement places it, with a hairline between panes, and draws a bar along
 //!   its top that names it and fills while the pane has the keys, as the terminal interface marks the pane with the keys,
 //!   and says there what the view gives in [`View::bar`]. The view draws everything under the bar, in whatever room it
-//!   is given.
+//!   is given. A pane that shows a page has the page's bar in place of this one.
 //! - It gives the pane the keys, as above, and takes them from a column for any change to the panes.
 //! - It tells the view in [`View::closed`] as its pane closes or another takes its place, but not as the page shows
 //!   another thread.

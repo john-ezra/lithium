@@ -1008,6 +1008,7 @@ async fn a_child_of_a_thread_in_fast_mode_runs_at_standard_speed_until_the_user_
                 lister: Arc::new(move || Box::pin(std::future::ready(unlisted()))),
                 commander: Arc::new(move |_: &Path| Box::pin(std::future::ready(uncommanded()))),
                 asker: None,
+                sign_in: None,
                 changed: None,
                 live: false,
                 writer: None,

@@ -278,8 +278,9 @@ fn a_project_shows_once_by_its_home_with_a_workers_folder_as_its_checkout_and_a_
         app.proxy().send(FromMachine { machine, said: lithium_testing::reply(request, Ok(projects)) }).unwrap();
     }
     let grouped = settled(&app);
-    in_settings(&app, &["Projects"]);
+    in_settings(&app, &["Projects", "Atlas"]);
     let settings = settled(&app);
+    app.press("escape");
     app.press("escape");
     app.press("escape");
     choose(&app, "Port the app");
@@ -298,7 +299,7 @@ fn a_project_shows_once_by_its_home_with_a_workers_folder_as_its_checkout_and_a_
     assert!(grouped.contains("Fix the list") && grouped.contains("Port the app"), "{grouped}");
     assert_eq!(started, Some((Machine::HERE, home.to_owned())), "{:?}", sent.borrow());
     let entries = settings.lines().filter(|line| line.contains("Remove project")).count();
-    let beside = settings.lines().any(|line| line.contains("Checkout on mini") && line.contains(checkout));
+    let beside = settings.lines().any(|line| line.contains("checkout on mini") && line.contains(checkout));
     assert!(entries == 1 && beside, "{settings}");
 }
 

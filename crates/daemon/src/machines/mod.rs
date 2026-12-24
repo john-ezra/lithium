@@ -4,6 +4,7 @@
 mod catalogue;
 #[cfg(unix)]
 mod configuration;
+mod departure;
 mod exchange;
 mod files;
 mod hub;
@@ -17,12 +18,17 @@ mod presence;
 mod projects;
 mod reachable;
 mod release;
+mod review;
 mod roster;
+mod stop;
 mod succession;
 mod tailnet;
 #[cfg(test)]
 mod tests;
 
+#[cfg(unix)]
+pub(crate) use configuration::UninstallLibrary;
+pub(crate) use departure::{Departure, Membership};
 pub(crate) use files::Own;
 pub(crate) use kind::{NoAgentWork, agent_work};
 pub(crate) use link::{Channel, NoLink, carry};
@@ -110,6 +116,13 @@ struct Rewritten<T> {
     roster: Roster,
     present: u64,
     changed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeUse {
+    Pair,
+    Replace,
+    Inspect,
 }
 
 enum Heard {
@@ -243,9 +256,15 @@ impl Machines {
             }
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
+            MachinesRequest::Stop { offer } => self.stop(offer).await,
             MachinesRequest::Allow { name } => self.allow(name),
+            MachinesRequest::Discover => self.discover().await,
+            MachinesRequest::InspectPairing { name, address, alternates, code } => {
+                self.pair_code(name, address, alternates, &code, CodeUse::Inspect).await
+            }
+            MachinesRequest::ConfirmPairing { plan } => self.confirm_pairing(&plan).await,
             MachinesRequest::Pair { name, address, alternates, code } => {
-                self.pair_code(name, address, alternates, &code, false).await
+                self.pair_code(name, address, alternates, &code, CodeUse::Pair).await
             }
             MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
                 MachinesAnswer::Machines { members, dialed_at, codes }
@@ -383,21 +402,47 @@ impl Machines {
         address: SocketAddr,
         alternates: Vec<SocketAddr>,
         code: &PairingCode,
-        replace: bool,
+        purpose: CodeUse,
     ) -> Result<MachinesAnswer, String> {
         named(&name)?;
         let addresses = std::iter::once(address).chain(alternates);
         if addresses.clone().any(|address| address.port() == 0) {
             return Err("a pairing needs an address, and each a port other than 0".to_owned());
         }
-        if !replace && self.roster()?.member(&name).is_some() {
+        if purpose == CodeUse::Pair && self.roster()?.member(&name).is_some() {
             return Err(TAKEN.to_owned());
         }
-        let (own, psk, mut failed) = (self.key()?, pre_shared_key(code), Vec::new());
+        let (first, own) = if purpose == CodeUse::Inspect {
+            // Keep the self-pairing check without saving a new identity just to inspect an invitation.
+            let own = match files::read_key(&self.directory).map_err(said)? {
+                Some(key) => key,
+                None => PrivateKey::generate().map_err(said)?,
+            };
+            (review::CODE, own)
+        } else {
+            (PAIRING, self.key()?)
+        };
+        let (psk, mut failed) = (pre_shared_key(code), Vec::new());
         for address in addresses {
-            let call = self.call(address, &own, &psk, name.clone(), replace);
+            let call = async {
+                let mut contact = Self::reach_code(address, &own, &psk, name.clone(), first).await?;
+                if purpose == CodeUse::Inspect {
+                    let mut preview = contact.preview(true).await?;
+                    preview.local_group = self.roster()?.group_id();
+                    return Ok(MachinesAnswer::Preview { preview: Box::new(preview) });
+                }
+                self.introduce(
+                    &mut contact.stream,
+                    &mut contact.transport,
+                    contact.peer,
+                    true,
+                    purpose == CodeUse::Replace,
+                )
+                .await?;
+                Ok(MachinesAnswer::Done)
+            };
             match tokio::time::timeout(PAIRED_WITHIN, call).await {
-                Ok(Ok(())) => return Ok(MachinesAnswer::Done),
+                Ok(Ok(answer)) => return Ok(answer),
                 Ok(Err(why)) => failed.push(why),
                 Err(_) => failed.push(format!("the daemon at {address} did not finish pairing within ten seconds")),
             }
@@ -591,8 +636,13 @@ impl Machines {
     }
 
     async fn hear(self: &Arc<Self>, mut stream: TcpStream) -> io::Result<Heard> {
-        Ok(match stream.read_u8().await? {
-            PAIRING => self.paired(stream).await.map(|()| Heard::Nothing)?,
+        let first = stream.read_u8().await?;
+        if self.discovery_only() && first != tailnet::REVIEW {
+            return Ok(Heard::Nothing);
+        }
+        Ok(match first {
+            PAIRING | review::CODE => self.paired(first, stream).await.map(|()| Heard::Nothing)?,
+            tailnet::REVIEW => self.reviewed_over_tailnet(stream).await.map(|()| Heard::Nothing)?,
             TAILNET_PAIRING if self.pairs_over_tailnet() => {
                 self.paired_over_tailnet(stream).await.map(|()| Heard::Nothing)?
             }
@@ -606,21 +656,36 @@ impl Machines {
     }
 
     /// A machine that proves no code is sent nothing.
-    async fn paired(&self, mut stream: TcpStream) -> io::Result<()> {
+    async fn paired(&self, protocol: u8, mut stream: TcpStream) -> io::Result<()> {
         let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
-        let Some((psk, mut handshake)) = self.opened(&first)? else { return Ok(()) };
+        let Some((psk, mut handshake)) = self.opened(protocol, &first)? else { return Ok(()) };
         write_handshake(&mut stream, &mut handshake).await?;
         let third = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         read_handshake(&mut handshake, &third)?;
         let caller = remote(&handshake)?;
         let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
-        let Some(name) = self.consume_code(&psk) else { return Ok(()) };
+        let name = if protocol == review::CODE {
+            let Some(name) = lock(&self.codes)
+                .iter()
+                .find(|code| code.psk == psk && code.expires > SystemTime::now())
+                .map(|code| code.name.clone())
+            else {
+                return Ok(());
+            };
+            name
+        } else {
+            let Some(name) = self.consume_code(&psk) else { return Ok(()) };
+            name
+        };
         let peer = pairing::Partner { key: caller, naming: MemberName::Found(name), at: None, device: None };
+        if protocol == review::CODE {
+            return self.accept_reviewed(pairing::Contact { stream, transport, peer }, Some(psk)).await;
+        }
         self.introduce(&mut stream, &mut transport, peer, false, false).await.map_err(io::Error::other)?;
         stream.shutdown().await
     }
 
-    fn opened(&self, first: &[u8]) -> io::Result<Option<([u8; 32], snow::HandshakeState)>> {
+    fn opened(&self, protocol: u8, first: &[u8]) -> io::Result<Option<([u8; 32], snow::HandshakeState)>> {
         let mut codes = lock(&self.codes);
         let now = SystemTime::now();
         codes.retain(|code| code.expires > now);
@@ -629,7 +694,7 @@ impl Machines {
         }
         let own = self.key().map_err(io::Error::other)?;
         for code in codes.iter() {
-            let mut handshake = noise::handshake(PAIRING, &own, &code.psk, false)?;
+            let mut handshake = noise::handshake(protocol, &own, &code.psk, false)?;
             if read_handshake(&mut handshake, first).is_ok() {
                 return Ok(Some((code.psk, handshake)));
             }
@@ -645,18 +710,17 @@ impl Machines {
         (code.expires > SystemTime::now()).then_some(code.name)
     }
 
-    async fn call(
-        &self,
+    async fn reach_code(
         address: SocketAddr,
         own: &PrivateKey,
         psk: &[u8; 32],
         name: String,
-        replace: bool,
-    ) -> Result<(), String> {
+        first: u8,
+    ) -> Result<pairing::Contact, String> {
         let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
         let mut stream = pairing::connect(address).await?;
-        let mut handshake = noise::handshake(PAIRING, own, psk, true).map_err(failed)?;
-        let second = noise::first_reply(&mut stream, PAIRING, &mut handshake)
+        let mut handshake = noise::handshake(first, own, psk, true).map_err(failed)?;
+        let second = noise::first_reply(&mut stream, first, &mut handshake)
             .await
             .map_err(failed)?
             .ok_or_else(|| pairing::no_reply(address, "Use a fresh code. Each code works once for five minutes."))?;
@@ -666,10 +730,9 @@ impl Machines {
             return Err(format!("the daemon at {address} is this machine's own"));
         }
         write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
-        let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
+        let transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
         let peer = pairing::Partner { key: target, naming: MemberName::Typed(name), at: Some(address), device: None };
-        self.introduce(&mut stream, &mut transport, peer, true, replace).await?;
-        Ok(())
+        Ok(pairing::Contact { stream, transport, peer })
     }
 }
 
@@ -727,6 +790,8 @@ pub enum ListenAddress {
         port: u16,
     },
     TailscaleAfterKind,
+    /// When no listening addresses were specified, offer a preview on Tailscale without enabling pairing.
+    TailscalePreview,
     /// Every address of this machine, answering only nearby machines.
     Lan {
         port: u16,
@@ -751,7 +816,7 @@ impl ListenAddress {
             Self::At(address) => {
                 format!("cannot listen for other machines at {address} yet, and will try again: {why}")
             }
-            Self::Tailscale { .. } | Self::TailscaleAfterKind => format!(
+            Self::Tailscale { .. } | Self::TailscaleAfterKind | Self::TailscalePreview => format!(
                 "cannot listen for other machines at this machine's Tailscale address yet, and will try again: {why}"
             ),
             Self::Lan { port } => {
@@ -763,7 +828,7 @@ impl ListenAddress {
         let address = match self {
             Self::At(address) => address,
             Self::Lan { port } => SocketAddr::from(([0, 0, 0, 0], port)),
-            Self::Tailscale { .. } | Self::TailscaleAfterKind => {
+            Self::Tailscale { .. } | Self::TailscaleAfterKind | Self::TailscalePreview => {
                 let port = match self {
                     Self::Tailscale { port } => port,
                     _ => SHARED_PORT,
@@ -780,7 +845,9 @@ impl ListenAddress {
 }
 
 pub fn listen_addresses() -> Result<Vec<ListenAddress>, String> {
-    let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else { return Ok(Vec::new()) };
+    let Some(listen) = std::env::var_os("LITHIUM_LISTEN") else {
+        return Ok(vec![ListenAddress::TailscalePreview]);
+    };
     if listen == AFTER_KIND {
         return Ok(vec![ListenAddress::TailscaleAfterKind]);
     }

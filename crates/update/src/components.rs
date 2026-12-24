@@ -1,7 +1,7 @@
 //! The installer resolves the machine's selection. The daemon keeps the proposed manifest with
 //! the offer, so a later release cannot add a restart or a companion to a user's confirmation.
 
-use crate::{Installer, Version};
+use crate::{Installer, Version, mise};
 use lithium_protocol::machines::{Channel, PackageVersion};
 use serde::Deserialize;
 use std::io;
@@ -13,6 +13,9 @@ pub struct Components {
     pub channel: Channel,
     pub versions: Vec<PackageVersion>,
     pub threads: u32,
+    pub machines: u32,
+    /// Of the release a set or a plan came from. Empty for mise's packages, each of which has a collection of its
+    /// own, and whose programs say nothing of the rows.
     tag: String,
     manifest: String,
 }
@@ -59,7 +62,23 @@ impl Components {
         if !versions.iter().any(|p| p.name == "lithiumd") {
             return Err("The daemon is missing from the installation".into());
         }
-        Ok(Self { channel, tag: tag.into(), versions, threads: compatible.unwrap().0, manifest })
+        let (threads, machines, _) = compatible.unwrap();
+        Ok(Self { channel, tag: tag.into(), versions, threads, machines, manifest })
+    }
+
+    /// What mise holds, as the programs themselves tell it. Their protocols are not compared: mise switches each
+    /// package on its own, and the plan that follows refuses a selection that cannot run together.
+    pub(crate) fn held(versions: Vec<PackageVersion>, threads: u32, machines: u32) -> Result<Self, String> {
+        let daemon =
+            versions.iter().find(|p| p.name == "lithiumd").ok_or("The daemon is missing from the installation")?;
+        let channel = channel_of(&daemon.version)?;
+        Ok(Self { channel, versions, threads, machines, tag: String::new(), manifest: String::new() })
+    }
+
+    /// The release's tag without its channel, which is what mise knows the collection by.
+    pub(crate) fn date(&self) -> Result<&str, String> {
+        let date = self.tag.strip_prefix("stable-").or_else(|| self.tag.strip_prefix("dev-"));
+        date.ok_or_else(|| "The update names no release".into())
     }
 
     pub fn version(&self, name: &str) -> Option<&str> {
@@ -86,6 +105,13 @@ impl Components {
     }
 }
 
+/// The channel that built a package. Only a Dev build's version says which build it is, and a collection holds
+/// only its own channel's builds.
+pub(crate) fn channel_of(version: &str) -> Result<Channel, String> {
+    let version = Version::parse(version).map_err(|_| format!("Invalid version {version}"))?;
+    Ok(if version.pre.is_empty() { Channel::Stable } else { Channel::Dev })
+}
+
 /// Choosing a channel in Settings overrides the installation's starting channel. A fresh
 /// installation must not create interface.json before first-run setup.
 pub fn channel(state: &Path, default: Channel) -> Result<Channel, String> {
@@ -103,11 +129,35 @@ pub fn channel(state: &Path, default: Channel) -> Result<Channel, String> {
 }
 
 impl Installer {
+    /// The separate packages in use, read without the network or a package manager. `None` for the older combined
+    /// package, which gives every program one version.
     pub fn components(&self) -> Result<Option<Components>, String> {
-        if !matches!(self, Self::Script { .. }) {
-            return Ok(None);
+        match self {
+            Self::Mise { .. } => Ok(None),
+            Self::MisePackages { installs, .. } => mise::installed(installs).map(Some),
+            Self::Script { versions, .. } => Components::read(&crate::set(versions)?.1),
         }
-        Components::read(&self.selected()?.1)
+    }
+
+    /// The channel this installation follows, which the install script starts and Settings can change. The
+    /// installer's own folders follow the choice kept in `state`. What mise holds follows the channel its own
+    /// configuration declares the tools on, as that is where mise takes each next release from whoever asks it, and
+    /// the channel that built the daemon where the configuration cannot be read.
+    pub fn channel(&self, state: &Path, installed: &Components) -> Result<Channel, String> {
+        match self {
+            Self::MisePackages { installs, .. } => Ok(mise::channel(installs).unwrap_or(installed.channel)),
+            _ => channel(state, installed.channel),
+        }
+    }
+
+    /// Has the owner follow `channel` where the owner keeps that choice itself, and says whether it does: mise,
+    /// whose configuration then declares each of Lithium's tools on it. Nothing is installed. The installer's own
+    /// folders keep no choice, so theirs is the caller's to keep in `state`, where [`Installer::channel`] reads it.
+    pub fn follow(&self, channel: Channel) -> Result<bool, String> {
+        match self {
+            Self::MisePackages { installs, .. } => mise::follow(installs, channel).map(|()| true),
+            _ => Ok(false),
+        }
     }
 
     fn script_command(&self, action: &str, channel: Channel) -> Result<Command, String> {
@@ -123,12 +173,20 @@ impl Installer {
         Ok(command)
     }
 
+    /// What a release on `channel` would make of the packages in use, by the install script's rules.
     pub fn plan(&self, channel: Channel) -> Result<Components, String> {
-        let output = run(&mut self.script_command("plan", channel)?)?;
+        let output = match self {
+            Self::MisePackages { installs, .. } => mise::plan(installs, channel)?,
+            _ => run(&mut self.script_command("plan", channel)?)?,
+        };
         Components::parse(output)
     }
 
+    /// Installs the packages that `proposed` changes and confirms that it is now what is in use.
     pub fn install(&self, proposed: &Components) -> Result<(), String> {
+        if let Self::MisePackages { mise, installs } = self {
+            return mise::install(mise, installs, proposed);
+        }
         run(self
             .script_command("upgrade", proposed.channel)?
             .env("LITHIUM_RELEASE_TAG", &proposed.tag)
@@ -140,7 +198,7 @@ impl Installer {
     }
 }
 
-fn run(command: &mut Command) -> Result<String, String> {
+pub(crate) fn run(command: &mut Command) -> Result<String, String> {
     let output = command.output().map_err(|e| format!("Cannot run the installer: {e}"))?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);

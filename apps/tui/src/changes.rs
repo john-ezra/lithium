@@ -60,8 +60,7 @@ impl Changes {
         let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
         let diff = DiffView::new(app, room, &named, clicks);
         // Enter is the pane's, which adds the comment, as Enter sends a message.
-        let comment =
-            Textarea::new(app).bind("shift+enter", EditorAction::Newline).bind("alt+enter", EditorAction::Newline);
+        let comment = crate::keys::multiline(app).bind("alt+enter", EditorAction::Newline);
         comment.placeholder("Add a comment…");
         let writing = View::new(app)
             .border(BorderStyle::Rounded)

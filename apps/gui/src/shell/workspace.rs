@@ -9,14 +9,14 @@ use super::Shell;
 use super::controls::Controls;
 use super::dividers::Grip;
 use crate::daemons::Daemons;
-use crate::feature::{BarPart, Place, Registered};
+use crate::feature::{BarPart, Registered};
 use crate::keys::{Column, Command, PaneDirection};
 use crate::look::{HAIRLINE, Look, SMALL, TEXT, UNIT};
 use crate::panes;
 use crate::shown::{PaneOf, Showing};
 use gpui::{
-    AnyElement, App, Context, EntityId, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    StyleRefinement, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
+    AnyElement, App, Context, EntityId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
@@ -33,6 +33,9 @@ const MEASURES: Measures = Measures { thread: (360, 220), companion: (360, 220),
 
 /// The height of a pane's bar.
 const BAR: Pixels = px(28.);
+
+/// How far down a page its bar reaches.
+const PAGE_BAR: Pixels = px(40.);
 
 /// What shows of the thread's pane above a pane shown alone, as the terminal keeps the thread's bar in view: the
 /// page's bar, which says what the thread is.
@@ -81,6 +84,17 @@ impl Workspace {
     /// A key or a click takes away what was said of a change refused.
     pub(super) fn touched(&mut self) -> bool {
         self.refused.take().is_some()
+    }
+}
+
+/// The view of a pane that is gone lets go of what it held, and what was said on a side chat's page goes with it, as
+/// what was said on the window's goes when the page turns.
+fn put_away(pane: PaneOf, view: &Registered, window: &mut Window, cx: &mut App) {
+    view.put_away(window, cx);
+    if let PaneOf::Child(at) = pane
+        && view.shows_page(cx)
+    {
+        cx.global_mut::<Showing>().clear_notes(Page::Thread(at));
     }
 }
 
@@ -152,15 +166,15 @@ impl Shell {
         let (page, shown) = (showing.page(), showing.panes().companions());
         if self.workspace.page != page {
             self.workspace.page = page;
-            for (_, held) in self.workspace.views.drain() {
-                held.view.put_away(window, cx);
+            for (pane, held) in std::mem::take(&mut self.workspace.views) {
+                put_away(pane, &held.view, window, cx);
             }
             self.reset_controls();
         }
         let closed: Vec<PaneOf> = self.workspace.views.keys().filter(|pane| !shown.contains(pane)).copied().collect();
         for pane in closed {
             if let Some(held) = self.workspace.views.remove(&pane) {
-                held.view.put_away(window, cx);
+                put_away(pane, &held.view, window, cx);
                 held.view.closed(cx);
             }
         }
@@ -416,14 +430,9 @@ impl Shell {
         let keyed = self.stack(cx).companion();
         let colors = Look::global(cx).colors;
         let thread_over = laid.alone && matches!(Showing::global(cx).panes().keys(), Pane::Companion(_));
-        // While the user reviews what asks, the request takes the message box's place, which keeps its draft.
-        let reviewing = self.stack(cx).thread.reviewing;
-        // The page's keys line sits at the foot of the thread's pane, as the terminal draws it in the page; when the
-        // thread's pane is not shown, at the foot of the one pane that is.
-        let footed = match laid.area(Pane::Thread) {
-            Some(_) => Pane::Thread,
-            None => Showing::global(cx).panes().keys(),
-        };
+        // The page's keys line sits at the foot of the thread's pane, as the terminal draws it in the page; where only
+        // that pane's bar shows, at the foot of the one pane under it.
+        let footed = if thread_over { Showing::global(cx).panes().keys() } else { Pane::Thread };
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
@@ -441,27 +450,29 @@ impl Shell {
                 let foot = self.pane_keys(*pane, *pane == footed, area, window, cx);
                 let at = match pane {
                     Pane::Thread => {
-                        let page = self
-                            .features
-                            .at(Place::Page)
-                            .map(|page| page.view.clone().cached(StyleRefinement::default().size_full()));
-                        let at = at.child(div().flex_1().min_h_0().children(page));
-                        match thread_over {
-                            true => at,
-                            false => at
-                                .children(self.at(Place::Activity))
-                                .children(self.at(Place::Request))
-                                .children(self.at(Place::MessageBox).filter(|_| !reviewing)),
-                        }
+                        let at = at.child(self.features.page());
+                        if thread_over { at } else { at.children(self.features.page_foot(cx)) }
                     }
                     Pane::Companion(companion) => {
-                        let view = self.workspace.view(*companion).map(|held| held.view.clone());
                         let width = px(f32::from(area.width));
-                        at.child(self.bar(*companion, keyed == Some(*companion), width, window, cx))
-                            .child(div().flex_1().min_h_0().children(view))
+                        let bar = (!self.shows_page(*pane, cx))
+                            .then(|| self.bar(*companion, keyed == Some(*companion), width, window, cx));
+                        let view = self.workspace.view(*companion).map(|held| held.view.clone());
+                        at.children(bar).child(div().flex_1().min_h_0().children(view))
                     }
                 };
-                let pane = *pane;
+                let (pane, top) = (*pane, px(f32::from(area.y)));
+                // A page's bar takes a right click as any other pane's does, and as the terminal's does.
+                let at = at.when(self.shows_page(pane, cx), |at| {
+                    at.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
+                            if event.position.y < top + PAGE_BAR && shell.works(Command::PaneMenu, window, cx) {
+                                shell.pane_menu(window, cx);
+                            }
+                        }),
+                    )
+                });
                 at.children(foot)
                     .capture_any_mouse_down(cx.listener(move |shell, _, window, cx| shell.clicked_in(pane, window, cx)))
                     .into_any_element()
@@ -497,6 +508,14 @@ impl Shell {
             .children(self.dividers(&laid, cx))
             .children(refused)
             .children(self.controls(&laid, cx))
+    }
+
+    /// Whether the pane shows a page: the thread's own, or a side chat's.
+    pub(super) fn shows_page(&self, pane: Pane, cx: &App) -> bool {
+        match pane {
+            Pane::Thread => true,
+            Pane::Companion(companion) => self.workspace.view(companion).is_some_and(|view| view.shows_page(cx)),
+        }
     }
 
     /// The pane's name along its top, filled while the pane has the keys, as the terminal marks the pane with them,

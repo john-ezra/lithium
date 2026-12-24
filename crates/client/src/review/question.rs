@@ -292,7 +292,7 @@ pub fn typed_char(key: &Press) -> Option<char> {
 }
 
 /// For what is shown and marked, as opencode's form names them.
-pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
+pub fn hints(call: &Call, questions: &[Question], host: crate::keys::Host) -> Vec<Hint> {
     let single = single(questions);
     let tab = (!single).then(|| Hint::own("⇆", "tab"));
     let enter = |does| Some(Hint::own("enter", does));
@@ -317,14 +317,16 @@ pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
             [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(BACK)]
         }
     };
-    hints.into_iter().flatten().chain((!call.writing()).then_some(STOP_TURN)).collect()
+    hints.into_iter().flatten().chain((!call.writing()).then_some(stop_turn(host))).collect()
 }
 
 const BACK: Hint = Hint::own("esc", "back");
-const STOP_TURN: Hint = Hint::own("ctrl+x", "stop turn");
+fn stop_turn(host: crate::keys::Host) -> Hint {
+    Hint::own(host.discard_key(), "stop turn")
+}
 
 /// Every set [`hints`] can give for these questions, so that room can be kept for the widest.
-pub fn hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
+pub fn hint_sets(questions: &[Question], host: crate::keys::Host) -> Vec<Vec<Hint>> {
     let single = single(questions);
     let tab = (!single).then(|| Hint::own("⇆", "tab"));
     let set = |hints: [Option<Hint>; 4]| hints.into_iter().flatten().collect::<Vec<_>>();
@@ -336,7 +338,7 @@ pub fn hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
     }
     sets.push(set([tab.clone(), Some(Hint::own("enter", "submit")), Some(BACK), None]));
     for hints in &mut sets {
-        hints.push(STOP_TURN);
+        hints.push(stop_turn(host));
     }
     sets
 }

@@ -13,11 +13,13 @@ mod index;
 mod kept;
 mod pages;
 pub mod projects;
+mod sign_ins;
 mod updates;
 
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
 pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
+pub use sign_ins::SignIns;
 pub use updates::{Manage, Releases, STARTUP_CHECK_AFTER, Updates, availability, found, package_versions};
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
@@ -41,12 +43,11 @@ pub enum Section {
 }
 
 /// The sections in order, each group under its heading, where it has one.
-pub const GROUPS: [(Option<&str>, &[Section]); 5] = [
-    (None, &[Section::General, Section::Updates, Section::Keybindings]),
-    (Some("Agents"), &[Section::Providers, Section::Configuration, Section::Threads, Section::ScheduledTasks]),
-    (Some("Code"), &[Section::Projects, Section::SourceControl]),
-    (Some("Connections"), &[Section::Environments]),
-    (None, &[Section::Archive]),
+pub const GROUPS: [(&str, &[Section]); 4] = [
+    ("Preferences", &[Section::General, Section::Keybindings]),
+    ("Agents", &[Section::Providers, Section::Threads, Section::Configuration, Section::ScheduledTasks]),
+    ("Workspace", &[Section::Projects, Section::SourceControl, Section::Archive]),
+    ("System", &[Section::Environments, Section::Updates]),
 ];
 
 /// A section that is a view of its own, which Settings shows in its place.
@@ -79,7 +80,7 @@ impl Section {
 
     pub fn name(self) -> &'static str {
         match self {
-            Section::General => "General",
+            Section::General => "Interface",
             Section::Updates => "Updates",
             Section::Keybindings => "Keybindings",
             Section::Providers => "Providers",
@@ -87,8 +88,8 @@ impl Section {
             Section::Threads => "Threads",
             Section::ScheduledTasks => "Scheduled tasks",
             Section::Projects => "Projects",
-            Section::SourceControl => "Source control & issues",
-            Section::Environments => "Environments",
+            Section::SourceControl => "Linear",
+            Section::Environments => "Machines",
             Section::Archive => "Archive",
         }
     }
@@ -97,14 +98,14 @@ impl Section {
         match self {
             Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
             Section::Updates => "Lithium versions and release channels across your machines",
-            Section::Keybindings => "Every key",
+            Section::Keybindings => "Search commands and their shortcuts",
             Section::Configuration => "Library, distribution and status across machines",
             Section::Providers => "Providers by machine, launch options and text generation",
-            Section::Threads => "Permissions, and fast mode for subagents",
+            Section::Threads => "Permissions and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Defaults, setup, private files, secrets and checkouts",
-            Section::SourceControl => "Linear",
-            Section::Environments => "Join a group, add machines and manage connections",
+            Section::SourceControl => "Connect Linear for the group",
+            Section::Environments => "Form or join a group, add machines and manage connections",
             Section::Archive => "Archived threads",
         }
     }
@@ -113,6 +114,7 @@ impl Section {
     pub fn words(self) -> &'static [&'static str] {
         match self {
             Section::General => &[
+                "general",
                 "theme",
                 "presets",
                 "shared preferences",
@@ -159,6 +161,8 @@ impl Section {
                 "enable",
                 "disable",
                 "accounts",
+                "email",
+                "sign-in",
                 "launch options",
                 "writer",
                 "titles",
@@ -192,9 +196,9 @@ impl Section {
                 "secrets",
                 ".env",
             ],
-            Section::SourceControl => &["linear", "issues", "tracker", "api key", "teams"],
+            Section::SourceControl => &["source control & issues", "issues", "tracker", "api key", "teams"],
             Section::Environments => &[
-                "machines",
+                "environments",
                 "start at login",
                 "start server at login",
                 "background server",
@@ -257,14 +261,32 @@ impl Section {
 pub enum Line<A> {
     Heading(String),
     /// A heading that names one setting, whose values are the choices under it.
-    Setting(String),
+    Setting {
+        name: String,
+        source: Option<String>,
+    },
     Said(String),
+    /// A name and value that line up with the choices, without taking a key.
+    Status {
+        name: String,
+        said: String,
+    },
     Choice {
         mark: Mark<A>,
         name: String,
         said: String,
         chosen: bool,
     },
+}
+
+impl<A> Line<A> {
+    pub fn blocks(lines: &[Self]) -> impl Iterator<Item = &[Self]> {
+        lines.chunk_by(|_, next| !matches!(next, Self::Heading(_) | Self::Setting { .. }))
+    }
+
+    pub fn setting(name: &str) -> Self {
+        Self::Setting { name: name.to_owned(), source: None }
+    }
 }
 
 /// What a choosable row is.
@@ -296,6 +318,7 @@ pub enum Choice {
     Connect(Machine),
     /// The provider of the machine's first accounts, by its place among them, is switched on or off.
     Provider(Machine, usize),
+    ShowAccounts(Machine),
     RefreshProviders(Machine),
     /// The launch options of the machine Settings is on.
     Accounts,
@@ -342,7 +365,7 @@ impl Choice {
             | Choice::AgentsStartFast(_) => "choose",
             Choice::ResetPreference(_) => "reset",
             Choice::Connect(_) => "connect",
-            Choice::Provider(..) => "toggle",
+            Choice::Provider(..) | Choice::ShowAccounts(_) => "toggle",
             Choice::RefreshProviders(_) => "refresh",
             Choice::Accounts | Choice::Writer => "open",
         }
@@ -377,12 +400,8 @@ pub fn removal_question(provider: &str, account: &str) -> String {
 /// The first page with nothing typed: the sections in their groups.
 pub fn sections<A>() -> Vec<Line<A>> {
     let mut lines = Vec::new();
-    for (at, (heading, sections)) in GROUPS.iter().enumerate() {
-        match heading {
-            Some(heading) => lines.push(Line::Heading((*heading).to_owned())),
-            None if at > 0 => lines.push(Line::Said(String::new())),
-            None => {}
-        }
+    for (heading, sections) in GROUPS {
+        lines.push(Line::Heading(heading.to_owned()));
         lines.extend(sections.iter().map(|section| Line::Choice {
             mark: Mark::Section(*section),
             name: section.name().to_owned(),

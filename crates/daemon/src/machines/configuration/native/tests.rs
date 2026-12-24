@@ -1,4 +1,5 @@
 use super::*;
+use lithium_protocol::Home;
 use lithium_testing::TestFolder;
 
 struct Library {
@@ -10,11 +11,15 @@ struct Library {
 
 impl Library {
     fn new() -> Self {
+        Self::at("library")
+    }
+
+    fn at(name: &str) -> Self {
         let temp = TestFolder::new("native", 0);
         let home = temp.path().canonicalize().unwrap();
         let private = home.join(".lithium");
         fs::create_dir(&private).unwrap();
-        let library = home.join("library");
+        let library = home.join(name);
         let package = library.join("skills/review");
         fs::create_dir_all(&package).unwrap();
         fs::write(package.join("SKILL.md"), "---\nname: review\ndescription: Review changes\n---\n").unwrap();
@@ -36,6 +41,44 @@ impl Library {
             settings.skill_plan(&self.profiles, &self.folder, &self.private, Harness::Codex, selection, false).unwrap();
         replacement::review(plan)
     }
+}
+
+#[test]
+fn uninstall_export_retargets_only_agent_links_still_owned_by_lithium() {
+    let library = Library::at(".lithium");
+    let home = Home::at(&library.private);
+    let mut settings = Settings {
+        source: Some(library.private.clone()),
+        instructions: Some("AGENTS.md".into()),
+        ..Default::default()
+    };
+    assert!(settings.install(&library.global(&settings, true), Install::Keep).is_empty());
+    fs::create_dir(home.userdata()).unwrap();
+    Configuration::new(&home).save(settings).unwrap();
+    let skill = library.profiles.codex.join("skills/review");
+    let original = fs::read_link(&skill).unwrap();
+    let replacement = skill.with_file_name("replacement");
+    symlink(&original, &replacement).unwrap();
+    fs::rename(replacement, &skill).unwrap();
+
+    let review = UninstallLibrary::review(&home, &library.profiles).unwrap().unwrap();
+    review.export(true).unwrap();
+    review.remove().unwrap();
+    assert_eq!(fs::read_link(skill).unwrap(), original);
+    assert_eq!(fs::read_to_string(library.profiles.codex.join("AGENTS.md")).unwrap(), "Global instructions");
+}
+
+#[test]
+fn uninstall_keeps_library_edits_made_after_export() {
+    let library = Library::at(".lithium");
+    let file = library.private.join("skills/review/.settings");
+    fs::write(&file, "old").unwrap();
+    let review = UninstallLibrary::review(&Home::at(&library.private), &library.profiles).unwrap().unwrap();
+    review.export(false).unwrap();
+    fs::write(&file, "new").unwrap();
+    assert!(review.remove().is_err());
+    assert_eq!(fs::read_to_string(file).unwrap(), "new");
+    assert_eq!(fs::read_to_string(review.destination.join("skills/review/.settings")).unwrap(), "old");
 }
 
 #[test]

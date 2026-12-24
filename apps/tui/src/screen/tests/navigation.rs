@@ -126,7 +126,7 @@ fn n_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_goe
     app.press("ctrl+c");
 
     assert_eq!(rows(&back)[0], "Earlier question · project · test idle", "{back}");
-    assert!(!boxed(&back).contains("x"), "a key typed in the list reached the message box:\n{back}");
+    assert!(boxed(&back).contains("Message the agent"), "a key typed in the list reached the message box:\n{back}");
     assert_eq!(rows(&new)[0], "new thread · site · test idle", "{new}");
     assert!(boxed(&new).contains("Message the agent"), "the key that chose the new thread typed in its box:\n{new}");
     assert_eq!(besides_leaving(&sent.borrow()), [start(Some("test"), "/srv/site")]);

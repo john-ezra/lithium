@@ -3,12 +3,14 @@
 
 use super::Response;
 use lithium_protocol::machines::{
-    MachineKind, MachinesAnswer, Member, PairingCode, ReachableBy, TailnetDevice, UnusedCode,
+    MachineKind, MachinesAnswer, Member, PairingCode, PairingPreview, ReachableBy, TailnetDevice, UnusedCode,
 };
 use std::net::SocketAddr;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MachinesResponse {
+    Preview(Box<PairingPreview>),
+    Discovered(Vec<PairingPreview>),
     Environment(Box<crate::data::ProjectEnvironment>),
     Preferences(Box<crate::data::PreferenceStatus>),
     Hub(String),
@@ -69,6 +71,8 @@ pub enum MachinesResponse {
 /// `Err` is why the connection the command was asked on gave no answer.
 pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
     let answered = match answer {
+        Ok(MachinesAnswer::Preview { preview }) => MachinesResponse::Preview(preview),
+        Ok(MachinesAnswer::Discovered { previews }) => MachinesResponse::Discovered(previews),
         Ok(MachinesAnswer::Environment { status }) => MachinesResponse::Environment(status),
         Ok(MachinesAnswer::Preferences { status }) => MachinesResponse::Preferences(status),
         Ok(MachinesAnswer::Hub { summary }) => MachinesResponse::Hub(summary),
@@ -94,6 +98,10 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
         Ok(MachinesAnswer::Kind { machine, kind }) => MachinesResponse::Kind { machine, kind },
         Ok(MachinesAnswer::Done) => MachinesResponse::Done,
         Ok(MachinesAnswer::Unreachable { reason }) | Err(reason) => MachinesResponse::Unanswered(reason),
+        // Only `lithiumd uninstall` asks a daemon to stop.
+        Ok(MachinesAnswer::Stop { .. }) => {
+            MachinesResponse::Unanswered("the daemon answered with what was not asked".to_owned())
+        }
     };
     Response::Machines(answered)
 }

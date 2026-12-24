@@ -4,7 +4,6 @@
 use super::Conversation;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Word};
-use crate::shown::Showing;
 use gpui::{App, ClipboardItem, Context};
 use lithium_client::conversation::commands::{self, ReadChange};
 use lithium_client::listing::settle_change;
@@ -21,17 +20,11 @@ impl Conversation {
         daemons.client().is_some() && snapshot.up(self.at.machine) && followed
     }
 
-    /// How Stop stops the thread: on the page, as the message box's button does, the whole thread or its turn, and not
-    /// while a waiting message is being edited; in a pane beside it, its turn.
+    /// How Stop stops the thread, as the message box's button does: the whole thread or its turn, and not while a
+    /// waiting message is being edited.
     pub(super) fn stopping(&self, cx: &App) -> Option<Stopping> {
-        let thread = self.thread.as_ref()?;
-        match Showing::global(cx).page().thread() == Some(self.at) {
-            true => {
-                let editing = Daemons::global(cx).snapshot().draft(DraftOf::Thread(self.at)).edit.is_some();
-                message_box::stopping(thread, self.reachable(cx), editing)
-            }
-            false => message_box::interrupting(thread),
-        }
+        let editing = Daemons::global(cx).snapshot().draft(DraftOf::Thread(self.at)).edit.is_some();
+        message_box::stopping(self.thread.as_ref()?, self.reachable(cx), editing)
     }
 
     pub(super) fn stop(&mut self, cx: &mut Context<Self>) {

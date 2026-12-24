@@ -34,7 +34,7 @@ pub struct Rewind {
     messages: Vec<(ItemId, String)>,
     cursor: usize,
     window: Window<usize>,
-    worktree: bool,
+    reverts: bool,
     confirming: Option<Confirm>,
     showing: Option<ItemId>,
     room: Room,
@@ -61,7 +61,7 @@ impl Rewind {
             messages,
             cursor: 0,
             window,
-            worktree: false,
+            reverts: false,
             confirming: None,
             showing: None,
             room: room.clone(),
@@ -72,13 +72,13 @@ impl Rewind {
         self.thread = Some(thread.id);
         self.messages = rewind::messages(thread);
         self.cursor = self.messages.len().saturating_sub(1);
-        self.worktree = thread.worktree;
+        self.reverts = rewind::reverts(thread);
         self.view.visible(true);
         self.draw(app);
     }
 
     fn choices(&self) -> Confirm {
-        let choices = rewind::choices(self.worktree);
+        let choices = rewind::choices(self.reverts);
         let confirm = Confirm::new(choices[0], choices[1]);
         match choices.get(2) {
             Some(files) => confirm.also(files),

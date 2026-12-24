@@ -1,241 +1,200 @@
 //! A thread beside the one shown. One delegated from it is there to read, and takes no message, so that the thread shown
-//! keeps the one message box: to write to a child, it is opened as the thread shown. A side chat of the thread's has a
-//! message box of its own, as T3 Code's side chat pane has its own composer, since it lives inside the thread and is
-//! never the thread shown. Either keeps to a lane in its pane as the thread shown does in its own, as T3 Code holds the
-//! chat in its panel to the column its main view keeps to.
+//! keeps the one message box: to write to a child, it is opened as the thread shown. A side chat of the thread's lives
+//! inside it and is never the thread shown, so it shows here on a [`Page`] of its own, the one the thread shown is on,
+//! as T3 Code shows a side chat in the view its threads show in. Either keeps to a lane in its pane as the thread shown
+//! does in its own.
 
-use crate::attach;
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::conversation::Conversation;
 use crate::dialogs::DialogOpen;
-use crate::feature::{Answer, Ask, At, Confirmation, Context, Feature, Keyed, Model};
+use crate::feature::{Answer, Ask, Beside, Confirmation, Context, Feature, Keyed, Model};
 use crate::find;
 use crate::fit::{columns, cut_end, one_line};
 use crate::frame::{Lane, Room};
 use crate::keys_line::KeysLine;
 use crate::list::List;
-use crate::message_box;
-use crate::page;
-use crate::slash::{self, Typed};
-use crate::theme::{self, BAR, RIGHT, Themed};
-use crate::tray::Tray;
+use crate::page::{Around, Page, Rows};
+use crate::shown::PageContents;
+use crate::theme::{self, RIGHT};
 use lithium_client::beside::{self, Pressed};
 use lithium_client::daemons::Ticket;
-use lithium_client::data::ItemId;
-use lithium_client::keys::{Command, Hint, PageLayer, Reach, ThreadPane, entry_of};
+use lithium_client::keys::{Command, Hint, Keys, Owner, PageLayer, Reach, ThreadPane, entry_of};
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::pictures;
-use lithium_client::unsent::{Draft, DraftOf, EditEnd};
+use lithium_client::unsent::DraftOf;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 
 pub struct ChildPane {
     pub view: View,
     id: ThreadAt,
-    bar: View,
-    title: Text,
-    status: Text,
-    body: View,
-    said: Text,
-    keys: Text,
-    pub named: KeysLine,
     room: Room,
-    /// What the conversation, the message box, and the keys keep to.
-    lane: Lane,
-    /// Turns of the wheel beside the lane, which scroll the conversation as those over it do.
-    wheeled: Rc<Cell<isize>>,
-    conversation: Option<Rc<RefCell<Conversation>>>,
-    writing_box: View,
-    tray: Tray,
-    pub writing: Textarea,
-    side_chat: bool,
+    /// What its conversation is made in, wherever that shows.
+    lane: Room,
+    shows: Shows,
+    keys: Rc<RefCell<Keys>>,
+    clicks: Clicks,
 }
 
-/// The most lines a side chat's message box grows to, as the page's does.
-const WRITING_LINES: u16 = 6;
-
-/// Right of the keys, whose line ends in a column of its own: together, the margin right of the conversation's messages.
-const KEYS_RIGHT: u16 = RIGHT - 1;
+enum Shows {
+    Reading(Reading),
+    SideChat(Box<Page>),
+}
 
 impl ChildPane {
-    pub fn new(app: &App, id: ThreadAt, named: KeysLine, clicks: &Clicks) -> Self {
-        let title = Text::new(app, "").wrap(WrapMode::None);
-        let status = Text::new(app, "").wrap(WrapMode::None);
-        let bar =
-            View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
-        let said = Text::new(app, beside::OPENING).padding_x(1).wrap(WrapMode::Word);
-        let body = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
-        let wheeled = Rc::new(Cell::new(0));
-        let across = View::new(app).column().grow(1.0).child(&body);
-        clicks.wheel(&across, {
-            let wheeled = wheeled.clone();
-            move |by| wheeled.set(wheeled.get() + by)
-        });
-        let keys = Text::new(app, "").margin_edge(Edge::Right, KEYS_RIGHT).wrap(WrapMode::None);
-        named.clicked_in(&keys);
-        let writing = Textarea::new(app).bind("shift+enter", EditorAction::Newline).unbind("alt+enter");
-        let tray = Tray::new(app, clicks);
-        // Within the margins of the conversation's messages, as the keys are.
-        let writing_box = theme::block(app)
-            .margin_edge(Edge::Left, BAR)
-            .margin_edge(Edge::Right, RIGHT)
-            .padding_y(1)
-            .child(&tray.view)
-            .child(&writing)
-            .visible(false);
-        let foot = View::new(app).column().child(&writing_box).child(&keys);
-        let view = View::new(app).column().child(&bar).child(&across).child(&foot).visible(false);
-        let room = Room::new(0, 0);
-        let lane = Lane::new(Room::new(0, 0), &[&body, &foot]);
-        let (conversation, side_chat) = (None, false);
-        Self {
-            view,
-            id,
-            bar,
-            title,
-            status,
-            body,
-            said,
-            keys,
-            named,
-            room,
-            lane,
-            wheeled,
-            conversation,
-            writing_box,
-            tray,
-            writing,
-            side_chat,
+    pub fn new(app: &App, id: ThreadAt, keys: &Rc<RefCell<Keys>>, clicks: &Clicks) -> Self {
+        let lane = Room::new(0, 0);
+        let reading = Reading::new(app, lane.clone(), KeysLine::new(keys, clicks), clicks, beside::OPENING.to_owned());
+        let view = View::new(app).column().child(&reading.view).visible(false);
+        let (keys, clicks) = (keys.clone(), clicks.clone());
+        Self { view, id, room: Room::new(0, 0), lane, shows: Shows::Reading(reading), keys, clicks }
+    }
+
+    /// The page a side chat shows on, once its thread is held and so known to be one.
+    pub fn page(&self) -> Option<&Page> {
+        match &self.shows {
+            Shows::SideChat(page) => Some(page),
+            Shows::Reading(_) => None,
         }
     }
 
-    pub fn is_side_chat(&self) -> bool {
-        self.side_chat
+    pub fn page_mut(&mut self) -> Option<&mut Page> {
+        match &mut self.shows {
+            Shows::SideChat(page) => Some(page),
+            Shows::Reading(_) => None,
+        }
     }
 
-    fn draft(&self, model: &Model) -> Arc<Draft> {
-        model.unsent().draft(DraftOf::Thread(self.id))
+    /// Lends a side chat's page the context as it is for the side chat, and asks of `cx` what its features ask.
+    pub fn page_acts<R>(&mut self, cx: &mut dyn Context, act: impl FnOnce(&mut Page, &mut Around) -> R) -> Option<R> {
+        let Shows::SideChat(page) = &mut self.shows else { return None };
+        let mut cx = Beside::new(cx, self.id);
+        let mut around = Around::new(&mut cx);
+        let acted = act(page, &mut around);
+        for ask in around.done().into_iter().flat_map(|(_, asks)| asks) {
+            cx.queue(ask);
+        }
+        Some(acted)
     }
 
     /// Closing the pane deletes a side chat that has never run, unless it has a message or draft.
     pub fn unused(&self, model: &Model) -> bool {
-        let (unsettled, typed, draft) = (model.unsettled(self.id), self.writing.text(), self.draft(model));
-        model.thread(self.id).is_some_and(|thread| beside::unused(&thread, unsettled, &typed, &draft))
-    }
-
-    /// From then on it shows its message box.
-    pub fn take_messages(&mut self, placeholder: &str) {
-        self.side_chat = true;
-        self.writing.placeholder(placeholder);
-        self.writing_box.visible(true);
+        let (unsettled, draft) = (model.unsettled(self.id), model.unsent().draft(DraftOf::Thread(self.id)));
+        model.thread(self.id).is_some_and(|thread| beside::unused(&thread, unsettled, &draft.shown(), &draft))
     }
 
     /// What its conversation is made in.
     pub fn lane(&self) -> &Room {
-        &self.lane.room
+        &self.lane
     }
 
     /// `None` until the copy of its thread is held, which a daemon coming back is asked for again.
     pub fn conversation(&self) -> Option<&Rc<RefCell<Conversation>>> {
-        self.conversation.as_ref()
+        match &self.shows {
+            Shows::SideChat(page) => page.conversation(),
+            Shows::Reading(reading) => reading.conversation.as_ref(),
+        }
     }
 
-    fn finding(&self) -> Option<&Rc<RefCell<Conversation>>> {
-        self.conversation().filter(|shown| shown.borrow().finding())
-    }
-
-    pub fn show(&mut self, conversation: Rc<RefCell<Conversation>>) {
-        self.body.clear();
-        self.body.add(&conversation.borrow().view);
-        self.conversation = Some(conversation);
-    }
-
-    /// Why its thread could not be opened, while it waits.
-    pub fn unopened(&mut self, said: String) {
-        self.conversation = None;
-        self.body.clear();
-        self.body.add(&self.said);
-        self.said.set_text(said);
-    }
-
-    /// `asking`: the bar warns that its thread asks the user, as a terminal's does.
-    fn draw(
-        &self,
-        app: &App,
-        heading: (&str, &str),
-        (lit, asking): (bool, bool),
-        hints: Vec<Hint>,
-        draft: &Draft,
-        drawing: &PaneDrawFacts,
-    ) {
-        let (title, status) = heading;
-        let theme = app.theme();
-        let (fill, words) = match (asking, lit) {
-            (true, _) => (theme.warning, theme::painted(&theme).background),
-            (false, true) => (theme.highlight_bg, theme.highlight_fg),
-            (false, false) => (theme.surface, theme.muted),
-        };
-        let (width, height) = self.room.size();
-        self.lane.fit((width, height), drawing.readable);
-        self.lane.paint(&theme);
-        let lane = self.lane.room.width();
-        let inside = usize::from(width).saturating_sub(2);
-        self.bar.bg(fill);
-        let status = cut_end(app, status, inside);
-        let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
-        self.title.fg(words).set_text(cut_end(app, title, room));
-        self.status.fg(words).set_text(status);
-        self.said.fg(theme.muted);
-        let keys = self.named.row(app, hints, usize::from(lane.saturating_sub(KEYS_RIGHT)));
-        self.keys.fg(theme.muted).set_text(keys);
-        let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
-        self.keys.height(keys);
-        let tray = if draft.edit.is_some() { 0 } else { Tray::rows_wanted(draft) };
-        let inside = lane.saturating_sub(theme::BLOCK_SIDES);
-        let finding = self.finding().is_some();
-        let choice = if finding { find::ROWS } else { 0 };
-        let rows = match self.side_chat {
-            // Shared out as the page's are, so that what the side chat asks shows with the keys that answer it.
-            true => {
-                let typed = self.writing.view().measure(u32::from(inside), u32::from(WRITING_LINES));
-                let typed = typed.map_or(1, |(rows, _)| u16::try_from(rows).unwrap_or(WRITING_LINES));
-                let typed = typed.clamp(1, WRITING_LINES);
-                let review = drawing.review.clone();
-                let wants = self.conversation().and_then(|conversation| conversation.borrow_mut().wants(app, review));
-                let wants =
-                    page::WantedRows { request: wants, choice, message: typed + tray, ..page::WantedRows::default() };
-                page::share(height.saturating_sub(keys), wants)
-            }
-            false => {
-                let room = height.saturating_sub(1 + keys);
-                let choice = choice.min(room);
-                page::Rows { conversation: room - choice, choice, ..page::Rows::default() }
-            }
-        };
-        self.writing.in_theme(&theme);
-        self.tray.apply_theme(&theme);
-        // A review takes the place of the side chat's box.
-        let writes = self.side_chat && rows.message > 0;
-        self.writing_box.height(rows.message + page::BOX_ROWS).border_color(theme.border).bg(theme.input_bg);
-        self.writing_box.visible(writes);
-        let wheeled = self.wheeled.replace(0);
-        if let Some(conversation) = self.conversation() {
-            conversation.borrow_mut().fit(app, rows);
-            conversation.borrow().wheel(wheeled);
-            if lit {
-                conversation.borrow().keep_keyboard();
+    /// The copy of its thread is held: a side chat's shows on a page, whose box has yet to be given what was typed.
+    pub fn show(&mut self, app: &App, conversation: Rc<RefCell<Conversation>>) {
+        let side_chat = conversation.borrow().thread().side_chat_of().is_some();
+        match &mut self.shows {
+            Shows::Reading(reading) if !side_chat => reading.show(conversation),
+            _ => {
+                let named = || KeysLine::new(&self.keys, &self.clicks);
+                let shown = PageContents::Thread(conversation);
+                let page = Page::new(app, shown, self.room.clone(), self.lane.clone(), &self.clicks, named);
+                self.view.clear();
+                self.view.add(&page.view);
+                self.shows = Shows::SideChat(Box::new(page));
             }
         }
-        if writes && lit && !finding && !self.writing.is_focused() {
-            self.writing.focus();
+    }
+
+    /// Why its thread could not be opened, while it waits. What was typed for it is the library's to keep.
+    pub fn unopened(&mut self, app: &App, said: String) {
+        let named = KeysLine::new(&self.keys, &self.clicks);
+        let reading = Reading::new(app, self.lane.clone(), named, &self.clicks, said);
+        self.view.clear();
+        self.view.add(&reading.view);
+        self.shows = Shows::Reading(reading);
+    }
+
+    /// How the list names it: by its thread where that has loaded, and else by the list's own; with the agent it runs
+    /// on.
+    pub fn named(&self, list: &List, on: Machine) -> (String, String) {
+        let conversation = self.conversation().map(|conversation| conversation.borrow());
+        let thread = conversation.as_ref().map(|conversation| conversation.thread());
+        beside::titled(&list.read(), on, self.id, thread.as_deref())
+    }
+
+    /// The side chat's title, once it has been sent a message, beside the thread shown, as T3 Code offers "Add to chat"
+    /// only then.
+    fn added(&self, model: &Model) -> Option<String> {
+        let thread = self.page()?.conversation()?.borrow().thread().clone();
+        beside::added(self.id, &thread, model.shown())
+    }
+
+    /// Its pane closes once the daemon is asked. Its answer comes to a pane gone, so is heard by none.
+    fn delete(&self, cx: &mut dyn Context) {
+        let asked = cx.model().up(self.id.machine).then(|| cx.daemons().delete_thread(self.id, false).ok()).flatten();
+        let Some(ticket) = asked else { return cx.note(beside::NOT_DELETED.to_owned()) };
+        cx.hear(ticket);
+        cx.close();
+    }
+
+    /// What Enter or Escape does once nothing on the pane took it.
+    fn pressed(&self, key: &KeyEvent) -> Option<Pressed> {
+        let name = ["enter", "escape"].into_iter().find(|name| key.matches(*name))?;
+        beside::pressed(name, self.page().is_some(), self.conversation().is_some())
+    }
+
+    /// Down the layers open on its page, as the thread's pane offers a key down its own; then Escape closes the pane.
+    fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
+        let offered = self.page_acts(cx, |page, around| {
+            let mut offered = Keyed::Passed;
+            for layer in page.open().layers() {
+                match page.key(app, layer, key, around) {
+                    Keyed::Took => return (Keyed::Took, true),
+                    Keyed::Changed => offered = Keyed::Changed,
+                    Keyed::Passed => {}
+                }
+                if layer.holds_keys() {
+                    return (offered, true);
+                }
+            }
+            (offered, false)
+        });
+        let (offered, held) = offered.unwrap_or((Keyed::Passed, false));
+        if !held && self.pressed(key) == Some(Pressed::Close) {
+            cx.close();
+            return Keyed::Took;
         }
-        self.tray.fit(app, draft, &self.writing, inside, rows.message, tray);
+        offered
+    }
+
+    /// It takes no message: Enter opens it as the thread shown, which does.
+    fn child_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
+        if let Some(conversation) = self.conversation().filter(|shown| shown.borrow().finding()) {
+            return conversation.borrow_mut().find_key(app, key, None);
+        }
+        let mut cx = Beside::new(cx, self.id);
+        let read = self.conversation().is_some_and(|shown| shown.borrow_mut().read(app, key, &mut cx));
+        match self.pressed(key) {
+            _ if read => {}
+            Some(Pressed::Open) => cx.open(self.id),
+            Some(Pressed::Close) => {
+                cx.close();
+                return Keyed::Took;
+            }
+            None => {}
+        }
+        Keyed::of(!key.matches("ctrl+c"))
     }
 }
 
@@ -248,163 +207,116 @@ impl CompanionPane for ChildPane {
         &self.room
     }
 
+    /// A side chat's page names the page's keys; what Escape does past them is the pane's.
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in the agent's pane", self.named.all())
+        match &self.shows {
+            Shows::Reading(reading) => ("Here, in the agent's pane", reading.named.all()),
+            Shows::SideChat(page) => {
+                let mut hints = page.named.all();
+                if !hints.iter().any(|hint| hint.key == "esc") {
+                    hints.push(Hint::own("esc", "close"));
+                }
+                ("Here, in the side chat", hints)
+            }
+        }
     }
 
     fn kind(&self) -> Reach {
-        Reach::conversation(self.side_chat)
+        Reach::conversation(self.page().is_some())
     }
 
     fn over(&self) -> Option<PageLayer> {
-        let conversation = self.conversation()?.borrow();
-        ThreadPane { finding: conversation.finding(), choosing: conversation.ending(), ..ThreadPane::default() }.over()
+        match &self.shows {
+            Shows::Reading(reading) => reading.open().over(),
+            Shows::SideChat(page) => page.open().over(),
+        }
     }
 
     fn focus(&self, _app: &App) {
-        if let Some(conversation) = self.finding() {
-            conversation.borrow().focus_find();
-        } else if self.side_chat {
-            self.writing.focus();
+        match &self.shows {
+            Shows::Reading(reading) => {
+                if let Some(conversation) = reading.finding() {
+                    conversation.borrow().focus_find();
+                }
+            }
+            Shows::SideChat(page) => page.focus(),
         }
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, around: &mut PaneSurroundings) -> Keyed {
-        if let Some(conversation) = self.finding() {
-            return conversation.borrow_mut().find_key(app, key, self.side_chat.then_some(&self.writing));
-        }
-        let mut cx = At::new(around, self.id.machine);
-        match self.side_chat {
-            true => self.side_chat_key(app, key, &mut cx),
-            false => Keyed::of(self.child_key(app, key, &mut cx)),
+        match &self.shows {
+            Shows::Reading(_) => self.child_key(app, key, around),
+            Shows::SideChat(_) => self.side_chat_key(app, key, around),
         }
     }
 
     fn point(&mut self, app: &App, row: RowClick, around: &mut PaneSurroundings) -> Option<PointerAction> {
-        if self.side_chat && self.tray.point(app, row, DraftOf::Thread(self.id), around) {
-            return Some(PointerAction::Marked);
+        if let Shows::SideChat(page) = &self.shows {
+            let mut layers = page.open().layers();
+            return self
+                .page_acts(around, |page, around| layers.find_map(|layer| page.point(app, layer, row, around)))
+                .flatten();
         }
-        let conversation = self.conversation().cloned()?;
-        let marked = conversation.borrow_mut().point(app, row, &mut At::new(around, self.id.machine));
+        let conversation = self.conversation()?;
+        let marked = conversation.borrow_mut().point(app, row, &mut Beside::new(around, self.id));
         marked.then_some(PointerAction::Marked)
     }
 
-    /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does.
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
-        let draft = self.draft(model);
-        if self.side_chat
-            && let Some(conversation) = self.conversation()
-        {
-            conversation.borrow_mut().set_editing(app, draft.edit.as_ref().map(|edit| edit.message));
-        }
-        let conversation = self.conversation().map(|conversation| conversation.borrow());
-        let thread = conversation.as_ref().map(|conversation| conversation.thread());
-        let (title, agent) =
-            drawing.named.get(&self.id).map(|(title, agent)| (title.as_str(), agent.as_str())).unwrap_or_default();
-        let offer = model.offered(self.id.machine);
-        let name = |id: &str| offer.as_ref().map_or(id.to_owned(), |offered| offered.name_of(id).to_owned());
-        let next = self.side_chat.then(|| model.for_thread(self.id).agent()).flatten();
-        let running = thread.as_ref().is_some_and(|thread| thread.running_turn.is_some());
-        let named = one_line(app, &beside::named(title, agent, next.as_deref(), running, name));
-        let follows = model.follows(self.id);
-        let down = model.down(self.id.machine);
-        let status = one_line(app, &beside::status(down, thread.as_deref(), follows));
-        let asking = thread.as_ref().is_some_and(|thread| beside::asking(thread, down.is_some()));
-        let choosing = |conversation: &Conversation| conversation.steps_hints().or_else(|| conversation.links_hints());
-        let hints = match conversation.as_deref().and_then(choosing) {
-            _ if conversation.as_ref().is_some_and(|shown| shown.finding()) => find::hints(),
-            Some(choosing) => choosing,
-            None => {
-                let (scrolls, away, steps) = conversation.as_ref().map_or((false, false, false), |conversation| {
-                    (conversation.scrolls(), conversation.away_from_end(), conversation.has_steps())
-                });
-                let side_chat = model.for_thread(self.id);
-                let writing = self.side_chat.then(|| message_box::stands(&side_chat, &self.writing.text()));
-                let model = model.at(self.id.machine).keyed(true);
-                // Review names its own keys.
-                let reviewing = conversation
-                    .as_ref()
-                    .is_some_and(|conversation| conversation.reviewing_approval() || conversation.holds_keys());
-                let doing = beside::Doing {
-                    writing,
-                    held: conversation.is_some(),
-                    reviewing,
-                    unattaches: Tray::unattaches(&draft, &self.writing),
-                    stops: conversation.as_ref().and_then(|conversation| conversation.hint(app, Command::Stop, &model)),
-                    adds: self.added(&model).is_some(),
-                    away,
-                    scrolls,
-                    steps,
-                };
-                beside::hints(doing, |command, does| drawing.hint(command, does))
+        match &mut self.shows {
+            Shows::SideChat(page) => {
+                if let Some(facts) = drawing.side_chats.get(&self.id) {
+                    page.keep_readable(drawing.readable);
+                    page.draw(app, &model.for_thread(self.id), facts);
+                }
             }
-        };
-        // The pane fits it to its rows.
-        drop(thread);
-        drop(conversation);
-        ChildPane::draw(self, app, (&named, &status), (model.has_keys(), asking), hints, &draft, drawing);
+            Shows::Reading(reading) => {
+                self.room.size();
+                reading.draw(app, self.id, self.room.size(), model, drawing);
+            }
+        }
     }
 }
 
 impl Feature for ChildPane {
     fn available(&self, app: &App, command: Command, model: &Model) -> bool {
-        match command {
-            Command::Review if !self.side_chat => false,
-            Command::Model | Command::Effort | Command::Mode => {
-                self.side_chat && crate::chooser::can_choose(&model.for_thread(self.id), command)
+        let beside = &model.for_thread(self.id);
+        match (command, &self.shows) {
+            (Command::Review, Shows::Reading(_)) => false,
+            (Command::AddToChat, _) => self.added(model).is_some(),
+            (_, Shows::Reading(reading)) => {
+                reading.conversation.as_ref().is_some_and(|shown| shown.borrow().available(app, command, beside))
             }
-            Command::Queue | Command::SendNow | Command::EditQueued => {
-                self.side_chat
-                    && self.writing_box.is_visible()
-                    && message_box::queue_available(command, &model.for_thread(self.id), &self.writing)
+            (Command::Model | Command::Effort | Command::Mode, _) => crate::chooser::can_choose(beside, command),
+            (Command::DeleteSideChat, _) => beside.reachable(),
+            (command, Shows::SideChat(page)) => {
+                page.feature(command, |feature| feature.available(app, command, beside)) == Some(true)
             }
-            Command::Image => self.side_chat && self.writing.is_focused() && self.draft(model).edit.is_none(),
-            Command::OpenImage => {
-                let draft = self.draft(model);
-                self.side_chat && self.writing_box.is_visible() && pictures::opens(&draft)
-            }
-            Command::DeleteSideChat => self.side_chat && model.up(self.id.machine) && model.follows(self.id),
-            Command::AddToChat => self.added(model).is_some(),
-            command => self
-                .conversation()
-                .is_some_and(|conversation| conversation.borrow().available(app, command, &model.at(self.id.machine))),
         }
     }
 
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        match command {
-            Command::DeleteSideChat | Command::AddToChat | Command::Image | Command::OpenImage => {
-                self.available(app, command, model).then(|| entry_of(command).hint)
-            }
-            command => self.conversation()?.borrow().hint(app, command, &model.at(self.id.machine)),
+        let beside = &model.for_thread(self.id);
+        match (entry_of(command).owner, &self.shows) {
+            (Owner::Conversation, _) => self.conversation()?.borrow().hint(app, command, beside),
+            _ => self.available(app, command, model).then(|| entry_of(command).hint),
         }
     }
 
     fn title(&self, app: &App, command: Command, model: &Model) -> &'static str {
-        match (command, self.conversation()) {
-            (Command::DeleteSideChat | Command::AddToChat, _) | (_, None) => entry_of(command).title,
-            (command, Some(conversation)) => conversation.borrow().title(app, command, &model.at(self.id.machine)),
+        match (entry_of(command).owner, self.conversation()) {
+            (Owner::Conversation, Some(conversation)) => {
+                conversation.borrow().title(app, command, &model.for_thread(self.id))
+            }
+            _ => entry_of(command).title,
         }
     }
 
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         match command {
-            Command::Queue => self.send(&self.writing.text(), None, cx),
-            Command::EditQueued | Command::SendNow => {
-                let text = if command == Command::EditQueued {
-                    cx.daemons().edit_next(self.id)
-                } else {
-                    cx.daemons().send_now(self.id)
-                };
-                if let Some(text) = text {
-                    self.writing.set_text(text);
-                }
-            }
             Command::Model | Command::Effort | Command::Mode => {
                 cx.queue(Ask::OpenDialog(DialogOpen::Chooser(command, Some(self.id))));
             }
-            Command::Image => attach::clip(app, DraftOf::Thread(self.id)),
-            Command::OpenImage => self.tray.enlarge(app, DraftOf::Thread(self.id), None, cx),
             // As T3 Code's side chat pane asks before it deletes one, in its words. One never used has nothing to lose,
             // and closing its pane deletes it.
             Command::DeleteSideChat if self.unused(&cx.model()) => cx.close(),
@@ -420,138 +332,154 @@ impl Feature for ChildPane {
                 }
             }
             command => {
-                if let Some(conversation) = self.conversation().cloned() {
-                    conversation.borrow_mut().run(app, command, &mut At::new(cx, self.id.machine));
+                if self.page_acts(cx, |page, around| page.run(app, command, around)).is_none()
+                    && let Some(conversation) = self.conversation()
+                {
+                    conversation.borrow_mut().run(app, command, &mut Beside::new(cx, self.id));
                 }
             }
         }
     }
 
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
-        let Some(conversation) = self.conversation().cloned() else { return false };
-        conversation.borrow_mut().refresh(app, &mut At::new(cx, self.id.machine)) | self.tray.misfitted(app)
+        self.page_acts(cx, |page, around| page.refresh(app, around)).unwrap_or_else(|| {
+            let conversation = self.conversation();
+            conversation.is_some_and(|shown| shown.borrow_mut().refresh(app, &mut Beside::new(cx, self.id)))
+        })
     }
 
     fn confirmed(&mut self, _app: &App, cx: &mut dyn Context) {
         self.delete(cx);
     }
 
-    /// What the pane hears its conversation asked: the pane's own deletion closes it, so is heard by none.
+    /// What the pane hears its views asked: the pane's own deletion closes it, so is heard by none.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
-        if let Some(conversation) = self.conversation().cloned() {
-            conversation.borrow_mut().heard(app, ticket, machine, answer, &mut At::new(cx, self.id.machine));
+        if self.page().is_some() {
+            self.page_acts(cx, |page, around| page.heard(app, ticket, machine, answer, around));
+        } else if let Some(conversation) = self.conversation() {
+            conversation.borrow_mut().heard(app, ticket, machine, answer, &mut Beside::new(cx, self.id));
         }
     }
 }
 
-impl ChildPane {
-    /// The side chat's title, once it has been sent a message, beside the thread shown, as T3 Code offers "Add to chat"
-    /// only then.
-    fn added(&self, model: &Model) -> Option<String> {
-        let thread = self.conversation()?.borrow().thread().clone();
-        beside::added(self.id, &thread, model.shown()).filter(|_| self.side_chat)
+/// A thread there to read, or one that has yet to be opened.
+struct Reading {
+    view: View,
+    bar: View,
+    title: Text,
+    status: Text,
+    body: View,
+    said: Text,
+    keys: Text,
+    named: KeysLine,
+    /// What the conversation and the keys keep to.
+    lane: Lane,
+    /// Turns of the wheel beside the lane, which scroll the conversation as those over it do.
+    wheeled: Rc<Cell<isize>>,
+    conversation: Option<Rc<RefCell<Conversation>>>,
+}
+
+/// Right of the keys, whose line ends in a column of its own: together, the margin right of the conversation's messages.
+const KEYS_RIGHT: u16 = RIGHT - 1;
+
+impl Reading {
+    fn new(app: &App, lane: Room, named: KeysLine, clicks: &Clicks, said: String) -> Self {
+        let title = Text::new(app, "").wrap(WrapMode::None);
+        let status = Text::new(app, "").wrap(WrapMode::None);
+        let bar =
+            View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
+        let said = Text::new(app, said).padding_x(1).wrap(WrapMode::Word);
+        let body = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&said);
+        let wheeled = Rc::new(Cell::new(0));
+        let across = View::new(app).column().grow(1.0).child(&body);
+        clicks.wheel(&across, {
+            let wheeled = wheeled.clone();
+            move |by| wheeled.set(wheeled.get() + by)
+        });
+        let keys = Text::new(app, "").margin_edge(Edge::Right, KEYS_RIGHT).wrap(WrapMode::None);
+        named.clicked_in(&keys);
+        let foot = View::new(app).column().child(&keys);
+        let view = View::new(app).column().grow(1.0).child(&bar).child(&across).child(&foot);
+        let lane = Lane::new(lane, &[&body, &foot]);
+        Self { view, bar, title, status, body, said, keys, named, lane, wheeled, conversation: None }
     }
 
-    /// Its pane closes once the daemon is asked. Its answer comes to a pane gone, so is heard by none.
-    fn delete(&self, cx: &mut dyn Context) {
-        let asked = cx.model().up(self.id.machine).then(|| cx.daemons().delete_thread(self.id, false).ok()).flatten();
-        let Some(ticket) = asked else { return cx.note(beside::NOT_DELETED.to_owned()) };
-        cx.hear(ticket);
-        cx.close();
+    fn show(&mut self, conversation: Rc<RefCell<Conversation>>) {
+        self.body.clear();
+        self.body.add(&conversation.borrow().view);
+        self.conversation = Some(conversation);
     }
 
-    fn send(&self, text: &str, steer: Option<ItemId>, cx: &mut dyn Context) {
-        let model = cx.model().for_thread(self.id);
-        if !model.reachable() {
-            return;
-        }
-        match slash::typed(text, &model) {
-            Typed::Sent => {}
-            Typed::Carried(command, rest) if entry_of(command).reach.holds(Reach::SIDE_CHAT) => {
-                cx.daemons().type_into(DraftOf::Thread(self.id), rest.to_owned());
-                self.writing.set_text(rest);
-                return cx.queue(Ask::Run(command));
-            }
-            Typed::Carried(..) => return cx.note(beside::NEEDS_THREAD.to_owned()),
-            Typed::Unavailable(why) => return cx.note(why.to_owned()),
-            Typed::Refused(name) => return cx.note(format!("Lithium has no /{name} command")),
-        }
-        if text.trim().is_empty() && !self.draft(&model).carries() {
-            if model.thread(self.id).is_some_and(|thread| thread.holds_queue()) {
-                _ = cx.daemons().resume_thread(self.id);
-            }
-            return;
-        }
-        if message_box::send_typed(self.id, text, steer, cx) {
-            self.writing.set_text("");
-        }
+    fn finding(&self) -> Option<&Rc<RefCell<Conversation>>> {
+        self.conversation.as_ref().filter(|shown| shown.borrow().finding())
     }
 
-    /// As the page's message box sends, steering a running turn, and the rest are the box's to take.
-    fn side_chat_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> Keyed {
-        let text = self.writing.text();
-        let conversation = self.conversation().cloned();
-        // Review handles its own keys, including Escape.
-        if let Some(conversation) = conversation.as_ref().filter(|conversation| conversation.borrow().holds_keys()) {
-            return Keyed::of(conversation.borrow_mut().review_key(app, key, cx));
-        }
-        let keyed =
-            conversation.as_ref().map_or(Keyed::Passed, |conversation| conversation.borrow_mut().key(app, key, cx));
-        let steer = conversation.as_ref().and_then(|conversation| conversation.borrow().thread().running_turn);
-        let draft = self.draft(&cx.model());
-        match () {
-            () if keyed.took() => {}
-            () if draft.edit.is_some() => {
-                let how = match () {
-                    () if key.matches("escape") => EditEnd::Cancelled,
-                    () if key.matches("ctrl+x") => EditEnd::Removed,
-                    () if key.matches("enter") && text.trim().is_empty() => return Keyed::Took,
-                    () if key.matches("enter") => EditEnd::Saved,
-                    () => return keyed,
-                };
-                if (how == EditEnd::Cancelled || cx.model().for_thread(self.id).reachable())
-                    && let Some(text) = cx.daemons().end_edit(self.id, how)
-                {
-                    self.writing.set_text(text);
-                }
-            }
-            () if key.matches("backspace") && Tray::unattaches(&draft, &self.writing) => {
-                cx.daemons().remove_last_attachment(DraftOf::Thread(self.id));
-            }
-            () if key.matches("enter") => self.send(&text, steer, cx),
-            () if self.pressed(key, true) == Some(Pressed::Close) => cx.close(),
-            () => return keyed,
-        }
-        Keyed::Took
+    fn open(&self) -> ThreadPane {
+        let Some(conversation) = &self.conversation else { return ThreadPane::default() };
+        let conversation = conversation.borrow();
+        ThreadPane { finding: conversation.finding(), choosing: conversation.ending(), ..ThreadPane::default() }
     }
 
-    /// It takes no message: Enter opens it as the thread shown, which does.
-    fn child_key(&mut self, app: &App, key: &KeyEvent, cx: &mut dyn Context) -> bool {
-        let conversation = self.conversation().cloned();
-        let read = conversation.as_ref().is_some_and(|conversation| conversation.borrow_mut().read(app, key, cx));
-        match self.pressed(key, conversation.is_some()) {
-            _ if read => {}
-            Some(Pressed::Open) => cx.open(self.id),
-            Some(Pressed::Close) => {
-                cx.close();
-                return true;
-            }
-            None => {}
-        }
-        !key.matches("ctrl+c")
-    }
-
-    /// What Enter or Escape does once nothing on the pane took it, where `held` its thread is.
-    fn pressed(&self, key: &KeyEvent, held: bool) -> Option<Pressed> {
-        let name = ["enter", "escape"].into_iter().find(|name| key.matches(*name))?;
-        beside::pressed(name, self.side_chat, held)
-    }
-
-    /// How the list names it: by its thread where that has loaded, and else by the list's own; with the agent it runs
-    /// on.
-    pub fn named(&self, list: &List, on: Machine) -> (String, String) {
-        let conversation = self.conversation().map(|conversation| conversation.borrow());
+    /// Its bar names the child, whose it is, and the agent it runs on, as the page's bar does, and warns that its
+    /// thread asks the user, as a terminal's does.
+    fn draw(&self, app: &App, id: ThreadAt, (width, height): (u16, u16), model: &Model, drawing: &PaneDrawFacts) {
+        let conversation = self.conversation.as_ref().map(|conversation| conversation.borrow());
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
-        beside::titled(&list.read(), on, self.id, thread.as_deref())
+        let (title, agent) =
+            drawing.named.get(&id).map(|(title, agent)| (title.as_str(), agent.as_str())).unwrap_or_default();
+        let offer = model.offered(id.machine);
+        let name = |id: &str| offer.as_ref().map_or(id.to_owned(), |offered| offered.name_of(id).to_owned());
+        let title = one_line(app, &beside::named(title, agent, name));
+        let down = model.down(id.machine);
+        let status = one_line(app, &beside::status(down, thread.as_deref(), model.follows(id)));
+        let asking = thread.as_ref().is_some_and(|thread| beside::asking(thread, down.is_some()));
+        let choosing = |conversation: &Conversation| conversation.steps_hints().or_else(|| conversation.links_hints());
+        let hints = match conversation.as_deref().and_then(choosing) {
+            _ if conversation.as_ref().is_some_and(|shown| shown.finding()) => find::hints(),
+            Some(choosing) => choosing,
+            None => {
+                let doing = conversation.as_ref().map_or_else(beside::Doing::default, |conversation| beside::Doing {
+                    held: true,
+                    away: conversation.away_from_end(),
+                    scrolls: conversation.scrolls(),
+                    steps: conversation.has_steps(),
+                });
+                beside::hints(doing, |command, does| drawing.hint(command, does))
+            }
+        };
+        // Drawing fits the conversation to its rows.
+        drop(thread);
+        drop(conversation);
+        let theme = app.theme();
+        let lit = model.has_keys();
+        let (fill, words) = match (asking, lit) {
+            (true, _) => (theme.warning, theme::painted(&theme).background),
+            (false, true) => (theme.highlight_bg, theme.highlight_fg),
+            (false, false) => (theme.surface, theme.muted),
+        };
+        self.lane.fit((width, height), drawing.readable);
+        self.lane.paint(&theme);
+        let lane = self.lane.room.width();
+        let inside = usize::from(width).saturating_sub(2);
+        self.bar.bg(fill);
+        let status = cut_end(app, &status, inside);
+        let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
+        self.title.fg(words).set_text(cut_end(app, &title, room));
+        self.status.fg(words).set_text(status);
+        self.said.fg(theme.muted);
+        let keys = self.named.row(app, hints, usize::from(lane.saturating_sub(KEYS_RIGHT)));
+        self.keys.fg(theme.muted).set_text(keys);
+        let keys = u16::try_from(self.named.rows()).unwrap_or(u16::MAX);
+        self.keys.height(keys);
+        let room = height.saturating_sub(1 + keys);
+        let choice = if self.finding().is_some() { find::ROWS.min(room) } else { 0 };
+        let wheeled = self.wheeled.replace(0);
+        if let Some(conversation) = &self.conversation {
+            conversation.borrow_mut().fit(app, Rows { conversation: room - choice, choice, ..Rows::default() });
+            conversation.borrow().wheel(wheeled);
+            if lit {
+                conversation.borrow().keep_keyboard();
+            }
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! The machines page, Settings > Environments, and pairing, a dialog as the terminal interface's: the group's
+//! The machines page, Settings > Machines, and pairing, a dialog as the terminal interface's: the group's
 //! members, this machine's kind and how it can be reached, a member's connections and switches, and adding a machine by
 //! a Tailscale device or a code. What it shows, what its keys do, what it asks and the words of each are the client
 //! library's ([`lithium_client::machines_page`]); this draws its lines, hands it the keys, and asks the shell to
@@ -29,6 +29,7 @@ use lithium_client::machine::Machine;
 use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark};
 use lithium_client::revision::Revision;
 use lithium_client::settings::{Fit, Section};
+use lithium_client::welcome::Setup;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How wide a setting's name is set, so that the values beside the names line up.
@@ -63,8 +64,9 @@ impl Asking for Asks<'_> {
             Asked::Refresh => client.refresh_machines(),
             Asked::Devices => client.list_tailnet(),
             Asked::Allow(name) => client.make_pairing_code(name),
-            Asked::Pair { name, link } => client.pair_machine(name, link),
-            Asked::PairTailnet(device) => client.pair_tailnet_device(device, None, None),
+            Asked::InspectPairing { name, link } => client.inspect_pairing(name, link),
+            Asked::Discover => client.discover(),
+            Asked::ConfirmPairing(plan) => client.confirm_pairing(plan),
             asked @ (Asked::CreateGroup | Asked::TransferHub(_)) => {
                 client.hub(asked.hub().expect("a command of the hub"))
             }
@@ -157,6 +159,9 @@ impl Machines {
             None => {}
             Some(Leave::Back) => match self.model.from_settings() {
                 true => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings))),
+                false if crate::preferences::setup(cx) == Some(Setup::Welcome) => {
+                    cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Welcome)));
+                }
                 false => cx.emit(Ask::Close),
             },
             Some(Leave::CopyLink) => self.model.copy_link(|link| {
@@ -322,7 +327,9 @@ impl View for Machines {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Machines)];
 
     fn available(&self, command: Command, cx: &App) -> bool {
-        command == Command::Pair && Daemons::global(cx).link() == Link::Linked
+        let daemons = Daemons::global(cx);
+        daemons.link() == Link::Linked
+            && lithium_client::pairing::available(command, daemons.snapshot().machines_listed().as_ref())
     }
 
     fn title(&self, command: Command, cx: &App) -> &'static str {
@@ -335,22 +342,18 @@ impl View for Machines {
     }
 
     fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
-        if command == Command::Pair {
-            cx.emit(Ask::PutUp(Opening::Pairing));
-        }
+        cx.emit(Ask::PutUp(Opening::Pairing(command)));
     }
 
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
-        let pairing = match opening {
-            Opening::Pairing => true,
-            Opening::Plain(DialogKind::Machines) => false,
+        let command = match opening {
+            Opening::Pairing(command) => Some(*command),
+            Opening::Plain(DialogKind::Machines) => None,
             _ => return,
         };
         self.copied = false;
-        self.with(cx, |model, asks| {
-            model.follow(asks);
-            model.open(pairing, asks);
-        });
+        self.with(cx, |model, asks| model.open(command, asks));
+        self.confirm(cx);
         self.scroll.scroll_to_item(0);
         window.focus(&self.focus, cx);
         self.tick(cx);
@@ -397,12 +400,17 @@ impl View for Machines {
                 if self.with(cx, |model, asks| model.heard(*ticket, answer, asks, &DesktopFit)) == Some(true) {
                     self.scroll_to_cursor();
                 }
-                if let Some(name) = self.model.take_paired()
-                    && !self.model.from_settings()
-                    && crate::preferences::permissions_due(cx)
-                {
-                    crate::preferences::set_setup(Some(lithium_client::welcome::Setup::Workspace(Some(name))), cx);
-                    cx.emit(Ask::PutUp(Opening::ResumeSetup));
+                self.confirm(cx);
+                if let Some(step) = self.model.take_paired() {
+                    let due = crate::preferences::permissions_due(cx);
+                    if due {
+                        crate::preferences::set_setup(Some(step.clone()), cx);
+                    }
+                    if step == Setup::Later {
+                        cx.emit(Ask::GroupProjects);
+                    } else if due {
+                        cx.emit(Ask::PutUp(Opening::ResumeSetup));
+                    }
                 }
                 cx.notify();
             }

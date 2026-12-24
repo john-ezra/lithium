@@ -95,8 +95,8 @@ function plan() {
     const base = common(commit, stable);
     if (base === commit) return;
     if (!dev && base !== git("rev-parse", stable)) throw Error("Stable history diverged");
-    if (dev && git("diff", "--name-only", base, stable)) throw Error("Bring main back to dev before releasing");
-    if (dev && !git("diff", "--name-only", stable, commit)) return;
+    if (dev && git("diff", "--name-only", base, stable, "--")) throw Error("Bring main back to dev before releasing");
+    if (dev && !git("diff", "--name-only", stable, commit, "--")) return;
     if (lastDev) {
       const shared = common(commit, lastDev);
       if (shared === commit) return;

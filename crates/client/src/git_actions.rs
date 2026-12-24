@@ -441,7 +441,7 @@ impl GitActions {
                 on_files.then_some(Hint::own("space", "include")),
                 on_files.then_some(Hint::own("a", "all")),
                 Some(Hint::own("esc", "cancel")),
-                (!on_files).then_some(Hint::own("shift+enter", "new line")),
+                (!on_files).then_some(Hint::NEWLINE),
             ]
             .into_iter()
             .flatten()

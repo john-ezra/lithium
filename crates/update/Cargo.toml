@@ -11,3 +11,6 @@ lithium-protocol.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+lithium-testing.workspace = true

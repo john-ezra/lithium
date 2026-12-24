@@ -1,6 +1,6 @@
 # Lithium Privacy Policy
 
-Pre-release draft · December 21, 2026
+Pre-release draft · December 23, 2026
 
 Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
 
@@ -32,13 +32,19 @@ Archiving keeps the conversation. Editing or rewinding can leave earlier text on
 
 Hourly token counts and costs remain without message text or thread IDs. Deleting a thread leaves forks, remote subagent threads, results in other conversations and copies providers keep. Project and scratch folders stay on disk. You can choose to remove a worktree. Uninstalling the background service leaves your data in place.
 
+A full `lithium uninstall` keeps local data by default. Its optional cleanup deletes this machine’s saved conversations, attachments, settings, usage records and pairing keys. It can also remove the background server log on macOS. You can export your agent library, leave it in place or delete it. Scratch projects and Git worktrees are kept unless selected for deletion. Cleanup leaves other machines, providers’ copies and project folders elsewhere alone.
+
 ## What paired machines share
 
 Pair only your own machines. Members can run agents with the accounts signed in on each other. They connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
 
+When you choose **Show accounts** in **Settings > Providers**, the selected machine asks its enabled providers which accounts they use. Only the requesting interface receives the reported email addresses or sign-in status. Lithium does not save the answers or send provider credentials between machines.
+
+In versions with group discovery, choosing Tailscale checks your own online devices for a running copy of Lithium. A daemon on Tailscale can answer these requests before you enable pairing. Both devices must be signed in as the same Tailscale user. Shared and tagged devices are excluded. The encrypted preview includes the machine’s name, public key, kind and pairing availability. For a group it also includes the group ID, hub and member names. It grants no access to projects or conversations.
+
 Members exchange addresses, public keys and available Tailscale device IDs. If you allow your Tailscale devices, devices signed in to the same Tailscale account can pair without a code. You can require a code instead.
 
-Lithium starts locally. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can use it within five minutes, so share it privately. Copying a link places it on your clipboard.
+Lithium never broadcasts its presence or scans for devices on a local network. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can inspect the invitation and pair within five minutes, so share it privately. Copying a link places it on your clipboard. You can revoke unused links on the machine that issued them.
 
 You choose where to share skills, instructions and private project files. Turning off sharing leaves existing copies in place. If you delete a shared skill, each machine that had it keeps a recovery copy for 30 days.
 

@@ -86,6 +86,7 @@ impl Confirming {
 
 impl Screen {
     fn confirm(&mut self, app: &App, confirmation: Confirmation, decision: Decision) {
+        self.guide.dismiss(app);
         self.controls.dismiss();
         self.confirming.asked = Some(Asked { confirmation, decision, had_keyboard: app.focused() });
         self.confirming.draw(app);
@@ -131,7 +132,7 @@ impl Screen {
 
     /// The key a click presses: a button's, one the keys line names, or escape off the dialog. Nothing under the
     /// question is clicked.
-    pub(super) fn confirming_click(&mut self, event: &MouseEvent) -> Option<KeyEvent> {
+    pub(super) fn overlay_click(&mut self, event: &MouseEvent) -> Option<KeyEvent> {
         let on = self.clicks.under(event);
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => self.pressed = Some((MouseButton::Left, on, (event.x, event.y))),

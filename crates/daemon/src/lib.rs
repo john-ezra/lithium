@@ -16,6 +16,7 @@ mod codex;
 mod connection;
 mod daemon;
 mod delegation;
+mod doctor;
 mod files;
 mod git;
 mod git_actions;
@@ -27,6 +28,7 @@ mod head;
 mod jsonrpc;
 mod limits;
 mod linear;
+mod local_daemon;
 mod machines;
 mod naming;
 mod projects;
@@ -46,6 +48,7 @@ mod terminal;
 mod test_agent;
 mod thread;
 mod tools;
+mod uninstall;
 mod usage;
 mod viewer;
 mod watch;
@@ -63,19 +66,22 @@ pub use attachments::Attached;
 pub use child::Adapter;
 pub use claude::{Claude, ClaudeAgent};
 pub use codex::{Codex, CodexAgent};
+pub use doctor::{COMMAND as DOCTOR_COMMAND, command as doctor};
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
 use git::private_files;
 pub use lithium_local::LocalSocket;
 pub use machines::{ListenAddress, listen_addresses};
 pub use service::{
-    COMMAND as SERVICE_COMMAND, LOGIN, command as service, restart_requested, start_if_enabled, take_login_environment,
+    COMMAND as SERVICE_COMMAND, LOGIN, command as service, name_this_program_anew, restart_requested, start_if_enabled,
+    stop_requested, take_login_environment,
 };
 pub use store::{Store, VERSION as THREAD_VERSION, read_thread};
 pub use terminal::Terminals;
 pub use test_agent::{REPLY, TestAgent};
 pub(crate) use thread::private_prompt;
 pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};
+pub use uninstall::{COMMAND as UNINSTALL_COMMAND, command as uninstall};
 pub use writer::{WriteFn, WriteFuture, WriteInput, claude as claude_writer, codex as codex_writer};
 
 use daemon::Daemon;

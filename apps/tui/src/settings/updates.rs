@@ -71,12 +71,17 @@ fn apart(daemons: &Daemons) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{in_settings, machine_requests, mark, screen_of_height, settled};
+    use crate::Interface;
+    use crate::reopen::{Found, Left, Replace, Wanted};
+    use crate::testing::{
+        TestDirectory, in_settings, machine_requests, mark, next_interface, screen_of_height, settled,
+    };
     use lithium_client::link::MachinesReply;
     use lithium_protocol::machines::{
         Channel, MachineKind, MachinesAnswer, MachinesRequest, Member, ReleaseAction, ReleaseStatus, UpdateOffer,
     };
     use opentui::testing::TestApp;
+    use std::{cell::RefCell, rc::Rc, time::Duration};
 
     fn reply(app: &TestApp, asked: MachinesRequest, answer: MachinesAnswer) {
         let (request, _) = machine_requests().into_iter().rfind(|(_, req)| *req == asked).unwrap();
@@ -94,6 +99,36 @@ mod tests {
             other_links: None,
             last_connected: None,
         }
+    }
+
+    fn release(app: &TestApp, machine: Option<&str>, action: ReleaseAction, status: ReleaseStatus) {
+        let asked = MachinesRequest::Release { machine: machine.map(str::to_owned), action };
+        reply(app, asked, MachinesAnswer::Release { status });
+    }
+
+    fn running(version: &str) -> ReleaseStatus {
+        ReleaseStatus { installed: vec![], running: version.into(), channel: Channel::Stable, update: None }
+    }
+
+    fn offered(offer: u64) -> ReleaseStatus {
+        let update = UpdateOffer {
+            changes: vec![],
+            affected: vec![],
+            target: "1.1.0".into(),
+            offer,
+            turns: 1,
+            terminals: 0,
+            threads: vec![],
+        };
+        ReleaseStatus { update: Some(update), ..running("1.0.0") }
+    }
+
+    fn in_updates(app: &TestApp) {
+        in_settings(app, &["Updates"]);
+        let members = vec![other()];
+        reply(app, MachinesRequest::List, MachinesAnswer::Machines { members, dialed_at: vec![], codes: vec![] });
+        release(app, None, ReleaseAction::Status, running("1.0.0"));
+        release(app, Some("Other"), ReleaseAction::Status, running("1.0.0"));
     }
 
     #[test]
@@ -141,34 +176,12 @@ mod tests {
     #[test]
     fn update_all_never_restarts_a_machine_that_answered_after_confirmation_opened() {
         let (app, _) = screen_of_height(36);
-        let release = |machine, action, update| {
-            let status = ReleaseStatus { installed: vec![], running: "1.0.0".into(), channel: Channel::Stable, update };
-            reply(&app, MachinesRequest::Release { machine, action }, MachinesAnswer::Release { status });
-        };
-        let offer = |offer| {
-            Some(UpdateOffer {
-                changes: vec![],
-                affected: vec![],
-                target: "1.1.0".into(),
-                offer,
-                turns: 1,
-                terminals: 0,
-                threads: vec![],
-            })
-        };
-        in_settings(&app, &["Updates"]);
-        reply(
-            &app,
-            MachinesRequest::List,
-            MachinesAnswer::Machines { members: vec![other()], dialed_at: vec![], codes: vec![] },
-        );
-        release(None, ReleaseAction::Status, None);
-        release(Some("Other".into()), ReleaseAction::Status, None);
+        in_updates(&app);
         app.press("enter");
-        release(None, ReleaseAction::Check, offer(1));
+        release(&app, None, ReleaseAction::Check, offered(1));
         mark(&app, "Update all");
         app.press("enter");
-        release(Some("Other".into()), ReleaseAction::Check, offer(2));
+        release(&app, Some("Other"), ReleaseAction::Check, offered(2));
         app.press("right");
         app.press("enter");
         let installs: Vec<_> = machine_requests()
@@ -181,5 +194,49 @@ mod tests {
             })
             .collect();
         assert_eq!(installs, [(None, 1)]);
+    }
+
+    #[test]
+    fn updates_opened_again_shows_what_a_machine_updated_from_elsewhere_now_runs() {
+        let (app, _) = screen_of_height(36);
+        in_updates(&app);
+        app.press("enter");
+        release(&app, None, ReleaseAction::Check, running("1.0.0"));
+        release(&app, Some("Other"), ReleaseAction::Check, running("1.0.0"));
+        assert!(!settled(&app).contains("1.1.0"));
+        app.press("esc");
+        app.press("esc");
+
+        in_settings(&app, &["Updates"]);
+        release(&app, Some("Other"), ReleaseAction::Status, running("1.1.0"));
+
+        let shown = settled(&app);
+        assert!(shown.contains("1.1.0"), "{shown}");
+    }
+
+    #[test]
+    fn the_interface_an_update_opens_names_the_machine_the_update_went_on_without() {
+        let state = TestDirectory::new("update-all-left");
+        next_interface(Interface::in_state(&state.0));
+        let (app, _) = screen_of_height(36);
+        let left = Rc::new(RefCell::new(None));
+        app.on_message(|cx, _: &Wanted| cx.app().proxy().send(Found(Ok("lithium".into()))).unwrap());
+        app.on_message({
+            let left = left.clone();
+            move |_, replace: &Replace| *left.borrow_mut() = Some(Left::read(replace.left.clone()).unwrap())
+        });
+        in_updates(&app);
+        app.press("enter");
+        release(&app, None, ReleaseAction::Check, offered(1));
+        mark(&app, "Update all");
+        app.press("enter");
+        app.press("right");
+        app.press("enter");
+        let install = offered(1).update.unwrap().install();
+        release(&app, None, install, running("1.1.0"));
+
+        assert!(app.wait_until(Duration::from_secs(5), || left.borrow().is_some()), "{}", settled(&app));
+        let left = left.take().unwrap();
+        assert!(left.notes.iter().any(|note| note.contains("Other")), "{:?}", left.notes);
     }
 }

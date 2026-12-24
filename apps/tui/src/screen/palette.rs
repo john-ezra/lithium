@@ -32,7 +32,7 @@ pub(super) struct SearchTarget {
 }
 
 impl SearchTarget {
-    fn still_applies(&self, command: Command, current: &Self) -> bool {
+    pub(super) fn still_applies(&self, command: Command, current: &Self) -> bool {
         self.origin == current.origin
             && match command {
                 Command::SendNow => self.turn == current.turn && self.queued == current.queued,
@@ -87,7 +87,7 @@ impl Screen {
         self.marks.over(app);
     }
 
-    fn keys_here(&self) -> KeysOrigin {
+    pub(super) fn keys_here(&self) -> KeysOrigin {
         let (heading, hints) = match self.stack().keys() {
             Layer::Dialog(kind) => self.dialogs.borrow().get(kind).keys(),
             Layer::Column(Column::Threads) => (Here::List.heading(), self.list.named.all()),
@@ -148,7 +148,7 @@ impl Screen {
 
     pub(super) fn refresh_search(&mut self, app: &App) {
         if self.stack().dialog() == Some(DialogKind::Search) {
-            let reason = crate::slash::reason(Command::Compact, &self.model());
+            let reason = crate::slash::reason(Command::Compact, &self.model_of(self.chat_acted_on()));
             if self.dialogs.borrow_mut().search.compact_availability(reason) {
                 self.marks.over(app);
             }
@@ -170,7 +170,7 @@ impl Screen {
         self.marks.page(app);
     }
 
-    fn search_target(&self, app: &App) -> SearchTarget {
+    pub(super) fn search_target(&self, app: &App) -> SearchTarget {
         // Search closes an active review and returns to the same conversation's box.
         let focus = match self.stack().keys() {
             Layer::Page(PageLayer::Review) => Layer::Page(PageLayer::MessageBox),
@@ -246,11 +246,10 @@ impl Screen {
     }
 
     fn palette_commands(&self, app: &App, search: &mut SearchTarget) -> Vec<Offered> {
-        let thread = self
-            .model()
-            .thread_shown()
-            .map(|thread| self.list.titled(self.on, &thread))
-            .unwrap_or_else(|| "New thread".to_owned());
+        let titled = |chat| {
+            let thread = self.model_of(chat).thread_shown();
+            thread.map_or_else(|| "New thread".to_owned(), |thread| self.list.titled(self.on, &thread))
+        };
         let jumps = self.jump_rows();
         let offered = keys::COMMANDS.iter().filter(|entry| entry.listed).map(|entry| {
             let command = entry.command;
@@ -273,7 +272,7 @@ impl Screen {
                     _ => None,
                 },
                 _ if !searching::acts_on_page(command) => None,
-                _ => Some(thread.clone()),
+                feature => Some(titled(feature.map_or(Chat::Main, |feature| self.chat_of(&feature)))),
             };
             Offered {
                 command,

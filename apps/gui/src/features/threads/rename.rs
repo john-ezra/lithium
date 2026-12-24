@@ -1,6 +1,7 @@
-//! The dialog that renames the page's thread, which a bare `/rename` puts up, as the terminal interface's does. What
-//! it takes is the client library's, in [`lithium_client::asking`]; the rename itself goes to the projects column as
-//! a [`Word::Organize`], which sends it and says what came of it, as a rename typed in full after `/rename` does.
+//! The dialog that renames the thread of the chat the user is in, which a bare `/rename` puts up, as the terminal
+//! interface's does. What it takes is the client library's, in [`lithium_client::asking`]; the rename itself goes to the
+//! projects column as a [`Word::Organize`], which sends it and says what came of it, as a rename typed in full after
+//! `/rename` does.
 
 use super::prompts::RENAME_KEYS;
 use crate::daemons::Daemons;
@@ -26,9 +27,9 @@ pub struct Rename {
 }
 
 impl Rename {
-    /// The page's thread and its title as it stands.
+    /// The chat's thread and its title as it stands.
     fn target(cx: &App) -> Option<(ThreadAt, String)> {
-        let at = Showing::global(cx).page().thread()?;
+        let at = Showing::global(cx).chat(cx).thread()?;
         let thread = Daemons::global(cx).snapshot().thread(at)?;
         Some((at, thread.thread().title().into_owned()))
     }
@@ -88,7 +89,7 @@ impl View for Rename {
         Some(self.input.focus_handle(cx))
     }
 
-    /// Opens on the page's thread with its title in the field, all of it chosen, so that typing replaces it.
+    /// Opens on the chat's thread with its title in the field, all of it chosen, so that typing replaces it.
     fn opened(&mut self, _opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
         self.target = Self::target(cx);
         self.refused = None;

@@ -13,6 +13,8 @@ pub(super) struct Updates {
     pub(super) threads: Weak<crate::daemon::ThreadTable>,
     checked: Mutex<Option<Plan>>,
     pub(super) installed: Mutex<Vec<PackageVersion>>,
+    /// The last offer to stop, by its number, and the work it counted.
+    pub(super) stop: Mutex<Option<(u64, Ending)>>,
 }
 
 struct Plan {
@@ -30,6 +32,21 @@ struct Work {
     turn: Option<ItemId>,
     terminals: usize,
     starts: u64,
+}
+
+/// The work the daemon's ending would end, as an offer counts and names it.
+pub(super) struct Ending {
+    work: Vec<Work>,
+    pub(super) turns: usize,
+    pub(super) terminals: usize,
+    pub(super) threads: Vec<String>,
+}
+
+impl Ending {
+    /// An earlier count can cover less work now, but never more.
+    pub(super) fn covers(&self, now: &Self) -> bool {
+        now.work.iter().all(|work| covered(&self.work, work))
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -85,11 +102,15 @@ impl Machines {
         let launcher = self.launcher.clone()?;
         let program = lithium_protocol::canonical(&launcher).map_err(|_| "Cannot find the installed daemon")?;
         // A status request reads the local selection without invoking a package manager or contacting GitHub.
-        let components = Installer::script(&program).map(|i| i.components()).transpose()?.flatten();
-        let default = components.as_ref().map(|c| c.channel).unwrap_or_default();
+        let installer = Installer::at(&program);
+        let components = installer.as_ref().map(Installer::components).transpose()?.flatten();
+        let chosen = || match (&installer, &components) {
+            (Some(installer), Some(installed)) => installer.channel(state, installed),
+            _ => channel(state, Channel::default()),
+        };
         let mut status = ReleaseStatus {
             running,
-            channel: channel(state, default)?,
+            channel: chosen()?,
             installed: components.as_ref().map(|c| c.versions.clone()).unwrap_or_default(),
             update: None,
         };
@@ -99,8 +120,9 @@ impl Machines {
             ReleaseAction::Status => {}
             ReleaseAction::Check => {
                 // A background lookup in another window must not block a confirmation while GitHub answers.
-                let installer = Installer::of(Path::new("mise"), &program)?;
-                let mut next = self.updates.check(status.channel, &status.running, installer, launcher, components)?;
+                let asked = Installer::of(Path::new("mise"), &program)?;
+                let installed = components.as_ref();
+                let mut next = self.updates.check(status.channel, &status.running, asked, launcher, installed)?;
                 if let Some(plan) = &mut next
                     && let Some(proposed) = &plan.proposed
                     && proposed.threads != lithium_protocol::PROTOCOL_VERSION
@@ -108,7 +130,7 @@ impl Machines {
                     plan.offer.affected = self.members()?.into_iter().filter(|m| !m.off).map(|m| m.name).collect();
                 }
                 let mut checked = lock()?;
-                if channel(state, default)? != status.channel {
+                if chosen()? != status.channel {
                     return Err("The channel changed. Check again.".into());
                 }
                 if let Some(plan) = &mut next {
@@ -129,7 +151,7 @@ impl Machines {
                 let plan = checked
                     .take_if(|p| p.offer.offer == offer && p.offer.target == target && p.offer.changes == changes)
                     .ok_or("The update changed. Check again.")?;
-                if status.channel != plan.channel || plan.installer.selected()?.0 != plan.installed {
+                if status.channel != plan.channel || plan.installer.selected()? != plan.installed {
                     return Err("The channel or installed version changed. Check again.".into());
                 }
                 restarting = plan.offer.restarts();
@@ -144,8 +166,12 @@ impl Machines {
             }
             ReleaseAction::Choose(channel) => {
                 let mut checked = lock()?;
-                edit_interface(state, |settings: &mut Settings| settings.update_channel = channel)
-                    .map_err(|_| "Cannot save update channel")?;
+                // One place keeps the choice: the owner's own where it has one, and the settings otherwise.
+                let kept = installer.as_ref().map(|installer| installer.follow(channel)).transpose()?;
+                if kept != Some(true) {
+                    edit_interface(state, |settings: &mut Settings| settings.update_channel = channel)
+                        .map_err(|_| "Cannot save update channel")?;
+                }
                 *checked = None;
                 status.channel = channel;
             }
@@ -165,7 +191,7 @@ impl Updates {
         let installed = std::env::current_exe()
             .and_then(lithium_protocol::canonical)
             .ok()
-            .and_then(|p| Installer::script(&p))
+            .and_then(|p| Installer::at(&p))
             .and_then(|installer| installer.components().ok().flatten())
             .map(|c| c.versions)
             .unwrap_or_default();
@@ -195,15 +221,22 @@ impl Updates {
             .collect())
     }
 
+    pub(super) fn ending(&self) -> Result<Ending, String> {
+        let (work, mut threads): (Vec<_>, Vec<_>) = self.work()?.into_iter().unzip();
+        threads.truncate(4);
+        let turns = work.iter().filter(|work| work.turn.is_some()).count();
+        Ok(Ending { turns, terminals: work.iter().map(|work| work.terminals).sum(), threads, work })
+    }
+
     fn check(
         &self,
         channel: Channel,
         running: &str,
         installer: Installer,
         launcher: PathBuf,
-        components: Option<Components>,
+        components: Option<&Components>,
     ) -> Result<Option<Plan>, String> {
-        let installed = installer.selected()?.0;
+        let installed = installer.selected()?;
         let (target, proposed, changes) = if let Some(current) = components {
             // A previously installed daemon may still be waiting for consent to restart.
             if current.daemon() != running {
@@ -214,7 +247,7 @@ impl Updates {
                 (daemon.version.clone(), None, vec![daemon])
             } else {
                 let proposed = installer.plan(channel)?;
-                let changes = proposed.changes_from(&current)?;
+                let changes = proposed.changes_from(current)?;
                 if changes.is_empty() {
                     return Ok(None);
                 }
@@ -252,10 +285,9 @@ impl Updates {
         let mut work = Vec::new();
         if offer.restarts() {
             crate::service::require_restartable()?;
-            (work, offer.threads) = self.work()?.into_iter().unzip();
-            offer.threads.truncate(4);
-            offer.turns = work.iter().filter(|w| w.turn.is_some()).count();
-            offer.terminals = work.iter().map(|w| w.terminals).sum();
+            let ending = self.ending()?;
+            (work, offer.turns, offer.terminals, offer.threads) =
+                (ending.work, ending.turns, ending.terminals, ending.threads);
         }
         Ok(Some(Plan { offer, channel, installed, proposed, installer, launcher, work }))
     }
@@ -313,10 +345,14 @@ impl Plan {
     }
 
     fn covers(&self, work: &Work) -> bool {
-        self.work.iter().any(|before| {
-            before.thread == work.thread
-                && (work.turn.is_none() || work.turn == before.turn)
-                && (work.terminals == 0 || work.starts == before.starts)
-        })
+        covered(&self.work, work)
     }
+}
+
+fn covered(before: &[Work], work: &Work) -> bool {
+    before.iter().any(|before| {
+        before.thread == work.thread
+            && (work.turn.is_none() || work.turn == before.turn)
+            && (work.terminals == 0 || work.starts == before.starts)
+    })
 }

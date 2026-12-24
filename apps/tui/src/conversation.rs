@@ -215,6 +215,7 @@ impl Conversation {
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
         let scroll =
             ScrollBox::new(app).grow(1.0).sticky(true).padding_edge(Edge::Left, BAR).content_gap(1).focusable(false);
+        clicks.selecting.scroll_box(&scroll);
         scroll.add(&column).add(&zen_preview).add(&waiting);
         let review = Review::new(app, room, clicks, machine, answers);
         let around = View::new(app).column().child(&scroll).child(&activity.view);
@@ -1033,23 +1034,13 @@ impl Conversation {
         self.editing
     }
 
-    /// A side chat's pane interrupts its turn. The page's thread is not stopped while a waiting message is being
-    /// edited.
-    fn stopping(&self, model: &Model) -> Option<Stopping> {
+    fn stopping(&self) -> Option<Stopping> {
         let thread = self.thread.read();
-        let stopping = match self.on_page(model) {
-            true => message_box::stopping(&thread, self.reachable, self.editing.is_some()),
-            false => message_box::interrupting(&thread),
-        };
+        let stopping = message_box::stopping(&thread, self.reachable, self.editing.is_some());
         stopping.map(|stopping| match stopping {
             message_box::Stopping::Stop => Stopping::Stop(thread.id),
             message_box::Stopping::Interrupt(turn) => Stopping::Interrupt(thread.id, turn),
         })
-    }
-
-    /// Or else in a side chat's pane.
-    fn on_page(&self, model: &Model) -> bool {
-        model.shown() == Some(ThreadAt::new(model.on(), self.thread.read().id))
     }
 
     fn interrupts(&self) -> bool {
@@ -1067,10 +1058,10 @@ impl Conversation {
 }
 
 impl Feature for Conversation {
-    fn available(&self, _: &App, command: Command, model: &Model) -> bool {
+    fn available(&self, _: &App, command: Command, _: &Model) -> bool {
         match command {
             Command::Review => self.can_review(),
-            Command::Stop => self.stopping(model).is_some(),
+            Command::Stop => self.stopping().is_some(),
             Command::Steps => self.has_steps() || self.chooses_steps(),
             Command::Find | Command::Links | Command::CopyReference => true,
             Command::ToggleRead => commands::toggles_read(&self.thread.read(), self.reachable),
@@ -1087,11 +1078,10 @@ impl Feature for Conversation {
         commands::title(command, &self.thread.read()).unwrap_or(entry_of(command).title)
     }
 
-    /// The page names Stop's key while the daemon can be reached, a side chat's pane while its turn can be interrupted.
+    /// Stop's key is named while the daemon can be reached.
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         match command {
-            Command::Stop if !self.on_page(model) => self.thread.read().allows(Action::Interrupt).then_some(INTERRUPT),
-            Command::Stop if !model.reachable() || self.stopping(model).is_none() => None,
+            Command::Stop if !model.reachable() || self.stopping().is_none() => None,
             Command::Stop if self.stops() => Some(entry_of(command).hint),
             Command::Stop => self.interrupts().then_some(INTERRUPT),
             command => self.available(app, command, model).then(|| entry_of(command).hint),
@@ -1101,7 +1091,7 @@ impl Feature for Conversation {
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         match command {
             Command::Stop => {
-                if let Some(stopping) = self.stopping(&cx.model()) {
+                if let Some(stopping) = self.stopping() {
                     let on = cx.model().on();
                     _ = match stopping {
                         Stopping::Interrupt(thread, turn) => {
