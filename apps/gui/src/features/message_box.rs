@@ -833,7 +833,10 @@ impl MessageBox {
     /// Sends, steers, resumes or saves, or stops the turn while nothing is typed; faded while sending cannot go.
     fn button(&self, primary: Primary, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
-        let fill = if matches!(primary, Primary::Halt(_)) { colors.error } else { colors.accent };
+        let (fill, ink) = match primary {
+            Primary::Halt(_) => (colors.error, colors.background),
+            _ => (colors.fill, colors.on_fill),
+        };
         let button = div()
             .id("send")
             .flex_none()
@@ -842,7 +845,7 @@ impl MessageBox {
             .flex()
             .items_center()
             .bg(fill)
-            .text_color(colors.background)
+            .text_color(ink)
             .child(primary.word());
         match primary {
             Primary::Idle => button.opacity(IDLE),

@@ -275,7 +275,7 @@ impl<'a> Provider<'a> {
     /// Its own, however many others are shown.
     fn tone(self) -> Tone {
         match self.place {
-            0 => Tone::Accent,
+            0 => Tone::Fill,
             1 => Tone::Foreground,
             2 => Tone::Muted,
             _ => Tone::Border,

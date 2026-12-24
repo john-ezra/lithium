@@ -1,5 +1,5 @@
-//! The theme can change while the interface runs, so views read it from [`App::theme`], and code's colors from
-//! [`syntax`], where they draw, and keep no copy of either.
+//! The theme can change while the interface runs, so views read it from [`App::theme`], the accent's area from [`fill`]
+//! and code's colors from [`syntax`], where they draw, and keep no copy of any.
 
 use crate::frame::Room;
 use lithium_client::palette::{CODE, Given, Palette, RAISED, Rgb, Tone};
@@ -28,20 +28,29 @@ pub const BLOCK_SIDES: u16 = LEFT + RIGHT + LEFT - BAR - 1;
 
 pub struct Switched;
 
+/// The accent as an area with text on it, which OpenTUI's theme has no name for.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Fill {
+    pub ground: Color,
+    pub ink: Color,
+}
+
 /// The interface's colors and code's, from one palette.
 #[derive(PartialEq)]
 pub struct Colors {
     theme: Theme,
+    fill: Fill,
     syntax: SyntaxTheme,
 }
 
 impl Colors {
     pub fn in_force(&self, app: &App) -> bool {
-        self.theme == app.theme() && SYNTAX.with_borrow(|syntax| self.syntax == **syntax)
+        self.theme == app.theme() && self.fill == fill() && SYNTAX.with_borrow(|syntax| self.syntax == **syntax)
     }
 
     pub fn apply(self, app: &App) {
         SYNTAX.set(Arc::new(self.syntax));
+        FILL.set(self.fill);
         app.set_theme(self.theme);
     }
 }
@@ -49,6 +58,7 @@ impl Colors {
 thread_local! {
     /// Views live on the interface's one thread, as the theme in force does.
     static SYNTAX: RefCell<Arc<SyntaxTheme>> = RefCell::new(Arc::new(drawn(&Palette::of(&Given::default())).syntax));
+    static FILL: Cell<Fill> = Cell::new(drawn(&Palette::of(&Given::default())).fill);
     static CURSOR: Cell<CursorStyle> = const { Cell::new(CursorStyle::Default) };
 }
 
@@ -62,6 +72,11 @@ pub fn steady_cursor(steady: bool) -> bool {
 /// How code is colored by its language, from the same palette as [`App::theme`].
 pub fn syntax() -> Arc<SyntaxTheme> {
     SYNTAX.with_borrow(Arc::clone)
+}
+
+/// From the same palette as [`App::theme`].
+pub fn fill() -> Fill {
+    FILL.get()
 }
 
 /// The colors chosen, from what the terminal reports of its own where the terminal's are chosen.
@@ -115,7 +130,8 @@ fn drawn(palette: &Palette) -> Colors {
         warning: color(palette.warning),
         error: color(palette.error),
     };
-    Colors { theme, syntax: code(palette) }
+    let fill = Fill { ground: color(palette.fill), ink: color(palette.on_fill) };
+    Colors { theme, fill, syntax: code(palette) }
 }
 
 /// By the names tree-sitter's highlight queries give, as [`CODE`] sets them.
@@ -152,6 +168,7 @@ pub fn toned(theme: &Theme, tone: Tone) -> Color {
         Tone::Foreground => theme.foreground,
         Tone::Muted => theme.muted,
         Tone::Accent => theme.accent,
+        Tone::Fill => fill().ground,
         Tone::Border => theme.border,
         Tone::Track => theme.track,
         Tone::Success => theme.success,
