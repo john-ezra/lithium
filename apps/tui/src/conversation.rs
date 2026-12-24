@@ -215,6 +215,7 @@ impl Conversation {
         // Never focused, so that a click in the conversation leaves the keyboard with the message box.
         let scroll =
             ScrollBox::new(app).grow(1.0).sticky(true).padding_edge(Edge::Left, BAR).content_gap(1).focusable(false);
+        clicks.selecting.scroll_box(&scroll);
         scroll.add(&column).add(&zen_preview).add(&waiting);
         let review = Review::new(app, room, clicks, machine, answers);
         let around = View::new(app).column().child(&scroll).child(&activity.view);

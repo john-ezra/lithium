@@ -1,8 +1,8 @@
 //! A diff's files and the chosen file's change, in one column or side by side, as the changes pane and a pull request's
 //! pane both draw one. What it shows, which file is chosen, the lines marked and what its keys do are the client
 //! library's [`DiffState`], which the pane holds and hands to each call; this lays it out in rows of the terminal and
-//! scrolls them. Each line of a change goes through [`printable`] as it is laid out in rows, and only the rows that fit
-//! are given widgets, so a change of thousands of lines costs what a screenful does.
+//! scrolls them. Each line goes through [`printable`] as it is laid out. Only rows in view need widgets, along with
+//! those kept for a drag selection.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::fit::{broken, columns, cut_end, cut_start, one_line, printable, wrapped};
@@ -34,6 +34,9 @@ pub struct DiffView {
     files: View,
     rule: Text,
     rows: View,
+    selection: crate::selecting::Rows<usize>,
+    /// Rows with widgets. A drag can take this beyond the rows in sight in either direction.
+    mounted: Range<usize>,
     named: KeysLine,
     /// Each row of the change drawn is marked by the place of the line it shows, so that a click marks that line.
     change: Window<usize>,
@@ -111,8 +114,9 @@ impl DiffView {
         let notes = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let files = View::new(app).column().overflow(Overflow::Hidden);
         let rule = Text::new(app, "").wrap(WrapMode::None);
-        let rows = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
-        let view = View::new(app).column().grow(1.0).child(&notes).child(&files).child(&rule).child(&rows);
+        let rows = View::new(app).column().shrink(0.0);
+        let viewport = View::new(app).column().grow(1.0).overflow(Overflow::Hidden).child(&rows);
+        let view = View::new(app).column().grow(1.0).child(&notes).child(&files).child(&rule).child(&viewport);
         let (change, listed) = (Window::over(clicks, &view), Window::over(clicks, &files));
         Self {
             view,
@@ -120,6 +124,8 @@ impl DiffView {
             files,
             rule,
             rows,
+            selection: clicks.selecting.rows(&viewport, 0),
+            mounted: 0..0,
             named: named.clone(),
             change,
             listed,
@@ -281,8 +287,8 @@ impl DiffView {
             .visible(!notes.is_empty());
         let parts = self.parts(app, diff);
         self.files.clear();
-        self.rows.clear();
         if let Some((said, tone)) = diff.instead() {
+            self.clear_rows();
             let color = match tone {
                 Said::Quiet => theme.muted,
                 Said::Fault => theme.error,
@@ -341,6 +347,9 @@ impl DiffView {
         let fresh = laid.as_ref().is_some_and(|laid| {
             colored(laid) && (laid.width, laid.side_by_side, &laid.comments) == (width, side_by_side, &comments)
         });
+        if !fresh {
+            self.clear_rows();
+        }
         self.laid = match laid {
             Some(laid) if fresh => Some(laid),
             laid => {
@@ -351,8 +360,15 @@ impl DiffView {
         self.laid.as_ref().map_or(0, |laid| laid.rows.len())
     }
 
+    fn clear_rows(&mut self) {
+        self.rows.clear().translate(0.0, 0.0);
+        self.change.afresh();
+        self.mounted = 0..0;
+    }
+
     fn draw_change(&mut self, app: &App, diff: &DiffState, room: usize) {
         if self.chosen_rows(app, diff) == 0 {
+            self.clear_rows();
             return;
         }
         let laid = self.laid.as_ref().expect("laid out above");
@@ -362,11 +378,22 @@ impl DiffView {
         let first = laid.rows.iter().position(showing);
         let last = laid.rows.iter().rposition(showing);
         let mark = at.zip(first.zip(last)).map(|(at, (first, last))| (at, first..last + 1));
-        self.shown = self.change.show(laid.rows.len(), room, mark);
-        let marks = diff.marks();
-        for row in &laid.rows[self.shown.clone()] {
-            self.rows.add(&self.drawn(app, laid, row, marked.as_ref(), marks));
+        self.shown = self.change.range(laid.rows.len(), room, mark);
+        if self.selection.show(app, self.shown.start).is_none() || self.mounted.is_empty() {
+            self.clear_rows();
+            self.mounted = self.shown.start..self.shown.start;
         }
+        let laid = self.laid.as_ref().expect("laid out above");
+        let drawn = |index| self.drawn(app, laid, &laid.rows[index], marked.as_ref(), diff.marks());
+        for index in (self.shown.start..self.mounted.start).rev() {
+            self.rows.insert(0, &drawn(index));
+        }
+        for index in self.mounted.end..self.shown.end {
+            self.rows.add(&drawn(index));
+        }
+        self.mounted.start = self.mounted.start.min(self.shown.start);
+        self.mounted.end = self.mounted.end.max(self.shown.end);
+        self.rows.translate(0.0, -((self.shown.start - self.mounted.start) as f64));
     }
 
     fn drawn(

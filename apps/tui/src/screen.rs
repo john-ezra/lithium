@@ -127,7 +127,7 @@ pub fn build(
     let (width, height) = app.size();
     let (room, lane) = (Room::new(width, height), Room::new(width, height));
     let (threads, beside) = (Room::new(width, height), Room::new(0, height));
-    let clicks = Clicks::default();
+    let clicks = Clicks::new(app);
     let now: Rc<dyn Fn() -> u64> = Rc::new(now);
     let clipboard: Clipboard = Rc::new(clipboard);
     let answers = conversation::Answers::default();
@@ -789,6 +789,10 @@ impl Screen {
         }
         if keys == Layer::Column(Column::Details) && matches!(event.kind, MouseEventKind::Down(_)) {
             self.reveal(app);
+        }
+        if app.is_selecting() && event.kind == MouseEventKind::Drag(MouseButton::Left) {
+            self.pressed = None;
+            return None;
         }
         let right =
             matches!(event.kind, MouseEventKind::Down(MouseButton::Right) | MouseEventKind::Up(MouseButton::Right));
