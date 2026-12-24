@@ -98,6 +98,24 @@ pub type Asker = Arc<dyn Fn() -> AskFuture + Send + Sync>;
 
 pub type AskFuture = Pin<Box<dyn Future<Output = Option<Vec<Limit>>> + Send>>;
 
+pub type SignInCheck = Arc<dyn Fn() -> SignInFuture + Send + Sync>;
+
+pub type SignInFuture = Pin<Box<dyn Future<Output = lithium_protocol::SignIn> + Send>>;
+
+/// Only an address can be shown verbatim. In particular, a CLI's status line can also name keys and projects.
+pub(crate) fn email(value: &str) -> Option<lithium_protocol::SignIn> {
+    let value = value.trim();
+    let (user, domain) = value.split_once('@')?;
+    if user.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(lithium_protocol::SignIn::Email(value.to_owned()))
+}
+
 /// The folder is an absolute path.
 pub type Commander = Arc<dyn Fn(&Path) -> CommandsFuture + Send + Sync>;
 

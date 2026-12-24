@@ -25,6 +25,12 @@ impl Daemons {
         self.call_quietly(machine, request::Models { agent }, listed).map(drop)
     }
 
+    pub fn provider_sign_in(&self, machine: Machine, agent: String) -> Result<Ticket, NotSent> {
+        self.call(machine, request::ProviderSignIn { agent }, |_, _, reply| {
+            Some(response::read(reply, |status| Response::Agent(AgentResponse::SignIn(status))))
+        })
+    }
+
     /// Recheck this machine's providers. The workspace carries each new model list and limit reading.
     pub fn refresh_providers(&self, machine: Machine) -> Result<Ticket, NotSent> {
         self.call(machine, request::RefreshProviders {}, |_, _, refreshed| {

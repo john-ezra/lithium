@@ -2386,6 +2386,7 @@ impl Screen {
         DroppedConnection { unanswered, given_back, start_given_back }: DroppedConnection,
     ) {
         self.list.unlist(machine);
+        self.dialogs.borrow_mut().settings.disconnected(machine);
         for thread in given_back {
             self.given_back(app, ThreadAt::new(machine, thread));
         }

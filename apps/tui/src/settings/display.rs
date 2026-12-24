@@ -139,6 +139,7 @@ impl Settings {
     }
 
     pub(super) fn draw(&mut self, app: &App, held: &SettingsValues, list: &List) {
+        self.sign_ins.follow(&held.providers);
         let theme = app.theme();
         dialog::apply_theme(app, &self.title, Some(&self.scope), &self.keys);
         let (width, height) = self.room.size();

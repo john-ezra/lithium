@@ -34,6 +34,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 ## On one machine or several
 
+- **Provider accounts.** Check which account each agent uses on a connected machine in [Settings > Providers](docs/TECHNICAL.md#choosing-providers).
 - **Skills & Instructions.** Share one [agent library](docs/TECHNICAL.md#agent-configuration) across machines and link it into each enabled provider's native paths.
 - **Work in parallel.** Give each conversation its own Git worktree with an optional setup command.
 - **Follow running work.** Track commands an agent is waiting on and background processes across connected machines.

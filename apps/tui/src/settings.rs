@@ -215,6 +215,7 @@ pub struct Settings {
     /// The tickets the removals asked are answered under, with the name each project shows by.
     removals: Vec<(Ticket, String)>,
     provider_requests: Vec<(Ticket, Act)>,
+    sign_ins: settings::SignIns<Ticket>,
     pending_project: Option<(PendingProject, Machine)>,
     group_defaults: bool,
     preference_request: Option<Ticket>,
@@ -263,6 +264,7 @@ impl Settings {
             from_list: false,
             removals: Vec::new(),
             provider_requests: Vec::new(),
+            sign_ins: Default::default(),
             pending_project: None,
             group_defaults: false,
             preference_request: None,
@@ -295,7 +297,12 @@ impl Settings {
         self.navigation.window.to_first();
     }
 
+    pub fn disconnected(&mut self, machine: Machine) {
+        self.sign_ins.disconnected(machine);
+    }
+
     fn reset_page(&mut self) {
+        self.sign_ins.hide();
         self.page = None;
         self.detail = None;
         self.homing = None;
@@ -452,6 +459,7 @@ impl Settings {
                     return None;
                 }
                 if let Some(detail) = self.detail.take() {
+                    self.sign_ins.hide();
                     self.return_to(Act::Open(detail));
                     return None;
                 }
@@ -647,6 +655,7 @@ impl Dialog for Settings {
     }
 
     fn hidden(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
+        self.sign_ins.hide();
         self.close_environment(around);
     }
 
@@ -705,7 +714,9 @@ impl Dialog for Settings {
                 DialogOutcome::Took
             }
             Some(SettingsChoice::Act(
-                act @ Act::Chose(Choice::Provider(machine, _) | Choice::RefreshProviders(machine)),
+                act @ Act::Chose(
+                    Choice::Provider(machine, _) | Choice::ShowAccounts(machine) | Choice::RefreshProviders(machine),
+                ),
             )) => {
                 if key.kind != KeyEventKind::Repeat && !self.provider_pending(act) {
                     self.provider_action(machine, act, around);
@@ -765,6 +776,12 @@ impl Settings {
 
     fn provider_action(&mut self, machine: Machine, act: Act, cx: &mut dyn DialogSurroundings) {
         let sent = match act {
+            Act::Chose(Choice::ShowAccounts(_)) => {
+                if let Some(offer) = cx.model().offered(machine).filter(|_| cx.up(machine)) {
+                    self.sign_ins.toggle(machine, &offer.accounts, |agent| check_sign_in(cx, machine, agent));
+                }
+                return;
+            }
             Act::Chose(Choice::Provider(_, index)) => {
                 let account = cx
                     .model()
@@ -783,6 +800,9 @@ impl Settings {
         self.refreshed.remove(&machine);
         match sent {
             Ok(ticket) => {
+                if matches!(act, Act::Chose(Choice::RefreshProviders(_))) {
+                    self.sign_ins.refreshing(machine, ticket);
+                }
                 cx.hear(ticket);
                 self.provider_requests.push((ticket, act));
             }
@@ -908,6 +928,7 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        self.sign_ins.heard(ticket, updates::answered(&answer), |on, agent| check_sign_in(cx, on, agent));
         if let Some(editor) = &mut self.environment
             && editor.waiting_for(ticket)
         {
@@ -981,6 +1002,12 @@ impl Feature for Settings {
         }
         cx.queue(Ask::Say(SaidIn::List, said));
     }
+}
+
+fn check_sign_in(cx: &mut dyn Context, machine: Machine, agent: String) -> Option<Ticket> {
+    let ticket = cx.daemons().provider_sign_in(machine, agent).ok()?;
+    cx.hear(ticket);
+    Some(ticket)
 }
 
 #[cfg(test)]

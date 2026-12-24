@@ -189,6 +189,7 @@ impl Settings {
                     |agent: &str, model: &str| snapshot.model_name(Machine::HERE, agent.to_owned(), model.to_owned());
                 let page = Providers {
                     hosts: &hosts,
+                    sign_ins: &self.asked.sign_ins,
                     on: Machine::HERE,
                     writer,
                     refreshed: &self.refreshed,
@@ -322,6 +323,7 @@ impl Settings {
 
     /// The first page again, with what was typed.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.asked.sign_ins.hide();
         if self.page == Some(Section::Updates)
             && let Some(parent) = self.updates.back()
         {
@@ -372,6 +374,7 @@ impl Settings {
             Act::Chose(Choice::EditGroup(group)) => self.group_defaults = group,
             Act::Chose(Choice::Theme(choice)) => look::choose(choice, cx),
             Act::Chose(Choice::Accounts) => {
+                self.asked.sign_ins.hide();
                 self.accounts = Some(accounts::Accounts::new(window, cx));
                 self.cursor = None;
             }
@@ -657,6 +660,7 @@ impl View for Settings {
 
     /// What it held only while it showed goes: a checkout's environment, with anything typed in it.
     fn put_away(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.asked.sign_ins.hide();
         self.projects.put_away(cx);
     }
 
@@ -747,10 +751,17 @@ impl View for Settings {
                 }
                 cx.notify();
             }
+            Heard::Notice(Notice::Dropped { machine, .. }) => {
+                self.asked.sign_ins.disconnected(*machine);
+                cx.notify();
+            }
             Heard::Notice(Notice::Changed(Part::Group | Part::Offers | Part::Machines | Part::Models | Part::List))
             | Heard::Link
             | Heard::Word(Word::Preferences) => {
                 self.updates.followed(self.page == Some(Section::Updates), cx);
+                if self.page == Some(Section::Providers) {
+                    self.asked.sign_ins.follow(&hosts(cx));
+                }
                 if self.page == Some(Section::Configuration) {
                     self.configuration.followed(cx);
                 }

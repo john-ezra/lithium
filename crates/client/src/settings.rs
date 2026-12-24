@@ -13,11 +13,13 @@ mod index;
 mod kept;
 mod pages;
 pub mod projects;
+mod sign_ins;
 mod updates;
 
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
 pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
+pub use sign_ins::SignIns;
 pub use updates::{Manage, Releases, STARTUP_CHECK_AFTER, Updates, availability, found, package_versions};
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
@@ -159,6 +161,8 @@ impl Section {
                 "enable",
                 "disable",
                 "accounts",
+                "email",
+                "sign-in",
                 "launch options",
                 "writer",
                 "titles",
@@ -314,6 +318,7 @@ pub enum Choice {
     Connect(Machine),
     /// The provider of the machine's first accounts, by its place among them, is switched on or off.
     Provider(Machine, usize),
+    ShowAccounts(Machine),
     RefreshProviders(Machine),
     /// The launch options of the machine Settings is on.
     Accounts,
@@ -360,7 +365,7 @@ impl Choice {
             | Choice::AgentsStartFast(_) => "choose",
             Choice::ResetPreference(_) => "reset",
             Choice::Connect(_) => "connect",
-            Choice::Provider(..) => "toggle",
+            Choice::Provider(..) | Choice::ShowAccounts(_) => "toggle",
             Choice::RefreshProviders(_) => "refresh",
             Choice::Accounts | Choice::Writer => "open",
         }

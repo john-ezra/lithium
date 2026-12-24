@@ -1474,6 +1474,7 @@ mod tests {
                     lister: TestAgent::lister(),
                     commander,
                     asker: None,
+                    sign_in: None,
                     changed: None,
                     live: false,
                     writer: None,
