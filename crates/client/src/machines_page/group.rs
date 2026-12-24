@@ -585,8 +585,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             PairingGoal::Add => format!("Add {name} to this group?"),
         };
-        let mut says =
-            String::from("Only join machines you trust. Members can open conversations, files and terminals.");
+        let mut says = String::from(
+            "Connect only your own machines. Each can use the others' conversations, files, terminals and signed-in \
+             agents.",
+        );
         if let Some(change) = self.listener_change(plan) {
             says.push(' ');
             says.push_str(change);

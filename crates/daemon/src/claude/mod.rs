@@ -94,6 +94,8 @@ const CONNECTING: &str = "Connecting to Claude";
 const NOT_STARTED: &str =
     "Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.";
 
+const INTERRUPTED: &str = "Interrupted before Claude had the message.";
+
 const NOT_BYPASSING: &str =
     "Lithium could not confirm Claude bypass permissions here, so Full access is running with approval checks.";
 
@@ -687,9 +689,12 @@ impl Session {
                 Some(denial(request, &removal_denied(warning)))
             }
             Step::Decline(id) => Some(response(id, json!({"action":"decline"}))),
-            Step::Unsupported(id) => Some(json!({"type":"control_response","response":{
-                "subtype":"error","request_id":id,"error":"Unsupported Claude Code control request"
-            }})),
+            Step::Unsupported(id) => {
+                eprintln!("lithiumd: refused a request from Claude Code of a subtype the daemon does not know");
+                Some(json!({"type":"control_response","response":{
+                    "subtype":"error","request_id":id,"error":"Unsupported Claude Code control request"
+                }}))
+            }
             Step::Refuse { request, why } => {
                 eprintln!("lithiumd: refused a request from Claude Code that it could not put to the user");
                 Some(denial(request, why))
@@ -898,7 +903,8 @@ impl ClaudeAgent {
                 turn.starting(Some(LAUNCHING));
             }
             let within = if thread.is_some() { self.claude.starts_within } else { ANSWER_WITHIN };
-            let result = timeout(within, kept.exchange("initialize", initialize.clone())).await;
+            let initialized = timeout(within, kept.exchange("initialize", initialize.clone()));
+            let result = unless_stopped(turn.as_deref_mut(), initialized).await?;
             let init = match result {
                 Ok(Ok(CallAnswer::With(init))) => init,
                 // Automatic lookups can become tool results on another machine. Keep Claude's diagnostics local.
@@ -916,7 +922,8 @@ impl ClaudeAgent {
                 let env: std::collections::BTreeMap<_, _> = env.into_iter().collect();
                 let server = json!({"type":"stdio","command":command,"args":args,"env":env});
                 let register = json!({"subtype":"mcp_set_servers","servers":{"lithium":server}});
-                match timeout(REGISTERS_WITHIN, kept.exchange("tools", register)).await {
+                let registered = timeout(REGISTERS_WITHIN, kept.exchange("tools", register));
+                match unless_stopped(turn.as_deref_mut(), registered).await? {
                     Ok(Ok(CallAnswer::With(reply))) if reply["errors"].as_object().is_some_and(|e| e.is_empty()) => {}
                     Ok(Ok(_)) => eprintln!("lithiumd: Claude Code could not connect to Lithium's tools"),
                     Ok(Err(error)) => return Err(error),
@@ -944,11 +951,13 @@ impl ClaudeAgent {
                 self.kept = Some(kept);
                 return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));
             }
-            if reuse
-                && let Some(model) = kept.set_model(&on.model).await
-                && let Some(flags) = kept.set_flags(&on).await
-            {
-                let content = kept.content(prompt).await;
+            // Letting go of this Claude would end what it runs in the background.
+            let stoppable = (!kept.background).then_some(&mut *turn);
+            let readying = async {
+                let (model, flags) = (kept.set_model(&on.model).await?, kept.set_flags(&on).await?);
+                Some((model, flags, kept.content(prompt).await))
+            };
+            if reuse && let Some((model, flags, content)) = unless_stopped(stoppable, readying).await? {
                 let content = match attach::content(content, turn.attachments(), &mut self.sent).await {
                     Ok(content) => content,
                     Err(failed) => {
@@ -977,7 +986,7 @@ impl ClaudeAgent {
             kept.calls += 1;
             kept.adapter.send(&kept.totals.resume(kept.calls));
         }
-        let content = kept.content(prompt).await;
+        let content = unless_stopped(Some(&mut *turn), kept.content(prompt)).await?;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
         kept.adapter.send(&message);
@@ -1469,9 +1478,33 @@ impl Agent for ClaudeAgent {
 const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before that message, as there is none for a \
                          turn before the daemon started";
 
+/// Until Claude has the turn's message, an interrupt is all the user can send, and Claude Code is not told of it.
+async fn unless_stopped<T>(turn: Option<&mut Turn>, readying: impl Future<Output = T>) -> Result<T, TurnFailed> {
+    let Some(turn) = turn else { return Ok(readying.await) };
+    tokio::select! {
+        // A Claude ready at once is kept, since the message is refused as it is handed over.
+        biased;
+        ready = readying => Ok(ready),
+        _ = turn.from_user() => Err(TurnFailed(INTERRUPTED.to_owned())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn claude_is_started_without_the_shells_debug_switch_and_reports_no_crashes() {
+        let agent = Claude::installed().agent(Path::new("/"), Conversation::New);
+        let mut command = Command::new("claude");
+        command.env("DEBUG", "1");
+        launch::configure(&mut command, &agent, &SessionSettings::default(), &[], &Purpose::Catalog).unwrap();
+
+        let given: HashMap<_, _> = command.as_std().get_envs().collect();
+        let value = |name: &str| given[OsStr::new(name)];
+        assert_eq!((value("DEBUG"), value("BUN_ENABLE_CRASH_REPORTING")), (None, Some(OsStr::new("0"))));
+    }
 
     #[test]
     fn a_message_is_sent_with_a_uuid_of_version_8_made_of_its_thread_its_turn_and_its_own_id() {

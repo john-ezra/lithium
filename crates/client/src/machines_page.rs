@@ -1044,7 +1044,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let (question, says, go) = match prompt {
             Prompt::Lan(next) => (
                 "Enable local network access?".to_owned(),
-                "Lithium will keep listening on local networks after restart. Only share a pairing link with a machine you trust with files and terminals.".into(),
+                "Lithium will keep listening on local networks after restart. Only share a pairing link with your own machines. Each can use the others' files, terminals and signed-in agents.".into(),
                 if next.is_some() { "Enable and create link" } else { "Enable local network" },
             ),
             Prompt::Tailnet => (

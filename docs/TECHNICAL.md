@@ -516,6 +516,8 @@ lithium service uninstall
 
 ## Pairing machines
 
+Connect only your own machines. Members can open each other's conversations, files, and terminals, and run agents with the accounts signed in there. Letting someone else use your account can break its provider's terms.
+
 Manage machines in **Settings > Machines** or with `lithium pair`:
 
 ```
