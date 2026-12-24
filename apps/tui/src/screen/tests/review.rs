@@ -98,30 +98,6 @@ fn leaving_for_the_list_ends_review_whichever_way_the_user_returns() {
     }
 }
 
-#[test]
-fn while_another_thread_asks_the_thread_shown_says_so_above_its_message_box() {
-    let alone = vec![summary(1, PROJECT, "Earlier question", ThreadState::Asking)];
-    let (app, _) = listing(80, 24, alone);
-    let own = settled(&app);
-    app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Asking))).unwrap();
-    let one = settled(&app);
-    app.proxy().send(listed(summary(3, "/srv/site", "Deploy the site", ThreadState::Asking))).unwrap();
-    let two = settled(&app);
-    app.resize(30, 24);
-    let narrow = settled(&app);
-    app.resize(80, 24);
-    for id in [2, 3] {
-        app.proxy().send(listed(summary(id, PROJECT, "Answered", ThreadState::Working))).unwrap();
-    }
-    let none = settled(&app);
-
-    assert_eq!(above_box(&own), "", "{own}");
-    assert_eq!(above_box(&one), "another thread is asking · alt+l", "{one}");
-    assert_eq!(above_box(&two), "2 other threads are asking · alt+l", "{two}");
-    assert_eq!(above_box(&narrow), "2 others are asking", "{narrow}");
-    assert_eq!(above_box(&none), "", "{none}");
-}
-
 const LONG: &str = "Run cargo test --workspace --all-targets in /home/someone/project and write down the results";
 
 fn asked_long(height: u16, notice: bool) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {

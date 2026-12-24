@@ -45,12 +45,19 @@ impl PointerAction {
 
 #[derive(Clone, Default)]
 pub struct Clicks {
+    pub selecting: crate::selecting::Selecting,
     said: Rc<RefCell<Option<(MouseEvent, Click)>>>,
     turned: Rc<Cell<Option<MouseEvent>>>,
     rows: Rc<Cell<u64>>,
 }
 
 impl Clicks {
+    pub fn new(app: &App) -> Self {
+        let clicks = Self::default();
+        clicks.selecting.listen(app);
+        clicks
+    }
+
     pub fn on(&self, widget: &impl Widget, click: Click) {
         widget.mouse_pointer(MousePointer::POINTER);
         self.within(widget, move |_, _, _| Some(click.clone()));

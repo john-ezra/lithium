@@ -77,6 +77,10 @@ pub fn activity(
     match ThreadStanding::of(thread) {
         ThreadStanding::Running | ThreadStanding::TerminalOpen | ThreadStanding::TerminalBlocked => {}
         ThreadStanding::In(ThreadState::Idle) if child.is_some() || terminal.is_some() => {}
+        // As T3 Code's status line says of a settled thread: a side chat has no row on the Settled shelf to show it.
+        ThreadStanding::In(ThreadState::Idle) if thread.side_chat_of().is_some() && thread.place.settled.is_some() => {
+            parts.push("settled".to_owned());
+        }
         ThreadStanding::In(ThreadState::Waiting) => {
             if thread.running_turn.is_some() || thread.awaits_a_command() || child.is_none() {
                 parts.push(thread.wait_reason().unwrap_or_else(|| "waiting".to_owned()));

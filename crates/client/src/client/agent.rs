@@ -27,6 +27,10 @@ impl Client {
         self.ask(move |daemons| daemons.refresh_providers(machine))
     }
 
+    pub fn provider_sign_in(&self, machine: Machine, agent: String) -> Ticket {
+        self.ask(move |daemons| daemons.provider_sign_in(machine, agent))
+    }
+
     pub fn toggle_favorite(&self, machine: Machine, agent: String, id: String) {
         self.change(move |daemons| daemons.toggle_favorite(machine, &agent, &id));
     }

@@ -2,11 +2,11 @@
 //! whether it writes text for the user.
 
 use crate::accounts::{LaunchSetup, Provider, ProviderParts, StandardSpeed};
-use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister};
+use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister, SignInCheck};
 use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
-use lithium_protocol::{Account, CommandList, ModelList};
+use lithium_protocol::{Account, CommandList, ModelList, SignIn};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -42,6 +42,7 @@ struct RegisteredAgent {
     commander: Option<Commander>,
     /// Only the accounts whose provider can be asked outside any turn.
     asker: Option<Asker>,
+    sign_in: Option<SignInCheck>,
     /// For an agent whose provider says when its commands change, the folders they changed in.
     changing: Option<broadcast::Receiver<PathBuf>>,
     /// Its provider learns the models it offers as it goes, so its list is not held.
@@ -137,7 +138,7 @@ impl Agents {
 
     pub(crate) fn add(&self, id: &str, kind: &str, launching: LaunchSetup) {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
-        let ProviderParts { constructor, lister, commander, asker, changed, live, writer } =
+        let ProviderParts { constructor, lister, commander, asker, sign_in, changed, live, writer } =
             (provider.agent)(launching.clone());
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.first.get_or_insert_with(|| id.to_owned());
@@ -148,6 +149,7 @@ impl Agents {
                 lister: Some(lister),
                 commander: Some(commander),
                 asker,
+                sign_in,
                 changing: changed,
                 live,
                 launching: Some(launching),
@@ -200,6 +202,16 @@ impl Agents {
             .enabled()
             .filter_map(|(name, entry)| entry.asker.clone().map(|asker| (name.clone(), asker)))
             .collect()
+    }
+
+    pub(crate) async fn sign_in(&self, name: &str) -> SignIn {
+        let check = self
+            .read()
+            .active(name)
+            .and_then(|entry| Some((entry.sign_in.clone()?, entry.launching.as_ref()?.generation())));
+        let Some((check, since)) = check else { return SignIn::Unavailable };
+        let account = check().await;
+        if since.current() { account } else { SignIn::Unavailable }
     }
 
     pub(crate) fn chooses(&self, name: &str) -> bool {

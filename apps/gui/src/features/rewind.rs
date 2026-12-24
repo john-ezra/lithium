@@ -1,4 +1,4 @@
-//! Edit from here, Alt+E: a message of the page's thread to go back to before, its words returning to the box, with
+//! Edit from here, Alt+E: a message of the chat the user is in to go back to before, its words returning to the box, with
 //! the edits since undone too where the user says so. Which messages, what is asked and what the box then holds are
 //! the client library's, in [`lithium_client::rewind`], as the terminal interface's are; this lists the messages and
 //! asks the shell to confirm.
@@ -21,7 +21,7 @@ pub struct Rewind {
     focus: FocusHandle,
     scroll: ScrollHandle,
     follow: bool,
-    /// The thread whose messages it lists, as the page showed it when put up, and whether it has a worktree of its own.
+    /// The thread whose messages it lists, as its chat showed it when put up, and whether its edits can be undone too.
     thread: Option<(ThreadAt, bool)>,
     messages: Vec<(ItemId, String)>,
     cursor: usize,
@@ -34,9 +34,9 @@ pub struct Rewind {
 impl Rewind {
     /// The cursor's message is asked about, as Enter or a click on it asks.
     fn review(&mut self, cx: &mut Context<Self>) {
-        let (Some((_, worktree)), Some((message, _))) = (self.thread, self.messages.get(self.cursor)) else { return };
+        let (Some((_, reverts)), Some((message, _))) = (self.thread, self.messages.get(self.cursor)) else { return };
         self.asking = Some(*message);
-        cx.emit(Ask::Confirm(Confirmation::new(TITLE, SAID, rewind::choices(worktree))));
+        cx.emit(Ask::Confirm(Confirmation::new(TITLE, SAID, rewind::choices(reverts))));
     }
 
     fn clicked(&mut self, at: usize, cx: &mut Context<Self>) {
@@ -78,7 +78,7 @@ impl View for Rewind {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Rewind)];
 
     fn available(&self, _command: Command, cx: &App) -> bool {
-        let Some(at) = Showing::global(cx).page().thread() else { return false };
+        let Some(at) = Showing::global(cx).chat(cx).thread() else { return false };
         let daemons = Daemons::global(cx);
         let Some(of) = daemons.snapshot().thread(at) else { return false };
         let reachable = daemons.link() == Link::Linked && of.follows();
@@ -89,11 +89,11 @@ impl View for Rewind {
         cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rewind)));
     }
 
-    /// The page's thread's messages, the cursor on the last.
+    /// The chat's messages, the cursor on the last.
     fn opened(&mut self, _opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
-        let at = Showing::global(cx).page().thread();
+        let at = Showing::global(cx).chat(cx).thread();
         let thread = at.and_then(|at| Daemons::global(cx).snapshot().thread(at)).map(|of| of.thread());
-        self.thread = at.zip(thread.as_ref().map(|thread| thread.worktree));
+        self.thread = at.zip(thread.as_ref().map(|thread| rewind::reverts(thread)));
         self.messages = thread.as_ref().map(|thread| rewind::messages(thread)).unwrap_or_default();
         (self.cursor, self.asking, self.follow) = (self.messages.len().saturating_sub(1), None, true);
         self.focus.focus(window, cx);

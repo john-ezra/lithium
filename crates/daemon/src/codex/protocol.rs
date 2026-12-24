@@ -642,10 +642,10 @@ pub struct AccountResponse {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Account {
     ApiKey,
-    /// The schema always gives an email, null or not, and a plan; Lithium reads neither, but for their being there.
+    /// Both fields are required, even where the email is null.
     Chatgpt {
-        #[serde(rename = "email", deserialize_with = "nullable")]
-        _email: Option<String>,
+        #[serde(deserialize_with = "nullable")]
+        email: Option<String>,
         #[serde(rename = "planType")]
         _plan_type: String,
     },
@@ -2170,7 +2170,7 @@ mod tests {
             value(GoalClearResponse { cleared: true }),
             typed::<GoalClearResponse>,
         ));
-        let chatgpt = Account::Chatgpt { _email: Some("user@example.com".to_owned()), _plan_type: "plus".to_owned() };
+        let chatgpt = Account::Chatgpt { email: Some("user@example.com".to_owned()), _plan_type: "plus".to_owned() };
         for account in [Account::ApiKey, chatgpt, Account::AmazonBedrock, Account::Gcp] {
             let answer = AccountResponse { account: Some(account), requires_openai_auth: true };
             read.push(("v2/GetAccountResponse", value(answer), typed::<AccountResponse>));

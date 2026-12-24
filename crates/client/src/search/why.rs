@@ -54,6 +54,7 @@ pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str
         return Some(own);
     }
     Some(match command {
+        Command::FormGroup | Command::JoinGroup if standing.reachable => "This machine already belongs to a group",
         Command::Back | Command::Forward => "No further history",
         Command::PreviousThread | Command::NextThread => "No other thread to open",
         Command::PreviousProject | Command::NextProject => "No other project to open",
@@ -84,5 +85,7 @@ pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str
 /// Whether search names the page's thread as what the command acts on, where nothing nearer to it is its target: a
 /// command that works anywhere acts on no thread, and the usage and pairing dialogs on none either.
 pub fn acts_on_page(command: Command) -> bool {
-    entry_of(command).place != CommandPlace::Anywhere && !matches!(command, Command::Usage | Command::Pair)
+    entry_of(command).place != CommandPlace::Anywhere
+        && command != Command::Usage
+        && entry_of(command).owner != Owner::Dialog(crate::keys::DialogKind::Machines)
 }

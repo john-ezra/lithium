@@ -32,8 +32,7 @@ pub(super) fn section<A>(section: Section) -> Entry<A> {
 
 /// The settings of a section's page, each marked by the first of its rows, which stays as its value changes.
 pub(super) fn settings<A: Copy>(section: Section, page: &[Line<A>]) -> Vec<Entry<A>> {
-    let under_one_heading = |_: &Line<A>, next: &Line<A>| !matches!(next, Line::Heading(_) | Line::Setting(_));
-    page.chunk_by(under_one_heading).flat_map(|block| of_block(section, block)).collect()
+    Line::blocks(page).flat_map(|block| of_block(section, block)).collect()
 }
 
 fn of_block<A: Copy>(section: Section, block: &[Line<A>]) -> Vec<Entry<A>> {
@@ -52,7 +51,7 @@ fn of_block<A: Copy>(section: Section, block: &[Line<A>]) -> Vec<Entry<A>> {
     };
     match block.first() {
         // The rows are its values, so they find it, and it opens at the one chosen.
-        Some(Line::Setting(name)) => {
+        Some(Line::Setting { name, source }) => {
             let first = rows().next().map(|(act, ..)| act);
             let chosen = rows().find(|(.., chosen)| *chosen).map(|(act, ..)| act);
             let explained = block.iter().filter_map(|line| match line {
@@ -60,7 +59,7 @@ fn of_block<A: Copy>(section: Section, block: &[Line<A>]) -> Vec<Entry<A>> {
                 _ => None,
             });
             let values = rows().flat_map(|(_, name, said, _)| [name.clone(), said.clone()]);
-            let words: Vec<String> = explained.chain(values).collect();
+            let words = source.iter().cloned().chain(explained).chain(values).collect();
             let found =
                 first.map(|first| entry(first, chosen.unwrap_or(first), name, section.name().to_owned(), words));
             found.into_iter().collect()

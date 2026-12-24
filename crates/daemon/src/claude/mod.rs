@@ -14,7 +14,7 @@ use crate::accounts::{LaunchSetup, ProviderGeneration, StandardSpeed, required_p
 use crate::agent::item::{self, Key};
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, RewindFuture,
-    Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
+    SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, email,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -25,7 +25,7 @@ use crate::subagents::Subagents;
 use crate::tools::{Bridge, Server};
 use lithium_protocol::{
     AcceptedAnswers, Answer, CommandList, ContextUsage, Goal, GoalStatus, ItemId, ItemKind, ModelList, RuntimeMode,
-    Selection, ThreadId,
+    Selection, SignIn, ThreadId,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -240,12 +240,25 @@ impl Claude {
         Arc::new(move || {
             let claude = claude.clone();
             Box::pin(async move {
-                match claude.inspect(None, false).await {
+                match claude.inspect(None, Purpose::Catalog).await {
                     Ok((_, mut init)) => options::models(init.get_mut("models").map(Value::take).unwrap_or_default())
                         .unwrap_or_else(|| ModelList::Unavailable {
                             reason: "Claude did not say which models it offers.".to_owned(),
                         }),
                     Err(reason) => ModelList::Unavailable { reason },
+                }
+            })
+        })
+    }
+
+    pub fn sign_in(&self) -> SignInCheck {
+        let claude = self.clone();
+        Arc::new(move || {
+            let claude = claude.clone();
+            Box::pin(async move {
+                match claude.inspect(None, Purpose::Account).await {
+                    Ok((_, init)) => sign_in(&init["account"]),
+                    Err(_) => SignIn::Unavailable,
                 }
             })
         })
@@ -257,7 +270,7 @@ impl Claude {
         Arc::new(move || {
             let claude = claude.clone();
             Box::pin(async move {
-                let (mut kept, _) = claude.inspect(None, true).await.ok()?;
+                let (mut kept, _) = claude.inspect(None, Purpose::Account).await.ok()?;
                 match kept.call(usage::request()).await? {
                     CallAnswer::With(answer) => Some(usage::limits(answer)).filter(|windows| !windows.is_empty()),
                     CallAnswer::Refused => None,
@@ -271,7 +284,7 @@ impl Claude {
         Arc::new(move |folder: &Path| {
             let (claude, folder) = (claude.clone(), folder.to_owned());
             Box::pin(async move {
-                match claude.inspect(Some(folder), false).await {
+                match claude.inspect(Some(folder), Purpose::Catalog).await {
                     Ok((mut kept, mut init)) => {
                         commands::listed(init.get_mut("commands").map(Value::take), kept.skills().await)
                     }
@@ -281,10 +294,9 @@ impl Claude {
         })
     }
 
-    async fn inspect(&self, folder: Option<PathBuf>, limits: bool) -> Result<(Session, Value), String> {
+    async fn inspect(&self, folder: Option<PathBuf>, purpose: Purpose<'_>) -> Result<(Session, Value), String> {
         let folder = folder.map_or_else(std::env::current_dir, Ok).map_err(|error| error.to_string())?;
         let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-        let purpose = if limits { Purpose::Limits } else { Purpose::Catalog };
         self.agent(&folder, Conversation::New).start(on, purpose).await.map_err(|err| err.0)
     }
 
@@ -359,7 +371,30 @@ pub struct ClaudeAgent {
 enum Purpose<'a> {
     Conversation(&'a mut Turn),
     Catalog,
-    Limits,
+    Account,
+}
+
+fn sign_in(account: &Value) -> SignIn {
+    let field = |name: &str| account[name].as_str().map(str::trim).filter(|v| !v.is_empty());
+    match field("apiProvider") {
+        Some("bedrock") => return SignIn::AmazonBedrock,
+        Some("vertex") => return SignIn::GoogleCloud,
+        Some("firstParty") | None => {}
+        Some(_) => return SignIn::CloudProvider,
+    }
+    // Claude can report tokenSource "none" while using an API key.
+    if field("apiKeySource").is_some_and(|source| source != "none") {
+        return SignIn::ApiKey;
+    }
+    if let Some(address) = field("email").and_then(email) {
+        return address;
+    }
+    match field("tokenSource") {
+        _ if field("subscriptionType").is_some() => SignIn::SignedIn,
+        Some("none") => SignIn::SignedOut,
+        Some(_) => SignIn::SignedIn,
+        None => SignIn::Unavailable,
+    }
 }
 
 struct TurnHandles {
@@ -825,16 +860,20 @@ impl ClaudeAgent {
         let _settings = launch::configure(&mut command, self, &on, &arguments, &purpose).map_err(TurnFailed)?;
         let mut turn = match purpose {
             Purpose::Conversation(turn) => Some(turn),
-            Purpose::Catalog | Purpose::Limits => None,
+            Purpose::Catalog | Purpose::Account => None,
         };
         let thread = turn.as_ref().map(|turn| turn.thread());
         let would_not_start = |error: io::Error| TurnFailed(format!("Claude Code would not start: {error}"));
         let bridge = thread.zip(self.claude.bridge.as_ref());
-        let tools = if bridge.is_some() { Tools::Deferred } else { Tools::Absent };
-        let mut guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools }.text();
-        if let Some(text) = launch::appended(&arguments, &self.folder).map_err(TurnFailed)? {
-            guidance.push_str("\n\n");
-            guidance.push_str(&text);
+        let mut initialize = json!({"subtype":"initialize"});
+        if turn.is_some() {
+            let tools = if bridge.is_some() { Tools::Deferred } else { Tools::Absent };
+            let mut guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools }.text();
+            if let Some(text) = launch::appended(&arguments, &self.folder).map_err(TurnFailed)? {
+                guidance.push_str("\n\n");
+                guidance.push_str(&text);
+            }
+            initialize["appendSystemPrompt"] = Value::String(guidance);
         }
         if bridge.is_some() {
             let reading: Vec<String> = crate::tools::reading().map(|tool| format!("mcp__lithium__{tool}")).collect();
@@ -859,8 +898,7 @@ impl ClaudeAgent {
                 turn.starting(Some(LAUNCHING));
             }
             let within = if thread.is_some() { self.claude.starts_within } else { ANSWER_WITHIN };
-            let initialize = json!({"subtype":"initialize", "appendSystemPrompt":guidance});
-            let result = timeout(within, kept.exchange("initialize", initialize)).await;
+            let result = timeout(within, kept.exchange("initialize", initialize.clone())).await;
             let init = match result {
                 Ok(Ok(CallAnswer::With(init))) => init,
                 // Automatic lookups can become tool results on another machine. Keep Claude's diagnostics local.

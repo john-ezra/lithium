@@ -47,6 +47,10 @@ pub struct Chooser {
 }
 
 impl Chooser {
+    pub fn in_project(&self) -> bool {
+        self.choosing.defaults().is_some()
+    }
+
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, models: Catalog) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
@@ -71,17 +75,8 @@ impl Chooser {
         }
     }
 
-    /// `on` is the machine whose models it lists, and `defaults` the project whose defaults it chooses.
-    pub fn show(
-        &mut self,
-        app: &App,
-        on: Machine,
-        defaults: Option<ProjectAt>,
-        choosing: Subject,
-        offered: Option<&DaemonOffer>,
-    ) {
-        self.choosing.show(&self.models, on, defaults, choosing, offered);
-        self.shown(app);
+    pub fn prepare_defaults(&mut self, project: ProjectAt, choosing: Subject, offered: Option<&DaemonOffer>) {
+        self.choosing.show(&self.models, project.machine, Some(project), choosing, offered);
     }
 
     fn shown(&mut self, app: &App) {
@@ -271,7 +266,14 @@ impl Dialog for Chooser {
         true
     }
 
+    fn shown(&mut self, app: &App, _: &mut dyn DialogSurroundings) {
+        if self.in_project() {
+            self.shown(app);
+        }
+    }
+
     fn hidden(&mut self, _: &App, _: &mut dyn DialogSurroundings) {
+        self.choosing = chooser::Chooser::default();
         self.saving = None;
         self.save_error = None;
     }

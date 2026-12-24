@@ -52,7 +52,7 @@ mod terminal;
 pub mod tools;
 mod usage;
 
-pub use account::{Account, AccountChange};
+pub use account::{Account, AccountChange, SignIn};
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
 pub use attachment::{Attachment, ContentHash, Upload};
 pub use browse::{Folder, FolderListing};
@@ -114,6 +114,8 @@ pub fn package_info(name: &str) -> String {
 /// Raise on any change a peer of the previous version would misread.
 pub const PROTOCOL_VERSION: u32 = 119;
 
+pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
+
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -124,7 +126,7 @@ pub struct Hello {
 
 impl Hello {
     pub fn current() -> Self {
-        Self { protocol: PROTOCOL_VERSION, capabilities: Vec::new() }
+        Self { protocol: PROTOCOL_VERSION, capabilities: vec![PROVIDER_SIGN_IN.into()] }
     }
 
     pub fn is_compatible(&self) -> bool {
@@ -259,6 +261,7 @@ requests! {
         SendNow => (),
         Worktree => Option<RemovableWorktree>,
         Look => (),
+        ProviderSignIn => SignIn,
         Models => ModelList,
         Commands => CommandList,
         Files => FileMatches,

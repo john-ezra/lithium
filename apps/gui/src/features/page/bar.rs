@@ -6,7 +6,6 @@ use crate::daemons::Daemons;
 use crate::listing::Listed;
 use crate::look::{self, LINE, Look, UNIT};
 use crate::measure::Shaped;
-use crate::shown::Showing;
 use gpui::{App, Div, FontWeight, ParentElement, Pixels, Styled, Window, div};
 use lithium_client::daemons::Page;
 use lithium_client::machine::{ProjectAt, ThreadAt};
@@ -33,13 +32,13 @@ struct Said {
 }
 
 /// Of the page's thread, or its new thread, as the terminal interface's bar says them.
-fn said(cx: &App) -> Said {
+fn said(page: Page, cx: &App) -> Said {
     let listed = Listed::of(cx);
     let (snapshot, list) = (listed.snapshot(), listed.list());
-    let machine = Showing::global(cx).machine();
+    let machine = page.machine();
     let offer = snapshot.offer(machine);
     let named = |agent: &str| offer.as_ref().map_or_else(|| agent.to_owned(), |offer| offer.name_of(agent));
-    match Showing::global(cx).page() {
+    match page {
         Page::Thread(at) => {
             // Not yet held, as while the app catches up: the list still names it.
             let Some(of) = snapshot.thread(at) else {
@@ -81,12 +80,12 @@ fn said(cx: &App) -> Said {
     }
 }
 
-/// The bar, `wide` across: the title in the foreground's color and at the heading's weight, the rest muted, and how
-/// the thread stands in its tone.
-pub fn bar(wide: Pixels, window: &Window, cx: &App) -> Div {
+/// The bar of `page`, the window's or a side chat's, `wide` across: the title in the foreground's color and at the
+/// heading's weight, the rest muted, and how the thread stands in its tone.
+pub fn bar(page: Page, wide: Pixels, window: &Window, cx: &App) -> Div {
     let daemons = Daemons::global(cx);
-    let machine = Showing::global(cx).machine();
-    let Said { title, project, branch, agent, state, commands, standing, catching_up } = said(cx);
+    let machine = page.machine();
+    let Said { title, project, branch, agent, state, commands, standing, catching_up } = said(page, cx);
     let down = daemons.down_word(machine, cx).map(|(word, _)| word);
     let down = down.or_else(|| daemons.client().is_none().then_some(LINKING));
     let snapshot = daemons.snapshot();

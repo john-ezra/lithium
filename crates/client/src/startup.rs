@@ -5,8 +5,9 @@ use crate::client::StartFailed;
 use crate::link::{Disconnected, Link, Outage};
 use crate::local::{Home, home, local_socket_path, started_as};
 use lithium_protocol::{ON_OPEN, lock_userdata};
+use lithium_update::command_name;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -43,14 +44,17 @@ pub fn connect(runtime: &Runtime, socket: &Path, on: Option<&str>) -> Result<Lin
                 if let Ok(Some(status)) = daemon.try_wait()
                     && !status.success()
                 {
-                    break Err(failed("Could not start Lithium. Run lithiumd in a terminal for details".into()));
+                    let why =
+                        format!("Could not start Lithium. Run '{} serve' in a terminal for details", command_name());
+                    break Err(failed(why));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err((_, true)) => {
-                break Err(failed(
-                    "The daemon did not answer. Check the service log or run lithiumd in a terminal".into(),
-                ));
+                break Err(failed(format!(
+                    "The daemon did not answer. Check the service log or run '{} serve' in a terminal",
+                    command_name()
+                )));
             }
             result => break result.map_err(refused),
         }
@@ -60,8 +64,13 @@ pub fn connect(runtime: &Runtime, socket: &Path, on: Option<&str>) -> Result<Lin
     result
 }
 
+/// The daemon this app starts and restarts, by a path that goes on leading to the one in use after an update.
+pub fn daemon() -> io::Result<PathBuf> {
+    Ok(lithium_update::daemon_for(&started_as()?))
+}
+
 fn launch() -> io::Result<Child> {
-    let daemon = started_as()?.with_file_name(format!("lithiumd{}", std::env::consts::EXE_SUFFIX));
+    let daemon = daemon()?;
     let mut command = Command::new(&daemon);
     command.arg(ON_OPEN).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // Launch in the user's home as the service does. Keep relative overrides pointing at the same files.

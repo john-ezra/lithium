@@ -10,21 +10,22 @@ use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
 use std::time::Duration;
 
+fn package_name(package: &PackageVersion) -> &str {
+    match package.name.as_str() {
+        "lithiumd" => "Daemon",
+        "lithium" => "TUI",
+        "lithium-gui" => "Desktop",
+        name => name,
+    }
+}
+
+fn package_version(package: &PackageVersion) -> String {
+    format!("{} {}", package_name(package), package.version)
+}
+
 /// All the packages in a selection, including any required companions.
 pub fn package_versions(packages: &[PackageVersion]) -> String {
-    packages
-        .iter()
-        .map(|p| {
-            let name = match p.name.as_str() {
-                "lithiumd" => "Daemon",
-                "lithium" => "TUI",
-                "lithium-gui" => "Desktop",
-                name => name,
-            };
-            format!("{name} {}", p.version)
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+    packages.iter().map(package_version).collect::<Vec<_>>().join(", ")
 }
 
 fn summary(offer: &UpdateOffer) -> String {
@@ -70,15 +71,46 @@ pub fn availability(member: &Member) -> Result<Availability, &'static str> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Manage {
+    /// The page opens. No row offers it.
+    Enter,
     Refresh,
     Machine(usize),
-    All(Channel),
+    GroupChannel,
+    Choose(Option<usize>, Channel),
+    Retry(usize),
     Check(Option<usize>),
     Install(Option<usize>),
     Reopen,
 }
 
+impl Manage {
+    pub fn turns_page(self) -> bool {
+        matches!(self, Self::Machine(_) | Self::GroupChannel)
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Enter | Self::Machine(_) | Self::GroupChannel => "open",
+            Self::Refresh => "refresh",
+            Self::Choose(..) => "choose",
+            Self::Retry(_) => "retry",
+            Self::Check(_) => "check",
+            Self::Install(_) => "review",
+            Self::Reopen => "reopen",
+        }
+    }
+}
+
+#[derive(Default)]
+enum Page {
+    #[default]
+    Overview,
+    Machine(Option<String>),
+    GroupChannel,
+}
+
 pub struct Updates<T> {
+    page: Page,
     listing: Option<T>,
     group_check: bool,
     startup: Startup,
@@ -104,14 +136,17 @@ enum CheckAfter {
 }
 
 enum Outcome {
-    Said(String),
+    /// Nothing newer is left to install.
+    Current(String),
+    /// It could not be asked, or could not answer.
+    Failed(String),
     NotUpdated(String),
 }
 
 impl Outcome {
     fn said(&self) -> &str {
         match self {
-            Self::Said(said) | Self::NotUpdated(said) => said,
+            Self::Current(said) | Self::Failed(said) | Self::NotUpdated(said) => said,
         }
     }
 }
@@ -119,8 +154,12 @@ impl Outcome {
 struct Row<T> {
     machine: Option<String>,
     pending: Option<(T, ReleaseAction)>,
+    /// Asks whether what the row shows is still so. The row goes on showing it until the answer.
+    rereading: Option<T>,
     check_after: Option<CheckAfter>,
     selected: bool,
+    /// Why an update left it as it was, until it is updated or found to have nothing newer.
+    behind: Option<String>,
     result: Option<Outcome>,
     availability: Result<Availability, &'static str>,
     status: Option<ReleaseStatus>,
@@ -131,8 +170,10 @@ impl<T: Copy + Eq> Row<T> {
         let mut row = Row {
             machine: member.map(|m| m.name.clone()),
             pending: None,
+            rereading: None,
             check_after: None,
             selected: false,
+            behind: None,
             result: None,
             availability: member.map_or(Ok(Availability::Online), |member| reached(member, &cx.apart())),
             status: None,
@@ -155,10 +196,9 @@ impl<T: Copy + Eq> Row<T> {
             return;
         }
         if !self.can_ask() || (now == Ok(Availability::Unknown) && self.ready()) {
-            if let Some((ticket, _)) = self.pending.take() {
-                cx.stop_hearing(ticket);
-            }
+            self.stop_asking(cx);
             self.status = None;
+            self.result.take_if(|result| matches!(result, Outcome::Current(_)));
             self.selected = false;
             self.check_after = None;
         }
@@ -171,8 +211,12 @@ impl<T: Copy + Eq> Row<T> {
         match self.pending {
             Some((_, ReleaseAction::Status | ReleaseAction::Choose(_))) => self.check_after = Some(CheckAfter::Status),
             None if self.status.is_some() => self.send(ReleaseAction::Check, cx),
-            None if self.availability == Ok(Availability::Offline) => {
-                self.check_after = Some(CheckAfter::ProtocolMismatch)
+            None => {
+                // The last check's answer is none to this one.
+                self.result.take_if(|result| matches!(result, Outcome::Current(_)));
+                if self.availability == Ok(Availability::Offline) {
+                    self.check_after = Some(CheckAfter::ProtocolMismatch);
+                }
             }
             _ => {}
         }
@@ -180,6 +224,43 @@ impl<T: Copy + Eq> Row<T> {
 
     fn ready(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.update.is_some())
+    }
+
+    fn name(&self) -> &str {
+        self.machine.as_deref().unwrap_or("This machine")
+    }
+
+    fn progress(&self, local_last: bool) -> Option<&'static str> {
+        match self.pending {
+            Some((_, ReleaseAction::Status)) if self.check_after == Some(CheckAfter::Status) => Some("Checking…"),
+            Some((_, ReleaseAction::Status)) => Some("Reading versions…"),
+            Some((_, ReleaseAction::Check)) => Some("Checking…"),
+            Some((_, ReleaseAction::Choose(Channel::Dev))) => Some("Switching to Dev…"),
+            Some((_, ReleaseAction::Choose(Channel::Stable))) => Some("Switching to Stable…"),
+            Some((_, ReleaseAction::Install { .. })) => Some("Installing…"),
+            None if local_last && self.machine.is_none() => Some("Waiting for remote machines…"),
+            None => None,
+        }
+    }
+
+    fn unavailable(&self) -> &str {
+        self.availability.err().or_else(|| self.result.as_ref().map(Outcome::said)).unwrap_or("Offline")
+    }
+
+    fn summary(&self, local_last: bool) -> String {
+        let progress = self.progress(local_last);
+        let Some(status) = &self.status else {
+            return progress.unwrap_or_else(|| self.unavailable()).into();
+        };
+        let state = match (&self.result, progress) {
+            (_, Some(doing)) => doing,
+            (Some(Outcome::Failed(_)), _) => "Request failed",
+            (Some(Outcome::NotUpdated(_)), _) => "Update failed",
+            _ if self.ready() => "Update available",
+            (Some(Outcome::Current(_)), _) => "Up to date",
+            _ => "Not checked",
+        };
+        format!("{:?} · {state} · Daemon {}", status.channel, status.running)
     }
 
     fn install(&mut self, cx: &mut dyn Releases<Ticket = T>) {
@@ -190,7 +271,55 @@ impl<T: Copy + Eq> Row<T> {
         }
     }
 
+    fn stop_asking(&mut self, cx: &mut dyn Releases<Ticket = T>) {
+        let pending = self.pending.take().map(|(ticket, _)| ticket);
+        for ticket in pending.into_iter().chain(self.rereading.take()) {
+            cx.stop_hearing(ticket);
+        }
+    }
+
+    /// The machine can have been updated from elsewhere since the row last heard from it. What a check found or an
+    /// update did stays for as long as the versions it was said of do.
+    fn reread(&mut self, cx: &mut dyn Releases<Ticket = T>) {
+        if !self.can_ask() || self.pending.is_some() || self.rereading.is_some() {
+            return;
+        }
+        if self.status.is_some() {
+            self.rereading = Some(cx.manage_release(self.machine.clone(), ReleaseAction::Status));
+        } else {
+            self.send(ReleaseAction::Status, cx);
+        }
+    }
+
+    fn reread_as(&mut self, now: Result<&ReleaseStatus, String>) {
+        self.rereading = None;
+        let shown = |status: &ReleaseStatus| (status.running.clone(), status.installed.clone(), status.channel);
+        match now {
+            Ok(now) if self.status.as_ref().map(shown) == Some(shown(now)) => return,
+            Ok(now) => (self.status, self.result, self.behind) = (Some(now.clone()), None, None),
+            Err(why) => (self.status, self.result) = (None, Some(Outcome::Failed(why))),
+        }
+        self.selected = false;
+    }
+
+    /// Why an update of every machine goes on without this one. `None` where nothing newer is left to install on it.
+    fn left_out(&self) -> Option<&'static str> {
+        if self.pending.is_some() || self.check_after == Some(CheckAfter::Status) {
+            return Some("still checking");
+        }
+        match (&self.result, &self.status) {
+            (Some(Outcome::Current(_)), _) => None,
+            _ if self.availability.is_err() => Some("not managed from here"),
+            (_, None) if self.availability == Ok(Availability::Offline) => Some("offline"),
+            (Some(Outcome::Failed(_)), _) => Some("check failed"),
+            (Some(Outcome::NotUpdated(_)), _) => Some("update failed"),
+            (None, Some(status)) if status.update.is_some() => Some("update just found"),
+            (None, _) => Some("not checked"),
+        }
+    }
+
     fn send(&mut self, action: ReleaseAction, cx: &mut dyn Releases<Ticket = T>) {
+        self.stop_asking(cx);
         let ticket = cx.manage_release(self.machine.clone(), action.clone());
         if let Some(status) = &mut self.status {
             status.update = None;
@@ -207,6 +336,7 @@ fn reached(member: &Member, apart: &[String]) -> Result<Availability, &'static s
 impl<T> Default for Updates<T> {
     fn default() -> Self {
         Self {
+            page: Page::Overview,
             listing: None,
             group_check: false,
             startup: Startup::default(),
@@ -252,6 +382,7 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     pub fn review(&mut self) -> Option<Manage> {
+        self.page = Page::Overview;
         let reviewing = self.unseen() > 0;
         if self.startup == Startup::Checking {
             // Include machines paired since startup when the user first opens Updates.
@@ -260,8 +391,41 @@ impl<T: Copy + Eq> Updates<T> {
         reviewing.then_some(Manage::Install((self.rows.len() == 1).then_some(0)))
     }
 
-    pub fn refresh_on_entry(&self) -> bool {
-        !self.busy() && !self.rows.iter().any(|row| row.result.is_some() || row.ready())
+    pub fn detail_title(&self) -> Option<String> {
+        match &self.page {
+            Page::Overview => None,
+            Page::Machine(machine) => Some(machine.as_deref().unwrap_or("This machine").to_owned()),
+            Page::GroupChannel => Some("Group channel".into()),
+        }
+    }
+
+    /// The row the user came from, even if the group changed with its details open.
+    pub fn back(&mut self) -> Option<Manage> {
+        match std::mem::take(&mut self.page) {
+            Page::Overview => None,
+            Page::Machine(machine) => Some(
+                self.rows.iter().position(|row| row.machine == machine).map_or(Manage::Check(None), Manage::Machine),
+            ),
+            Page::GroupChannel => Some(Manage::GroupChannel),
+        }
+    }
+
+    // The rows outlive the page.
+    fn enter(&mut self, cx: &mut dyn Releases<Ticket = T>) {
+        if self.rows.is_empty() || (self.error.is_some() && !self.busy()) {
+            return self.refresh(cx);
+        }
+        if !self.installing()
+            && let Some(members) = cx.members()
+        {
+            self.rows.retain(|row| {
+                row.machine.as_ref().is_none_or(|name| members.iter().any(|member| &member.name == name))
+            });
+        }
+        self.follow_group(cx, true);
+        for row in &mut self.rows {
+            row.reread(cx);
+        }
     }
 
     pub fn look(&mut self, cx: &mut dyn Releases<Ticket = T>) {
@@ -284,17 +448,18 @@ impl<T: Copy + Eq> Updates<T> {
         self.group_check = false;
         self.listed = (cx.group_told(), cx.apart());
         self.error = None;
+        for row in &mut self.rows {
+            row.stop_asking(cx);
+        }
         self.rows = vec![Row::ask(None, cx)];
         self.listing = Some(cx.list_machines());
     }
 
-    /// What became of each other machine whose update failed, for the interface that takes this one's place to say.
+    /// The other machines an update left as they were, whether it failed there or went on without them, for the
+    /// interface that takes this one's place to say.
     pub fn not_updated(&self) -> Vec<String> {
-        let failed = self.rows.iter().filter_map(|row| match (&row.machine, &row.result) {
-            (Some(machine), Some(Outcome::NotUpdated(why))) => Some(format!("{machine} was not updated: {why}")),
-            _ => None,
-        });
-        failed.collect()
+        let behind = self.rows.iter().filter_map(|row| row.machine.as_ref().zip(row.behind.as_ref()));
+        behind.map(|(machine, why)| format!("{machine} was not updated: {why}")).collect()
     }
 
     pub fn follow_group(&mut self, cx: &mut dyn Releases<Ticket = T>, showing: bool) {
@@ -365,7 +530,7 @@ impl<T: Copy + Eq> Updates<T> {
             let Some(ReleaseStatus { channel, update: Some(update), .. }) =
                 row.status.as_ref().filter(|_| row.selected)
             else {
-                skipped.push(name);
+                skipped.extend(row.left_out().map(|why| format!("{name} ({why})")));
                 continue;
             };
             names.push(format!("{name} to {} ({channel:?})", summary(update)));
@@ -423,31 +588,45 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     pub fn run(&mut self, action: Manage, cx: &mut dyn Releases<Ticket = T>) {
-        if self.installing() {
+        if self.installing() && action != Manage::Enter && !action.turns_page() {
             return;
         }
-        // Reading versions on entry leaves a scheduled check alone. A manual action takes over.
-        if action != Manage::Refresh {
+        // Reading versions leaves a scheduled check alone. A manual action takes over.
+        if !matches!(action, Manage::Enter | Manage::Refresh) && !action.turns_page() {
             self.startup = Startup::Done;
         }
         match action {
             Manage::Machine(i) => {
-                let Some(row) = self.rows.get_mut(i) else { return };
-                if row.pending.is_none() {
-                    let action = match &row.status {
-                        Some(status) => ReleaseAction::Choose(match status.channel {
-                            Channel::Stable => Channel::Dev,
-                            Channel::Dev => Channel::Stable,
-                        }),
-                        None if row.availability.is_ok() => {
-                            row.check_after = self.group_check.then_some(CheckAfter::Status);
-                            ReleaseAction::Status
-                        }
-                        None => return,
-                    };
-                    row.send(action, cx);
+                if let Some(row) = self.rows.get(i) {
+                    self.page = Page::Machine(row.machine.clone());
                 }
             }
+            Manage::GroupChannel => self.page = Page::GroupChannel,
+            Manage::Retry(i) => {
+                if let Some(row) = self.rows.get_mut(i)
+                    && row.status.is_none()
+                    && row.availability.is_ok()
+                    && row.pending.is_none()
+                {
+                    row.check_after = self.group_check.then_some(CheckAfter::Status);
+                    row.send(ReleaseAction::Status, cx);
+                }
+            }
+            Manage::Choose(only, channel) => {
+                if only.is_none() && self.busy() {
+                    return;
+                }
+                for (i, row) in self.rows.iter_mut().enumerate() {
+                    if only.is_none_or(|index| index == i)
+                        && row.pending.is_none()
+                        // A different interface may have changed a member since the group was read.
+                        && row.status.as_ref().is_some_and(|status| only.is_none() || status.channel != channel)
+                    {
+                        row.send(ReleaseAction::Choose(channel), cx);
+                    }
+                }
+            }
+            Manage::Enter => self.enter(cx),
             Manage::Reopen => cx.reopen(),
             Manage::Check(Some(i)) => {
                 if let Some(row) = self.rows.get_mut(i) {
@@ -455,7 +634,12 @@ impl<T: Copy + Eq> Updates<T> {
                 }
             }
             Manage::Check(None) => self.check_group(cx),
-            Manage::Install(_) => {
+            Manage::Install(only) => {
+                if only.is_none() {
+                    for row in self.rows.iter_mut().filter(|row| !row.selected) {
+                        row.behind = row.left_out().map(str::to_owned);
+                    }
+                }
                 for row in self.rows.iter_mut().filter(|row| row.selected) {
                     if row.machine.is_none() {
                         self.local_last = true;
@@ -467,13 +651,6 @@ impl<T: Copy + Eq> Updates<T> {
             }
             _ if self.busy() => {}
             Manage::Refresh => self.refresh(cx),
-            Manage::All(channel) => {
-                for target in &mut self.rows {
-                    if target.status.is_some() {
-                        target.send(ReleaseAction::Choose(channel), cx);
-                    }
-                }
-            }
         }
     }
 
@@ -500,6 +677,13 @@ impl<T: Copy + Eq> Updates<T> {
             }
             return true;
         }
+        if let Some(row) = self.rows.iter_mut().find(|row| row.rereading == Some(ticket)) {
+            row.reread_as(match answer {
+                Some(Response::Machines(MachinesResponse::Release(status))) => Ok(status),
+                _ => Err(failure()),
+            });
+            return true;
+        }
         let Some(row) = self.rows.iter_mut().find(|row| row.pending.as_ref().is_some_and(|(t, _)| *t == ticket)) else {
             return false;
         };
@@ -513,22 +697,30 @@ impl<T: Copy + Eq> Updates<T> {
                         }
                         let updated =
                             if changes.is_empty() { status.running.clone() } else { package_versions(&changes) };
-                        Some(Outcome::Said(format!("Updated to {updated}")))
+                        Some(Outcome::Current(format!("Updated to {updated}")))
                     }
                     ReleaseAction::Check if status.update.is_none() => {
-                        Some(Outcome::Said("No newer compatible release".into()))
+                        Some(Outcome::Current("No newer compatible release".into()))
                     }
                     _ => None,
                 };
+                if row.result.is_some() {
+                    row.behind = None;
+                }
                 row.status = Some(status.clone());
             }
             _ => {
-                if matches!(action, ReleaseAction::Choose(_)) {
+                // A machine that refuses still has what it had, and its reason stays under its row. One that gave no
+                // answer may have saved the channel, so its settings are read again.
+                if matches!(action, ReleaseAction::Choose(_)) && !matches!(answer, Some(Response::Refused(_))) {
                     row.status = None;
                 }
                 row.result = Some(match action {
-                    ReleaseAction::Install { .. } => Outcome::NotUpdated(failure()),
-                    _ => Outcome::Said(failure()),
+                    ReleaseAction::Install { .. } => {
+                        row.behind = Some(failure());
+                        Outcome::NotUpdated(failure())
+                    }
+                    _ => Outcome::Failed(failure()),
                 });
             }
         }
@@ -539,48 +731,71 @@ impl<T: Copy + Eq> Updates<T> {
         true
     }
 
-    /// The page's rows. `startup` marks the row that switches checking the group on startup, which is
-    /// `startup_checks`.
+    /// The startup switch belongs to the interface, even when checking the whole group.
     pub fn lines<A: From<Manage>>(&self, fit: &dyn Fit, confirming_all: bool, startup: (A, bool)) -> Vec<Line<A>> {
+        match &self.page {
+            Page::Overview => self.overview(fit, confirming_all, startup),
+            Page::Machine(machine) => {
+                let Some(i) = self.rows.iter().position(|row| &row.machine == machine) else {
+                    return vec![Line::Said("No longer in this group".into())];
+                };
+                self.machine(i, fit)
+            }
+            Page::GroupChannel => self.group_channel(fit),
+        }
+    }
+
+    fn overview<A: From<Manage>>(&self, fit: &dyn Fit, confirming_all: bool, startup: (A, bool)) -> Vec<Line<A>> {
         let mut lines = Vec::new();
-        let (startup, startup_checks) = startup;
-        let choice = |action: Manage, name: &str, said: String| Line::Choice {
-            mark: Mark::Act(action.into()),
-            name: name.into(),
-            said,
-            chosen: false,
-        };
-        let busy = self.busy();
-        let installing = self.installing();
         let group = self.rows.len() > 1;
-        let scope = if self.rows.iter().any(|row| {
-            row.check_after == Some(CheckAfter::Status) || matches!(row.pending, Some((_, ReleaseAction::Check)))
-        }) {
-            "Checking…"
-        } else if group {
-            "Each machine’s own channel"
-        } else {
-            "On this machine"
-        };
-        if !installing {
-            lines.push(choice(Manage::Check(None), "Check for updates", scope.into()));
+        if group {
+            lines.push(Line::Heading("Group actions".into()));
         }
-        let ready = self.rows.iter().filter(|r| r.ready() && (!confirming_all || r.selected)).count();
-        if group && !installing && ready > 0 {
-            let state = if confirming_all { "selected" } else { "ready" };
-            lines.push(choice(
-                Manage::Install(None),
-                "Update all",
-                format!("{ready} of {} machines {state}", self.rows.len()),
-            ));
-        }
+        let installing = self.installing();
         if installing {
             lines.push(Line::Said("Updating… Keep Lithium open until the updates finish.".into()));
-        } else if !busy {
-            lines.push(choice(Manage::Refresh, "Refresh", "Read versions and channels".into()));
+        } else {
+            let checking = self.rows.iter().any(|row| {
+                row.check_after == Some(CheckAfter::Status) || matches!(row.pending, Some((_, ReleaseAction::Check)))
+            });
+            let scope = match (checking, group) {
+                (true, _) => "Checking…",
+                (false, true) => "Each machine’s own channel",
+                (false, false) => "On this machine",
+            };
+            lines.push(choice(Manage::Check(None), "Check for updates", scope));
+            let ready = self.rows.iter().filter(|r| r.ready() && (!confirming_all || r.selected)).count();
+            if ready > 0 {
+                if group {
+                    let state = if confirming_all { "selected" } else { "ready" };
+                    lines.push(choice(
+                        Manage::Install(None),
+                        "Update all",
+                        format!("{ready} of {} machines {state}", self.rows.len()),
+                    ));
+                } else {
+                    lines.push(choice(Manage::Install(Some(0)), "Update", "This machine"));
+                }
+            }
+            if !self.busy() {
+                lines.push(choice(Manage::Refresh, "Refresh", "Read versions and channels"));
+            }
+            if group {
+                lines.push(choice(Manage::GroupChannel, "Set group channel", "All reachable machines"));
+            }
+        }
+        if let Some(error) = &self.error {
+            lines.extend(fit.wrapped(error).into_iter().map(Line::Said));
+        }
+        lines.push(Line::Heading("Machines".into()));
+        for (i, row) in self.rows.iter().enumerate() {
+            let name = fit.cut_name(&fit.one_line(row.name()));
+            lines.push(choice(Manage::Machine(i), &name, fit.one_line(&row.summary(self.local_last))));
         }
         if !installing {
+            let (startup, startup_checks) = startup;
             let state = if startup_checks { "On" } else { "Off" };
+            lines.push(Line::Heading("On this machine".into()));
             lines.push(Line::Choice {
                 mark: Mark::Act(startup),
                 name: "Check group on startup".into(),
@@ -588,87 +803,103 @@ impl<T: Copy + Eq> Updates<T> {
                 chosen: false,
             });
         }
-        if let Some(error) = &self.error {
-            lines.push(Line::Said(fit.one_line(error)));
-        }
-        for (i, row) in self.rows.iter().enumerate() {
-            let name = fit.one_line(row.machine.as_deref().unwrap_or("This machine"));
-            match &row.status {
-                Some(status) => {
-                    let (current, next) = match status.channel {
-                        Channel::Stable => ("Stable", "Dev"),
-                        Channel::Dev => ("Dev", "Stable"),
-                    };
-                    let version = fit.one_line(&status.running);
-                    if status.installed.is_empty() {
-                        lines.push(Line::Heading(format!("{name} · {version}")));
-                    } else {
-                        lines.push(Line::Heading(name));
-                        let installed = fit.one_line(&package_versions(&status.installed));
-                        lines.extend(fit.wrapped(&installed).into_iter().map(Line::Said));
-                        if status.installed.iter().any(|p| p.name == "lithiumd" && p.version != status.running) {
-                            lines.push(Line::Said(format!("Daemon {version} still running. Restart pending.")));
-                        }
-                    }
-                    let said = match &row.pending {
-                        Some((_, ReleaseAction::Check)) => "Checking…".into(),
-                        Some((_, ReleaseAction::Install { .. })) => "Installing…".into(),
-                        Some(_) => "Saving…".into(),
-                        None if self.local_last && i == 0 => "Waiting for remote machines…".into(),
-                        None => format!("Switch to {next}"),
-                    };
-                    if installing {
-                        lines.push(Line::Said(if row.pending.is_some() || (self.local_last && i == 0) {
-                            said
-                        } else {
-                            current.into()
-                        }));
-                    } else {
-                        lines.push(choice(Manage::Machine(i), current, said));
-                    }
-                    if let Some(result) = &row.result {
-                        lines.extend(fit.wrapped(&fit.one_line(result.said())).into_iter().map(Line::Said));
-                    }
-                    if !installing && row.pending.is_none() {
-                        if let Some(update) = &status.update {
-                            lines.push(choice(Manage::Install(Some(i)), "Update", fit.one_line(&summary(update))));
-                        } else if group {
-                            lines.push(choice(Manage::Check(Some(i)), "Check", "Check this machine only".into()));
-                        }
-                        if row.machine.is_none() && reopen(status) {
-                            lines.push(choice(Manage::Reopen, "Reopen Lithium", "Use the installed interface".into()));
-                        }
-                    }
-                }
-                None => {
-                    lines.push(Line::Heading(name));
-                    if let Err(why) = row.availability {
-                        lines.push(Line::Said(why.into()));
-                    } else if row.check_after == Some(CheckAfter::Status) {
-                        lines.push(Line::Said("Checking in background…".into()));
-                    } else if row.pending.is_some() {
-                        lines.push(Line::Said("Reading settings…".into()));
-                    } else {
-                        let why = fit.one_line(row.result.as_ref().map_or("Offline", Outcome::said));
-                        if installing {
-                            lines.push(Line::Said(why));
-                        } else {
-                            lines.push(choice(Manage::Machine(i), "Retry", why));
-                        }
-                    }
-                }
-            }
-        }
-        if !busy && group {
-            lines.push(Line::Heading("Set channel on all reachable machines".into()));
-            for (channel, name, description) in [
-                (Channel::Stable, "Stable", "Tested releases"),
-                (Channel::Dev, "Dev", "Early builds that may have bugs"),
-            ] {
-                lines.push(choice(Manage::All(channel), name, description.into()));
-            }
-        }
-        lines.push(Line::Said("Changing channels installs nothing and restarts nothing.".into()));
         lines
     }
+
+    fn machine<A: From<Manage>>(&self, i: usize, fit: &dyn Fit) -> Vec<Line<A>> {
+        let row = &self.rows[i];
+        let mut lines = Vec::new();
+        let progress = row.progress(self.local_last);
+        let Some(status) = &row.status else {
+            let why = progress.unwrap_or_else(|| row.unavailable());
+            lines.extend(fit.wrapped(why).into_iter().map(Line::Said));
+            if progress.is_none() && row.availability.is_ok() && !self.installing() {
+                lines.push(choice(Manage::Retry(i), "Retry", "Connect directly"));
+            }
+            return lines;
+        };
+
+        lines.push(Line::Heading("Installed".into()));
+        if status.installed.is_empty() {
+            lines.push(Line::Status { name: "Daemon".into(), said: fit.one_line(&status.running) });
+        } else {
+            for package in &status.installed {
+                lines.push(Line::Status {
+                    name: fit.one_line(package_name(package)),
+                    said: fit.one_line(&package.version),
+                });
+            }
+            if status.installed.iter().any(|p| p.name == "lithiumd" && p.version != status.running) {
+                let running = fit.one_line(&status.running);
+                lines.push(Line::Said(format!("Daemon {running} still running. Restart pending.")));
+            }
+        }
+        lines.push(Line::Heading("Actions".into()));
+        if let Some(result) = &row.result {
+            lines.extend(fit.wrapped(result.said()).into_iter().map(Line::Said));
+        }
+        if let Some(progress) = progress {
+            lines.push(Line::Said(progress.into()));
+        }
+        if self.installing() || progress.is_some() {
+            lines.push(Line::Said(format!("Release channel · {:?}", status.channel)));
+            return lines;
+        }
+        if let Some(update) = &status.update {
+            lines.push(choice(Manage::Install(Some(i)), "Update", fit.one_line(&summary(update))));
+        } else {
+            lines.push(choice(
+                Manage::Check(Some(i)),
+                "Check for updates",
+                format!("{} only", fit.one_line(row.name())),
+            ));
+        }
+        if row.machine.is_none() && reopen(status) {
+            lines.push(choice(Manage::Reopen, "Reopen Lithium", "Use the installed interface"));
+        }
+        channels(&mut lines, Some(i), Some(status.channel));
+        lines
+    }
+
+    fn group_channel<A: From<Manage>>(&self, fit: &dyn Fit) -> Vec<Line<A>> {
+        let mut lines = vec![Line::Heading("All reachable machines".into())];
+        for row in &self.rows {
+            let state = match (row.progress(self.local_last), &row.status) {
+                (Some(progress), _) => progress.into(),
+                (_, Some(status)) => format!("{:?}", status.channel),
+                (_, None) => row.unavailable().to_owned(),
+            };
+            lines.push(Line::Status { name: fit.one_line(row.name()), said: fit.one_line(&state) });
+            if row.status.is_some()
+                && let Some(Outcome::Failed(why)) = &row.result
+            {
+                lines.extend(fit.wrapped(why).into_iter().map(Line::Said));
+            }
+        }
+        if !self.busy() {
+            let mut known = self.rows.iter().filter_map(|row| row.status.as_ref().map(|status| status.channel));
+            if let Some(first) = known.next() {
+                let same = known.all(|channel| channel == first);
+                channels(&mut lines, None, same.then_some(first));
+            }
+        }
+        lines
+    }
+}
+
+fn choice<A: From<Manage>>(action: Manage, name: &str, said: impl Into<String>) -> Line<A> {
+    Line::Choice { mark: Mark::Act(action.into()), name: name.into(), said: said.into(), chosen: false }
+}
+
+fn channels<A: From<Manage>>(lines: &mut Vec<Line<A>>, only: Option<usize>, current: Option<Channel>) {
+    lines.push(Line::Heading("Release channel".into()));
+    for (channel, said) in [(Channel::Stable, "Tested releases"), (Channel::Dev, "Early builds that may have bugs")] {
+        lines.push(Line::Choice {
+            mark: Mark::Act(Manage::Choose(only, channel).into()),
+            name: format!("{channel:?}"),
+            said: said.into(),
+            chosen: current == Some(channel),
+        });
+    }
+    lines.push(Line::Said("Changing channels installs nothing and restarts nothing.".into()));
 }

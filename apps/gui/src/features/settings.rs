@@ -162,8 +162,7 @@ impl Settings {
                     said: String::new(),
                     chosen: mode == notify,
                 });
-                let notifications =
-                    [Line::Setting("Thread notifications".to_owned())].into_iter().chain(modes).collect();
+                let notifications = [Line::setting("Thread notifications")].into_iter().chain(modes).collect();
                 let page = General {
                     theme,
                     themes: &themes,
@@ -190,6 +189,7 @@ impl Settings {
                     |agent: &str, model: &str| snapshot.model_name(Machine::HERE, agent.to_owned(), model.to_owned());
                 let page = Providers {
                     hosts: &hosts,
+                    sign_ins: &self.asked.sign_ins,
                     on: Machine::HERE,
                     writer,
                     refreshed: &self.refreshed,
@@ -215,6 +215,7 @@ impl Settings {
             None => "Settings".to_owned(),
             Some(Section::Providers) if self.accounts.is_some() => "Launch options".to_owned(),
             Some(Section::Configuration) => self.configuration.title(),
+            Some(Section::Updates) if let Some(name) = self.updates.detail_title() => format!("Updates / {name}"),
             Some(Section::Projects) if let Some(title) = self.projects.title(cx) => title,
             Some(section) => section.name().to_owned(),
         }
@@ -248,6 +249,13 @@ impl Settings {
                 Line::Choice { mark: mark @ Mark::Act(Act::Configure(action)), .. } if action.marked_first() => {
                     Some(*mark)
                 }
+                Line::Choice {
+                    mark:
+                        mark @ Mark::Act(Act::Updates(updates::Act::Manage(
+                            Manage::Check(Some(_)) | Manage::Install(Some(_)),
+                        ))),
+                    ..
+                } => Some(*mark),
                 Line::Choice { mark, chosen: true, .. } => Some(*mark),
                 _ => None,
             });
@@ -315,6 +323,20 @@ impl Settings {
 
     /// The first page again, with what was typed.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.asked.sign_ins.hide();
+        if self.page == Some(Section::Updates)
+            && let Some(parent) = self.updates.back()
+        {
+            self.cursor = Some(parent.into());
+            if let Some(row) = self
+                .lines(cx)
+                .iter()
+                .position(|line| matches!(line, Line::Choice {mark: Mark::Act(act), ..} if Some(*act) == self.cursor))
+            {
+                self.scroll.scroll_to_item(row);
+            }
+            return;
+        }
         if self.accounts.take().is_some() {
             self.cursor = Some(Act::Chose(Choice::Accounts));
             return;
@@ -352,6 +374,7 @@ impl Settings {
             Act::Chose(Choice::EditGroup(group)) => self.group_defaults = group,
             Act::Chose(Choice::Theme(choice)) => look::choose(choice, cx),
             Act::Chose(Choice::Accounts) => {
+                self.asked.sign_ins.hide();
                 self.accounts = Some(accounts::Accounts::new(window, cx));
                 self.cursor = None;
             }
@@ -383,6 +406,10 @@ impl Settings {
                 }
             }
             Act::Updates(act) => {
+                if matches!(act, updates::Act::Manage(action) if action.turns_page()) {
+                    self.cursor = None;
+                    self.scroll.scroll_to_item(0);
+                }
                 if let Some(said) = self.updates.act(act, cx) {
                     self.said = Some(said);
                 }
@@ -431,7 +458,12 @@ impl Settings {
 
     fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match line {
-            Line::Heading(text) | Line::Setting(text) => dialog::heading(text.clone()).into_any_element(),
+            Line::Heading(text) => dialog::heading(text.clone()).into_any_element(),
+            Line::Setting { name, source } => {
+                let label = source.as_ref().map_or_else(|| name.clone(), |source| format!("{name} · {source}"));
+                dialog::heading(label).into_any_element()
+            }
+            Line::Status { name, said } => dialog::note(format!("{name}   {said}"), cx).into_any_element(),
             Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
             Line::Choice { mark, name, said, chosen } => {
@@ -628,6 +660,7 @@ impl View for Settings {
 
     /// What it held only while it showed goes: a checkout's environment, with anything typed in it.
     fn put_away(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.asked.sign_ins.hide();
         self.projects.put_away(cx);
     }
 
@@ -718,10 +751,17 @@ impl View for Settings {
                 }
                 cx.notify();
             }
+            Heard::Notice(Notice::Dropped { machine, .. }) => {
+                self.asked.sign_ins.disconnected(*machine);
+                cx.notify();
+            }
             Heard::Notice(Notice::Changed(Part::Group | Part::Offers | Part::Machines | Part::Models | Part::List))
             | Heard::Link
             | Heard::Word(Word::Preferences) => {
                 self.updates.followed(self.page == Some(Section::Updates), cx);
+                if self.page == Some(Section::Providers) {
+                    self.asked.sign_ins.follow(&hosts(cx));
+                }
                 if self.page == Some(Section::Configuration) {
                     self.configuration.followed(cx);
                 }

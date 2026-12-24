@@ -189,6 +189,7 @@ fn refreshing_providers_replaces_the_previous_logins_models_and_limits() {
                     let window = Window { minutes: limits.borrow().1.try_into().unwrap(), models: None };
                     Box::pin(async move { Some(vec![Limit::new(window, None, Some(100)).unwrap()]) })
                 })),
+                sign_in: None,
                 live: false,
                 changed: None,
                 writer: None,

@@ -3,11 +3,13 @@
 //! even when it never accepts connections.
 
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
+use super::pairing::{Contact, Partner};
 use super::roster::{MemberName, TAKEN};
 use super::{HANDSHAKE_WITHIN, Machines, PAIRED_WITHIN, lock, named};
-use crate::tailscale::{self, Owner};
+use crate::tailscale::{self, Device, Owner};
 use lithium_protocol::machines::{
-    HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, ONLY_BACK, TAILNET_PAIRING, TailnetDevice,
+    HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, ONLY_BACK, PairingPreview, SHARED_PORT, TAILNET_PAIRING,
+    TailnetDevice,
 };
 use std::collections::VecDeque;
 use std::io;
@@ -15,7 +17,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
+
+pub(super) const REVIEW: u8 = 0x25;
+const DISCOVERING_AT_ONCE: usize = 24;
 
 // Every check ends with its handshake. Limiting starts over that whole interval bounds both
 // simultaneous commands and rapid retries, without reusing one connection's proof for another.
@@ -88,6 +94,55 @@ impl Machines {
         Ok(MachinesAnswer::Tailnet { devices: devices.collect() })
     }
 
+    /// A status request stays on this machine. Only an explicit search asks the user's online devices for a preview.
+    pub(super) async fn discover(&self) -> Result<MachinesAnswer, String> {
+        let status = tailscale::status().await.map_err(|why| why.to_string())?;
+        let local_group = self.roster()?.group_id();
+        let mut devices = status.devices.into_iter().filter_map(|device| {
+            let address = review_address(&device)?;
+            Some((device, address))
+        });
+        // Do not create or share a persistent identity just to see which machines are running Lithium.
+        let key = PrivateKey::generate().map_err(super::said)?;
+        let mut pending = JoinSet::new();
+        let mut previews = Vec::new();
+        loop {
+            while pending.len() < DISCOVERING_AT_ONCE
+                && let Some((device, address)) = devices.next()
+            {
+                let key = key.clone();
+                pending.spawn(async move {
+                    let review = async {
+                        let mut contact = review_contact(device, address, &key).await?;
+                        contact.preview(false).await
+                    };
+                    tokio::time::timeout(HANDSHAKE_WITHIN, review).await.ok()?.ok()
+                });
+            }
+            let Some(result) = pending.join_next().await else { break };
+            if let Ok(Some(mut preview)) = result {
+                if preview.group.as_ref().is_some_and(|group| Some(group.id) == local_group) {
+                    continue;
+                }
+                preview.local_group = local_group;
+                previews.push(preview);
+            }
+        }
+        unique_groups(&mut previews);
+        Ok(MachinesAnswer::Discovered { previews })
+    }
+
+    /// Recheck the device on the local tailnet when the user confirms, even for a preview just obtained.
+    pub(super) async fn reach_tailnet(&self, address: SocketAddr) -> Result<Contact, String> {
+        let status = tailscale::status().await.map_err(|why| why.to_string())?;
+        let device = status
+            .devices
+            .into_iter()
+            .find(|device| review_address(device) == Some(address))
+            .ok_or("This machine is no longer available on your Tailscale account. Search again.")?;
+        review_contact(device, address, &self.key()?).await
+    }
+
     pub(super) async fn pair_tailnet(
         &self,
         device: &str,
@@ -130,23 +185,50 @@ impl Machines {
             MemberName::Typed(typed) if self.roster()?.taken(typed, target) => Err(TAKEN.to_owned()),
             _ => Ok(()),
         };
-        let (mut stream, mut transport, target) = tokio::time::timeout(PAIRED_WITHIN, call(address, &own, back, hold))
-            .await
-            .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
-        let peer = super::pairing::Partner { key: target, naming, at: Some(address), device: found.id };
+        let (mut stream, mut transport, target) =
+            tokio::time::timeout(PAIRED_WITHIN, call(TAILNET_PAIRING, address, &own, hold))
+                .await
+                .map_err(|_| format!("the daemon at {address} did not finish pairing within ten seconds"))??;
+        let asked = match back {
+            Some(port) => [&[JOIN_AT][..], &port.to_be_bytes()].concat(),
+            None => vec![JOIN],
+        };
+        noise::write_transport(&mut stream, &mut transport, &asked).await.map_err(super::said)?;
+        let peer = Partner { key: target, naming, at: Some(address), device: found.id };
         let name = tokio::time::timeout(PAIRED_WITHIN, self.introduce(&mut stream, &mut transport, peer, true, false))
             .await
             .map_err(|_| "Pairing interrupted.")??;
         Ok(MachinesAnswer::Paired { name, address })
     }
 
+    pub(super) async fn paired_over_tailnet(&self, stream: TcpStream) -> io::Result<()> {
+        let Some(Contact { mut stream, mut transport, mut peer }) = self.incoming(TAILNET_PAIRING, stream).await?
+        else {
+            return Ok(());
+        };
+        peer.at = match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await?[..] {
+            [JOIN] => None,
+            [JOIN_AT | ONLY_BACK, high, low] if u16::from_be_bytes([high, low]) != 0 => {
+                Some(SocketAddr::new(stream.peer_addr()?.ip().to_canonical(), u16::from_be_bytes([high, low])))
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "its request is not a pairing's")),
+        };
+        self.introduce(&mut stream, &mut transport, peer, false, false).await.map_err(io::Error::other)?;
+        stream.shutdown().await
+    }
+
+    pub(super) async fn reviewed_over_tailnet(&self, stream: TcpStream) -> io::Result<()> {
+        let Some(contact) = self.incoming(REVIEW, stream).await? else { return Ok(()) };
+        self.accept_reviewed(contact, None).await
+    }
+
     /// A machine refused is sent nothing.
-    pub(super) async fn paired_over_tailnet(&self, mut stream: TcpStream) -> io::Result<()> {
+    async fn incoming(&self, protocol: u8, mut stream: TcpStream) -> io::Result<Option<Contact>> {
         let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         // The first XX message contains just the caller's ephemeral X25519 key. Wait for the
         // whole message before asking Tailscale, and for its answer before creating a local key.
         if first.len() != 32 || !self.pairing_checks.admit() {
-            return Ok(());
+            return Ok(None);
         }
         // A listener at an IPv6 address hears IPv4 connections at addresses mapped into IPv6, which Tailscale knows
         // by their IPv4 form.
@@ -173,48 +255,62 @@ impl Machines {
             Ok(name) => name,
             Err(why) => {
                 self.answered.failed(&source.ip().to_string(), format!("refused a pairing over Tailscale: {why}"));
-                return Ok(());
+                return Ok(None);
             }
         };
         let own = self.key().map_err(io::Error::other)?;
-        let mut handshake = noise::tailnet_handshake(&own, false)?;
+        let mut handshake = noise::tailnet_handshake(protocol, &own, false)?;
         read_handshake(&mut handshake, &first)?;
         write_handshake(&mut stream, &mut handshake).await?;
         let third = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         read_handshake(&mut handshake, &third)?;
         let caller = remote(&handshake)?;
-        let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
-        let address = match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await?[..] {
-            [JOIN] => None,
-            [JOIN_AT | ONLY_BACK, high, low] if u16::from_be_bytes([high, low]) != 0 => {
-                Some(SocketAddr::new(source.ip(), u16::from_be_bytes([high, low])))
-            }
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "its request is not a pairing's")),
-        };
-        let peer = super::pairing::Partner { key: caller, naming: MemberName::Found(name), at: address, device: id };
-        self.introduce(&mut stream, &mut transport, peer, false, false).await.map_err(io::Error::other)?;
-        stream.shutdown().await
+        let transport = handshake.into_transport_mode().map_err(noise::failed)?;
+        let peer = Partner { key: caller, naming: MemberName::Found(name), at: None, device: id };
+        Ok(Some(Contact { stream, transport, peer }))
     }
 }
 
-/// `back` is the port this machine listens at, on the address the connection comes from. The far machine is asked to
-/// keep this one only once `hold`, given its key, has found nothing to refuse it for.
+fn review_address(device: &Device) -> Option<SocketAddr> {
+    if !device.online || device.owner != Owner::Own || named(&device.name).is_err() {
+        return None;
+    }
+    Some(SocketAddr::new(*device.addresses.first()?, SHARED_PORT))
+}
+
+async fn review_contact(device: Device, address: SocketAddr, own: &PrivateKey) -> Result<Contact, String> {
+    let (stream, transport, key) = call(REVIEW, address, own, |_| Ok(())).await?;
+    let peer = Partner { key, naming: MemberName::Found(device.name), at: Some(address), device: device.id };
+    Ok(Contact { stream, transport, peer })
+}
+
+/// Prefer an entry point that will accept the pairing, then the hub. Multiple members can answer in any order.
+fn unique_groups(previews: &mut Vec<PairingPreview>) {
+    let rank = |preview: &PairingPreview| {
+        let hub = preview.group.as_ref().is_some_and(|group| group.hub == preview.name);
+        (!preview.can_pair, !hub)
+    };
+    previews.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name)));
+    let mut seen = std::collections::HashSet::new();
+    previews.retain(|preview| preview.group.as_ref().is_none_or(|group| seen.insert(group.id)));
+    previews.sort_by(|a, b| a.name.cmp(&b.name));
+}
+
 async fn call(
+    protocol: u8,
     address: SocketAddr,
     own: &PrivateKey,
-    back: Option<u16>,
     hold: impl FnOnce(&PublicKey) -> Result<(), String>,
 ) -> Result<(TcpStream, snow::TransportState, PublicKey), String> {
     let failed = |error: io::Error| format!("pairing with the daemon at {address} failed: {error}");
     let mut stream = super::pairing::connect(address).await?;
-    let mut handshake = noise::tailnet_handshake(own, true).map_err(failed)?;
-    let second =
-        noise::first_reply(&mut stream, TAILNET_PAIRING, &mut handshake).await.map_err(failed)?.ok_or_else(|| {
-            super::pairing::no_reply(
-                address,
-                "Check that both machines use the same Tailscale account and the other accepts pairing without a code.",
-            )
-        })?;
+    let mut handshake = noise::tailnet_handshake(protocol, own, true).map_err(failed)?;
+    let second = noise::first_reply(&mut stream, protocol, &mut handshake).await.map_err(failed)?.ok_or_else(|| {
+        super::pairing::no_reply(
+            address,
+            "Check that both machines use the same Tailscale account and the other accepts pairing without a code.",
+        )
+    })?;
     read_handshake(&mut handshake, &second).map_err(failed)?;
     let target = remote(&handshake).map_err(failed)?;
     if target == own.public() {
@@ -222,11 +318,6 @@ async fn call(
     }
     hold(&target)?;
     write_handshake(&mut stream, &mut handshake).await.map_err(failed)?;
-    let mut transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
-    let asked = match back {
-        Some(port) => [&[JOIN_AT][..], &port.to_be_bytes()].concat(),
-        None => vec![JOIN],
-    };
-    noise::write_transport(&mut stream, &mut transport, &asked).await.map_err(failed)?;
+    let transport = handshake.into_transport_mode().map_err(|error| failed(noise::failed(error)))?;
     Ok((stream, transport, target))
 }

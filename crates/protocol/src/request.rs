@@ -231,6 +231,12 @@ pub struct Look {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshProviders {}
 
+/// Inspect one active launch preset on this machine without starting a conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSignIn {
+    pub agent: String,
+}
+
 /// Providers can reuse their list until a launch change or an explicit refresh.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Models {

@@ -55,8 +55,7 @@ impl Actions {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let message =
-            Textarea::new(app).bind("shift+enter", EditorAction::Newline).bind("alt+enter", EditorAction::Newline);
+        let message = crate::keys::multiline(app).bind("alt+enter", EditorAction::Newline);
         message.placeholder(git_actions::MESSAGE_ASKS);
         let message_box = View::new(app)
             .border(BorderStyle::Rounded)
@@ -464,7 +463,7 @@ impl Dialog for Actions {
     }
 
     fn opened_by(&self) -> Option<Command> {
-        Some(Command::Git)
+        (self.confirming.is_none() && !self.actions.reviewing()).then_some(Command::Git)
     }
 
     fn about_the_thread(&self) -> bool {

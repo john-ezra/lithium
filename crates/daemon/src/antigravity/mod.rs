@@ -13,10 +13,10 @@ mod write;
 use crate::accounts::{LaunchSetup, ProviderGeneration};
 use crate::agent::item::{self, Key};
 use crate::agent::{
-    Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, Turn, TurnFailed, TurnFuture, TurnStart,
-    WakeFuture,
+    Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, SignInCheck, Turn, TurnFailed, TurnFuture,
+    TurnStart, WakeFuture, email,
 };
-use crate::child::group::{Groups, OutputLimits};
+use crate::child::group::{CapturedOutput, Groups, OutputLimits};
 use crate::child::{ANSWER_WITHIN, Adapter, LineWait};
 use crate::goal::{self, Plan};
 use crate::guidance::{Guidance, Tools};
@@ -32,7 +32,7 @@ use agent_client_protocol_schema::v1::{
 };
 use lithium_protocol::{
     AcceptedAnswers, Answer, CommandList, Goal, GoalStatus, ItemId, ItemKind, Limit, Model, ModelList, Selection,
-    TaskStatus, ThreadId,
+    SignIn, TaskStatus, ThreadId,
 };
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
@@ -66,8 +66,8 @@ pub struct Antigravity {
     asking: Arc<tokio::sync::Mutex<Option<ModelsFailure>>>,
     offered: Arc<Mutex<CommandsByFolder>>,
     launching: LaunchSetup,
-    /// Run as `agy usage --json`; `None` where this `agy` cannot be asked.
-    usage: Option<&'static str>,
+    /// Standalone queries are available only with the installed CLI.
+    program: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -105,20 +105,46 @@ impl CommandsByFolder {
     }
 }
 
-const USAGE_WITHIN: Duration = Duration::from_secs(30);
-
-const USAGE_MOST: usize = 64 * 1024;
-
-async fn limits(program: &'static str, groups: Groups) -> Option<Vec<Limit>> {
+async fn query(program: &'static str, groups: Groups, args: [&str; 2]) -> Option<CapturedOutput> {
     let mut command = Command::new(lithium_protocol::program_named(program, None));
-    command.args(["usage", "--json"]).current_dir(std::env::current_dir().ok()?);
+    command.args(args).current_dir(std::env::current_dir().ok()?);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Asked in the background, it is never to update itself.
     command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-    let started = groups.start_alone("Antigravity's agy usage", &mut command).ok()?;
-    let kept = OutputLimits { stdout: USAGE_MOST, stderr: 0 };
-    let written = started.output_when(tokio::time::sleep(USAGE_WITHIN), kept).await.ok()?;
-    (written.status.success() && !written.cut).then(|| usage::limits(&written.stdout))?
+    let started = groups.start_alone("Antigravity's agy", &mut command).ok()?;
+    let kept = OutputLimits { stdout: 64 * 1024, stderr: 2048 };
+    let written = started.output_when(tokio::time::sleep(Duration::from_secs(30)), kept).await.ok()?;
+    (!written.cut).then_some(written)
+}
+
+async fn limits(program: &'static str, groups: Groups) -> Option<Vec<Limit>> {
+    let written = query(program, groups, ["usage", "--json"]).await?;
+    written.status.success().then(|| usage::limits(&written.stdout))?
+}
+
+async fn sign_in(program: &'static str, groups: Groups) -> SignIn {
+    let Some(written) = query(program, groups, ["login", "--status"]).await else { return SignIn::Unavailable };
+    let stdout = String::from_utf8_lossy(&written.stdout);
+    let stderr = String::from_utf8_lossy(&written.stderr);
+    let mut lines = stdout.lines().chain(stderr.lines()).map(str::trim);
+    if !written.status.success() {
+        // Older programs can reject --status. Only an explicit answer means signed out.
+        return if written.status.code() == Some(1) && lines.any(|line| line.starts_with("Error: not signed in")) {
+            SignIn::SignedOut
+        } else {
+            SignIn::Unavailable
+        };
+    }
+    for line in lines {
+        if let Some(who) = line.strip_prefix("Signed in as ") {
+            let address = who.split_once(" (").map_or_else(|| who.trim_end_matches('.'), |(address, _)| address);
+            return email(address).unwrap_or(SignIn::SignedIn);
+        }
+        if line.starts_with("Signed in via Gemini API key") || line.starts_with("Signed in (Gemini API key") {
+            return SignIn::ApiKey;
+        }
+    }
+    SignIn::SignedIn
 }
 
 const NOT_SIGNED_IN: &str = "Antigravity is not signed in, so it did not say which models it offers. Run `agy` in a \
@@ -165,7 +191,7 @@ impl Antigravity {
             asking: Arc::default(),
             offered: Arc::default(),
             launching: LaunchSetup::default(),
-            usage: None,
+            program: None,
         }
     }
 
@@ -192,7 +218,7 @@ impl Antigravity {
             asking: Arc::default(),
             offered: Arc::default(),
             launching: LaunchSetup::default(),
-            usage: None,
+            program: None,
         }
     }
 
@@ -288,12 +314,17 @@ impl Antigravity {
             agy.arg("acp");
             agy
         });
-        Self { usage: Some("agy"), ..agy }
+        Self { program: Some("agy"), ..agy }
     }
 
     pub fn asker(&self) -> Option<Asker> {
-        let (program, groups) = (self.usage?, self.groups.clone());
+        let (program, groups) = (self.program?, self.groups.clone());
         Some(Arc::new(move || Box::pin(limits(program, groups.clone()))))
+    }
+
+    pub fn sign_in(&self) -> Option<SignInCheck> {
+        let (program, groups) = (self.program?, self.groups.clone());
+        Some(Arc::new(move || Box::pin(sign_in(program, groups.clone()))))
     }
 
     pub async fn stop(&self) {
@@ -1009,7 +1040,7 @@ async fn apply(
 impl Agent for AntigravityAgent {
     /// Only as `agy usage` is asked, outside any turn.
     fn hears_limits(&self) -> bool {
-        self.antigravity.usage.is_some()
+        self.antigravity.program.is_some()
     }
 
     fn ended(&self, thread: ThreadId) -> EndedFuture {

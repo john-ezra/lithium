@@ -176,7 +176,7 @@ pub(super) struct Review {
 impl Review {
     pub(super) fn new(app: &App, room: &Room, clicks: &Clicks, machine: Machine, answers: Answers) -> Self {
         Self {
-            core: asked::Review::new(machine, answers),
+            core: asked::Review::new(machine, answers, lithium_client::keys::Host::Terminal),
             panel: Panel::new(app, clicks),
             room: room.clone(),
             showing: false,

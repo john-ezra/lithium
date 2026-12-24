@@ -2,7 +2,7 @@
 //! staying as it is. Where T3 Code offers "Fork from this response" on each reply, the keyboard chooses the reply here.
 //! Which replies, what is said and what follows are written here once; each app lists them.
 
-use crate::data::{Action, ItemId, Thread};
+use crate::data::{Action, ItemId, Thread, ThreadId};
 use crate::keys::Hint;
 
 pub const TITLE: &str = "Fork from a reply";
@@ -23,6 +23,12 @@ pub fn replies(thread: &Thread) -> Vec<(ItemId, String)> {
         return Vec::new();
     }
     thread.fork_replies().map(|item| (item.id, crate::conversation::words::preview(&item.text))).collect()
+}
+
+/// The thread whose page the fork takes the place of, where it still shows: the one forked from, or the one a side chat
+/// forked from is beside.
+pub fn leaves(thread: &Thread) -> ThreadId {
+    thread.side_chat_of().unwrap_or(thread.id)
 }
 
 /// Said on the page where the daemon would not fork it.

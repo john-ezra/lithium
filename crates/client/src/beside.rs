@@ -1,22 +1,15 @@
 //! A thread shown in a pane beside the page's, apart from drawing: a subagent's, there to read, or a side chat's, which
-//! takes messages of its own. How the pane's bar names it and says how it stands, and a side chat's rules: when closing
-//! it deletes it, when it can be added to the thread's message, and how deleting it is asked. Both apps' panes say
-//! these from here.
+//! shows on a page of its own. How a subagent's pane names it, says how it stands and names its keys, and a side chat's
+//! rules: when closing it deletes it, when it can be added to the thread's message, and how deleting it is asked. Both
+//! apps' panes say these from here.
 
 use crate::data::{ItemKind, Thread, ThreadId, ThreadState};
 use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{Machine, ThreadAt};
-use crate::message_box::Stands;
 use crate::page_bar;
 use crate::standing::ThreadStanding;
 use crate::thread_list::ThreadList;
 use crate::unsent::Draft;
-
-/// What a side chat's empty box says.
-pub const PLACEHOLDER: &str = "Ask a side question";
-
-/// Said where a command typed into a side chat's box works only on the thread's own.
-pub const NEEDS_THREAD: &str = "This command needs the main conversation.";
 
 /// Said in place of the conversation while its thread is being opened.
 pub const OPENING: &str = "Opening…";
@@ -59,14 +52,9 @@ pub fn titled(list: &ThreadList, on: Machine, at: ThreadAt, thread: Option<&Thre
     }
 }
 
-/// How the bar names the thread: its title and the agent it runs on, as `name` names an agent. A side chat names the
-/// agent its next message runs on, `next`, and while a turn runs on another, both: "Plan · Claude · next Codex".
-pub fn named(title: &str, agent: &str, next: Option<&str>, running: bool, name: impl Fn(&str) -> String) -> String {
-    let agent = match next {
-        Some(next) if next != agent && running => format!("{} · next {}", name(agent), name(next)),
-        _ => name(next.unwrap_or(agent)),
-    };
-    [title, agent.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+/// How the bar names the thread: its title and the agent it runs on, as `name` names an agent.
+pub fn named(title: &str, agent: &str, name: impl Fn(&str) -> String) -> String {
+    [title, name(agent).as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
 /// How the thread stands, on the right of the bar: why its daemon is out of reach, `down`; that it is being read again
@@ -132,21 +120,11 @@ pub fn asking(thread: &Thread, down: bool) -> bool {
     !down && thread.state() == ThreadState::Asking
 }
 
-/// What a conversation's pane is doing, as its keys line names its keys.
+/// What a pane whose conversation is there to read is doing, as its keys line names its keys.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Doing {
-    /// A side chat's box, as it stands; `None` in a subagent's pane, which takes no message.
-    pub writing: Option<Stands>,
-    /// Whether the library holds its thread, which Enter opens as the page's in a subagent's pane.
+    /// Whether the library holds its thread, which Enter opens as the page's.
     pub held: bool,
-    /// Whether a review holds the keys, naming its own.
-    pub reviewing: bool,
-    /// Whether Backspace takes off what goes with the message.
-    pub unattaches: bool,
-    /// What Stop does, where it can.
-    pub stops: Option<&'static str>,
-    /// Whether the side chat can go on the thread's message.
-    pub adds: bool,
     /// Whether the conversation is away from its end, and whether it scrolls.
     pub away: bool,
     pub scrolls: bool,
@@ -158,20 +136,9 @@ pub struct Doing {
 /// names a command's key as doing what it says, where the key works.
 pub fn hints(doing: Doing, named: impl Fn(Command, &'static str) -> Option<Hint>) -> Vec<Hint> {
     let key = |command| named(command, entry_of(command).hint);
-    let writing = doing.writing.filter(|_| !doing.reviewing);
-    let side_chat = doing.writing.is_some();
-    let editing = doing.writing.is_some_and(|stands| stands.editing);
-    let enter = writing.and_then(|stands| if stands.saves() { Some("save") } else { stands.enter() });
     let hints = [
-        (!side_chat && doing.held).then(|| Hint::own("enter", "open thread")),
-        enter.map(|enter| Hint::own("enter", enter)),
-        writing.filter(Stands::steers).and_then(|_| key(Command::Queue)),
-        writing.filter(|stands| stands.reachable && editing).map(|_| Hint::own("ctrl+x", "remove")),
-        (!doing.reviewing && !editing && doing.unattaches).then(|| Hint::own("backspace", "unattach")),
-        (!doing.reviewing).then(|| Hint::own("esc", if editing { "cancel" } else { "close" })),
-        doing.stops.filter(|_| side_chat).and_then(|does| named(Command::Stop, does)),
-        (side_chat && doing.adds).then(|| key(Command::AddToChat)).flatten(),
-        side_chat.then(|| key(Command::DeleteSideChat)).flatten(),
+        doing.held.then(|| Hint::own("enter", "open thread")),
+        Some(Hint::own("esc", "close")),
         doing.away.then(|| Hint::own("ctrl+end", "latest")),
         doing.scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         doing.steps.then(|| key(Command::Steps)).flatten(),

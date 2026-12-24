@@ -11,7 +11,10 @@ fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_remov
     app.type_text("Also this");
     app.press("enter");
     app.type_text("Then that");
-    app.press("alt+enter");
+    // Pressing M before releasing Control sends Enter in a stock terminal. It must not send the draft.
+    app.feed(b"\x18\r");
+    assert_eq!(unnamed(&sent.borrow()), [message_into(THREAD, "Also this", ItemId(2))]);
+    app.feed(b"\x18d");
     for message in [waiting(4, "Queued one"), waiting(5, "Queued two")] {
         app.proxy().send(message).unwrap();
     }
@@ -23,7 +26,10 @@ fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_remov
     app.press("enter");
     let saved = settled(&app);
     app.press("alt+q");
-    app.press("ctrl+x");
+    app.feed(b"\x18");
+    assert!(!sent.borrow().iter().any(|message| matches!(message, ClientMessage::RemoveWaiting(_))));
+    app.press("esc");
+    app.press("ctrl+g");
     app.press("alt+shift+enter");
     app.press("alt+q");
     app.type_text(" again");

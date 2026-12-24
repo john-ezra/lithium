@@ -15,6 +15,8 @@ mod find_line;
 mod fonts;
 mod frame;
 mod home;
+#[cfg(target_os = "linux")]
+mod install;
 mod keys;
 mod launcher;
 mod listing;
@@ -36,19 +38,22 @@ mod viewer;
 
 use gpui::App;
 use lithium_client::launch::Request;
-use lithium_client::local::{Home, home, log_panics_by_place_only, refuse_unread_settings};
+use lithium_client::local::{
+    Home, hold_set, home, log_panics_by_place_only, refuse_unread_settings, remove_unused_versions,
+};
 use lithium_client::reopen::{Left, kept_in};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 Usage: lithium-gui [options]
-       lithium-gui launcher install
+       lithium-gui launcher (install | uninstall)
 
 Opens Lithium's desktop app on a new thread in your last project.
 
 Commands:
-  launcher install  List the app in your desktop's app launcher
+  launcher install    List the app in your desktop's app launcher
+  launcher uninstall  Remove it from the app launcher
 
 Options:
   --on <machine>  Open on a linked machine
@@ -64,6 +69,7 @@ pub struct Places {
 }
 
 fn main() -> ExitCode {
+    let _set = hold_set();
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--package-info") {
         println!("{}", lithium_client::package_info(env!("CARGO_PKG_NAME")));
         return ExitCode::SUCCESS;
@@ -75,6 +81,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    #[cfg(target_os = "linux")]
+    if args.is_empty()
+        && let Some(package) = install::package()
+    {
+        install::open(package);
+        return ExitCode::SUCCESS;
+    }
     if let ["launcher", rest @ ..] = &args[..] {
         return launcher(rest);
     }
@@ -111,6 +124,7 @@ fn main() -> ExitCode {
         }
     };
     let places = Places { home: home(), state: Home::of_this_user().ok().map(|home| home.userdata()) };
+    remove_unused_versions();
     gpui_platform::application().run(move |cx: &mut App| {
         gpui_component::init(cx);
         reopen::start(&places, resumed, cx);
@@ -133,7 +147,8 @@ fn launcher(args: &[&str]) -> ExitCode {
     let done = match args {
         [help] if matches!(*help, "-h" | "--help") => Ok(launcher::HELP.to_owned()),
         ["install"] => launcher::install(),
-        _ => Err("expected launcher install\n\nRun 'lithium-gui launcher --help' for usage.".to_owned()),
+        ["uninstall"] => launcher::uninstall(),
+        _ => Err("expected launcher install or uninstall\n\nRun 'lithium-gui launcher --help' for usage.".to_owned()),
     };
     match done {
         Ok(said) => {

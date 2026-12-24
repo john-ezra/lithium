@@ -123,13 +123,13 @@ impl PullRequestPane {
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
         let column = View::new(app).column().gap(1).padding_x(1);
         let scroll = ScrollBox::new(app).grow(1.0).focusable(false);
+        clicks.selecting.scroll_box(&scroll);
         scroll.add(&column);
         let room = Room::new(0, 0);
         let changes = DiffView::new(app, &room, &named, clicks);
         changes.view.visible(false);
         let ask = View::new(app).column().padding_x(1).visible(false);
-        let writing =
-            Textarea::new(app).bind("shift+enter", EditorAction::Newline).bind("alt+enter", EditorAction::Newline);
+        let writing = crate::keys::multiline(app).bind("alt+enter", EditorAction::Newline);
         let writing_box = View::new(app)
             .border(BorderStyle::Rounded)
             .padding_x(1)

@@ -4,6 +4,7 @@
 pub enum AgentResponse {
     /// The daemon's file of accounts holds the change, which the offers tell.
     AccountChanged,
+    SignIn(lithium_protocol::SignIn),
     DefaultModeSet,
     ProvidersRefreshed {
         unavailable: Vec<String>,

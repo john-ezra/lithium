@@ -35,7 +35,7 @@ fn editor() -> (TestApp, ProjectEnvironment) {
         .send(FromMachine { machine, said: WholeList { projects: vec![project], ..Default::default() } })
         .unwrap();
     settled(&app);
-    in_settings(&app, &["Projects", "Environment"]);
+    in_settings(&app, &["Projects", "Atlas", "Environment"]);
     let (request, _) = machine_requests().pop().unwrap();
     let answer = Ok(MachinesAnswer::Environment { status: Box::new(status.clone()) });
     app.proxy().send(MachinesReply { request, answer }).unwrap();

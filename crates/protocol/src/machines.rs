@@ -105,6 +105,17 @@ impl UpdateOffer {
     }
 }
 
+/// What ending a daemon would end, as it stood when asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopOffer {
+    pub offer: u64,
+    /// The daemon's own program with every link resolved, which tells whoever asks which installation it runs from.
+    pub program: String,
+    pub turns: usize,
+    pub terminals: usize,
+    pub threads: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseStatus {
     pub running: String,
@@ -118,10 +129,12 @@ pub struct ReleaseStatus {
 /// Raised by any change a peer of the previous version would misread.
 pub const MACHINES_VERSION: u32 = 16;
 
-/// Only the update exchange keeps the same meaning across incompatible versions.
+/// Only the update exchange and a stop keep the same meaning across incompatible versions.
 const RELEASE: &str = "release_v1";
 pub const PAIRING_LINKS: &str = "pairing_links";
-pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS];
+pub const REVIEW_PAIRING: &str = "review_pairing";
+const STOP: &str = "stop_v1";
+pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS, REVIEW_PAIRING, STOP];
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,16 +157,21 @@ impl MachinesHello {
         self.supports(RELEASE)
     }
 
+    /// Whether the daemon can be asked what its ending would end, and to end.
+    pub fn can_stop(&self) -> bool {
+        self.supports(STOP)
+    }
+
     pub fn accepts(&self, request: &MachinesRequest) -> bool {
         self.is_compatible()
-            || (self.can_recover()
-                && matches!(
-                    request,
-                    MachinesRequest::Release {
-                        action: ReleaseAction::Status | ReleaseAction::Check | ReleaseAction::Install { .. },
-                        ..
-                    }
-                ))
+            || match request {
+                MachinesRequest::Release {
+                    action: ReleaseAction::Status | ReleaseAction::Check | ReleaseAction::Install { .. },
+                    ..
+                } => self.can_recover(),
+                MachinesRequest::Stop { .. } => self.can_stop(),
+                _ => false,
+            }
     }
 
     pub fn is_compatible(&self) -> bool {
@@ -221,10 +239,30 @@ pub enum MachinesRequest {
         machine: Option<String>,
         action: ReleaseAction,
     },
+    /// Without an offer, asks what ending this daemon would end, answered with [`MachinesAnswer::Stop`]. With the
+    /// offer that answer gave, asks it to end, as whatever started it would have it end: answered with
+    /// [`MachinesAnswer::Done`], or with nothing where its ending came first, or with [`MachinesAnswer::Refused`],
+    /// changing nothing, where work has started that the offer did not count.
+    Stop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<u64>,
+    },
     /// Good once and for five minutes. Answered with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`]
     /// where a member has that name.
     Allow {
         name: String,
+    },
+    /// Contact only this user's online Tailscale devices. Listing devices alone never sends a discovery request.
+    Discover,
+    /// Inspecting an invitation neither spends it nor changes either side's membership.
+    InspectPairing {
+        name: String,
+        address: SocketAddr,
+        alternates: Vec<SocketAddr>,
+        code: PairingCode,
+    },
+    ConfirmPairing {
+        plan: Box<PairingPlan>,
     },
     /// Answered with [`MachinesAnswer::Done`] once both sides keep it.
     /// Each address is dialed in turn until one pairs.
@@ -294,6 +332,12 @@ pub enum MachinesRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    Discovered {
+        previews: Vec<PairingPreview>,
+    },
+    Preview {
+        preview: Box<PairingPreview>,
+    },
     Environment {
         status: Box<crate::environment::ProjectEnvironment>,
     },
@@ -317,6 +361,9 @@ pub enum MachinesAnswer {
     },
     Release {
         status: ReleaseStatus,
+    },
+    Stop {
+        offer: StopOffer,
     },
     /// `id` is the number [`MachinesRequest::Revoke`] takes; `listening` is where the daemon listens now.
     Code {
@@ -469,6 +516,53 @@ pub struct UnusedCode {
     pub name: String,
     /// Seconds since the Unix epoch.
     pub expires: u64,
+}
+
+/// Membership and identity are rechecked at confirmation. Names and addresses alone can be reused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingPreview {
+    pub peer: [u8; 32],
+    pub name: String,
+    pub kind: MachineKind,
+    pub group: Option<GroupPreview>,
+    pub local_group: Option<[u8; 16]>,
+    pub address: SocketAddr,
+    pub can_pair: bool,
+    /// The route actually used, independent of whether it required a pairing code.
+    pub over_tailscale: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupPreview {
+    pub id: [u8; 16],
+    pub hub: String,
+    pub members: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingGoal {
+    FormHere,
+    FormThere,
+    Join,
+    Add,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingPlan {
+    pub preview: PairingPreview,
+    pub code: Option<PairingCode>,
+    pub goal: PairingGoal,
+    pub kind: MachineKind,
+    /// Explicit consent to enable local network listening on this machine.
+    pub lan: bool,
+}
+
+impl PairingPlan {
+    /// Adding a member keeps this machine as it is. An outgoing controller needs no new listener unless it is the hub.
+    pub fn needs_listener(&self) -> bool {
+        self.goal != PairingGoal::Add && (self.goal == PairingGoal::FormHere || self.kind != MachineKind::Controller)
+    }
 }
 
 /// Signed in as the same Tailscale user as this machine.

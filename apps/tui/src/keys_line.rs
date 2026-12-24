@@ -81,12 +81,29 @@ impl NamedKeys {
     }
 }
 
+// Local shortcuts, such as adding the typed folder, have no command in the table.
+fn terminal_hints(mut hints: Vec<Hint>, bindings: &Keys) -> Vec<Hint> {
+    for hint in &mut hints {
+        if *hint == Hint::NEWLINE {
+            hint.key = "ctrl+j".into();
+        } else if hint.command.is_none()
+            && hint.key.contains("alt+")
+            && bindings.has_leader()
+            && let Some(key) = hint.pressed()
+        {
+            hint.key = key.terminal_label().into();
+        }
+    }
+    hints
+}
+
 impl KeysLine {
     pub fn new(bindings: &Rc<RefCell<Keys>>, clicks: &Clicks) -> Self {
         Self { bindings: bindings.clone(), named: Rc::default(), shown: NamedKeys::new(clicks) }
     }
 
     pub fn row(&self, app: &App, hints: Vec<Hint>, room: usize) -> Vec<Span<'static>> {
+        let hints = terminal_hints(hints, &self.bindings.borrow());
         let named = line::row(&hints, &self.bindings.borrow());
         let lines = self.wrapped(app, &named, room);
         *self.named.borrow_mut() = hints;
@@ -94,8 +111,9 @@ impl KeysLine {
     }
 
     pub fn asked(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
-        let lines = self.wrapped(app, hints, room);
-        *self.named.borrow_mut() = hints.to_vec();
+        let hints = terminal_hints(hints.to_vec(), &self.bindings.borrow());
+        let lines = self.wrapped(app, &hints, room);
+        *self.named.borrow_mut() = hints;
         lines
     }
 

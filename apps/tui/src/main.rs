@@ -58,6 +58,7 @@ mod rewind;
 mod schedules;
 mod screen;
 mod search;
+mod selecting;
 mod settings;
 mod setup;
 mod shown;
@@ -86,7 +87,8 @@ use lithium_client::inbox::Inbox;
 use lithium_client::launch::Request;
 use lithium_client::link::{Link, Links};
 use lithium_client::local::{
-    Home, canonical, home, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
+    Home, canonical, hold_set, home, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
+    remove_unused_versions, started_as,
 };
 use lithium_client::machine::{Machine, Machines};
 use lithium_client::settings::StoredToolCalls;
@@ -97,7 +99,7 @@ use screen::StartPage;
 use std::cell::RefCell;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -109,13 +111,18 @@ const HELP: &str = "\
 Usage: lithium [options]
        lithium <command> [options]
 
-Open a new thread in your last project. Press Alt+L to choose or add a project.
+Open a new thread in your last project. Press Ctrl+L to choose or add a project.
+Press Ctrl+P to search or Ctrl+X to see available shortcuts.
 
 Commands:
   pair            Manage linked machines
   preferences     Manage group defaults, presets and local overrides
   thread          Send a message or read a thread
+  doctor          Check this installation and suggest repairs
+  service         Manage the daemon's login service
+  serve           Run the daemon in this terminal
   update          Upgrade Lithium
+  uninstall       Remove Lithium or one interface
 
 Options:
   --on <machine>  Open on a linked machine
@@ -128,6 +135,7 @@ Options:
 Run 'lithium <command> --help' for details.";
 
 fn main() -> ExitCode {
+    let _set = hold_set();
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--package-info") {
         println!("{}", lithium_client::package_info(env!("CARGO_PKG_NAME")));
         return ExitCode::SUCCESS;
@@ -157,6 +165,7 @@ fn main() -> ExitCode {
         }
         ["thread", rest @ ..] => invoke("lithium thread", thread_command::HELP, rest, thread_command::command, thread),
         ["update", rest @ ..] => invoke("lithium update", update::HELP, rest, update::command, update),
+        ["doctor" | "serve" | "service" | "uninstall", ..] => daemon_command(&args),
         _ => invoke("lithium", HELP, &args, Request::from_args, open),
     }
 }
@@ -241,6 +250,58 @@ fn thread((on, command): (Option<String>, thread_command::ThreadCommand)) -> Exi
     }
 }
 
+/// The daemon has these commands, as a machine without this interface needs them too.
+fn daemon_command(args: &[&str]) -> ExitCode {
+    let run = || {
+        if matches!(args[0], "serve" | "service") {
+            // The login service's file names the daemon by this path, so an update must not take it away.
+            let mut command = Command::new(lithium_client::startup::daemon()?);
+            command.args(args);
+            return run_in_place(command);
+        }
+        // A link beside the one we started through can lead to a different installation. Find the daemon
+        // from the program itself, but let it find the command links even outside PATH.
+        let started = started_as()?;
+        let program = canonical(&started)?;
+        // Normal mise startup asks every installed program for its version. A broken
+        // interface must not keep doctor from reaching the daemon that can diagnose it.
+        let daemon = match (args[0], lithium_update::Installer::at(&program)) {
+            ("doctor", Some(installer @ lithium_update::Installer::MisePackages { .. })) => {
+                installer.program("lithiumd").map_err(io::Error::other)?
+            }
+            _ => lithium_update::daemon_for(&program),
+        };
+        let mut command = Command::new(&daemon);
+        command.args(args);
+        if std::env::var_os("LITHIUM_INSTALL_BIN_DIR").is_none()
+            && let Some(folder) = started.parent()
+        {
+            command.env("LITHIUM_INSTALL_BIN_DIR", folder);
+        }
+        run_in_place(command)
+    };
+    match run() {
+        Ok(ended) => ended,
+        Err(error) => {
+            let mut why = format!("cannot run lithiumd {}: {error}", args[0]);
+            if args[0] == "doctor" {
+                why.push_str(". Check the daemon package for this install. If lithiumd is on PATH, try 'lithiumd doctor' directly.");
+            }
+            report(&failure(&why));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `command` takes this program's place, so that it alone has the terminal's keys and signals. Windows replaces no
+/// running program, so there this one waits.
+fn run_in_place(mut command: Command) -> io::Result<ExitCode> {
+    #[cfg(unix)]
+    return Err(std::os::unix::process::CommandExt::exec(&mut command));
+    #[cfg(windows)]
+    command.status().map(|status| if status.success() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
 fn update(yes: bool) -> ExitCode {
     let done = Update::of_this_program(yes).and_then(|update| {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
@@ -318,6 +379,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     links.push((named, link));
 
     let app = App::new(screen::app_options())?;
+    remove_unused_versions();
     let home = home().and_then(|home| home.into_os_string().into_string().ok());
     let own = UserPlaces { home, state, interface, left };
     show(&app, Linked { runtime, links }, machines, started_on, path, start, own);

@@ -122,19 +122,9 @@ impl<'a> Model<'a> {
         Self { standing, ..self }
     }
 
-    /// As asked of a feature acting on a thread on another machine than the page's.
-    pub fn at(self, on: Machine) -> Self {
-        Self { on, ..self }
-    }
-
-    /// An action in a side chat uses that thread's draft and choices while the page still shows its parent.
+    /// As asked of a feature acting on a thread beside the page's, whose draft and choices it then uses.
     pub fn for_thread(self, id: ThreadAt) -> Self {
         Self { on: id.machine, shown: Some(id), ..self }
-    }
-
-    /// As asked of a feature with the keys where they are.
-    pub fn keyed(self, has_keys: bool) -> Self {
-        Self { has_keys, ..self }
     }
 
     pub fn on(&self) -> Machine {
@@ -293,9 +283,14 @@ impl<'a> Model<'a> {
         self.daemons.machines().several()
     }
 
+    /// The group as this machine's daemon last listed it, once it has.
+    pub fn machines_listed(&self) -> Option<&MachinesListed> {
+        self.daemons.machines_listed()
+    }
+
     /// A controller with no peers needs a machine before it can offer a project.
     pub fn controller_setup(&self) -> Option<&MachinesListed> {
-        home::controller_setup(self.daemons.machines_listed(), &self.daemons.machines().read())
+        home::controller_setup(self.machines_listed(), &self.daemons.machines().read())
     }
 
     /// The models the agent lists on the page's machine, once it has listed them.
@@ -397,13 +392,11 @@ pub enum Ask {
     Providers(Machine),
     AgentEnabled(Machine),
     SkipSetup,
-    Paired(String),
+    Paired(lithium_client::welcome::Setup),
     FirstProject(Machine, Option<ProjectAt>),
     PermissionsSet,
     /// The page shows the thread, opening it.
     Open(ThreadAt),
-    /// The page shows the thread, which the daemons hold a copy of.
-    Show(ThreadAt),
     /// A link chosen: shown beside the thread, or with `elsewhere` in the user's editor or browser.
     Follow {
         target: Target,
@@ -414,9 +407,9 @@ pub enum Ask {
         thread: ThreadAt,
         title: String,
     },
-    /// Said on the page, under its bar.
+    /// Said under the bar of the page it was asked from, a side chat's in its pane, or else the thread's.
     Note(String),
-    /// What the page's message box holds changed, as though typed: the conversation marks the message edited, the box's
+    /// What that page's message box holds changed, as though typed: the conversation marks the message edited, the box's
     /// menu follows what it holds, and the panes show what goes with it.
     Typed,
     /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
@@ -427,7 +420,7 @@ pub enum Ask {
         thread: ThreadAt,
         to: Option<ThreadAt>,
     },
-    /// Said of the thread: on the page where it shows, and else kept with its draft until it does.
+    /// Said of the thread: on its page where one shows it, and else kept with its draft until one does.
     Tell(ThreadAt, String),
     /// The projects list asks the thread's daemon for the change and tells of the answer as it does of its own rows': for
     /// the thread whose conversation has the keys, on the page or in a side chat's pane.
@@ -450,7 +443,7 @@ pub enum Ask {
     },
     /// The project of the page shown is the one last used.
     UseProject,
-    /// What the page says under its bar goes.
+    /// What that page says under its bar goes.
     ClearNotes,
     /// The thread takes the title, as renaming it in the list gives it.
     Rename {
@@ -558,10 +551,6 @@ pub trait Context {
         self.queue(Ask::Open(thread));
     }
 
-    fn show(&mut self, thread: ThreadAt) {
-        self.queue(Ask::Show(thread));
-    }
-
     fn note(&mut self, note: String) {
         self.queue(Ask::Note(note));
     }
@@ -615,21 +604,22 @@ impl Context for Lent<'_> {
     }
 }
 
-/// The context around, as it is for a thread on another machine than the page's.
-pub struct At<'c> {
+/// The context around, as it is for a thread in a pane beside the page's, which acts on that thread as the page acts on
+/// the one it shows.
+pub struct Beside<'c> {
     around: &'c mut dyn Context,
-    on: Machine,
+    thread: ThreadAt,
 }
 
-impl<'c> At<'c> {
-    pub fn new(around: &'c mut dyn Context, on: Machine) -> Self {
-        Self { around, on }
+impl<'c> Beside<'c> {
+    pub fn new(around: &'c mut dyn Context, thread: ThreadAt) -> Self {
+        Self { around, thread }
     }
 }
 
-impl Context for At<'_> {
+impl Context for Beside<'_> {
     fn model(&self) -> Model<'_> {
-        self.around.model().at(self.on)
+        self.around.model().for_thread(self.thread)
     }
 
     fn daemons(&mut self) -> &mut Daemons {

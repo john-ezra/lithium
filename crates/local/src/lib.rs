@@ -7,6 +7,8 @@ mod platform;
 
 #[cfg(windows)]
 pub use platform::pipe;
+#[cfg(unix)]
+pub use platform::usual_socket_path;
 pub use platform::{LocalSocket, Reader, Writer, connect, connect_bridge, split};
 
 use std::io;

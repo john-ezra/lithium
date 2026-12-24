@@ -1,5 +1,6 @@
 //! The thread's own page: its bar, which names the thread and how it stands, what is said on the page under it, and
-//! its conversation. With no thread there is a new one, which has said nothing yet.
+//! its conversation. With no thread there is a new one, which has said nothing yet. A side chat shows on a page of its
+//! own in its pane, made by [`Page::of`], as T3 Code shows one in the view its threads show in.
 
 use crate::conversation::Conversation;
 use crate::daemons::Daemons;
@@ -15,14 +16,17 @@ use gpui::{
 };
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page as Shown;
+use lithium_client::machine::ThreadAt;
 
 mod about;
 mod bar;
 
 pub struct Page {
     focus: FocusHandle,
-    /// What the page shows with no thread open, with what it asks passed on as the page's own.
-    home: (Entity<Home>, Subscription),
+    /// The side chat it shows, in its pane, or else what the window's page shows.
+    side_chat: Option<ThreadAt>,
+    /// What the window's page shows with no thread open, with what it asks passed on as the page's own.
+    home: Option<(Entity<Home>, Subscription)>,
     /// Of the page's thread, made as the page turns to it, with what it asks passed on as the page's own.
     conversation: Option<(Entity<Conversation>, Subscription)>,
     /// How many machines the check for updates as the app opened found an update for, which it tells of under its bar.
@@ -32,9 +36,30 @@ pub struct Page {
 }
 
 impl Page {
+    /// A side chat's, in its pane.
+    pub fn of(at: ThreadAt, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::showing(Some(at), None, window, cx)
+    }
+
+    fn showing(
+        side_chat: Option<ThreadAt>,
+        home: Option<(Entity<Home>, Subscription)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let mut page = Self { focus, side_chat, home, conversation: None, updates_found: 0, wide: px(0.) };
+        page.follow(window, cx);
+        page
+    }
+
+    fn shown(&self, cx: &App) -> Shown {
+        self.side_chat.map_or_else(|| Showing::global(cx).page(), Shown::Thread)
+    }
+
     /// A conversation for the thread the page shows now, where it shows another than before.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let at = Showing::global(cx).page().thread();
+        let at = self.shown(cx).thread();
         if self.conversation.as_ref().map(|(shown, _)| shown.read(cx).at()) == at {
             return;
         }
@@ -76,8 +101,7 @@ impl View for Page {
             return conversation.update(cx, |conversation, cx| conversation.key_at(layer, keystroke, window, cx));
         }
         let escape = keystroke.key == "escape" && !keystroke.modifiers.modified();
-        let new = matches!(Showing::global(cx).page(), Shown::New(_))
-            && !Daemons::global(cx).snapshot().new_thread().starting;
+        let new = matches!(self.shown(cx), Shown::New(_)) && !Daemons::global(cx).snapshot().new_thread().starting;
         if layer != PageLayer::Shown || !escape || !new {
             return false;
         }
@@ -121,8 +145,10 @@ impl View for Page {
         if let Some((conversation, _)) = &self.conversation {
             conversation.update(cx, |conversation, cx| conversation.heard(heard, window, cx));
         }
-        self.home.0.update(cx, |home, cx| home.heard(heard, window, cx));
-        let shown = Showing::global(cx).page().thread();
+        if let Some((home, _)) = &self.home {
+            home.update(cx, |home, cx| home.heard(heard, window, cx));
+        }
+        let shown = self.shown(cx).thread();
         let moved = matches!(
             heard,
             Heard::Link
@@ -149,23 +175,21 @@ impl Feature for Page {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let home = cx.new(|_| Home::new());
         let asks = cx.subscribe(&home, |_, _, ask: &Ask, cx| cx.emit(ask.clone()));
-        let mut page =
-            Self { focus: cx.focus_handle(), home: (home, asks), conversation: None, updates_found: 0, wide: px(0.) };
-        page.follow(window, cx);
-        page
+        Self::showing(None, Some((home, asks)), window, cx)
     }
 }
 
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let showing = Showing::global(cx);
+        let shown = self.shown(cx);
         let measured = cx.entity().downgrade();
         let measure = canvas(
-            move |bounds, _, cx| {
+            move |bounds, window, cx| {
                 _ = measured.update(cx, |page, cx| {
                     if page.wide != bounds.size.width {
                         page.wide = bounds.size.width;
-                        cx.notify();
+                        // GPUI does not hear a notice to draw again while it draws, so it is sent once it is done.
+                        cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 });
             },
@@ -173,17 +197,18 @@ impl Render for Page {
         )
         .absolute()
         .size_full();
-        let bar = div().relative().w_full().child(measure).child(bar::bar(self.wide, window, cx));
-        let about = about::about(self.updates_found, cx)
+        let bar = div().relative().w_full().child(measure).child(bar::bar(shown, self.wide, window, cx));
+        let about = about::about(self.side_chat, self.updates_found, cx)
             .into_iter()
             .map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
-        let notes = about.chain(showing.notes().iter().map(|note| look::note(note.clone(), cx)));
+        let said = Showing::global(cx).notes(shown);
+        let notes = about.chain(said.iter().map(|note| look::note(note.clone(), cx)));
         let head = div().w_full().flex().justify_center().px(MARGIN * 2.).pt(MARGIN).pb(UNIT * 3.);
-        let conversation = match &self.conversation {
-            Some((conversation, _)) => gpui::AnyView::from(conversation.clone()),
-            None => gpui::AnyView::from(self.home.0.clone()),
+        let conversation = match (&self.conversation, &self.home) {
+            (Some((conversation, _)), _) => Some(gpui::AnyView::from(conversation.clone())),
+            (None, home) => home.as_ref().map(|(home, _)| gpui::AnyView::from(home.clone())),
         };
-        let conversation = conversation.cached(StyleRefinement::default().size_full());
+        let conversation = conversation.map(|conversation| conversation.cached(StyleRefinement::default().size_full()));
         div()
             .track_focus(&self.focus)
             .size_full()
@@ -210,6 +235,6 @@ impl Render for Page {
                         .children(notes),
                 ),
             )
-            .child(div().flex_1().min_h_0().child(conversation))
+            .child(div().flex_1().min_h_0().children(conversation))
     }
 }

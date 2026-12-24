@@ -35,14 +35,18 @@ impl Settings {
             if let Some(ticket) = editor.pending() {
                 cx.stop_hearing(ticket);
             }
-            self.cursor = Some(Act::Environment(Edit::Open(editor.opened())));
+            self.return_to(Act::Environment(Edit::Open(editor.opened())));
         }
     }
 
     pub(super) fn edit_environment(&mut self, edit: Edit, cx: &mut dyn Context) {
         if let Edit::Open(target) = edit {
             let opened = self.environment.as_ref().map_or(target, Environment::opened);
-            self.window.to_first();
+            if self.environment.is_none() {
+                self.forward(Act::Environment(edit));
+            } else {
+                self.window.to_first();
+            }
             self.cursor = Some(Act::Environment(Edit::Refresh));
             let machine = match target.machine {
                 Machine::HERE => cx.daemons().machines_listed().and_then(|group| group.local_name.clone()),

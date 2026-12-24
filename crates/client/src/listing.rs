@@ -16,7 +16,20 @@ use std::collections::HashMap;
 /// What the archive says with nothing in it: a line, and a muted line under it.
 pub const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 pub const NO_THREADS: &str = "No threads yet";
-pub const NO_PROJECTS: &str = "No projects yet";
+
+/// The buttons at the foot of the list, in the order T3 Code's sidebar has them, each with the command a click runs.
+pub const BUTTONS: [(&str, Command); 2] = [("Settings", Command::Settings), ("Usage", Command::Usage)];
+
+/// An empty list can mean the hub has not been able to send its catalogue yet.
+pub fn empty_projects(group: Option<&lithium_protocol::MachinesListed>) -> &'static [&'static str] {
+    if group.is_some_and(|group| {
+        !group.is_hub && group.members.iter().any(|member| member.name == group.hub && !member.connected)
+    }) {
+        &["Waiting for the hub", "Check the hub connection in Settings > Machines."]
+    } else {
+        &["No projects yet"]
+    }
+}
 
 /// What keeps a thread where its row is, as `archived 3h ago` or `pinned`, or nothing. `now` is seconds since the Unix
 /// epoch.

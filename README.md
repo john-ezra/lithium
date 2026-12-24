@@ -2,7 +2,7 @@
 
 **One home for all your coding agents, across all your machines.**
 
-Work with Claude Code, Codex, and Antigravity in one terminal interface. Whichever agent you choose, you use the same tools to [review changes](#check-your-agents-work), run commands, and manage pull requests.
+Work with Claude Code, Codex, and Antigravity in one terminal interface or the experimental Linux desktop app. Whichever agent you choose, you use the same tools to [review changes](#check-your-agents-work), run commands, and manage pull requests.
 
 [![Side by side in Lithium, Codex fixes an installer on Linux and Claude Code tests it on a Mac mini.](docs/DELEGATION.svg)](docs/DELEGATION.svg?raw=true)
 
@@ -20,148 +20,124 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 - **Linux desktop.** Codex pushes a fix to a branch and asks Claude Code to test it on the Mac.
 - **Mac mini.** Claude Code checks out the branch, runs the installer, and reports back to Codex.
-- **Laptop.** You can follow both agents, comment on the diff, and merge the pull request. Your laptop doesn't even need Git.
+- **Laptop.** Follow both agents, comment on the diff, and merge the pull request. Your laptop needs neither Git nor local agents.
 
 ## Check your agent's work
 
 [![A conversation and terminal showing lap times beside a diff with a comment on line 16.](docs/CODE-REVIEW.svg)](docs/CODE-REVIEW.svg?raw=true)
 
-- **Diff view.** Press `Alt+C` to see what changed in a single turn or across the whole thread. Compare the old and new code side by side or in one column.
-- **Line comments.** Mark lines in the diff and ask, "What if two samples have the same distance?" Your next message to the agent includes both the question and the code.
-- **GitHub pull request viewer.** Press `Alt+P` to see a linked pull request's diff and CI results. Reply to reviewers, rerun failed checks, or merge without leaving the thread.
-- **Files and images.** Open a file at the line your agent mentions, [preview Markdown](docs/TECHNICAL.md#markdown-files), or enlarge a screenshot in the conversation.
+- **Diff view.** Press `Ctrl+X c` to see changes for one turn or the whole thread, side by side or in one column.
+- **Line comments.** Mark lines in the diff and attach a question to your next message.
+- **GitHub pull requests.** Press `Ctrl+X p` to inspect a linked PR's diff and CI checks, reply to reviewers, rerun failed jobs, or merge.
+- **Files and images.** Open files at the line an agent mentions, preview Markdown, or enlarge screenshots in the thread.
 - **Built-in terminals.** Run tests beside the diff in the same checkout your agent uses, even on another machine.
 
 ## On one machine or several
 
-- **Skills & Instructions.** [Choose a library](docs/TECHNICAL.md#agent-configuration) in Settings and turn skills on for the machines that need them. Lithium sends new skills and updates to those machines, adds missing links for enabled providers and shows what each provider can use. The same links work in standalone sessions.
-- **Work in parallel.** Give each conversation its own Git worktree so two agents can edit the same repository independently. Lithium can run your setup command in each new worktree.
-- **Follow running work.** See which commands an agent is waiting for and which keep running in the background, including on other machines.
-- **Watch pull requests.** Ask your agent to watch for failed checks and new reviews while you work on something else.
+- **Provider accounts.** Check which account each agent uses on a connected machine in [Settings > Providers](docs/TECHNICAL.md#choosing-providers).
+- **Skills & Instructions.** Share one [agent library](docs/TECHNICAL.md#agent-configuration) across machines and link it into each enabled provider's native paths.
+- **Work in parallel.** Give each conversation its own Git worktree with an optional setup command.
+- **Follow running work.** Track commands an agent is waiting on and background processes across connected machines.
+- **Watch pull requests.** Have an agent watch for failed checks and new reviews while you work on something else.
 
-Each machine keeps working when you close Lithium. Your machines connect directly. Lithium has no account of its own, runs no relay, and sends no analytics. Your agents use their existing logins and talk to their providers.
+Agents and terminals keep running when you close Lithium. Machines connect peer to peer without a relay, a Lithium account, or analytics. Your agents use their existing logins and talk straight to their providers.
 
 ## Installing
 
-Lithium runs on Linux (x86-64 or ARM64) and macOS (Apple silicon). The experimental Windows build (x86-64) is tested on Windows 11 and has [known gaps](docs/TECHNICAL.md#windows). You can install and run Lithium without a compiler, Node.js, npm or the Claude Agent SDK.
+Lithium runs on Linux x86-64, Linux ARM64, and macOS Apple silicon. Windows x86-64 is experimental and has [known gaps](docs/TECHNICAL.md#windows). You need neither a compiler nor Node.js.
 
-You can install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine-needs). Install only the tools you use on each machine. If you only control other machines from here, skip this table.
+Install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine-needs) on the machines that run them. Skip this table on a controller-only laptop.
 
-| To use | You'll need |
+| To use | You need |
 | --- | --- |
 | Codex | Signed-in `codex` |
-| Claude Code | Signed-in `claude` ([native installer](https://code.claude.com/docs/en/setup)) |
+| Claude Code | Signed-in `claude` via the [native installer](https://code.claude.com/docs/en/setup) |
 | Antigravity | Signed-in `agy` |
 | Git repositories | `git` on each machine with a checkout |
-| GitHub pull requests and checks | Signed-in `gh` where the thread runs |
+| GitHub pull requests and checks | `gh` signed in where the thread runs |
 
-On Linux and macOS, run the installer on each machine.
+Both installers share one background server, `lithiumd`, so you can add the other interface later without interrupting running work or changing settings.
+
+### Linux desktop app (experimental)
+
+Download Lithium for [Linux x64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-x64.tar.gz) or [Linux ARM64](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-linux-arm64.tar.gz). Requires glibc 2.35 or newer.
+
+Extract the archive, open **Install Lithium**, and choose **Install and open**. Launch Lithium from your app launcher afterwards. See [the desktop download](docs/TECHNICAL.md#the-desktop-download) for Dev builds and existing installs.
+
+### Terminal on Linux and macOS
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh
 ```
 
-The command above installs the terminal interface and daemon together until the first dated Stable release. To use the choices below on Dev, use the command in the latest [dated Dev release](https://github.com/john-ezra/lithium/releases). The [experimental Linux desktop app](docs/TECHNICAL.md#the-desktop-app) can be built from source.
+The installer lets you toggle login startup and `PATH` setup before installing the Stable terminal interface and daemon. For a daemon-only server, pass `--headless`:
 
-- **Stable** is selected by default. Choose **Dev** to try changes earlier.
-- Every installation includes the daemon. Keep the **Terminal interface** selected, add the **Desktop app (experimental)** on Linux, or choose both. For a machine you use only through another computer, you can leave both off.
-- **Start the Lithium background server at login (recommended)** starts the daemon now and whenever you log in. Neither interface opens. You can turn this off during installation or later in Settings. Connecting machines is a separate step.
+```sh
+curl -fsSL https://raw.githubusercontent.com/john-ezra/lithium/main/install.sh | sh -s -- --headless
+```
 
-Run `lithium` to open the terminal interface or open Lithium from the desktop launcher. Add `~/.local/bin` to your `PATH` if needed.
+See [the install script](docs/TECHNICAL.md#the-install-script) for Dev builds, `mise`, unattended flags, and [migrating from the older combined package](docs/TECHNICAL.md#from-the-older-combined-package).
 
-To add the desktop app later, run the same command again. The installer marks the daemon and terminal interface as **already installed**. Select the desktop app to add it without restarting the server or changing your startup preference. Older combined packages and mise installations need a [one-time migration](docs/TECHNICAL.md#moving-from-the-combined-package-or-mise).
+### Windows (experimental)
 
-For a daemon-only machine on your Tailscale account, run `lithiumd service install --kind both` before starting work to allow your own devices to connect. Choose it in **Connect to another machine** on your other computer. For a one-time pairing link, install the terminal interface here too.
-
-No release carries a Windows archive yet. Until one does, [build the archive](docs/TECHNICAL.md#building) on Windows and unpack it where you want Lithium. Once one does, install from PowerShell instead. The script needs `tar`, which Windows 10 and later include, and adds Lithium to your `PATH` for each terminal opened after it.
+No release publishes a Windows archive yet; [build the archive](docs/TECHNICAL.md#building) on Windows until one does. Once published, install from PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
 ```
 
-See [installation options](docs/TECHNICAL.md#the-install-script) for unattended installs and custom paths.
+### Checking an installation
 
-## First launch
+Run [`lithium doctor`](docs/TECHNICAL.md#checking-an-installation) to check the installation and get repair advice. If the terminal app won't start, run `lithiumd doctor`.
 
-![Choose where to work, then select an installed agent or skip setup](docs/FIRST-LAUNCH.png)
+### Removing Lithium
 
-Run `lithium` in a terminal or open the desktop app. Lithium starts the daemon automatically. On macOS, set your terminal to send Option as Alt.
+Run `lithium uninstall`. It previews what it removes, asks first, and keeps local data by default. See [uninstalling](docs/TECHNICAL.md#uninstalling) for cleanup, single-interface removal, and desktop-only installs.
 
-1. Choose **Start working on this machine** or [**Connect to another machine**](#connect-your-machines). Connecting needs no local agent.
-2. Choose an installed agent on the computer where you want to work. If you need to sign in, use the agent’s own CLI there.
-3. Add a project folder or press `Esc` to start without a project. If you connected to a computer with existing projects or conversations, Lithium shows them in the project list.
-4. Choose permissions before sending your first message in a new conversation. **Supervised** asks before commands and file changes. The choice sets the default for new conversations on the computer shown.
+## Getting started
 
-If you quit during setup, Lithium resumes where you left off. Choose **Skip for now** to look around. Press `Alt+M` in a new thread to [choose an agent later](docs/TECHNICAL.md#choosing-providers).
+![Lithium offers local work, forming a group with another machine and joining an existing group](docs/FIRST-LAUNCH.png)
 
-Agents and terminals keep running when you close the app, lock the screen or let the display turn off. Change **Start server at login** in [Settings > Environments](docs/TECHNICAL.md#running-as-a-service) to choose whether the background server starts when you sign in. After a reboot, you may need to sign in before another machine can connect.
+Run `lithium` or open the desktop app. The local daemon starts automatically. Press `Esc` at the project step if you want to start without a project.
 
-After switching accounts in a provider’s CLI, choose **Refresh providers** under its machine in **Settings > Providers** to update models and usage limits.
+In the terminal interface, press `Ctrl+X` and release both keys to run shortcuts, or pause to see the live guide. Essential shortcuts:
 
-## Your first project
+- `Ctrl+P` in the terminal, or `Alt+K` in the desktop app, searches commands, projects, threads, and messages. Prefix with `>` to filter commands.
+- `Ctrl+L` in the terminal, or `Alt+L` in the desktop app, opens projects. Press `a` there to add a folder.
+- `Ctrl+X m` chooses the agent and model, and `Ctrl+X y` changes permissions.
+- `Ctrl+T` toggles a terminal beside the thread. Inside a terminal, `Ctrl+X t` returns to the conversation.
+- `Ctrl+X ,` opens Settings, where typing searches sections and settings.
+- `F1` or `Ctrl+X /` shows all shortcuts for the current view.
 
-1. If you skipped adding a project, press `Ctrl+Alt+K` in a new conversation to choose a folder. You can also press `Alt+L`, then `A`.
-2. Use `Alt+M` to change the agent or model, and `Alt+Y` to change permissions.
-3. Ask “How do I run the tests for this project?” and press `Enter`.
-4. Press `Alt+T` to try the command in a terminal beside the answer. Press `Alt+T` again to return to the conversation.
-
-Use `Shift+Enter` for a new line (`Ctrl+J` in terminals without the kitty keyboard protocol, including under tmux) and `Ctrl+Alt+X` to stop the agent.
-
-Use `Alt+PageUp` and `Alt+PageDown` to step through the threads in the list, from one project into the next. Add `Ctrl` to switch projects. Use `Alt+-` to go back and `Alt+=` to go forward outside the embedded terminal. Selecting a project returns to the last open thread you visited there. Use `N` in the project list to start a new one.
-
-Press `Alt+K` to find an action, project or thread. Type `>` to search just actions. You can see the shortcut, the slash command and where the action will run. Press `Alt+,` for Settings and type to find a setting. `F1` or `Alt+/` shows [the keys for the current view](docs/TECHNICAL.md#keys).
-
-On a Mac laptop, `Fn+↑` and `Fn+↓` give you Page Up and Page Down. In Terminal, enable **Use Option as Meta key** in the profile’s Keyboard settings. If a shortcut is hard to reach, try `>cycle` in search or [change the binding](docs/TECHNICAL.md#keys).
-
-In the message box, type `/` to direct the conversation, `$` to use an agent skill or `@` to find a file. Try `/model` to open the same picker as `Alt+M`. Use `/side How does this work?` to ask a question in a side chat. To start an empty side chat and leave your draft in place, press `Ctrl+Alt+A` or choose **Start a side chat** in search.
-
-When an agent asks a question or needs approval, keep typing. Press `Tab` to review the request. Use the arrows to pick an answer and Enter to send it. Esc returns to your draft. Each request opens with nothing selected.
-
-For a private project request, press `Tab` to check the files and machines involved. Use the arrows to select **Approve** and press Enter, or paste a requested key into the masked field and press Enter. Esc declines. The key stays out of the conversation. Commands with access to its file can read it.
-
-`Ctrl+C` quits Lithium. In a live terminal it interrupts the foreground program. If you have unsent work in any thread, Lithium asks before discarding it. Use the arrows to select a choice, `Enter` to act or `Esc` to go back. Your agents keep working. Run `lithium` again and press `Alt+L` to return to a conversation.
+In the message box, type `/` for conversation commands (`/model`, `/side`, `/compact`, `/handoff`, `/usage`), `$` for skills, and `@` for files. Use `Shift+Enter` for a newline, or `Ctrl+J` in the terminal, and `Tab` to review an agent's approval or question. See [keys](docs/TECHNICAL.md#keys) for the full table and `keybindings.json`.
 
 ## Connect your machines
 
-Lithium starts on this machine alone. To share work, open **Connect a machine** on each computer. You can find it with `Alt+K` or in **Settings > Environments**. Once connected, the action is **Add machine**.
+Open **Settings > Machines** or search with `Ctrl+P` to form a group with another computer or join an existing group.
 
-- **With Tailscale**, choose **Allow my Tailscale devices** on the computer you usually leave on. On the other computer, select that computer by name. Both must use the same Tailscale account.
-- **On the same local network**, choose **Connect over local network** on both computers and confirm. On the first, choose **Create a pairing link**, give the other computer a name or accept the suggestion, then choose **Copy pairing link**. On the second, choose **Paste a pairing link**, paste and confirm. The link works once for five minutes.
-
-Keep the link private. Only connect computers you trust with your files, conversations and terminals. To stop listening on local networks, go to **Settings > Environments**, select this machine and turn off **Local network**.
-
-Lithium creates the group automatically. The first computer manages membership and shared settings. To add a third, connect through either member while the first is available. Each computer can send and run work by default. You can [change that later](docs/TECHNICAL.md#what-a-machine-is-for).
-
-For the example above, start on the desktop, then connect the Mac mini and the laptop.
-
-Enable Codex on the desktop and Claude on the Mac mini. You can select a linked machine in **Environments** and press `E` to enable its providers. Add the repository folder on the desktop first.
-
-Ask an agent with full access outside plan mode, “Set up this project on the Mac mini.” It can find an existing [checkout](docs/TECHNICAL.md#where-a-project-lives) or clone the repository using the Mac’s Git sign-in. To add an existing clone yourself, press `Alt+L`, then `A`, choose the Mac and select the folder.
-
-On the laptop, press `Alt+L` and open the project. Its threads stay on the machines that run them. If you have checkouts on several machines set to **Both**, you can [choose where to start a new thread](docs/TECHNICAL.md#where-a-project-lives).
+- **Hub.** One machine publishes membership, shared preferences, and projects, so pick one that usually stays online.
+- **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account.
+- **Local network.** Shares a one-time pairing link valid for five minutes via **Create pairing link** in `Ctrl+P`.
+- **Machine kinds.** Set a laptop to **Controller** to send work without local agents, a build box to **Worker** for delegated tasks, or **Both** to host projects and start threads. See [machine kinds](docs/TECHNICAL.md#what-a-machine-is-for).
 
 ## More you can do
 
-- Start without a project and turn the conversation's folder into one later.
-- Fork from a reply or open a side chat while your agent works.
-- Change model or provider partway through a thread. The new agent is given the conversation so far.
-- Choose how much tool activity to see. Follow elapsed time, available reasoning summaries, loaded skills, usage limits, and each thread’s estimated API cost. Use `/usage` to see [tokens and estimated cost](docs/TECHNICAL.md#tokens-and-cost) across all your machines.
-- Arrange a [workspace for each thread](docs/TECHNICAL.md#thread-workspaces). Press `Alt+R` to split, resize or move panes.
-- Run multiple terminals per thread. See what a shell or program reports even while its pane is hidden.
-- Switch threads with drafts intact while the interface is open, or start fresh with an editable handoff.
-- Connect [Linear](docs/TECHNICAL.md#linear) once for the group to manage issues and projects.
-- Ask an agent to set up a project on another machine. Review the [private files to share](docs/TECHNICAL.md#project-environments) and enter missing keys in a masked dialog. Adjust the choices under **Settings > Projects**.
-- Schedule agents to run recurring tasks.
+- Start a thread without a project and turn its folder into a project later.
+- Fork from a reply, open a side chat, or switch providers mid-thread with conversation handoff.
+- Track usage limits, loaded skills, and [tokens and estimated API cost](docs/TECHNICAL.md#tokens-and-cost) across machines with `/usage`.
+- Split, resize, move, and zoom panes per thread with `Ctrl+X r`, and run multiple persistent terminals per thread.
+- Connect Linear once for the group in **Settings > Linear** to link and manage issues.
+- Sync selected Git-ignored project files across checkouts and store missing secrets through a masked dialog in **Settings > Projects**.
+- Schedule recurring agent prompts in **Settings > Scheduled tasks**.
 - Share favorite models and [display preferences](docs/TECHNICAL.md#shared-preferences) across machines.
-- [Check for Lithium updates on startup](docs/TECHNICAL.md#upgrading) across the group. Update one machine or all that are ready.
-- Choose which reachable machines start the background server at login from any member of the group.
+- Manage [updates](docs/TECHNICAL.md#upgrading) across the group and toggle [login startup](docs/TECHNICAL.md#running-as-a-service) remotely.
 
-See the [technical manual](docs/TECHNICAL.md) for configuration, command-line options, and building Lithium from source.
+See the [technical manual](docs/TECHNICAL.md) for CLI commands, files, environment variables, keybindings, and building from source.
 
 ## License and contributions
 
-Lithium is source-available under [FSL-1.1-MIT](LICENSE.md). You can use it for free at home and at work, including to build commercial software. You can read, modify and share the code under the license. You need separate permission to offer Lithium or a derivative as a competing commercial product or service.
+Lithium is source-available under [FSL-1.1-MIT](LICENSE.md). You can use it for free at home and at work, including to build commercial software, and read, modify, and share the code under the license. Offering Lithium or a derivative as a competing commercial product or service requires separate permission.
 
-Each version also becomes available under MIT two years after we first make that version available. Third-party material keeps its own license.
+Each version also becomes available under MIT two years after it is first made available. Third-party material keeps its own license.
 
-Before submitting a change, read the [contributor agreement](CONTRIBUTING.md). You keep your copyright and allow us to release your contribution as part of Lithium under MIT sooner.
+Before submitting a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md). You keep your copyright and allow Null.ltd to release your contribution as part of Lithium under MIT sooner.

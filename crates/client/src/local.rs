@@ -6,6 +6,19 @@ pub use lithium_protocol::{
     Home, LoginService, RESTART_PENDING, canonical, edit_interface, home, log_panics_by_place_only, private_folder,
     program_named, refuse_unread_settings, share_or_device, started_as,
 };
+pub use lithium_update::{LauncherEntry, hold_set};
+
+/// Run as an app opens, on a thread of its own, as removing a version takes a moment and mise is asked where it
+/// holds the packages. An app cannot know that no older daemon runs.
+pub fn remove_unused_versions() {
+    std::thread::spawn(|| {
+        if let Ok(program) = std::env::current_exe().and_then(canonical)
+            && let Some(installer) = lithium_update::Installer::at(&program)
+        {
+            installer.remove_unused(false);
+        }
+    });
+}
 
 /// A folder as an app names it to the user: from `~` where it is in their home.
 pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {

@@ -13,7 +13,7 @@ use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::machines::MachinesResponse;
-use lithium_client::settings::Choice;
+use lithium_client::settings::{Choice, SignIns};
 use std::collections::HashMap;
 
 const UNREACHED: &str = "Not changed, as the daemon could not be reached.";
@@ -21,6 +21,7 @@ const UNREACHED: &str = "Not changed, as the daemon could not be reached.";
 #[derive(Default)]
 pub(super) struct Asked {
     waiting: Vec<(Ticket, Choice)>,
+    pub(super) sign_ins: SignIns<Ticket>,
 }
 
 impl Asked {
@@ -54,6 +55,11 @@ impl Asked {
             }
             Choice::Mode(mode) => client.set_default_mode(Machine::HERE, mode),
             Choice::AgentsStartFast(allowed) => client.let_agents_start_fast(Machine::HERE, allowed),
+            Choice::ShowAccounts(machine) => {
+                let Some(offer) = snapshot.offer(machine) else { return Some("Cannot reach this machine.".into()) };
+                self.sign_ins.toggle(machine, &offer.accounts, |agent| Some(client.provider_sign_in(machine, agent)));
+                return None;
+            }
             Choice::Provider(machine, index) if !self.waits_on(Act::Chose(choice)) => {
                 let up = snapshot.machines().iter().any(|state| state.machine == machine && state.down.is_none());
                 let account = snapshot
@@ -66,7 +72,9 @@ impl Asked {
                 client.change_account(machine, change)
             }
             Choice::RefreshProviders(machine) if !self.waits_on(Act::Chose(choice)) => {
-                client.refresh_providers(machine)
+                let ticket = client.refresh_providers(machine);
+                self.sign_ins.refreshing(machine, ticket);
+                ticket
             }
             _ => return None,
         };
@@ -82,6 +90,12 @@ impl Asked {
         refreshed: &mut HashMap<Machine, Result<(), String>>,
         cx: &App,
     ) -> Option<String> {
+        let ask = |machine, agent| Some(Daemons::global(cx).client()?.provider_sign_in(machine, agent));
+        match outcome {
+            Outcome::Response(reply) => self.sign_ins.heard(ticket, Some(reply), ask),
+            Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => self.sign_ins.heard(ticket, None, ask),
+            _ => {}
+        }
         let at = self.waiting.iter().position(|(asked, _)| *asked == ticket)?;
         let (_, choice) = self.waiting.remove(at);
         let refused = match outcome {

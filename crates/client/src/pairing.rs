@@ -2,10 +2,37 @@
 //! pairing link, which carries the code, how a member stands, and what came of each change. A name goes into these
 //! words as the app shows it: each app makes it printable on one line first.
 
-use crate::data::{Availability, MachineKind, Member, PairingCode};
+use crate::daemons::MachinesListed;
+use crate::data::{Availability, MachineKind, Member, PairingCode, PairingGoal, PairingPlan};
+use crate::keys::Command;
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
+use crate::welcome::Setup;
 use std::net::SocketAddr;
+
+pub fn available(command: Command, group: Option<&MachinesListed>) -> bool {
+    match command {
+        Command::FormGroup | Command::JoinGroup => group.is_none_or(crate::home::joining),
+        Command::Pair | Command::CreatePairingLink => true,
+        _ => false,
+    }
+}
+
+/// A member that admitted us need not host any projects. On joining, home can place a new thread from
+/// the whole group's catalogue. Forming a group with an empty host can continue straight to adding a project.
+pub(crate) fn after_pairing(plan: &PairingPlan, name: String) -> Option<Setup> {
+    match plan.goal {
+        PairingGoal::Add => None,
+        PairingGoal::Join => Some(Setup::Later),
+        PairingGoal::FormHere | PairingGoal::FormThere => Some(if plan.preview.kind == MachineKind::Both {
+            Setup::Workspace(Some(name))
+        } else if plan.kind == MachineKind::Both {
+            Setup::Workspace(None)
+        } else {
+            Setup::Later
+        }),
+    }
+}
 
 const LINK_SCHEME: &str = "lithium://";
 

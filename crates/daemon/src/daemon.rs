@@ -885,7 +885,7 @@ impl Daemon {
         let top = match self.git.work_tree(folder).await {
             WorkTree::Inside(top) => PathBuf::from(top),
             WorkTree::Outside => return GitStanding::Outside,
-            WorkTree::Unsaid => return GitStanding::Unsaid,
+            WorkTree::Unread | WorkTree::Unsaid => return GitStanding::Unsaid,
         };
         let Some(head) = self.git.head(folder).await else { return GitStanding::Unsaid };
         crate::head::share(&self.threads, &self.git, folder, &top, &head).await;
@@ -1474,6 +1474,7 @@ mod tests {
                     lister: TestAgent::lister(),
                     commander,
                     asker: None,
+                    sign_in: None,
                     changed: None,
                     live: false,
                     writer: None,

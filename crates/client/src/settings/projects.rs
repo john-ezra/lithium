@@ -28,6 +28,22 @@ impl ProjectHeld {
     pub fn chosen_by(&self) -> Option<ProjectAt> {
         self.home.as_ref().map(|(at, _)| *at).or_else(|| self.homes.first().map(|offered| offered.at))
     }
+
+    /// Even a project whose only checkout is on a worker has an environment and can be removed.
+    pub fn anchor(&self) -> Option<ProjectAt> {
+        self.chosen_by().or_else(|| self.checkouts.first().map(|checkout| checkout.at))
+    }
+
+    pub fn summary(&self) -> String {
+        match self.checkouts.as_slice() {
+            [only] if only.at.machine == Machine::HERE => only.folder.clone(),
+            [only] => format!("{} · {}", only.machine, only.folder),
+            many => {
+                let machines = many.iter().map(|checkout| checkout.machine.as_str()).collect::<Vec<_>>();
+                format!("{} checkouts · {}", many.len(), machines.join(", "))
+            }
+        }
+    }
 }
 
 /// A checkout that can be preferred.
@@ -46,6 +62,8 @@ pub struct CheckoutHeld {
     pub at: ProjectAt,
     pub machine: String,
     pub folder: String,
+    /// The daemon distinguishes removing this checkout from removing the project.
+    pub checkout: bool,
 }
 
 /// What choosing a row of the projects page does.
@@ -108,6 +126,7 @@ pub fn held(
                     at,
                     machine: fit.one_line(&roster.name(at.machine)),
                     folder: fit.one_line(&folder_as_shown(&project.folder, home)),
+                    checkout: project.checkout,
                 })
                 .collect();
             let homes = homes_offered(group, preferred, roster, home, up, fit);
@@ -165,36 +184,50 @@ pub fn projects<A: From<ProjectRow>>(
         lines.push(Line::Said("No projects yet.".to_owned()));
     }
     for project in held {
-        let ProjectHeld { name, home, checkouts, homes } = project;
-        lines.push(Line::Heading(name.clone()));
-        if let Some((at, project)) = home {
+        lines.push(Line::Heading(project.name.clone()));
+        lines.extend(project.settings(starts_on, fit));
+        lines.extend(project.removals());
+    }
+    lines
+}
+
+impl ProjectHeld {
+    pub fn settings<A: From<ProjectRow>>(
+        &self,
+        starts_on: &dyn Fn(Machine, &Defaults) -> String,
+        fit: &dyn Fit,
+    ) -> Vec<Line<A>> {
+        let mut lines = Vec::new();
+        if let Some((at, project)) = &self.home {
             lines.push(row(ProjectRow::Defaults(*at), "New threads", starts_on(at.machine, &project.defaults), false));
             let setup = project.setup().map_or_else(|| "None".to_owned(), |setup| fit.one_line(&setup.command));
             lines.push(row(ProjectRow::Setup(*at), "Setup command", setup, false));
         }
-        if let Some(at) = project.chosen_by().or_else(|| checkouts.first().map(|checkout| checkout.at)) {
+        if let Some(at) = self.anchor() {
             lines.push(row(ProjectRow::Environment(at), "Environment", "Private files and secrets".into(), false));
         }
-        if let Some(of) = project.chosen_by().filter(|_| !homes.is_empty()) {
-            let on: Vec<&str> = homes.iter().filter(|offered| offered.is_home).map(|home| &*home.machine).collect();
+        if let Some(of) = self.chosen_by().filter(|_| !self.homes.is_empty()) {
+            let on: Vec<&str> =
+                self.homes.iter().filter(|offered| offered.is_home).map(|home| &*home.machine).collect();
             let said = match on[..] {
                 [] => "Choose a checkout".to_owned(),
                 _ => on.join(", "),
             };
             lines.push(row(ProjectRow::Home(of), "Preferred machine", said, false));
         }
-        lines.extend(checkouts.iter().map(|CheckoutHeld { at, machine, folder }| {
-            let label = if home.as_ref().is_none_or(|(first, _)| first != at) {
-                format!("Checkout on {machine}")
-            } else if at.machine == Machine::HERE {
-                "Remove project here".to_owned()
-            } else {
-                format!("Remove checkout on {machine}")
+        lines
+    }
+
+    pub fn removals<A: From<ProjectRow>>(&self) -> impl Iterator<Item = Line<A>> {
+        self.checkouts.iter().map(|CheckoutHeld { at, machine, folder, checkout }| {
+            let label = match (*checkout, at.machine) {
+                (true, _) => format!("Remove checkout on {machine}"),
+                (false, Machine::HERE) => "Remove project here".to_owned(),
+                (false, _) => format!("Remove project on {machine}"),
             };
             row(ProjectRow::Remove(*at), &label, folder.clone(), false)
-        }));
+        })
     }
-    lines
 }
 
 /// The checkout whose defaults [`ProjectRow::Defaults`] of `at` sets: `at` where its machine is up, and else a checkout

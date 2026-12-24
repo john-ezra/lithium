@@ -78,12 +78,13 @@ fn kind(asked: &ClientMessage) -> usize {
         M::Handoff(_) => 59,
         M::MergeFavorites(_) => 60,
         M::RefreshProviders(_) => 61,
+        M::ProviderSignIn(_) => 67,
         M::Usage(_) => 62,
         M::LetAgentsStartFast(_) => 63,
     }
 }
 
-const KINDS: usize = 67;
+const KINDS: usize = 68;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -140,6 +141,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Reply { thread, item, first: 0, replies: vec![Reply::Chose(vec![0])] }.into(),
         request::Look { thread }.into(),
         request::RefreshProviders {}.into(),
+        request::ProviderSignIn { agent: "test".to_owned() }.into(),
         request::Models { agent: "test".to_owned() }.into(),
         request::Commands { agent: "test".to_owned(), folder: folder() }.into(),
         request::Files { folder: folder(), query: "x".to_owned() }.into(),

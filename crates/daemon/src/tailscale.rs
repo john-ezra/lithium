@@ -116,6 +116,7 @@ pub(crate) async fn status() -> Result<Status, Unavailable> {
         _ => return Err(Unavailable::NotRunning),
     }
     let own = status.own.ok_or(Unavailable::Failed)?;
+    let user = own.user().filter(|_| own.tags.is_empty() && !own.shared());
     let mut devices: Vec<Device> = status
         .peers
         .into_values()
@@ -124,14 +125,14 @@ pub(crate) async fn status() -> Result<Status, Unavailable> {
             Device {
                 name: name_of(peer.dns_name.as_deref(), peer.host_name.as_deref(), &addresses),
                 online: peer.online,
-                owner: Owner::of(peer.user(), !peer.tags.is_empty(), peer.shared(), own.user()),
+                owner: Owner::of(peer.user(), !peer.tags.is_empty(), peer.shared(), user),
                 id: peer.id.filter(|id| !id.is_empty()),
                 addresses,
             }
         })
         .collect();
     devices.sort_by(|one, other| one.name.cmp(&other.name));
-    Ok(Status { user: own.user(), addresses: own.addresses, own_id: own.id.filter(|id| !id.is_empty()), devices })
+    Ok(Status { user, addresses: own.addresses, own_id: own.id.filter(|id| !id.is_empty()), devices })
 }
 
 impl Status {

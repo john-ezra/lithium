@@ -12,7 +12,7 @@ use crate::accounts::{LaunchSetup, ProviderGeneration, Setup, StandardSpeed};
 use crate::agent::item;
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, OpenItem,
-    RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
+    RewindFuture, SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, email,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
@@ -26,7 +26,7 @@ use ask::{Question, RequestKind, UserPrompt};
 use lithium_protocol::DecodeError;
 use lithium_protocol::{
     Answer, BackgroundCommand, Goal, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings,
-    ThreadId,
+    SignIn, ThreadId,
 };
 use meter::Totals;
 use options::{EFFORT, SERVICE_TIER, model_options};
@@ -188,10 +188,35 @@ impl Codex {
         })
     }
 
-    async fn limits(&self) -> Option<Vec<Limit>> {
+    pub fn sign_in(&self) -> SignInCheck {
+        let codex = self.clone();
+        Arc::new(move || {
+            let codex = codex.clone();
+            Box::pin(async move {
+                let Some((_, who)) = codex.account().await else { return SignIn::Unavailable };
+                match who.account {
+                    Some(protocol::Account::Chatgpt { email: address, .. }) => {
+                        address.as_deref().and_then(email).unwrap_or(SignIn::SignedIn)
+                    }
+                    Some(protocol::Account::ApiKey) => SignIn::ApiKey,
+                    Some(protocol::Account::AmazonBedrock) => SignIn::AmazonBedrock,
+                    Some(protocol::Account::Gcp) => SignIn::GoogleCloud,
+                    None if who.requires_openai_auth => SignIn::SignedOut,
+                    None => SignIn::NotRequired,
+                }
+            })
+        })
+    }
+
+    async fn account(&self) -> Option<(Adapter, AccountResponse)> {
         let mut adapter = self.asking().await.ok()?;
         let who = ClientRequest::AccountRead(AccountReadParams { refresh_token: false });
         let signed_in = call::<AccountResponse>(&mut adapter, 1, who, STARTING).await.ok()?;
+        Some((adapter, signed_in))
+    }
+
+    async fn limits(&self) -> Option<Vec<Limit>> {
+        let (mut adapter, signed_in) = self.account().await?;
         if !matches!(signed_in.account, Some(protocol::Account::Chatgpt { .. })) {
             return None;
         }

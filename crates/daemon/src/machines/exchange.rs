@@ -4,7 +4,7 @@
 use super::catalogue;
 use super::library::{Packet, Selection};
 use super::link::{Fault, LINKED_WITHIN, StandingLink, dial};
-use super::noise::{self, PublicKey, read_frame};
+use super::noise::{self, PrivateKey, PublicKey, read_frame};
 use super::presence::Snapshot;
 use super::roster::{Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, lock};
@@ -477,29 +477,9 @@ impl Machines {
         answered
     }
 
-    pub(super) async fn ask_direct(
-        &self,
-        key: &PublicKey,
-        addresses: Vec<SocketAddr>,
-        request: &Request,
-    ) -> Result<Answer, ExchangeFailure> {
-        let mut connection = self.connect(key, addresses).await?;
-        let answer = connection.ask(request).await;
-        connection.close().await;
-        answer
-    }
-
     async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, ExchangeFailure> {
         let own = self.key().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
-        for address in addresses {
-            match tokio::time::timeout(LINKED_WITHIN, dial(GROUP, address, &own, key)).await {
-                Ok(Ok((stream, transport))) => return Ok(Connection { stream, transport }),
-                // The next address is the same machine.
-                Ok(Err(Fault::NotAllowed)) => return Err(ExchangeFailure::NotTaken),
-                Ok(Err(_)) | Err(_) => {}
-            }
-        }
-        Err(ExchangeFailure::Unanswered)
+        Connection::open(&own, key, addresses).await
     }
 
     async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<bool, ExchangeFailure> {
@@ -736,7 +716,32 @@ struct Connection {
     transport: snow::TransportState,
 }
 
+/// Asks in the name of the machine that holds `own`, without a daemon, and tells `key` nothing else.
+pub(super) async fn ask_direct(
+    own: &PrivateKey,
+    key: &PublicKey,
+    addresses: Vec<SocketAddr>,
+    request: &Request,
+) -> Result<Answer, ExchangeFailure> {
+    let mut connection = Connection::open(own, key, addresses).await?;
+    let answer = connection.ask(request).await;
+    connection.close().await;
+    answer
+}
+
 impl Connection {
+    async fn open(own: &PrivateKey, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Self, ExchangeFailure> {
+        for address in addresses {
+            match tokio::time::timeout(LINKED_WITHIN, dial(GROUP, address, own, key)).await {
+                Ok(Ok((stream, transport))) => return Ok(Self { stream, transport }),
+                // The next address is the same machine.
+                Ok(Err(Fault::NotAllowed)) => return Err(ExchangeFailure::NotTaken),
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+        Err(ExchangeFailure::Unanswered)
+    }
+
     async fn ask(&mut self, request: &Request) -> Result<Answer, ExchangeFailure> {
         let asked = async {
             send(&mut self.stream, &mut self.transport, request).await?;
