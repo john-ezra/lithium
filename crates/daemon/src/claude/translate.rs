@@ -937,10 +937,12 @@ impl Translator {
                     self.cut_off(&mut steps);
                 }
             }
-            Message::Result { subtype, is_error, result, errors, .. } => {
+            Message::Result { subtype, is_error, result, errors, api_error_status, .. } => {
                 self.steered = false;
+                // Claude Code accounts for a 403 in the same way, and signing in cannot grant the access it lacks.
+                let signed_out = self.signed_out && api_error_status != Some(403);
                 let outcome = outcome(&subtype, is_error, result, errors)
-                    .map_err(|why| if self.signed_out { SIGN_IN.to_owned() } else { why });
+                    .map_err(|why| if signed_out { SIGN_IN.to_owned() } else { why });
                 // A result that names no message, as one of a turn Claude started by itself, does not say by that alone
                 // that the message sent into the turn will be answered next.
                 match !self.interrupted && !self.unread.is_empty() && (self.queued || !unnamed) {
@@ -1309,6 +1311,8 @@ enum Message {
         startup_failure_reason: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         terminal_reason: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        api_error_status: Option<u16>,
         #[serde(default, rename = "modelUsage", deserialize_with = "lenient")]
         model_usage: Option<HashMap<String, ModelUsage>>,
     },
