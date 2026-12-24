@@ -115,6 +115,8 @@ In the message box, type `/` for conversation commands (`/model`, `/side`, `/com
 
 Open **Settings > Machines** or search with `Ctrl+P` to form a group with another computer or join an existing group.
 
+Connect only your own machines: each can run agents with the accounts signed in on the others, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) forbid letting anyone else use yours.
+
 - **Hub.** One machine publishes membership, shared preferences, and projects, so pick one that usually stays online.
 - **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account.
 - **Local network.** Shares a one-time pairing link valid for five minutes via **Create pairing link** in `Ctrl+P`.
@@ -140,5 +142,7 @@ See the [technical manual](docs/TECHNICAL.md) for CLI commands, files, environme
 Lithium is source-available under [FSL-1.1-MIT](LICENSE.md). You can use it for free at home and at work, including to build commercial software, and read, modify, and share the code under the license. Offering Lithium or a derivative as a competing commercial product or service requires separate permission.
 
 Each version also becomes available under MIT two years after it is first made available. Third-party material keeps its own license.
+
+Lithium is an independent product. Anthropic, OpenAI, and Google have not endorsed it. Your use of each agent is under your own agreement with its provider.
 
 Before submitting a pull request, read [CONTRIBUTING.md](CONTRIBUTING.md). You keep your copyright and allow Null.ltd to release your contribution as part of Lithium under MIT sooner.

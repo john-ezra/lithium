@@ -615,6 +615,10 @@ pub struct Translator {
     interrupted: bool,
     /// In a result that names no message, since the last line that named the turn.
     nameless_failure: Option<NamelessFailure>,
+    /// Whether this Claude Code is too old to name the message in every result, so that one naming none ends the turn.
+    leaves_results_unnamed: bool,
+    /// Whether Claude's last message is its own account of having no sign-in it can use.
+    signed_out: bool,
     streaming: Option<StreamedMessage>,
     /// By the id their results name.
     tools: HashMap<String, Key>,
@@ -845,6 +849,10 @@ impl Translator {
                 return Ok(steps);
             }
         };
+        if let Some(version) = &parsed.claude_code_version {
+            self.leaves_results_unnamed =
+                dotted(version).is_some_and(|numbers| Some(numbers) < dotted(NAMES_EVERY_RESULT));
+        }
         self.hear_compaction(&message, &mut steps);
         self.measure(&message, &mut steps);
         match message {
@@ -883,7 +891,7 @@ impl Translator {
                 steps.push(Step::Goal(GoalSaid::Nothing));
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
-            Message::Assistant { message, parent_tool_use_id: None, uuid }
+            Message::Assistant { message, parent_tool_use_id: None, uuid, .. }
                 if self.goal_command && message.model.as_deref() == Some(SYNTHETIC) =>
             {
                 let blocks = read(message.content, "block", "an assistant message", &mut steps);
@@ -894,7 +902,8 @@ impl Translator {
                 steps.push(Step::Goal(GoalSaid::of(&texts.collect::<String>())));
                 steps.extend(uuid.map(Step::Cursor));
             }
-            Message::Assistant { message, parent_tool_use_id: None, uuid } => {
+            Message::Assistant { message, parent_tool_use_id: None, uuid, error } => {
+                self.signed_out = error.as_deref() == Some("authentication_failed");
                 if message.model.as_deref() != Some(SYNTHETIC) {
                     self.stop = Some(Stop::Replied);
                 }
@@ -910,7 +919,7 @@ impl Translator {
             // A result that names no message ends no turn that answers one: it may be Claude Code's account of its
             // own failure, which is why the turn failed should the adapter stop before the turn's own result.
             Message::Result { subtype, is_error, result, errors, startup_failure_reason, .. }
-                if unnamed && self.answers.is_some() =>
+                if unnamed && !self.leaves_results_unnamed && self.answers.is_some() =>
             {
                 if let Err(reason) = outcome(&subtype, is_error, result, errors) {
                     let refused = startup_failure_reason.is_some();
@@ -928,9 +937,12 @@ impl Translator {
                     self.cut_off(&mut steps);
                 }
             }
-            Message::Result { subtype, is_error, result, errors, .. } => {
+            Message::Result { subtype, is_error, result, errors, api_error_status, .. } => {
                 self.steered = false;
-                let outcome = outcome(&subtype, is_error, result, errors);
+                // Claude Code accounts for a 403 in the same way, and signing in cannot grant the access it lacks.
+                let signed_out = self.signed_out && api_error_status != Some(403);
+                let outcome = outcome(&subtype, is_error, result, errors)
+                    .map_err(|why| if signed_out { SIGN_IN.to_owned() } else { why });
                 // A result that names no message, as one of a turn Claude started by itself, does not say by that alone
                 // that the message sent into the turn will be answered next.
                 match !self.interrupted && !self.unread.is_empty() && (self.queued || !unnamed) {
@@ -1274,6 +1286,9 @@ enum Message {
         parent_tool_use_id: Option<String>,
         #[serde(default)]
         uuid: Option<String>,
+        /// Why Claude Code wrote the message itself, in place of a reply.
+        #[serde(default, deserialize_with = "lenient")]
+        error: Option<String>,
     },
     User {
         message: UserMessage,
@@ -1296,6 +1311,8 @@ enum Message {
         startup_failure_reason: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         terminal_reason: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        api_error_status: Option<u16>,
         #[serde(default, rename = "modelUsage", deserialize_with = "lenient")]
         model_usage: Option<HashMap<String, ModelUsage>>,
     },
@@ -1352,6 +1369,13 @@ fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<St
 /// The first Claude Code seen to name, in the first reply of each turn, the message the turn answers, as the Agent SDK
 /// declares it does: 2.1.282 and 2.1.332 were recorded doing so.
 const NAMES_ITS_FIRST_REPLY: &str = "2.1.282";
+
+/// The Agent SDK that came with it is the first to declare that a result of any outcome does.
+const NAMES_EVERY_RESULT: &str = "2.1.246";
+
+/// Claude Code's own words name a command of its own, which Lithium does not have.
+const SIGN_IN: &str =
+    "Claude could not sign in. Run `claude` in a terminal and sign in there, then send the message again.";
 
 fn names_its_first_reply(version: &str) -> bool {
     let needed = dotted(NAMES_ITS_FIRST_REPLY).expect("the version needed is dotted numbers");

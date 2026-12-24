@@ -36,7 +36,7 @@ A full `lithium uninstall` keeps local data by default. Its optional cleanup del
 
 ## What paired machines share
 
-Pair only machines you trust. Members connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
+Pair only your own machines. Members can run agents with the accounts signed in on each other. They connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
 
 When you choose **Show accounts** in **Settings > Providers**, the selected machine asks its enabled providers which accounts they use. Only the requesting interface receives the reported email addresses or sign-in status. Lithium does not save the answers or send provider credentials between machines.
 

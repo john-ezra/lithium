@@ -585,12 +585,14 @@ async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers()
     let (thread, _, given) = Recording::read("t3code/claude_result_is_error/claude_transcript.ndjson").replay().await;
 
     let lost = "Failed to authenticate. API Error: 401 Invalid authentication credentials";
+    let sign_in =
+        "Claude could not sign in. Run `claude` in a terminal and sign in there, then send the message again.";
     assert_eq!(
         conversation(&thread),
         [
             (UserMessage, "Say hello before the credentials expire.", false),
             (AssistantText, lost, false),
-            (Failure, lost, false),
+            (Failure, sign_in, false),
             (UserMessage, "Try again now that auth is back.", false),
             (AssistantText, "claude result is_error fixture recovered", false),
         ]
@@ -981,6 +983,111 @@ async fn a_claude_process_that_does_not_stop_when_interrupted_is_ended_and_the_n
     let sent: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(without_ids(&sent), [user("First"), user("Second")], "not each message was sent once");
     assert_eq!(launched(&launches), ["", "session-1"]);
+}
+
+/// A shell script in `claude`'s place.
+fn shell(script: &'static str) -> Claude {
+    Claude::spawning(move || {
+        let mut command = Command::new(lithium_testing::tool("sh"));
+        command.env("PATH", lithium_testing::tools_path()).args(["-c", script]);
+        Ok(command)
+    })
+}
+
+/// Stops the turn of the message waiting, and gives what the thread says of the stop.
+async fn stopped(client: &mut Client, thread: &mut Thread, within: Duration) -> String {
+    client.follow_until(thread, |thread| !thread.waiting.is_empty()).await;
+    // Long enough for the daemon to be waiting on `claude`.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let turn = thread.waiting[0].id;
+    client.send(request::Interrupt { thread: thread.id, turn }).await;
+    let ended =
+        client.follow_until(thread, |thread| thread.turns.last() == Some(&turn) && thread.running_turn.is_none());
+    tokio::time::timeout(within, ended).await.expect("the turn went on after its stop");
+    thread.items.last().unwrap().text.clone()
+}
+
+const AT_ONCE: Duration = Duration::from_secs(4);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_while_claude_starts_ends_at_once() {
+    let path = SocketPath::new();
+    start_daemon(&path, shell("cat > /dev/null"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.say(thread.id, "First").await;
+    assert_eq!(stopped(&mut client, &mut thread, AT_ONCE).await, "You interrupted this turn.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_while_claude_has_yet_to_change_its_model_ends_at_once() {
+    let path = SocketPath::new();
+    start_daemon(&path, shell(ANSWERING_ALL_BUT_A_MODEL));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let on = |model| Some(chosen(Some(model), RuntimeMode::FullAccess, false));
+    client.exchange_on(&mut thread, "First", on("sonnet")).await;
+    client.say_on(thread.id, "Second", on("opus")).await;
+    assert_eq!(stopped(&mut client, &mut thread, AT_ONCE).await, "You interrupted this turn.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_claude_runs_in_the_background_outlives_a_stop_while_it_lists_its_skills() {
+    let path = SocketPath::new();
+    start_daemon(&path, shell(SLOW_TO_LIST_SKILLS));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.exchange(&mut thread, "Start the server").await;
+    client.say(thread.id, "Use $review").await;
+    assert_eq!(stopped(&mut client, &mut thread, AT_ONCE).await, "You interrupted this turn.");
+    client.exchange(&mut thread, "Third").await;
+    let running: Vec<_> = thread.commands.iter().map(|command| command.text.as_str()).collect();
+    assert_eq!(running, ["npm run dev"]);
+}
+
+const SLOW_TO_LIST_SKILLS: &str = r#"
+read -r _
+printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
+while read -r message; do
+    case "$message" in
+        *'"subtype":"reload_skills"'*)
+            id=${message##*'"request_id":"'}
+            sleep 1
+            printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{"skills":[]}}}\n' "${id%%'"'*}" ;;
+        *'"type":"user"'*)
+            uuid=${message##*'"uuid":"'}
+            uuid=${uuid%%'"'*}
+            printf '{"type":"system","subtype":"init","session_id":"s","user_message_uuids":["%s"]}\n' "$uuid"
+            case "$message" in *'Start the server'*)
+                printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"npm run dev"}]}'
+            esac
+            printf '{"type":"result","subtype":"success","is_error":false,"result":"Done","user_message_uuids":["%s"]}\n' "$uuid" ;;
+    esac
+done
+"#;
+
+const ANSWERING_ALL_BUT_A_MODEL: &str = r#"
+read -r _
+printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
+while read -r message; do
+    case "$message" in *'"type":"user"'*) ;; *) continue ;; esac
+    uuid=${message##*'"uuid":"'}
+    uuid=${uuid%%'"'*}
+    printf '{"type":"system","subtype":"init","session_id":"s","user_message_uuids":["%s"]}\n' "$uuid"
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"One","user_message_uuids":["%s"]}\n' "$uuid"
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_that_never_stops_writing_is_ended_once_its_turn_is_stopped() {
+    let path = SocketPath::new();
+    let flooding = r#"
+read -r _
+printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
+read -r _
+yes '{"type":"system","subtype":"status"}'"#;
+    start_daemon(&path, shell(flooding));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.say(thread.id, "First").await;
+    let said = stopped(&mut client, &mut thread, Duration::from_secs(20)).await;
+    assert!(said.contains("the daemon ended the turn without it"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1617,10 +1724,10 @@ async fn a_message_sent_as_claude_starts_a_turn_by_itself_opens_its_turn_only_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_turn_ends_only_at_the_result_that_names_its_message() {
+async fn a_message_turn_ends_only_at_the_result_that_names_its_message_if_claude_names_any() {
     let plain = || json!({"type": "result", "subtype": "success", "is_error": false, "result": "Mine"}).to_string();
-    let older = |mut line: Value| {
-        line["claude_code_version"] = json!("2.1.281");
+    let older = |mut line: Value, version: &str| {
+        line["claude_code_version"] = json!(version);
         line.to_string()
     };
     let own = [
@@ -1642,13 +1749,15 @@ async fn a_message_turn_ends_only_at_the_result_that_names_its_message() {
         (UserMessage, "Third"),
         (AssistantText, "Three"),
     ];
+    let unnamed = [&own[..2], &own[4..]].concat();
     let mut reply_of_older = reply("Two");
-    reply_of_older[0] = older(init());
+    reply_of_older[0] = older(init(), "2.1.281");
     let cases = [
         ([own_turn(Some("Mine"), succeeded()), reply("Two")].concat(), &own[..]),
         (vec![init().to_string(), unnamed_reply("Mine"), plain()].into_iter().chain(reply("Two")).collect(), &own),
         (vec![unnamed_reply("Mine"), plain()].into_iter().chain(reply("Two")).collect(), &within),
-        ([vec![older(init()), unnamed_reply("Mine"), plain()], reply_of_older].concat(), &within),
+        ([vec![older(init(), "2.1.281"), unnamed_reply("Mine"), plain()], reply_of_older].concat(), &within),
+        (vec![older(init(), "2.1.245"), unnamed_reply("Two"), plain()], &unnamed),
     ];
     for (second, expected) in cases {
         let path = SocketPath::new();

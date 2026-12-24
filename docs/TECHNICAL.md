@@ -31,7 +31,7 @@ A controller needs only Lithium. Any machine that runs agents or holds repositor
 | `git` | Repository checkouts, diffs, and worktrees; on macOS, `xcode-select --install` installs Apple's command line tools |
 | `gh` | GitHub pull requests and CI checks, signed in on the machine running the thread |
 
-A built-in `test` agent is always available for local checks and needs no account. On Linux and macOS, a daemon started by an app or the [login service](#running-as-a-service) reads `PATH` from your login shell at startup.
+A built-in `test` agent is always available for local checks and needs no account. On Linux and macOS, a daemon started by an app or the [login service](#running-as-a-service) reads `PATH` from your login shell at startup and also looks in `~/.local/bin`, where the agents' own installers put them.
 
 ### Choosing providers
 
@@ -303,6 +303,10 @@ In either app, open Settings with `Ctrl+X ,` or `Alt+,` and type to search secti
 
 ![The Interface section shows the current value of each preference and whether it comes from the group, a preset or a machine override](SETTINGS.png)
 
+### Theme
+
+In **Settings > Interface > Theme**, the default depends on the app. **Desktop** follows your system's appearance, switching between Lithium's [light](PALETTE-LIGHT.png) and [dark](PALETTE-DARK.png) palettes. **Terminal** uses the colors your terminal reports and leaves its background visible. If it reports no colors, Lithium falls back to the dark palette. Where available, **Omarchy** follows theme changes in both apps.
+
 ### Shared preferences
 
 In a group, preferences resolve from most specific to least: machine override, then named preset, then group default. Change them in **Settings > Interface** or with `lithium preferences`:
@@ -517,6 +521,8 @@ lithium service uninstall
 - On macOS, run `lithium service install` from your own terminal, not through an agent. launchd unloads the running daemon before loading the updated plist.
 
 ## Pairing machines
+
+Connect only your own machines. Members can open each other's conversations, files, and terminals, and run agents with the accounts signed in there. Letting someone else use your account can break its provider's terms.
 
 Manage machines in **Settings > Machines** or with `lithium pair`:
 

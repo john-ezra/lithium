@@ -856,6 +856,15 @@ async fn run(
             // interrupted it is seen as interrupted, by this coming first.
             biased;
             Ok(()) = &mut interrupted, if deadline.is_none() => deadline = Some(Instant::now() + STOP_WITHIN),
+            // Before the agent, which one that never stops writing would keep from ever being ended.
+            () = stopped => {
+                // The agent ends as its future is dropped, which for one with a program of its own takes time.
+                return TurnOutcome::Interrupted(format!(
+                    "You interrupted this turn. The agent had not stopped {} seconds after being asked, so the daemon \
+                     ended the turn without it, and is stopping the agent.",
+                    STOP_WITHIN.as_secs()
+                ));
+            }
             outcome = &mut running => {
                 // An agent that ended on hearing the interrupt heard it after the signal was sent, though this may have
                 // looked for the signal, in the same poll, before it was.
@@ -865,14 +874,6 @@ async fn run(
                     (false, Ok(())) => TurnOutcome::Completed,
                     (false, Err(failed)) => TurnOutcome::Failed(failed),
                 };
-            }
-            () = stopped => {
-                // The agent ends as its future is dropped, which for one with a program of its own takes time.
-                return TurnOutcome::Interrupted(format!(
-                    "You interrupted this turn. The agent had not stopped {} seconds after being asked, so the daemon \
-                     ended the turn without it, and is stopping the agent.",
-                    STOP_WITHIN.as_secs()
-                ));
             }
         }
     }

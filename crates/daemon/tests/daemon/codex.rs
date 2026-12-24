@@ -1044,11 +1044,16 @@ fn tool_server_asks(id: i64, form: Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_model_mode_and_options_a_message_is_sent_on_reach_codex_with_its_turn() {
-    let exchanges = vec![exchange(json!({"id": 3, "method": "turn/start"}), {
-        let [replied, completed] = reply("turn", "Planned.");
-        [turn_started(3, "turn"), replied, completed]
-    })];
+async fn the_model_mode_and_options_a_message_is_sent_on_and_the_users_sandbox_reach_codex_with_its_turn() {
+    let [replied, completed] = reply("turn", "Planned.");
+    let sandbox = json!({"network_access": true, "writable_roots": ["/work/out"], "exclude_slash_tmp": true});
+    let exchanges = vec![
+        exchange(
+            json!({"id": 3, "method": "config/read"}),
+            [json!({"id": 3, "result": {"config": {"sandbox_workspace_write": sandbox}}})],
+        ),
+        exchange(json!({"id": 4, "method": "turn/start"}), [turn_started(4, "turn"), replied, completed]),
+    ];
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
@@ -1064,9 +1069,14 @@ async fn the_model_mode_and_options_a_message_is_sent_on_reach_codex_with_its_tu
 
     let params = &played(&given).await[0][5]["params"];
     assert_eq!(
-        (&params["model"], &params["approvalPolicy"], &params["approvalsReviewer"], &params["sandboxPolicy"]),
-        (&json!("gpt-6.2-sol"), &json!("on-request"), &json!("auto_review"), &json!({"type": "workspaceWrite"}))
+        (&params["model"], &params["approvalPolicy"], &params["approvalsReviewer"]),
+        (&json!("gpt-6.2-sol"), &json!("on-request"), &json!("auto_review"))
     );
+    let sandbox = json!({
+        "type": "workspaceWrite", "networkAccess": true, "writableRoots": ["/work/out"], "excludeSlashTmp": true,
+        "excludeTmpdirEnvVar": false
+    });
+    assert_eq!(params["sandboxPolicy"], sandbox);
     assert_eq!((&params["effort"], &params["serviceTier"]), (&json!("high"), &json!("fast")));
     let settings = json!({"model": "gpt-6.2-sol", "reasoning_effort": "high"});
     assert_eq!(params["collaborationMode"], json!({"mode": "plan", "settings": settings}));

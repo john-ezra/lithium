@@ -37,7 +37,8 @@ use protocol::{
     ModeKind, ModelListParams, ModelListResponse, Notification, NotificationMethod, PROTOCOL_ERRORS, Place,
     RateLimitsReadParams, RateLimitsResponse, RequestId, RequestMethod, RpcError, SCHEMA_OF, SandboxPolicy,
     SkillsListParams, SkillsListResponse, ThreadForkParams, ThreadResponse, ThreadResumeParams, ThreadRevertParams,
-    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
+    ThreadStartParams, TurnConfig, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread,
+    UserInput, WorkspaceWrite,
 };
 use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -53,13 +54,15 @@ use subagents::Natives;
 use tokio::process::Command;
 use translate::{Step, Translator};
 
-fn policy(mode: RuntimeMode) -> (AskForApproval, ApprovalsReviewer, SandboxPolicy) {
+fn policy(mode: RuntimeMode, writes: WorkspaceWrite) -> (AskForApproval, ApprovalsReviewer, SandboxPolicy) {
     match mode {
         RuntimeMode::ApprovalRequired => (AskForApproval::Untrusted, ApprovalsReviewer::User, SandboxPolicy::ReadOnly),
         RuntimeMode::AutoAcceptEdits => {
-            (AskForApproval::OnRequest, ApprovalsReviewer::User, SandboxPolicy::WorkspaceWrite)
+            (AskForApproval::OnRequest, ApprovalsReviewer::User, SandboxPolicy::WorkspaceWrite(writes))
         }
-        RuntimeMode::Auto => (AskForApproval::OnRequest, ApprovalsReviewer::AutoReview, SandboxPolicy::WorkspaceWrite),
+        RuntimeMode::Auto => {
+            (AskForApproval::OnRequest, ApprovalsReviewer::AutoReview, SandboxPolicy::WorkspaceWrite(writes))
+        }
         // `never` would also turn away what Codex asks of the user's apps and tools before the user could see it.
         RuntimeMode::FullAccess => {
             let granular = Granular {
@@ -414,7 +417,7 @@ impl Server {
         &mut self,
         turn: &mut Turn,
         begin: TurnInput<'_>,
-        summary: String,
+        config: TurnConfig,
     ) -> Result<(RequestId, OwedAnswer), TurnFailed> {
         let input = match begin {
             TurnInput::Message(text) => input(text, turn.attachments()).await?,
@@ -429,7 +432,8 @@ impl Server {
         };
         turn.handing_over()?;
         let Selection { model, mode, plan, mut options } = turn.selection();
-        let (approval_policy, approvals_reviewer, sandbox_policy) = policy(mode);
+        let (approval_policy, approvals_reviewer, sandbox_policy) =
+            policy(mode, config.sandbox_workspace_write.unwrap_or_default());
         let mut chosen = |option: &str| options.remove(option).map(|value| value.id);
         let (effort, service_tier) = (chosen(EFFORT), chosen(SERVICE_TIER));
         // Sent with every turn, so that a turn after Plan leaves it. Its effort would take over from the turn's own.
@@ -442,7 +446,7 @@ impl Server {
         let guidance = Guidance { harness: "Codex", model: runs_on, effort: effort.as_deref(), tools };
         let additional_context = additional_context(&guidance);
         let params = TurnStartParams {
-            summary,
+            summary: config.model_reasoning_summary.unwrap_or_else(|| "auto".to_owned()),
             thread_id: self.conversation.clone(),
             input,
             model,
@@ -819,20 +823,21 @@ impl CodexAgent {
                     None => return Ok(None),
                 },
             };
-            // Some models default to no summaries. An explicit choice in the project's config wins on every turn.
-            let mut summary = None;
+            // Some models default to no summaries, and a sandbox sent bare allows only what Codex does by default. An
+            // explicit choice in the project's config wins on every turn.
+            let mut config = TurnConfig::default();
             if !matches!(begin, TurnInput::Compact) {
                 let cwd = self.folder.to_str().expect("a thread's folder is valid UTF-8").to_owned();
                 let read = ClientRequest::ConfigRead(protocol::ConfigReadParams { cwd, include_layers: false });
                 match until_interrupted(turn, server.call::<protocol::ConfigReadResponse>(read)).await {
                     None => return Ok(None),
-                    Some(Ok(answer)) => summary = answer.config.model_reasoning_summary,
+                    Some(Ok(answer)) => config = answer.config,
                     Some(Err(CallFailure::Stopped(_))) if reused => continue,
                     Some(Err(CallFailure::Stopped(why))) => return Err(unsent(why)),
                     Some(Err(CallFailure::Refused(_) | CallFailure::Unreadable)) => {}
                 }
             }
-            let (started, owed) = match server.start(turn, begin, summary.unwrap_or_else(|| "auto".to_owned())).await {
+            let (started, owed) = match server.start(turn, begin, config).await {
                 Ok(started) => started,
                 Err(failed) => {
                     if reused {
