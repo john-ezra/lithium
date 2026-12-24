@@ -1,8 +1,9 @@
 //! The updates page's rules are the client library's, in [`lithium_client::settings::Updates`]; this carries what they
 //! ask to this interface's daemons and hears the answers for them.
 
-use super::{Answer, Context};
+use super::{Answer, Context, Settings, TerminalFit};
 use crate::feature::Ask;
+use crate::fit::{columns, cut_end};
 use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{Member, ReleaseAction};
 use lithium_client::link::Outage;
@@ -10,6 +11,9 @@ use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
 use lithium_client::settings::Releases;
+use lithium_client::settings::{Fit, UpdateReview};
+use opentui::native::WrapMode;
+use opentui::prelude::*;
 
 pub use lithium_client::settings::Manage;
 
@@ -67,6 +71,85 @@ fn apart(daemons: &Daemons) -> Vec<String> {
     let outage = |machine| daemons.down(machine).map(|down| down.outage);
     let apart = |machine: &Machine| matches!(outage(*machine), Some(Outage::Older | Outage::Newer));
     machines.all().into_iter().filter(apart).map(|machine| machines.name(machine)).collect()
+}
+
+impl Settings {
+    pub(super) fn draw_review(&self, fit: &TerminalFit<'_>, mut review: UpdateReview, room: usize) {
+        let app = fit.app;
+        let theme = app.theme();
+        let mut lines = Vec::new();
+        let muted = theme.muted;
+        let text = theme.foreground;
+        let paragraph = |s: &str, color| fit.wrapped(&fit.one_line(s)).into_iter().map(move |part| (part, color));
+        if !review.subtitle.is_empty() {
+            lines.extend(paragraph(&review.subtitle, muted));
+            lines.push((String::new(), muted));
+        }
+        for warning in &review.warnings {
+            lines.extend(paragraph(warning, theme.warning));
+        }
+        if !review.warnings.is_empty() {
+            lines.push((String::new(), muted));
+        }
+
+        let mut widths = vec![0; review.columns.len()];
+        for row in std::iter::once(&mut review.columns).chain(&mut review.machines) {
+            for (cell, width) in row.iter_mut().zip(&mut widths) {
+                *cell = fit.one_line(cell);
+                *width = (*width).max(columns(app, cell));
+            }
+        }
+        let spare = fit.inside.saturating_sub(widths.iter().sum());
+        let gap = (spare / (widths.len() - 1)).min(3);
+        if gap > 0 {
+            let aligned = |cells: &[String]| {
+                let mut line = String::new();
+                for (i, cell) in cells.iter().enumerate() {
+                    line.push_str(cell);
+                    if i + 1 < cells.len() {
+                        line.push_str(&" ".repeat(widths[i] - columns(app, cell) + gap));
+                    }
+                }
+                line
+            };
+            lines.push((aligned(&review.columns), muted));
+            lines.extend(review.machines.iter().map(|row| (aligned(row), text)));
+        } else {
+            // Keep every version beside its package when the table would run past the edge.
+            for row in &review.machines {
+                lines.extend(paragraph(&row[0], text));
+                for (name, value) in review.columns.iter().zip(row).skip(1) {
+                    if value != "-" {
+                        lines.extend(paragraph(&format!("{name} {value}"), muted));
+                    }
+                }
+            }
+        }
+        if !review.skipped.is_empty() {
+            lines.push((String::new(), muted));
+            lines.push(("Skipped".into(), muted));
+            for (machine, why) in review.skipped {
+                lines.extend(paragraph(&format!("{machine} · {why}"), text));
+            }
+        }
+        lines.push((String::new(), muted));
+        for note in &review.notes {
+            lines.extend(paragraph(note, text));
+        }
+
+        if room == 1 {
+            lines.retain(|(line, _)| !line.is_empty());
+        }
+        let shown = self.window.show(lines.len(), room, None);
+        let scope = if room < lines.len() { "PgUp/PgDn" } else { "" };
+        self.scope.set_text(scope);
+        self.title.set_text(cut_end(app, &review.title, fit.inside.saturating_sub(scope.len() + 1)));
+        self.notice.visible(false);
+        self.rows.clear();
+        for (line, color) in lines.drain(shown) {
+            self.rows.add(&Text::new(app, line).height(1).padding_x(1).wrap(WrapMode::None).fg(color));
+        }
+    }
 }
 
 #[cfg(test)]

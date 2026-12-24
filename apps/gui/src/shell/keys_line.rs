@@ -49,7 +49,7 @@ impl Shell {
 
     fn hints_now(&self, cx: &App) -> Vec<Hint> {
         match &self.confirming {
-            Some(_) => confirming::hints(),
+            Some(asking) => confirming::hints(asking),
             None => self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default(),
         }
     }
@@ -136,6 +136,9 @@ impl Shell {
         let framed = div().relative().max_w_full().flex().flex_col().child(measured);
         let framed = match self.covers() {
             true => framed.size_full().child(div().flex_1().min_h_0().child(panel)),
+            false if self.confirming.as_ref().is_some_and(|c| c.reviewing_updates()) => {
+                framed.max_h_full().child(panel)
+            }
             false => framed.child(panel),
         };
         framed.children(self.dialog_keys(window, cx))

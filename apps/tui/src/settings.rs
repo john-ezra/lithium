@@ -121,7 +121,7 @@ impl Act {
         match self {
             Self::Remove(at) => ProjectRow::Remove(at).confirmation(),
             Self::MakeHome { of, to } => ProjectRow::MakeHome { of, to }.confirmation(),
-            Self::Manage(Manage::Install(_)) => Some("Install"),
+            Self::Manage(Manage::Install(_)) => Some("Update"),
             Self::Configure(action) => action.confirmation(),
             _ => None,
         }
@@ -457,6 +457,13 @@ impl Settings {
             return None;
         }
         if let Some(asking) = &mut self.asking {
+            if matches!(asking.act, Act::Manage(Manage::Install(_)))
+                && (key.matches("pageup") || key.matches("pagedown"))
+            {
+                let page = usize::from(self.room.height()).saturating_sub(2 + self.named.rows()).max(1) as isize;
+                self.window.scroll(if key.matches("pageup") { -page } else { page });
+                return None;
+            }
             let answer = asking.choice.key(key)?;
             let asking = self.asking.take()?;
             return (answer == 1).then_some(SettingsChoice::Act(asking.act));
@@ -540,7 +547,10 @@ impl Settings {
                             Some(why) => self.tell(&why),
                             None => {
                                 match act {
-                                    Act::Manage(Manage::Install(only)) => self.updates.select(only),
+                                    Act::Manage(Manage::Install(only)) => {
+                                        self.updates.select(only);
+                                        self.window.to_first();
+                                    }
                                     Act::Configure(action) => self.configuration.asking(action),
                                     _ => {}
                                 }
@@ -627,9 +637,7 @@ impl Settings {
                 }
             }
             Section::Updates => {
-                let confirming_all =
-                    matches!(self.asking.as_ref().map(|a| a.act), Some(Act::Manage(Manage::Install(None))));
-                lines = self.updates.lines(&fit, confirming_all, (Act::StartupChecks, held.startup_checks));
+                lines = self.updates.lines(&fit, (Act::StartupChecks, held.startup_checks));
             }
             Section::Providers => lines = self.providers(held, &fit, indexing),
             Section::Threads => lines = settings::threads(held.mode, held.agents_start_fast),

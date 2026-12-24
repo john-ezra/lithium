@@ -264,6 +264,7 @@ pub struct Confirmation {
     pub question: Question,
     /// What going on costs, under the question.
     pub says: String,
+    pub updates: Option<Box<lithium_client::settings::UpdateReview>>,
     /// The word of each button, left to right: first the safe one, as "Keep", then each way on, as "Delete".
     pub choices: Vec<String>,
     /// What going on loses that no later step brings back, as a worktree's uncommitted changes, said in the warning
@@ -278,7 +279,7 @@ impl Confirmation {
         choices: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         let choices = choices.into_iter().map(Into::into).collect();
-        Self { question: question.into(), says: says.into(), choices, warns: None }
+        Self { question: question.into(), says: says.into(), choices, warns: None, updates: None }
     }
 
     pub fn warning(self, warns: Option<String>) -> Self {

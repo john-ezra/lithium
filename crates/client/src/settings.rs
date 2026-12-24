@@ -21,7 +21,9 @@ pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
 pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
 pub use sign_ins::SignIns;
-pub use updates::{Manage, Releases, STARTUP_CHECK_AFTER, Updates, availability, found, package_versions};
+pub use updates::{
+    Manage, Releases, STARTUP_CHECK_AFTER, UpdateReview, Updates, availability, found, package_versions,
+};
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
 use crate::machine::Machine;

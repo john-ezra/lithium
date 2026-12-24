@@ -101,7 +101,7 @@ impl Updates {
     /// user backs out.
     pub fn lines(&self, cx: &App) -> Vec<Line> {
         let startup = (super::Act::Updates(Act::StartupChecks), preferences::checks_updates_on_startup(cx));
-        self.model.lines(&DesktopFit, false, startup)
+        self.model.lines(&DesktopFit, startup)
     }
 
     pub fn detail_title(&self) -> Option<String> {
@@ -125,9 +125,11 @@ impl Updates {
     /// Installing asks first, as the terminal interface does, with the machines it would update ready as it asks.
     pub fn confirm_install(&mut self, only: Option<usize>) -> Option<Confirmation> {
         self.model.select(only);
-        let (question, costs) = self.model.install_asked(only)?;
+        let review = self.model.install_asked(only)?;
         self.confirming = Some(only);
-        Some(Confirmation::new(question, costs, ["Cancel", "Install"]))
+        let mut asked = Confirmation::new(review.title.clone(), "", ["Cancel", "Update"]);
+        asked.updates = Some(Box::new(review));
+        Some(asked)
     }
 
     pub fn forget_asked(&mut self) {
