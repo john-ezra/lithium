@@ -277,6 +277,11 @@ impl Manager {
     }
 
     pub(super) fn enabled(self, name: &str) -> Result<bool, String> {
+        let output = self.query(name).output().map_err(|e| format!("Cannot check startup at login: {e}"))?;
+        self.startup_state(name, output)
+    }
+
+    pub(super) fn query(self, name: &str) -> Command {
         let mut command = match self {
             Self::Systemd => {
                 let mut command = Command::new("systemctl");
@@ -294,8 +299,11 @@ impl Manager {
                 command
             }
         };
-        let output =
-            command.stdin(Stdio::null()).output().map_err(|e| format!("Cannot check startup at login: {e}"))?;
+        command.stdin(Stdio::null());
+        command
+    }
+
+    pub(super) fn startup_state(self, name: &str, output: std::process::Output) -> Result<bool, String> {
         let text = String::from_utf8_lossy(&output.stdout);
         match self {
             Self::Systemd => match text.trim() {

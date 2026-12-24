@@ -203,7 +203,7 @@ struct StoredAccount {
 }
 
 #[derive(Serialize, Deserialize)]
-struct File {
+pub(crate) struct File {
     version: u32,
     #[serde(default)]
     enabled_providers: BTreeSet<String>,
@@ -211,6 +211,23 @@ struct File {
 }
 
 impl File {
+    pub(crate) fn read(path: &Path) -> io::Result<Option<Self>> {
+        match std::fs::read(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+            Ok(bytes) => {
+                let unreadable = |why: String| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("accounts.json cannot be read: {why}"))
+                };
+                let file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+                if !matches!(file.version, 1 | VERSION) {
+                    return Err(unreadable(format!("unsupported version {}", file.version)));
+                }
+                Ok(Some(file))
+            }
+        }
+    }
+
     fn save(&self, path: &Path) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).expect("the accounts can be written as JSON");
         replace(path, &bytes)
@@ -270,20 +287,7 @@ impl Accounts {
         takes_work: bool,
         used: impl FnOnce() -> HashSet<String>,
     ) -> io::Result<Self> {
-        let previous = match std::fs::read(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-            Ok(bytes) => {
-                let unreadable = |why: String| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("accounts.json cannot be read: {why}"))
-                };
-                let file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-                if !matches!(file.version, 1 | VERSION) {
-                    return Err(unreadable(format!("unsupported version {}", file.version)));
-                }
-                Some(file)
-            }
-        };
+        let previous = File::read(&path)?;
         let upgrade = previous.as_ref().is_some_and(|file| file.version == 1);
         let migrate = previous.is_none() || upgrade;
         let mut file = previous.unwrap_or_else(|| File {

@@ -178,6 +178,16 @@ Known gaps:
 - Neither `lithium uninstall` nor `lithiumd uninstall` works on Windows. Run `lithiumd service uninstall`, or `schtasks /Delete /TN lithiumd` if installed from an administrator shell, then delete `~\.lithium\versions`.
 - Signed-in providers and pairing on Windows are untried. The service ignores PowerShell profile `PATH` additions.
 
+### Checking an installation
+
+Run `lithium doctor` on the machine you want to check. If the terminal app is missing or won't start, `lithiumd doctor` runs the same checks. On a desktop-only install you may need to run `~/.local/bin/lithiumd doctor`.
+
+Doctor checks the selected packages and their protocol versions, the data folder and startup settings, the login service and the local daemon connection. It checks command links in the install script's command directory. If you moved the links, set `LITHIUM_INSTALL_BIN_DIR` to that directory. For a standalone build it skips the package checks.
+
+An idle daemon is normal when startup at login is off. If a daemon answers, doctor compares its version and both protocols with the installed daemon. A headless installation needs no interface.
+
+Doctor suggests a repair for each problem. It leaves files and services alone, runs no providers and contacts no other machines. It exits with `0` if the checks pass or `1` if it finds a problem or cannot finish a check. Run it again after making repairs.
+
 ### Upgrading
 
 Open **Settings > Updates** (`Ctrl+X Shift+U`) to check package versions and switch channels between Stable and Dev for one machine or the whole group. You can also turn on **Check group on startup** for this machine, which starts off by default, and update one or all ready machines. From the terminal, run:
@@ -231,6 +241,7 @@ lithium thread send [--on <machine>] <id> <message> [--wait] [--json]
 lithium thread show [--on <machine>] <id> [--messages <n>] [--json]
 lithium pair ...
 lithium preferences ...
+lithium doctor
 lithium update ...
 lithium uninstall ...
 
@@ -240,6 +251,7 @@ lithium-gui --resume <file>
 lithium-gui launcher (install | uninstall)
 
 lithiumd [--login]
+lithiumd doctor
 lithiumd service ...
 lithiumd uninstall ...
 ```

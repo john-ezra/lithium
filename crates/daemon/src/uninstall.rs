@@ -5,10 +5,11 @@
 //! this command. So the daemon is stopped before anything is removed: a command that ends with it has removed
 //! nothing that a second run, from a terminal of the user's own, needs.
 
+use crate::local_daemon::LocalDaemon;
 use crate::machines::{Departure, Membership};
 use crate::service::{self, Service};
-use lithium_local::{LocalUser, Reader, Writer, local_socket_path};
-use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, StopOffer};
+use lithium_local::local_socket_path;
+use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, StopOffer};
 use lithium_protocol::{Home, canonical, decode, encode};
 use lithium_update::{Installer, Interface, LauncherEntry, PROGRAMS, command_folders};
 use std::ffi::OsString;
@@ -16,7 +17,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 #[cfg(unix)]
 mod cleanup;
@@ -427,8 +428,7 @@ enum Listening {
 /// The daemon that runs from this installation, on the connection it was asked over, which ends when it does.
 struct Running {
     runtime: tokio::runtime::Runtime,
-    reader: BufReader<Reader>,
-    writer: Writer,
+    connection: LocalDaemon,
     offer: StopOffer,
 }
 
@@ -447,7 +447,7 @@ impl Listening {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
         let runtime = runtime.map_err(|error| format!("cannot ask the daemon: {error}"))?;
         let asked = runtime.block_on(async { tokio::time::timeout(ANSWERED_WITHIN, asked(&socket)).await });
-        let (reader, writer, offer) = match asked {
+        let (connection, offer) = match asked {
             Ok(Ok(Some(asked))) => asked,
             Ok(Ok(None)) => return Ok(Self::Nothing),
             Ok(Err(why)) => return Err(unasked(why)),
@@ -456,7 +456,7 @@ impl Listening {
         if !installer.holds(Path::new(&offer.program)) {
             return Ok(Self::Elsewhere(offer.program));
         }
-        Ok(Self::Here(Running { runtime, reader, writer, offer }))
+        Ok(Self::Here(Running { runtime, connection, offer }))
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -487,11 +487,17 @@ impl Running {
     fn stop(mut self) -> Result<(), String> {
         let ended = async {
             // A daemon that has ended since takes no request, and has nothing left to stop.
-            if self.writer.write_all(&encode(&MachinesRequest::Stop { offer: Some(self.offer.offer) })).await.is_err() {
+            if self
+                .connection
+                .writer
+                .write_all(&encode(&MachinesRequest::Stop { offer: Some(self.offer.offer) }))
+                .await
+                .is_err()
+            {
                 return None;
             }
             let mut line = String::new();
-            while self.reader.read_line(&mut line).await.is_ok_and(|read| read > 0) {
+            while self.connection.reader.read_line(&mut line).await.is_ok_and(|read| read > 0) {
                 if let Ok(MachinesAnswer::Refused { reason }) = decode(&line) {
                     return Some(reason);
                 }
@@ -510,39 +516,14 @@ impl Running {
     }
 }
 
-/// `None` where nothing listens. The daemon greets a client of threads first, and is then told this one asks of the
-/// machine.
-async fn asked(socket: &Path) -> Result<Option<(BufReader<Reader>, Writer, StopOffer)>, String> {
-    let stream = match lithium_local::connect(socket).await {
-        Ok(stream) => stream,
-        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    let said = |error: io::Error| error.to_string();
-    LocalUser::of_peer(&stream).and_then(|peer| LocalUser::current().check_peer(&peer)).map_err(said)?;
-    let (reader, mut writer) = lithium_local::split(stream);
-    let mut reader = BufReader::new(reader);
-    line(&mut reader).await?;
-    writer.write_all(&encode(&MachinesHello::current())).await.map_err(said)?;
-    let hello: MachinesHello = decode(&line(&mut reader).await?).map_err(|error| format!("its greeting {error}"))?;
-    if !hello.can_stop() {
+async fn asked(socket: &Path) -> Result<Option<(LocalDaemon, StopOffer)>, String> {
+    let Some((mut daemon, _, machines)) = LocalDaemon::connect(socket).await? else { return Ok(None) };
+    if !machines.can_stop() {
         return Err("it is from before this command".to_owned());
     }
-    writer.write_all(&encode(&MachinesRequest::Stop { offer: None })).await.map_err(said)?;
-    match decode(&line(&mut reader).await?) {
-        Ok(MachinesAnswer::Stop { offer }) => Ok(Some((reader, writer, offer))),
-        Ok(MachinesAnswer::Refused { reason }) => Err(reason),
+    match daemon.ask(MachinesRequest::Stop { offer: None }).await? {
+        MachinesAnswer::Stop { offer } => Ok(Some((daemon, offer))),
+        MachinesAnswer::Refused { reason } => Err(reason),
         _ => Err("it answered with what was not asked".to_owned()),
-    }
-}
-
-async fn line(reader: &mut BufReader<Reader>) -> Result<String, String> {
-    let mut line = String::new();
-    match reader.read_line(&mut line).await {
-        Ok(0) => Err("it closed the connection".to_owned()),
-        Ok(_) => Ok(line),
-        Err(error) => Err(error.to_string()),
     }
 }

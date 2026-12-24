@@ -89,7 +89,7 @@ pub fn split(stream: UnixStream) -> (Reader, Writer) {
 /// The `<uid>` is there because other accounts may share the temporary directory. Where that path is too long to bind,
 /// the socket is in the home, which no other account can write to; a shorter place in a shared `/tmp` is one another
 /// account could take first.
-pub(crate) fn usual_socket_path() -> PathBuf {
+pub fn usual_socket_path() -> PathBuf {
     let usual = match std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty()) {
         Some(runtime) => PathBuf::from(runtime).join("lithium"),
         None => std::env::temp_dir().join(format!("lithium-{}", current_user())),

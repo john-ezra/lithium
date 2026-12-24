@@ -13,6 +13,7 @@ pub struct Components {
     pub channel: Channel,
     pub versions: Vec<PackageVersion>,
     pub threads: u32,
+    pub machines: u32,
     /// Of the release a set or a plan came from. Empty for mise's packages, each of which has a collection of its
     /// own, and whose programs say nothing of the rows.
     tag: String,
@@ -61,16 +62,17 @@ impl Components {
         if !versions.iter().any(|p| p.name == "lithiumd") {
             return Err("The daemon is missing from the installation".into());
         }
-        Ok(Self { channel, tag: tag.into(), versions, threads: compatible.unwrap().0, manifest })
+        let (threads, machines, _) = compatible.unwrap();
+        Ok(Self { channel, tag: tag.into(), versions, threads, machines, manifest })
     }
 
     /// What mise holds, as the programs themselves tell it. Their protocols are not compared: mise switches each
     /// package on its own, and the plan that follows refuses a selection that cannot run together.
-    pub(crate) fn held(versions: Vec<PackageVersion>, threads: u32) -> Result<Self, String> {
+    pub(crate) fn held(versions: Vec<PackageVersion>, threads: u32, machines: u32) -> Result<Self, String> {
         let daemon =
             versions.iter().find(|p| p.name == "lithiumd").ok_or("The daemon is missing from the installation")?;
         let channel = channel_of(&daemon.version)?;
-        Ok(Self { channel, versions, threads, tag: String::new(), manifest: String::new() })
+        Ok(Self { channel, versions, threads, machines, tag: String::new(), manifest: String::new() })
     }
 
     /// The release's tag without its channel, which is what mise knows the collection by.
