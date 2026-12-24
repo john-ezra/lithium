@@ -529,8 +529,9 @@ impl Link {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::unanswered(io::Error::new(
                 error.kind(),
                 format!(
-                    "no daemon is listening at {}. Open Lithium on this machine or run `lithiumd` in a terminal",
-                    path.display()
+                    "no daemon is listening at {}. Open Lithium on this machine or run `{} serve` in a terminal",
+                    path.display(),
+                    lithium_update::command_name()
                 ),
             )),
             // The socket and the directories to it are this account's own wherever its daemon serves.

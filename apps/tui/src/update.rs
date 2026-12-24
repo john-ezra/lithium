@@ -265,7 +265,7 @@ impl Update {
                 return true;
             }
             Ok(done) => println!(
-                "lithiumd service restart said: {}. {still}",
+                "lithium service restart said: {}. {still}",
                 printable_line(&String::from_utf8_lossy(&done.stderr))
             ),
             Err(error) => println!("Cannot run {}: {error}. {still}", self.daemon.display()),

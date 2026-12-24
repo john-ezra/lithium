@@ -1,7 +1,7 @@
 use super::{Report, WITHIN, line};
 use lithium_protocol::machines::MACHINES_VERSION;
 use lithium_protocol::{PACKAGE_VERSION, PROTOCOL_VERSION, canonical, started_as};
-use lithium_update::{Installer, PROGRAMS};
+use lithium_update::{Installer, PROGRAMS, command_name};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
@@ -38,6 +38,8 @@ pub(super) async fn check(report: &mut Report) {
         Installer::Mise { .. } => return,
     };
     let bin = manifest.as_ref().and_then(|_| command_folder());
+    let without_desktop =
+        format!("Run '{} uninstall --desktop' to remove just the desktop app, then reinstall it.", command_name());
     for name in PROGRAMS {
         let expected = manifest.as_ref().and_then(|installed| installed.version(name));
         if manifest.is_some() && expected.is_none() {
@@ -45,8 +47,9 @@ pub(super) async fn check(report: &mut Report) {
         }
         let remedy = match name {
             _ if manifest.is_none() => "Check your mise selection and reinstall the affected Lithium tool with mise.",
+            // `lithium` may not start.
             "lithium" => "Run 'lithiumd uninstall --tui' to remove just the terminal app, then reinstall it.",
-            "lithium-gui" => "Run 'lithiumd uninstall --desktop' to remove just the desktop app, then reinstall it.",
+            "lithium-gui" => &without_desktop,
             _ => "Check the daemon package and the versions/current link.",
         };
         let path = match installer.program(name) {

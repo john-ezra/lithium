@@ -49,6 +49,28 @@ esac
     }
 }
 
+/// The login service's file names the daemon by the path it was reached by. A set's own folder goes once an update has
+/// replaced it, and the service would then start nothing at the next login.
+#[test]
+fn the_login_service_is_installed_by_a_path_that_an_update_keeps() {
+    let folder = TestFolder::new("lithium-service", 0);
+    let set = folder.path().join("versions/set-1/bin");
+    fs::create_dir_all(&set).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_lithium"), set.join("lithium")).unwrap();
+    lithium_testing::program(&set, "lithiumd", "#!/bin/sh\necho \"$0 $*\"\n");
+    symlink("set-1", folder.path().join("versions/current")).unwrap();
+    let commands = folder.path().join("bin");
+    fs::create_dir(&commands).unwrap();
+    for name in ["lithium", "lithiumd"] {
+        symlink(folder.path().join("versions/current/bin").join(name), commands.join(name)).unwrap();
+    }
+
+    let reached = Command::new(commands.join("lithium")).args(["service", "install"]).output().unwrap();
+
+    let expected = format!("{} service install\n", commands.join("lithiumd").display());
+    assert_eq!(String::from_utf8(reached.stdout).unwrap(), expected);
+}
+
 /// A local release with an independently versioned daemon and two interfaces.
 #[cfg(target_os = "linux")]
 fn publish(release: &Path, tag: &str, patch: u32) -> std::path::PathBuf {

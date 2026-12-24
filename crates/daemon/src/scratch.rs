@@ -45,7 +45,7 @@ impl Scratch {
             return Err(format!(
                 "threads without a project are off because Lithium's home {home} is inside the Git repository \
                  {top}. If that repository was made by mistake, move {top}/.git out of the way; otherwise point \
-                 LITHIUM_HOME at a folder outside it. Then restart lithiumd."
+                 LITHIUM_HOME at a folder outside it. Then restart the daemon."
             ));
         }
         resolved(&self.home.scratch()).into_os_string().into_string().map_err(|_| unavailable())

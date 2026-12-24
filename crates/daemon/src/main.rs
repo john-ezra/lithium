@@ -1,5 +1,6 @@
 use lithium_local::local_socket_path;
 use lithium_protocol::{Home, ON_OPEN, RESTART_PENDING, canonical, log_panics_by_place_only, refuse_unread_settings};
+use lithium_update::command_name;
 use lithiumd::{
     Agents, Antigravity, Bridge, Claude, Codex, DOCTOR_COMMAND, Git, LOGIN, LocalSocket, Provider, ProviderParts,
     SERVICE_COMMAND, Store, TOOLS_MODE, Terminals, TestAgent, UNINSTALL_COMMAND, bridge, claude_writer, codex_writer,
@@ -19,11 +20,11 @@ mod stop;
 /// A backstop: each agent's ending is bounded on its own, well within this.
 const STOPPED_WITHIN: Duration = Duration::from_secs(10);
 
+/// Runs the daemon as no word at all does.
+const SERVE_COMMAND: &str = "serve";
+
 const HELP: &str = "\
 Usage: lithiumd [--login]
-       lithiumd doctor
-       lithiumd service <command>
-       lithiumd uninstall [options]
 
 Run the daemon in the foreground.
 
@@ -31,9 +32,25 @@ Run the daemon in the foreground.
   -h, --help     Show help
   -V, --version  Show the daemon version
 
-Run 'lithiumd doctor' to check this installation and get repair advice.
-Run 'lithiumd service --help' to manage the login service.
-Run 'lithiumd uninstall --help' to remove Lithium or one interface.";
+Run 'lithium --help' for the commands that manage Lithium. On a machine
+without the terminal app, lithiumd takes these itself:
+
+  lithiumd doctor     Check this installation and suggest repairs
+  lithiumd serve      Run the daemon in this terminal
+  lithiumd service    Start the daemon at login
+  lithiumd uninstall  Remove Lithium or one interface";
+
+fn serve_help(lithium: &str) -> String {
+    format!(
+        "\
+Usage: {lithium} serve
+
+Run the daemon in this terminal until you press Ctrl+C, with its log on
+screen. Stopping it ends running turns and processes in thread terminals.
+
+To start the daemon at login instead, run {lithium} service install."
+    )
+}
 
 /// The tool bridge needs a runtime only for Windows pipes.
 fn main() -> ExitCode {
@@ -51,6 +68,20 @@ fn main() -> ExitCode {
     }
     if first.as_deref().is_some_and(|word| word == UNINSTALL_COMMAND) {
         return uninstall(args);
+    }
+    if first.as_deref().is_some_and(|word| word == SERVE_COMMAND) {
+        let lithium = command_name();
+        return match args.next() {
+            None => run(false, false),
+            Some(flag) if flag == "--help" || flag == "-h" => {
+                println!("{}", serve_help(lithium));
+                ExitCode::SUCCESS
+            }
+            Some(_) => {
+                eprintln!("{lithium}: unexpected argument\n\nRun '{lithium} serve --help' for usage.");
+                ExitCode::FAILURE
+            }
+        };
     }
     let login = first.as_deref().is_some_and(|word| word == LOGIN);
     let on_open = first.as_deref().is_some_and(|word| word == ON_OPEN);
@@ -82,42 +113,44 @@ fn main() -> ExitCode {
             eprintln!("lithiumd: unexpected argument\n\nRun 'lithiumd --help' for usage.");
             ExitCode::FAILURE
         }
-        None => {
-            #[cfg(unix)]
-            if on_open {
-                // Leave the opening terminal's session before any agents inherit it. On restart we already lead ours.
-                // SAFETY: these calls read or change only this process's session, with no pointers.
-                if unsafe { libc::getsid(0) != libc::getpid() && libc::setsid() == -1 } {
-                    eprintln!("lithiumd: cannot detach from the terminal: {}", std::io::Error::last_os_error());
-                    return ExitCode::FAILURE;
-                }
-            }
-            if on_open {
-                match lithiumd::start_if_enabled() {
-                    Ok(true) => return ExitCode::SUCCESS,
-                    Ok(false) => {}
-                    Err(error) => {
-                        eprintln!("lithiumd: {error}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            }
-            if login {
-                name_this_program_anew();
-            }
-            if login || on_open {
-                take_login_environment();
-            }
-            #[cfg(unix)]
-            raise_open_files_limit();
-            let mut restart = false;
-            let result = daemon(&mut restart);
-            if restart && result == ExitCode::SUCCESS {
-                return relaunch();
-            }
-            result
+        None => run(login, on_open),
+    }
+}
+
+fn run(login: bool, on_open: bool) -> ExitCode {
+    #[cfg(unix)]
+    if on_open {
+        // Leave the opening terminal's session before any agents inherit it. On restart we already lead ours.
+        // SAFETY: these calls read or change only this process's session, with no pointers.
+        if unsafe { libc::getsid(0) != libc::getpid() && libc::setsid() == -1 } {
+            eprintln!("lithiumd: cannot detach from the terminal: {}", std::io::Error::last_os_error());
+            return ExitCode::FAILURE;
         }
     }
+    if on_open {
+        match lithiumd::start_if_enabled() {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("lithiumd: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    if login {
+        name_this_program_anew();
+    }
+    if login || on_open {
+        take_login_environment();
+    }
+    #[cfg(unix)]
+    raise_open_files_limit();
+    let mut restart = false;
+    let result = daemon(&mut restart);
+    if restart && result == ExitCode::SUCCESS {
+        return relaunch();
+    }
+    result
 }
 
 // The installer uses the same channel as Settings when adding another interface.

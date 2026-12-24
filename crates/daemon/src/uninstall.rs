@@ -11,7 +11,7 @@ use crate::service::{self, Service};
 use lithium_local::local_socket_path;
 use lithium_protocol::machines::{MachinesAnswer, MachinesRequest, StopOffer};
 use lithium_protocol::{Home, canonical, decode, encode};
-use lithium_update::{Installer, Interface, LauncherEntry, PROGRAMS, command_folders};
+use lithium_update::{Installer, Interface, LauncherEntry, PROGRAMS, command_folders, command_name};
 use std::ffi::OsString;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -32,9 +32,11 @@ mod work;
 
 pub const COMMAND: &str = "uninstall";
 
-const HELP: &str = "\
-Usage: lithiumd uninstall [--tui | --desktop] [--dry-run | --yes]
-       lithiumd uninstall [--keep-service | --purge] [--dry-run | --yes]
+fn help(lithium: &str) -> String {
+    format!(
+        "\
+Usage: {lithium} uninstall [--tui | --desktop] [--dry-run | --yes]
+       {lithium} uninstall [--keep-service | --purge] [--dry-run | --yes]
 
 Remove Lithium from this machine: the login service, the command links,
 the desktop launcher entry and the installed programs. A full uninstall
@@ -45,7 +47,7 @@ data separately. Keeping it is the default.
   --desktop       Remove only the desktop app
   --keep-service  Stop the login service but keep its file, for another
                   installation to take over with
-                  lithiumd service install --keep-settings
+                  {lithium} service install --keep-settings
   --purge         Also remove private data and the macOS service log.
                   Keep agent configuration, skills and work in place.
   --dry-run       Show what would be removed and what work would end
@@ -53,7 +55,9 @@ data separately. Keeping it is the default.
                   --purge. Required without a terminal
 
 Stopping the daemon ends running turns and processes in thread terminals.
-Removing one interface leaves the daemon and its work running.";
+Removing one interface leaves the daemon and its work running."
+    )
+}
 
 const ANSWERED_WITHIN: Duration = Duration::from_secs(10);
 
@@ -70,10 +74,11 @@ struct Options {
 }
 
 pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let lithium = command_name();
     let args: Vec<_> = args.collect();
     let words: Vec<_> = args.iter().map(|word| word.to_str().unwrap_or_default()).collect();
     if words.iter().any(|word| matches!(*word, "-h" | "--help")) {
-        println!("{HELP}");
+        println!("{}", help(lithium));
         return ExitCode::SUCCESS;
     }
     let mut options = Options::default();
@@ -100,13 +105,13 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
         mistaken = Some("choose --dry-run or --yes");
     }
     if let Some(mistaken) = mistaken {
-        eprintln!("lithiumd: {mistaken}\n\nRun 'lithiumd uninstall --help' for usage.");
+        eprintln!("{lithium}: {mistaken}\n\nRun '{lithium} uninstall --help' for usage.");
         return ExitCode::FAILURE;
     }
     match uninstall(&options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("lithiumd: {error}");
+            eprintln!("{lithium}: {error}");
             ExitCode::FAILURE
         }
     }
@@ -114,11 +119,9 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
 
 fn uninstall(options: &Options) -> Result<(), String> {
     if cfg!(windows) {
-        return Err(
-            "uninstall does not work on Windows yet. Run lithiumd service uninstall, then delete the versions \
+        return Err("uninstall does not work on Windows yet. Run lithium service uninstall, then delete the versions \
                     folder in Lithium's home."
-                .to_owned(),
-        );
+            .to_owned());
     }
     let found = |error: io::Error| format!("cannot find this program: {error}");
     let program = std::env::current_exe().and_then(canonical).map_err(found)?;
@@ -275,7 +278,7 @@ fn check_other_installation(home: &Home) -> Result<(), String> {
 fn remove_interface(installer: &Installer, interface: Interface, options: &Options) -> Result<(), String> {
     let (name, package) = (named(interface), interface.package());
     let Some(components) = installer.components()? else {
-        return Err("this installation is one combined package, which has no separate interface to remove. lithiumd \
+        return Err("this installation is one combined package, which has no separate interface to remove. lithium \
                     uninstall removes all of it."
             .to_owned());
     };

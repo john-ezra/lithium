@@ -5,6 +5,7 @@ use crate::client::StartFailed;
 use crate::link::{Disconnected, Link, Outage};
 use crate::local::{Home, home, local_socket_path, started_as};
 use lithium_protocol::{ON_OPEN, lock_userdata};
+use lithium_update::command_name;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -43,14 +44,17 @@ pub fn connect(runtime: &Runtime, socket: &Path, on: Option<&str>) -> Result<Lin
                 if let Ok(Some(status)) = daemon.try_wait()
                     && !status.success()
                 {
-                    break Err(failed("Could not start Lithium. Run lithiumd in a terminal for details".into()));
+                    let why =
+                        format!("Could not start Lithium. Run '{} serve' in a terminal for details", command_name());
+                    break Err(failed(why));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err((_, true)) => {
-                break Err(failed(
-                    "The daemon did not answer. Check the service log or run lithiumd in a terminal".into(),
-                ));
+                break Err(failed(format!(
+                    "The daemon did not answer. Check the service log or run '{} serve' in a terminal",
+                    command_name()
+                )));
             }
             result => break result.map_err(refused),
         }

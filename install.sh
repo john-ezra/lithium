@@ -1180,8 +1180,9 @@ Check the error above, then run this again or $daemon service install --keep-set
     elif [ "$fresh" = no ]; then
         printf 'Background server startup at login is unchanged.\n'
     elif [ "${startup:-yes}" = yes ]; then
+        case " $commands " in *" lithium "*) manage=lithium ;; *) manage=lithiumd ;; esac
         "$daemon" service install ||
-            fail "the commands are installed. Check the error above, then retry with lithiumd service install"
+            fail "the commands are installed. Check the error above, then retry with $manage service install"
     fi
     if [ -n "$bundle" ]; then
         "${owner}_command" lithium-gui

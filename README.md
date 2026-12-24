@@ -88,11 +88,11 @@ irm https://raw.githubusercontent.com/john-ezra/lithium/main/install.ps1 | iex
 
 ### Checking an installation
 
-Run [`lithium doctor`](docs/TECHNICAL.md#checking-an-installation) to check the installation and get repair advice. If the terminal app is missing or won't start, run `lithiumd doctor`.
+Run [`lithium doctor`](docs/TECHNICAL.md#checking-an-installation) to check the installation and get repair advice. If the terminal app won't start, run `lithiumd doctor`.
 
 ### Removing Lithium
 
-Run `lithium uninstall` or `lithiumd uninstall`. Both preview what they remove, ask first, and keep local data by default. See [uninstalling](docs/TECHNICAL.md#uninstalling) for cleanup, single-interface removal, and desktop-only installs.
+Run `lithium uninstall`. It previews what it removes, asks first, and keeps local data by default. See [uninstalling](docs/TECHNICAL.md#uninstalling) for cleanup, single-interface removal, and desktop-only installs.
 
 ## Getting started
 
