@@ -1,5 +1,5 @@
-//! Every word the pull request pane says, with the tone it shows in, as T3 Code words it. Outside text, a name, a path
-//! or a reason, comes through `line`, which puts it on one line as the app shows it.
+//! Every word the pull request pane says, with the tone it shows in. Outside text, a name, a path or a reason, comes
+//! through `line`, which puts it on one line as the app shows it.
 
 use super::Said;
 use crate::data::{
@@ -70,7 +70,6 @@ pub fn bar_status(down: Option<&str>, changes: Option<String>, standing: Option<
     }
 }
 
-/// As T3 Code names them.
 pub fn method(method: MergeMethod) -> &'static str {
     match method {
         MergeMethod::Merge => "Merge",
@@ -152,7 +151,7 @@ pub fn files(read: &PullRequestDetail) -> String {
     if read.changed_files == 1 { "1 file".to_owned() } else { format!("{} files", read.changed_files) }
 }
 
-/// The checks as one, the reviewers, and the labels, as T3 Code's summary lists them under its head, each by its name.
+/// The checks as one, the reviewers, and the labels, each by its name.
 pub fn facts(read: &PullRequestDetail, line: &dyn Fn(&str) -> String) -> Vec<(&'static str, Vec<Run>)> {
     let (checks, tone) = checks_said(&read.checks);
     let mut facts = vec![("Checks", vec![Run::new(checks, tone)])];
@@ -186,7 +185,6 @@ fn said(reviewer: &Reviewer, line: &dyn Fn(&str) -> String) -> Vec<Run> {
     vec![name, Run::new(" ", Tone::Foreground), verdict]
 }
 
-/// As T3 Code words them.
 pub fn checks_said(checks: &[PullRequestCheck]) -> (String, Tone) {
     let total = checks.len();
     match checks_standing(checks) {

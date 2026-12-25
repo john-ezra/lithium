@@ -21,7 +21,6 @@ use std::collections::HashSet;
 /// The views of the dialog, in the order Tab steps through them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
-    /// T3 Code's default.
     #[default]
     Limits,
     Cost,

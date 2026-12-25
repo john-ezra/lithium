@@ -76,7 +76,7 @@ pub fn starting(thread: &Thread, reachable: bool) -> Option<&WaitingMessage> {
 
 /// How the thread stands and in what words while no turn of its own runs and no message is about to open one, which
 /// nothing in the conversation then shows: held by a pull request its agent watches, waiting for a command or a task,
-/// or with a command left running. T3 Code says the same on a line at the end of its timeline.
+/// or with a command left running.
 fn between_turns(thread: &Thread, reachable: bool) -> Option<(ThreadStanding, String)> {
     if !reachable || thread.running_turn.is_some() || thread.next_waiting().is_some() {
         return None;

@@ -1,7 +1,6 @@
-//! What the app shows, which the library follows and nothing more, as T3 Code holds a thread's subscription for as
-//! long as a view that reads it is mounted. The app says which thread its page shows and which its panes do; the
-//! library follows those, the unended tasks under the page's thread and each side chat's, and a thread something sent
-//! or typed for holds open, and asks for the models they name.
+//! What the app shows, which the library follows and nothing more. The app says which thread its page shows and which
+//! its panes do; the library follows those, the unended tasks under the page's thread and each side chat's, and a
+//! thread something sent or typed for holds open, and asks for the models they name.
 
 use super::Daemons;
 use crate::machine::{ChildLocator, Machine, ThreadAt};

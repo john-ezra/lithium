@@ -5,7 +5,7 @@
 use crate::keys::Command;
 use crate::machine::{Machine, Roster};
 
-/// What the thread actions menu lists, in T3 Code's order; it offers those that work on the row it is opened on.
+/// What the thread actions menu lists, in this order; it offers those that work on the row it is opened on.
 pub const THREAD_ACTIONS: &[Command] = &[
     Command::Pin,
     Command::Settle,

@@ -201,8 +201,7 @@ impl Reach {
         .and(Self::PULL_REQUEST)
         .and(Self::FILE);
     /// Every pane but the terminal's, whose keys are its shell's. A command of the app or of the workspace as a whole,
-    /// which does the same whatever has the keys, reaches these, as T3 Code runs such a shortcut wherever the focus is
-    /// but in its terminal.
+    /// which does the same whatever has the keys, reaches these.
     pub const BUT_TERMINAL: Self = Self(Self::PANES.0 & !Self::TERMINAL.0);
 
     pub const fn and(self, other: Self) -> Self {

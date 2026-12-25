@@ -33,8 +33,8 @@ pub fn size_in_words(bytes: u64) -> String {
     format!("{size:.1} TB")
 }
 
-/// A note's words, as T3 Code marks where a new provider session started, where the thread went on with another, and
-/// where its context was compacted; `None` for a note that says its own text.
+/// A note's words, which mark where a new provider session started, where the thread went on with another, and where
+/// its context was compacted; `None` for a note that says its own text.
 pub fn note(item: &Item, line: impl Fn(&str) -> String) -> Option<String> {
     match (&item.switch, item.kind) {
         (Some(Switch { from, to }), _) => {
@@ -212,7 +212,7 @@ pub fn preview(markdown: &str) -> String {
 pub struct CodeBlock {
     /// Where it is written in the reply, its fences included.
     pub written: Range<usize>,
-    /// Without the line break that ends its last line, as T3 Code copies it.
+    /// Without the line break that ends its last line.
     pub code: String,
 }
 
