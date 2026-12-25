@@ -182,6 +182,7 @@ pub static THINGS: &[List] = &[
             Does("x", ClosePane),
             Does("h", HidePane),
             Does("j", NextPane),
+            Does("k", PreviousPane),
             Does("left", Focus(PaneDirection::Left)),
             Does("down", Focus(PaneDirection::Down)),
             Does("up", Focus(PaneDirection::Up)),

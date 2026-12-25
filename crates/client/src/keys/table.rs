@@ -301,11 +301,10 @@ impl CommandEntry {
                 | C::Resize
         );
         let terminals = matches!(self.command, C::Leader | C::Commands | C::RenameProject | C::RemoveProject);
-        // What only the desktop app has until it takes the leader: the menus and the step back a pane that a
-        // terminal's lists stand in for, and the second form of each command that is one in a terminal.
-        let windows =
-            matches!(self.command, C::PaneMenu | C::ThreadActions | C::ThreadActionsCurrent | C::PreviousPane)
-                || self.command.goes_by() != self.command;
+        // What only the desktop app has until it takes the leader: the menus that a terminal's lists stand in for,
+        // and the second form of each command that is one in a terminal.
+        let windows = matches!(self.command, C::PaneMenu | C::ThreadActions | C::ThreadActionsCurrent)
+            || self.command.goes_by() != self.command;
         match host {
             Host::Terminal => !windows,
             Host::Window => !(arranges || terminals),

@@ -639,7 +639,7 @@ mod tests {
         app.type_text("Half typed");
         let in_thread = settled(&app);
         let typed_before = typed(&sent);
-        crate::testing::shortcut(&app, "w j");
+        crate::testing::shortcut(&app, "w k");
         app.type_text("x");
         settled(&app);
 
@@ -982,8 +982,8 @@ mod tests {
         }
         settled(&app);
         // From terminal 3 back to terminal 1, whose pane is beside the thread's.
-        crate::testing::shortcut(&app, "w j");
-        crate::testing::shortcut(&app, "w j");
+        crate::testing::shortcut(&app, "w k");
+        crate::testing::shortcut(&app, "w k");
         crate::testing::shortcut(&app, "w x");
         app.press("right");
         app.press("enter");
