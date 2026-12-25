@@ -37,6 +37,7 @@ pub use lithium_protocol::{
     UsageReport, Verdict, WaitingMessage, Writer, checks_standing, folded,
 };
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
+pub use lithium_protocol::{LoginScreen, LoginStatus, SignIn};
 pub use lithium_protocol::{PrivatePrompt, PrivateRequest, SecretValue};
 
 /// A message and what the agent did with it, as the daemon's tools and `lithium thread` read a thread. Apart from the

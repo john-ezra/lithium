@@ -4,6 +4,9 @@ mod controls;
 mod display;
 mod environment;
 mod lists;
+mod logins;
+use logins::SigningIn;
+pub(crate) use logins::hosts;
 mod navigation;
 mod updates;
 use adding::Add;
@@ -228,6 +231,7 @@ pub struct Settings {
     removals: Vec<(Ticket, String)>,
     provider_requests: Vec<(Ticket, Act)>,
     sign_ins: settings::SignIns<Ticket>,
+    logins: settings::logins::Logins<Ticket>,
     pending_project: Option<(PendingProject, Machine)>,
     group_defaults: bool,
     preference_request: Option<Ticket>,
@@ -278,6 +282,7 @@ impl Settings {
             removals: Vec::new(),
             provider_requests: Vec::new(),
             sign_ins: Default::default(),
+            logins: Default::default(),
             pending_project: None,
             group_defaults: false,
             preference_request: None,
@@ -323,6 +328,7 @@ impl Settings {
 
     fn reset_page(&mut self) {
         self.sign_ins.hide();
+        self.logins = Default::default();
         self.page = None;
         self.detail = None;
         self.homing = None;
@@ -635,10 +641,7 @@ impl Settings {
                 lines = settings::general(page, &fit);
             }
             Section::Configuration => {
-                let can_run = held.providers.iter().any(|host| {
-                    host.machine == self.configuration.machine() && !host.controller && host.accounts.is_some()
-                });
-                lines = self.configuration.lines(&fit, can_run);
+                lines = self.configuration.lines(&fit, &held.providers);
                 if let Some(input) = &self.configuration.input {
                     lines.extend(wrapped(app, &format!("{}▏", input.path), inside).into_iter().map(Line::Said));
                 }
@@ -646,6 +649,7 @@ impl Settings {
             Section::Updates => {
                 lines = self.updates.lines(&fit, (Act::StartupChecks, held.startup_checks));
             }
+            Section::Accounts => lines = self.logins.lines(&held.providers, &self.sign_ins, &fit),
             Section::Providers => lines = self.providers(held, &fit, indexing),
             Section::Threads => lines = settings::threads(held.mode, held.agents_start_fast),
             Section::Projects if let Some(homing) = self.homing => {
@@ -687,13 +691,16 @@ impl Fit for TerminalFit<'_> {
 
 impl Dialog for Settings {
     fn has_input(&self) -> bool {
-        self.configuration.input.is_some()
+        self.logins.showing()
+            || self.configuration.input.is_some()
             || self.environment.as_ref().is_some_and(Environment::editing)
             || self.adding.page().is_some_and(|page| page.typing())
     }
 
     fn hidden(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
         self.sign_ins.hide();
+        self.logins.close(&mut SigningIn(around));
+        self.rows.clear();
         self.close_environment(around);
         self.close_adding(around);
     }
@@ -722,6 +729,20 @@ impl Dialog for Settings {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if self.logins.showing() {
+            if key.kind != KeyEventKind::Release {
+                if key.matches("pageup") || key.matches("pagedown") {
+                    self.window.scroll(if key.matches("pageup") { -5 } else { 5 });
+                } else {
+                    let from_chat = self.logins.from_chat();
+                    self.logins.key(&press(key), &mut SigningIn(around));
+                    if from_chat && !self.logins.showing() {
+                        return DialogOutcome::Close;
+                    }
+                }
+            }
+            return DialogOutcome::Took;
+        }
         let choice = Settings::key(self, app, key, back);
         if let Some(Act::Remove(project)) = self.asking.as_ref().map(|asking| asking.act)
             && !around.list().has_listed(project.machine)
@@ -744,6 +765,15 @@ impl Dialog for Settings {
             return DialogOutcome::Took;
         }
         match choice {
+            Some(SettingsChoice::Act(Act::Chose(Choice::Login(action)))) => {
+                self.sign_ins.hide();
+                let providers = around.held(app).providers;
+                self.logins.act(action, &providers, &mut SigningIn(around));
+                if self.logins.showing() {
+                    self.window.to_first();
+                }
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(Act::Environment(edit))) => {
                 self.edit_environment(edit, around);
                 DialogOutcome::Took
@@ -758,7 +788,7 @@ impl Dialog for Settings {
             }
             Some(SettingsChoice::Act(
                 act @ Act::Chose(
-                    Choice::Provider(machine, _) | Choice::ShowAccounts(machine) | Choice::RefreshProviders(machine),
+                    Choice::Provider(machine, _) | Choice::ShowAccounts(machine, _) | Choice::RefreshProviders(machine),
                 ),
             )) => {
                 if key.kind != KeyEventKind::Repeat && !self.provider_pending(act) {
@@ -779,8 +809,10 @@ impl Dialog for Settings {
         }
     }
 
-    fn paste(&mut self, _app: &App, text: &str) -> DialogOutcome {
-        if let Some(editor) = &mut self.environment {
+    fn paste(&mut self, _app: &App, text: &str, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if self.logins.showing() {
+            self.logins.input(text.as_bytes().to_vec(), &mut SigningIn(around));
+        } else if let Some(editor) = &mut self.environment {
             editor.paste(text);
         } else if let Some(page) = self.adding.page_mut() {
             page.paste(text);
@@ -798,6 +830,9 @@ impl Dialog for Settings {
             return None;
         }
         let mark = self.window.pointed(row)?;
+        if mark == Mark::Act(Act::Chose(Choice::Login(settings::logins::Action::Browser))) {
+            return crate::keys::key_named("ctrl+o").map(PointerAction::Press);
+        }
         if self.page.is_none() {
             let Some(Mark::Section(section)) = self.at else { return None };
             // Keep the controls drawn in the preview so this press opens the correct picker.
@@ -826,9 +861,9 @@ impl Settings {
 
     fn provider_action(&mut self, machine: Machine, act: Act, cx: &mut dyn DialogSurroundings) {
         let sent = match act {
-            Act::Chose(Choice::ShowAccounts(_)) => {
+            Act::Chose(Choice::ShowAccounts(_, reveal)) => {
                 if let Some(offer) = cx.model().offered(machine).filter(|_| cx.up(machine)) {
-                    self.sign_ins.toggle(machine, &offer.accounts, |agent| check_sign_in(cx, machine, agent));
+                    self.sign_ins.toggle(machine, reveal, &offer.accounts, |agent| check_sign_in(cx, machine, agent));
                 }
                 return;
             }
@@ -883,6 +918,7 @@ impl Settings {
 impl Feature for Settings {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         match command {
+            Command::SignIn => model.reachable() && logins::agent(model).is_some(),
             Command::ProjectSettings => matches!(model.listed(), Some(Listed::Projects(Some(_)))),
             Command::AddToMachine => !model.starting() && model.project_to_add().is_some(),
             _ => !model.starting(),
@@ -907,9 +943,12 @@ impl Feature for Settings {
         if !cx.model().has_keys() {
             return false;
         }
+        if self.page == Some(Section::Accounts) {
+            let on = cx.model().on();
+            self.logins.follow(&hosts(app, cx.daemons(), on), &mut SigningIn(cx));
+        }
         if self.page == Some(Section::Configuration) {
             self.configuration.follow_group(&mut Configuring { app, cx });
-            cx.daemons().connect(self.configuration.machine());
         }
         if let Some((pending, machine)) = self.pending_project.take() {
             let listed = cx.daemons().thread_list().read().listed.contains(&machine);
@@ -951,7 +990,7 @@ impl Feature for Settings {
         false
     }
 
-    fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         let listed = cx.model().listed();
         match (command, listed) {
             (Command::ProjectSettings, Some(Listed::Projects(Some(project)))) => {
@@ -962,6 +1001,19 @@ impl Feature for Settings {
                 if let Some(project) = cx.model().project_to_add() {
                     cx.queue(Ask::OpenDialog(DialogOpen::AddProject(project)));
                 }
+            }
+            (Command::SignIn, _) => {
+                let on = cx.model().on();
+                let Some(agent) = logins::agent(&cx.model()) else { return };
+                let Some(host) = hosts(app, cx.daemons(), on).into_iter().find(|host| host.machine == on) else {
+                    return;
+                };
+                self.open(Section::Accounts, false);
+                self.enter(Section::Accounts);
+                if let Err(reason) = self.logins.sign_in(&host, &agent, &mut SigningIn(cx)) {
+                    self.tell(reason);
+                }
+                cx.cover(DialogKind::Settings);
             }
             (Command::Settings, _) => {
                 self.open(Section::General, listed.is_some());
@@ -983,6 +1035,10 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        if self.logins.heard(ticket, updates::answered(&answer)) {
+            cx.keep_hearing(ticket, machine);
+            return;
+        }
         self.sign_ins.heard(ticket, updates::answered(&answer), |on, agent| check_sign_in(cx, on, agent));
         if let Some(editor) = &mut self.environment
             && editor.waiting_for(ticket)

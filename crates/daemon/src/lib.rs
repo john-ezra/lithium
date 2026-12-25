@@ -91,7 +91,6 @@ use daemon::Daemon;
 use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Runs until the future is dropped, which closes the socket. Other machines may reach it while the user's setting lets
 /// them, or, until he has set it, while `listen` names any place; a port of 0 is one the system picks, and an empty
@@ -133,27 +132,27 @@ pub async fn serve(
     loop {
         tokio::select! {
             accepted = socket.accept() => match accepted {
-                Ok(stream) => client(stream, &daemon, false),
+                Ok(stream) => {
+                    let daemon = daemon.clone();
+                    client(async move { connection::serve(stream, &daemon).await });
+                }
                 Err(error) => {
                     eprintln!("lithiumd: accepting a client failed: {error}");
                     // Such failures, like running out of file descriptors, last a while; do not spin on them.
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             },
-            Some(stream) = links.recv() => client(stream, &daemon, true),
+            Some(channel) = links.recv() => {
+                let daemon = daemon.clone();
+                client(async move { channel.serve(&daemon).await });
+            }
         }
     }
 }
 
-fn client(stream: impl AsyncRead + AsyncWrite + Send + 'static, daemon: &Arc<Daemon>, linked: bool) {
-    let daemon = daemon.clone();
+fn client(serving: impl Future<Output = io::Result<()>> + Send + 'static) {
     tokio::spawn(async move {
-        let served = if linked {
-            connection::serve_linked(stream, &daemon).await
-        } else {
-            connection::serve(stream, &daemon).await
-        };
-        if let Err(error) = served {
+        if let Err(error) = serving.await {
             eprintln!("lithiumd: a client connection failed: {error}");
         }
     });

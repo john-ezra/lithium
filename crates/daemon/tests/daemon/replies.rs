@@ -80,6 +80,9 @@ fn kind(asked: &ClientMessage) -> usize {
         M::MergeFavorites(_) => 60,
         M::RefreshProviders(_) => 61,
         M::ProviderSignIn(_) => 67,
+        M::ProviderLoginStatus(_) => 75,
+        M::ProviderLogin(_) => 76,
+        M::ProviderLoginInput(_) => 77,
         M::Usage(_) => 62,
         M::LetAgentsStartFast(_) => 63,
         M::AddCheckout(_) => 68,
@@ -92,7 +95,7 @@ fn kind(asked: &ClientMessage) -> usize {
     }
 }
 
-const KINDS: usize = 75;
+const KINDS: usize = 78;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -166,6 +169,9 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Look { thread }.into(),
         request::RefreshProviders {}.into(),
         request::ProviderSignIn { agent: "test".to_owned() }.into(),
+        request::ProviderLoginStatus { agent: "test".to_owned() }.into(),
+        request::ProviderLogin { agent: "test".to_owned() }.into(),
+        request::ProviderLoginInput { session: send_id(), bytes: Bytes(Vec::new()) }.into(),
         request::Models { agent: "test".to_owned() }.into(),
         request::Commands { agent: "test".to_owned(), folder: folder() }.into(),
         request::Files { folder: folder(), query: "x".to_owned() }.into(),

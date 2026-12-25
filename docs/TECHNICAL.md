@@ -35,7 +35,13 @@ A built-in `test` agent is always available for local checks and needs no accoun
 
 ### Choosing providers
 
-All providers start disabled on a new machine. Enable them during first launch or in **Settings > Providers** on the machine that runs them. Sign in and change subscriptions through each provider's own CLI, then choose **Refresh providers** under that machine in **Settings > Providers** to recheck `PATH`, models, and usage limits.
+All providers start disabled on a new machine. Enable them during first launch or in **Settings > Providers** on the machine that runs them. Manage subscriptions through the provider. Sign in from **Settings > Accounts** for Claude or Codex, or use the provider's CLI. Choose **Refresh providers** under that machine in **Settings > Providers** to recheck `PATH`, models, and usage limits.
+
+**Settings > Accounts** groups Claude and Codex logins by provider and name. Each machine signs in independently. Matching names are labels you chose. **Show addresses** checks which identities are in use on one machine. Lithium shows a warning in Accounts during the last week before a sign-in deadline reported by Claude Code. Access can end sooner.
+
+Select the machine under a login to connect or reconnect. **Add and connect** creates a new folder on a machine where the named login is missing. This runs `claude auth login` or `codex login --device-auth` there. Enable device code login in your ChatGPT settings if Codex requires it. Open the provider's link on the device in front of you with `Ctrl+O` or click **Open sign-in link**. Follow the provider's prompts in the browser and the private terminal. Only the requesting app receives that terminal. Its contents stay out of chat, saved terminal history and logs. Closing it or losing the connection cancels an unfinished attempt.
+
+From a conversation, use `Leader a s` to sign in on its machine with its account. Escape returns to the conversation. Your draft stays put and nothing is sent again automatically.
 
 **Show accounts** checks each enabled, installed provider on the selected machine. It shows the email address or, when the provider omits it, the sign-in method or status. **Account unavailable** means the check failed. While accounts are visible, **Refresh providers** checks them again. **Hide accounts** or leaving the page clears the results.
 
@@ -202,6 +208,8 @@ Open **Settings > Updates** (`Leader s u`) to check package versions and switch 
 lithium update [--yes]
 ```
 
+For remote updates, keep the hub online. Each machine checks its own channel and downloads its own packages. **Update all** waits for other remote installations to finish before restarting the hub and updates the machine running your interface last. If a restart interrupts the reply, Lithium checks the running version and installed packages before reporting success.
+
 Lithium checks only the packages installed on each machine and verifies protocol compatibility before installing. An interface update leaves the daemon, running turns, and thread terminals alone. Open copies of the updated interface replace themselves through a private handoff file, `userdata/left-<pid>.json`, so unsent drafts carry over. If reopening fails, recover drafts with `lithium --resume <file>` or `lithium-gui --resume <file>`. A daemon update asks before restarting because restarting ends running turns and thread terminal processes.
 
 Lithium removes unused version sets, or unused mise versions of Lithium's tools, when `lithiumd` starts or an interface opens, once no running process still uses them.
@@ -350,6 +358,8 @@ lithium preferences reset <key>
 
 Management starts off. Turn it on in **Settings > Skills & Instructions** to link one shared library of global instructions and personal skills across harnesses and machines.
 
+Select a machine to inspect its setup or configure its library. When the hub forwards a conflict review between two other machines, the review lists the files that differ. Open the library on the machine you selected to compare the text of unpublished edits.
+
 A library folder defaults to `~/.lithium`, or you can point to an existing folder. It holds one global Markdown file (`GLOBAL-AGENTS.md`, `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md`), optional files in `docs/`, and one folder per skill under `skills/<name>/` containing `SKILL.md` and its supporting files. Lithium limits each shared document or skill package to 16 MiB and 4,096 entries.
 
 Managed native symlink paths:
@@ -467,6 +477,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Choose messages, steps, and images | `thread.calls` | `Leader m m` | None | Page, agent or side chat pane, list |
 | Choose links | `thread.links` | `Leader m l` | None | Page, agent or side chat pane, list |
 | Next or previous turn | `thread.nextTurn`, `thread.previousTurn` | `Leader m j`, `Leader m k` | None | Page, agent or side chat pane, list |
+| Sign in to this agent’s account | `agent.signIn` | `Leader a s` | None | Claude or Codex conversation or side chat |
 | Choose model | `modelPicker.toggle` | `Leader a m` | None | Page, side chat, and list |
 | Choose reasoning effort | `composer.effort` | `Leader a e` | None | Page, side chat, and list |
 | Choose permissions | `composer.mode` | `Leader a p` | None | Page, side chat, and list |
@@ -593,7 +604,9 @@ lithium pair (--switch-off | --switch-on) <name>
 lithium pair --forget <name>
 ```
 
-One machine in each group is the hub, publishing membership, shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay only on the owning machine. Members connect peer to peer for thread work and keep working with reachable peers if the hub goes offline; no machine takes over automatically. Pairing links work once for five minutes. Paste links in the app rather than passing them on the command line so codes stay out of shell history.
+One machine in each group is the hub, publishing membership, shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay only on the owning machine. The hub arranges a direct connection when one machine first needs another. Threads, terminals, delegated tasks and private file transfers share that connection. If the hub goes offline, existing connections remain available, including for follow-ups after a task ends. New connections and reconnections need the hub. When upgrading from a version that opens a separate connection for each task, update all machines in the group. Earlier versions cannot use shared work connections. No machine takes over automatically. Pairing links work once for five minutes. Paste links in the app rather than passing them on the command line so codes stay out of shell history.
+
+Remote updates, startup at login, machine kind, and **Skills & Instructions** go through the hub. You can manage a machine that connects out to the hub even if it has no listening address. Each machine along the way checks membership and its own switches. With the hub offline, you can still check for updates and change local settings on each machine.
 
 ### What a machine is for
 

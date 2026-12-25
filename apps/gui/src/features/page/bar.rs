@@ -7,8 +7,9 @@ use crate::listing::Listed;
 use crate::look::{self, LINE, Look, UNIT};
 use crate::measure::Shaped;
 use gpui::{App, Div, FontWeight, ParentElement, Pixels, Styled, Window, div};
+use lithium_client::agents::listed_title;
 use lithium_client::daemons::Page;
-use lithium_client::machine::{ProjectAt, ThreadAt};
+use lithium_client::machine::ProjectAt;
 use lithium_client::measure::Measure;
 use lithium_client::page_bar::{self, Parts, Status};
 use lithium_client::search::Listing;
@@ -40,12 +41,10 @@ fn said(page: Page, cx: &App) -> Said {
         Page::Thread(at) => {
             // Not yet held, as while the app catches up: the list still names it.
             let Some(of) = snapshot.thread(at) else {
-                let title = list.threads.get(&at).map(|thread| thread.title.clone()).unwrap_or_default();
+                let title = list.threads.get(&at).map(listed_title).unwrap_or_default().to_owned();
                 return Said { title, catching_up: true, ..Said::default() };
             };
             let thread = of.thread();
-            let parent = thread.delegated_from.as_ref().map(|from| ThreadAt::new(at.machine, from.thread));
-            let parent = parent.and_then(|parent| list.threads.get(&parent)).map(|parent| parent.title.as_str());
             let activity = if of.rewinding() {
                 page_bar::Activity::Rewinding
             } else {
@@ -54,7 +53,7 @@ fn said(page: Page, cx: &App) -> Said {
                 })
             };
             Said {
-                title: look::one_line(&page_bar::titled(&thread.title(), parent)),
+                title: look::one_line(&list.titled(at.machine, &thread)),
                 project: listed.project_title(ProjectAt::new(at.machine, thread.project)).unwrap_or_default(),
                 branch: page_bar::branch(branch_named(thread.head.as_ref(), thread.worktree), &thread.issues),
                 agent: named(&thread.agent),

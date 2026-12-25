@@ -118,7 +118,6 @@ impl Screen {
         self.parser.set_size(rows, cols);
     }
 
-    #[cfg(windows)]
     pub(crate) fn cursor(&self) -> (u16, u16) {
         self.parser.screen().cursor_position()
     }
@@ -161,7 +160,7 @@ pub(crate) fn fitted(size: TerminalSize) -> TerminalSize {
 }
 
 /// Rows first, as the emulator takes it.
-fn dimensions(size: TerminalSize) -> (NonZeroU16, NonZeroU16) {
+pub(super) fn dimensions(size: TerminalSize) -> (NonZeroU16, NonZeroU16) {
     let TerminalSize { cols, rows } = fitted(size);
     (NonZeroU16::new(rows).expect("fitted"), NonZeroU16::new(cols).expect("fitted"))
 }

@@ -1,6 +1,7 @@
 //! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
 //! by it alone, and is set on a member only by asking it.
 
+mod broker;
 mod catalogue;
 #[cfg(unix)]
 mod configuration;
@@ -11,6 +12,7 @@ mod hub;
 mod kind;
 mod library;
 mod link;
+mod management;
 mod noise;
 mod pairing;
 mod preferences;
@@ -21,6 +23,7 @@ mod release;
 mod review;
 mod roster;
 mod stop;
+mod streams;
 mod succession;
 mod tailnet;
 #[cfg(test)]
@@ -38,10 +41,11 @@ use crate::tailscale;
 use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
-    GROUP, HANDSHAKE_FRAME, LINK, LINK_WITH_REPORTS, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING,
-    PairingCode, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GROUP, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode,
+    SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use lithium_protocol::{Favorites, MachinesListed};
+use management::{Managed, Management};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
 use std::collections::HashMap;
@@ -51,10 +55,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 const NOT_A_MEMBER: &str = "this machine's group has no machine by that name";
 
@@ -90,9 +94,7 @@ pub(crate) struct Machines {
     /// Held while the key is made, and while the roster is read and written again.
     writing: Mutex<()>,
     listening: Mutex<Vec<SocketAddr>>,
-    links: Mutex<Vec<(PublicKey, JoinHandle<()>)>>,
-    /// Includes links being made. Dropping a sender ends its link, whoever carries it.
-    held: Mutex<Vec<(PublicKey, oneshot::Sender<()>)>>,
+    work: broker::Work,
     /// From before the tasks delegated to each are told to stop until it is off.
     going_off: Mutex<Vec<String>>,
     seen: Mutex<presence::Links>,
@@ -123,13 +125,6 @@ enum CodeUse {
     Pair,
     Replace,
     Inspect,
-}
-
-enum Heard {
-    Link(Channel, PublicKey),
-    Group(GroupConnection),
-    /// A pairing, which ends with its handshake, or a refused connection.
-    Nothing,
 }
 
 /// While this lives, [`Machines::going_off`] reports the member.
@@ -182,8 +177,7 @@ impl Machines {
             coded: AtomicU64::default(),
             writing: Mutex::default(),
             listening: Mutex::default(),
-            links: Mutex::default(),
-            held: Mutex::default(),
+            work: broker::Work::default(),
             going_off: Mutex::default(),
             seen: Mutex::default(),
             changed: watch::channel(()).0,
@@ -238,7 +232,7 @@ impl Machines {
                 .await
                 .map(|status| MachinesAnswer::Environment { status: Box::new(status) }),
             MachinesRequest::Environment { machine: Some(name), project, action } => {
-                self.remote_configuration(&name, &exchange::Request::Environment { project, action }).await
+                self.remote_environment(&name, project, action).await
             }
             MachinesRequest::Preferences { machine, action } => self.preferences(machine, action).await,
             MachinesRequest::Hub { action } => self.hub(action).await,
@@ -246,16 +240,26 @@ impl Machines {
                 self.configuration.personal_skills().await.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
             }
             MachinesRequest::PersonalSkills { machine: Some(name) } => {
-                self.remote_configuration(&name, &exchange::Request::PersonalSkills).await
+                self.manage_member(name, Management::PersonalSkills).await
             }
             MachinesRequest::Configure { machine: None, action } => {
                 self.configure(action).await.map(|status| MachinesAnswer::Configuration { status })
             }
             MachinesRequest::Configure { machine: Some(name), action } => {
-                self.remote_configuration(&name, &exchange::Request::Configure { action }).await
+                self.manage_member(name, Management::Configure(action)).await
             }
-            MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
-            MachinesRequest::Release { machine, action } => self.release(machine, action).await,
+            MachinesRequest::Startup { machine: None, enabled } => {
+                self.own_startup(enabled).await.map(|answer| answer.for_client(None))
+            }
+            MachinesRequest::Startup { machine: Some(name), enabled } => {
+                self.manage_member(name, Management::Startup(enabled)).await
+            }
+            MachinesRequest::Release { machine: None, action } => {
+                self.handle_release(action).await.map(|status| MachinesAnswer::Release { status })
+            }
+            MachinesRequest::Release { machine: Some(name), action } => {
+                self.manage_member(name, Management::Release(action)).await
+            }
             MachinesRequest::Stop { offer } => self.stop(offer).await,
             MachinesRequest::Allow { name } => self.allow(name),
             MachinesRequest::Discover => self.discover().await,
@@ -311,30 +315,12 @@ impl Machines {
         MachinesReply::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
     }
 
-    async fn startup(&self, machine: Option<String>, enabled: Option<bool>) -> Result<MachinesAnswer, String> {
-        let answer = match machine {
-            None => self.own_startup(enabled).await,
-            Some(name) => {
-                let (key, addresses) = self.settings_target(&name)?;
-                self.ask(&key, addresses, &exchange::Request::Startup { enabled })
-                    .await
-                    .map_err(|_| "No reply. Refresh to check startup at login.")?
-            }
-        };
-        match answer {
-            exchange::Answer::Startup { result, uses_linger, managed } => {
-                result.map(|enabled| MachinesAnswer::Startup { enabled, uses_linger, managed })
-            }
-            _ => Err("Update Lithium on that machine first".into()),
-        }
-    }
-
-    async fn own_startup(&self, enabled: Option<bool>) -> exchange::Answer {
+    async fn own_startup(&self, enabled: Option<bool>) -> Result<Managed, String> {
         let launcher = self.launcher.clone();
         let result = tokio::task::spawn_blocking(move || crate::service::startup(launcher, enabled))
             .await
             .unwrap_or_else(|_| Err("Could not check startup at login".into()));
-        exchange::Answer::Startup { result, uses_linger: false, managed: crate::service::running_as_service() }
+        Ok(Managed::Startup { enabled: result?, uses_linger: false, managed: crate::service::running_as_service() })
     }
 
     fn allow(&self, name: String) -> Result<MachinesAnswer, String> {
@@ -453,7 +439,7 @@ impl Machines {
     pub(crate) fn list(&self) -> Result<MachinesListed, String> {
         let seen = lock(&self.seen);
         let roster = self.roster()?;
-        let members = seen.snapshot(&roster).members(&roster);
+        let members = seen.members(&roster);
         drop(seen);
         let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
         let here = own.and_then(|own| roster.of(&own)).filter(|kept| !kept.entry.removed);
@@ -562,7 +548,6 @@ impl Machines {
                 eprintln!("lithiumd: could not forget library choices: {e}");
             }
             self.cut_links(key);
-            self.end_links(key);
         }
         if rewritten.changed {
             self.changed.send_replace(());
@@ -583,7 +568,7 @@ impl Machines {
     }
 
     /// Every connection accepted and not yet handed on is ended before this returns.
-    async fn listen(self: Arc<Self>, place: ListenAddress, first: Bound, serve: mpsc::UnboundedSender<DuplexStream>) {
+    async fn listen(self: Arc<Self>, place: ListenAddress, first: Bound) {
         let (mut accepted, handshaking) = (JoinSet::new(), Handshaking::default());
         let listener = match first {
             Ok((listener, _)) => listener,
@@ -603,18 +588,15 @@ impl Machines {
                 incoming = listener.accept() => match incoming {
                     Ok((_, from)) if matches!(place, ListenAddress::Lan { .. }) && !nearby(from.ip()) => {}
                     Ok((stream, from)) => {
-                        let (machines, serve, handshaking) = (self.clone(), serve.clone(), handshaking.clone());
+                        let (machines, handshaking) = (self.clone(), handshaking.clone());
                         accepted.spawn(async move {
                             let Some(held) = handshaking.hold(from.ip()) else { return };
                             let heard = tokio::time::timeout(HANDSHAKE_WITHIN, machines.hear(stream)).await;
                             drop(held);
                             let from = from.ip().to_string();
                             let failed = match heard {
-                                Ok(Ok(Heard::Link(channel, caller))) => {
-                                    return machines.serve_link(channel, caller, &serve);
-                                }
-                                Ok(Ok(Heard::Group(grouped))) => return machines.serve_group(grouped).await,
-                                Ok(Ok(Heard::Nothing)) => return,
+                                Ok(Ok(Some(grouped))) => return machines.serve_group(grouped).await,
+                                Ok(Ok(None)) => return,
                                 Ok(Err(error)) => format!("a connection from {from} failed: {error}"),
                                 Err(_) => format!(
                                     "a connection from {from} did not finish its handshake within {} seconds",
@@ -635,24 +617,20 @@ impl Machines {
         }
     }
 
-    async fn hear(self: &Arc<Self>, mut stream: TcpStream) -> io::Result<Heard> {
+    async fn hear(self: &Arc<Self>, mut stream: TcpStream) -> io::Result<Option<GroupConnection>> {
         let first = stream.read_u8().await?;
         if self.discovery_only() && first != tailnet::REVIEW {
-            return Ok(Heard::Nothing);
+            return Ok(None);
         }
-        Ok(match first {
-            PAIRING | review::CODE => self.paired(first, stream).await.map(|()| Heard::Nothing)?,
-            tailnet::REVIEW => self.reviewed_over_tailnet(stream).await.map(|()| Heard::Nothing)?,
-            TAILNET_PAIRING if self.pairs_over_tailnet() => {
-                self.paired_over_tailnet(stream).await.map(|()| Heard::Nothing)?
-            }
-            first @ (LINK | LINK_WITH_REPORTS) => self
-                .linked(first, stream)
-                .await?
-                .map_or(Heard::Nothing, |(channel, caller)| Heard::Link(channel, caller)),
-            GROUP => self.grouped(stream).await?.map_or(Heard::Nothing, Heard::Group),
-            _ => Heard::Nothing,
-        })
+        match first {
+            PAIRING | review::CODE => self.paired(first, stream).await?,
+            tailnet::REVIEW => self.reviewed_over_tailnet(stream).await?,
+            TAILNET_PAIRING if self.pairs_over_tailnet() => self.paired_over_tailnet(stream).await?,
+            LINK => self.accept_work(stream).await?,
+            GROUP => return self.grouped(stream).await,
+            _ => {}
+        }
+        Ok(None)
     }
 
     /// A machine that proves no code is sent nothing.

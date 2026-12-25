@@ -4,13 +4,13 @@
 use super::catalogue;
 use super::library::{Packet, Selection};
 use super::link::{Fault, LINKED_WITHIN, StandingLink, dial};
+use super::management::{self, Managed, Management, Route};
 use super::noise::{self, PrivateKey, PublicKey, read_frame};
 use super::presence::Snapshot;
 use super::roster::{Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, lock};
 use crate::linear;
-use lithium_protocol::configuration::{Configuration, Configure, PersonalSkills};
-use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
 const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
@@ -29,17 +29,6 @@ const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
-    EnvironmentStatus {
-        project: lithium_protocol::ProjectId,
-        expected: Box<super::projects::environment::Sharing>,
-    },
-    Environment {
-        project: lithium_protocol::ProjectId,
-        action: Box<lithium_protocol::environment::EnvironmentAction>,
-    },
-    PrivateFile {
-        request: Box<super::projects::environment::Transfer>,
-    },
     Hub {
         operation: Box<super::hub::Operation>,
     },
@@ -47,10 +36,13 @@ pub(super) enum Request {
         since: Option<(u64, u64)>,
         #[serde(default)]
         confirmed: u64,
+        #[serde(default)]
+        callbacks: bool,
     },
-    PersonalSkills,
-    Configure {
-        action: Configure,
+    CallBack,
+    Manage {
+        route: Route,
+        action: Management,
     },
     Library {
         packet: Box<Packet>,
@@ -58,34 +50,17 @@ pub(super) enum Request {
     Catalogue {
         packet: Box<catalogue::Packet>,
     },
-    Startup {
-        enabled: Option<bool>,
-    },
     Release {
         action: ReleaseAction,
     },
     /// The target takes it, answering with its own.
     Roster(Box<Shared>),
     Linear(linear::Shared),
-    /// The target's own, where the caller is a member. Answered with the target's roster once set or refused, which
-    /// says its kind as it then stands.
-    SetKind {
-        kind: MachineKind,
-    },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
-    EnvironmentStatus {
-        result: Result<std::collections::BTreeMap<String, String>, String>,
-    },
-    Environment {
-        result: Result<Box<lithium_protocol::environment::ProjectEnvironment>, String>,
-    },
-    PrivateFile {
-        bytes: Option<lithium_protocol::Bytes>,
-    },
     Hub {
         result: Result<super::hub::Outcome, String>,
     },
@@ -98,22 +73,15 @@ pub(super) enum Answer {
         #[serde(default)]
         confirm: u64,
     },
-    PersonalSkills {
-        result: Result<PersonalSkills, String>,
-    },
-    Configuration {
-        result: Result<Box<Configuration>, String>,
+    CallBack,
+    Managed {
+        result: Result<Managed, String>,
     },
     Library {
         packet: Box<Packet>,
     },
     Catalogue {
         packet: Box<catalogue::Packet>,
-    },
-    Startup {
-        result: Result<bool, String>,
-        uses_linger: bool,
-        managed: bool,
     },
     Release {
         result: Result<ReleaseStatus, String>,
@@ -145,6 +113,7 @@ pub(super) struct Exchanges {
     present: AtomicU64,
     /// The number of the roster each member was last given.
     given: Mutex<HashMap<PublicKey, u64>>,
+    callbacks: Callbacks,
     asks: mpsc::UnboundedSender<Due>,
     asked: Mutex<Option<mpsc::UnboundedReceiver<Due>>>,
 }
@@ -152,7 +121,13 @@ pub(super) struct Exchanges {
 impl Default for Exchanges {
     fn default() -> Self {
         let (asks, asked) = mpsc::unbounded_channel();
-        Self { present: AtomicU64::default(), given: Mutex::default(), asks, asked: Mutex::new(Some(asked)) }
+        Self {
+            present: AtomicU64::default(),
+            given: Mutex::default(),
+            callbacks: Callbacks::default(),
+            asks,
+            asked: Mutex::new(Some(asked)),
+        }
     }
 }
 
@@ -173,6 +148,53 @@ impl Exchanges {
 
     fn has_present(&self, key: &PublicKey) -> bool {
         lock(&self.given).get(key) == Some(&self.present())
+    }
+}
+
+/// A member with only an outbound route can open a fresh connection on request.
+/// Keep only the waiting sockets here. A lost reply can never replay an operation.
+#[derive(Default)]
+struct Callbacks {
+    requested: tokio::sync::Notify,
+    waiting: Mutex<Vec<Callback>>,
+}
+
+struct Callback {
+    target: PublicKey,
+    announced: bool,
+    socket: oneshot::Sender<Connection>,
+}
+
+impl Callbacks {
+    async fn request(&self, target: PublicKey) -> Result<Connection, ExchangeFailure> {
+        let (socket, opened) = oneshot::channel();
+        lock(&self.waiting).push(Callback { target, announced: false, socket });
+        self.requested.notify_waiters();
+        match tokio::time::timeout(LINKED_WITHIN, opened).await {
+            Ok(Ok(connection)) => Ok(connection),
+            _ => {
+                lock(&self.waiting).retain(|call| !call.socket.is_closed());
+                Err(ExchangeFailure::Unanswered)
+            }
+        }
+    }
+
+    async fn waiting(&self, peer: PublicKey) {
+        loop {
+            let changed = self.requested.notified();
+            if let Some(call) = lock(&self.waiting).iter_mut().find(|call| call.target == peer && !call.announced) {
+                call.announced = true;
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    fn accept(&self, peer: PublicKey, connection: Connection) {
+        let mut calls = lock(&self.waiting);
+        if let Some(index) = calls.iter().position(|call| call.target == peer && call.announced) {
+            let _ = calls.remove(index).socket.send(connection);
+        }
     }
 }
 
@@ -300,6 +322,7 @@ impl Machines {
         let mut changed = self.follow();
         let mut failures = 0usize;
         let mut connected_once = false;
+        let mut callbacks = JoinSet::new();
         loop {
             let Some((hub, addresses)) = self.hub_address() else {
                 if changed.changed().await.is_err() {
@@ -319,7 +342,14 @@ impl Machines {
                 let mut confirmed = 0;
                 let mut since = None;
                 let mut seen = None;
-                while let Ok(answer) = connection.ask(&Request::Observe { since, confirmed }).await {
+                while let Ok(answer) = connection.ask(&Request::Observe { since, confirmed, callbacks: true }).await {
+                    if let Answer::CallBack = answer {
+                        while callbacks.try_join_next().is_some() {}
+                        let machines = self.clone();
+                        let addresses = addresses.clone();
+                        callbacks.spawn(async move { machines.call_back(hub, addresses).await });
+                        continue;
+                    }
                     let Answer::Changed { revision, catalogue, presence, current, confirm } = answer else {
                         // The old hub can tell us about a move or our removal.
                         self.exchange_with(&hub, true);
@@ -482,6 +512,51 @@ impl Machines {
         Connection::open(&own, key, addresses).await
     }
 
+    /// Choose a connection before sending anything. After dispatch, even a timeout can mean success.
+    pub(super) async fn ask_management(
+        &self,
+        own: PublicKey,
+        peer: PublicKey,
+        addresses: Vec<SocketAddr>,
+        route: Route,
+        action: Management,
+    ) -> Result<Answer, ExchangeFailure> {
+        let (mut connection, callback) = match self.connect(&peer, addresses).await {
+            Ok(connection) => (connection, false),
+            Err(ExchangeFailure::Unanswered) if own == route.hub => {
+                (self.exchanges.callbacks.request(peer).await?, true)
+            }
+            Err(error) => return Err(error),
+        };
+        let roster = self.roster().map_err(|_| ExchangeFailure::Unanswered)?;
+        route.check(&roster, own).map_err(|_| ExchangeFailure::NotTaken)?;
+        let request = match action {
+            Management::Release(action) if !callback && !route.relayed() => Request::Release { action },
+            action => Request::Manage { route, action },
+        };
+        let answered = connection.ask(&request).await;
+        connection.close().await;
+        answered
+    }
+
+    /// The subscription stays available while a check or installation is in progress.
+    /// This connection takes one management request, never a work link or a file transfer.
+    async fn call_back(self: &Arc<Self>, hub: PublicKey, addresses: Vec<SocketAddr>) {
+        let Ok(mut connection) = self.connect(&hub, addresses).await else { return };
+        let request = async {
+            send(&mut connection.stream, &mut connection.transport, &Request::CallBack).await?;
+            receive::<Request>(&mut connection.stream, &mut connection.transport).await
+        };
+        let Ok(Ok(Some(Request::Manage { route, action }))) = tokio::time::timeout(ANSWERED_WITHIN, request).await
+        else {
+            return;
+        };
+        let result = self.receive_management(hub, route, action).await;
+        let reply = Answer::Managed { result };
+        let sending = send(&mut connection.stream, &mut connection.transport, &reply);
+        let _ = tokio::time::timeout(ANSWERED_WITHIN, sending).await;
+    }
+
     async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<bool, ExchangeFailure> {
         let roster = self.roster().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
         let failed = |error: String| ExchangeFailure::Failed(io::Error::other(error));
@@ -615,50 +690,23 @@ impl Machines {
                 Ok(Ok(None)) => None,
                 Ok(Err(_)) | Err(_) => return,
             };
-            if matches!(
-                request,
-                Some(
-                    Request::Release { .. }
-                        | Request::Startup { .. }
-                        | Request::SetKind { .. }
-                        | Request::Environment { .. }
-                        | Request::EnvironmentStatus { .. }
-                        | Request::PrivateFile { .. }
-                        | Request::Configure { .. }
-                        | Request::PersonalSkills
-                )
-            ) {
-                let allowed = self.roster().is_ok_and(|roster| {
-                    roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
-                });
-                if !allowed {
-                    return;
-                }
-            }
             let answered = match request {
                 Some(Request::Hub { operation }) => Ok(Answer::Hub { result: self.hub_operation(caller, *operation) }),
-                Some(Request::Observe { since, confirmed }) => {
+                Some(Request::Observe { since, confirmed, callbacks }) => {
                     // Only one request can be outstanding. Detect a closed subscription even while idle.
                     let mut byte = [0u8];
                     tokio::select! {
                         result = self.observe(caller,since,confirmed,&subscription,&mut reported) => result,
+                        _ = self.exchanges.callbacks.waiting(caller), if callbacks => Ok(Answer::CallBack),
                         _ = stream.peek(&mut byte) => return,
                     }
                 }
-                Some(Request::PersonalSkills) => {
-                    Ok(Answer::PersonalSkills { result: self.configuration.personal_skills().await })
+                Some(Request::CallBack) => {
+                    self.exchanges.callbacks.accept(caller, Connection { stream, transport });
+                    return;
                 }
-                Some(Request::EnvironmentStatus { project, expected }) => {
-                    Ok(Answer::EnvironmentStatus { result: self.shared_status(project, &expected).await })
-                }
-                Some(Request::Environment { project, action }) => {
-                    Ok(Answer::Environment { result: self.environment(project, *action).await.map(Box::new) })
-                }
-                Some(Request::PrivateFile { request }) => {
-                    Ok(Answer::PrivateFile { bytes: self.private_file(caller, *request).await.ok() })
-                }
-                Some(Request::Configure { action }) => {
-                    Ok(Answer::Configuration { result: self.configure(action).await })
+                Some(Request::Manage { route, action }) => {
+                    Ok(Answer::Managed { result: self.receive_management(caller, route, action).await })
                 }
                 Some(Request::Catalogue { packet }) => self
                     .catalogue_packet(caller, Some(*packet))
@@ -670,13 +718,8 @@ impl Machines {
                 Some(Request::Linear(shared)) => {
                     self.linear_for(&caller, Some(shared)).map(|answer| answer.map_or(Answer::Unknown, Answer::Linear))
                 }
-                Some(Request::Release { action }) => Ok(Answer::Release { result: self.handle_release(action).await }),
-                Some(Request::Startup { enabled }) => Ok(self.own_startup(enabled).await),
-                Some(Request::SetKind { kind }) => {
-                    if let Err(error) = self.set_own_kind(kind).await {
-                        eprintln!("lithiumd: cannot take the kind another member requested: {error}");
-                    }
-                    self.roster().map(|roster| Answer::Roster(Box::new(roster.told_to(&caller))))
+                Some(Request::Release { action }) => {
+                    Ok(Answer::Release { result: self.recover_release(caller, action).await })
                 }
                 Some(Request::Roster(members)) => self.answer_roster(caller, *members).map(|roster| {
                     self.identify_link(caller, &stream);
@@ -750,9 +793,9 @@ impl Connection {
         // Checking can make two GitHub requests. Installing also downloads the archive.
         let within = match request {
             Request::Observe { .. } => std::time::Duration::from_secs(45),
-            Request::Library { .. } | Request::Configure { .. } | Request::PersonalSkills => LIBRARY_WITHIN,
-            Request::Release { action: ReleaseAction::Install { .. } } => std::time::Duration::from_secs(600),
-            Request::Release { action: ReleaseAction::Check } => std::time::Duration::from_secs(90),
+            Request::Library { .. } => LIBRARY_WITHIN,
+            Request::Release { action } => management::release_timeout(action),
+            Request::Manage { action, .. } => action.within() + LINKED_WITHIN * 2,
             _ => ANSWERED_WITHIN,
         };
         match tokio::time::timeout(within, asked).await {

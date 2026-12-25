@@ -4,13 +4,31 @@
 //! which rows show, the one chosen, and what each key does there.
 
 use crate::conversation::words::outcome;
-use crate::data::{Task, Thread, ThreadId, ThreadState};
+use crate::data::{Task, Thread, ThreadId, ThreadState, ThreadSummary};
 use crate::keys::{Hint, Press};
 use crate::machine::{ChildLocator, Machine, ThreadAt};
 use crate::models::provider_name;
 use crate::palette::Tone;
 use crate::standing::ThreadStanding;
 use crate::thread_list::ThreadList;
+
+// Codex names a subagent by its path. Keep the ancestry below the common root.
+pub(crate) fn agent_name(title: &str) -> &str {
+    title.strip_prefix("/root/").filter(|name| !name.is_empty()).unwrap_or(title)
+}
+
+pub fn task_name(task: &Task) -> &str {
+    agent_name(&task.title)
+}
+
+pub fn thread_title(thread: &Thread) -> String {
+    let title = thread.title();
+    if thread.delegated_from.is_some() { agent_name(&title).to_owned() } else { title.into_owned() }
+}
+
+pub fn listed_title(thread: &ThreadSummary) -> &str {
+    if thread.parent.is_some() && !thread.side_chat { agent_name(&thread.title) } else { &thread.title }
+}
 
 /// Where a delegated task's thread is, and what it runs on: [`ChildLocator`] in the terminal interface, and the
 /// snapshot of the client library's entry point for a native app.
@@ -87,7 +105,7 @@ impl Agent {
         if let Some(machine) = reached.remote_name(task) {
             runs_on = format!("{runs_on} · on {machine}");
         }
-        let (stops, subagent, title) = (runs, task.is_native(), task.title.clone());
+        let (stops, subagent, title) = (runs, task.is_native(), task_name(task).to_owned());
         Agent { thread: at, task: Some(task.id), state, stops, subagent, title, runs_on, ran: task.ran_for(now_ms) }
     }
 
@@ -166,7 +184,7 @@ impl Lineage {
     pub fn for_thread(thread: &Thread, on: Machine, listed: &ThreadList, reached: &impl Locates, now: u64) -> Self {
         let related = |id: ThreadId, state: &'static str| {
             let summary = listed.threads.get(&ThreadAt::new(on, id))?;
-            let (title, runs_on) = (summary.title.clone(), provider_name(&summary.agent).to_owned());
+            let (title, runs_on) = (listed_title(summary).to_owned(), provider_name(&summary.agent).to_owned());
             let (thread, task, ran, stops, subagent) = (Some(ThreadAt::new(on, id)), None, None, false, false);
             Some(Agent { thread, task, state, stops, subagent, title, runs_on, ran })
         };

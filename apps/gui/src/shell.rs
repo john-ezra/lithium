@@ -39,6 +39,7 @@ use gpui::{
     ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, WeakFocusHandle, Window,
     WindowBounds, WindowOptions, deferred, div, prelude::*, px, size,
 };
+use lithium_client::agents::thread_title;
 use lithium_client::daemons::Page;
 use lithium_client::keys::{PaneKeys, Press, Reaches};
 use lithium_client::launch::Request;
@@ -619,7 +620,7 @@ impl Shell {
         let under = Seen { shell: self, window, cx, under_dialog: true };
         let bindings = keys::bindings(cx);
         let snapshot = Daemons::global(cx).snapshot();
-        let titled = |at| snapshot.thread(at).map(|of| of.thread().title().into_owned());
+        let titled = |at| snapshot.thread(at).map(|of| thread_title(&of.thread()));
         let showing = Showing::global(cx);
         let named = |page: Page| page.thread().map_or_else(|| Some("New thread".to_owned()), titled);
         let listed = COMMANDS.iter().filter(|entry| entry.listed && self.does(entry.command, window, cx).is_some());

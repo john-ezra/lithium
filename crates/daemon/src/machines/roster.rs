@@ -610,6 +610,13 @@ impl Roster {
         }
     }
 
+    /// A management reply can arrive after a newer report in the group roster.
+    pub(super) fn reported_kind(&mut self, peer: PublicKey, kind: Kind) -> Kind {
+        let entry = self.entry_mut(peer);
+        entry.kind.take(kind);
+        entry.kind
+    }
+
     fn local_for(&mut self, key: PublicKey, suggested: &str) -> Local {
         if let Some(mut local) = self.returning.remove(&key) {
             local.name = self.named_after(&local.name);

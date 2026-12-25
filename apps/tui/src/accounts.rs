@@ -448,7 +448,7 @@ impl Dialog for Accounts {
         Some(PointerAction::enter())
     }
 
-    fn paste(&mut self, app: &App, text: &str) -> DialogOutcome {
+    fn paste(&mut self, app: &App, text: &str, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         if let Some((asking, typed)) = &mut self.asking
             && !matches!(asking, AccountPrompt::Remove { .. })
         {

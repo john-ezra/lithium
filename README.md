@@ -34,7 +34,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 ## On one machine or several
 
-- **Provider accounts.** Check which account each agent uses on a connected machine in [Settings > Providers](docs/TECHNICAL.md#choosing-providers).
+- **Provider accounts.** Add separate Claude and Codex logins and reconnect them on any linked machine from [Settings > Accounts](docs/TECHNICAL.md#choosing-providers).
 - **Skills & Instructions.** Share one [agent library](docs/TECHNICAL.md#agent-configuration) across machines and link it into each enabled provider's native paths.
 - **Work in parallel.** Give each conversation its own Git worktree with an optional setup command.
 - **Follow running work.** Track commands an agent is waiting on and background processes across connected machines.
@@ -119,7 +119,7 @@ Open **Settings > Machines**, or search with `Leader f f`, to form a group with 
 
 Connect only your own machines: each can run agents with the accounts signed in on the others, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) forbid letting anyone else use yours.
 
-- **Hub.** One machine publishes membership, shared preferences, and projects, so pick one that usually stays online.
+- **Hub.** Pick a machine that usually stays online. It manages group settings, passes along update requests and introduces machines for direct work. Open connections stay usable if the hub goes offline.
 - **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account.
 - **Local network.** Shares a one-time pairing link valid for five minutes via **Create pairing link** in search.
 - **Machine kinds.** Set a laptop to **Controller** to send work without local agents, a build box to **Worker** for delegated tasks, or **Both** to host projects and start threads. See [machine kinds](docs/TECHNICAL.md#what-a-machine-is-for).

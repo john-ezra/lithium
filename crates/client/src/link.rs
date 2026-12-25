@@ -767,7 +767,12 @@ impl Link {
 
 /// An unknown request would close an older daemon's connection, including its running conversations.
 fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
+    let login = || hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_LOGIN);
+    let update = || Failure::refused("Update this machine's daemon to manage sign-ins.");
     match &line.message {
+        ClientMessage::ProviderLoginStatus(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
+        ClientMessage::ProviderLogin(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
+        ClientMessage::ProviderLoginInput(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
         ClientMessage::ChangeAccount(ask)
             if matches!(ask.change, lithium_protocol::AccountChange::SetPreference { .. })
                 && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_PREFERENCES) =>

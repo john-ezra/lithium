@@ -8,6 +8,8 @@ Run `lithium` in a terminal or open the desktop app. The background server start
 
 On a new machine, choose **Start working on this machine**, **Form a group with another machine**, or **Join an existing group**. Local setup detects installed agent CLIs, enables one to begin, and asks for a project folder. Press `Esc` there to start in a scratch folder without a project, and turn on more providers later in **Settings > Providers**. Before your first message sends, Lithium asks for a default permission mode: **Supervised**, **Auto-accept edits**, **Auto**, or **Full access**.
 
+To sign in to Claude Code or Codex, open **Settings > Accounts** and choose the machine that will run it. Use **Add or edit accounts** for another login. If a conversation needs you to sign in again, press `Leader a s` there. Your draft stays in place.
+
 Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings** and **Usage** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows panes, model, permissions, context size, live limits, loaded skills, and linked PRs or issues. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
 
 ## The leader key and shortcuts
@@ -74,7 +76,7 @@ On a new thread, pick a branch or start in a Git worktree under `Leader g` to is
 
 Agents can delegate tasks across providers. Tell Codex to fix a bug and ask Claude Code to review it before opening a pull request. Press `Leader a a` to follow delegated agents side by side. One mark on the parent thread tracks ongoing work or an unread reply.
 
-Link your own computers into a group from **Settings > Machines** or `Leader s`, over Tailscale or a five-minute local network link. One machine is the hub sharing membership, preferences, and project listings, while conversations, files, and terminals stay on their owning machine. Set each machine's **kind** to **Both** to run threads, send work, and take delegated tasks, **Controller** for a laptop driving remote projects without local agents, or **Worker** for delegated tasks only. Under `Leader p`, pick a new thread's machine or add any project to another machine with its setup command and private files.
+Link your own computers into a group from **Settings > Machines** or `Leader s`, over Tailscale or a five-minute local network link. Choose a hub that usually stays online. It manages the group and introduces machines when they first need to work together. If the hub goes offline, you can still use an existing connection, even to follow up on a finished task. After either machine restarts, you need the hub to reconnect. Your conversations, files, and terminals stay on their owning machine. Set each machine's **kind** to **Both** to run threads, send work, and take delegated tasks, **Controller** for a laptop driving remote projects without local agents, or **Worker** for delegated tasks only. Under `Leader p`, pick a new thread's machine or add any project to another machine with its setup command and private files.
 
 Press `Leader s s` to open Settings and type to search: tool output visibility, themes, group updates, project setup and private file sync, shared **Skills & Instructions**, **Linear** issues, and **Scheduled tasks**. Press `Leader a u` or `/usage` for live provider limits plus group token and estimated API cost totals.
 

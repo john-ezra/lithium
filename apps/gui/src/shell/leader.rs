@@ -17,6 +17,7 @@ use gpui::{
     Pixels, StatefulInteractiveElement, Styled, Task, TextRun, Window, deferred, div, font, px,
 };
 use guide::{Choice, Does, Row};
+use lithium_client::agents::thread_title;
 use lithium_client::keys::map::About;
 
 /// The least a column of a list is given, and the room between two: the terminal's 30 columns and 4, at about the
@@ -210,7 +211,7 @@ impl Shell {
                     Some(PaneOf::Child(at)) => Some(at),
                     _ => Showing::global(cx).page().thread(),
                 };
-                let title = |at| Some(Daemons::global(cx).snapshot().thread(at)?.thread().title().into_owned());
+                let title = |at| Some(thread_title(&Daemons::global(cx).snapshot().thread(at)?.thread()));
                 Some(thread.and_then(title).unwrap_or_else(|| "New thread".to_owned()))
             }
         };

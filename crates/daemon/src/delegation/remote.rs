@@ -8,7 +8,7 @@
 use super::{DelegationRequest, Questions, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
-use crate::machines::{Machines, NoAgentWork, NoLink, carry};
+use crate::machines::{Machines, NoAgentWork, NoLink};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::runs::ListedThread;
@@ -28,8 +28,6 @@ use tokio::task::JoinSet;
 
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
-
-const BETWEEN: usize = 64 * 1024;
 
 /// Per task, from dialing the machine to its answer.
 const TOLD_WITHIN: Duration = Duration::from_secs(5);
@@ -111,11 +109,7 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
     let unlinked = |none: NoLink| ReachFailure { reason: none.for_agent(), lasting: none.lasting() };
     let channel = machines.link(machine).await.map_err(unlinked)?;
     let member = channel.member_id();
-    let (here, far) = tokio::io::duplex(BETWEEN);
-    let (reader, writer) = tokio::io::split(here);
-    // Ends once the connection is dropped, or the link fails, which ends the connection.
-    tokio::spawn(async move { carry(channel, reader, writer).await });
-    let (reader, writer) = tokio::io::split(far);
+    let (reader, writer) = tokio::io::split(channel.stream);
     let mut lines = Lines::new(reader);
     let mut writer = Writer::new(writer);
     let dropped = || ReachFailure { reason: format!("the link to {machine} dropped"), lasting: false };
@@ -734,7 +728,10 @@ pub(crate) async fn follow(
             Err(ReachFailure { lasting: false, .. }) => {}
         }
         parent.tasks().progress(task, "Connection lost, waiting to reconnect".to_owned());
-        tokio::time::sleep(wait).await;
+        if tokio::time::timeout(wait, machines.reconnected(&machine)).await.is_ok() {
+            wait = FIRST_RETRY;
+            continue;
+        }
         wait = (wait * 2).min(LONGEST_RETRY);
     };
     // A thread told to stop as its machine is switched off settles here too, and its task ends as that says,

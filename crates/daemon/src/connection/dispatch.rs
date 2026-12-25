@@ -304,6 +304,15 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let daemon = daemon.clone();
                 Replying::read(asked.replier(request), async move { Ok(daemon.agents().sign_in(&asked.agent).await) })
             }
+            ClientMessage::ProviderLoginStatus(asked) => {
+                let daemon = daemon.clone();
+                Replying::read(asked.replier(request), async move { super::login::status(&daemon, &asked.agent).await })
+            }
+            ClientMessage::ProviderLogin(asked) => self.login(request, asked),
+            ClientMessage::ProviderLoginInput(asked) => {
+                let reply = asked.replier(request);
+                Replying::Now(reply.reply(self.type_in(asked)))
+            }
             ClientMessage::RefreshProviders(asked) => {
                 let daemon = daemon.clone();
                 Replying::run(asked.replier(request), async move {
