@@ -2,7 +2,7 @@
 //! the ones it lacks. Replacing a listing retires deleted threads and their counts together. Hourly totals
 //! already include anonymous usage and never have to be added to an earlier copy of the same owner's.
 
-use super::{Machines, PublicKey, files, lock, said};
+use super::{Machines, PublicKey, Roster, files, lock, said};
 use crate::{daemon::Daemon, projects::now, usage::Reporting};
 use lithium_protocol::{
     CachedListing, CachedUsage, ItemId, Project, ProjectRepository, RemoteChild, ThreadId, ThreadSummary, UsageReport,
@@ -65,6 +65,19 @@ struct Snapshot {
     repositories: Vec<ProjectRepository>,
     scratch: Option<String>,
     hourly: UsageReport,
+}
+
+impl Snapshot {
+    // A Worker can describe its folders, but cannot supply group actions or agent defaults.
+    fn restrict_projects(&mut self, roster: &Roster, owner: PublicKey) {
+        if !roster.full(owner) {
+            for project in &mut self.projects {
+                project.checkout = true;
+                project.actions.clear();
+                project.defaults = Default::default();
+            }
+        }
+    }
 }
 
 /// One owner per round keeps the size of a message independent of the number of machines.
@@ -370,7 +383,8 @@ impl Machines {
                 changed = membership.changed() => {
                     if changed.is_err() { return }
                     let Ok(roster) = self.roster() else { continue };
-                    let next = roster.group_id().zip(roster.hub());
+                    // Reviewing an old group keeps both its ID and hub.
+                    let next = roster.group_id().zip(roster.hub()).filter(|_| roster.reviewed());
                     let resumed = moving && roster.moving.is_none();
                     moving = roster.moving.is_some();
                     if authority == next && !resumed { continue }
@@ -421,9 +435,12 @@ impl Machines {
             let _accepting = lock(&self.catalogue.accepting);
             // A handover can accept a listing while project registration on the previous hub is frozen.
             let projects: Vec<_> = lock(&self.catalogue.owners)
-                .iter()
+                .iter_mut()
                 .filter(|(key, record)| (**key == own || roster.enabled(**key)) && record.group == group)
-                .map(|(key, record)| (*key, record.snapshot.projects.clone(), record.snapshot.repositories.clone()))
+                .map(|(key, record)| {
+                    record.snapshot.restrict_projects(&roster, *key);
+                    (*key, record.snapshot.projects.clone(), record.snapshot.repositories.clone())
+                })
                 .collect();
             for (owner, projects, repositories) in projects {
                 self.register_projects(owner, &projects, &repositories)?;
@@ -510,13 +527,8 @@ impl Machines {
         {
             return Err("The listing does not belong to this member.".into());
         }
-        if owner != own && !roster.full(owner) {
-            // A Worker can describe its folders, but cannot supply group actions or agent defaults.
-            for project in &mut record.snapshot.projects {
-                project.checkout = true;
-                project.actions.clear();
-                project.defaults = Default::default();
-            }
+        if owner != own {
+            record.snapshot.restrict_projects(&roster, owner);
         }
         let current = |held: &Record| held.group == record.group && held.revision >= record.revision;
         let project_change = {
@@ -633,23 +645,80 @@ mod tests {
     use crate::machines::exchange::{Answer, Request, ask_direct};
     use crate::machines::tests::paired;
 
+    fn listing(group: [u8; 16], projects: Vec<Project>) -> Record {
+        let snapshot = Snapshot {
+            threads: vec![],
+            children: vec![],
+            projects,
+            repositories: vec![],
+            scratch: Some("private folder".into()),
+            hourly: UsageReport::default(),
+        };
+        Record { format: FORMAT.into(), version: 1, group, revision: 1, confirmed: 1, snapshot, requests: vec![] }
+    }
+
+    #[tokio::test]
+    async fn reviewing_an_upgraded_hub_replays_a_workers_saved_project_as_a_checkout() {
+        use crate::store::{Store, tests::TestDirectory};
+        use lithium_protocol::{ProjectId, RuntimeMode, machines::MachineKind};
+
+        let (previous, member, _) = paired().await;
+        let key = previous.machines.key().unwrap();
+        let worker = member.machines.key().unwrap().public();
+        let mut old = previous.machines.roster().unwrap();
+        old.permissions = Default::default();
+        let group = old.group_id().unwrap();
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        files::write_key(store.machines(), &key).unwrap();
+        files::write_group(store.machines(), &old).unwrap();
+        let project = Project {
+            id: ProjectId(1),
+            title: "project".into(),
+            folder: "/project".into(),
+            added: None,
+            active: None,
+            checkout: false,
+            actions: vec![],
+            defaults: lithium_protocol::Defaults { mode: Some(RuntimeMode::FullAccess), ..Default::default() },
+        };
+        crate::store::replace(&store.machines().join(filename(worker)), &encode(&listing(group, vec![project])))
+            .unwrap();
+
+        let daemon = Arc::new(
+            Daemon::open(
+                store,
+                crate::Agents::new(),
+                crate::Git::with_settings("/dev/null"),
+                crate::Terminals::with_shell(["/bin/false"]),
+            )
+            .unwrap(),
+        );
+        let hub = &daemon.machines;
+        let mut collected = hub.catalogue.collected.subscribe();
+        tokio::select! {
+            biased;
+            _ = hub.collect_catalogue(Arc::downgrade(&daemon)) => panic!("catalogue stopped"),
+            () = async {
+                hub.rewrite(|roster| {
+                    roster.is_kind(worker, MachineKind::Worker);
+                    hub.publish_permissions(roster, key.public())
+                }).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), collected.wait_for(Option::is_some)).await.unwrap().unwrap();
+            } => {}
+        }
+        let saved = hub.cached_listings().unwrap();
+        let project = &saved[0].projects[0];
+        assert!(project.checkout && project.defaults.is_empty());
+    }
+
     #[tokio::test]
     async fn a_worker_claiming_to_need_the_whole_catalogue_gets_only_its_own_revision() {
         let (hub, worker, address) = paired().await;
         let peer = worker.machines.key().unwrap();
         let own = hub.machines.key().unwrap().public();
         let group = hub.machines.roster().unwrap().group_id().unwrap();
-        let snapshot = Snapshot {
-            threads: vec![],
-            children: vec![],
-            projects: vec![],
-            repositories: vec![],
-            scratch: Some("private folder".into()),
-            hourly: UsageReport::default(),
-        };
-        let listing =
-            Record { format: FORMAT.into(), version: 1, group, revision: 1, confirmed: 1, snapshot, requests: vec![] };
-        hub.machines.keep_listing(own, own, own, listing).unwrap();
+        hub.machines.keep_listing(own, own, own, listing(group, vec![])).unwrap();
         let known = [(own, 0), (peer.public(), 0)].into();
         let packet = Packet { group, known, requests: Default::default(), next: None };
         let request = Request::Catalogue { packet: Box::new(packet) };
