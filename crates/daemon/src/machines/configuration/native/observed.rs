@@ -47,7 +47,7 @@ impl Settings {
             return Err(io::Error::other(error));
         }
         let disabled = if harness == Harness::Codex { plan::disabled_skills(&profiles.codex)? } else { Vec::new() };
-        let managed = self.native_skills.get(&harness);
+        let managed = self.native_skills.get(&harness).map(|m| &m.primary);
         let access = |name: &str, target: &Path, link: &Path| {
             let native = match index.validate(target, name, target, link, &disabled) {
                 Ok(native) => native,

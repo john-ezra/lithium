@@ -59,23 +59,25 @@ impl UninstallLibrary {
     fn owned_links(&mut self, profiles: &Profiles, folder: &AgentFolder, settings: Settings) {
         for (harness, managed) in settings.native_skills {
             let before = self.links.len();
-            for (name, id) in managed.links {
-                if !folder.skills.contains(&name) {
-                    continue;
+            let (primary, names) = profiles.locations(harness);
+            for (profile, managed) in std::iter::once((primary, managed.primary)).chain(managed.profiles) {
+                for (name, id) in managed.links {
+                    if !folder.skills.contains(&name) {
+                        continue;
+                    }
+                    let target = self.root.join("skills").join(&name);
+                    let path = managed.destination.join(name);
+                    if id.owns(&path, &target) {
+                        self.links.push((path, OwnedLink { target, id }));
+                    }
                 }
-                let target = self.root.join("skills").join(&name);
-                let path = managed.destination.join(name);
-                if id.owns(&path, &target) {
-                    self.links.push((path, OwnedLink { target, id }));
-                }
-            }
-            if let Some(global) = managed.global
-                && folder.documents.iter().any(|name| self.root.join(name) == global.target)
-            {
-                let (profile, names) = profiles.locations(harness);
-                let path = profile.join(names[0]);
-                if global.id.owns(&path, &global.target) {
-                    self.links.push((path, global));
+                if let Some(global) = managed.global
+                    && folder.documents.iter().any(|name| self.root.join(name) == global.target)
+                {
+                    let path = profile.join(names[0]);
+                    if global.id.owns(&path, &global.target) {
+                        self.links.push((path, global));
+                    }
                 }
             }
             if self.links.len() != before {

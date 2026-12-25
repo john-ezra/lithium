@@ -182,7 +182,7 @@ impl Settings {
                 } else {
                     false
                 };
-                if managed && self.native_skills.get(&harness).is_some_and(|m| m.destination != destination) {
+                if managed && self.native_skills.get(&harness).is_some_and(|m| m.primary.destination != destination) {
                     return Err(io::Error::other("The harness location changed. Check Native skills first."));
                 }
                 let mut original = replacement::conflict(&entry, &profile_root(&path, &locations)?)?;
@@ -207,7 +207,7 @@ impl Settings {
                 continue;
             }
             let Some(managed) = self.native_skills.get(&harness) else { continue };
-            if !managed.selection.includes(&name) || managed.links.contains_key(&name) {
+            if !managed.selection.includes(&name) || managed.primary.links.contains_key(&name) {
                 continue;
             }
             let mut plan = self.skill_plan_including(
@@ -215,7 +215,7 @@ impl Settings {
                 &library,
                 home,
                 harness,
-                (managed.selection.clone(), managed.include_instructions),
+                (managed.selection.clone(), managed.include_instructions, Some(&managed.primary)),
                 Some((&name, &root)),
             )?;
             if plan.changes.get(&name) == Some(&SkillChange::Link) {
@@ -372,17 +372,14 @@ impl Review {
             }
             replacement::exchange(path, target, &replacement.original, notices)?;
             if let Some(harness) = replacement.owner {
-                let managed = settings.native_skills.entry(harness).or_insert_with(|| Managed {
-                    destination: path.parent().unwrap().to_owned(),
-                    selection: SkillSelection::Selected(BTreeSet::new()),
-                    links: BTreeMap::new(),
-                    include_instructions: false,
-                    global: None,
-                });
+                let managed = settings
+                    .native_skills
+                    .entry(harness)
+                    .or_insert_with(|| Managed::new(SkillSelection::Selected(BTreeSet::new()), path.parent().unwrap()));
                 if let SkillSelection::Selected(names) = &mut managed.selection {
                     names.insert(name.clone());
                 }
-                managed.links.insert(name.clone(), LinkId::at(path, target)?);
+                managed.primary.links.insert(name.clone(), LinkId::at(path, target)?);
             }
         }
         for plan in &self.automatic {
