@@ -762,8 +762,8 @@ async fn answer(
             Ok(false) => return,
             Err(why) => Some(TurnOutcome::Failed(TurnFailed(why))),
         };
-        // As T3 Code settles a fork's conversation as its first message goes, so that it carries on from where the
-        // thread forked from stands then, and a side chat hears all that thread has done since its starting point.
+        // A fork's conversation is settled as its first message goes, so that it carries on from where the thread
+        // forked from stands then, and a side chat hears all that thread has done since its starting point.
         if turns == 0 && matches!(opening, TurnOpener::Message(_)) {
             seats.refork();
         }

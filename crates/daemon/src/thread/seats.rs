@@ -130,8 +130,8 @@ impl Seats {
         wanted.at.is_none_or(|at| *self.seats[at].enabled.borrow())
     }
 
-    /// The agent the message names, or the one that delegated the tasks it tells the end of, as in T3 Code, or else the
-    /// one the thread is on.
+    /// The agent the message names, or the one that delegated the tasks it tells the end of, or else the one the thread
+    /// is on.
     pub(super) fn wanted(&mut self, message: &WaitingMessage) -> Wanted {
         if let Some(named) = self.record.named(message) {
             return Wanted { at: self.seat(&named), stays: true };

@@ -392,8 +392,8 @@ pub enum FromUser {
     /// that cannot passes over this, and the message waits for a turn of its own.
     Steer(ItemId),
     /// As [`Self::Steer`], of a message of the daemon's own, for which no work is worth cutting short: an agent takes
-    /// it only where its program reads it between tool calls and leaves what runs alone, as T3 Code steers a notice
-    /// into those providers only. One whose program would end what it runs to read it passes over this.
+    /// it only where its program reads it between tool calls and leaves what runs alone. One whose program would end
+    /// what it runs to read it passes over this.
     Notice(ItemId),
 }
 
