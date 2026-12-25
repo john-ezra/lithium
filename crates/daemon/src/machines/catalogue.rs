@@ -383,8 +383,7 @@ impl Machines {
                 changed = membership.changed() => {
                     if changed.is_err() { return }
                     let Ok(roster) = self.roster() else { continue };
-                    // Reviewing an old group keeps both its ID and hub.
-                    let next = roster.group_id().zip(roster.hub()).filter(|_| roster.reviewed());
+                    let next = roster.group_id().zip(roster.hub());
                     let resumed = moving && roster.moving.is_none();
                     moving = roster.moving.is_some();
                     if authority == next && !resumed { continue }
@@ -655,61 +654,6 @@ mod tests {
             hourly: UsageReport::default(),
         };
         Record { format: FORMAT.into(), version: 1, group, revision: 1, confirmed: 1, snapshot, requests: vec![] }
-    }
-
-    #[tokio::test]
-    async fn reviewing_an_upgraded_hub_replays_a_workers_saved_project_as_a_checkout() {
-        use crate::store::{Store, tests::TestDirectory};
-        use lithium_protocol::{ProjectId, RuntimeMode, machines::MachineKind};
-
-        let (previous, member, _) = paired().await;
-        let key = previous.machines.key().unwrap();
-        let worker = member.machines.key().unwrap().public();
-        let mut old = previous.machines.roster().unwrap();
-        old.permissions = Default::default();
-        let group = old.group_id().unwrap();
-        let directory = TestDirectory::new();
-        let store = Store::open(&directory.0).unwrap();
-        files::write_key(store.machines(), &key).unwrap();
-        files::write_group(store.machines(), &old).unwrap();
-        let project = Project {
-            id: ProjectId(1),
-            title: "project".into(),
-            folder: "/project".into(),
-            added: None,
-            active: None,
-            checkout: false,
-            actions: vec![],
-            defaults: lithium_protocol::Defaults { mode: Some(RuntimeMode::FullAccess), ..Default::default() },
-        };
-        crate::store::replace(&store.machines().join(filename(worker)), &encode(&listing(group, vec![project])))
-            .unwrap();
-
-        let daemon = Arc::new(
-            Daemon::open(
-                store,
-                crate::Agents::new(),
-                crate::Git::with_settings("/dev/null"),
-                crate::Terminals::with_shell(["/bin/false"]),
-            )
-            .unwrap(),
-        );
-        let hub = &daemon.machines;
-        let mut collected = hub.catalogue.collected.subscribe();
-        tokio::select! {
-            biased;
-            _ = hub.collect_catalogue(Arc::downgrade(&daemon)) => panic!("catalogue stopped"),
-            () = async {
-                hub.rewrite(|roster| {
-                    roster.is_kind(worker, MachineKind::Worker);
-                    hub.publish_permissions(roster, key.public())
-                }).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), collected.wait_for(Option::is_some)).await.unwrap().unwrap();
-            } => {}
-        }
-        let saved = hub.cached_listings().unwrap();
-        let project = &saved[0].projects[0];
-        assert!(project.checkout && project.defaults.is_empty());
     }
 
     #[tokio::test]

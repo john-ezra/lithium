@@ -218,7 +218,6 @@ mod tests {
                 codes: vec![],
                 pairing_requests: vec![],
                 trust: Default::default(),
-                review_members: Default::default(),
             },
         );
         release(app, None, ReleaseAction::Status, running("1.0.0"));
@@ -249,7 +248,6 @@ mod tests {
                 codes: vec![],
                 pairing_requests: vec![],
                 trust: Default::default(),
-                review_members: Default::default(),
             },
         );
         let disconnected = |outage| {

@@ -18,14 +18,12 @@ mod management;
 mod noise;
 mod pair_command;
 mod pairing;
-mod permissions;
 mod preferences;
 mod presence;
 mod projects;
 mod reachable;
 mod release;
 mod review;
-mod review_group;
 mod roster;
 mod stop;
 mod streams;
@@ -33,6 +31,7 @@ mod succession;
 mod tailnet;
 #[cfg(test)]
 mod tests;
+mod trust;
 
 #[cfg(unix)]
 pub(crate) use configuration::UninstallLibrary;
@@ -46,8 +45,8 @@ use crate::tailscale;
 use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
-    GROUP, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode,
-    SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GROUP, GROUP_BEFORE_KINDS, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING,
+    PairingCode, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use lithium_protocol::{Favorites, MachinesListed};
 use management::{Managed, Management};
@@ -108,7 +107,7 @@ pub(crate) struct Machines {
     changed: watch::Sender<()>,
     reachable: reachable::ReachableSetting,
     exchanges: Exchanges,
-    compatibility: Mutex<permissions::Compatibility>,
+    noticed: Mutex<trust::Noticed>,
     lifecycle: tokio::sync::Mutex<()>,
     dialed: link::Failures,
     answered: link::Failures,
@@ -192,7 +191,7 @@ impl Machines {
             changed: watch::channel(()).0,
             reachable: reachable::ReachableSetting::load(store.machines()),
             exchanges: Exchanges::default(),
-            compatibility: Mutex::default(),
+            noticed: Mutex::default(),
             lifecycle: tokio::sync::Mutex::new(()),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
@@ -284,11 +283,11 @@ impl Machines {
             MachinesRequest::Pair { name, kind, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Pair(kind)).await
             }
-            MachinesRequest::List => self.list().map(|listed| {
-                let review_members = if listed.can_review_group() { listed.member_names } else { Default::default() };
-                let MachinesListed { members, dialed_at, codes, pairing_requests, trust, .. } = listed;
-                MachinesAnswer::Machines { members, dialed_at, codes, pairing_requests, trust, review_members }
-            }),
+            MachinesRequest::List => {
+                self.list().map(|MachinesListed { members, dialed_at, codes, pairing_requests, trust, .. }| {
+                    MachinesAnswer::Machines { members, dialed_at, codes, pairing_requests, trust }
+                })
+            }
             MachinesRequest::Forget { name } => self.forget(&name).await,
             MachinesRequest::Link { name } => {
                 return self
@@ -534,26 +533,20 @@ impl Machines {
 
     /// The one way the roster changes. Where `change` refuses, or the roster cannot be kept, nothing changes.
     fn rewrite<T>(&self, change: impl FnOnce(&mut Roster) -> Result<T, String>) -> Result<Rewritten<T>, String> {
-        let (rewritten, gone, revised, permissions_changed) = {
+        let (rewritten, gone, revised) = {
             let _writing = lock(&self.writing);
             let before = self.roster()?;
             let mut roster = before.clone();
             let value = change(&mut roster)?;
             self.say_own(&mut roster)?;
             let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
-            if let Some(own) = own
-                && roster.hub() == Some(own)
-                // A conflict must survive background writes and restarts until an explicit review.
-                && (before.group_id() != roster.group_id() || roster.reviewed())
-                && roster.moving.is_none()
-            {
-                self.publish_permissions(&mut roster, own)?;
+            // Before the hub decided every kind, one could call itself a Worker. The machine that decides is full.
+            if let Some(own) = own.filter(|own| roster.hub() == Some(*own) && roster.worker(*own)) {
+                roster.is_kind(own, MachineKind::Both);
             }
-            let permissions_changed = before.permissions != roster.permissions;
-            let demoted = before.member_keys().into_iter().any(|key| before.full(key) && !roster.full(key));
-            if own.is_some_and(|key| roster.full(key))
-                && (demoted || (before.group_id().is_some() && !before.reviewed()))
-            {
+            let lost = |key| before.full(key) && !roster.full(key);
+            // A machine that held the group's Linear key keeps its copy when it loses full access.
+            if own.is_some_and(|key| roster.full(key)) && before.member_keys().into_iter().any(lost) {
                 roster.replace_key = self.linear.key_generation();
             }
             if let Some(own) = own {
@@ -587,17 +580,15 @@ impl Machines {
                 }
             }
             if let Some(own) = own {
-                self.apply_kind(&roster, own);
-                if permissions_changed {
-                    // Either end opens streams on a work connection. One whose access shrank loses the connection
-                    // with every stream on it, and whatever it may still do opens another.
-                    let lost = |key| before.full(key) && !roster.full(key);
-                    for key in before.member_keys() {
-                        if lost(own) || lost(key) {
-                            self.cut_links(key);
-                        }
+                // Either end opens streams on a work connection. One whose access shrank loses the connection
+                // with every stream on it, and whatever it may still do opens another.
+                let lost = |key| before.full(key) && !roster.full(key);
+                for key in before.member_keys() {
+                    if lost(own) || lost(key) {
+                        self.cut_links(key);
                     }
                 }
+                self.apply_kind(&roster, own);
                 self.apply_data_permissions(&roster, own);
             }
             // This also runs at startup. A stream never reopens the roster for a thread update.
@@ -612,7 +603,7 @@ impl Machines {
             let replaced = before.group_id().is_some() && before.group_id() != roster.group_id();
             let gone: Vec<PublicKey> =
                 before.member_keys().into_iter().filter(|key| replaced || !members.contains(key)).collect();
-            (Rewritten { value, roster, present, changed }, gone, revised, permissions_changed)
+            (Rewritten { value, roster, present, changed }, gone, revised)
         };
         for key in gone {
             self.catalogue.forget(&self.directory, key);
@@ -623,9 +614,6 @@ impl Machines {
         }
         if rewritten.changed {
             self.changed.send_replace(());
-        }
-        if permissions_changed {
-            self.notify_members();
         }
         if revised {
             self.exchange_with_hub(false);
@@ -703,6 +691,7 @@ impl Machines {
             TAILNET_PAIRING if self.pairs_over_tailnet() => self.paired_over_tailnet(stream).await?,
             LINK => self.accept_work(stream).await?,
             GROUP => return self.grouped(stream).await,
+            GROUP_BEFORE_KINDS => self.hear_outdated(stream).await?,
             _ => {}
         }
         Ok(None)

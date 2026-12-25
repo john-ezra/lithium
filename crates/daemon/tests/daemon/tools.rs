@@ -895,6 +895,12 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
     .await;
     let into_both = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
     let worker = made(MachineKind::Worker).await;
+    // The hub decides the kind. The far machine hears of it a moment later, and then drops the connections it had.
+    until("the far machine heard that it is a worker", async || {
+        let standing = Client::ask_machines(&far.0, &MachinesRequest::Reachability).await;
+        matches!(standing, MachinesAnswer::Reachability { kind: MachineKind::Worker, .. }).then_some(())
+    })
+    .await;
     let into_worker = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
     let out_of_worker = (offered(&mut from_far).await, from_far.delegate(task("Framework", project_here)).await);
     let controller = made(MachineKind::Controller).await;

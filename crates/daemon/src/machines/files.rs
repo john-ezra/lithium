@@ -17,7 +17,7 @@ pub(super) const REACHABLE: &str = "reachable.json";
 
 const VERSION: u32 = 1;
 // Earlier daemons cannot preserve hub membership.
-const GROUP_VERSION: u32 = 4;
+const GROUP_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -85,7 +85,7 @@ pub(super) fn read_group(directory: &Path) -> io::Result<Roster> {
     let Some((version, text)) = read_text(directory, GROUP, "lithium-group")? else {
         return Ok(Roster::default());
     };
-    if !matches!(version, VERSION | 2 | 3 | GROUP_VERSION) {
+    if !matches!(version, VERSION | 2 | GROUP_VERSION) {
         return Err(unreadable(GROUP, format!("has unsupported group version {version}")));
     }
     let file = decode::<GroupFile>(&text).map_err(|error| unreadable(GROUP, format!("is {error}")))?;
@@ -102,13 +102,7 @@ pub(super) fn read_group(directory: &Path) -> io::Result<Roster> {
 pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
     let file = GroupFile {
         format: "lithium-group".to_owned(),
-        version: if roster.authority.is_none() {
-            2
-        } else if roster.permissions.empty() {
-            3
-        } else {
-            GROUP_VERSION
-        },
+        version: if roster.authority.is_some() { GROUP_VERSION } else { 2 },
         roster: roster.clone(),
     };
     crate::store::replace(&directory.join(GROUP), &encode(&file))

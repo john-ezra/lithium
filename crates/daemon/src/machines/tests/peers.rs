@@ -13,7 +13,7 @@ impl Daemon {
         }
     }
 
-    async fn create_library(&self) -> PathBuf {
+    pub(super) async fn create_library(&self) -> PathBuf {
         let root = self.directory.beside("library");
         self.configure(Configure::CreateAt(root.display().to_string())).await;
         root
@@ -40,7 +40,7 @@ impl Daemon {
         Configure::Distribute(Box::new(change))
     }
 
-    async fn distribute(&self, desired: SkillDistribution) {
+    pub(super) async fn distribute(&self, desired: SkillDistribution) {
         self.configure(self.review_distribution(desired).await).await;
     }
 

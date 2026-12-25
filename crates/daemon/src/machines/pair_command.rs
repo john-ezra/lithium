@@ -16,8 +16,7 @@ Usage: lithiumd pair <action>
   --revoke <number>              Revoke an unused link
   --reachable-by code|tailscale  Require a link or also accept pairing requests
   --lan on|off                   Listen on a trusted local network
-  --hub                          Show the current hub
-  --review-group                 Approve roles after an upgrade or a permissions conflict
+  --hub                          Show the current hub and what needs attention
   --kind <kind> [--of <name>]    Set the role here or on another machine
   --move-hub <name>              Transfer this hub to another full member
   --recover-hub --confirm        Replace a lost group from this machine
@@ -58,13 +57,14 @@ async fn run(args: &[&str]) -> Result<String, String> {
     if !hello.is_compatible() {
         return Err("Update and restart the local daemon first.".into());
     }
-    let (args, kind) = match args {
-        ["--approve" | "--allow", _, "--as", kind] => (&args[..2], kind.parse()?),
-        _ => (args, MachineKind::Worker),
+    let (args, chosen) = match args {
+        ["--approve" | "--allow", _, "--as", kind] => (&args[..2], Some(kind.parse()?)),
+        _ => (args, None),
     };
+    let mut kind = chosen.unwrap_or(MachineKind::Worker);
+    let mut approving = None;
     let request = match args {
         ["--hub"] => MachinesRequest::Hub { action: HubAction::Status },
-        ["--review-group"] => return super::review_group::review(&mut daemon).await,
         ["--kind", kind] => MachinesRequest::SetKind { machine: None, kind: kind.parse()? },
         ["--kind", kind, "--of", name] => {
             MachinesRequest::SetKind { machine: Some((*name).into()), kind: kind.parse()? }
@@ -75,7 +75,14 @@ async fn run(args: &[&str]) -> Result<String, String> {
         ["--requests"] => MachinesRequest::List,
         ["--forget", name] => MachinesRequest::Forget { name: (*name).into() },
         ["--approve", id] => {
-            MachinesRequest::Approve { id: id.parse().map_err(|_| "Expected a request number.")?, kind }
+            let request = pending(&mut daemon, id.parse().map_err(|_| "Expected a request number.")?).await?;
+            // An invitation into the caller's group offers no role to choose: the caller keeps its own.
+            if let (None, Some(_), Some(own)) = (chosen, request.joining_as, request.requested) {
+                kind = own;
+            }
+            let id = request.id;
+            approving = Some(request);
+            MachinesRequest::Approve { id, kind }
         }
         ["--allow", name] => MachinesRequest::Allow { name: (*name).into(), kind },
         ["--revoke", id] => MachinesRequest::Revoke { code: id.parse().map_err(|_| "Expected a code number.")? },
@@ -96,7 +103,9 @@ async fn run(args: &[&str]) -> Result<String, String> {
             Ok(with_status(&mut daemon, "Removed the machine from the group.".to_owned()).await)
         }
         MachinesAnswer::Done if args[0] == "--revoke" => Ok("Link revoked.".into()),
-        MachinesAnswer::Done => Ok(format!("Approved as {kind:?}. Retry from that device before the request expires.")),
+        MachinesAnswer::Done if let Some(request) = approving => {
+            Ok(format!("{} Retry from that device before the request expires.", request.approved_as(kind)))
+        }
         MachinesAnswer::Code { id, code, listening, .. } => {
             if listening.is_empty() {
                 return Err("No listening address. Run lithiumd pair --reachable-by tailscale or lithiumd pair --lan on, then create a new link.".into());
@@ -108,6 +117,18 @@ async fn run(args: &[&str]) -> Result<String, String> {
         } else {
             "Network setting saved.".into()
         }),
+        _ => Err("Unexpected reply from the local daemon.".into()),
+    }
+}
+
+/// The request `id` names, as the daemon lists it now.
+async fn pending(daemon: &mut LocalDaemon, id: u32) -> Result<PairingRequest, String> {
+    match daemon.ask(MachinesRequest::List).await? {
+        MachinesAnswer::Machines { pairing_requests, .. } => pairing_requests
+            .into_iter()
+            .find(|request| request.id == id)
+            .ok_or_else(|| super::approval::NO_REQUEST.into()),
+        MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason } => Err(reason),
         _ => Err("Unexpected reply from the local daemon.".into()),
     }
 }
@@ -129,13 +150,15 @@ fn requests(requests: Vec<PairingRequest>) -> String {
         .map(|request| {
             let name = request.name.replace(char::is_control, " ");
             let mut line = format!("{}  {name}", request.id);
-            if let Some(kind) = request.joining_as {
-                line += &format!(" wants this machine to join its group as {kind:?}");
-            }
-            if let Some(kind) = request.approved {
-                line += &format!(" · approved as {kind:?}");
-            } else if let Some(kind) = request.requested {
-                line += &format!(" · requests {kind:?}");
+            // An invitation names the role offered here. The other role it carries is the caller's own.
+            match (request.joining_as, request.approved, request.requested) {
+                (Some(role), approved, _) => {
+                    line += &format!(" wants this machine to join its group as {role:?}");
+                    line += if approved.is_some() { " · approved" } else { "" };
+                }
+                (None, Some(kind), _) => line += &format!(" · approved as {kind:?}"),
+                (None, None, Some(kind)) => line += &format!(" · requests {kind:?}"),
+                (None, None, None) => {}
             }
             line
         })

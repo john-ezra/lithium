@@ -1,6 +1,6 @@
 //! The existing roster file is the commit point for group administration. Moving the
 //! hub first freezes changes here, then retires this writer before notifying the next.
-use super::exchange::{Answer, Request};
+use super::exchange::{Answer, Request, ask_direct};
 use super::noise::{PublicKey, random_id};
 use super::preferences::Preferences;
 use super::projects::Definitions;
@@ -241,7 +241,7 @@ impl Roster {
                 if !self.is_member(&key) {
                     return Err(NOT_A_MEMBER.into());
                 }
-                self.withdraw(key);
+                self.remove(key)?;
             }
         }
         Ok(())
@@ -291,16 +291,14 @@ impl Machines {
                 let own = files::read_key(&self.directory).map_err(said)?.map(|k| k.public());
                 let roster = self.roster()?;
                 let mut lines = vec![format!("Hub · {}", roster.hub_name(own))];
-                let trust = self.group_trust(&roster, own);
-                lines.extend(trust.notices());
-                if trust.review.is_some() {
-                    lines.push("Run lithiumd pair --review-group on the hub.".into());
-                }
+                lines.extend(self.group_trust(&roster, own).notices());
                 lines.join("\n")
             }
-            HubAction::Review { group, roles } => self.review_group(group, roles)?,
             HubAction::Create => {
                 self.require_listener()?;
+                if self.standing().kind == MachineKind::Worker {
+                    return Err("A Worker cannot be the hub. Set this machine to Both or Controller first.".into());
+                }
                 let own = self.key()?.public();
                 self.change(|roster| {
                     if roster.hub().is_some() {
@@ -319,7 +317,7 @@ impl Machines {
                 let own = self.key()?.public();
                 self.change(|roster| {
                     if !roster.full(own) {
-                        return Err(super::permissions::DENIED.into());
+                        return Err(super::kind::DENIED.into());
                     }
                     let mut authority = roster.authority.clone().ok_or("No synchronized group to recover.")?;
                     if authority.hub == own {
@@ -393,10 +391,10 @@ impl Machines {
             if roster.group_id() != Some(group) || !(caller == own || roster.enabled(caller)) {
                 return Err(NOT_A_MEMBER.into());
             }
-            let leaving = matches!(change, Change::Remove{key} if key == caller && roster.worker(caller));
-            let review_removal = caller == own && !roster.reviewed() && matches!(change, Change::Remove { .. });
-            if !roster.full(caller) && !leaving && !review_removal {
-                return Err(super::permissions::DENIED.into());
+            // A Worker changes nothing in the group but its own membership, which it may end.
+            let leaving = matches!(change, Change::Remove { key } if key == caller);
+            if !roster.full(caller) && !leaving {
+                return Err(super::kind::DENIED.into());
             }
             if let Change::Distribute(change) = &change {
                 roster.check_distribution(own, self.standing().kind, &change.desired)?;
@@ -426,7 +424,7 @@ impl Machines {
             Ok(removed)
         })?;
         if let Some((key, at)) = taken.value {
-            self.queue_member(key, at);
+            self.tell_removed(key, at);
         }
         Ok(taken.roster)
     }
@@ -493,7 +491,7 @@ impl Machines {
         operation: Operation,
     ) -> Result<Outcome, String> {
         let request = Request::Hub { operation: Box::new(operation) };
-        match self.ask(&key, addresses, &request).await {
+        match ask_direct(&self.key()?, &key, addresses, &request).await {
             Ok(Answer::Hub { result }) => result,
             _ => Err("Machine unavailable. Update and connect it before continuing.".into()),
         }
@@ -565,7 +563,7 @@ impl Machines {
             roster.moving = None;
             Ok(())
         })?;
-        self.notify_members();
+        self.notify_successor();
         Ok(format!("Moved the hub to {name}."))
     }
 }

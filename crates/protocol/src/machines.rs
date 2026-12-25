@@ -5,7 +5,7 @@
 //! The hub admits each member and introduces pairs for direct work on demand.
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
 //! daemons only keys cross. Whether a member is switched off is kept by this daemon alone and copied to no other
-//! machine. The hub approves every member's [`MachineKind`] and publishes the same permissions to the group.
+//! machine. The hub alone decides each member's [`MachineKind`] and tells it to every member with the group.
 //!
 //! A pairing code is 16 random bytes in Crockford's base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, most significant bit
 //! first, five bits to a character, so its 26th character ends with two zero bits. It is read without regard to case,
@@ -24,16 +24,19 @@
 //!   where its own Tailscale says the connection's source is a device of its own user. The caller then sends
 //!   [`JOIN_AT`] and a port, or [`JOIN`]. The target requires local approval for this caller before admission.
 //! - [`LINK`]: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, so that the target learns which member calls before it answers.
-//!   Both sides exchange signed permissions, and the caller then proves its introduction, before the target
-//!   accepts. There is no fallback. Once accepted, both ends can open independent work streams until the link
-//!   breaks, and each stream is served by its opener's signed role. Empty frames keep the connection alive.
-//! - [`GROUP`]: exchange signed permissions as for a work link, then check the authenticated caller's
-//!   access on each JSON request. Close on a disallowed request, including an unknown type from a Worker.
-//!   Full members get `{"type":"unknown"}` for types the receiver does not support.
+//!   The caller proves its introduction in the first encrypted frame. Once accepted, both ends can open
+//!   independent work streams until the link breaks, and each stream is served by the kind the hub last gave its
+//!   opener. Empty frames keep the connection alive.
+//! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. The target
+//!   checks the caller's kind on each request and closes on one that kind may not make, an unknown `type` from a
+//!   Worker included. A full member's request of a `type` the target does not know is answered
+//!   `{"type":"unknown"}`, so that an earlier daemon refuses a later request with nothing changed.
+//!
+//! Every kind's first byte changed when the hub began to decide kinds, so that a daemon from before, which would
+//! serve a Worker anything, is sent nothing and takes nothing.
 
 use crate::configuration::{Configuration, Configure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -186,14 +189,14 @@ pub enum ConnectionHello {
     Tools(crate::tools::ToolsHello),
 }
 
-/// The local daemon's view of the group's permissions. Names are the aliases on this machine.
+/// What the local daemon has noticed about the group that its owner should act on. Names are the aliases on this
+/// machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupTrust {
-    /// The group requiring explicit review after an upgrade or conflicting signed decisions.
-    pub review: Option<[u8; 16]>,
-    pub pending: Vec<String>,
+    /// Members whose daemon seems to predate the hub deciding kinds. They are sent nothing until updated.
     pub incompatible: Vec<String>,
-    pub conflict: bool,
+    /// On the hub alone: a full member held a newer group than it did, as after the hub is restored from a backup.
+    pub behind: bool,
     pub replace_linear_key: bool,
 }
 
@@ -201,24 +204,17 @@ impl GroupTrust {
     /// The same warnings appear in Settings and on a headless hub.
     pub fn notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
-        if self.conflict {
+        if self.behind {
             notices.push(
-                "Group permissions conflict. Work between machines is paused. Review every role on the hub to resume."
+                "This hub held an older copy of the group than its members, as after restoring a backup. Check each machine's kind."
                     .into(),
             );
-        } else if self.review.is_some() {
-            notices
-                .push("Previous roles are unverified. Review permissions on the hub before using this group.".into());
         }
         if !self.incompatible.is_empty() {
             let names = self.incompatible.join(", ");
             notices.push(format!(
                 "Lithium cannot confirm that the version on {names} enforces Worker restrictions. Update and reconnect these machines or remove them at the hub."
             ));
-        }
-        if !self.pending.is_empty() {
-            let names = self.pending.join(", ");
-            notices.push(format!("{names} may still use earlier permissions. Waiting for confirmation."));
         }
         if self.replace_linear_key {
             notices.push("A previous member or Worker may have a copy of the Linear key. Revoke it in Linear and connect a new key in Lithium.".into());
@@ -227,21 +223,10 @@ impl GroupTrust {
     }
 }
 
-impl crate::MachinesListed {
-    pub fn can_review_group(&self) -> bool {
-        self.is_hub && self.trust.review.is_some() && (self.trust.conflict || self.trust.incompatible.is_empty())
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum HubAction {
     Status,
-    /// Every retained member, including the hub, must be explicitly approved together.
-    Review {
-        group: [u8; 16],
-        roles: BTreeMap<crate::MemberId, MachineKind>,
-    },
     Create,
     Move {
         name: String,
@@ -379,7 +364,7 @@ pub enum MachinesRequest {
     SetLan {
         enabled: bool,
     },
-    /// Ask the hub to approve a role, or set it locally before joining a group. None names this machine.
+    /// Ask the hub to give a member this kind, or set it here on a machine in no group. None names this machine.
     SetKind {
         machine: Option<String>,
         kind: MachineKind,
@@ -457,9 +442,6 @@ pub enum MachinesAnswer {
         pairing_requests: Vec<PairingRequest>,
         #[serde(default)]
         trust: GroupTrust,
-        /// Present only on the hub during a review. A missing name denotes the hub itself.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        review_members: BTreeMap<crate::MemberId, Option<String>>,
     },
     /// In the order of their names.
     Tailnet {
@@ -544,7 +526,7 @@ pub struct Member {
     pub name: String,
     /// Empty when no address is known.
     pub addresses: Vec<SocketAddr>,
-    /// As approved by the hub, or the previous setting while the group awaits review.
+    /// As the hub last gave it.
     #[serde(default, skip_serializing_if = "MachineKind::is_both")]
     pub kind: MachineKind,
     /// Here alone: a member still, linked to by nothing of this machine's.
@@ -606,6 +588,17 @@ pub struct PairingRequest {
     pub requested: Option<MachineKind>,
     pub approved: Option<MachineKind>,
     pub expires: u64,
+}
+
+impl PairingRequest {
+    /// What approving it did, where the approval named `kind` for the caller. An invitation into the caller's group
+    /// leaves that role as the caller's own, and what was accepted is the role offered here.
+    pub fn approved_as(&self, kind: MachineKind) -> String {
+        match self.joining_as {
+            Some(role) => format!("Approved joining as {role:?}."),
+            None => format!("Approved as {kind:?}."),
+        }
+    }
 }
 
 /// Membership and identity are rechecked at confirmation. Names and addresses alone can be reused.
@@ -705,6 +698,10 @@ pub const LINK: u8 = 0x52;
 pub const TAILNET_PAIRING: u8 = 0x33;
 
 pub const GROUP: u8 = 0x36;
+
+/// What a daemon from before the hub decided kinds opens a group exchange with. It is read only far enough to name
+/// the member that needs updating.
+pub const GROUP_BEFORE_KINDS: u8 = 0x14;
 
 /// Sent by a caller pairing over Tailscale that listens nowhere it could be dialed back at.
 pub const JOIN: u8 = 0;

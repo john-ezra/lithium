@@ -1,12 +1,12 @@
 //! The hub introduces two members once. The machines then authenticate each other
 //! directly and share the connection, including across a restart of the hub.
 //! Either end opens streams on it, so what a machine may do is decided for each
-//! stream, by its opener's signed role, and never by who made the connection.
+//! stream, by the kind the hub last gave its opener, and never by who made the connection.
 
+use super::kind::DENIED;
 use super::link::{self, Channel, Fault, LINKED_WITHIN, NoLink, StandingLink, Why};
 use super::management::{Managed, Management};
 use super::noise::{self, PrivateKey, PublicKey};
-use super::permissions::DENIED;
 use super::streams::Streams;
 use super::{Machines, lock};
 use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK};
@@ -127,11 +127,6 @@ impl Machines {
             }
             let joining = local.last_connected.is_none_or(|last| last < entry.joining);
             let hub = roster.hub().ok_or_else(|| unmade("Choose a group hub before connecting.".into()))?;
-            // A daemon reconnects to delegated tasks on startup. Keep those tasks pending
-            // while an upgrade or a conflict suspends work. Group sync still runs.
-            if !roster.reviewed() {
-                return Err(awaiting_review());
-            }
             if purpose == THREADS && !roster.full(own.public()) {
                 return Err(unmade(DENIED.into()));
             }
@@ -166,11 +161,7 @@ impl Machines {
                     }
                 }
             };
-            let wire = match self.dial_work(&name, key, addresses, joining, &own, introduction).await {
-                // The exchange of permissions on the way in can be what suspends work.
-                Err(_) if !self.roster().is_ok_and(|roster| roster.reviewed()) => return Err(awaiting_review()),
-                dialed => dialed?,
-            };
+            let wire = self.dial_work(&name, key, addresses, joining, &own, introduction).await?;
             match wire {
                 Some(wire) => self.start_work(key, &peer, wire, true).ok_or_else(interrupted)?,
                 None => {
@@ -203,7 +194,7 @@ impl Machines {
         let mut wire = None;
         for address in addresses {
             let dial = || async {
-                tokio::time::timeout(LINKED_WITHIN, self.dial(address, own, &key, introduction))
+                tokio::time::timeout(LINKED_WITHIN, dial(address, own, &key, introduction))
                     .await
                     .unwrap_or(Err(Fault::Silent))
             };
@@ -235,24 +226,17 @@ impl Machines {
     }
 
     pub(super) async fn accept_work(self: &Arc<Self>, socket: TcpStream) -> io::Result<()> {
-        // A machine removed proves its key too. It is told of its removal and given no connection.
-        let Some((mut socket, mut transport, caller)) =
-            self.accept(LINK, socket, |roster, key| roster.exchanges_with(*key)).await?
+        let Some((mut socket, mut transport, caller)) = self.accept(LINK, socket, |r, key| r.enabled(*key)).await?
         else {
             return Ok(());
         };
-        if !self.receive_permissions(caller, &mut socket, &mut transport).await? {
-            return Ok(());
-        }
         // Only a caller that received the handshake response can produce this frame.
         let offered = noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await?;
         let own = self.key().map_err(io::Error::other)?.public();
         let peer = {
             let _writing = lock(&self.writing);
             let roster = self.roster().map_err(io::Error::other)?;
-            let Some(hub) = roster.hub().filter(|_| roster.reviewed() && roster.enabled(caller)) else {
-                return Ok(());
-            };
+            let Some(hub) = roster.hub().filter(|_| roster.enabled(caller)) else { return Ok(()) };
             let peer = self.work.peer(caller);
             if hub != own && hub != caller {
                 let mut invitation = lock(&peer.invitation);
@@ -289,9 +273,7 @@ impl Machines {
         let mut replaced = {
             // A removal during setup invalidates the entire peer, including pending dials.
             let _writing = lock(&self.writing);
-            let roster = self.roster().ok()?;
-            if !roster.reviewed()
-                || !roster.enabled(key)
+            if !self.roster().ok()?.enabled(key)
                 || !lock(&self.work.peers).get(&key).is_some_and(|p| Arc::ptr_eq(p, peer))
             {
                 return None;
@@ -316,37 +298,20 @@ impl Machines {
     }
 }
 
-impl Machines {
-    async fn dial(
-        &self,
-        address: SocketAddr,
-        own: &PrivateKey,
-        key: &PublicKey,
-        invitation: Option<[u8; 16]>,
-    ) -> Result<Option<Wire>, Fault> {
-        let (mut socket, mut transport) = link::dial(LINK, address, own, key).await.inspect_err(|fault| {
-            if matches!(fault, Fault::NotAllowed) {
-                self.unconfirmed_protocol(*key);
-            }
-        })?;
-        // Both ends decide by the newest decision either holds.
-        if !self.send_permissions(*key, &mut socket, &mut transport).await.map_err(Fault::Failed)? {
-            return Err(Fault::Failed(io::Error::other("the group's permissions do not allow this connection")));
-        }
-        let id = invitation.as_ref().map_or(&[][..], |i| &i[..]);
-        noise::write_transport(&mut socket, &mut transport, id).await.map_err(Fault::Failed)?;
-        let answer =
-            noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.map_err(Fault::Failed)?;
-        match answer.as_slice() {
-            [READY] => Ok(Some(Wire { socket, transport })),
-            [CROSSING] => Ok(None),
-            _ => Err(Fault::Failed(io::Error::other("invalid answer to work connection"))),
-        }
+async fn dial(
+    address: SocketAddr,
+    own: &PrivateKey,
+    key: &PublicKey,
+    invitation: Option<[u8; 16]>,
+) -> Result<Option<Wire>, Fault> {
+    let (mut socket, mut transport) = link::dial(LINK, address, own, key).await?;
+    let id = invitation.as_ref().map_or(&[][..], |i| &i[..]);
+    noise::write_transport(&mut socket, &mut transport, id).await.map_err(Fault::Failed)?;
+    match noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.map_err(Fault::Failed)?.as_slice() {
+        [READY] => Ok(Some(Wire { socket, transport })),
+        [CROSSING] => Ok(None),
+        _ => Err(Fault::Failed(io::Error::other("invalid answer to work connection"))),
     }
-}
-
-fn awaiting_review() -> NoLink {
-    NoLink(Why::Waiting("Waiting for the hub to confirm group permissions.".into()))
 }
 
 impl Channel {

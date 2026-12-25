@@ -50,7 +50,7 @@ In versions with group discovery, choosing Tailscale checks your own online devi
 
 When you add a separate account, Lithium reads that provider’s native settings on the machine running it and updates shared preferences there. Linked interfaces can see the model, effort, theme and whether attribution is off. Editing a group default shares that preference with the hub and other members. Each machine keeps a local record of inherited values and overrides. Custom attribution text, commands, environment variables, permissions and credentials stay out of this exchange.
 
-Members exchange addresses, public keys and available Tailscale device IDs. If you allow your Tailscale devices, devices signed in to the same Tailscale account can pair without a code. You can require a code instead.
+Members exchange addresses, public keys and available Tailscale device IDs. If you enable Tailscale pairing requests, a device signed in to the same Tailscale account can ask to pair without a code. It joins only after you approve it on the accepting machine. You can require a code instead.
 
 Lithium never broadcasts its presence or scans for devices on a local network. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can inspect the invitation and pair within five minutes, so share it privately. Copying a link places it on your clipboard. You can revoke unused links on the machine that issued them.
 

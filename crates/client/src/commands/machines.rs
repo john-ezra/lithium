@@ -173,13 +173,9 @@ impl Link {
     }
 
     /// The members this machine links to, in the order the interface lists them.
-    pub(crate) async fn linked_machines(&mut self) -> io::Result<machine::Machines> {
+    pub async fn linked_machines(&mut self) -> io::Result<Vec<machine::Linked>> {
         match self.list_machines().await {
-            Response::Machines(MachinesResponse::Machines { members, trust, .. }) => {
-                let machines = machine::Machines::new(machine::linked_to(&members));
-                machines.trust(&trust);
-                Ok(machines)
-            }
+            Response::Machines(MachinesResponse::Machines { members, .. }) => Ok(machine::linked_to(&members)),
             Response::Machines(MachinesResponse::Unanswered(reason)) => Err(io::Error::other(reason)),
             _ => Err(answered_otherwise()),
         }

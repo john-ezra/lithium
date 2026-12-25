@@ -159,7 +159,7 @@ fn main() -> ExitCode {
     };
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     match &args[..] {
-        ["pair", "--review-group" | "--requests" | "--approve", ..] => daemon_command(&args),
+        ["pair", "--requests" | "--approve", ..] => daemon_command(&args),
         ["pair", rest @ ..] => invoke("lithium pair", machines::HELP, rest, machines::command, pair),
         ["preferences", rest @ ..] => {
             invoke("lithium preferences", preferences::HELP, rest, preferences::command, |command| {

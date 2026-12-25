@@ -51,7 +51,7 @@ impl Asking for Asks<'_> {
             Asked::Refresh => daemons.refresh_machines(),
             Asked::Devices => daemons.list_tailnet(),
             Asked::Allow(name, kind) => daemons.make_pairing_code(name, kind),
-            Asked::Approve(id, kind) => daemons.approve_pairing(id, kind),
+            Asked::Approve(request, kind) => daemons.approve_pairing(request.id, kind),
             Asked::InspectPairing { name, link } => daemons.inspect_pairing(name, link),
             Asked::Discover => daemons.discover(),
             Asked::ConfirmPairing(plan) => daemons.confirm_pairing(plan),
@@ -528,59 +528,6 @@ mod tests {
 
     fn listed(members: Vec<Member>) -> GroupUpdate {
         GroupUpdate::Machines(Box::new(lithium_protocol::MachinesListed { members, ..Default::default() }))
-    }
-
-    #[test]
-    fn a_permissions_review_can_only_grant_access_to_the_group_the_user_saw() {
-        use crate::testing::{machine_requests, mark};
-        use lithium_protocol::machines::{GroupTrust, HubAction, MachinesRequest};
-        use lithium_protocol::{MachinesListed, MemberId};
-        let hub = MemberId("desk".into());
-        let worker = MemberId("studio".into());
-        let group = |id| {
-            GroupUpdate::Machines(Box::new(MachinesListed {
-                is_hub: true,
-                trust: GroupTrust { review: Some(id), ..Default::default() },
-                member_names: [(hub.clone(), None), (worker.clone(), Some("Studio".into()))].into(),
-                members: vec![member("Studio")],
-                ..Default::default()
-            }))
-        };
-        for replacement in [false, true] {
-            let (app, _) = starting(100, 24, StartPage::Home { agent: None });
-            app.proxy().send(group([1; 16])).unwrap();
-            settled(&app);
-            in_settings(&app, &["Machines"]);
-            // Review the hub as Both and Studio as Worker. The old listing claimed Both for Studio.
-            app.press("enter");
-            for name in ["This machine", "Studio"] {
-                mark(&app, name);
-                app.press("enter");
-                app.press("enter");
-            }
-            app.press("enter");
-            settled(&app);
-            if replacement {
-                app.proxy().send(group([2; 16])).unwrap();
-                settled(&app);
-            }
-            app.press("right");
-            app.press("enter");
-            settled(&app);
-            let reviews: Vec<_> = machine_requests()
-                .into_iter()
-                .filter_map(|(_, request)| match request {
-                    MachinesRequest::Hub { action: HubAction::Review { group, roles } } => Some((group, roles)),
-                    _ => None,
-                })
-                .collect();
-            if replacement {
-                assert!(reviews.is_empty());
-            } else {
-                let roles = [(hub.clone(), MachineKind::Both), (worker.clone(), MachineKind::Worker)].into();
-                assert_eq!(reviews, [([1; 16], roles)]);
-            }
-        }
     }
 
     #[test]

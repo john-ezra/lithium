@@ -27,6 +27,8 @@ pub(super) struct Pending {
     shown: PairingRequest,
 }
 
+pub(super) const NO_REQUEST: &str = "No such request. Ask the other machine to try again.";
+
 impl Roster {
     pub(super) fn can_approve(&self, own: PublicKey) -> bool {
         self.group_id().is_none() || self.full(own)
@@ -61,7 +63,7 @@ impl Machines {
         let request = pending
             .iter_mut()
             .find(|p| p.shown.id == id && p.shown.expires > now && p.request.here == group)
-            .ok_or("No such request. Ask the other machine to try again.")?;
+            .ok_or(NO_REQUEST)?;
         let shown = &mut request.shown;
         if shown.approved.is_some() {
             return Err("Already approved. Retry pairing on the other machine.".into());

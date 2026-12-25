@@ -17,8 +17,8 @@ mod trust;
 use self::group::{Flow, Stage};
 use crate::daemons::{MachinesListed, Reachability};
 use crate::data::{
-    Availability, HubAction, MachineKind, Member, MemberId, PairingCode, PairingGoal, PairingPlan, PairingRequest,
-    ReachableBy, ReleaseStatus, UnusedCode,
+    Availability, HubAction, MachineKind, Member, PairingCode, PairingGoal, PairingPlan, PairingRequest, ReachableBy,
+    ReleaseStatus, UnusedCode,
 };
 use crate::down;
 use crate::home::{joining, pairing_title};
@@ -32,7 +32,6 @@ use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
 use crate::settings::Fit;
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 /// What an app asks of the daemons for the machines page, and what it reads of them. Each is asked of this machine's
@@ -58,7 +57,7 @@ pub enum Asked {
     Refresh,
     Devices,
     Allow(String, MachineKind),
-    Approve(u32, MachineKind),
+    Approve(PairingRequest, MachineKind),
     InspectPairing { name: String, link: PairingLink },
     Discover,
     ConfirmPairing(Box<PairingPlan>),
@@ -76,7 +75,9 @@ impl Asked {
     fn done(&self, fit: &dyn Fit) -> Option<String> {
         match self {
             Asked::Forget(name) => Some(pairing::forgot(&fit.one_line(name))),
-            Asked::Approve(_, kind) => Some(format!("Approved as {kind:?}. Retry pairing on that device.")),
+            Asked::Approve(request, kind) => {
+                Some(format!("{} Retry pairing on that device.", request.approved_as(*kind)))
+            }
             Asked::Revoke(code) => Some(pairing::revoked(*code)),
             _ => None,
         }
@@ -98,7 +99,6 @@ pub enum Leave {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
     Here,
-    Permissions,
     /// The daemon's name for it, which no other member has there and which never changes.
     Member(String),
     Add,
@@ -109,8 +109,6 @@ pub enum Destination {
 pub enum Row {
     CreateGroup,
     TransferHub,
-    Permission(MemberId),
-    ApproveGroup,
     Open(Destination),
     Kind,
     Reachable,
@@ -152,13 +150,11 @@ pub enum Choosing {
     Reach(ReachableBy),
     Kind(Option<String>, MachineKind),
     Grant { name: String, request: Option<u32>, kind: MachineKind },
-    Permission(MemberId, MachineKind),
 }
 
 impl Choosing {
     fn among(&self, group: Option<&MachinesListed>) -> Vec<Self> {
         let hub = group.is_some_and(|group| match self {
-            Choosing::Permission(id, _) => group.member_names.get(id) == Some(&None),
             Choosing::Kind(None, _) => group.is_hub,
             Choosing::Kind(Some(name), _) => !group.is_hub && group.hub == *name,
             Choosing::Reach(_) | Choosing::Grant { .. } => false,
@@ -167,7 +163,6 @@ impl Choosing {
         match self {
             Choosing::Reach(_) => REACHES.into_iter().map(Choosing::Reach).collect(),
             Choosing::Kind(machine, _) => kinds.map(|kind| Choosing::Kind(machine.clone(), kind)).collect(),
-            Choosing::Permission(id, _) => kinds.map(|kind| Choosing::Permission(id.clone(), kind)).collect(),
             Choosing::Grant { name, request, .. } => {
                 KINDS.into_iter().map(|kind| Choosing::Grant { name: name.clone(), request: *request, kind }).collect()
             }
@@ -198,7 +193,6 @@ enum Prompt {
     Lan(Option<String>),
     CreateGroup,
     TransferHub(String),
-    ApproveGroup(HubAction),
     TurnOff(Switch, Asked),
     /// Of this machine, or of a member by its name.
     Kind(Option<String>, MachineKind),
@@ -217,7 +211,6 @@ impl Prompt {
                 | Self::Lan(_)
                 | Self::CreateGroup
                 | Self::TransferHub(_)
-                | Self::ApproveGroup(_)
                 | Self::TurnOff(..)
                 | Self::Kind(..)
                 | Self::Startup(_)
@@ -357,8 +350,6 @@ pub struct MachinesPage<T> {
     from_settings: bool,
     paired: Option<crate::welcome::Setup>,
     flow: Flow,
-    /// Draft permissions exist only while reviewing the same set of identities on the same hub.
-    roles: BTreeMap<MemberId, MachineKind>,
     release: Option<ReleaseStatus>,
     reading_release: Option<T>,
     startup: Option<Startup<T>>,
@@ -400,7 +391,6 @@ impl<T: Copy + Eq> Default for MachinesPage<T> {
             from_settings: false,
             paired: None,
             flow: Flow::default(),
-            roles: BTreeMap::new(),
             release: None,
             reading_release: None,
             startup: None,
@@ -455,7 +445,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// The page is put away: what it opened, and what it read of startup, go.
     pub fn hidden(&mut self) {
         self.opened = None;
-        self.roles.clear();
         self.startup = None;
         self.code = None;
         self.flow = Flow::default();
@@ -470,7 +459,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// A question about a member goes once anything of it the view switches changes, so what is confirmed is always
     /// asked of the member as it shows.
     fn listed(&mut self, group: MachinesListed) {
-        self.check_review(&group);
         self.code.take_if(|made| !group.codes.iter().any(|code| code.id == made.id));
         let listed = |name: &str| group.members.iter().find(|member| member.name == name);
         let asked = self.asking.as_ref().map(|(prompt, _)| prompt).or(self.apart.as_ref());
@@ -536,9 +524,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// This machine's daemon went: what it keeps in memory alone is no longer known, and what was asked of it is
     /// asked again once it is back.
     pub fn daemon_lost(&mut self) {
-        if self.opened == Some(Destination::Permissions) {
-            self.back();
-        }
         self.code = None;
         self.flow = Flow::default();
         self.listing = None;
@@ -672,7 +657,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                         None => !self.reached_since_asked,
                         Some(_) => !self.listed_since_asked,
                     };
-                    // The group view shows who still grants the old permissions and any key that needs replacing.
+                    // The group view says when a key needs replacing after this.
                     if self.group.as_ref().is_some_and(|group| !joining(group)) {
                         self.back();
                     }
@@ -687,7 +672,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let doing = match &asked {
             Asked::Hub(HubAction::Create) => "create a group",
             Asked::Hub(HubAction::Move { .. }) => "transfer the hub",
-            Asked::Hub(_) => "approve permissions",
+            Asked::Hub(_) => "change the hub",
             Asked::Allow(..) => "create a link",
             Asked::Approve(..) => "approve the request",
             Asked::Switch { on: true, .. } => "switch it on",
@@ -700,7 +685,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             (_, Err(reason)) => Some(failed(doing, &reason)),
             (Asked::Hub(_), Ok(MachinesResponse::Hub(summary))) => {
                 self.settling = !self.listed_since_asked;
-                if matches!(self.opened, Some(Destination::Member(_) | Destination::Permissions)) {
+                if matches!(self.opened, Some(Destination::Member(_))) {
                     self.back();
                 }
                 Some((fit.one_line(&summary), false))
@@ -829,11 +814,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
             () if press.matches("up") => self.cursor = rows.get(at.saturating_sub(1)).cloned(),
             () if press.matches("down") => self.cursor = rows.get((at + 1).min(rows.len().saturating_sub(1))).cloned(),
             () if press.repeat => {}
-            () if self.opened == Some(Destination::Permissions) => {
-                if !self.busy() && press.matches("enter") {
-                    self.enter_review();
-                }
-            }
             () if press.matches("u")
                 && !self.busy()
                 && (self.opened != Some(Destination::Add) || self.flow.offers_updates()) =>
@@ -1022,14 +1002,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 (!here.needs_kind).then_some(Choosing::Kind(None, here.kind))
             }
             Choosing::Kind(Some(name), _) => Some(Choosing::Kind(Some(name.clone()), self.member(name)?.kind)),
-            Choosing::Permission(id, _) => Some(Choosing::Permission(id.clone(), *self.roles.get(id)?)),
         }
     }
 
     fn choose(&mut self, on: Choosing, asking: &mut impl Asking<Ticket = T>) {
-        if !matches!(on, Choosing::Permission(..))
-            && (self.reachable.is_none() || self.chosen_now(&on).as_ref() == Some(&on))
-        {
+        if self.reachable.is_none() || self.chosen_now(&on).as_ref() == Some(&on) {
             return;
         }
         match on {
@@ -1052,7 +1029,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 self.confirm(Prompt::Kind(machine, kind));
             }
             Choosing::Kind(machine, kind) => self.ask(Asked::SetKind { machine, kind }, asking),
-            Choosing::Permission(id, kind) => self.choose_permission(id, kind),
         }
     }
 
@@ -1114,13 +1090,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Prompt::Tailnet => Asked::SetReachability(ReachableBy::Tailscale),
             Prompt::CreateGroup => Asked::Hub(HubAction::Create),
             Prompt::TransferHub(name) => Asked::Hub(HubAction::Move { name }),
-            Prompt::ApproveGroup(review) => Asked::Hub(review),
             Prompt::Startup(on) => return self.request_startup(Some(on), asking),
             Prompt::TurnOff(_, off) => off,
             Prompt::Kind(machine, kind) if self.can_set_kind() => Asked::SetKind { machine, kind },
             Prompt::Kind(..) => return,
             Prompt::Revoke(id, _) => Asked::Revoke(id),
-            Prompt::Approve(request, kind) => Asked::Approve(request.id, kind),
+            Prompt::Approve(request, kind) => Asked::Approve(request, kind),
             Prompt::Link | Prompt::Address | Prompt::Code(_) | Prompt::InviteName | Prompt::PeerName => return,
         };
         self.ask(confirmed, asking);
@@ -1184,11 +1159,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     ),
                 }
             }
-            Prompt::ApproveGroup(_) => (
-                "Approve these permissions for the whole group?".into(),
-                "Pairings stay in place. Controllers and machines set to Both get full access to the group.".into(),
-                "Approve permissions",
-            ),
             Prompt::Kind(machine, kind) => return Some(trust::confirm_kind(fit, machine.as_deref(), *kind)),
             Prompt::Revoke(id, name) => (
                 format!("Revoke code {id} for {}?", fit.one_line(name)),
@@ -1335,10 +1305,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
         match &self.opened {
             None => {
                 let members = group.members.iter().map(|member| Destination::Member(member.name.clone()));
-                (group.can_review_group() && !self.lost)
-                    .then_some(Destination::Permissions)
+                [Destination::Here]
                     .into_iter()
-                    .chain([Destination::Here])
                     .chain(members)
                     .chain([Destination::Add])
                     .map(Row::Open)
@@ -1362,7 +1330,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 rows
             }
             Some(Destination::Member(_)) => self.member_rows(),
-            Some(Destination::Permissions) => self.review_rows(group),
             Some(Destination::Add) => self.flow.rows(),
         }
     }
@@ -1377,10 +1344,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         let mut keys = Vec::new();
         if let Some(on) = &self.choosing {
-            if !self.busy()
-                && (matches!(on, Choosing::Permission(..))
-                    || (self.reachable.is_some() && self.chosen_now(on).as_ref() != Some(on)))
-            {
+            if !self.busy() && self.reachable.is_some() && self.chosen_now(on).as_ref() != Some(on) {
                 keys.push(Hint::own("enter", "set"));
             }
             keys.extend(MOVE_KEYS.iter().cloned());
@@ -1390,8 +1354,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
             let action = match &self.cursor {
                 Some(Row::CreateGroup) => Some("create group"),
                 Some(Row::TransferHub) => Some("transfer hub"),
-                Some(Row::Permission(_)) => Some("choose"),
-                Some(Row::ApproveGroup) => Some("approve"),
                 Some(Row::Switch(Switch::Remove)) => Some("remove"),
                 Some(Row::Switch(Switch::Kind) | Row::Kind) => self.can_set_kind().then_some("choose"),
                 Some(Row::Switch(Switch::On)) => {
@@ -1418,9 +1380,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             if self.provider_host().is_some() {
                 keys.push(Hint::own("e", "enable providers"));
             }
-            if self.opened != Some(Destination::Permissions) {
-                keys.extend(PAGE_KEYS.iter().cloned());
-            }
+            keys.extend(PAGE_KEYS.iter().cloned());
         }
         keys.extend(MOVE_KEYS.iter().cloned());
         keys
@@ -1466,7 +1426,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
             (_, Some(on), _) => self.choice_lines(&mut lines, on),
             (Some(group), None, Some(Destination::Here)) => self.local_lines(&mut lines, group),
             (Some(group), None, Some(Destination::Add)) => self.flow_lines(&mut lines, group),
-            (Some(group), None, Some(Destination::Permissions)) => self.review_lines(&mut lines, group),
             (Some(group), None, _) => match self.shown_member() {
                 Some(member) => self.view_lines(&mut lines, member, down),
                 None => self.list_lines(&mut lines, group),
@@ -1493,12 +1452,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         for notice in group.trust.notices() {
             lines.said_in(&fit.one_line(&notice), 0, Tone::Warning);
         }
-        if group.can_review_group() && !self.lost {
-            lines.action(Row::Open(Destination::Permissions), "Review group permissions");
-            lines.drawn.push(Line::Gap);
-        }
         let local_kind = self.reachable.as_ref().map(|here| match (here.needs_kind, joining(group)) {
-            _ if group.trust.review.is_some() => "Unreviewed",
             (true, true) => "Local only",
             (true, false) => "Choose a kind",
             (false, _) => kind_title(here.kind),
@@ -1510,7 +1464,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             lines.machine(
                 Row::Open(Destination::Member(member.name.clone())),
                 fit.one_line(&member.name),
-                Some(Cell::new(self.member_kind(member), Tone::Muted)),
+                Some(Cell::new(kind_title(member.kind), Tone::Muted)),
                 Some(self.availability(member.availability())),
             );
         }
@@ -1582,7 +1536,6 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         let untold = || vec![Cell::new("not yet told by the daemon", Tone::Muted)];
         let kind = match &self.reachable {
-            Some(_) if group.trust.review.is_some() => vec![Cell::new("Unreviewed", Tone::Warning)],
             Some(Reachability { needs_kind: true, .. }) if joining(group) => {
                 vec![
                     Cell::new("Local only", Tone::Foreground),
@@ -1650,11 +1603,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Choosing::Kind(None, _) => vec![Cell::new("Kind of this machine", Tone::Foreground)],
             Choosing::Kind(Some(name), _) => vec![
                 Cell::new(format!("Kind of {}", lines.fit.one_line(name)), Tone::Foreground),
-                Cell::new("approved by the hub", Tone::Muted),
-            ],
-            Choosing::Permission(id, _) => vec![
-                Cell::new(self.review_label(lines.fit, id), Tone::Foreground),
-                Cell::new(format!("{:.8}", id.0), Tone::Muted),
+                Cell::new("decided by the hub", Tone::Muted),
             ],
         };
         lines.drawn.push(Line::Heading { cells: heading, right: None });
@@ -1671,7 +1620,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         for choice in on.among(self.group.as_ref()) {
             let (title, means) = match &choice {
                 Choosing::Reach(by) => (reachable_by(*by), lets_in(*by)),
-                Choosing::Kind(_, kind) | Choosing::Permission(_, kind) => (kind_title(*kind), kind_means(*kind)),
+                Choosing::Kind(_, kind) => (kind_title(*kind), kind_means(*kind)),
                 Choosing::Grant { kind, .. } => (kind_title(*kind), grant_means(*kind)),
             };
             lines.drawn.push(Line::Value {
@@ -1693,7 +1642,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let reached = member.can_be_dialed();
         let disconnected = down(&member.name).filter(|_| reached && !member.off && !self.lost);
         lines.drawn.push(Line::Heading {
-            cells: vec![Cell::new(name.clone(), Tone::Foreground), Cell::new(self.member_kind(member), Tone::Muted)],
+            cells: vec![Cell::new(name.clone(), Tone::Foreground), Cell::new(kind_title(member.kind), Tone::Muted)],
             right: Some(self.availability(member.availability())),
         });
         if self.lost {
@@ -1753,7 +1702,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 }
                 Switch::Kind => {
                     let means = self.kind_blocked().unwrap_or_else(|| kind_shortly(member.kind));
-                    ("Kind", Some(self.member_kind(member)), means)
+                    ("Kind", Some(kind_title(member.kind)), means)
                 }
                 Switch::Remove => ("Remove from the group", None, "for every machine in the group"),
             };
@@ -1866,22 +1815,11 @@ fn shown_reason(fit: &dyn Fit, reason: &str) -> String {
 }
 
 fn can_transfer(group: &MachinesListed, member: &Member) -> bool {
-    group.is_hub
-        && group.trust.review.is_none()
-        && !group.trust.conflict
-        && !member.off
-        && member.kind != MachineKind::Worker
-        && member.can_be_dialed()
+    group.is_hub && !member.off && member.kind != MachineKind::Worker && member.can_be_dialed()
 }
 
 fn initial_row(group: &MachinesListed) -> Row {
-    Row::Open(if group.can_review_group() {
-        Destination::Permissions
-    } else if group.members.is_empty() {
-        Destination::Add
-    } else {
-        Destination::Here
-    })
+    Row::Open(if group.members.is_empty() { Destination::Add } else { Destination::Here })
 }
 
 /// This machine, by the name the group knows it by where it has learned one.

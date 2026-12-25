@@ -371,9 +371,7 @@ async fn a_machine_paired_again_ignores_its_previous_removal_notice() {
     let hub_key = hub.machines.key().unwrap().public();
     assert_eq!(hub.ask(MachinesRequest::Forget { name: "Framework".into() }).await, MachinesAnswer::Done);
     let notice = hub.machines.roster().unwrap().told_to(&member_key);
-    assert_eq!(notice.permissions.kind(hub_key), None);
     laptop.machines.take(hub_key, notice.clone()).unwrap();
-    assert!(laptop.list().await.is_empty());
 
     let code = hub.allow("Framework").await;
     assert_eq!(laptop.pair("Mac mini", address, &code).await, MachinesAnswer::Done);
@@ -604,7 +602,6 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
     assert_eq!(caller.pair("Hub", address, &hub.allow("Laptop").await).await, MachinesAnswer::Done);
     let hub_key = hub.machines.key().unwrap().public();
     caller.machines.clone().exchange(hub_key, vec![address]).await;
-    let stale = caller.machines.roster().unwrap().permissions;
     let mut local = caller.machines.link("Hub").await.map_err(|e| e.for_agent()).unwrap().stream;
     let mut remote = links.recv().await.unwrap();
     assert_eq!(remote.admitted(&hub.machines).await.unwrap(), Some(THREADS));
@@ -619,14 +616,10 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
         tokio::time::timeout(Duration::from_secs(5), remote.stream.read_u8()).await.unwrap().unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
-    // A Worker keeps a connection, to take work on. Open a stream on one with the old full decision, by hand, so
-    // that nothing asks the caller to enforce its new role.
+    // A Worker keeps a connection to the hub, to take work on. Open a stream on one by hand, so that nothing asks
+    // the caller to enforce its new role.
     let (mut socket, mut transport) =
         link::dial(LINK, address, &caller.machines.key().unwrap(), &hub_key).await.map_err(|_| "handshake").unwrap();
-    exchange::send(&mut socket, &mut transport, &stale).await.unwrap();
-    let response = exchange::receive::<permissions::Permissions>(&mut socket, &mut transport).await.unwrap().unwrap();
-    assert_eq!(response.kind(caller.machines.key().unwrap().public()), Some(MachineKind::Worker));
-    exchange::send(&mut socket, &mut transport, &0u64).await.unwrap();
     noise::write_transport(&mut socket, &mut transport, &[]).await.unwrap();
     assert_eq!(noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.unwrap(), [READY]);
     let (streams, driver) = Streams::pair(true);
@@ -644,132 +637,10 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
 }
 
 #[tokio::test]
-async fn a_returning_member_can_learn_a_demotion_from_another_peer_while_the_hub_is_offline() {
-    let (hub, returning, address) = paired().await;
-    let mut relay = Daemon::new();
-    let relay_at = relay.listen().await;
-    assert_eq!(relay.pair("Hub", address, &hub.allow("Relay").await).await, MachinesAnswer::Done);
-    let worker = Daemon::new();
-    assert_eq!(worker.pair("Hub", address, &hub.allow("Build").await).await, MachinesAnswer::Done);
-    let build = worker.machines.key().unwrap().public();
-    let chief = hub.machines.key().unwrap().public();
-    returning.machines.clone().exchange(chief, vec![address]).await;
-    let stale = returning.machines.roster().unwrap();
-    assert!(stale.full(build));
-    let change = MachinesRequest::SetKind { machine: Some("Build".into()), kind: MachineKind::Worker };
-    assert!(matches!(hub.ask(change).await, MachinesAnswer::Kind { .. }));
-    relay.machines.clone().exchange(chief, vec![address]).await;
-    assert!(relay.machines.list().unwrap().trust.pending.iter().any(|name| name == "Build"));
-    worker.machines.clone().exchange(chief, vec![address]).await;
-    assert!(worker.machines.list().unwrap().trust.pending.is_empty());
-    relay.machines.clone().exchange(chief, vec![address]).await;
-    assert!(!relay.machines.list().unwrap().trust.pending.iter().any(|name| name == "Build"));
-    drop(hub);
-    returning.machines.clone().exchange(relay.machines.key().unwrap().public(), vec![relay_at]).await;
-    let restarted = Machines::new(&returning.store, ListSender::new(8), crate::linear::ENDPOINT);
-    assert!(restarted.roster().unwrap().worker(build));
-    restarted.take(build, stale.shared()).unwrap();
-    assert!(restarted.roster().unwrap().worker(build));
-}
-
-#[tokio::test]
-async fn a_verified_hub_move_supersedes_a_later_edit_on_a_restored_former_hub() {
-    let (hub, successor, _) = paired().await;
-    let chief = hub.machines.key().unwrap().public();
-    let next = successor.machines.key().unwrap().public();
-    let mut moved = hub.machines.roster().unwrap();
-    let mut restored = moved.clone();
-    let group = moved.group_id().unwrap();
-    hub.machines
-        .retire(moved.authority_mut(chief).unwrap(), next, successor.machines.verifier(&group).unwrap())
-        .unwrap();
-    moved.is_kind(chief, MachineKind::Worker);
-    successor.machines.publish_permissions(&mut moved, next).unwrap();
-    for kind in [MachineKind::Controller, MachineKind::Both] {
-        restored.is_kind(next, kind);
-        hub.machines.publish_permissions(&mut restored, chief).unwrap();
-    }
-    let old = restored.permissions.clone();
-    restored.apply_permissions(chief, &moved.permissions).unwrap();
-    assert_eq!(restored.hub(), Some(next));
-    assert!(restored.worker(chief));
-    restored.apply_permissions(chief, &old).unwrap();
-    assert!(restored.worker(chief));
-}
-
-#[tokio::test]
-async fn a_machine_that_missed_a_hub_move_accepts_its_signed_removal_from_the_successor() {
-    let (hub, returning, address) = paired().await;
-    let successor = Daemon::serving();
-    let next = successor.machines.key().unwrap().public();
-    let chief = hub.machines.key().unwrap().public();
-    assert_eq!(successor.pair("Hub", address, &hub.allow("Server").await).await, MachinesAnswer::Done);
-    successor.machines.clone().exchange(chief, vec![address]).await;
-    returning.machines.clone().exchange(chief, vec![address]).await;
-    let (_, addresses) = hub.machines.settings_target("Server").unwrap();
-    let moved = hub
-        .ask(MachinesRequest::Hub { action: lithium_protocol::machines::HubAction::Move { name: "Server".into() } })
-        .await;
-    assert!(matches!(moved, MachinesAnswer::Hub { .. }), "{moved:?}");
-    drop(hub);
-    assert_eq!(successor.ask(MachinesRequest::Forget { name: "Framework".into() }).await, MachinesAnswer::Done);
-    assert_eq!(returning.machines.roster().unwrap().hub(), Some(chief));
-    returning.machines.clone().exchange(next, addresses).await;
-    assert!(returning.machines.roster().unwrap().hub().is_none());
-}
-
-#[tokio::test]
-async fn only_an_authentic_disagreement_suspends_work_until_the_hub_resolves_it() {
-    let (hub, member, address) = paired().await;
-    let own = member.machines.key().unwrap().public();
-    let chief = hub.machines.key().unwrap().public();
-    let mut alternate = hub.machines.roster().unwrap();
-    alternate.is_kind(own, MachineKind::Worker);
-    hub.machines.publish_permissions(&mut alternate, chief).unwrap();
-    let mut data = serde_json::to_value(&alternate.permissions).unwrap();
-    data["records"][0]["decision"]["revision"] = 999.into();
-    let fabricated: permissions::Permissions = serde_json::from_value(data).unwrap();
-    assert!(member.machines.change(|r| r.apply_permissions(own, &fabricated)).is_err());
-    assert!(member.machines.roster().unwrap().full(own));
-
-    // The restored hub made two edits from its backup. The other history contains a demotion.
-    for kind in [MachineKind::Controller, MachineKind::Both] {
-        let change = MachinesRequest::SetKind { machine: Some("Framework".into()), kind };
-        assert!(matches!(hub.ask(change).await, MachinesAnswer::Kind { .. }));
-    }
-    let mut later = hub.machines.roster().unwrap();
-    later.is_kind(own, MachineKind::Controller);
-    hub.machines.publish_permissions(&mut later, chief).unwrap();
-    member.machines.change(|r| r.apply_permissions(own, &alternate.permissions)).unwrap();
-    member.machines.clone().exchange(chief, vec![address]).await;
-    assert!(hub.machines.list().unwrap().trust.conflict);
-    // An offline peer brings back a still higher revision, written before the disagreement.
-    member.machines.change(|r| r.apply_permissions(own, &later.permissions)).unwrap();
-    let restarted = Arc::new(Machines::new(&member.store, ListSender::new(8), crate::linear::ENDPOINT));
-    let conflicted = restarted.roster().unwrap();
-    assert!(!conflicted.full(own) && !conflicted.reviewed());
-    restarted.clone().exchange(chief, vec![address]).await;
-    assert!(!restarted.roster().unwrap().reviewed());
-    assert!(hub.machines.list().unwrap().can_review_group());
-    let recovered = Machines::new(&hub.store, ListSender::new(8), crate::linear::ENDPOINT);
-    let pending = recovered.roster().unwrap();
-    assert!(!pending.reviewed() && !pending.full(own));
-    let roles = [(chief.member_id(), MachineKind::Both), (own.member_id(), MachineKind::Worker)];
-    recovered.review_group(pending.group_id().unwrap(), roles.into()).unwrap();
-    // A machine that missed the review can check a later decision on its own.
-    let mut reviewed = recovered.roster().unwrap();
-    reviewed.is_kind(chief, MachineKind::Controller);
-    recovered.publish_permissions(&mut reviewed, chief).unwrap();
-    later.apply_permissions(chief, &reviewed.permissions).unwrap();
-    assert!(later.worker(own));
-    restarted.clone().exchange(chief, vec![address]).await;
-    assert!(restarted.roster().unwrap().worker(own));
-}
-
-#[tokio::test]
 async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_role() {
     use super::exchange::{Answer, Request, ask_direct};
     use super::management::{Management, Route};
+    use lithium_protocol::configuration::{PeerPlan, SkillDistribution, SkillSelection};
     use lithium_protocol::machines::{Channel, ReleaseAction};
 
     let (hub, member, address) = paired().await;
@@ -781,17 +652,42 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     let route = serde_json::json!({ "group": group, "hub": hub_key, "origin": peer.public(), "target": hub_key });
     let route: Route = serde_json::from_value(route).unwrap();
     let manage = |action| Request::Manage { route, action };
+    // Chosen to receive the shared library, it may say what it holds. It still has nothing to publish to the group.
+    hub.create_library().await;
+    let (source, receiver) = (hub_key.member_id(), peer.public().member_id());
+    hub.distribute(SkillDistribution { source: Some(source.clone()), enabled: [source, receiver].into() }).await;
+    assert!(hub.machines.roster().unwrap().receives_library(peer.public()));
+    let package = library::Package::default();
+    let revision = library::Revision { author: peer.public(), digest: package.digest(), clock: Default::default() };
+    let mut publishing = library::Packet::default();
+    publishing.profile = Some(library::Profile {
+        plan: PeerPlan { skills: SkillSelection::All, receive_only: false },
+        instructions: true,
+        available: Vec::new(),
+        pending: false,
+        conflict: false,
+        ready: true,
+    });
+    publishing
+        .changes
+        .push(library::Change { unit: "skills/review".into(), version: library::Version { revision, package } });
+    // It names the publication the hub holds, as a packet the hub would take from the library's source does.
+    let mut publishing = serde_json::to_value(&publishing).unwrap();
+    publishing["publication"] = serde_json::to_value(hub.machines.roster().unwrap().publication()).unwrap();
+    let publishing: library::Packet = serde_json::from_value(publishing).unwrap();
 
-    // Send the old full member's requests directly over its authenticated connection.
+    // Send the old full member's requests directly over its authenticated connection. Its own report still calls
+    // it a full member.
     let ask = async |request: Request| ask_direct(&peer, &hub_key, vec![address], &request).await;
     assert!(matches!(ask(Request::Roster(Box::new(earlier))).await, Ok(Answer::Roster(_))));
+    assert!(hub.machines.roster().unwrap().worker(peer.public()));
     for request in [
         Request::Release { action: ReleaseAction::Choose(Channel::Dev) },
         manage(Management::Release(ReleaseAction::Choose(Channel::Dev))),
         manage(Management::Startup(None)),
         manage(Management::PersonalSkills),
         manage(Management::Configure(lithium_protocol::configuration::Configure::Inspect)),
-        Request::Library { packet: Box::default() },
+        Request::Library { packet: Box::new(publishing) },
         Request::Linear(Default::default()),
         Request::Hub {
             operation: Box::new(hub::Operation::Change {
@@ -815,30 +711,4 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     }
     let status = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
     assert!(matches!(hub.ask(status).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
-}
-
-#[tokio::test]
-async fn upgrading_preserves_pairings_and_pauses_remote_work_until_the_hub_reviews_every_role() {
-    let (hub, member, address) = paired().await;
-    let chief = hub.machines.key().unwrap().public();
-    let peer = member.machines.key().unwrap().public();
-    let group = hub.machines.roster().unwrap().group_id().unwrap();
-    // Earlier group files have a pinned hub and no signed roles.
-    for daemon in [&hub, &member] {
-        let mut roster = daemon.machines.roster().unwrap();
-        roster.permissions = Default::default();
-        roster.awaiting.clear();
-        files::write_group(&daemon.machines.directory, &roster).unwrap();
-    }
-    assert!(member.machines.link("Mac mini").await.is_err_and(|why| !why.lasting()));
-    let roles = [(chief.member_id(), MachineKind::Both), (peer.member_id(), MachineKind::Worker)];
-    assert!(hub.machines.review_group(group, roles.clone().into()).is_err());
-    member.machines.clone().exchange(chief, vec![address]).await;
-    assert!(hub.machines.review_group(group, [roles[0].clone()].into()).is_err());
-    hub.machines.review_group(group, roles.into()).unwrap();
-    assert_eq!(hub.machines.list().unwrap().trust.pending, ["Framework"]);
-    member.machines.clone().exchange(chief, vec![address]).await;
-    assert!(hub.machines.list().unwrap().trust.pending.is_empty());
-    assert!(member.machines.roster().unwrap().worker(peer));
-    assert!(member.machines.link("Mac mini").await.is_err_and(|why| why.lasting()));
 }

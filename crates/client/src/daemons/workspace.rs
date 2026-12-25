@@ -153,7 +153,6 @@ impl Daemons {
                     self.told.push_back(Notice::InterfaceUpdated);
                 }
                 self.machines.member_names(&list.member_names);
-                self.machines.trust(&list.trust);
                 // Retrying a refused link on an availability report could itself trigger another report.
                 links_changed = self.machines_listed.as_ref().is_none_or(|last| {
                     last.members.len() != list.members.len()

@@ -105,7 +105,7 @@ impl Machines {
         let group = if replace { None } else { prior.group_id() };
         let (kind, invitee) = match consent {
             Consent::Calling { kind, invitee } if group.is_some() => {
-                let current = prior.permissions.kind(own).ok_or("Review this group's roles before pairing.")?;
+                let current = prior.kind_of(own).ok_or(review::CHANGED)?;
                 if kind.is_some_and(|requested| requested != current) {
                     return Err("Pairing cannot change this machine's current group role.".into());
                 }

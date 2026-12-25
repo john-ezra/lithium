@@ -64,7 +64,7 @@ impl Asking for Asks<'_> {
             Asked::Refresh => client.refresh_machines(),
             Asked::Devices => client.list_tailnet(),
             Asked::Allow(name, kind) => client.make_pairing_code(name, kind),
-            Asked::Approve(id, kind) => client.approve_pairing(id, kind),
+            Asked::Approve(request, kind) => client.approve_pairing(request.id, kind),
             Asked::InspectPairing { name, link } => client.inspect_pairing(name, link),
             Asked::Discover => client.discover(),
             Asked::ConfirmPairing(plan) => client.confirm_pairing(plan),

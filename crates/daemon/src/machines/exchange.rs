@@ -11,7 +11,7 @@ use super::presence::Snapshot;
 use super::roster::{Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, lock};
 use crate::linear;
-use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -60,26 +60,18 @@ pub(super) enum Request {
 }
 
 impl Request {
-    fn permitted(&self, roster: &Roster, own: PublicKey, caller: PublicKey) -> bool {
-        if !roster.enabled(caller) {
-            return false;
-        }
-        if roster.full(caller) {
-            return true;
-        }
-        if !roster.worker(caller) {
-            return false;
-        }
-        let hub = roster.hub() == Some(own);
+    /// All a Worker may ask: to follow the group, report its own listing, take the library chosen for it, answer the
+    /// hub's call, and leave. Whoever answers one of these still judges it as it would a full member's.
+    fn open_to_worker(&self, roster: &Roster, worker: PublicKey) -> bool {
         match self {
-            Self::Roster(_) | Self::Observe { .. } | Self::Catalogue { .. } | Self::CallBack => hub,
-            Self::Hub { operation } => {
-                hub && matches!(
-                    &**operation,
-                    Operation::Change { change: Change::Remove { key }, .. } if *key == caller
-                )
-            }
-            Self::Library { packet } => roster.full(own) && roster.receives_library(caller) && packet.report_only(),
+            Self::Roster(_) | Self::Observe { .. } | Self::Catalogue { .. } | Self::CallBack => true,
+            Self::Hub { operation } => match &**operation {
+                // One that slept through a move still has to find its hub.
+                Operation::Locate { .. } => true,
+                Operation::Change { change: Change::Remove { key }, .. } => *key == worker,
+                _ => false,
+            },
+            Self::Library { packet } => roster.receives_library(worker) && packet.report_only(),
             _ => false,
         }
     }
@@ -228,7 +220,7 @@ impl Machines {
     /// Each exchange runs on its own, so that a member away holds up none. Every exchange under way ends with the
     /// future.
     pub(crate) fn keep_exchanging(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
-        self.notify_members();
+        self.exchange_with_hub(true);
         let asked = lock(&self.exchanges.asked).take();
         let machines = self.clone();
         async move {
@@ -280,31 +272,20 @@ impl Machines {
 
     pub(super) fn exchange_with(&self, key: &PublicKey, force: bool) {
         self.queue_exchange(|hub| force && hub == key);
-        // A peer may have a newer signed decision even when neither end can reach the hub.
-        if force
-            && let Ok(roster) = self.roster()
-            && roster.hub() != Some(*key)
-            && roster.enabled(*key)
-            && let Some(member) = roster.of(key)
-        {
-            self.queue_member(*key, member.entry.dialed_at());
-        }
     }
 
     fn hub_address(&self) -> Option<(PublicKey, Vec<SocketAddr>)> {
         let roster = self.roster().ok()?;
         let hub = roster.hub()?;
         let member = roster.of(&hub)?;
-        // An unreachable or locally disabled hub still calls for the normal peer refresh.
-        // A hub never follows itself.
-        let local = member.here.as_ref()?;
-        Some((hub, if local.off { Vec::new() } else { member.entry.dialed_at() }))
+        let addresses = member.entry.dialed_at();
+        (member.here.as_ref().is_some_and(|local| !local.off) && !addresses.is_empty()).then_some((hub, addresses))
     }
 
     fn queue_exchange(&self, force: impl FnOnce(&PublicKey) -> bool) {
         let Some((key, addresses)) = self.hub_address() else { return };
         if force(&key) || !self.exchanges.has_present(&key) {
-            self.queue_member(key, addresses);
+            let _ = self.exchanges.asks.send(Due { key, addresses });
         }
     }
 
@@ -348,47 +329,18 @@ impl Machines {
         self.linear.shared().map(Some)
     }
 
-    pub(super) fn queue_member(&self, key: PublicKey, addresses: Vec<SocketAddr>) {
+    /// So that it learns of its removal.
+    pub(super) fn tell_removed(&self, key: PublicKey, addresses: Vec<SocketAddr>) {
         if !addresses.is_empty() {
             let _ = self.exchanges.asks.send(Due { key, addresses });
         }
     }
 
-    pub(super) fn notify_members(&self) {
+    pub(super) fn notify_successor(&self) {
         if let Ok(roster) = self.roster() {
             for (entry, _) in roster.members().filter(|(_, l)| !l.off) {
-                self.queue_member(entry.key, entry.dialed_at());
+                self.tell_removed(entry.key, entry.dialed_at());
             }
-        }
-    }
-
-    /// While the designated hub is unreachable, ask other members for the latest signed decision.
-    /// A failed connection alone can never confer authority.
-    async fn refresh_permissions(&self, previous: PublicKey, attempt: usize) {
-        let Ok(roster) = self.roster() else { return };
-        if roster.hub() != Some(previous) {
-            return;
-        }
-        let peers: Vec<_> = roster
-            .members()
-            .filter(|(entry, local)| entry.key != previous && !local.off && !entry.dialed_at().is_empty())
-            .collect();
-        if peers.is_empty() {
-            return;
-        }
-        // After the first pass, spread discovery across normal retries.
-        let round = if attempt < peers.len() {
-            attempt
-        } else {
-            let extra = attempt - peers.len();
-            if !extra.is_multiple_of(15) {
-                return;
-            }
-            extra / 15
-        };
-        let (peer, _) = peers[round % peers.len()];
-        if let Ok(connection) = self.connect(&peer.key, peer.dialed_at()).await {
-            connection.close().await;
         }
     }
 
@@ -408,11 +360,8 @@ impl Machines {
             };
             let following = async {
                 let Ok(mut connection) = self.connect(&hub, addresses.clone()).await else {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(3),
-                        self.refresh_permissions(hub, failures),
-                    )
-                    .await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), self.find_successor(hub, failures))
+                        .await;
                     failures = failures.saturating_add(1);
                     return;
                 };
@@ -528,10 +477,6 @@ impl Machines {
     pub(super) async fn exchange(self: Arc<Self>, key: PublicKey, addresses: Vec<SocketAddr>) {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
-                if !self.with_hub(key) {
-                    connection.close().await;
-                    return;
-                }
                 let given = self.give_roster(&key, &mut connection).await;
                 if let Ok(library) = given
                     && self.with_hub(key)
@@ -540,7 +485,9 @@ impl Machines {
                     if let Err(error) = self.share_catalogue(key, &mut connection).await {
                         eprintln!("lithiumd: could not synchronize the group catalogue: {error}");
                     }
-                    if !library && !self.configuration.participating() {
+                    // A Worker takes the library only where the hub says one is chosen for it.
+                    let own_library = self.configuration.participating() && self.standing().kind != MachineKind::Worker;
+                    if !library && !own_library {
                         self.configuration.peer_status().disabled(key);
                     } else if self.share_library(key, &mut connection).await.is_err() {
                         self.configuration.peer_status().offline(key);
@@ -595,19 +542,12 @@ impl Machines {
 
     async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, ExchangeFailure> {
         let own = self.key().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
-        let mut connection = Connection::open(&own, key, addresses).await.inspect_err(|error| {
+        let connection = Connection::open(&own, key, addresses).await.inspect_err(|error| {
             if matches!(error, ExchangeFailure::NotTaken) {
-                self.unconfirmed_protocol(*key)
+                self.seems_outdated(*key);
             }
         })?;
-        let exchange = self.send_permissions(*key, &mut connection.stream, &mut connection.transport);
-        let reviewed = tokio::time::timeout(LINKED_WITHIN, exchange)
-            .await
-            .map_err(|_| ExchangeFailure::Unanswered)?
-            .map_err(ExchangeFailure::Failed)?;
-        if !reviewed {
-            return Err(ExchangeFailure::NotTaken);
-        }
+        self.speaks_current(*key);
         Ok(connection)
     }
 
@@ -662,7 +602,8 @@ impl Machines {
         if let Answer::Roster(members) = connection.ask(&Request::Roster(Box::new(roster.told_to(key)))).await? {
             let remote = members.library;
             self.take(*key, *members).map_err(failed)?;
-            // Membership can change during the exchange. Check again before sharing credentials.
+            // Removed machines can still exchange removal notices. Only send credentials once
+            // both sides have exchanged membership, including any removal of this machine.
             if self.with_hub(*key)
                 && let Some(shared) = self.linear_for(key, None).map_err(failed)?
                 && let Answer::Linear(other) = connection.ask(&Request::Linear(shared)).await?
@@ -730,6 +671,9 @@ impl Machines {
     pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<Roster, String> {
         let own = self.key()?.public();
         let taken = self.rewrite(|roster| roster.receive(members.clone(), own, key))?;
+        if taken.value {
+            self.fell_behind();
+        }
         if taken.roster.holds_exactly(&members) {
             self.exchanges.give(key, taken.present);
         }
@@ -739,19 +683,18 @@ impl Machines {
     /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
     /// member or of a machine removed.
     pub(super) async fn grouped(&self, stream: TcpStream) -> io::Result<Option<GroupConnection>> {
-        let held = |roster: &Roster, caller: &PublicKey| roster.exchanges_with(*caller);
-        let Some((mut stream, mut transport, caller)) = self.accept(GROUP, stream, held).await? else {
-            return Ok(None);
+        let held = |roster: &Roster, caller: &PublicKey| {
+            roster.of(caller).is_some_and(|kept| kept.here.is_some() || kept.entry.removed)
         };
-        if !self.receive_permissions(caller, &mut stream, &mut transport).await? {
-            return Ok(None);
-        }
-        Ok(Some(GroupConnection { stream, transport, caller }))
+        let accepted = self.accept(GROUP, stream, held).await?;
+        Ok(accepted.map(|(stream, transport, caller)| {
+            self.speaks_current(caller);
+            GroupConnection { stream, transport, caller }
+        }))
     }
 
     pub(super) async fn serve_group(self: &Arc<Self>, grouped: GroupConnection) {
         let GroupConnection { mut stream, mut transport, caller } = grouped;
-        let Ok(own) = self.key() else { return };
         let subscription = StandingLink::new(self.clone(), caller);
         let mut reported = None;
         // A handover batch from the current hub may be the first request on a fresh connection.
@@ -766,10 +709,10 @@ impl Machines {
                 Ok(Ok(None)) => None,
                 Ok(Err(_)) | Err(_) => return,
             };
-            if !self.roster().is_ok_and(|roster| match &request {
-                Some(request) => request.permitted(&roster, own.public(), caller),
-                None => roster.enabled(caller) && roster.full(caller),
-            }) {
+            // Its kind is read for each request, since the hub can change it between two on one connection. A request
+            // of a type this daemon does not know is not one a Worker may make.
+            let Ok(roster) = self.roster() else { return };
+            if roster.worker(caller) && !request.as_ref().is_some_and(|asked| asked.open_to_worker(&roster, caller)) {
                 return;
             }
             let answered = match request {
@@ -823,16 +766,19 @@ impl Machines {
         }
     }
 
+    /// To a machine removed here, answers its own entry alone and takes nothing from it.
     fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
         let roster = self.take(caller, members)?;
         let mut answer = roster.told_to(&caller);
-        if roster.worker(caller) {
-            answer.library = roster.receives_library(caller);
-        } else if roster.enabled(caller) && roster.full(caller) {
-            answer.library = self.configuration.participating()
-                || self.configuration.peer_status().participating(caller)
-                || roster.members().any(|(entry, _)| entry.key != caller)
-                || self.has_shared_library(&roster);
+        if roster.enabled(caller) {
+            answer.library = if roster.worker(caller) {
+                roster.receives_library(caller)
+            } else {
+                self.configuration.participating()
+                    || self.configuration.peer_status().participating(caller)
+                    || roster.members().any(|(entry, _)| entry.key != caller)
+                    || self.has_shared_library(&roster)
+            };
         }
         Ok(answer)
     }
@@ -851,18 +797,6 @@ pub(super) async fn ask_direct(
     request: &Request,
 ) -> Result<Answer, ExchangeFailure> {
     let mut connection = Connection::open(own, key, addresses).await?;
-    let handshake = async {
-        use super::permissions::Permissions;
-        send(&mut connection.stream, &mut connection.transport, &Permissions::default()).await?;
-        receive::<Permissions>(&mut connection.stream, &mut connection.transport)
-            .await?
-            .ok_or(io::ErrorKind::InvalidData)?;
-        send(&mut connection.stream, &mut connection.transport, &0u64).await
-    };
-    tokio::time::timeout(LINKED_WITHIN, handshake)
-        .await
-        .map_err(|_| ExchangeFailure::Unanswered)?
-        .map_err(ExchangeFailure::Failed)?;
     let answer = connection.ask(request).await;
     connection.close().await;
     answer

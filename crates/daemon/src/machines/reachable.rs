@@ -238,7 +238,7 @@ impl Machines {
     }
 
     pub(super) fn apply_kind(&self, roster: &Roster, own: super::PublicKey) {
-        if let Some(kind) = roster.permissions.kind(own) {
+        if let Some(kind) = roster.kind_of(own) {
             self.reachable.standing.send_if_modified(|current| {
                 if current.kind == kind && !current.needs_kind {
                     return false;
@@ -377,7 +377,8 @@ impl Machines {
             return Ok(());
         }
         let (standing, listening) = self.reachability();
-        if roster.permissions.empty() && roster.hub() == Some(own) && roster.of(&own).is_none() {
+        // A hub that has admitted nobody yet may hold no entry of its own, and nobody else can give it a kind.
+        if roster.hub() == Some(own) && roster.of(&own).is_none() {
             roster.identify_self(own, "");
             roster.is_kind(own, standing.kind);
         }

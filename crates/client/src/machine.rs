@@ -7,7 +7,7 @@
 use crate::link::Link;
 use crate::models::Catalog;
 use crate::revision::Revision;
-use lithium_protocol::machines::{GroupTrust, MachineKind, Member};
+use lithium_protocol::machines::{MachineKind, Member};
 use lithium_protocol::{MemberId, ProjectId, Task, ThreadId};
 use std::cell::{Ref, RefCell};
 use std::collections::BTreeMap;
@@ -143,7 +143,6 @@ struct Registry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Roster {
     member_names: BTreeMap<MemberId, Option<String>>,
-    permissions_unsettled: bool,
     /// This machine first, which is both until its daemon has said its kind.
     named: Vec<Named>,
 }
@@ -178,7 +177,7 @@ impl Machines {
     /// daemon says on a connection of its own.
     pub async fn of_group(path: &Path) -> io::Result<Self> {
         let mut link = Link::connect_for_machines(path).await?;
-        let machines = link.linked_machines().await?;
+        let machines = Self::new(link.linked_machines().await?);
         machines.here_is(link.own_kind().await?);
         Ok(machines)
     }
@@ -215,15 +214,6 @@ impl Machines {
         let mut registry = self.0.borrow_mut();
         registry.roster.named[0].kind = kind;
         registry.revision.bump();
-    }
-
-    pub(crate) fn trust(&self, trust: &GroupTrust) {
-        let mut registry = self.0.borrow_mut();
-        let unsettled = trust.review.is_some() || trust.conflict;
-        if registry.roster.permissions_unsettled != unsettled {
-            registry.roster.permissions_unsettled = unsettled;
-            registry.revision.bump();
-        }
     }
 
     pub(crate) fn permits(&self, machine: Machine) -> bool {
@@ -378,7 +368,7 @@ impl Roster {
     }
 
     pub(crate) fn remote_work(&self) -> bool {
-        !self.permissions_unsettled && !self.is_worker(Machine::HERE)
+        !self.is_worker(Machine::HERE)
     }
 
     /// Whether it is a worker, which is not offered where the machines a thread could run on are listed, nor named as
