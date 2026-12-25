@@ -559,7 +559,7 @@ lithium service uninstall
 
 - The service starts `lithiumd --login` so it takes your login shell's `PATH`, and restarts 5 seconds after an unexpected exit.
 - `install` records `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from the shell where you run it, dropping any that are unset. Run `install` again with every variable you want to keep, or pass `--keep-settings` to take over an existing service file without changing its settings or login startup state.
-- On a fresh machine with Tailscale installed, `install --kind <kind>` enables Tailscale pairing.
+- On a fresh machine with Tailscale installed, `install --kind <kind>` enables Tailscale pairing requests. A group member keeps the role assigned by the hub.
 - `restart` ends running turns and thread terminal processes.
 - On macOS, run `lithium service install` from your own terminal, not through an agent. launchd unloads the running daemon before loading the updated plist.
 
@@ -600,7 +600,7 @@ One full machine is the hub. It approves membership and roles, and publishes sha
 
 **A headless machine.** Sign in to the accepting machine over SSH. Run `lithiumd pair --requests`, check the device and request number, and run `lithiumd pair --approve <id>` for Worker or add `--as controller` or `--as both` for full access. You can also issue a link with `lithiumd pair --allow <name> [--as <kind>]`. The first hub must be a full machine that listens for connections.
 
-**Upgrading an existing group.** Update the daemon on every machine and let each reconnect to the existing hub. Keep older daemons off untrusted networks until updated. Earlier versions can still grant one another access. On the hub, open **Settings > Machines** or run `lithiumd pair --review-group`. Review every identity and role together. Remove any machine you no longer trust. Upgraded daemons keep existing pairings and local work, and wait for review before opening remote work. Replace any Linear key shared by earlier versions.
+**Upgrading an existing group.** Finish any hub transfer first. Update Lithium locally on each machine and let each daemon reconnect to the existing hub. Keep older daemons off untrusted networks until updated. Earlier versions can still grant one another access. On the hub, open **Settings > Machines** or run `lithiumd pair --review-group`. Review every identity and role together. Remove any machine you no longer trust. Upgraded daemons keep existing pairings and local work, and wait for review before opening remote work. Replace any Linear key shared by earlier versions.
 
 **While the hub is offline.** Only the hub can change membership or roles. Each machine keeps the last signed list it verified. Members exchange lists on connection and pass on changes. The newest valid revision wins regardless of which member supplied it. Access has no time limit. If two valid lists disagree at the same revision, work between machines pauses until the hub resolves it. No machine takes over automatically.
 

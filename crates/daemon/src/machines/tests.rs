@@ -545,6 +545,7 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
     let caller = Daemon::serving();
     assert_eq!(caller.pair("Hub", address, &hub.allow("Laptop").await).await, MachinesAnswer::Done);
     caller.machines.clone().exchange(hub.machines.key().unwrap().public(), vec![address]).await;
+    let stale = caller.machines.roster().unwrap().permissions;
     let channel = caller.machines.link("Hub").await.map_err(|e| e.for_agent()).unwrap();
     let (mut local, peer) = tokio::io::duplex(128);
     let (reader, writer) = tokio::io::split(peer);
@@ -567,7 +568,6 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
     let hub_key = hub.machines.key().unwrap().public();
     let (mut stream, mut transport) =
         link::dial(LINK, address, &caller.machines.key().unwrap(), &hub_key).await.map_err(|_| "handshake").unwrap();
-    let stale = caller.machines.roster().unwrap().permissions;
     exchange::send(&mut stream, &mut transport, &stale).await.unwrap();
     let response = exchange::receive::<permissions::Permissions>(&mut stream, &mut transport).await.unwrap().unwrap();
     assert_eq!(response.kind(caller.machines.key().unwrap().public()), Some(MachineKind::Worker));
@@ -643,6 +643,8 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     assert!(matches!(ask(Request::Roster(Box::new(earlier))).await, Ok(Answer::Roster(_))));
     for request in [
         Request::Release { action: ReleaseAction::Choose(Channel::Dev) },
+        Request::Startup { enabled: None },
+        Request::EnvironmentStatus { project: lithium_protocol::ProjectId(1), expected: Box::default() },
         Request::PersonalSkills,
         Request::Configure { action: lithium_protocol::configuration::Configure::Inspect },
         Request::Environment {

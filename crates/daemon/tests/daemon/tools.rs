@@ -919,7 +919,13 @@ async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refu
     crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
     let project = Client::join(&far.0).await.call(request::AddProject { folder: temp_folder() }).await.unwrap();
     let (code, address) = crate::client::invitation(&path, "Mac mini", MachineKind::Worker).await;
-    let pair = MachinesRequest::Pair { name: "Framework".to_owned(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair {
+        kind: Some(MachineKind::Worker),
+        name: "Framework".to_owned(),
+        address,
+        alternates: vec![],
+        code,
+    };
     assert_eq!(Client::ask_machines(&far.0, &pair).await, MachinesAnswer::Done);
     wait_for_address(&path, "Mac mini").await;
     let switch = |on| MachinesRequest::Switch { name: "Mac mini".to_owned(), on };

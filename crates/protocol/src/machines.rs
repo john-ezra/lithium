@@ -28,9 +28,9 @@
 //!   Empty messages keep a link alive. A nonempty message begins with zero for connection
 //!   bytes or one for a JSON snapshot of live links. Two carries the same snapshot and asks the caller to fetch a
 //!   changed roster.
-//! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. A request of a
-//!   `type` the target does not know is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later
-//!   request with nothing changed.
+//! - [`GROUP`]: exchange signed permissions as for a work link, then check the authenticated caller's
+//!   access on each JSON request. Close on a disallowed request, including an unknown type from a Worker.
+//!   Full members get `{"type":"unknown"}` for types the receiver does not support.
 
 use crate::configuration::{Configuration, Configure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
