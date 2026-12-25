@@ -1,7 +1,4 @@
-//! Launch options, shown in Settings in place of the providers' page as the terminal interface shows its accounts
-//! dialog over Settings: each provider's presets of this machine's daemon, with their launch arguments, renamed, added,
-//! edited and removed as the daemon takes the change, each account's row saying how much of its limits is used. Each
-//! provider's own program signs in.
+//! Launch options stay on the selected machine as conversations and connections change.
 
 use super::{Act, Line, Mark, Settings};
 use crate::conversation::now_ms;
