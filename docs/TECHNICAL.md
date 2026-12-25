@@ -41,7 +41,7 @@ All providers start disabled on a new machine. Enable them during first launch o
 
 Select the machine under a login to connect or reconnect. **Add and connect** creates a new folder on a machine where the named login is missing. This runs `claude auth login` or `codex login --device-auth` there. Enable device code login in your ChatGPT settings if Codex requires it. Open the provider's link on the device in front of you with `Ctrl+O` or click **Open sign-in link**. Follow the provider's prompts in the browser and the private terminal. Only the requesting app receives that terminal. Its contents stay out of chat, saved terminal history and logs. Closing it or losing the connection cancels an unfinished attempt.
 
-From a conversation, use `Leader a s` to sign in on its machine with its account. Escape returns to the conversation. Your draft stays put and nothing is sent again automatically.
+From a conversation, use `Leader a s` to sign in on its machine with its account. Escape returns to the conversation. Your draft stays put and nothing is sent again automatically. After sign-in your next message resumes the conversation in a fresh provider process. If a background command is still running under the old login, let it finish before trying again.
 
 **Show accounts** checks each enabled, installed provider on the selected machine. It shows the email address or, when the provider omits it, the sign-in method or status. **Account unavailable** means the check failed. While accounts are visible, **Refresh providers** checks them again. **Hide accounts** or leaving the page clears the results.
 
