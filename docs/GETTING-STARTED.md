@@ -41,11 +41,11 @@ Shared actions reuse the same letters: `n` new, `r` rename, `d` delete, `j` next
 
 ### Direct keys, terminals, and search
 
-Lithium ships no built-in direct shortcuts for commands, so nothing clashes with your shell or tmux. Only repeated or local controls stay direct: `Alt+Arrow` focuses panes and columns, `Ctrl+Alt+Arrow` resizes an edge, `Tab` reviews a waiting request, `/` fills an empty pane, `Ctrl+V` attaches a clipboard image, and `Shift+PageUp` or `Shift+PageDown` scroll a terminal.
+Search and the command palette also have direct shortcuts outside embedded terminals: `Ctrl+P` searches commands, projects, threads, and messages, and `Ctrl+K` opens the command palette. Both still work via `Leader f f` and `Leader f c`. Beyond those two, only repeated or local controls stay direct: `Alt+Arrow` focuses panes and columns, `Ctrl+Alt+Arrow` resizes an edge, `Tab` reviews a waiting request, `/` fills an empty pane, `Ctrl+V` attaches a clipboard image, and `Shift+PageUp` or `Shift+PageDown` scroll a terminal.
 
-In a built-in terminal, your shell gets every other key, including `Ctrl+C`. The leader still works there: `Leader v t` hides open terminals while leaving their shells running, and `Leader s q` quits. Use `Alt+Arrow` to return to the conversation with the terminal visible, or press the leader twice to send it to the shell.
+In a built-in terminal, your shell gets every other key, including `Ctrl+P`, `Ctrl+K`, and `Ctrl+C`. The leader still works there: `Leader v t` hides open terminals while leaving their shells running, and `Leader s q` quits. Use `Alt+Arrow` to return to the conversation with the terminal visible, or press the leader twice to send it to the shell.
 
-Press `Leader f f` to search commands, projects, threads, and messages, `Leader f c` for commands alone, or `Leader s k` for the full key guide. If a Linux input method such as fcitx5 claims `Ctrl+Space`, free it there or change the leader in [custom keybindings](TECHNICAL.md#custom-keybindings), where you can also add direct shortcuts.
+Press `Leader s k` at any time for the full key guide. If a Linux input method such as fcitx5 claims `Ctrl+Space`, free it there or change the leader in [custom keybindings](TECHNICAL.md#custom-keybindings), where you can also bind direct shortcuts of your own.
 
 ## Working with threads and agents
 
