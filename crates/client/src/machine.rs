@@ -7,7 +7,7 @@
 use crate::link::Link;
 use crate::models::Catalog;
 use crate::revision::Revision;
-use lithium_protocol::machines::{MachineKind, Member};
+use lithium_protocol::machines::{GroupTrust, MachineKind, Member};
 use lithium_protocol::{MemberId, ProjectId, Task, ThreadId};
 use std::cell::{Ref, RefCell};
 use std::collections::BTreeMap;
@@ -143,6 +143,7 @@ struct Registry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Roster {
     member_names: BTreeMap<MemberId, Option<String>>,
+    permissions_unsettled: bool,
     /// This machine first, which is both until its daemon has said its kind.
     named: Vec<Named>,
 }
@@ -163,7 +164,7 @@ pub(crate) struct MachinesChange {
 impl Machines {
     pub fn new(linked: Vec<Linked>) -> Self {
         let here = Named { machine: Machine::HERE, name: THIS_MACHINE.to_owned(), kind: MachineKind::Both };
-        let roster = Roster { member_names: BTreeMap::new(), named: vec![here] };
+        let roster = Roster { named: vec![here], ..Roster::default() };
         let machines = Self(Rc::new(RefCell::new(Registry { roster, next: 1, revision: Revision::default() })));
         machines.pair_with(linked);
         machines
@@ -177,7 +178,7 @@ impl Machines {
     /// daemon says on a connection of its own.
     pub async fn of_group(path: &Path) -> io::Result<Self> {
         let mut link = Link::connect_for_machines(path).await?;
-        let machines = Self::new(link.linked_machines().await?);
+        let machines = link.linked_machines().await?;
         machines.here_is(link.own_kind().await?);
         Ok(machines)
     }
@@ -214,6 +215,19 @@ impl Machines {
         let mut registry = self.0.borrow_mut();
         registry.roster.named[0].kind = kind;
         registry.revision.bump();
+    }
+
+    pub(crate) fn trust(&self, trust: &GroupTrust) {
+        let mut registry = self.0.borrow_mut();
+        let unsettled = trust.review.is_some() || trust.conflict;
+        if registry.roster.permissions_unsettled != unsettled {
+            registry.roster.permissions_unsettled = unsettled;
+            registry.revision.bump();
+        }
+    }
+
+    pub(crate) fn permits(&self, machine: Machine) -> bool {
+        machine == Machine::HERE || self.read().remote_work()
     }
 
     /// Of a machine that went, once nothing more is to be done for it.
@@ -358,7 +372,13 @@ impl Roster {
 
     /// Machines that cannot host a new conversation.
     pub fn avoided(&self) -> Vec<Machine> {
-        self.named.iter().filter(|held| !held.kind.is_both()).map(|held| held.machine).collect()
+        let remote = self.remote_work();
+        let avoided = |held: &&Named| !held.kind.is_both() || (held.machine != Machine::HERE && !remote);
+        self.named.iter().filter(avoided).map(|held| held.machine).collect()
+    }
+
+    pub(crate) fn remote_work(&self) -> bool {
+        !self.permissions_unsettled && !self.is_worker(Machine::HERE)
     }
 
     /// Whether it is a worker, which is not offered where the machines a thread could run on are listed, nor named as
@@ -368,7 +388,7 @@ impl Roster {
     }
 
     pub fn hosts_projects(&self, machine: Machine) -> bool {
-        self.is_of(machine, MachineKind::Both)
+        (machine == Machine::HERE || self.remote_work()) && self.is_of(machine, MachineKind::Both)
     }
 
     pub fn is_controller(&self, machine: Machine) -> bool {
