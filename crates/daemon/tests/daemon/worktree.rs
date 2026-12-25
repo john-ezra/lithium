@@ -6,8 +6,7 @@ use crate::client::{Client, HUNG, Heard, Run, SocketPath, start_daemon};
 use crate::client::{limited_git, start_daemon_with};
 use crate::repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use lithium_protocol::{
-    Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary, UncommittedCounts, Writer,
-    request,
+    Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary, UncommittedCounts, request,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart, WriteFn, WriteInput};
 use std::path::{Path, PathBuf};
@@ -143,8 +142,6 @@ async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_na
     start_daemon(&path, agents().writing("where", write));
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let writer = Writer { agent: "where".to_owned(), model: None, options: Default::default() };
-    client.send(request::SetWriter { writer }).await;
 
     let mut kept = start_in_worktree(&mut client, &project, None).await;
     client.exchange(&mut kept, "Hi").await;

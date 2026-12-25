@@ -625,11 +625,11 @@ pub struct MergeFavorites {
     pub favorites: crate::Favorites,
 }
 
-/// Kept on the daemon's machine and told on the workspace's stream with [`WorkspaceUpdate::Writer`]. A writer whose agent
-/// cannot write is refused.
+/// Kept on the daemon's machine and told on the workspace's stream with [`WorkspaceUpdate::Writer`].
+/// `None` restores the conversation's provider. A writer whose agent cannot write is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetWriter {
-    pub writer: Writer,
+    pub writer: Option<Writer>,
 }
 
 /// Replaces any title, the user's own included, unless the user titles the thread or asks again meanwhile, as

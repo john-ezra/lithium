@@ -1,6 +1,6 @@
 # Lithium Privacy Policy
 
-Pre-release draft · December 23, 2026
+Pre-release draft · December 25, 2026
 
 Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
 
@@ -12,9 +12,9 @@ You choose which providers to enable on each machine. Lithium runs Claude Code f
 
 Providers can receive messages, images, instructions, code and command output. Agents can read threads in other projects. Switching providers, forking a thread or delegating work can pass earlier messages or results to another provider. Scheduled tasks can run while the interface is closed.
 
-**A second provider can receive your first message.** Lithium defaults to Codex for automatic titles. If you enable Codex and start a conversation with Claude, Lithium can send Codex your first message, attached images and project name to write the title. Asking for a new title can send later messages and images too.
+**Titles and Git text.** By default, a lightweight model from the conversation’s current provider writes this text. If you choose a model in **Settings > Providers > Text generation model**, its provider receives this work for every conversation on that machine, even when you chat with another provider. Select **Same as conversation** to restore the default. If writing fails, Lithium never tries another provider.
 
-Choose the model in **Settings > Providers > Text generation model**. It can also receive your first message and images to name a branch. Generating commit messages and pull requests can send code changes, commit history and conversation excerpts.
+The provider writing a title can receive your first message, attached images and project name. Asking for a new title can send later messages and images too. Naming a branch can send your first message and images. Generating commit messages and pull request text can send code changes, commit history and repository instructions. Pull request text can also draw on recent messages and replies.
 
 Turning off a provider stops new work and usage checks. A running turn can finish. Check the terms and settings of each provider for what it keeps and whether it uses your data for training.
 

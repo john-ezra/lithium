@@ -278,11 +278,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::SetWriter(asked) => {
                 let reply = asked.replier(request);
-                let agent = asked.writer.agent.clone();
                 let set = daemon.remembered().set_writer(asked.writer, daemon.agents());
-                Replying::Now(
-                    reply.reply(listed(set.map(|at| ((), at)).ok_or_else(|| format!("{agent} does not write")))),
-                )
+                Replying::Now(reply.reply(listed(set.map(|at| ((), at)))))
             }
             ClientMessage::SetDefaultMode(asked) => {
                 let set = daemon.remembered().set_default_mode(asked.mode);
@@ -618,7 +615,7 @@ async fn take_message(
     let on = agent.unwrap_or_else(|| thread.runs_on().0);
     let remembered = selection.as_ref().and_then(|selection| daemon.remembered().remember(&on, selection));
     let touched = daemon.projects().touch(thread.project());
-    let titling = crate::naming::title_first(daemon, &thread, send_id);
+    let titling = crate::naming::title_first(daemon, &thread, send_id, &on);
     let at = taken.at.and(listed(remembered)).and(listed(touched)).and(titling);
     Ok((Some(Delivered { item: taken.message, joined: taken.joined }), at))
 }

@@ -3,7 +3,7 @@ use lithium_protocol::environment::CheckoutId;
 use lithium_protocol::{
     AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, ItemId, LinearAsk, MemberId,
     MergeMethod, OrganizeAction, ProjectId, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct, ScheduleId,
-    SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, Writer, request,
+    SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, request,
 };
 use lithiumd::{Agents, TestAgent};
 use std::collections::HashMap;
@@ -226,8 +226,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Organize { thread, change: OrganizeAction::Pin }.into(),
         request::ArchiveSubagents { threads: vec![thread] }.into(),
         request::ChangeAccount { change: AccountChange::Remove { account: "nobody".to_owned() } }.into(),
-        request::SetWriter { writer: Writer { agent: "test".to_owned(), model: None, options: Default::default() } }
-            .into(),
+        request::SetWriter { writer: None }.into(),
         request::RegenerateTitle { thread }.into(),
         request::Schedules {}.into(),
         request::Schedule { act: ScheduleAct::RunNow { task: ScheduleId(4242) } }.into(),
