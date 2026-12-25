@@ -35,7 +35,13 @@ A built-in `test` agent is always available for local checks and needs no accoun
 
 ### Choosing providers
 
-All providers start disabled on a new machine. Enable them during first launch or in **Settings > Providers** on the machine that runs them. Sign in and change subscriptions through each provider's own CLI, then choose **Refresh providers** under that machine in **Settings > Providers** to recheck `PATH`, models, and usage limits.
+All providers start disabled on a new machine. Enable them during first launch or in **Settings > Providers** on the machine that runs them. Manage subscriptions through the provider. Sign in from **Settings > Accounts** for Claude or Codex, or use the provider's CLI. Choose **Refresh providers** under that machine in **Settings > Providers** to recheck `PATH`, models, and usage limits.
+
+**Settings > Accounts** groups Claude and Codex logins by provider and name. Each machine signs in independently. Matching names are labels you chose. **Show addresses** checks which identities are in use on one machine. Lithium shows a warning in Accounts during the last week before a sign-in deadline reported by Claude Code. Access can end sooner.
+
+Select the machine under a login to connect or reconnect. **Add and connect** creates a new folder on a machine where the named login is missing. This runs `claude auth login` or `codex login --device-auth` there. Enable device code login in your ChatGPT settings if Codex requires it. Open the provider's link on the device in front of you with `Ctrl+O` or click **Open sign-in link**. Follow the provider's prompts in the browser and the private terminal. Only the requesting app receives that terminal. Its contents stay out of chat, saved terminal history and logs. Closing it or losing the connection cancels an unfinished attempt.
+
+From a conversation, use `Leader a s` to sign in on its machine with its account. Escape returns to the conversation. Your draft stays put and nothing is sent again automatically.
 
 **Show accounts** checks each enabled, installed provider on the selected machine. It shows the email address or, when the provider omits it, the sign-in method or status. **Account unavailable** means the check failed. While accounts are visible, **Refresh providers** checks them again. **Hide accounts** or leaving the page clears the results.
 
@@ -466,6 +472,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Choose messages, steps, and images | `thread.calls` | `Leader m m` | None | Page, agent or side chat pane, list |
 | Choose links | `thread.links` | `Leader m l` | None | Page, agent or side chat pane, list |
 | Next or previous turn | `thread.nextTurn`, `thread.previousTurn` | `Leader m j`, `Leader m k` | None | Page, agent or side chat pane, list |
+| Sign in to this agent’s account | `agent.signIn` | `Leader a s` | None | Claude or Codex conversation or side chat |
 | Choose model | `modelPicker.toggle` | `Leader a m` | None | Page, side chat, and list |
 | Choose reasoning effort | `composer.effort` | `Leader a e` | None | Page, side chat, and list |
 | Choose permissions | `composer.mode` | `Leader a p` | None | Page, side chat, and list |

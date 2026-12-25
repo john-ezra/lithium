@@ -737,7 +737,11 @@ impl Dialog for Settings {
                 if key.matches("pageup") || key.matches("pagedown") {
                     self.window.scroll(if key.matches("pageup") { -5 } else { 5 });
                 } else {
+                    let from_chat = self.logins.from_chat();
                     self.logins.key(&press(key), &mut SigningIn(around));
+                    if from_chat && !self.logins.showing() {
+                        return DialogOutcome::Close;
+                    }
                 }
             }
             return DialogOutcome::Took;
@@ -787,7 +791,7 @@ impl Dialog for Settings {
             }
             Some(SettingsChoice::Act(
                 act @ Act::Chose(
-                    Choice::Provider(machine, _) | Choice::ShowAccounts(machine) | Choice::RefreshProviders(machine),
+                    Choice::Provider(machine, _) | Choice::ShowAccounts(machine, _) | Choice::RefreshProviders(machine),
                 ),
             )) => {
                 if key.kind != KeyEventKind::Repeat && !self.provider_pending(act) {
@@ -860,9 +864,9 @@ impl Settings {
 
     fn provider_action(&mut self, machine: Machine, act: Act, cx: &mut dyn DialogSurroundings) {
         let sent = match act {
-            Act::Chose(Choice::ShowAccounts(_)) => {
+            Act::Chose(Choice::ShowAccounts(_, reveal)) => {
                 if let Some(offer) = cx.model().offered(machine).filter(|_| cx.up(machine)) {
-                    self.sign_ins.toggle(machine, &offer.accounts, |agent| check_sign_in(cx, machine, agent));
+                    self.sign_ins.toggle(machine, reveal, &offer.accounts, |agent| check_sign_in(cx, machine, agent));
                 }
                 return;
             }

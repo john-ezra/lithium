@@ -1117,7 +1117,10 @@ impl Screen {
         match (owner, instance) {
             (Owner::Shell, _) => self.shell_run(app, command, had_keys),
             (_, Some(instance)) => {
-                self.act_in(app, &instance, |feature, cx| feature.run(app, command, cx));
+                self.lend_to(app, &instance, Some(command), |feature, cx| {
+                    feature.run(app, command, cx);
+                    true
+                });
             }
             (_, None) => {}
         }
@@ -1307,7 +1310,12 @@ impl Screen {
     /// The machine of the thread the feature acts on, and the thread its page shows: a side chat's for a dialog that
     /// acts on the side chat with the keys. `None` once the feature is gone, as a conversation is once the page shows
     /// another.
-    fn placing(&self, instance: &Instance) -> Option<(Machine, Option<ThreadAt>)> {
+    fn placing(&self, instance: &Instance, command: Option<Command>) -> Option<(Machine, Option<ThreadAt>)> {
+        // Sign-in belongs to Settings but acts on the conversation that invoked it.
+        if command == Some(Command::SignIn) {
+            let shown = self.thread_of(self.chat_acted_on());
+            return Some((shown.map_or(self.on, |thread| thread.machine), shown));
+        }
         match instance {
             Instance::Conversation(conversation) => {
                 let page = self.page_conversation()?;
@@ -1358,7 +1366,7 @@ impl Screen {
         read: impl FnOnce(&dyn Feature, &Model) -> R,
     ) -> Option<R> {
         let instance = self.instance(owner, command, seat)?;
-        let (on, shown) = self.placing(&instance)?;
+        let (on, shown) = self.placing(&instance, Some(command))?;
         let model = Model::new(&self.daemons, on, shown, self.has_keys(&instance), self.alone(), &*self.now)
             .standing(self.standing());
         match &instance {
@@ -1372,7 +1380,7 @@ impl Screen {
 
     /// Lends the feature a context, carries out what it asked of the screen, and marks what it shows to be drawn again.
     fn act_in(&mut self, app: &App, instance: &Instance, act: impl FnOnce(&mut dyn Feature, &mut dyn Context)) -> bool {
-        self.lend_to(app, instance, |feature, cx| {
+        self.lend_to(app, instance, None, |feature, cx| {
             act(feature, cx);
             true
         })
@@ -1383,9 +1391,10 @@ impl Screen {
         &mut self,
         app: &App,
         instance: &Instance,
+        command: Option<Command>,
         act: impl FnOnce(&mut dyn Feature, &mut dyn Context) -> bool,
     ) -> bool {
-        let Some((on, shown)) = self.placing(instance) else { return false };
+        let Some((on, shown)) = self.placing(instance, command) else { return false };
         let (has_keys, standing, alone) = (self.has_keys(instance), self.standing(), self.alone());
         let mut cx = Lent::new(&mut self.daemons, on, shown, has_keys, alone, &*self.now).standing(standing);
         let drew = match instance {
@@ -1587,7 +1596,7 @@ impl Screen {
         self.show_children(app);
         self.show_drafts(app);
         for instance in self.instances() {
-            self.lend_to(app, &instance, |feature, cx| feature.refresh(app, cx));
+            self.lend_to(app, &instance, None, |feature, cx| feature.refresh(app, cx));
         }
         self.refresh_destinations(app);
         self.page_moved(app);

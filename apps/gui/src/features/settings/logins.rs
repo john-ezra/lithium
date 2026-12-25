@@ -75,10 +75,15 @@ impl Settings {
                 self.logins.input(text.into_bytes(), &mut SigningIn::new(cx));
             }
         } else {
+            let from_chat = self.logins.from_chat();
             self.logins.key(&press, &mut SigningIn::new(cx));
             if !self.logins.showing() {
-                self.follow_logins(cx);
-                self.scroll.scroll_to_item(0);
+                if from_chat {
+                    cx.emit(super::Ask::Close);
+                } else {
+                    self.follow_logins(cx);
+                    self.scroll.scroll_to_item(0);
+                }
             }
         }
     }

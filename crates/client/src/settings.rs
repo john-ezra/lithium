@@ -21,7 +21,7 @@ mod updates;
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
 pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
-pub use sign_ins::SignIns;
+pub use sign_ins::{Reveal, SignIns};
 pub use updates::{
     Manage, Releases, STARTUP_CHECK_AFTER, UpdateReview, Updates, availability, found, package_versions,
 };
@@ -335,7 +335,7 @@ pub enum Choice {
     Connect(Machine),
     /// The provider of the machine's first accounts, by its place among them, is switched on or off.
     Provider(Machine, usize),
-    ShowAccounts(Machine),
+    ShowAccounts(Machine, Reveal),
     RefreshProviders(Machine),
     /// The launch options on this machine.
     Accounts(Machine),
@@ -383,7 +383,7 @@ impl Choice {
             | Choice::AgentsStartFast(_) => "choose",
             Choice::ResetPreference(_) => "reset",
             Choice::Connect(_) => "connect",
-            Choice::Provider(..) | Choice::ShowAccounts(_) => "toggle",
+            Choice::Provider(..) | Choice::ShowAccounts(..) => "toggle",
             Choice::RefreshProviders(_) => "refresh",
             Choice::Accounts(_) | Choice::Writer => "open",
             Choice::Login(action) => action.verb(),

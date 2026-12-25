@@ -315,7 +315,7 @@ impl Screen {
             | Act::Chose(Choice::FollowPreset(_))
             | Act::Chose(Choice::ResetPreference(_))
             | Act::Chose(Choice::Provider(..))
-            | Act::Chose(Choice::ShowAccounts(_))
+            | Act::Chose(Choice::ShowAccounts(..))
             | Act::Chose(Choice::RefreshProviders(_))
             | Act::Chose(Choice::Login(_))
             | Act::Remove(_)

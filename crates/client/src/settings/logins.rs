@@ -89,6 +89,7 @@ struct Dialog<T> {
     target: Target,
     host: String,
     browser_failed: bool,
+    from_chat: bool,
     state: State<T>,
 }
 
@@ -153,6 +154,10 @@ impl<T: Copy + Eq> Logins<T> {
         self.dialog.is_some()
     }
 
+    pub fn from_chat(&self) -> bool {
+        self.dialog.as_ref().is_some_and(|dialog| dialog.from_chat)
+    }
+
     pub fn close(&mut self, cx: &mut impl Provider<Ticket = T>) {
         if let Some(Dialog { state: State::Running(ticket, _), .. }) = self.dialog.take() {
             cx.stop(ticket);
@@ -199,8 +204,13 @@ impl<T: Copy + Eq> Logins<T> {
             && let Some(host) = hosts.iter().find(|host| host.machine == row.target.machine)
         {
             let target = row.target.clone();
-            self.dialog =
-                Some(Dialog { host: host.name.clone(), browser_failed: false, state: start(&target, cx), target });
+            self.dialog = Some(Dialog {
+                host: host.name.clone(),
+                browser_failed: false,
+                from_chat: false,
+                state: start(&target, cx),
+                target,
+            });
         }
     }
 
@@ -212,8 +222,13 @@ impl<T: Copy + Eq> Logins<T> {
     ) -> Result<(), &'static str> {
         let account = host.accounts.iter().flatten().find(|a| a.id == agent && available(a)).ok_or(UNREACHED)?;
         let target = Target { machine: host.machine, group: Group::of(account), agent: Some(agent.to_owned()) };
-        self.dialog =
-            Some(Dialog { host: host.name.clone(), browser_failed: false, state: start(&target, cx), target });
+        self.dialog = Some(Dialog {
+            host: host.name.clone(),
+            browser_failed: false,
+            from_chat: true,
+            state: start(&target, cx),
+            target,
+        });
         Ok(())
     }
 
@@ -288,7 +303,7 @@ impl<T: Copy + Eq> Logins<T> {
     pub fn lines<A: From<Choice>>(&self, hosts: &[Host], sign_ins: &super::SignIns<T>, fit: &dyn Fit) -> Vec<Line<A>> {
         let mut lines = Vec::new();
         if let Some(dialog) = &self.dialog {
-            let title = format!("{} on {}", dialog.target.group.title(), dialog.host);
+            let title = format!("{} · {}", dialog.target.group.title(), dialog.host);
             lines.push(Line::Heading(fit.one_line(&title)));
             if dialog.target.group.name.is_none() && dialog.target.agent.as_ref() != Some(&dialog.target.group.provider)
             {
@@ -368,7 +383,7 @@ impl<T: Copy + Eq> Logins<T> {
                 lines.push(choice(Choice::Accounts(host.machine), "Add or edit accounts", &name, false));
                 if accounts.iter().any(available) {
                     let action = if sign_ins.showing(host.machine) { "Hide addresses" } else { "Show addresses" };
-                    lines.push(choice(Choice::ShowAccounts(host.machine), action, name, false));
+                    lines.push(choice(Choice::ShowAccounts(host.machine, super::Reveal::Logins), action, name, false));
                 }
             } else if host.dormant {
                 lines.push(choice(Choice::Connect(host.machine), "Load accounts", name, false));
@@ -432,10 +447,10 @@ fn label(status: &LoginStatus) -> String {
                     return "Sign-in may have expired".into();
                 }
                 if left <= DAY {
-                    return "Expires within a day".into();
+                    return "Signed in · Expires within a day".into();
                 }
                 if left <= 7 * DAY {
-                    return format!("Expires in {} days", (left + DAY - 1) / DAY);
+                    return format!("Signed in · Expires within {} days", (left + DAY - 1) / DAY);
                 }
             }
             "Signed in"
