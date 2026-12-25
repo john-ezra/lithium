@@ -26,8 +26,8 @@ use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, S
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
-    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId,
-    RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
+    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, RememberedChoice, Replied,
+    RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -482,6 +482,8 @@ pub struct DaemonOffer {
     /// As [`Workspace::agents_start_fast`](lithium_protocol::Workspace::agents_start_fast).
     pub agents_start_fast: bool,
     pub accounts: Vec<Account>,
+    /// The CLIProxyAPI connections the machine keeps, each with what it last read of the accounts its proxy pools.
+    pub proxies: Vec<ProxyConnection>,
     pub writer: Option<WriterOffer>,
     /// Threads without a project are known by starting in it.
     pub scratch: Option<String>,
@@ -562,6 +564,11 @@ impl Offers {
     /// Of the machine's daemon, as it last listed them.
     pub fn accounts(&self, machine: Machine) -> Vec<Account> {
         self.0.borrow().of.get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
+    }
+
+    /// The CLIProxyAPI connections the machine's daemon keeps, as it last listed them.
+    pub fn proxies(&self, machine: Machine) -> Vec<ProxyConnection> {
+        self.0.borrow().of.get(&machine).map(|offer| offer.proxies.clone()).unwrap_or_default()
     }
 
     /// Whether `folder` is the machine's daemon's scratch folder, the project of threads without one.

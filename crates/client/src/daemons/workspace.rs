@@ -46,12 +46,13 @@ impl Daemons {
             }
             WorkspaceUpdate::Favorites { favorites } => self.favorites(machine, favorites),
             WorkspaceUpdate::Models { agent, models } => self.listed_models(machine, agent, models),
-            WorkspaceUpdate::Accounts { agents, choosing, accounts } => {
+            WorkspaceUpdate::Accounts { agents, choosing, accounts, proxies } => {
                 self.accounts_told(machine, &accounts);
                 self.offered_mut(machine, |offered| {
                     offered.agent_names = agents;
                     offered.choosing = choosing;
                     offered.accounts = accounts;
+                    offered.proxies = proxies;
                 });
             }
             WorkspaceUpdate::Writer { writer, writers } => {
@@ -102,6 +103,7 @@ impl Daemons {
             agents,
             choosing,
             accounts,
+            proxies,
             projects,
             remembered,
             favorites,
@@ -123,6 +125,7 @@ impl Daemons {
             offered.choosing = choosing;
             offered.remembered = remembered;
             offered.accounts = accounts;
+            offered.proxies = proxies;
             (offered.default_mode, offered.last_agent) = (default_mode, last_agent);
             offered.agents_start_fast = agents_start_fast;
             offered.writer = Some(WriterOffer { writer, writers });

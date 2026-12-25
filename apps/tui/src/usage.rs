@@ -231,16 +231,19 @@ fn said(app: &App, text: &str, inside: usize) -> Vec<Line> {
 fn limits_lines(app: &App, inside: usize, around: &dyn DialogSurroundings) -> (Vec<Line>, Vec<(Range<usize>, String)>) {
     let theme = app.theme();
     let model = around.model();
-    let accounts = model.offered(model.on()).map(|offer| offer.accounts).unwrap_or_default();
-    let shown = of_accounts(accounts, around.now());
+    let offer = model.offered(model.on());
+    let (accounts, proxies) = offer.map(|offer| (offer.accounts, offer.proxies)).unwrap_or_default();
+    let shown = of_accounts(accounts, &proxies, around.now());
     let layout = GaugeLayout::new(app, inside, &shown);
     let mut headings = Vec::new();
     let mut lines = Vec::new();
-    for AccountLimits { heading, shows } in shown {
-        let rows = match shows {
+    for AccountLimits { heading, note, shows } in shown {
+        let mut rows = match shows {
             AccountShows::Gauges(windows) => layout.rows(app, windows, &theme),
-            AccountShows::Said(why) => said(app, why, inside),
+            AccountShows::Said(why) => said(app, &why, inside),
         };
+        // Why what shows is from an earlier reading.
+        rows.extend(note.iter().flat_map(|why| said(app, why, inside)));
         if !lines.is_empty() {
             lines.push(vec![]);
         }

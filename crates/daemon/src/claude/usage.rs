@@ -64,14 +64,37 @@ impl Usage {
 /// choose.
 pub(super) fn limits(answer: Value) -> Vec<Limit> {
     let Ok(Answer { rate_limits: Some(limits) }) = serde_json::from_value(answer) else { return Vec::new() };
+    let scoped = limits.model_scoped.into_iter().flat_map(Each::readable);
+    windows(limits.five_hour, limits.seven_day, scoped.map(|scoped| (scoped.display_name, scoped.said)))
+}
+
+/// What Anthropic's usage endpoint answers for an account signed in to a plan, as a CLIProxyAPI proxy relays it: the two
+/// windows `get_usage` gives, and each family's weekly window among its `limits`. `None` where the answer is not of
+/// that shape, as an error's is not.
+pub(crate) fn relayed(body: &str) -> Option<Vec<Limit>> {
+    let answer: serde_json::Map<String, Value> = serde_json::from_str(body).ok()?;
+    if !["five_hour", "seven_day", "limits"].iter().any(|member| answer.contains_key(*member)) {
+        return None;
+    }
+    let usage: Relayed = serde_json::from_value(Value::Object(answer)).ok()?;
+    let scoped = usage.limits.into_iter().flat_map(Each::readable).filter_map(|limit| {
+        let name = limit.scope?.model?.display_name;
+        let said = UsageWindow { utilization: limit.percent, resets_at: limit.resets_at };
+        (limit.kind.as_deref() == Some("weekly_scoped")).then_some((name, said))
+    });
+    Some(windows(usage.five_hour, usage.seven_day, scoped))
+}
+
+fn windows(
+    five_hour: Option<UsageWindow>,
+    seven_day: Option<UsageWindow>,
+    scoped: impl Iterator<Item = (Option<String>, UsageWindow)>,
+) -> Vec<Limit> {
     let window =
         |minutes: u32, models| Window { minutes: NonZeroU32::new(minutes).expect("a window spans time"), models };
-    let overall = [(limits.five_hour, window(5 * 60, None)), (limits.seven_day, window(WEEK, None))];
+    let overall = [(five_hour, window(5 * 60, None)), (seven_day, window(WEEK, None))];
     let overall = overall.into_iter().filter_map(|(said, window)| said?.limit(window));
-    let scoped = limits.model_scoped.into_iter().flat_map(Each::readable).filter_map(|scoped| {
-        let models = family(scoped.display_name.as_deref()?)?;
-        scoped.said.limit(window(WEEK, Some(models)))
-    });
+    let scoped = scoped.filter_map(|(name, said)| said.limit(window(WEEK, Some(family(name.as_deref()?)?))));
     overall.chain(scoped).collect()
 }
 
@@ -104,6 +127,43 @@ struct RateLimits {
     seven_day: Option<UsageWindow>,
     #[serde(default, deserialize_with = "lenient")]
     model_scoped: Option<Each<ModelWindow>>,
+}
+
+/// Definition of the endpoint's answer, of which only the windows are read: what it says of spending and credits is
+/// the account's.
+#[derive(Deserialize)]
+struct Relayed {
+    #[serde(default, deserialize_with = "lenient")]
+    five_hour: Option<UsageWindow>,
+    #[serde(default, deserialize_with = "lenient")]
+    seven_day: Option<UsageWindow>,
+    #[serde(default, deserialize_with = "lenient")]
+    limits: Option<Each<RelayedLimit>>,
+}
+
+#[derive(Deserialize)]
+struct RelayedLimit {
+    #[serde(default, deserialize_with = "lenient")]
+    kind: Option<String>,
+    /// In percent, as a window's `utilization` is.
+    #[serde(default, deserialize_with = "lenient")]
+    percent: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    resets_at: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    scope: Option<Scope>,
+}
+
+#[derive(Deserialize)]
+struct Scope {
+    #[serde(default, deserialize_with = "lenient")]
+    model: Option<ScopedModel>,
+}
+
+#[derive(Deserialize)]
+struct ScopedModel {
+    #[serde(default, deserialize_with = "lenient")]
+    display_name: Option<String>,
 }
 
 #[derive(Deserialize)]

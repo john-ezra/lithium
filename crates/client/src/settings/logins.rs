@@ -531,6 +531,7 @@ mod tests {
                 variables: Vec::new(),
                 limits: crate::data::Limits::NotYetKnown,
             }]),
+            proxies: Vec::new(),
         };
         let screen = |session| {
             Response::Agent(AgentResponse::LoginScreen(LoginScreen { session, text: String::new(), link: None }))

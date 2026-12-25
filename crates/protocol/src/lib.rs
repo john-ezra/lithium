@@ -41,6 +41,7 @@ pub mod matching;
 mod model_id;
 mod places;
 pub mod preferences;
+mod proxy;
 mod pull_request;
 mod reply;
 pub mod request;
@@ -79,6 +80,9 @@ use places::{HOME, private_home};
 pub use places::{
     canonical, check_program, home, make_private, os_string, private_file, private_folder, program_in, program_named,
     share_or_device, unfollowed, unwaited,
+};
+pub use proxy::{
+    PooledAccount, PooledFailure, PooledName, ProxyAddress, ProxyChange, ProxyConnection, ProxyFailure, ProxyReading,
 };
 pub use pull_request::{
     CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
@@ -134,6 +138,8 @@ pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 
 pub const ACCOUNT_VARIABLES: &str = "account_variables";
 
+pub const CLIPROXYAPI: &str = "cliproxyapi";
+
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -155,6 +161,7 @@ impl Hello {
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
                 ACCOUNT_VARIABLES.into(),
+                CLIPROXYAPI.into(),
             ],
         }
     }
@@ -288,6 +295,7 @@ requests! {
         SetWriter => (),
         MergeFavorites => (),
         ChangeAccount => (),
+        ChangeProxy => (),
         RefreshProviders => Vec<String>,
         Schedule => (),
     }
@@ -296,6 +304,7 @@ requests! {
         Worktree => Option<RemovableWorktree>,
         Look => (),
         ProviderSignIn => SignIn,
+        PooledAccounts => Vec<PooledName>,
         ProviderLoginStatus => LoginStatus,
         ProviderLoginInput => (),
         Models => ModelList,
@@ -479,6 +488,9 @@ pub struct Workspace {
     pub choosing: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<Account>,
+    /// The CLIProxyAPI connections the machine keeps, each with what it last read of the accounts its proxy pools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxies: Vec<ProxyConnection>,
     pub projects: Vec<Project>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub remembered: BTreeMap<String, RememberedChoice>,
@@ -531,12 +543,14 @@ pub enum WorkspaceUpdate {
         agent: String,
         remembered: RememberedChoice,
     },
-    /// Replaces the agents, those choosing, and the accounts, whenever an account changes or its provider tells of its
-    /// limits.
+    /// Replaces the agents, those choosing, the accounts and the CLIProxyAPI connections, whenever an account or a
+    /// connection changes or limits are told of either.
     Accounts {
         agents: Vec<String>,
         choosing: Vec<String>,
         accounts: Vec<Account>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proxies: Vec<ProxyConnection>,
     },
     /// As [`Workspace::default_mode`] and [`Workspace::last_agent`].
     NewThreads {

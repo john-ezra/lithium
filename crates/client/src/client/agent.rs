@@ -8,7 +8,7 @@ use crate::daemons::{DaemonOffer, Daemons, Shown};
 use crate::machine::{FolderAt, Machine};
 use crate::models;
 use crate::revision::Revision;
-use lithium_protocol::{AccountChange, CommandList, Favorites, ModelList, RuntimeMode, Writer};
+use lithium_protocol::{AccountChange, CommandList, Favorites, ModelList, ProxyChange, RuntimeMode, Writer};
 use std::collections::{BTreeMap, HashMap};
 
 /// The commands, each as [`Daemons`]' own says.
@@ -54,6 +54,14 @@ impl Client {
 
     pub fn change_account(&self, machine: Machine, change: AccountChange) -> Ticket {
         self.ask(move |daemons| daemons.change_account(machine, change))
+    }
+
+    pub fn change_proxy(&self, machine: Machine, change: ProxyChange) -> Ticket {
+        self.ask(move |daemons| daemons.change_proxy(machine, change))
+    }
+
+    pub fn pooled_accounts(&self, machine: Machine, connection: String) -> Ticket {
+        self.ask(move |daemons| daemons.pooled_accounts(machine, connection))
     }
 
     pub fn set_writer(&self, machine: Machine, writer: Option<Writer>) -> Ticket {

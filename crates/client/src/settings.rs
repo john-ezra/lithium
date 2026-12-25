@@ -16,13 +16,14 @@ pub mod launch;
 pub mod logins;
 mod pages;
 pub mod projects;
+pub mod proxies;
 mod sign_ins;
 mod updates;
 
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
 pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
-pub use sign_ins::{Reveal, SignIns};
+pub use sign_ins::{Reveal, Revealed, SignIns};
 pub use updates::{
     Manage, Releases, STARTUP_CHECK_AFTER, UpdateReview, Updates, availability, found, package_versions,
 };
@@ -110,7 +111,7 @@ impl Section {
             Section::Updates => "Lithium versions and release channels across your machines",
             Section::Keybindings => "Search commands and their shortcuts",
             Section::Configuration => "Library, distribution and status across machines",
-            Section::Providers => "Providers by machine, launch options and text generation",
+            Section::Providers => "Providers by machine, launch options, CLIProxyAPI and text generation",
             Section::Accounts => "Sign in to Claude and Codex on your machines",
             Section::Threads => "Permissions and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
@@ -178,6 +179,10 @@ impl Section {
                 "email",
                 "sign-in",
                 "launch options",
+                "cliproxyapi",
+                "proxy",
+                "management key",
+                "pooled accounts",
                 "writer",
                 "titles",
                 "commit messages",
@@ -340,6 +345,8 @@ pub enum Choice {
     RefreshProviders(Machine),
     /// The launch options on this machine.
     Accounts(Machine),
+    /// The machine's CLIProxyAPI connections.
+    Proxies(Machine),
     Login(logins::Action),
     /// The model that writes titles and commit messages.
     Writer,
@@ -386,7 +393,7 @@ impl Choice {
             Choice::Connect(_) => "connect",
             Choice::Provider(..) | Choice::ShowAccounts(..) => "toggle",
             Choice::RefreshProviders(_) => "refresh",
-            Choice::Accounts(_) | Choice::Writer => "open",
+            Choice::Accounts(_) | Choice::Proxies(_) | Choice::Writer => "open",
             Choice::Login(action) => action.verb(),
         }
     }

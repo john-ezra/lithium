@@ -1,10 +1,10 @@
 //! The pages every app draws alike, made from what Settings holds as it draws: their settings, in order, with the
 //! words of each and its choices, the one in force marked chosen.
 
-use super::{Choice, Line, Mark, SignIns};
+use super::{Choice, Line, Mark, SignIns, proxies};
 use crate::chooser::{mode_description, mode_name};
 use crate::daemons::WriterOffer;
-use crate::data::{Account, Preference, Profile, RuntimeMode, ToolCalls, Values};
+use crate::data::{Account, Preference, Profile, ProxyConnection, ProxyReading, RuntimeMode, ToolCalls, Values};
 use crate::machine::Machine;
 use crate::models::provider_name;
 use crate::theme::ThemeChoice;
@@ -188,6 +188,8 @@ pub struct Host {
     pub up: bool,
     /// Its accounts, once its daemon has offered them and while it is up.
     pub accounts: Option<Vec<Account>>,
+    /// Its CLIProxyAPI connections, as its daemon offers them with the accounts.
+    pub proxies: Vec<ProxyConnection>,
 }
 
 impl Host {
@@ -281,7 +283,20 @@ impl<T> Providers<'_, T> {
                 }
             }
         }
-        if accounts.iter().any(Account::active) {
+        // What a proxy calls each account it pools names its owner, as a sign-in does, and shows with those.
+        let pooling = host.proxies.iter().filter(|connection| connection.enabled);
+        if self.sign_ins.showing(host.machine) {
+            for connection in pooling.clone() {
+                let ProxyReading::Read { accounts } = &connection.reading else { continue };
+                for account in accounts {
+                    let name = format!("{} · {}", connection.name, crate::proxy::pooled_name(accounts, account));
+                    if let Some(address) = self.sign_ins.pooled(host.machine, &connection.id, account) {
+                        lines.push(Line::Status { name: fit.one_line(&name), said: fit.one_line(address) });
+                    }
+                }
+            }
+        }
+        if accounts.iter().any(Account::active) || pooling.count() > 0 {
             let name = if self.sign_ins.showing(host.machine) { "Hide accounts" } else { "Show accounts" };
             lines.push(choice(Choice::ShowAccounts(host.machine, super::Reveal::All), name, "", false));
         }
@@ -307,6 +322,8 @@ impl<T> Providers<'_, T> {
         }
         let Some(accounts) = &host.accounts else { return lines };
         lines.push(choice(Choice::Accounts(host.machine), "Launch options", "Accounts, presets and arguments", false));
+        let found = fit.one_line(&proxies::summary(&host.proxies));
+        lines.push(choice(Choice::Proxies(host.machine), "CLIProxyAPI", found, false));
         if host.machine == self.on {
             lines.push(choice(Choice::Writer, "Text generation model", writes(self, accounts, fit), false));
         }

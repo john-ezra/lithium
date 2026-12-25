@@ -50,6 +50,7 @@ mod preferences;
 mod private_prompt;
 mod program_status;
 mod projects;
+mod proxies;
 mod pull_request;
 #[cfg(test)]
 mod reconnecting;

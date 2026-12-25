@@ -7,6 +7,7 @@ mod options;
 mod protocol;
 mod subagents;
 mod translate;
+pub(crate) mod usage;
 
 use crate::accounts::{LaunchSetup, ProviderGeneration, Setup, StandardSpeed};
 use crate::agent::item;

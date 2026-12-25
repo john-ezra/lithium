@@ -73,6 +73,7 @@ pub mod panes;
 pub mod pictures;
 pub mod placement;
 pub mod project_picker;
+pub mod proxy;
 pub mod pull_request;
 pub mod reopen;
 pub mod response;
