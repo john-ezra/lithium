@@ -1305,6 +1305,11 @@ pub struct Task {
     pub id: u32,
     /// A thread of this daemon's, or of the daemon of `machine`.
     pub child: ThreadId,
+    /// The message `child` was sent that the task began with, as [`Item::send_id`] names it there: the task's part of
+    /// the child's conversation is that message and all that follows it. `None` for a subagent its provider runs, and
+    /// for a task kept before tasks named theirs, whose part is the whole of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_message: Option<SendId>,
     /// The local name, or the group name on a live link. `None` for a child of this daemon's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
@@ -1319,7 +1324,8 @@ pub struct Task {
     /// What the agent named the delegating call by, so that the call made again is answered with this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
-    /// The thread's latest item as the task started, after which the task shows; `None` in a thread without items.
+    /// The latest item of the thread that delegated it as the task started, after which the task shows there; `None`
+    /// in a thread without items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<ItemId>,
     /// Set once the child settles: no turn running, no message waiting, no task of its own unended or untold, and no

@@ -176,6 +176,7 @@ fn delegating() -> (Thread, Thread, WholeList) {
     parent.tasks.push(lithium_protocol::Task {
         id: 1,
         child: ThreadId(5),
+        child_message: None,
         machine: None,
         member: None,
         title: "Write the notes".to_owned(),

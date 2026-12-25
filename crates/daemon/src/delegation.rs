@@ -16,7 +16,7 @@ use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Changes, TaskStart, Thread};
 use lithium_protocol::{
-    At, Attachment, Item, ItemId, ItemKind, ItemState, ModelList, NewWorktree, RuntimeMode, Selection, Task,
+    At, Attachment, Item, ItemId, ItemKind, ItemState, ModelList, NewWorktree, RuntimeMode, Selection, SendId, Task,
     TaskStatus, Thread as Snapshot, ThreadId, ThreadState,
 };
 use std::future::Future;
@@ -82,12 +82,14 @@ pub(crate) async fn delegate(
     let selection = daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
     let not_kept = |why: String| Refusal::new("internal_error", format!("Lithium could not keep the task: {why}"));
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
+    let message = SendId::new().map_err(|error| not_kept(error.to_string()))?;
     let title = title(asked.title.as_deref(), &asked.task);
     let begun = parent
         .tasks()
         .start(asked.request.as_deref(), |id, after| Task {
             id,
             child,
+            child_message: Some(message),
             machine: None,
             member: None,
             title,
@@ -275,7 +277,9 @@ fn asked(child: &Snapshot) -> Vec<ItemId> {
 }
 
 async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
-    let requested = parent.tasks().get(task).and_then(|task| task.selection?.model);
+    let held = parent.tasks().get(task);
+    let message = held.as_ref().and_then(|task| task.child_message);
+    let requested = held.and_then(|task| task.selection?.model);
     let (mut progress, mut questions) = (Progress::default(), Questions::default());
     let settled = 'followed: loop {
         let Some((mut snapshot, mut events)) = child.subscribe() else { break None };
@@ -293,7 +297,7 @@ async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32
         }
     };
     let (status, text) = match settled {
-        Some(snapshot) => result(&snapshot, requested.as_deref(), async { Some(models.await) }).await,
+        Some(snapshot) => result(&snapshot, message, requested.as_deref(), async { Some(models.await) }).await,
         None => deleted(),
     };
     let result = kept(&store, parent.id(), text).await;
@@ -304,21 +308,34 @@ fn deleted() -> (TaskStatus, String) {
     (TaskStatus::Cancelled, "The child thread was deleted before its task ended.".to_owned())
 }
 
-/// A provider that lists `requested` under a name of its own runs what that name stands for, which counts as the model
-/// asked for; `listing` is awaited only where the two differ. A program's stderr is told only to the child's user, so a
-/// failure holding it is told as the program having stopped.
+/// A task's part of its child's conversation: the message it began with, as [`Task::child_message`] names it, and all
+/// that follows, so that a task is never given what its child said for an earlier one. The whole of it for a task that
+/// names none. `None` where the message never joined the conversation, which only stopping the child, or taking the
+/// message back, before the agent took it up leaves so.
+fn part(thread: &Snapshot, message: Option<SendId>) -> Option<&[Item]> {
+    let Some(message) = message else { return Some(&thread.items) };
+    let begins = thread.items.iter().position(|item| item.send_id == Some(message))?;
+    Some(&thread.items[begins..])
+}
+
+/// Read from the task's [`part`] of `thread` alone. A provider that lists `requested` under a name of its own runs what
+/// that name stands for, which counts as the model asked for; `listing` is awaited only where the two differ. A
+/// program's stderr is told only to the child's user, so a failure holding it is told as the program having stopped.
 async fn result(
     thread: &Snapshot,
+    message: Option<SendId>,
     requested: Option<&str>,
     listing: impl Future<Output = Option<ModelList>>,
 ) -> (TaskStatus, String) {
+    let interrupted = || "Child task ended with status interrupted.".to_owned();
+    let Some(items) = part(thread, message) else { return (TaskStatus::Interrupted, interrupted()) };
     let replied = |items: &[Item]| {
         let reply = |item: &&Item| item.kind == ItemKind::AssistantText && !item.text.trim().is_empty();
         items.iter().rev().find(reply).map(|item| item.text.clone())
     };
     let opens = |item: &Item| matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake);
-    let last_turn = &thread.items[thread.items.iter().rposition(opens).unwrap_or(0)..];
-    let (status, text) = match thread.items.last() {
+    let last_turn = &items[items.iter().rposition(opens).unwrap_or(0)..];
+    let (status, text) = match items.last() {
         Some(failure) if failure.kind == ItemKind::Failure => {
             let why = match child::holds_stderr(&failure.text) {
                 true => "The child's provider program stopped before the turn finished.",
@@ -330,15 +347,14 @@ async fn result(
             };
             (TaskStatus::Failed, text)
         }
-        // Its agent never began where the setup it waited for comes last, which only stopping it leaves so; one that
-        // failed fails the turn after it.
-        Some(last) if matches!(last.kind, ItemKind::Interruption | ItemKind::Setup) => (
-            TaskStatus::Interrupted,
-            replied(&thread.items).unwrap_or_else(|| "Child task ended with status interrupted.".to_owned()),
-        ),
+        // Of a task that names no message: its agent never began where the setup it waited for comes last, which only
+        // stopping it leaves so; one that failed fails the turn after it.
+        Some(last) if matches!(last.kind, ItemKind::Interruption | ItemKind::Setup) => {
+            (TaskStatus::Interrupted, replied(items).unwrap_or_else(interrupted))
+        }
         _ => (
             TaskStatus::Completed,
-            replied(&thread.items).unwrap_or_else(|| "Child task completed without an assistant result.".to_owned()),
+            replied(items).unwrap_or_else(|| "Child task completed without an assistant result.".to_owned()),
         ),
     };
     let (Some(requested), Some(ran)) = (requested, thread.settings.model.as_deref()) else { return (status, text) };

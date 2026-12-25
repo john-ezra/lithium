@@ -135,6 +135,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let task = Task {
         id: 1,
         child: ThreadId(9),
+        child_message: None,
         machine: None,
         member: None,
         title: text.clone(),
@@ -283,7 +284,12 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         selection: selections.last().cloned(),
         tasks: vec![
             task.clone(),
-            Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
+            Task {
+                child_message: Some(send_id),
+                ended: ended.clone(),
+                delivered: Some(Delivery::Wake(ItemId(6))),
+                ..task.clone()
+            },
             Task { native: Some(text.clone()), progress: Some(text.clone()), ..task.clone() },
             Task {
                 started: Some(1_700_000_000_000),

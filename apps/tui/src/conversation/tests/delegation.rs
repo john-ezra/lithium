@@ -6,6 +6,7 @@ fn a_delegated_task_shows_as_a_card_where_it_started_that_says_how_it_ended_and_
     let task = lithium_protocol::Task {
         id: 1,
         child: lithium_protocol::ThreadId(7),
+        child_message: None,
         machine: None,
         member: None,
         title: "Review the diff".to_owned(),
@@ -57,6 +58,7 @@ fn a_delegation_row_gives_way_to_its_card_only_once_its_result_names_the_task() 
     let task = |id: u32, child: u64, title: &str| lithium_protocol::Task {
         id,
         child: lithium_protocol::ThreadId(child),
+        child_message: None,
         machine: None,
         member: None,
         title: title.to_owned(),

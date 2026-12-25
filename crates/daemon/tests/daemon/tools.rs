@@ -784,13 +784,19 @@ async fn reaching_with(
 ) -> (Claude, Client, Project) {
     let claude = start_daemon(path);
     crate::client::start_daemon_listening(far, there, listen);
+    let (there, project) = paired(path, far).await;
+    (claude, there, project)
+}
+
+/// Pairs the daemon at `path` with the one listening at `far`, which is given a project.
+async fn paired(path: &SocketPath, far: &SocketPath) -> (Client, Project) {
     let (code, address) = code_from(far, "Framework").await;
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
     let mut there = Client::join(&far.0).await;
     let project = there.call(request::AddProject { folder: temp_folder() }).await.expect("no project there");
     let project = Client::project(&far.0, project).await;
-    (claude, there, project)
+    (there, project)
 }
 
 async fn checkout(path: &SocketPath, source: &Path, folder: &Path) -> Value {
@@ -1422,6 +1428,77 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
         assert!(woken.starts_with(&format!("Delegated task {task} (Say hello.) in child thread {}", child.0)));
     }
     assert_eq!(thread.tasks.len(), 3);
+}
+
+/// Answers its first turn, and takes each later message up and says nothing until it is interrupted.
+struct AnswersOnce(bool);
+
+impl Agent for AnswersOnce {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            turn.handing_over()?;
+            if !std::mem::replace(&mut self.0, true) {
+                turn.say(ItemKind::AssistantText, "First answer.");
+                return Ok(());
+            }
+            turn.taken_up();
+            while !matches!(turn.from_user().await, FromUser::Interrupt) {}
+            Ok(())
+        })
+    }
+}
+
+/// A task that gave what its child said before the task began would have the parent take an old answer for the answer
+/// to its follow-up, with nothing to say it is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_task_stopped_before_its_child_answers_does_not_give_what_the_child_said_before_it() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let answering_once = |path: &SocketPath| {
+        agents(path, Duration::from_millis(5)).0.register("once", |_, _| Box::new(AnswersOnce(false)))
+    };
+    crate::client::start_daemon(&path, answering_once(&path));
+    crate::client::start_daemon_listening(&far, answering_once(&far), "127.0.0.1:0".parse().unwrap());
+    let (mut there, project) = paired(&path, &far).await;
+    let mut here = Client::join(&path.0).await;
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let call = async |bridge: &mut Bridged, name: &str, arguments: Value| {
+        let answer = bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+    let ended = |thread: &Thread, task: u32| thread.task(task).and_then(|task| task.ended.clone());
+    let on_another = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "once"});
+    let children = [
+        (1, json!({"agent": "once"}), json!({}), &mut here),
+        (3, on_another, json!({"environmentId": "Mac mini"}), &mut there),
+    ];
+
+    for (first, target, mut child, watching) in children {
+        let begun = call(&mut bridge, "delegate_task", json!({"task": "Say hello.", "target": target})).await;
+        let id = begun["childThreadId"].as_u64().or_else(|| begun["remoteChild"]["threadId"].as_u64());
+        let id = id.expect("the task named no child");
+        child["threadId"] = json!(id);
+        client.follow_until(&mut thread, |thread| ended(thread, first).is_some()).await;
+        let mut again = child.clone();
+        again["message"] = json!("And again.");
+        let sent = call(&mut bridge, "thread_send", again).await;
+        let mut held = watching.open(ThreadId(id)).await;
+        watching.follow_until(&mut held, |child| child.running_turn.is_some()).await;
+        call(&mut bridge, "thread_interrupt", child).await;
+        client.follow_until(&mut thread, |thread| ended(thread, first + 1).is_some()).await;
+
+        let said = |task: u32| match ended(&thread, task).map(|ended| (ended.status, ended.result)) {
+            Some((status, Attachment::Inline { text, .. })) => (status, text),
+            other => panic!("task {task} ended with {other:?}"),
+        };
+        assert_eq!(sent["taskId"], first + 1, "{sent}");
+        assert_eq!(said(first), (TaskStatus::Completed, "First answer.".to_owned()));
+        let (status, result) = said(first + 1);
+        assert_eq!(status, TaskStatus::Interrupted);
+        assert!(!result.contains("First answer."), "task {} gave what task {first} had: {result}", first + 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

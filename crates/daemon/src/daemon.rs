@@ -658,7 +658,8 @@ impl Daemon {
         relay: Option<Relay>,
     ) -> Result<Option<Arc<Thread>>, String> {
         self.machines.standing().require_work()?;
-        let ids = SendId::new().and_then(|start| Ok((start, SendId::new()?)));
+        // Named as the task names the message it begins with, where it names one.
+        let ids = SendId::new().and_then(|start| Ok((start, task.child_message.map_or_else(SendId::new, Ok)?)));
         let (start, message) = ids.map_err(|error| format!("the daemon cannot name the child's start: {error}"))?;
         let asked_by = AskedBy::agent(&parent.selection().unwrap_or_default());
         let (folder, mut origin, made) = self.place(parent.folder(), worktree, parent.project(), asked_by).await?;
