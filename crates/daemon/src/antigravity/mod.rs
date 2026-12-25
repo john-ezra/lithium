@@ -419,7 +419,9 @@ impl Connection {
                 awaited = self.adapter.awaiting(Some(&owed)) => awaited,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(CallFailure::Interrupted),
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
+                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) | FromUser::Notice(_) => {
+                        continue;
+                    }
                 },
             };
             let line = match awaited {
@@ -545,7 +547,9 @@ impl Connection {
                     FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
                     // The turn has asked nothing yet, so no answer or reply comes; were one to, the wait goes on. Nor
                     // has it taken up the message, so no message is sent into it.
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
+                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) | FromUser::Notice(_) => {
+                        continue;
+                    }
                 },
             };
             return Ok(written.ok().map(|()| id));
@@ -856,8 +860,9 @@ impl AntigravityAgent {
                                 prompts.push_back((id, Some(message)));
                             }
                         }
-                        // One this `agy` would not take into the turn waits for a turn of its own.
-                        FromUser::Steer(_) => {}
+                        // One this `agy` would not take into the turn waits for a turn of its own. So does every
+                        // notice: the prompt that would carry it ends the one that runs, and its tools with it.
+                        FromUser::Steer(_) | FromUser::Notice(_) => {}
                     }
                     continue;
                 }

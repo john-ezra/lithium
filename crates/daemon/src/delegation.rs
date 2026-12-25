@@ -14,7 +14,7 @@ use crate::child;
 use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
-use crate::thread::{Changes, Ending, TaskStart, Thread};
+use crate::thread::{Changes, TaskStart, Thread};
 use lithium_protocol::{
     At, Attachment, Item, ItemId, ItemKind, ItemState, ModelList, NewWorktree, RuntimeMode, Selection, Task,
     TaskStatus, Thread as Snapshot, ThreadId, ThreadState,
@@ -236,48 +236,42 @@ impl Progress {
     }
 }
 
-/// Wakes the parent's agent for each question a task's child asks with its provider's question tool, once, as T3
-/// Code does, so that a child that asks is not left waiting for the user to notice. What was told is remembered here,
-/// as [`Progress`] remembers its line, and for the same reason. A permission request stays the user's to answer.
+/// Tells the parent's agent of each question a task's child asks with its provider's question tool, once, as T3
+/// Code does, so that a child that asks is not left waiting for the user to notice, and takes back what it told once
+/// the question closes. What was told is remembered here, as [`Progress`] remembers its line, and for the same
+/// reason. A permission request stays the user's to answer.
 #[derive(Default)]
 struct Questions {
     /// The newest question the parent was given. An item is numbered after every item that started before it, so
     /// each question numbered after this one is new.
     told: Option<ItemId>,
-    /// The parent's turn that ran when a question was to be told. The question waits for it to be over, and is told
-    /// then only if it is still open.
-    turn: Option<Ending>,
+    /// Each question told that was open when last looked at, with the parent's message that told it.
+    open: Vec<(ItemId, ItemId)>,
 }
 
 impl Questions {
     fn tell(&mut self, parent: &Thread, task: u32, child: &Snapshot) {
-        let Some(turn) = child.running_turn.filter(|_| self.turn.is_none()) else { return };
-        let new = |item: &&Item| {
-            let open = item.kind == ItemKind::Question && item.state == ItemState::Open;
-            open && self.told.is_none_or(|told| told.0 < item.id.0)
-        };
-        // A question is open only while its turn runs, so only that turn's items are looked at.
-        let asked = child.items.iter().rev().take_while(|item| item.id != turn).filter(new).map(|item| item.id);
-        let mut asked: Vec<ItemId> = asked.collect();
-        asked.reverse();
-        for question in asked {
-            self.turn = parent.tasks().asks(task, question);
-            if self.turn.is_some() {
-                return;
-            }
+        let asked = asked(child);
+        for (_, wake) in self.open.extract_if(.., |(question, _)| !asked.contains(question)) {
+            parent.tasks().asks_no_more(wake);
+        }
+        let told = self.told;
+        for question in asked.into_iter().filter(|question| told.is_none_or(|told| told.0 < question.0)) {
+            self.open.extend(parent.tasks().asks(task, question).map(|wake| (question, wake)));
             self.told = Some(question);
         }
     }
+}
 
-    /// Returns once the parent's turn that kept a question from being told is over, for [`Self::tell`] to be called
-    /// again. Never returns while no question waits for one.
-    async fn turn_ended(&mut self) {
-        match &mut self.turn {
-            Some(turn) => turn.ended().await,
-            None => std::future::pending().await,
-        }
-        self.turn = None;
-    }
+/// The questions the child waits on, oldest first. A question is open only while its turn runs, so only that turn's
+/// items are looked at.
+fn asked(child: &Snapshot) -> Vec<ItemId> {
+    let Some(turn) = child.running_turn else { return Vec::new() };
+    let open = |item: &&Item| item.kind == ItemKind::Question && item.state == ItemState::Open;
+    let asked = child.items.iter().rev().take_while(|item| item.id != turn).filter(open).map(|item| item.id);
+    let mut asked: Vec<ItemId> = asked.collect();
+    asked.reverse();
+    asked
 }
 
 async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
@@ -291,13 +285,10 @@ async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32
             }
             progress.show(&parent, task, &snapshot);
             questions.tell(&parent, task, &snapshot);
-            tokio::select! {
-                event = events.recv() => match event {
-                    Ok(event) => snapshot.apply(&event),
-                    Err(RecvError::Lagged(_)) => continue 'followed,
-                    Err(RecvError::Closed) => break 'followed None,
-                },
-                () = questions.turn_ended() => {}
+            match events.recv().await {
+                Ok(event) => snapshot.apply(&event),
+                Err(RecvError::Lagged(_)) => continue 'followed,
+                Err(RecvError::Closed) => break 'followed None,
             }
         }
     };

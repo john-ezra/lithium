@@ -155,7 +155,7 @@ impl PullRequests<'_> {
         let Some((text, summary)) = watch::wake(news) else { return };
         let queued = {
             let state = &mut *state;
-            state.turn.queue_wake(&mut state.log, text, WakeOf::News(summary))
+            state.turn.queue_wake(&mut state.log, text, WakeOf::News(summary)).is_some()
         };
         drop(state);
         if queued {

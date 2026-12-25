@@ -2,7 +2,7 @@
 //! is told of their end.
 
 use super::log::{Log, Shown};
-use super::turn::{Ending, WakeOf};
+use super::turn::WakeOf;
 use super::{Record, Thread};
 use crate::delegation;
 use lithium_protocol::{Attachment, ItemId, MemberId, Selection, Task, TaskStatus, ThreadEvent, ThreadId};
@@ -113,7 +113,7 @@ impl Tasks<'_> {
     /// A subagent the provider ran is delivered as it ends, since the agent heard of its end from its provider, unless
     /// the provider left its end `unread`. Whether the agent is to be told of any.
     fn ended(&self, ended: Vec<(u32, TaskStatus, Attachment)>, unread: bool) -> bool {
-        let mut state = self.0.record.peek();
+        let state = &mut *self.0.record.peek();
         let mut told = false;
         for (task, status, result) in ended {
             let Some(native) = state.log.thread().task(task).filter(|task| task.ended.is_none()).map(Task::is_native)
@@ -121,6 +121,7 @@ impl Tasks<'_> {
                 continue;
             };
             state.log.publish(ThreadEvent::TaskEnded { task, status, result, at: Some(crate::projects::now()) });
+            state.turn.lapse_questions(&mut state.log, task);
             match native && !unread {
                 true => drop(state.log.publish(ThreadEvent::TaskDelivered { task })),
                 false => told = true,
@@ -129,24 +130,29 @@ impl Tasks<'_> {
         told
     }
 
-    /// Wakes the agent to answer `question`, which the child of `task` asks, unless a turn runs: that turn is returned
-    /// instead, and nobody is woken, since the agent is told once the turn is over only if the question is still open
-    /// then. A task that has ended, that the agent is not to be told of, or that its provider runs wakes nobody.
-    pub(crate) fn asks(&self, task: u32, question: ItemId) -> Option<Ending> {
-        let queued = {
+    /// Tells the agent of `question`, which the child of `task` asks, in a message that waits for a turn of its own
+    /// and is offered to the turn that runs, as T3 Code queues its notice and steers it where the provider reads one
+    /// without ending its tools. Returns that message, for [`Self::asks_no_more`]. A task that has ended, that the
+    /// agent is not to be told of, or that its provider runs tells nothing.
+    pub(crate) fn asks(&self, task: u32, question: ItemId) -> Option<ItemId> {
+        let wake = {
             let state = &mut *self.0.record.peek();
             let wakes = |task: &&Task| task.ended.is_none() && task.delivered.is_none() && !task.is_native();
             let task = state.log.thread().task(task).filter(wakes)?;
-            if let Some(turn) = state.turn.ending() {
-                return Some(turn);
-            }
             let (text, task) = (delegation::question_text(task, question), task.id);
-            state.turn.queue_wake(&mut state.log, text, WakeOf::Question(task))
+            let wake = state.turn.queue_wake(&mut state.log, text, WakeOf::Question(task))?;
+            state.turn.offer(&state.log, wake);
+            wake
         };
-        if queued {
-            self.0.wake_answering();
-        }
-        None
+        self.0.wake_answering();
+        Some(wake)
+    }
+
+    /// The question `wake` tells of has closed while its task goes on, so the agent is to spend no turn on it, as T3
+    /// Code cancels a queued notice once its question is answered. A task that ends takes its own with it.
+    pub(crate) fn asks_no_more(&self, wake: ItemId) {
+        let state = &mut *self.0.record.peek();
+        state.turn.lapse(&mut state.log, wake);
     }
 
     pub(crate) fn select(&self, task: u32, selection: Selection) {
@@ -176,9 +182,10 @@ impl Tasks<'_> {
     }
 
     pub(crate) fn dispose(&self, task: u32) {
-        let mut state = self.0.record.peek();
+        let state = &mut *self.0.record.peek();
         if state.log.thread().task(task).is_some_and(|task| task.delivered.is_none()) {
             state.log.publish(ThreadEvent::TaskDelivered { task });
+            state.turn.lapse_questions(&mut state.log, task);
         }
     }
 }

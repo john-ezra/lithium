@@ -76,7 +76,7 @@ impl Agent for Asking {
             let answer = loop {
                 match turn.from_user().await {
                     FromUser::Answer { request: answered, answer } if answered == request.id() => break answer,
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => {}
+                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) | FromUser::Notice(_) => {}
                     FromUser::Interrupt => return Ok(()),
                 }
             };
@@ -1125,7 +1125,7 @@ impl Agent for Waking {
                         turn.complete(reply);
                         return Ok(());
                     }
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => {}
+                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) | FromUser::Notice(_) => {}
                     FromUser::Interrupt => return Ok(()),
                 }
             }
