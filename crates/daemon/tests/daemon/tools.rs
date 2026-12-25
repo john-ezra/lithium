@@ -27,6 +27,7 @@ use tokio::sync::Notify;
 const BRIDGE: &str = env!("CARGO_BIN_EXE_lithiumd");
 
 const HOLD: &str = "Hold the turn.";
+const TAKE_IN: &str = "Take in what is sent.";
 const EXIT: &str = "Exit after the turn.";
 const STOP: &str = "Stop in the middle of the turn.";
 const BUILD: &str = "Wait for the build.";
@@ -59,6 +60,13 @@ while read -r message; do
     uuid=${uuid%%\"*}
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default","user_message_uuids":["%s"]}\n' "$uuid"
     case "$message" in *"Hold the turn."*) read -r _ || exit 0 ;; esac
+    case "$message" in *"Take in what is sent."*)
+        while read -r sent; do
+            case "$sent" in *'"priority":"next"'*) ;; *) break ;; esac
+            sent=${sent#*\"uuid\":\"}
+            printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"s","model":"stand-in-model","permissionMode":"default","user_message_uuids":["%s"]}\n' "${sent%%\"*}"
+        done ;;
+    esac
     case "$message" in *"Wait for the build."*)
         printf '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"build","task_type":"local_bash","description":"Build"},{"task_id":"serve","task_type":"local_bash","description":"Serve"}],"session_id":"s"}\n'
         until_made "$OPTIONS.marked"
@@ -575,6 +583,20 @@ impl Agent for Asks {
     }
 }
 
+/// Reads the question `told` names and answers it, as the agent it was told to would. Returns what was read.
+async fn answer_as_told(bridge: &mut Bridged, child: ThreadId, told: &str) -> Value {
+    let request = told.split("requestId ").nth(1).map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap());
+    let request: u64 = request.and_then(|id| id.parse().ok()).unwrap_or_else(|| panic!("no request id in: {told}"));
+    let mut call = async |action: &str, answers: Value| {
+        let arguments = json!({"action": action, "threadId": child.0, "requestId": request, "answers": answers});
+        bridge.ask("tools/call", json!({"name": "pending_request", "arguments": arguments})).await["result"].clone()
+    };
+    let read = call("read", json!({})).await;
+    let answered = call("respond", json!({"0": "Luxon"})).await;
+    assert_eq!(answered["isError"], false, "{answered}");
+    read
+}
+
 /// Without the wake the child would go on asking, its task open, with nothing in its parent to say so. The task is
 /// titled so that the stand-in holds the turn the wake opens, as an agent's turn lasts while it answers.
 #[tokio::test(flavor = "multi_thread")]
@@ -594,15 +616,7 @@ async fn a_question_a_delegated_child_asks_wakes_its_idle_parent_whose_answer_le
     let woken = |thread: &Thread| thread.running_turn.filter(|turn| thread.asked_by(*turn).is_some());
     client.follow_until(&mut thread, |thread| woken(thread).is_some()).await;
     let wake = thread.items.iter().find(|item| Some(item.id) == woken(&thread)).unwrap().text.clone();
-    let request = wake.split("requestId ").nth(1).map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap());
-    let request: u64 = request.and_then(|id| id.parse().ok()).unwrap_or_else(|| panic!("no request id in: {wake}"));
-    let mut call = async |action: &str, answers: Value| {
-        let arguments = json!({"action": action, "threadId": child.0, "requestId": request, "answers": answers});
-        bridge.ask("tools/call", json!({"name": "pending_request", "arguments": arguments})).await["result"].clone()
-    };
-    let read = call("read", json!({})).await;
-    let answered = call("respond", json!({"0": "Luxon"})).await;
-    assert_eq!(answered["isError"], false, "{answered}");
+    let read = answer_as_told(&mut bridge, child, &wake).await;
     client.follow_until(&mut thread, |thread| thread.task(1).is_some_and(|task| task.ended.is_some())).await;
     // The question's wake left the task's end to be told by a wake of its own, once the turn that answered is over.
     let delivered = thread.task(1).unwrap().delivered;
@@ -619,6 +633,39 @@ async fn a_question_a_delegated_child_asks_wakes_its_idle_parent_whose_answer_le
     let text = format!("{:?}", [Reply::Chose(vec![1])]);
     let chose = Attachment::Inline { media_type: "text/markdown".to_owned(), text };
     assert_eq!((ended.status, ended.result), (TaskStatus::Completed, chose));
+}
+
+/// Told only once its turn is over, a parent at work leaves its child stopped for the rest of that turn, with nothing
+/// to show for it but time lost. The stand-in takes in what is sent into its turn, as Claude Code does between tool
+/// calls, and the answer is given with the parent's own tools while that turn still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_a_delegated_child_asks_joins_the_turn_its_parent_runs_which_answers_it_there() {
+    let (path, ask) = (SocketPath::new(), Arc::new(Notify::new()));
+    let told_to = ask.clone();
+    let agents = agents(&path, Duration::from_millis(5)).0;
+    crate::client::start_daemon(&path, agents.register("asks", move |_, _| Box::new(Asks(told_to.clone()))));
+    let (mut client, mut thread) = sent(&path.0, TAKE_IN).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let (_, child) = started(&bridge.delegate(json!({"task": "Pick a library.", "target": {"agent": "asks"}})).await);
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
+    let turn = thread.running_turn;
+
+    ask.notify_one();
+    let told = |thread: &Thread| thread.items.iter().find(|item| thread.asked_by(item.id).is_some()).cloned();
+    client.follow_until(&mut thread, |thread| told(thread).is_some()).await;
+    let joined = (thread.running_turn, thread.turns.len(), thread.waiting.len());
+    answer_as_told(&mut bridge, child, &told(&thread).unwrap().text).await;
+    client.follow_until(&mut thread, |thread| thread.task(1).is_some_and(|task| task.ended.is_some())).await;
+    let answered_in = thread.running_turn;
+    interrupt(&mut client, &mut thread).await;
+    let end_told = |thread: &Thread| matches!(thread.task(1).unwrap().delivered, Some(Delivery::Wake(by)) if thread.asked_by(by).is_none());
+    client.follow_until(&mut thread, end_told).await;
+
+    assert_eq!(joined, (turn, 1, 0), "the question was not told in the turn that ran");
+    assert_eq!(answered_in, turn, "the turn that was told did not last to answer");
+    assert_eq!(thread.question_wakes.len(), 1, "{:?}", thread.question_wakes);
+    assert_eq!(thread.task(1).unwrap().ended.as_ref().map(|ended| ended.status), Some(TaskStatus::Completed));
 }
 
 /// Of the two commands the stand-in leaves running, the child waits for the one that ends; the other is as a server

@@ -1462,7 +1462,8 @@ impl Following<'_> {
                     self.server.adapter.send(&protocol::answer(&id, &result));
                 }
             }
-            FromUser::Steer(message) => {
+            // Codex takes either in without ending what the turn runs, so a notice goes as a steer.
+            FromUser::Steer(message) | FromUser::Notice(message) => {
                 let turn = self.translator.as_ref()?.turn().to_owned();
                 if !self.interrupted
                     && self.ended.is_none()

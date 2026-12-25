@@ -391,6 +391,10 @@ pub enum FromUser {
     /// An agent that can give the message to its program as part of the running turn takes it with [`Turn::steer`]; one
     /// that cannot passes over this, and the message waits for a turn of its own.
     Steer(ItemId),
+    /// As [`Self::Steer`], of a message of the daemon's own, for which no work is worth cutting short: an agent takes
+    /// it only where its program reads it between tool calls and leaves what runs alone, as T3 Code steers a notice
+    /// into those providers only. One whose program would end what it runs to read it passes over this.
+    Notice(ItemId),
 }
 
 pub(crate) enum TurnOpener {
@@ -519,7 +523,7 @@ impl Turn {
 
     /// Returns the message as it stands, edits and all, once the thread's file records that the agent has it; only then
     /// may the agent give it to its program, and never again in this turn. `None`: the user removed it or interrupted
-    /// the turn, or the file cannot be written.
+    /// the turn, the daemon took back one of its own, or the file cannot be written.
     ///
     /// Until the agent says with [`Self::steered`] that its program took the message in, it waits. A turn that ends
     /// before that leaves it to a turn of its own, so a program that could still take it in then must be let go.

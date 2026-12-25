@@ -14,7 +14,7 @@ use lithium_protocol::{
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 /// What the daemon knows of the agent's turns: the one it runs, the message handed to the agent, those withdrawn, and
 /// where the provider's conversation stood as each ended.
@@ -40,18 +40,8 @@ struct LiveTurn {
     interrupt: Option<oneshot::Sender<()>>,
     /// Until the agent takes it up, when the turn opens in the conversation.
     pending: Option<ItemId>,
-    /// Nothing is sent: it is dropped with the turn, which is how an [`Ending`] hears that the turn is over.
-    ending: watch::Sender<()>,
-}
-
-/// A turn that runs, for one who waits for it to be over.
-pub(crate) struct Ending(watch::Receiver<()>);
-
-impl Ending {
-    /// Returns once the turn is over, however it ended.
-    pub(crate) async fn ended(&mut self) {
-        let _ = self.0.changed().await;
-    }
+    /// The daemon's own messages that [`TurnState::lapse`] found in the hands of the agent's program.
+    lapsed: Vec<ItemId>,
 }
 
 /// What one of the daemon's own messages tells the agent of.
@@ -77,9 +67,10 @@ impl TurnState {
         self.live.is_some()
     }
 
-    /// The turn that runs, as [`Self::running`] says, for one who waits for it to be over.
-    pub(super) fn ending(&self) -> Option<Ending> {
-        self.live.as_ref().map(|turn| Ending(turn.ending.subscribe()))
+    /// The turn that runs, once the agent has taken up its message and until an interrupt comes: only then does its
+    /// program take a message in.
+    fn taking(&self) -> Option<&LiveTurn> {
+        self.live.as_ref().filter(|turn| turn.pending.is_none() && turn.interrupt.is_some())
     }
 
     pub(super) fn mark_of(&self, turn: ItemId) -> Option<&String> {
@@ -119,8 +110,8 @@ impl TurnState {
             }
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
-        let (private, ending) = (Default::default(), watch::channel(()).0);
-        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, private, ending });
+        let (private, lapsed) = (Default::default(), Vec::new());
+        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, private, lapsed });
         Some((item, from_user, interrupted, chosen))
     }
 
@@ -163,7 +154,12 @@ impl TurnState {
     }
 
     fn end(&mut self, log: &mut Log) {
-        self.live = None;
+        // One the program never took in would be left to a turn of its own.
+        for wake in self.live.take().map(|turn| turn.lapsed).unwrap_or_default() {
+            if log.thread().waiting.iter().any(|waiting| waiting.id == wake) {
+                log.publish(ThreadEvent::WaitingRemoved { item: wake });
+            }
+        }
         log.publish(ThreadEvent::TurnCompleted { at: None });
         self.wake(log);
     }
@@ -209,12 +205,12 @@ impl TurnState {
             return false;
         }
         let (text, tasks) = (delegation::wake_text(&ended), ended.iter().map(|task| task.id).collect());
-        self.queue_wake(log, text, WakeOf::Ended(tasks))
+        self.queue_wake(log, text, WakeOf::Ended(tasks)).is_some()
     }
 
     /// The daemon's own message, `text`, waits for a turn of its own, ahead of any message held unless it arrives
-    /// held itself. False where the store has closed.
-    pub(super) fn queue_wake(&self, log: &mut Log, text: String, of: WakeOf) -> bool {
+    /// held itself. `None` where the store has closed.
+    pub(super) fn queue_wake(&self, log: &mut Log, text: String, of: WakeOf) -> Option<ItemId> {
         let (item, held) = (log.next_id(), self.arrives_held(log));
         let (tasks, news, question) = match of {
             WakeOf::Ended(tasks) => (tasks, None, None),
@@ -226,7 +222,40 @@ impl TurnState {
             ahead_of_held(log, item);
         }
         unsettle(log);
-        woken
+        woken.then_some(item)
+    }
+
+    /// Offers the agent `wake`, one of the daemon's own messages that waits, to take into the turn that runs, as
+    /// [`FromUser::Notice`] says. Changes nothing now, and offers nothing held, which no agent is given.
+    pub(super) fn offer(&self, log: &Log, wake: ItemId) {
+        if let Some(running) = self.taking()
+            && self.waits(log, wake).is_some_and(|waiting| !waiting.held)
+        {
+            let _ = running.to_agent.send(FromUser::Notice(wake));
+        }
+    }
+
+    /// What `wake`, one of the daemon's own messages, tells of is over, so the agent is to spend no turn on it. One
+    /// that waits leaves no trace. One the agent's program holds unread cannot be taken back from it: it joins the
+    /// conversation if the program takes it in, and leaves as the turn ends otherwise. One the agent was handed to
+    /// open a turn stays, being the agent's already.
+    pub(super) fn lapse(&mut self, log: &mut Log, wake: ItemId) {
+        if self.waits(log, wake).is_some() {
+            log.publish(ThreadEvent::WaitingRemoved { item: wake });
+        } else if log.thread().waiting.iter().any(|waiting| waiting.id == wake && waiting.steering)
+            && let Some(running) = &mut self.live
+        {
+            running.lapsed.push(wake);
+        }
+    }
+
+    /// As [`Self::lapse`], of every message that tells of a question the child of `task` asks, which closes with the
+    /// task.
+    pub(super) fn lapse_questions(&mut self, log: &mut Log, task: u32) {
+        let asked = log.thread().question_wakes.iter().filter(|wake| wake.task == task).map(|wake| wake.item);
+        for wake in asked.collect::<Vec<_>>() {
+            self.lapse(log, wake);
+        }
     }
 
     pub(super) fn arrives_held(&self, log: &Log) -> bool {
@@ -325,21 +354,26 @@ impl TurnState {
         }
     }
 
-    /// Not the agent's already: neither handed to the agent, before a turn that answers it takes it up, nor withdrawn.
-    fn users_waiting<'a>(&self, log: &'a Log, message: ItemId) -> Option<&'a WaitingMessage> {
+    /// Waits, and is not the agent's already: neither its program's, sent into a turn, nor handed to the agent before
+    /// a turn that answers it takes it up, nor withdrawn.
+    fn waits<'a>(&self, log: &'a Log, message: ItemId) -> Option<&'a WaitingMessage> {
         let given = self.pending() == Some(message) || self.handed == Some(message);
-        let waits = log.thread().users_waiting(message) && !given && !self.withdrew(message);
-        waits.then(|| log.thread().waiting.iter().find(|waiting| waiting.id == message)).flatten()
+        let waiting = log.thread().waiting.iter().find(|waiting| waiting.id == message)?;
+        (!waiting.steering && !given && !self.withdrew(message)).then_some(waiting)
+    }
+
+    /// As [`Self::waits`], of the user's alone, which are theirs to change, remove, or send into a turn.
+    fn users_waiting<'a>(&self, log: &'a Log, message: ItemId) -> Option<&'a WaitingMessage> {
+        self.waits(log, message).filter(|_| !log.thread().is_wake(message))
     }
 
     /// Whether the agent was handed the message.
     pub(super) fn send_now(&self, log: &Log, message: ItemId, turn: ItemId) -> bool {
-        let Some(running) = &self.live else { return false };
-        let taken_up = running.pending.is_none() && log.thread().running_turn == Some(turn);
+        let Some(running) = self.taking().filter(|_| log.thread().running_turn == Some(turn)) else { return false };
         let Some(waiting) = self.users_waiting(log, message) else { return false };
         // One for another agent needs a turn of its own, as T3 Code has it wait for the one that runs.
         let here = waiting.agent.as_ref().is_none_or(|agent| *agent == log.thread().agent);
-        let steers = taken_up && here && running.interrupt.is_some() && !super::is_command(&waiting.text);
+        let steers = here && !super::is_command(&waiting.text);
         steers && running.to_agent.send(FromUser::Steer(message)).is_ok()
     }
 
@@ -363,13 +397,11 @@ impl TurnState {
         true
     }
 
-    /// Once the file has the change whole, the message is the agent's until the turn ends.
+    /// Once the file has the change whole, the message is the agent's until the turn ends. The thread offers the
+    /// agent only what may be sent into a turn, so any message that still waits is given.
     fn steer(&self, log: &mut Log, message: ItemId) -> Option<WaitingMessage> {
-        let running = self.live.as_ref()?;
-        if running.pending.is_some() || running.interrupt.is_none() {
-            return None;
-        }
-        let waiting = self.users_waiting(log, message)?.clone();
+        self.taking()?;
+        let waiting = self.waits(log, message)?.clone();
         log.publish_whole(ThreadEvent::Steering { message }).ok()?;
         Some(waiting)
     }
