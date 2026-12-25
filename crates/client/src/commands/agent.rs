@@ -4,7 +4,9 @@ use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::Machine;
 use crate::response::agent::AgentResponse;
 use crate::response::{self, Response};
-use lithium_protocol::{AccountChange, Failure, ModelList, RuntimeMode, Writer, request};
+use lithium_protocol::{
+    AccountChange, Bytes, Ended, Failure, ModelList, RuntimeMode, SendId, Streamed, Writer, request,
+};
 
 impl Daemons {
     pub fn toggle_favorite(&self, machine: Machine, agent: &str, id: &str) {
@@ -29,6 +31,29 @@ impl Daemons {
         self.call(machine, request::ProviderSignIn { agent }, |_, _, reply| {
             Some(response::read(reply, |status| Response::Agent(AgentResponse::SignIn(status))))
         })
+    }
+
+    pub fn provider_login_status(&self, machine: Machine, agent: String) -> Result<Ticket, NotSent> {
+        self.call(machine, request::ProviderLoginStatus { agent }, |_, _, reply| {
+            Some(response::read(reply, |status| Response::Agent(AgentResponse::LoginStatus(status))))
+        })
+    }
+
+    /// Only this ticket sees the login. Stop reading it to end the provider's private terminal.
+    pub fn provider_login(&self, machine: Machine, agent: String) -> Result<Ticket, NotSent> {
+        self.subscribe(machine, request::ProviderLogin { agent }, |_, _, read| {
+            let response = match read {
+                Streamed::Item(screen) => AgentResponse::LoginScreen(screen),
+                Streamed::End(Ended::Completed(status)) => AgentResponse::LoginComplete(status),
+                Streamed::End(Ended::Failed(failure)) => return Some(Response::Refused(failure.message)),
+                Streamed::End(Ended::Left | Ended::Deleted) => return None,
+            };
+            Some(Response::Agent(response))
+        })
+    }
+
+    pub fn provider_login_input(&self, machine: Machine, session: SendId, bytes: Vec<u8>) -> Result<(), NotSent> {
+        self.tell(machine, request::ProviderLoginInput { session, bytes: Bytes(bytes) })
     }
 
     /// Recheck this machine's providers. The workspace carries each new model list and limit reading.

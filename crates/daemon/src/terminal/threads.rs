@@ -34,6 +34,13 @@ impl ThreadTerminals {
         Self { terminals, histories, kept: Mutex::default() }
     }
 
+    pub(crate) fn private(
+        &self,
+        command: tokio::process::Command,
+    ) -> std::io::Result<(super::PrivateInput, super::PrivateTerminal)> {
+        super::PrivateTerminal::start(&self.terminals, command)
+    }
+
     /// One started where none of the number is kept takes up the history of the last, as after the daemon restarts;
     /// one started in place of one that ended starts with none. `None` once the thread is deleted.
     pub(crate) fn open(

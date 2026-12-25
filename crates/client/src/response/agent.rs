@@ -5,6 +5,9 @@ pub enum AgentResponse {
     /// The daemon's file of accounts holds the change, which the offers tell.
     AccountChanged,
     SignIn(lithium_protocol::SignIn),
+    LoginStatus(lithium_protocol::LoginStatus),
+    LoginScreen(lithium_protocol::LoginScreen),
+    LoginComplete(lithium_protocol::LoginStatus),
     DefaultModeSet,
     WriterSet,
     ProvidersRefreshed {

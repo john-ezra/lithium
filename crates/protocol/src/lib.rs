@@ -35,6 +35,7 @@ mod input;
 mod linear;
 mod local;
 mod log;
+mod login;
 pub mod machines;
 pub mod matching;
 mod model_id;
@@ -70,6 +71,7 @@ pub use local::{
     refuse_unread_settings, started_as, temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
+pub use login::{LoginScreen, LoginStatus};
 use places::{HOME, private_home};
 pub use places::{
     canonical, check_program, home, make_private, os_string, private_file, private_folder, program_in, program_named,
@@ -119,6 +121,8 @@ pub const PROVIDER_PROFILES: &str = "provider_profiles";
 
 pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 
+pub const PROVIDER_LOGIN: &str = "provider_login";
+
 pub const ADD_CHECKOUT: &str = "add_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
@@ -138,6 +142,7 @@ impl Hello {
             capabilities: vec![
                 PROVIDER_PROFILES.into(),
                 PROVIDER_SIGN_IN.into(),
+                PROVIDER_LOGIN.into(),
                 ADD_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
             ],
@@ -281,6 +286,8 @@ requests! {
         Worktree => Option<RemovableWorktree>,
         Look => (),
         ProviderSignIn => SignIn,
+        ProviderLoginStatus => LoginStatus,
+        ProviderLoginInput => (),
         Models => ModelList,
         Commands => CommandList,
         Files => FileMatches,
@@ -311,6 +318,7 @@ requests! {
         Handoff => (ThreadUpdate, ()),
         Fork => (ThreadUpdate, ()),
         SideChat => (ThreadUpdate, ()),
+        ProviderLogin => (LoginScreen, LoginStatus),
         OpenTerminal => (TerminalEvent, ()),
         FollowTerminal => (TerminalEvent, ()),
         GitStatus => (GitStatus, ()),

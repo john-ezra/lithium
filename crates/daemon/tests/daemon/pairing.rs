@@ -976,3 +976,111 @@ async fn sharing_a_private_file_reaches_only_selected_checkouts_and_preserves_a_
     assert!(std::fs::read(left.join("conflict.private")).unwrap() == b"desk copy");
     assert!(std::fs::read(right.join("conflict.private")).unwrap() == b"laptop copy");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_remote_sign_in_changes_only_the_selected_account() {
+    use lithium_protocol::{AccountChange, Bytes, Ended, SignIn, Streamed};
+
+    let (target, caller) = (SocketPath::new(), SocketPath::new());
+    target.without_providers();
+    lithium_testing::program(
+        &target.folder().join("providers"),
+        "claude",
+        r#"#!/bin/sh
+case "$CLAUDE_CONFIG_DIR" in
+    "$HOME"/*) account=$CLAUDE_CONFIG_DIR ;;
+    *) account=$HOME ;;
+esac
+case "$*" in
+    "auth login")
+        echo 'Continue in your browser'
+        read -r answer && [ "$answer" = ok ] || exit 1
+        : > "$account/connected" ;;
+    "auth status")
+        if [ -f "$account/connected" ]; then
+            echo '{"loggedIn":true,"email":"user@example.test"}'
+        else
+            echo '{"loggedIn":false}'
+            exit 1
+        fi ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let (_target, _caller) = paired(&target, &caller);
+    let mut client = Client::join_on(&caller.0, "Mac mini").await;
+    for change in [
+        AccountChange::SetProviderEnabled { provider: "claude".into(), enabled: true },
+        AccountChange::AddProfile { provider: "claude".into(), name: "Work".into() },
+    ] {
+        client.call(request::ChangeAccount { change }).await.unwrap();
+    }
+    let work = client.workspace().await.accounts.into_iter().find(|account| account.isolated).unwrap();
+    let stream = client.subscribe(request::ProviderLogin { agent: work.id }).await.unwrap();
+    let Streamed::Item(screen) = client.streamed::<request::ProviderLogin>(stream).await else {
+        panic!("the sign-in did not open");
+    };
+    client.call(request::ProviderLoginInput { session: screen.session, bytes: Bytes(b"ok\r".to_vec()) }).await.unwrap();
+    let signed_in = loop {
+        if let Streamed::End(end) = client.streamed::<request::ProviderLogin>(stream).await {
+            let Ended::Completed(status) = end else { panic!("the sign-in did not complete") };
+            break status.sign_in;
+        }
+    };
+    let default = client.call(request::ProviderLoginStatus { agent: "claude".into() }).await.unwrap();
+    assert_eq!((signed_in, default.sign_in), (SignIn::SignedIn, SignIn::SignedOut));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_message_in_a_running_thread_uses_the_new_login() {
+    use lithium_protocol::{AccountChange, Ended, Streamed};
+
+    let (target, caller) = (SocketPath::new(), SocketPath::new());
+    target.without_providers();
+    lithium_testing::program(
+        &target.folder().join("providers"),
+        "claude",
+        r#"#!/bin/sh
+case "$*" in
+    "auth login") : > "$HOME/signed-in"; exit 0 ;;
+    "auth status") echo '{"loggedIn":true}'; exit 0 ;;
+esac
+login=old
+if [ -f "$HOME/signed-in" ]; then login=new; fi
+while read -r line; do
+    case "$line" in
+        *'"type":"control_request"'*)
+            id=${line##*'"request_id":"'}
+            printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{"errors":{}}}}\n' "${id%%'"'*}" ;;
+        *'"type":"user"'*)
+            uuid=${line##*'"uuid":"'}
+            uuid=${uuid%%'"'*}
+            printf '{"type":"system","subtype":"init","session_id":"session","user_message_uuids":["%s"]}\n' "$uuid"
+            printf '{"type":"assistant","message":{"id":"%s","content":[{"type":"text","text":"%s"}]}}\n' "$uuid" "$login"
+            printf '{"type":"result","subtype":"success","is_error":false,"user_message_uuids":["%s"]}\n' "$uuid" ;;
+    esac
+done
+"#,
+    );
+    let (_target, _caller) = paired(&target, &caller);
+    let mut client = Client::join_on(&caller.0, "Mac mini").await;
+    let change = AccountChange::SetProviderEnabled { provider: "claude".into(), enabled: true };
+    client.call(request::ChangeAccount { change }).await.unwrap();
+    let mut thread = client.start("claude", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+
+    let stream = client.subscribe(request::ProviderLogin { agent: "claude".into() }).await.unwrap();
+    loop {
+        if let Streamed::End(end) = client.streamed::<request::ProviderLogin>(stream).await {
+            assert!(matches!(end, Ended::Completed(_)));
+            break;
+        }
+    }
+    client.exchange(&mut thread, "Second").await;
+
+    let replies: Vec<_> =
+        thread.items.iter().filter(|i| i.kind == ItemKind::AssistantText).map(|i| i.text.as_str()).collect();
+    assert_eq!(replies, ["old", "new"]);
+}

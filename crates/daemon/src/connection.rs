@@ -4,18 +4,19 @@
 
 mod dispatch;
 mod follows;
+mod login;
 mod streams;
 mod threads;
 
 use crate::daemon::Daemon;
 use crate::delegation::remote;
 use crate::machines::{MachinesReply, carry};
-use crate::terminal::TerminalFollower;
+use crate::terminal::{PrivateInput, TerminalFollower};
 use crate::thread::Thread;
 use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello};
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replies, RequestId, TerminalNumber,
-    ThreadId, decode, encode,
+    ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replies, RequestId, SendId,
+    TerminalNumber, ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -103,6 +104,8 @@ struct Connection<'d, W> {
     streaming: JoinSet<RequestId>,
     /// Each terminal followed, by the stream that follows it.
     terminals: HashMap<(ThreadId, TerminalNumber), (TerminalFollower, RequestId)>,
+    /// A login terminal has only this connection for its lifetime.
+    logins: HashMap<SendId, (PrivateInput, RequestId)>,
     /// Dropping one ends every `git` still reading for it.
     reading: JoinSet<()>,
     /// Held by the diff last asked for; the next one asked drops it, which replies to the earlier as overtaken.
@@ -156,6 +159,7 @@ impl<'d, W> Connection<'d, W> {
             streams: HashMap::new(),
             streaming: JoinSet::new(),
             terminals: HashMap::new(),
+            logins: HashMap::new(),
             reading: JoinSet::new(),
             diffing: None,
             searching: None,

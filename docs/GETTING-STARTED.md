@@ -8,6 +8,8 @@ Run `lithium` in a terminal or open the desktop app. The background server start
 
 On a new machine, choose **Start working on this machine**, **Form a group with another machine**, or **Join an existing group**. Local setup detects installed agent CLIs, enables one to begin, and asks for a project folder. Press `Esc` there to start in a scratch folder without a project, and turn on more providers later in **Settings > Providers**. Before your first message sends, Lithium asks for a default permission mode: **Supervised**, **Auto-accept edits**, **Auto**, or **Full access**.
 
+To sign in to Claude Code or Codex, open **Settings > Accounts** and choose the machine that will run it. Use **Add or edit accounts** for another login. If a conversation needs you to sign in again, press `Leader a s` there. Your draft stays in place.
+
 Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings** and **Usage** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows panes, model, permissions, context size, live limits, loaded skills, and linked PRs or issues. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
 
 ## The leader key and shortcuts
