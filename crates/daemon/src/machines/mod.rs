@@ -1,6 +1,8 @@
-//! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
-//! by it alone, and is set on a member only by asking it.
+//! Codes and Tailscale approvals live only in memory. The roster changes only through [`Machines::rewrite`].
 
+pub use pair_command::command as pair;
+
+mod approval;
 mod catalogue;
 #[cfg(unix)]
 mod configuration;
@@ -12,6 +14,7 @@ mod kind;
 mod library;
 mod link;
 mod noise;
+mod pair_command;
 mod pairing;
 mod preferences;
 mod presence;
@@ -86,6 +89,7 @@ pub(crate) struct Machines {
     lifetime: Duration,
     /// Each is good until its time by the wall clock, which goes on while the machine sleeps.
     codes: Mutex<Vec<Code>>,
+    pending: Mutex<Vec<approval::Pending>>,
     coded: AtomicU64,
     /// Held while the key is made, and while the roster is read and written again.
     writing: Mutex<()>,
@@ -157,6 +161,7 @@ impl Drop for GoingOff<'_> {
 struct Code {
     id: u64,
     psk: [u8; 32],
+    invitation: approval::Invitation,
     name: String,
     expires: SystemTime,
 }
@@ -179,6 +184,7 @@ impl Machines {
             list,
             lifetime: CODE_LIFETIME,
             codes: Mutex::default(),
+            pending: Mutex::default(),
             coded: AtomicU64::default(),
             writing: Mutex::default(),
             listening: Mutex::default(),
@@ -257,7 +263,8 @@ impl Machines {
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Stop { offer } => self.stop(offer).await,
-            MachinesRequest::Allow { name } => self.allow(name),
+            MachinesRequest::Allow { name, kind } => self.allow(name, kind),
+            MachinesRequest::Approve { id, kind } => self.approve(id, kind),
             MachinesRequest::Discover => self.discover().await,
             MachinesRequest::InspectPairing { name, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Inspect).await
@@ -266,9 +273,11 @@ impl Machines {
             MachinesRequest::Pair { name, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Pair).await
             }
-            MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
-                MachinesAnswer::Machines { members, dialed_at, codes }
-            }),
+            MachinesRequest::List => {
+                self.list().map(|MachinesListed { members, dialed_at, codes, pairing_requests, .. }| {
+                    MachinesAnswer::Machines { members, dialed_at, codes, pairing_requests }
+                })
+            }
             MachinesRequest::Forget { name } => self.forget(&name).await,
             MachinesRequest::Link { name } => {
                 return self
@@ -337,28 +346,32 @@ impl Machines {
         exchange::Answer::Startup { result, uses_linger: false, managed: crate::service::running_as_service() }
     }
 
-    fn allow(&self, name: String) -> Result<MachinesAnswer, String> {
+    fn allow(&self, name: String, kind: MachineKind) -> Result<MachinesAnswer, String> {
         named(&name)?;
         if self.roster()?.member(&name).is_some() {
             return Err(TAKEN.to_owned());
         }
-        self.key()?;
+        let invitation = approval::Invitation { group: self.inviting_group(kind)?, kind };
         let code = noise::new_code().map_err(said)?;
         let expires = SystemTime::now() + self.lifetime;
         let id = self.coded.fetch_add(1, Ordering::Relaxed) + 1;
-        lock(&self.codes).push(Code { id, psk: pre_shared_key(&code), name, expires });
+        lock(&self.codes).push(Code { id, psk: pre_shared_key(&code), invitation, name, expires });
         self.changed.send_replace(());
         let listening = self.published();
         Ok(MachinesAnswer::Code { id, code, seconds: self.lifetime.as_secs(), listening })
     }
 
-    fn unused(&self) -> Vec<UnusedCode> {
+    fn unused(&self, group: Option<[u8; 16]>) -> Vec<UnusedCode> {
         let mut codes = lock(&self.codes);
         let now = SystemTime::now();
         codes.retain(|code| code.expires > now);
-        let unused =
-            |code: &Code| UnusedCode { id: code.id, name: code.name.clone(), expires: since_epoch(code.expires) };
-        codes.iter().map(unused).collect()
+        let unused = |code: &Code| UnusedCode {
+            id: code.id,
+            name: code.name.clone(),
+            kind: code.invitation.kind,
+            expires: since_epoch(code.expires),
+        };
+        codes.iter().filter(|code| code.invitation.group == group).map(unused).collect()
     }
 
     /// A pairing that opened with the code and has yet to end is refused too.
@@ -435,7 +448,7 @@ impl Machines {
                     &mut contact.stream,
                     &mut contact.transport,
                     contact.peer,
-                    true,
+                    pairing::Consent::calling(self.standing().kind),
                     purpose == CodeUse::Replace,
                 )
                 .await?;
@@ -474,7 +487,8 @@ impl Machines {
             local_name,
             members,
             dialed_at,
-            codes: self.unused(),
+            codes: self.unused(roster.group_id()),
+            pairing_requests: self.requests(roster.group_id()),
             preferences,
         })
     }
@@ -664,24 +678,22 @@ impl Machines {
         read_handshake(&mut handshake, &third)?;
         let caller = remote(&handshake)?;
         let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
-        let name = if protocol == review::CODE {
-            let Some(name) = lock(&self.codes)
-                .iter()
-                .find(|code| code.psk == psk && code.expires > SystemTime::now())
-                .map(|code| code.name.clone())
-            else {
-                return Ok(());
-            };
-            name
-        } else {
-            let Some(name) = self.consume_code(&psk) else { return Ok(()) };
-            name
+        let Some((name, invitation)) = lock(&self.codes)
+            .iter()
+            .find(|code| code.psk == psk && code.expires > SystemTime::now())
+            .map(|code| (code.name.clone(), code.invitation))
+        else {
+            return Ok(());
         };
         let peer = pairing::Partner { key: caller, naming: MemberName::Found(name), at: None, device: None };
         if protocol == review::CODE {
-            return self.accept_reviewed(pairing::Contact { stream, transport, peer }, Some(psk)).await;
+            return self.accept_reviewed(pairing::Contact { stream, transport, peer }, Some((psk, invitation))).await;
         }
-        self.introduce(&mut stream, &mut transport, peer, false, false).await.map_err(io::Error::other)?;
+        if !self.consume_code(&psk) {
+            return Ok(());
+        }
+        let consent = pairing::Consent::Accepting(Some(invitation));
+        self.introduce(&mut stream, &mut transport, peer, consent, false).await.map_err(io::Error::other)?;
         stream.shutdown().await
     }
 
@@ -702,12 +714,12 @@ impl Machines {
         Ok(None)
     }
 
-    fn consume_code(&self, psk: &[u8; 32]) -> Option<String> {
+    fn consume_code(&self, psk: &[u8; 32]) -> bool {
         let mut codes = lock(&self.codes);
-        let at = codes.iter().position(|code| &code.psk == psk)?;
+        let Some(at) = codes.iter().position(|code| &code.psk == psk) else { return false };
         let code = codes.remove(at);
         self.changed.send_replace(());
-        (code.expires > SystemTime::now()).then_some(code.name)
+        code.expires > SystemTime::now()
     }
 
     async fn reach_code(

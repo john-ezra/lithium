@@ -50,7 +50,8 @@ impl Asking for Asks<'_> {
         let ticket = match asked {
             Asked::Refresh => daemons.refresh_machines(),
             Asked::Devices => daemons.list_tailnet(),
-            Asked::Allow(name) => daemons.make_pairing_code(name),
+            Asked::Allow(name, kind) => daemons.make_pairing_code(name, kind),
+            Asked::Approve(id, kind) => daemons.approve_pairing(id, kind),
             Asked::InspectPairing { name, link } => daemons.inspect_pairing(name, link),
             Asked::Discover => daemons.discover(),
             Asked::ConfirmPairing(plan) => daemons.confirm_pairing(plan),

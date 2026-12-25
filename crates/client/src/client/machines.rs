@@ -53,8 +53,12 @@ impl Client {
         self.ask(move |daemons| daemons.confirm_pairing(plan))
     }
 
-    pub fn make_pairing_code(&self, name: String) -> Ticket {
-        self.ask(move |daemons| daemons.make_pairing_code(name))
+    pub fn make_pairing_code(&self, name: String, kind: MachineKind) -> Ticket {
+        self.ask(move |daemons| daemons.make_pairing_code(name, kind))
+    }
+
+    pub fn approve_pairing(&self, id: u32, kind: MachineKind) -> Ticket {
+        self.ask(move |daemons| daemons.approve_pairing(id, kind))
     }
 
     pub fn revoke_pairing_code(&self, code: u64) -> Ticket {

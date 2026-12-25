@@ -35,6 +35,7 @@ fn unselected(distribution: &SkillDistribution) -> bool {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Candidate {
     pub key: PublicKey,
+    pub kind: MachineKind,
     pub name: String,
     pub address: Option<SocketAddr>,
     pub device: Option<String>,
@@ -147,12 +148,16 @@ impl Roster {
             }
             Change::Project { owner, project, change } => authority.projects.edit(owner, project, change)?,
             Change::Admit(candidate) | Change::Approve { candidate, .. } => {
-                let Candidate { key, name, address, device } = candidate;
+                let Candidate { key, kind, name, address, device } = candidate;
                 named(&name)?;
                 if key == own {
                     return Err("The hub is already in this group.".into());
                 }
+                let existing = self.is_member(&key);
                 self.join(key, MemberName::Found(name), address)?;
+                if !existing {
+                    self.is_kind(key, kind);
+                }
                 if let Some(id) = device {
                     self.identify(key, &id);
                 }

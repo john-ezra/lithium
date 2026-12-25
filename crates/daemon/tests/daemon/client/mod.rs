@@ -1,7 +1,7 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use lithium_local::{Reader, Writer, connect, split};
-use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, PairingCode};
+use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, PairingCode};
 use lithium_protocol::{
     Attachment, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId,
     ItemKind, ItemState, Project, ProjectId, Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask, Selection,
@@ -34,7 +34,7 @@ pub async fn until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> 
 }
 
 pub async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
-    let allow = MachinesRequest::Allow { name: name.to_owned() };
+    let allow = MachinesRequest::Allow { name: name.to_owned(), kind: MachineKind::Both };
     until("listened for other machines", async || match Client::ask_machines(&path.0, &allow).await {
         MachinesAnswer::Code { code, listening, .. } => listening.first().map(|address| (code, *address)),
         other => panic!("no code: {other:?}"),

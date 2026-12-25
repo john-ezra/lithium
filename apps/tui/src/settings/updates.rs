@@ -209,7 +209,11 @@ mod tests {
     fn in_updates(app: &TestApp) {
         in_settings(app, &["Updates"]);
         let members = vec![other()];
-        reply(app, MachinesRequest::List, MachinesAnswer::Machines { members, dialed_at: vec![], codes: vec![] });
+        reply(
+            app,
+            MachinesRequest::List,
+            MachinesAnswer::Machines { members, dialed_at: vec![], codes: vec![], pairing_requests: vec![] },
+        );
         release(app, None, ReleaseAction::Status, running("1.0.0"));
         release(app, Some("Other"), ReleaseAction::Status, running("1.0.0"));
     }
@@ -229,7 +233,11 @@ mod tests {
         settled(&app);
         crate::testing::shortcut(&app, "s u");
         settled(&app);
-        reply(&app, MachinesRequest::List, MachinesAnswer::Machines { members, dialed_at: vec![], codes: vec![] });
+        reply(
+            &app,
+            MachinesRequest::List,
+            MachinesAnswer::Machines { members, dialed_at: vec![], codes: vec![], pairing_requests: vec![] },
+        );
         let disconnected = |outage| {
             app.proxy()
                 .send(FromMachine {

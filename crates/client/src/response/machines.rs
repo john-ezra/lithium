@@ -87,7 +87,7 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
             MachinesResponse::Code { id, code, seconds, listening }
         }
         Ok(MachinesAnswer::Switched { told, not_told }) => MachinesResponse::Switched { told, not_told },
-        Ok(MachinesAnswer::Machines { members, dialed_at, codes }) => {
+        Ok(MachinesAnswer::Machines { members, dialed_at, codes, .. }) => {
             MachinesResponse::Machines { members, dialed_at, codes }
         }
         Ok(MachinesAnswer::Tailnet { devices }) => MachinesResponse::Tailnet(devices),

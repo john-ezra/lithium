@@ -18,13 +18,16 @@ pub const HELP: &str = "\
 Usage: lithium pair <action>
 
 Join a group:
-  --allow <name>               Create a one-use link valid for five minutes
+  --allow <name> [--as <kind>] Create a one-use, five-minute invitation
+  --requests                   List Tailscale requests on this machine
+  --approve <id> [--as <kind>] Approve a device, then retry from that device
   <name> <ip:port> <code>      Pair by code
   <name> <link>                Pair by link
   --tailscale                  List your Tailscale devices
   --tailscale <device> [<name>] [--port <port>]
 
-First pairing defaults to both. Append --kind <kind> to choose another role.
+New members default to worker. Grant controller or both only to trusted machines.
+Both full roles can access group conversations, files and terminals.
 
 Manage the group:
   --hub                        Show the current hub
@@ -48,13 +51,13 @@ Manage machines:
 Kinds: controller (send), worker (receive), both
 Modes: code, tailscale
 Use --lan on for links on a trusted network without Tailscale.
-Tailscale lets devices signed in as you pair without a code by default.";
+Tailscale devices signed in as you can request approval without a code.";
 
 /// What `lithium pair` asks, each as its arguments name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairCommand {
     Hub(HubAction),
-    Allow(String),
+    Allow(String, MachineKind),
     Pair {
         name: String,
         link: PairingLink,
@@ -84,13 +87,13 @@ pub enum PairCommand {
 
 impl PairCommand {
     fn pairs(&self) -> bool {
-        matches!(self, Self::Pair { .. } | Self::PairTailnet { .. } | Self::Allow(_))
+        matches!(self, Self::Pair { .. } | Self::PairTailnet { .. } | Self::Allow(..))
     }
 
     async fn ask(self, link: &mut Link) -> Response {
         match self {
             Self::Hub(action) => link.hub(action).await,
-            Self::Allow(name) => link.make_pairing_code(name).await,
+            Self::Allow(name, kind) => link.make_pairing_code(name, kind).await,
             Self::Pair { name, link: invitation } => link.pair_machine(name, invitation).await,
             Self::List => link.list_machines().await,
             Self::Forget(name) => link.forget_machine(name).await,
@@ -151,7 +154,8 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             let PairingLink { address, alternates, code } = read_pairing_link(link)?;
             Ok(PairCommand::Hub(HubAction::Rejoin { name: name.into(), address, alternates, code }))
         }
-        ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned())),
+        ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned(), MachineKind::Worker)),
+        ["--allow", allowed, "--as", kind] => Ok(PairCommand::Allow(allowed.to_owned(), kind.parse()?)),
         ["--list"] => Ok(PairCommand::List),
         ["--forget", removed] => Ok(PairCommand::Forget(removed.to_owned())),
         ["--lan", "on"] => Ok(PairCommand::SetLan(true)),
@@ -213,7 +217,7 @@ pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[Soc
     };
     let pairing = by.map(|by| match by {
         ReachableBy::Code => "pairing requires a code",
-        ReachableBy::Tailscale => "your devices signed in to Tailscale as you can pair without a code",
+        ReachableBy::Tailscale => "your Tailscale devices can request pairing for you to approve",
     });
     match pairing {
         None => format!(
@@ -272,10 +276,12 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
     let answer = answered(command.clone().ask(&mut link).await)?;
     match (command, answer) {
         (PairCommand::Hub(_), MachinesResponse::Hub(summary)) => Ok(summary),
-        (PairCommand::Allow(name), MachinesResponse::Code { id, code, seconds, listening }) => {
+        (PairCommand::Allow(name, kind), MachinesResponse::Code { id, code, seconds, listening }) => {
             let (minutes, name) = (seconds / 60, printable_line(&name));
-            let mut said =
-                format!("Code {id} for {name}, good once and for {minutes} minutes:\n\n    {}\n\n", code.written());
+            let mut said = format!(
+                "Code {id} for {name} as {kind:?}, good once and for {minutes} minutes\n\n    {}\n\n",
+                code.written()
+            );
             if listening.is_empty() {
                 said += "No address to share. Start Tailscale or use lithium pair --lan on for a trusted local network, then create a new link.";
             } else {
@@ -417,7 +423,7 @@ fn unused(codes: &[UnusedCode], now: u64) -> Option<String> {
         .filter(|code| code.expires > now)
         .map(|code| {
             let left = lasting(code.expires - now);
-            format!("    {}  for {}, expires in {left}", code.id, printable_line(&code.name))
+            format!("    {}  for {} as {:?}, expires in {left}", code.id, printable_line(&code.name), code.kind)
         })
         .collect();
     (!good.is_empty()).then(|| {
