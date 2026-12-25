@@ -46,7 +46,7 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         if let Some((speed, _)) = held_speed(&caller.daemon, &accounts, &agent) {
             options.remove(&speed);
         }
-        let caller_said = json!({
+        let mut caller_said = json!({
             "thread": caller.thread.0,
             "agent": agent,
             "model": held.model,
@@ -54,6 +54,7 @@ fn call(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             "runtimeMode": mode_name(held.mode),
             "interactionMode": if held.plan { "plan" } else { "default" },
         });
+        name_account(&mut caller_said, &accounts, &agent);
         let mut answer = json!({"caller": caller_said});
         if !caller.daemon.remembered().agents_start_fast() {
             answer["fastMode"] = json!(FAST_MODE_OFF);
@@ -109,6 +110,7 @@ async fn there(caller: &Caller, machine: &str, modes: &[&str]) -> Result<Vec<Val
 /// Adds to what is said of an agent the models it lists, each with the options a child may be given, or that none are
 /// listed.
 fn said_of(said: &mut Value, list: Option<&ModelList>, caller: &Caller, accounts: &[Account], agent: &str) {
+    name_account(said, accounts, agent);
     let Some(list @ ModelList::Listed { models, .. }) = list else {
         said["note"] = json!(UNLISTED);
         return;
@@ -124,6 +126,14 @@ fn said_of(said: &mut Value, list: Option<&ModelList>, caller: &Caller, accounts
         said
     });
     said["models"] = models.collect();
+}
+
+// An isolated agent id identifies one installation. The name is the user's label, not a provider identity.
+fn name_account(said: &mut Value, accounts: &[Account], agent: &str) {
+    if let Some(account) = accounts.iter().find(|a| a.id == agent && a.isolated) {
+        said["accountName"] = json!(account.name);
+        said["provider"] = json!(account.provider);
+    }
 }
 
 /// By ids alone, which are all a call names them by.
