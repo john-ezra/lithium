@@ -1,7 +1,6 @@
-//! A machine's kind is its own to keep. A member's is set only by asking that member, and what the group says of it is
-//! what that machine last told. The kinds of two machines alone decide whether the agents of one may work on the other.
+//! The hub decides the role of a member. Standalone machines keep their own choice.
 
-use super::exchange::{Answer, ExchangeFailure, Request};
+use super::hub::Change;
 use super::{Machines, NOT_A_MEMBER, Standing};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer};
 
@@ -45,25 +44,27 @@ impl Standing {
 impl Machines {
     /// `machine` is a member by its name, or this machine where `None`.
     pub(super) async fn set_kind(&self, machine: Option<&str>, kind: MachineKind) -> Result<MachinesAnswer, String> {
-        let Some(name) = machine else {
+        let roster = self.roster()?;
+        if roster.hub().is_none() {
+            if machine.is_some() {
+                return Err(NOT_A_MEMBER.into());
+            }
             self.set_own_kind(kind).await?;
-            return Ok(MachinesAnswer::Kind { machine: None, kind: self.reachability().0.kind });
-        };
-        let (key, addresses) = self.settings_target(name)?;
-        match self.ask(&key, addresses, &Request::SetKind { kind }).await {
-            Ok(Answer::Roster(members)) => {
-                self.take(key, *members)?;
-                // Told even where nothing changed, so that whoever asked hears how it stands.
-                self.changed.send_replace(());
-                let kind = self.roster()?.of(&key).ok_or(NOT_A_MEMBER)?.entry.kind();
-                Ok(MachinesAnswer::Kind { machine: Some(name.to_owned()), kind })
+        } else {
+            let own = self.key()?.public();
+            if !roster.full(own) {
+                return Err(super::permissions::DENIED.into());
             }
-            Ok(_) | Err(ExchangeFailure::NotTaken) => {
-                Err(format!("{name} runs an earlier Lithium, which has no kinds"))
+            let key = match machine {
+                Some(name) => roster.member(name).filter(|(_, l)| !l.off).ok_or(NOT_A_MEMBER)?.0.key,
+                None => own,
+            };
+            let confirmed = self.administer(Change::Kind { key, kind }).await?;
+            if confirmed.permissions.kind(key) != Some(kind) {
+                return Err("The hub did not confirm this role.".into());
             }
-            Err(ExchangeFailure::Unanswered | ExchangeFailure::Failed(_)) => Ok(MachinesAnswer::Unreachable {
-                reason: format!("{name} did not answer, so whether it took the kind is not known: ask it again"),
-            }),
         }
+        self.changed.send_replace(());
+        Ok(MachinesAnswer::Kind { machine: machine.map(str::to_owned), kind })
     }
 }

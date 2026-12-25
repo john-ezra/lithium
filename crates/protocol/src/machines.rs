@@ -24,11 +24,10 @@
 //!   where its own Tailscale says the connection's source is a device of its own user. The caller then sends
 //!   [`JOIN_AT`] and a port, or [`JOIN`], and the target answers [`GRANTED`] or [`REFUSED`] and closes.
 //! - [`LINK`]: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, so that the target learns which member calls before it answers.
-//!   Each transport message then carries up to [`LINK_PAYLOAD`] bytes of the linked connection, or none to keep it
-//!   alive.
-//! - [`LINK_WITH_REPORTS`]: the same handshake and keepalive. A nonempty message begins with zero for connection
+//!   Both sides exchange signed permissions before the target accepts or declines work. There is no fallback.
+//!   Empty messages keep a link alive. A nonempty message begins with zero for connection
 //!   bytes or one for a JSON snapshot of live links. Two carries the same snapshot and asks the caller to fetch a
-//!   changed roster. Earlier daemons close this handshake and are dialed with [`LINK`].
+//!   changed roster.
 //! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. A request of a
 //!   `type` the target does not know is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later
 //!   request with nothing changed.
@@ -127,7 +126,7 @@ pub struct ReleaseStatus {
 }
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 16;
+pub const MACHINES_VERSION: u32 = 17;
 
 /// Only the update exchange and a stop keep the same meaning across incompatible versions.
 const RELEASE: &str = "release_v1";
@@ -598,13 +597,11 @@ pub const PROLOGUE: &str = "lithium link";
 
 pub const PAIRING: u8 = 0x21;
 
-pub const LINK: u8 = 0x12;
-
-pub const LINK_WITH_REPORTS: u8 = 0x22;
+pub const LINK: u8 = 0x32;
 
 pub const TAILNET_PAIRING: u8 = 0x23;
 
-pub const GROUP: u8 = 0x14;
+pub const GROUP: u8 = 0x36;
 
 /// Sent by a caller pairing over Tailscale that listens nowhere it could be dialed back at.
 pub const JOIN: u8 = 0;

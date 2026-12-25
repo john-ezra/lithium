@@ -375,16 +375,13 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     let address = target.listen_for_links(serve).await;
     let code = target.allow("Laptop").await;
     assert_eq!(caller.pair("Desk", address, &code).await, MachinesAnswer::Done);
-    let (mut stream, mut transport) =
+    let (_stream, _transport) =
         link::dial(LINK, address, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
             .await
             .map_err(|_| "handshake failed")
             .unwrap();
 
-    // The original link permits the server to greet the caller before the caller proves it received the reply.
-    let mut server = links.recv().await.unwrap();
-    server.write_all(b"hello").await.unwrap();
-    assert_eq!(noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.unwrap(), b"hello");
+    assert!(links.try_recv().is_err());
     let member = &target.list().await[0];
     assert!(!member.connected && member.last_connected.is_none());
 }
@@ -505,4 +502,94 @@ fn a_lan_place_takes_a_port_and_answers_only_nearby_machines() {
     let near = ["192.168.1.2", "10.0.0.5", "127.0.0.1", "100.101.2.3", "169.254.0.9", "8.8.8.8", "100.128.0.1"]
         .map(|ip| nearby(ip.parse().unwrap()));
     assert_eq!(near, [true, true, true, true, true, false, false]);
+}
+
+#[tokio::test]
+async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another() {
+    let mut hub = Daemon::new();
+    let (serve, mut links) = mpsc::unbounded_channel();
+    let address = hub.listen_for_links(serve).await;
+    let caller = Daemon::serving();
+    assert_eq!(caller.pair("Hub", address, &hub.allow("Laptop").await).await, MachinesAnswer::Done);
+    caller.machines.clone().exchange(hub.machines.key().unwrap().public(), vec![address]).await;
+    let channel = caller.machines.link("Hub").await.map_err(|e| e.for_agent()).unwrap();
+    let (mut local, peer) = tokio::io::duplex(128);
+    let (reader, writer) = tokio::io::split(peer);
+    let carrying = tokio::spawn(carry(channel, reader, writer));
+    let mut remote = links.recv().await.unwrap();
+    local.write_all(b"connected").await.unwrap();
+    let mut message = [0; 9];
+    remote.read_exact(&mut message).await.unwrap();
+    assert_eq!(&message, b"connected");
+    let change = MachinesRequest::SetKind { machine: Some("Laptop".into()), kind: MachineKind::Worker };
+    let answer = hub.ask(change).await;
+    assert!(matches!(answer, MachinesAnswer::Kind { kind: MachineKind::Worker, .. }), "{answer:?}");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), remote.read_u8()).await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    drop(local);
+    carrying.await.unwrap().ok();
+    // Use the old full decision directly. Do not ask the caller to enforce its new role.
+    let hub_key = hub.machines.key().unwrap().public();
+    let (mut stream, mut transport) =
+        link::dial(LINK, address, &caller.machines.key().unwrap(), &hub_key).await.map_err(|_| "handshake").unwrap();
+    let stale = caller.machines.roster().unwrap().permissions;
+    exchange::send(&mut stream, &mut transport, &stale).await.unwrap();
+    let response = exchange::receive::<permissions::Permissions>(&mut stream, &mut transport).await.unwrap().unwrap();
+    assert_eq!(response.kind(caller.machines.key().unwrap().public()), Some(MachineKind::Worker));
+    exchange::send(&mut stream, &mut transport, &0u64).await.unwrap();
+    assert_eq!(exchange::receive::<bool>(&mut stream, &mut transport).await.unwrap(), Some(false));
+    assert!(links.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_returning_member_can_learn_a_demotion_from_another_peer_while_the_hub_is_offline() {
+    let (hub, returning, address) = paired().await;
+    let mut relay = Daemon::new();
+    let relay_at = relay.listen().await;
+    assert_eq!(relay.pair("Hub", address, &hub.allow("Relay").await).await, MachinesAnswer::Done);
+    let worker = Daemon::new();
+    assert_eq!(worker.pair("Hub", address, &hub.allow("Build").await).await, MachinesAnswer::Done);
+    let build = worker.machines.key().unwrap().public();
+    let chief = hub.machines.key().unwrap().public();
+    returning.machines.clone().exchange(chief, vec![address]).await;
+    let stale = returning.machines.roster().unwrap();
+    assert!(stale.full(build));
+    let change = MachinesRequest::SetKind { machine: Some("Build".into()), kind: MachineKind::Worker };
+    assert!(matches!(hub.ask(change).await, MachinesAnswer::Kind { .. }));
+    relay.machines.clone().exchange(chief, vec![address]).await;
+    drop(hub);
+    returning.machines.clone().exchange(relay.machines.key().unwrap().public(), vec![relay_at]).await;
+    let restarted = Machines::new(&returning.store, ListSender::new(8), crate::linear::ENDPOINT);
+    assert!(restarted.roster().unwrap().worker(build));
+    restarted.take(build, stale.shared()).unwrap();
+    assert!(restarted.roster().unwrap().worker(build));
+}
+
+#[tokio::test]
+async fn only_an_authentic_disagreement_suspends_work_until_the_hub_resolves_it() {
+    let (hub, member, address) = paired().await;
+    let own = member.machines.key().unwrap().public();
+    let chief = hub.machines.key().unwrap().public();
+    let mut alternate = hub.machines.roster().unwrap();
+    alternate.is_kind(own, MachineKind::Worker);
+    hub.machines.publish_permissions(&mut alternate, chief).unwrap();
+    let mut data = serde_json::to_value(&alternate.permissions).unwrap();
+    data["current"]["decision"]["revision"] = 999.into();
+    let fabricated: permissions::Permissions = serde_json::from_value(data).unwrap();
+    assert!(member.machines.change(|r| r.apply_record(own, fabricated.current.unwrap())).is_err());
+    assert!(member.machines.roster().unwrap().full(own));
+
+    let change = MachinesRequest::SetKind { machine: Some("Framework".into()), kind: MachineKind::Controller };
+    assert!(matches!(hub.ask(change).await, MachinesAnswer::Kind { .. }));
+    member.machines.clone().exchange(chief, vec![address]).await;
+    member.machines.change(|r| r.apply_record(own, alternate.permissions.current.unwrap())).unwrap();
+    let restarted = Arc::new(Machines::new(&member.store, ListSender::new(8), crate::linear::ENDPOINT));
+    let conflicted = restarted.roster().unwrap();
+    assert!(!conflicted.full(own) && !conflicted.reviewed());
+    restarted.clone().exchange(chief, vec![address]).await;
+    let resolved = restarted.roster().unwrap();
+    assert!(resolved.full(own));
+    assert_eq!(resolved.permissions.kind(own), Some(MachineKind::Controller));
 }

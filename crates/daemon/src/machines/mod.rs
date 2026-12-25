@@ -1,5 +1,4 @@
-//! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
-//! by it alone, and is set on a member only by asking it.
+//! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. The hub signs group permissions.
 
 mod catalogue;
 #[cfg(unix)]
@@ -13,6 +12,7 @@ mod library;
 mod link;
 mod noise;
 mod pairing;
+mod permissions;
 mod preferences;
 mod presence;
 mod projects;
@@ -38,8 +38,8 @@ use crate::tailscale;
 use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
-    GROUP, HANDSHAKE_FRAME, LINK, LINK_WITH_REPORTS, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING,
-    PairingCode, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    GROUP, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING, PairingCode,
+    SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use lithium_protocol::{Favorites, MachinesListed};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
@@ -100,6 +100,7 @@ pub(crate) struct Machines {
     changed: watch::Sender<()>,
     reachable: reachable::ReachableSetting,
     exchanges: Exchanges,
+    compatibility: Mutex<permissions::Compatibility>,
     lifecycle: tokio::sync::Mutex<()>,
     dialed: link::Failures,
     answered: link::Failures,
@@ -189,6 +190,7 @@ impl Machines {
             changed: watch::channel(()).0,
             reachable: reachable::ReachableSetting::load(store.machines()),
             exchanges: Exchanges::default(),
+            compatibility: Mutex::default(),
             lifecycle: tokio::sync::Mutex::new(()),
             dialed: link::Failures::default(),
             answered: link::Failures::default(),
@@ -514,12 +516,28 @@ impl Machines {
 
     /// The one way the roster changes. Where `change` refuses, or the roster cannot be kept, nothing changes.
     fn rewrite<T>(&self, change: impl FnOnce(&mut Roster) -> Result<T, String>) -> Result<Rewritten<T>, String> {
-        let (rewritten, gone, revised) = {
+        let (rewritten, gone, revised, permissions_changed) = {
             let _writing = lock(&self.writing);
             let before = self.roster()?;
             let mut roster = before.clone();
             let value = change(&mut roster)?;
             self.say_own(&mut roster)?;
+            let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
+            if let Some(own) = own
+                && roster.hub() == Some(own)
+                && (before.group_id() != roster.group_id() || !roster.permissions.empty())
+                && roster.moving.is_none()
+            {
+                self.publish_permissions(&mut roster, own)?;
+            }
+            let permissions_changed = before.permissions != roster.permissions;
+            let demoted = before.member_keys().into_iter().any(|key| before.full(key) && !roster.full(key));
+            if roster.hub() == own
+                && roster.reviewed()
+                && (demoted || (before.group_id().is_some() && before.permissions.empty()))
+            {
+                roster.replace_key = self.linear.key_generation();
+            }
             if let Some(hub) = roster.hub()
                 && before.hub() == Some(hub)
                 && !roster.holds_exactly(&before.shared())
@@ -542,6 +560,19 @@ impl Machines {
                     self.apply_projects(&roster);
                 }
             }
+            if let Some(own) = own {
+                self.apply_kind(&roster, own);
+                if permissions_changed {
+                    for key in before.member_keys() {
+                        if !roster.full(key) {
+                            self.end_links(key);
+                        }
+                        if !roster.full(own) || (before.full(key) && !roster.full(key)) {
+                            self.cut_links(key);
+                        }
+                    }
+                }
+            }
             // This also runs at startup. A stream never reopens the roster for a thread update.
             *lock(&self.child_owners) = roster.child_owners();
             if roster.favorites != before.favorites {
@@ -554,7 +585,7 @@ impl Machines {
             let replaced = before.group_id().is_some() && before.group_id() != roster.group_id();
             let gone: Vec<PublicKey> =
                 before.member_keys().into_iter().filter(|key| replaced || !members.contains(key)).collect();
-            (Rewritten { value, roster, present, changed }, gone, revised)
+            (Rewritten { value, roster, present, changed }, gone, revised, permissions_changed)
         };
         for key in gone {
             self.catalogue.forget(&self.directory, key);
@@ -566,6 +597,9 @@ impl Machines {
         }
         if rewritten.changed {
             self.changed.send_replace(());
+        }
+        if permissions_changed {
+            self.notify_members();
         }
         if revised {
             self.exchange_with_hub(false);
@@ -646,10 +680,7 @@ impl Machines {
             TAILNET_PAIRING if self.pairs_over_tailnet() => {
                 self.paired_over_tailnet(stream).await.map(|()| Heard::Nothing)?
             }
-            first @ (LINK | LINK_WITH_REPORTS) => self
-                .linked(first, stream)
-                .await?
-                .map_or(Heard::Nothing, |(channel, caller)| Heard::Link(channel, caller)),
+            LINK => self.linked(stream).await?.map_or(Heard::Nothing, |(channel, caller)| Heard::Link(channel, caller)),
             GROUP => self.grouped(stream).await?.map_or(Heard::Nothing, Heard::Group),
             _ => Heard::Nothing,
         })

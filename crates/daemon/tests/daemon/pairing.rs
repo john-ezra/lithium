@@ -224,11 +224,10 @@ fn disabling_startup_remotely_preserves_the_service_and_never_stops_work() {
     let file = target.home().join(file);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "existing settings").unwrap();
-    let (managed, worker) = paired(&target, &caller);
+    let (managed, managing) = paired(&target, &caller);
     managed.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
-    worker.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker });
     let off = MachinesRequest::Startup { machine: Some("Mac mini".into()), enabled: Some(false) };
-    assert!(matches!(worker.ask(&off), MachinesAnswer::Startup { enabled: false, .. }));
+    assert!(matches!(managing.ask(&off), MachinesAnswer::Startup { enabled: false, .. }));
     let requests = std::fs::read_to_string(target.home().join("requests")).unwrap();
     assert!(requests.split_whitespace().any(|word| word == "disable"));
     assert!(
@@ -602,9 +601,8 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     });
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
     assert!(linked.opened(start()).await.is_err());
-    // Even an already connected client must respect a role change it hasn't learned about.
-    let worker = MachineKind::Worker;
-    assert_eq!(made(&target, worker), MachinesAnswer::Kind { machine: None, kind: worker });
+    // The hub must remain a full member until it transfers the group.
+    assert!(matches!(made(&target, MachineKind::Worker), MachinesAnswer::Refused { .. }));
     assert!(linked.opened(start()).await.is_err());
     let machine = Some("Mac mini".to_owned());
     let made = caller.ask(&MachinesRequest::SetKind { machine: machine.clone(), kind: both });

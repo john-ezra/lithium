@@ -240,6 +240,11 @@ impl Linear {
         self.write(&kept)
     }
 
+    pub(crate) fn key_generation(&self) -> Option<u64> {
+        let shared = self.read().ok()?.shared;
+        shared.key.map(|_| shared.stamp)
+    }
+
     pub(crate) fn shared(&self) -> Result<Shared, String> {
         let shared = self.read()?.shared;
         if shared.stamp == CONFLICT {

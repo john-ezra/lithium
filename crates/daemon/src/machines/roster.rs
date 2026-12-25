@@ -1,8 +1,9 @@
-//! The hub publishes membership. Each machine reports its own addresses and kind,
+//! The hub publishes membership and kinds. Each machine reports its own addresses,
 //! and keeps its own names and switches when it receives the hub's list.
 
 use super::hub::Authority;
 use super::noise::PublicKey;
+use super::permissions::Permissions;
 use super::{Machines, files, lock, since_epoch};
 use lithium_protocol::activity::ThreadActivity;
 use lithium_protocol::machines::{GroupPreview, MachineKind, RECOVERED_REMOVAL, latest_group_time};
@@ -47,16 +48,6 @@ struct TailnetId {
 pub(super) struct Kind {
     pub is: MachineKind,
     pub stamp: u64,
-}
-
-impl Kind {
-    /// Ties on the stamp go to the controller, then to the worker, so that every member takes the same.
-    fn take(&mut self, theirs: Self) {
-        let ranked = |kind: &Self| (kind.stamp, kind.is == MachineKind::Controller, kind.is == MachineKind::Worker);
-        if ranked(&theirs) > ranked(self) {
-            *self = theirs;
-        }
-    }
 }
 
 /// Of stamp 0 until first written.
@@ -163,6 +154,12 @@ pub(super) const TAKEN: &str =
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Roster {
+    #[serde(default, skip_serializing_if = "Permissions::empty")]
+    pub permissions: Permissions,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub awaiting: BTreeSet<PublicKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_key: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_preferences: Option<super::preferences::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +177,8 @@ pub(super) struct Roster {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Shared {
+    #[serde(default, skip_serializing_if = "Permissions::empty")]
+    pub permissions: Permissions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<super::preferences::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -327,13 +326,16 @@ impl Roster {
     }
 
     pub fn reset_members(&mut self) {
+        self.permissions = Permissions::default();
+        self.awaiting.clear();
+        self.replace_key = None;
         self.members.clear();
         self.authority = None;
         self.moving = None;
     }
 
     /// A roster from the authenticated hub replaces membership. Names, switches and the
-    /// machine's own newer address and kind survive. A member can only report its own details.
+    /// machine's own newer address survive. A member can only report its own details.
     pub fn receive(&mut self, mut incoming: Shared, own: PublicKey, peer: PublicKey) -> Result<(), String> {
         if !self.enabled(peer) {
             return Ok(());
@@ -353,16 +355,31 @@ impl Roster {
         if other.group != authority.group {
             return Ok(());
         }
-        if authority.hub == peer || (other.hub == peer && other.succeeds(authority)) {
+        if authority.hub == peer {
+            if other.succeeds(authority) && other.hub == own {
+                if incoming.permissions != self.permissions || !self.full(own) {
+                    return Err("The hub transfer needs the approved group.".into());
+                }
+                self.authority = Some(other.clone());
+                return Ok(());
+            }
+            if other.hub != authority.hub || other.succession != authority.succession {
+                return Ok(());
+            }
             if other.revision < authority.revision {
                 return Ok(());
+            }
+            if let Some(record) = incoming.permissions.current.clone() {
+                self.apply_record(own, record)?;
+            }
+            if incoming.permissions != self.permissions {
+                return Err("The membership changed. Synchronize with the hub and retry.".into());
             }
             return self.install(incoming, own);
         }
         if let Some(report) = incoming.members.into_iter().find(|e| e.key == peer && !e.removed) {
             let entry = self.entry_mut(peer);
             entry.listens.take(report.listens);
-            entry.kind.take(report.kind);
             if report.device > entry.device {
                 entry.device = report.device;
             }
@@ -385,6 +402,7 @@ impl Roster {
         }
         self.favorites.merge(&incoming.favorites);
         self.authority = Some(authority);
+        self.permissions = incoming.permissions;
         self.members.retain(|kept| incoming.members.iter().any(|entry| entry.key == kept.entry.key));
         for mut entry in incoming.members {
             let key = entry.key;
@@ -394,7 +412,6 @@ impl Roster {
             if key == own
                 && let Some(kept) = self.of(&own)
             {
-                entry.kind.take(kept.entry.kind);
                 entry.listens.take(kept.entry.listens.clone());
             }
             let local = if key == own || entry.removed {
@@ -406,7 +423,7 @@ impl Roster {
             *self.entry_mut(key) = entry;
             self.set_local(key, local);
         }
-        Ok(())
+        self.check_grants()
     }
 
     pub fn name_here(&mut self, key: PublicKey, name: String) -> Result<String, String> {
@@ -451,7 +468,13 @@ impl Roster {
 
     pub fn shared(&self) -> Shared {
         let members = self.members.iter().map(|kept| kept.entry.clone()).collect();
-        Shared { authority: self.authority.clone(), members, favorites: self.favorites.clone(), ..Shared::default() }
+        Shared {
+            permissions: self.permissions.clone(),
+            authority: self.authority.clone(),
+            members,
+            favorites: self.favorites.clone(),
+            ..Shared::default()
+        }
     }
 
     /// A machine held as removed is told only its own entry.
@@ -475,7 +498,8 @@ impl Roster {
 
     /// The same members can have learned about one another by different routes.
     pub fn holds_exactly(&self, shared: &Shared) -> bool {
-        self.authority == shared.authority
+        self.permissions == shared.permissions
+            && self.authority == shared.authority
             && self.favorites == shared.favorites
             && self.members.len() == shared.members.len()
             && self.members.iter().all(|kept| shared.members.contains(&kept.entry))
@@ -503,6 +527,10 @@ impl Roster {
         self.members.iter_mut().find(|kept| kept.entry.key == *key)?.here.as_mut()
     }
 
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.members.iter().map(|member| &member.entry)
+    }
+
     pub fn member_keys(&self) -> Vec<PublicKey> {
         self.members().map(|(entry, _)| entry.key).collect()
     }
@@ -523,7 +551,7 @@ impl Roster {
         (2..).map(|number| format!("{wanted} {number}")).find(|name| free(name)).expect("some number names none")
     }
 
-    fn entry_mut(&mut self, key: PublicKey) -> &mut Entry {
+    pub(super) fn entry_mut(&mut self, key: PublicKey) -> &mut Entry {
         let at = match self.members.iter().position(|kept| kept.entry.key == key) {
             Some(at) => at,
             None => {
@@ -588,10 +616,15 @@ impl Roster {
     pub fn remove(&mut self, key: PublicKey) -> Result<(), String> {
         let entry = self.entry_mut(key);
         entry.removals.insert(super::noise::random_id().map_err(super::said)?);
+        self.withdraw(key);
+        Ok(())
+    }
+
+    pub(super) fn withdraw(&mut self, key: PublicKey) {
+        let entry = self.entry_mut(key);
         entry.removed = true;
         entry.device = None;
         self.set_local(key, None);
-        Ok(())
     }
 
     pub fn listens_at(&mut self, own: PublicKey, addresses: Vec<SocketAddr>) {

@@ -861,9 +861,10 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
     let (agents_here, _claude) = agents(&here, Duration::from_millis(5));
     crate::client::start_daemon_listening(&here, agents_here, loopback);
     crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
-    let (code, far_at) = code_from(&far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: far_at, alternates: vec![], code };
-    assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
+    let (code, address) = code_from(&here, "Mac mini").await;
+    let pair = MachinesRequest::Pair { name: "Framework".to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&far.0, &pair).await, MachinesAnswer::Done);
+    wait_for_address(&here, "Mac mini").await;
     let added = async |path: &SocketPath| {
         let project = Client::join(&path.0).await.call(request::AddProject { folder: temp_folder() }).await;
         project.expect("no project").0
