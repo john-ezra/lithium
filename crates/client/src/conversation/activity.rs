@@ -5,7 +5,7 @@
 use super::words::left_running;
 use super::{Visibility, steps};
 use crate::data::{Item, ItemId, ItemKind, ItemState, Thread, ThreadState, WaitingMessage};
-use crate::standing::{ThreadStanding, watch_holds_for};
+use crate::standing::{ThreadStanding, waiting, watch_holds_for};
 use std::collections::HashSet;
 
 /// What the line shows; none where the thread does nothing the line tells of.
@@ -84,7 +84,7 @@ fn between_turns(thread: &Thread, reachable: bool) -> Option<(ThreadStanding, St
     let state = thread.state();
     match state {
         ThreadState::Working => Some((ThreadStanding::In(state), format!("Waiting on {}", watch_holds_for(thread)?))),
-        ThreadState::Waiting => Some((ThreadStanding::In(state), thread.wait_reason()?)),
+        ThreadState::Waiting => Some((ThreadStanding::In(state), waiting(thread)?)),
         ThreadState::Idle => Some((ThreadStanding::Running, left_running(&thread.commands)?)),
         _ => None,
     }

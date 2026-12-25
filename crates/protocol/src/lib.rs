@@ -3062,6 +3062,29 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_delegation_names_its_own_task_when_a_parallel_one_starts_beside_it() {
+        let mut parent = thread(&[waits(0, "Check both apps"), turn(0), started(1, ItemKind::ToolCall)]);
+        let call = &mut parent.items[1];
+        call.text = "lithium-direct/delegate_task".into();
+        let input = Attachment::Inline {
+            media_type: "application/json".into(),
+            text: r#"{"mode":"wait","task":"Check the desktop app"}"#.into(),
+        };
+        call.input = Some(Input::Tool { input });
+        // Both tasks can start after the same item. Their position is where to draw their cards.
+        parent.tasks = decode(
+            r#"[
+            {"id":1,"child":2,"title":"Check the desktop app","agent":"test","after":1},
+            {"id":2,"child":3,"title":"Check the terminal","agent":"test","after":1}
+        ]"#,
+        )
+        .unwrap();
+
+        let awaited: Vec<_> = parent.awaited_tasks().iter().map(|task| task.child).collect();
+        assert_eq!(awaited, [ThreadId(2)]);
+    }
+
+    #[test]
     fn a_thread_is_about_the_opening_line_of_its_first_message_whether_it_waits_or_has_joined_the_conversation() {
         let long = "x".repeat(TITLE_LIMIT + 1);
 

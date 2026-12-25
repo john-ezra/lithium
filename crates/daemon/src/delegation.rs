@@ -8,6 +8,7 @@ pub(crate) mod remote;
 
 pub(crate) use choice::{FAST_MODE_OFF, ModelRequest, held_speed, option_ids};
 pub(crate) use followup::{Author, send};
+pub(crate) use lithium_protocol::activity::task_title as title;
 
 use crate::agent::ListFuture;
 use crate::child;
@@ -27,9 +28,6 @@ use tokio::sync::broadcast::error::RecvError;
 /// Past this, a wake points to `task_status`. A result no longer than this is kept whole in the parent's file, so that
 /// the wake never reads it from elsewhere.
 const WAKE_BUDGET: usize = 16_000;
-
-/// In characters.
-const TITLE_LIMIT: usize = 72;
 
 pub(crate) struct DelegationRequest {
     pub task: String,
@@ -479,18 +477,6 @@ async fn changed(events: &mut Option<Changes>) -> Result<(), RecvError> {
     match events {
         Some(events) => events.recv().await.map(|_| ()),
         None => std::future::pending().await,
-    }
-}
-
-pub(crate) fn title(asked: Option<&str>, task: &str) -> String {
-    let line = asked.map(str::trim).filter(|title| !title.is_empty());
-    let line = line.or_else(|| task.lines().map(str::trim).find(|line| !line.is_empty())).unwrap_or("Delegated task");
-    match line.char_indices().nth(TITLE_LIMIT) {
-        Some(_) => {
-            let cut = line.char_indices().nth(TITLE_LIMIT - 3).map_or(line.len(), |(at, _)| at);
-            format!("{}...", &line[..cut])
-        }
-        None => line.to_owned(),
     }
 }
 

@@ -12,7 +12,7 @@ use crate::frame::{Lane, Room};
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
 use crate::limits;
-use crate::list::{ThreadStanding, branch_shown};
+use crate::list::branch_shown;
 use crate::menu::{self, Then};
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::shown::{LeavePermit, PageContents, Shown};
@@ -247,7 +247,7 @@ pub struct PageFacts {
     /// Whether the page waits to learn whether there is a project, before asking for one.
     pub awaiting_projects: bool,
     pub asking: Asking,
-    pub child: Option<(Machine, String)>,
+    pub activity: page_bar::Activity,
     /// The link to the page's daemon, while it is down.
     pub down: Option<Disconnected>,
     /// What the projects list says of each machine it could not list.
@@ -255,11 +255,6 @@ pub struct PageFacts {
     pub updates: usize,
     /// Whether the details column says all the session row would.
     pub detailed: bool,
-}
-
-fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -> String {
-    let name = |machine| model.machine_name(machine);
-    one_line(app, &page_bar::activity(thread, facts.child.as_ref(), model.on(), name))
 }
 
 impl PageFacts {
@@ -641,23 +636,20 @@ impl Page {
         let on = model.on();
         let width = usize::from(self.room.width());
         let rewinding = self.rewinding(model);
-        let (title, project, branch, agent, state, (scrolls, away), editing) = match &*self.shown {
+        let (title, project, branch, agent, (scrolls, away), editing) = match &*self.shown {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state =
-                    if rewinding { page_bar::REWINDING.to_owned() } else { activity_word(app, model, facts, &thread) };
                 let (project, agent) = (facts.project.clone(), thread.agent.clone());
                 let (title, branch) = (facts.title.clone(), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let branch = one_line(app, &page_bar::branch(branch, &thread.issues));
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
-                (title, project, branch, agent, state, scrolled, conversation.editing().is_some())
+                (title, project, branch, agent, scrolled, conversation.editing().is_some())
             }
-            PageContents::New(new) => {
-                let state = page_bar::new_thread_state(new.starting()).to_owned();
+            PageContents::New(_) => {
                 let agent = model.agent().unwrap_or_default();
                 let nothing = (false, false);
-                (String::new(), facts.project.clone(), String::new(), agent, state, nothing, false)
+                (String::new(), facts.project.clone(), String::new(), agent, nothing, false)
             }
         };
         let alone = model.alone();
@@ -674,23 +666,17 @@ impl Page {
             PageContents::New(_) => None,
         };
         let catching_up = model.shown().is_some_and(|at| !model.follows(at));
-        let standing = match &*self.shown {
-            PageContents::Thread(conversation) if !rewinding => {
-                Some(ThreadStanding::of(&conversation.borrow().thread()))
-            }
-            _ => None,
-        };
         let machine = model.several_machines().then(|| one_line(app, &model.machine_name(on)));
         let status = page_bar::Status {
             down: model.down(on),
             catching_up,
-            state: &state,
+            activity: if rewinding { &page_bar::Activity::Rewinding } else { &facts.activity },
             commands,
             machine: machine.as_deref(),
         };
-        let status_color = toned(&theme, status.tone(standing));
+        let status_color = toned(&theme, status.tone());
         let margins = usize::from(LEFT + RIGHT);
-        let status = status.fitted(width.saturating_sub(margins), &Columns(app));
+        let status = status.fitted(width.saturating_sub(margins), &Columns(app), |s| one_line(app, s));
         let agent = model.offered(on).map_or_else(|| agent.clone(), |offered| offered.name_of(&agent).to_owned());
         let (title, agent) = (one_line(app, &title), one_line(app, &agent));
         let title = if title.is_empty() { page_bar::NEW_THREAD } else { &title };

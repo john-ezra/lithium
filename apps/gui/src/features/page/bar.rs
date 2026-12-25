@@ -12,7 +12,6 @@ use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::measure::Measure;
 use lithium_client::page_bar::{self, Parts, Status};
 use lithium_client::search::Listing;
-use lithium_client::standing::ThreadStanding;
 use lithium_client::thread_list::branch_named;
 
 /// What the app says before its client has started, while it first tries to reach the daemon.
@@ -25,9 +24,8 @@ struct Said {
     project: String,
     branch: String,
     agent: String,
-    state: String,
+    activity: page_bar::Activity,
     commands: u32,
-    standing: Option<ThreadStanding>,
     catching_up: bool,
 }
 
@@ -48,22 +46,20 @@ fn said(page: Page, cx: &App) -> Said {
             let thread = of.thread();
             let parent = thread.delegated_from.as_ref().map(|from| ThreadAt::new(at.machine, from.thread));
             let parent = parent.and_then(|parent| list.threads.get(&parent)).map(|parent| parent.title.as_str());
-            let rewinding = of.rewinding();
-            let child = listed.family().children_activity(list, at).source.and_then(|(child, kind)| {
-                Some((child.machine, page_bar::child_said(kind, list.threads.get(&child)?)?))
-            });
-            let state = match rewinding {
-                true => page_bar::REWINDING.to_owned(),
-                false => page_bar::activity(&thread, child.as_ref(), machine, |machine| listed.name(machine)),
+            let activity = if of.rewinding() {
+                page_bar::Activity::Rewinding
+            } else {
+                page_bar::activity(&thread, machine, listed.family(), list, &snapshot.roster(), || {
+                    snapshot.delegated(at)
+                })
             };
             Said {
                 title: look::one_line(&page_bar::titled(&thread.title(), parent)),
                 project: listed.project_title(ProjectAt::new(at.machine, thread.project)).unwrap_or_default(),
                 branch: page_bar::branch(branch_named(thread.head.as_ref(), thread.worktree), &thread.issues),
                 agent: named(&thread.agent),
-                state: look::one_line(&state),
+                activity,
                 commands: thread.commands_running(),
-                standing: (!rewinding).then(|| ThreadStanding::of(&thread)),
                 catching_up: !of.follows(),
             }
         }
@@ -73,7 +69,7 @@ fn said(page: Page, cx: &App) -> Said {
             Said {
                 project: project.and_then(|id| listed.project_title(ProjectAt::new(machine, id))).unwrap_or_default(),
                 agent: new.agent.as_deref().map(named).unwrap_or_default(),
-                state: page_bar::new_thread_state(new.starting).to_owned(),
+                activity: page_bar::new_thread(new.starting),
                 ..Said::default()
             }
         }
@@ -85,18 +81,18 @@ fn said(page: Page, cx: &App) -> Said {
 pub fn bar(page: Page, wide: Pixels, window: &Window, cx: &App) -> Div {
     let daemons = Daemons::global(cx);
     let machine = page.machine();
-    let Said { title, project, branch, agent, state, commands, standing, catching_up } = said(page, cx);
+    let Said { title, project, branch, agent, activity, commands, catching_up } = said(page, cx);
     let down = daemons.down_word(machine, cx).map(|(word, _)| word);
     let down = down.or_else(|| daemons.client().is_none().then_some(LINKING));
     let snapshot = daemons.snapshot();
     let name = snapshot.several_machines().then(|| look::one_line(&snapshot.roster().name(machine)));
-    let status = Status { down, catching_up, state: &state, commands, machine: name.as_deref() };
+    let status = Status { down, catching_up, activity: &activity, commands, machine: name.as_deref() };
     // All of it at the title's weight, which nothing on the bar is drawn heavier than, so what is fitted is never wider
     // than its room.
     let measure = Shaped::new(FontWeight::SEMIBOLD, window, cx);
     let room = f32::from(wide) as usize;
-    let tone = look::tone(status.tone(standing), cx);
-    let status = status.fitted(room, &measure);
+    let tone = look::tone(status.tone(), cx);
+    let status = status.fitted(room, &measure, look::one_line);
     let gap = UNIT * 4.;
     let room = room.saturating_sub(measure.width(&status) + f32::from(gap).ceil() as usize);
     let title = if title.is_empty() { page_bar::NEW_THREAD } else { &title };
