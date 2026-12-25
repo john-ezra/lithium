@@ -1,5 +1,5 @@
-//! A machine without either app can still review invitations over SSH. Only the
-//! running local daemon owns the pending requests, codes and group identity.
+//! A machine without either app can manage its group over SSH. The running
+//! local daemon owns the pending requests, codes and group identity.
 use crate::local_daemon::LocalDaemon;
 use lithium_protocol::machines::{
     HubAction, MachineKind, MachinesAnswer, MachinesRequest, PairingRequest, ReachableBy,
@@ -18,7 +18,11 @@ Usage: lithiumd pair <action>
   --lan on|off                   Listen on a trusted local network
   --hub                          Show the current hub
   --review-group                 Approve roles after an upgrade or a permissions conflict
+  --kind <kind> [--of <name>]    Set the role here or on another machine
   --move-hub <name>              Transfer this hub to another full member
+  --recover-hub --confirm        Replace a lost group from this machine
+  --join-replacement <name> <link>
+                                 Leave the old group and join its replacement
   --forget <name>                Remove a machine from the group
 
 New members default to worker. Only grant controller or both to machines
@@ -61,7 +65,13 @@ async fn run(args: &[&str]) -> Result<String, String> {
     let request = match args {
         ["--hub"] => MachinesRequest::Hub { action: HubAction::Status },
         ["--review-group"] => return super::review_group::review(&mut daemon).await,
+        ["--kind", kind] => MachinesRequest::SetKind { machine: None, kind: kind.parse()? },
+        ["--kind", kind, "--of", name] => {
+            MachinesRequest::SetKind { machine: Some((*name).into()), kind: kind.parse()? }
+        }
         ["--move-hub", name] => MachinesRequest::Hub { action: HubAction::Move { name: (*name).into() } },
+        ["--recover-hub", "--confirm"] => MachinesRequest::Hub { action: HubAction::Recover },
+        ["--join-replacement", name, link] => MachinesRequest::Hub { action: HubAction::join_replacement(name, link)? },
         ["--requests"] => MachinesRequest::List,
         ["--forget", name] => MachinesRequest::Forget { name: (*name).into() },
         ["--approve", id] => {
@@ -75,18 +85,15 @@ async fn run(args: &[&str]) -> Result<String, String> {
         _ => return Err("Unexpected arguments. Run lithiumd pair --help.".into()),
     };
     match daemon.ask(request).await? {
-        MachinesAnswer::Refused { reason } => Err(reason),
+        MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason } => Err(reason),
         MachinesAnswer::Hub { summary } => Ok(summary),
         MachinesAnswer::Machines { pairing_requests, .. } => Ok(requests(pairing_requests)),
+        MachinesAnswer::Kind { machine, kind } => {
+            let name = machine.as_deref().unwrap_or("This machine").replace(char::is_control, " ");
+            Ok(with_status(&mut daemon, format!("{name} is set to {kind:?}.")).await)
+        }
         MachinesAnswer::Done if args[0] == "--forget" => {
-            let mut notice = "Removed the machine from the group.".to_owned();
-            if let Ok(MachinesAnswer::Hub { summary }) =
-                daemon.ask(MachinesRequest::Hub { action: HubAction::Status }).await
-            {
-                notice.push('\n');
-                notice.push_str(&summary);
-            }
-            Ok(notice)
+            Ok(with_status(&mut daemon, "Removed the machine from the group.".to_owned()).await)
         }
         MachinesAnswer::Done if args[0] == "--revoke" => Ok("Link revoked.".into()),
         MachinesAnswer::Done => Ok(format!("Approved as {kind:?}. Retry from that device before the request expires.")),
@@ -103,6 +110,14 @@ async fn run(args: &[&str]) -> Result<String, String> {
         }),
         _ => Err("Unexpected reply from the local daemon.".into()),
     }
+}
+
+async fn with_status(daemon: &mut LocalDaemon, mut notice: String) -> String {
+    if let Ok(MachinesAnswer::Hub { summary }) = daemon.ask(MachinesRequest::Hub { action: HubAction::Status }).await {
+        notice.push('\n');
+        notice.push_str(&summary);
+    }
+    notice
 }
 
 fn requests(requests: Vec<PairingRequest>) -> String {

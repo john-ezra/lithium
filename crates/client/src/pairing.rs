@@ -8,6 +8,7 @@ use crate::keys::Command;
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::welcome::Setup;
+pub use lithium_protocol::machines::{ADDRESS_FAULT, PairingLink, is_pairing_link, read_pairing_link};
 use std::net::SocketAddr;
 
 pub fn available(command: Command, group: Option<&MachinesListed>) -> bool {
@@ -35,38 +36,10 @@ pub(crate) fn after_pairing(plan: &PairingPlan, name: String) -> Option<Setup> {
     }
 }
 
-const LINK_SCHEME: &str = "lithium://";
-
-pub const ADDRESS_FAULT: &str = "the address is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300";
-
 /// `lithium://`, the addresses between commas, `#`, and the code as shown, as
 /// `lithium://100.64.0.7:7300,192.168.1.7:7300#ABCDE-FGHJK-...`. It carries no name.
 pub fn pairing_link(addresses: &[SocketAddr], code: &PairingCode) -> String {
     code.link(addresses)
-}
-
-pub fn is_pairing_link(typed: &str) -> bool {
-    typed.trim().starts_with(LINK_SCHEME)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairingLink {
-    pub address: SocketAddr,
-    pub alternates: Vec<SocketAddr>,
-    pub code: PairingCode,
-}
-
-/// The error never holds what was typed, which holds the code.
-pub fn read_pairing_link(typed: &str) -> Result<PairingLink, String> {
-    let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
-    let Some((addresses, code)) = carried else {
-        return Err("a pairing link is lithium://, addresses between commas, #, and a code".to_owned());
-    };
-    let mut addresses =
-        addresses.trim_end_matches('/').split(',').map(|address| address.parse().map_err(|_| ADDRESS_FAULT));
-    let address = addresses.next().ok_or(ADDRESS_FAULT)??;
-    let alternates = addresses.collect::<Result<_, _>>()?;
-    Ok(PairingLink { address, alternates, code: PairingCode::read(code)? })
 }
 
 pub fn paired(name: &str) -> String {

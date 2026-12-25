@@ -151,10 +151,7 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
         ["--create-group"] => Ok(PairCommand::Hub(HubAction::Create)),
         ["--move-hub", name] => Ok(PairCommand::Hub(HubAction::Move { name: name.into() })),
         ["--recover-hub", "--confirm"] => Ok(PairCommand::Hub(HubAction::Recover)),
-        ["--join-replacement", name, link] => {
-            let PairingLink { address, alternates, code } = read_pairing_link(link)?;
-            Ok(PairCommand::Hub(HubAction::Rejoin { name: name.into(), address, alternates, code }))
-        }
+        ["--join-replacement", name, link] => Ok(PairCommand::Hub(HubAction::join_replacement(name, link)?)),
         ["--allow", allowed] => Ok(PairCommand::Allow(allowed.to_owned(), MachineKind::Worker)),
         ["--allow", allowed, "--as", kind] => Ok(PairCommand::Allow(allowed.to_owned(), kind.parse()?)),
         ["--list"] => Ok(PairCommand::List),

@@ -257,6 +257,13 @@ pub enum HubAction {
     },
 }
 
+impl HubAction {
+    pub fn join_replacement(name: &str, link: &str) -> Result<Self, String> {
+        let PairingLink { address, alternates, code } = read_pairing_link(link)?;
+        Ok(Self::Rejoin { name: name.into(), address, alternates, code })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesRequest {
@@ -734,6 +741,34 @@ const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 const CODE_LENGTH: usize = 26;
 
+const LINK_SCHEME: &str = "lithium://";
+
+pub const ADDRESS_FAULT: &str = "the address is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300";
+
+pub fn is_pairing_link(typed: &str) -> bool {
+    typed.trim().starts_with(LINK_SCHEME)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingLink {
+    pub address: SocketAddr,
+    pub alternates: Vec<SocketAddr>,
+    pub code: PairingCode,
+}
+
+/// The error never holds what was typed, which holds the code.
+pub fn read_pairing_link(typed: &str) -> Result<PairingLink, String> {
+    let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
+    let Some((addresses, code)) = carried else {
+        return Err("a pairing link is lithium://, addresses between commas, #, and a code".to_owned());
+    };
+    let mut addresses =
+        addresses.trim_end_matches('/').split(',').map(|address| address.parse().map_err(|_| ADDRESS_FAULT));
+    let address = addresses.next().ok_or(ADDRESS_FAULT)??;
+    let alternates = addresses.collect::<Result<_, _>>()?;
+    Ok(PairingLink { address, alternates, code: PairingCode::read(code)? })
+}
+
 /// Nothing but [`PairingCode::written`] and its serialization shows it, its `Debug` included.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingCode([u8; 16]);
@@ -749,7 +784,7 @@ impl PairingCode {
 
     pub fn link(&self, addresses: &[SocketAddr]) -> String {
         let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
-        format!("lithium://{}#{}", addresses.join(","), self.written())
+        format!("{LINK_SCHEME}{}#{}", addresses.join(","), self.written())
     }
 
     pub fn written(&self) -> String {
