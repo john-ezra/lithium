@@ -1,23 +1,22 @@
 use super::*;
 
 #[test]
-fn the_keys_view_names_a_rebound_command_by_the_key_bound_and_not_the_default() {
+fn the_keys_view_names_a_rebound_command_by_the_key_bound() {
     rebind(r#"[{ "key": "alt+d", "command": "diff.toggle" }]"#);
     let (app, _) = screen();
-    app.press("alt+/");
+    crate::testing::shortcut(&app, "s k");
     app.type_text("diff");
     app.advance(search::PAUSE);
     let keys = settled(&app);
 
     assert!(keys.contains("alt+d"), "the key bound is not named:\n{keys}");
-    assert!(!keys.contains("alt+c"), "the default key is still named:\n{keys}");
 }
 
 #[test]
 fn the_threads_beside_the_page_mark_the_thread_it_shows_and_follow_one_opened_from_them() {
     let (app, _) = listing(120, 24, threads());
     let first = settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     app.proxy().send(thread_given(notes(4))).unwrap();
     let opened = settled(&app);
@@ -58,7 +57,7 @@ fn expanding_settled_while_a_thread_opens_keeps_the_next_shortcut_in_the_list() 
 #[test]
 fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
     let (app, sent) = listing(80, 24, threads());
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     for key in ["down", "enter"] {
         app.press(key);
@@ -78,13 +77,13 @@ fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
     });
     app.proxy().send(thread_given(fixing)).unwrap();
     let second = settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     // Past the project of the site, above its thread.
     for key in ["down", "down", "down", "down", "enter"] {
         app.press(key);
     }
     app.press("escape");
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let mut deploying = Thread::new(ThreadId(3), "test", "/srv/site");
     deploying.apply(&ThreadEvent::MessageWaiting {
         agent: None,
@@ -111,20 +110,21 @@ fn new_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_g
     let mut threads = threads();
     threads[2].agent = "claude".to_owned();
     let (app, sent) = listing(80, 24, threads);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.type_text("x");
     app.press("escape");
     let back = settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     // Past the project of the site, above its thread.
-    for key in ["down", "down", "down", "down", "ctrl+n"] {
-        app.press(key);
+    for _ in 0..4 {
+        app.press("down");
     }
+    crate::testing::shortcut(&app, "t n");
     let new = settled(&app);
     app.type_text("Deploy it");
     app.press("enter");
-    app.press("alt+l");
-    app.press("ctrl+c");
+    crate::testing::shortcut(&app, "v l");
+    crate::testing::shortcut(&app, "s q");
 
     assert_eq!(rows(&back)[0], "Earlier question · project · test idle", "{back}");
     assert!(boxed(&back).contains("Message the agent"), "a key typed in the list reached the message box:\n{back}");
@@ -137,7 +137,7 @@ fn new_in_the_list_shows_a_new_thread_where_the_thread_chosen_works_and_escape_g
 #[test]
 fn a_thread_that_cannot_be_opened_says_why_in_the_list_and_one_opened_before_still_shows() {
     let (app, sent) = listing(80, 24, threads());
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     app.proxy().send(refusing("this daemon has no thread 4")).unwrap();
     let refused = settled(&app);
@@ -177,7 +177,7 @@ fn ctrl_k_shows_what_the_daemon_found_for_the_last_query_and_opens_a_message_mat
 
     let stale = FoundMessage { thread: ThreadId(2), snippet: "the notes, once".to_owned(), ..message.clone() };
 
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "f f");
     app.type_text("the");
     app.advance(search::PAUSE);
     app.type_text(" notes");
@@ -218,7 +218,7 @@ fn a_click_on_what_a_dialog_dims_puts_the_dialog_away_and_replies_to_nothing() {
     let frame = settled(&app);
     let row = frame.lines().position(|line| line.contains("Luxon")).unwrap() as u16;
     sent.borrow_mut().clear();
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "f f");
     let dialog = settled(&app);
     app.click(110, row);
     let after = settled(&app);
@@ -231,7 +231,7 @@ fn a_click_on_what_a_dialog_dims_puts_the_dialog_away_and_replies_to_nothing() {
 #[test]
 fn search_does_not_open_a_different_thread_after_the_list_moves() {
     let (app, sent) = listing(100, 25, threads());
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "f f");
     app.type_text(">next thread");
     settled(&app);
     app.proxy().send(listed(summary(5, "/srv/site", "Another task", ThreadState::Idle))).unwrap();
@@ -240,7 +240,7 @@ fn search_does_not_open_a_different_thread_after_the_list_moves() {
     app.press("enter");
     settled(&app);
     assert!(thread_requests(&sent.borrow()[before..]).is_empty(), "{:?}", &sent.borrow()[before..]);
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "f f");
     app.type_text(">next thread");
     app.press("enter");
     settled(&app);
@@ -255,7 +255,7 @@ fn a_refused_palette_action_leaves_the_message_and_its_file_for_the_next_send() 
     std::fs::write(&file, "Draft notes").unwrap();
     app.paste(&file.display().to_string());
     app.type_text("Continue");
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "f f");
     app.type_text(">handoff");
     app.press("enter");
     let request =
@@ -282,7 +282,7 @@ fn a_refused_palette_action_leaves_the_message_and_its_file_for_the_next_send() 
 fn a_shortcut_acts_on_the_marked_thread_only_while_the_list_has_focus() {
     rebind(r#"[{"key":"ctrl+o","command":"terminal.leader"},{"key":"leader i","command":"thread.pin"}]"#);
     let (app, sent) = listing(100, 30, threads());
-    app.press("ctrl+l");
+    app.feed(b"\x0fvl");
     choose(&app, "Deploy the site");
     app.feed(b"\x0fi");
     app.press("escape");

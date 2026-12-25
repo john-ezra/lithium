@@ -59,14 +59,14 @@ fn side_chat_opened(app: &TestApp) {
 #[test]
 fn marking_a_side_chat_read_acknowledges_its_reply_without_a_sidebar_entry() {
     let (app, sent) = screen_of_height(30);
-    app.press("ctrl+alt+a");
+    crate::testing::shortcut(&app, "c n");
     let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
     let chat = Thread { forked_from: Some(from), ..asked_in(2, PROJECT, "Which file?") };
     app.proxy().send(thread_given(chat)).unwrap();
     settled(&app);
     sent.borrow_mut().clear();
 
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "f f");
     app.type_text(">thread.toggleRead");
     app.press("enter");
 
@@ -108,11 +108,11 @@ fn opening_a_side_chat_keeps_the_draft_and_its_file_in_the_parent() {
     std::fs::write(&file, "For the parent").unwrap();
     app.paste(&file.display().to_string());
     app.type_text("Continue");
-    app.press("ctrl+alt+a");
+    crate::testing::shortcut(&app, "c n");
     side_chat_opened(&app);
     app.type_text("An aside");
     app.press("enter");
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "w j");
     app.press("enter");
     let sent = sent.borrow();
     let deliveries: Vec<_> = sent
@@ -166,7 +166,7 @@ fn an_attachment_sent_alone_in_a_side_chat_goes_only_to_that_chat() {
 
     app.paste(&file.display().to_string());
     app.press("enter");
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "w j");
     app.type_text("Continue");
     app.press("enter");
 
@@ -226,12 +226,12 @@ fn side_chat_deletion_defaults_to_keep() {
     let deleted =
         || sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete(request::Delete { .. })));
 
-    app.press("ctrl+alt+d");
+    crate::testing::shortcut(&app, "c d");
     let asked = settled(&app);
     app.press("enter");
     let kept = settled(&app);
     let unasked = deleted();
-    app.press("ctrl+alt+d");
+    crate::testing::shortcut(&app, "c d");
     app.press("right");
     app.press("enter");
     let closed = settled(&app);
@@ -273,16 +273,16 @@ fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_c
         app.proxy().send(thread_given(earlier())).unwrap();
         settled(&app)
     };
-    app.press("ctrl+alt+d");
+    crate::testing::shortcut(&app, "c d");
     let closed = back();
-    for key in ["right", "enter", "alt+o"] {
-        app.press(key);
-    }
+    app.press("right");
+    app.press("enter");
+    crate::testing::shortcut(&app, "w j");
     app.type_text("Meant for the side chat");
     app.press("enter");
     back();
-    for key in ["alt+n", "alt+-"] {
-        app.press(key);
+    for place in ["t n", "v b"] {
+        crate::testing::shortcut(&app, place);
         settled(&app);
     }
     app.proxy().send(opened_as(other())).unwrap();
@@ -326,16 +326,16 @@ fn editing_and_steering_a_side_chats_queue_leaves_both_drafts_in_their_own_boxes
         .unwrap();
     settled(&app);
     sent.borrow_mut().clear();
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "w j");
     app.type_text("Parent draft");
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "w j");
     app.type_text("Side draft");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(" step");
-    app.press("alt+q");
-    app.press("alt+shift+enter");
-    app.press("alt+enter");
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "m e");
+    crate::testing::shortcut(&app, "m s");
+    crate::testing::shortcut(&app, "m q");
+    crate::testing::shortcut(&app, "w j");
     app.press("enter");
 
     assert_eq!(
@@ -359,11 +359,11 @@ fn a_side_chat_keeps_the_edit_and_the_draft_when_a_waiting_message_starts_runnin
     let side = ThreadId(2);
     settled(&app);
     app.type_text("Another thought");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(" Include the path.");
     app.proxy().send(event_of(side, ThreadEvent::TurnStarted { message: ItemId(1), at: None })).unwrap();
     settled(&app);
-    app.press("alt+enter");
+    crate::testing::shortcut(&app, "m q");
 
     assert!(sent.borrow().iter().any(|request| matches!(request, ClientMessage::Send(send)
         if send.thread == side && send.text.contains("Include the path.") && send.text.contains("Another thought")
@@ -373,11 +373,11 @@ fn a_side_chat_keeps_the_edit_and_the_draft_when_a_waiting_message_starts_runnin
 #[test]
 fn searching_a_side_chat_never_sends_or_changes_its_draft() {
     let (app, sent) = screen_of_height(30);
-    app.press("ctrl+alt+a");
+    crate::testing::shortcut(&app, "c n");
     side_chat_opened(&app);
 
     app.type_text("A draft");
-    app.press("ctrl+f");
+    crate::testing::shortcut(&app, "f t");
     app.type_text("needle");
     app.press("enter");
     app.press("escape");
@@ -393,7 +393,7 @@ fn an_unconfirmed_queue_edit_returns_to_the_side_chat_when_the_link_drops() {
     let (app, sent) = side_chat_with_a_message();
     settled(&app);
     app.type_text("Old thought");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(" My correction");
     app.press("enter");
     assert!(sent.borrow().iter().any(|m| matches!(m, ClientMessage::EditWaiting(_))));
@@ -408,7 +408,7 @@ fn an_unconfirmed_queue_edit_returns_to_the_side_chat_when_the_link_drops() {
 #[test]
 fn what_is_asked_of_a_side_chat_with_the_keys_is_asked_of_it_and_not_of_the_main_thread() {
     let (app, sent) = screen_of_height(30);
-    app.press("ctrl+alt+a");
+    crate::testing::shortcut(&app, "c n");
     let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
     let chat = Thread { forked_from: Some(from), rewinds: true, ..asked_in(2, PROJECT, "Which file?") };
     app.proxy().send(thread_given(chat)).unwrap();
@@ -417,10 +417,10 @@ fn what_is_asked_of_a_side_chat_with_the_keys_is_asked_of_it_and_not_of_the_main
 
     app.type_text("/goal Find the file");
     app.press("enter");
-    app.press("ctrl+alt+e");
+    crate::testing::shortcut(&app, "t f");
     settled(&app);
     app.press("enter");
-    app.press("alt+e");
+    crate::testing::shortcut(&app, "m r");
     settled(&app);
     for key in ["enter", "right", "enter"] {
         app.press(key);

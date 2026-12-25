@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn rewinding_returns_the_selected_prompt_and_keeps_files_by_default() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("alt+e");
+        crate::testing::shortcut(&app, "m r");
         settled(&app);
         app.press("enter");
         app.press("enter");
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn a_rewind_the_link_dropped_before_it_was_answered_gives_its_text_back() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("alt+e");
+        crate::testing::shortcut(&app, "m r");
         settled(&app);
         app.press("enter");
         app.press("right");
@@ -314,13 +314,13 @@ mod tests {
     #[test]
     fn a_thread_left_while_its_rewind_waits_is_let_go_once_the_rewind_is_refused() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("alt+e");
+        crate::testing::shortcut(&app, "m r");
         settled(&app);
         app.press("enter");
         app.press("right");
         app.press("enter");
         settled(&app);
-        app.press("alt+n");
+        crate::testing::shortcut(&app, "t n");
         settled(&app);
         let held = sent.borrow().contains(&leaving(THREAD));
         let refused = Err(lithium_protocol::Failure::refused("The thread is busy."));

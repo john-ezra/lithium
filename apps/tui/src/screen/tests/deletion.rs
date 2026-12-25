@@ -19,13 +19,13 @@ fn deleting_a_thread_discards_its_input_and_unconfirmed_sends() {
 fn a_deleted_thread_is_opened_afresh_even_if_its_number_is_reused() {
     let (app, sent) = listing(80, 24, threads());
     app.type_text("Draft for the earlier thread");
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     app.proxy().send(thread_given(notes(4))).unwrap();
     settled(&app);
     app.proxy().send(ThreadSaid::Gone(THREAD)).unwrap();
     let gone = settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     for _ in 0..2 {
         app.press("down");
     }
@@ -39,7 +39,7 @@ fn a_deleted_thread_is_opened_afresh_even_if_its_number_is_reused() {
 #[test]
 fn a_deletion_confirmed_is_sent_and_answered_in_the_order_asked() {
     let (app, sent) = listing(80, 24, threads());
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     crate::testing::shortcut(&app, "t d");
     app.press("right");
     app.press("enter");
@@ -62,7 +62,7 @@ fn a_deletion_confirmed_is_sent_and_answered_in_the_order_asked() {
 #[test]
 fn nothing_is_deleted_by_a_number_from_before_the_link_came_back_until_the_daemon_lists_its_threads() {
     let (app, sent) = listing(80, 24, threads());
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.proxy().send(dropped()).unwrap();
     app.proxy().send(Reconnected).unwrap();
     settled(&app);

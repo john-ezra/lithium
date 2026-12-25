@@ -86,10 +86,9 @@ impl Screen {
 
     pub(super) fn run_pane(&mut self, app: &App, command: Command, had_keys: Option<Companion>) {
         match command {
-            Command::NextPane | Command::PreviousPane => self.step_pane(app, command == Command::PreviousPane),
+            Command::NextPane => self.step_pane(app),
             Command::ZoomPane => self.zoom_pane(app),
             Command::ChoosePane => self.choose_contents(app),
-            Command::PaneMenu => self.pane_menu(app),
             Command::SplitLeft => self.split(app, PaneDirection::Left),
             Command::SplitUp => self.split(app, PaneDirection::Up),
             Command::SplitRight => self.split(app, PaneDirection::Right),
@@ -137,8 +136,8 @@ impl Screen {
         self.confirming.withdraw();
     }
 
-    fn step_pane(&mut self, app: &App, back: bool) {
-        if self.panes.current.step(back) {
+    fn step_pane(&mut self, app: &App) {
+        if self.panes.current.step(false) {
             self.reveal(app);
         }
     }

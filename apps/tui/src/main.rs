@@ -111,8 +111,10 @@ const HELP: &str = "\
 Usage: lithium [options]
        lithium <command> [options]
 
-Open a new thread in your last project. Press Ctrl+L to choose or add a project.
-Press Ctrl+P to search or F1 to see available shortcuts.
+Open a new thread in your last project. Every command is the leader, then a thing,
+then what to do to it. The leader is Ctrl+Space, or Ctrl+X on macOS: press it and
+pause to see the lists. Leader p p chooses a project, Leader f f searches and
+Leader s q quits.
 
 Commands:
   pair            Manage linked machines

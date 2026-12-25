@@ -367,7 +367,7 @@ mod tests {
 
     fn shown(width: u16, height: u16, said: Result<Diff, &str>) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, height, earlier());
-        app.press("alt+c");
+        crate::testing::shortcut(&app, "g c");
         answer(&app, said);
         (app, sent)
     }
@@ -390,12 +390,12 @@ mod tests {
         let (app, sent) = showing(COVERED, 24, earlier());
         app.type_text("Half typed");
         settled(&app);
-        app.press("alt+c");
+        crate::testing::shortcut(&app, "g c");
         answer(&app, Ok(changed()));
         app.press("escape");
         let back = settled(&app);
-        app.press("alt+c");
-        app.press("alt+c");
+        crate::testing::shortcut(&app, "g c");
+        crate::testing::shortcut(&app, "g c");
         let again = settled(&app);
 
         let asked: Vec<ThreadId> = sent
@@ -465,7 +465,7 @@ mod tests {
     #[test]
     fn only_the_answer_to_the_latest_request_shows() {
         let (app, _) = showing(COVERED, 24, earlier());
-        app.press("alt+c");
+        crate::testing::shortcut(&app, "g c");
         let first = asked();
         app.press("r");
         let mut older = changed();
@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn an_answer_the_link_lost_says_so_and_r_reads_again_once_it_is_back() {
         let (app, sent) = showing(COVERED, 24, earlier());
-        app.press("alt+c");
+        crate::testing::shortcut(&app, "g c");
         settled(&app);
         app.proxy().send(dropped()).unwrap();
         let lost = settled(&app);
@@ -626,13 +626,13 @@ mod tests {
         let mut opening = Vec::new();
         for _ in 0..20 {
             opening.push(timed(&|| {
-                app.press("alt+c");
+                crate::testing::shortcut(&app, "g c");
                 app.proxy().send(reply_to_asked(&line)).unwrap();
             }));
             app.press("escape");
             settled(&app);
         }
-        app.press("alt+c");
+        crate::testing::shortcut(&app, "g c");
         app.proxy().send(reply_to_asked(&line)).unwrap();
         settled(&app);
         let across = if files == 1 { "in one file".to_owned() } else { format!("across {files} files") };

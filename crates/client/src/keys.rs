@@ -114,15 +114,6 @@ impl Keys {
         rules.retain(|rule| {
             entry_of(rule.command).supported(host) && (host == Host::Terminal || rule.key.led().is_empty())
         });
-        if host == Host::Terminal {
-            rules = rules
-                .into_iter()
-                .flat_map(|rule| {
-                    let other = rule.command.counterpart().map(|command| Binding { command, ..rule.clone() });
-                    std::iter::once(rule).chain(other)
-                })
-                .collect();
-        }
         let mut bindings = defaults(host);
         let led = |binding: &Binding| !binding.key.led().is_empty();
         bindings
@@ -292,39 +283,23 @@ pub enum KeyResolution {
     Unbound,
 }
 
-/// Each command's keys in the table's order, the last being the one a view names it by, with its place under the
-/// leader after the last key a terminal may never send. So a view names a key that every terminal sends, where the
-/// command ends on one, and its place under the leader otherwise.
+/// Each command's place under the leader, then its keys pressed on their own in the table's order, the last being the
+/// one a view names it by: the key that moves or scrolls where the command has one, and its place under the leader
+/// otherwise.
 fn defaults(host: Host) -> Vec<Binding> {
     let places = map::places();
     let bindings = COMMANDS.iter().filter(|entry| entry.supported(host)).flat_map(|entry| {
-        let direct = entry.keys_in(host).iter().map(|key| Binding {
-            key: Shortcut::Key(Key::parse(key).expect("the table's keys are keys")),
-            command: entry.command,
-            when: match (entry.command, *key) {
-                (Command::Terminal, "ctrl+t") => Some("!terminalFocus"),
-                (Command::NewLocal, "ctrl+n") => Some("composerFocus"),
-                _ => None,
-            }
-            .map(|condition| (When::parse(condition).unwrap(), condition.to_owned())),
-        });
-        let mut direct: Vec<Binding> = direct.collect();
-        // A terminal may keep Alt for typing characters, and only one that reports keys in full tells Ctrl and a
-        // digit from the digit.
-        let unsure = |binding: &Binding| {
-            let Shortcut::Key(key) = binding.key else { return false };
-            let digit = matches!(key.code(), KeyCode::Char(digit) if digit.is_ascii_digit());
-            key.modifiers().contains(Modifiers::ALT) || (digit && key.modifiers().contains(Modifiers::CTRL))
-        };
-        let sent = direct.split_off(direct.iter().rposition(unsure).map_or(0, |last| last + 1));
-        // A row's command has the place of the page's, as it has its keys.
-        let placed = [Some(entry.command), entry.command.counterpart().filter(|_| entry.place == CommandPlace::List)];
-        let led = places.iter().filter(move |(_, command)| placed.contains(&Some(*command))).map(|(keys, _)| Binding {
+        let led = places.iter().filter(|(_, command)| *command == entry.command).map(|(keys, _)| Binding {
             key: Shortcut::Led(Steps::new(keys).expect("the map's lists are no deeper than a shortcut's steps")),
             command: entry.command,
             when: None,
         });
-        direct.into_iter().chain(led.collect::<Vec<_>>()).chain(sent)
+        let direct = entry.keys_in(host).iter().map(|key| Binding {
+            key: Shortcut::Key(Key::parse(key).expect("the table's keys are keys")),
+            command: entry.command,
+            when: None,
+        });
+        led.collect::<Vec<_>>().into_iter().chain(direct)
     });
     bindings.collect()
 }

@@ -100,27 +100,27 @@ Run `lithium uninstall`. It previews what it removes, asks first, and keeps loca
 
 Run `lithium` or open the desktop app. The local daemon starts automatically. Press `Esc` at the project step if you want to start without a project.
 
-In the terminal, every command is the leader, then a thing, then what to do to it. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release it, press the thing's letter, then the action's: `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
+In the terminal, every command is the leader, then a thing, then what to do to it. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release it, press the thing's letter, then the action's: `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. The terminal comes with no other shortcuts but the keys that move, such as `Alt+Arrow` between panes. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
 
-- `Ctrl+P` in the terminal or `Alt+K` in the desktop app searches commands, projects, threads, and messages.
+- `Leader f f` in the terminal or `Alt+K` in the desktop app searches commands, projects, threads, and messages.
 - `Leader f c` opens commands with actions for your current selection first.
 - `Leader p p` chooses a project. It carries an unstarted draft with you or resumes work in the chosen project. `Leader p n` adds a folder.
-- `Ctrl+N` starts a new thread. `Ctrl+L` opens projects. `Alt+PageUp` and `Alt+PageDown` switch threads.
+- `Leader t n` starts a new thread. `Leader v l` opens projects. `Leader t j` and `Leader t k` switch threads.
 - `Leader a m` chooses the agent and model. `Leader a p` changes permissions.
-- `Ctrl+T` toggles terminals. Inside a terminal, `Leader v t` returns to the conversation.
-- `Leader s s` opens Settings. `F1` or `Leader s k` shows shortcuts.
+- `Leader v t` toggles terminals, from inside one too. `Alt+Arrow` moves between panes.
+- `Leader s s` opens Settings, `Leader s k` shows every key and `Leader s q` quits.
 
 In the message box, type `/` for conversation commands (`/model`, `/side`, `/compact`, `/handoff`, `/usage`), `$` for skills, and `@` for files. Use `Shift+Enter` for a newline, or `Ctrl+J` in the terminal, and `Tab` to review an agent's approval or question. See [keys](docs/TECHNICAL.md#keys) for the full table and `keybindings.json`.
 
 ## Connect your machines
 
-Open **Settings > Machines** or search with `Ctrl+P` to form a group with another computer or join an existing group.
+Open **Settings > Machines**, or search with `Leader f f` in the terminal or `Alt+K` in the desktop app, to form a group with another computer or join an existing group.
 
 Connect only your own machines: each can run agents with the accounts signed in on the others, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) forbid letting anyone else use yours.
 
 - **Hub.** One machine publishes membership, shared preferences, and projects, so pick one that usually stays online.
 - **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account.
-- **Local network.** Shares a one-time pairing link valid for five minutes via **Create pairing link** in `Ctrl+P`.
+- **Local network.** Shares a one-time pairing link valid for five minutes via **Create pairing link** in search.
 - **Machine kinds.** Set a laptop to **Controller** to send work without local agents, a build box to **Worker** for delegated tasks, or **Both** to host projects and start threads. See [machine kinds](docs/TECHNICAL.md#what-a-machine-is-for).
 
 ## More you can do

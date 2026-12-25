@@ -577,7 +577,7 @@ mod tests {
 
     fn on_default_branch(width: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, 24, earlier());
-        app.press("alt+g");
+        crate::testing::shortcut(&app, "g g");
         let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };
@@ -603,7 +603,7 @@ mod tests {
     #[test]
     fn the_file_left_out_of_a_commit_is_the_one_marked_on_screen() {
         let (app, sent) = showing(100, 24, earlier());
-        app.press("alt+g");
+        crate::testing::shortcut(&app, "g g");
         let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn a_reading_answered_again_after_a_fetch_is_the_one_acted_on() {
         let (app, sent) = showing(100, 24, earlier());
-        app.press("alt+g");
+        crate::testing::shortcut(&app, "g g");
         let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };

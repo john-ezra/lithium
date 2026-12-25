@@ -389,15 +389,6 @@ impl List {
             && self.family().lists(thread, summary)
     }
 
-    /// Puts the mark on the thread's own row, which a thread shown under another's row does not have.
-    pub fn mark(&mut self, thread: ThreadAt) -> bool {
-        let marks = self.has_row(thread) && !self.asks_the_user();
-        if marks {
-            self.rows.cursor = Some(Spot::Thread(thread));
-        }
-        marks
-    }
-
     /// None where no row fits, since none is drawn.
     pub fn chosen(&self, app: &App) -> Option<Spot> {
         self.rows.cursor.filter(|_| self.live().fits(self, app) > 0)

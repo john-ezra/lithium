@@ -180,7 +180,8 @@ fn a_call_chosen_by_its_keys_opens_to_all_its_input_and_output_read_from_the_dae
     }
     app.render();
 
-    for key in ["alt+v", "enter", "down", "enter"] {
+    crate::testing::shortcut(&app, "m m");
+    for key in ["enter", "down", "enter"] {
         app.press(key);
     }
     let opened = app.render().text();
@@ -226,7 +227,7 @@ fn the_code_block_or_message_marked_is_what_is_copied() {
         (0..frame.height).filter(|y| marked(*y)).map(|y| frame.row(y).trim().to_owned()).collect::<Vec<_>>()
     };
 
-    app.press("alt+v");
+    crate::testing::shortcut(&app, "m m");
     let last = marked_rows();
     app.press("enter");
     // Past the reply's two pictures, which come between its code blocks.
@@ -256,7 +257,7 @@ fn enter_while_choosing_takes_what_is_marked_and_sends_nothing_the_box_holds() {
     app.type_text("/side not yet");
     sent.borrow_mut().clear();
 
-    app.press("alt+v");
+    crate::testing::shortcut(&app, "m m");
     app.press("enter");
 
     assert_eq!(copied(), ["cargo test"]);

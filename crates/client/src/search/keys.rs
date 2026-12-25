@@ -108,20 +108,14 @@ pub fn listed(from: &KeysOrigin, bindings: &Keys) -> Vec<KeySection> {
         let heading = match (bindings.host(), place) {
             (Host::Terminal, CommandPlace::Anywhere) => "General",
             (Host::Terminal, CommandPlace::PageOrList) => "Workspace",
-            (Host::Terminal, CommandPlace::List) => "Archive",
             _ => heading,
         };
-        let commands = other.iter().copied().filter(|entry| {
-            let mut group = entry.place_in(bindings.host());
-            if bindings.host() == Host::Terminal && entry.command.counterpart().is_some() {
-                if group == CommandPlace::List {
-                    return false;
-                }
-                group = CommandPlace::PageOrList;
-            }
-            group == place
-        });
-        sections.push((heading, commands.flat_map(listed).collect()));
+        let commands = other.iter().copied().filter(|entry| entry.place_in(bindings.host()) == place);
+        let commands: Vec<KeyEntry> = commands.flat_map(listed).collect();
+        // A terminal has no command of the list's alone.
+        if !commands.is_empty() {
+            sections.push((heading, commands));
+        }
     }
     sections
 }

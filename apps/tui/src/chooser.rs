@@ -374,11 +374,6 @@ impl Feature for Chooser {
         match command {
             Command::Model if cx.model().needs_provider() => cx.queue(Ask::Providers(cx.model().on())),
             Command::Worktree => want_worktree(cx, !chooser::wants_worktree(&cx.model())),
-            Command::CycleHost => {
-                if let Some(FolderAt { machine, folder }) = chooser::next_host(&cx.model()) {
-                    cx.queue(Ask::MoveNew { machine, folder });
-                }
-            }
             Command::Host | Command::Model | Command::Effort | Command::Mode => {
                 cx.queue(Ask::OpenDialog(DialogOpen::Chooser(command, cx.model().shown())));
             }
@@ -556,13 +551,13 @@ mod tests {
     }
 
     fn choose_model(app: &TestApp, named: &str) {
-        app.press("alt+m");
+        crate::testing::shortcut(app, "a m");
         app.proxy().send(models_offered("test", listed(None))).unwrap();
         choose_shown(app, named);
     }
 
     fn choose_mode(app: &TestApp, mode: RuntimeMode) {
-        app.press("alt+y");
+        crate::testing::shortcut(app, "a p");
         choose_shown(app, mode_name(mode));
     }
 
@@ -757,7 +752,7 @@ mod tests {
         app.proxy().send(list(&["test"], PROJECT, Defaults::default())).unwrap();
         settled(&app);
         choose_mode(&app, RuntimeMode::ApprovalRequired);
-        app.press("ctrl+alt+a");
+        crate::testing::shortcut(&app, "c n");
         let side = ThreadId(2);
         let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Aside".to_owned(), side_chat: true };
         let chat = Thread {
@@ -775,7 +770,7 @@ mod tests {
         choose_shown(&app, "High");
         app.type_text("An aside");
         app.press("enter");
-        app.press("alt+o");
+        crate::testing::shortcut(&app, "w j");
         app.type_text("Continue");
         app.press("enter");
 
@@ -798,7 +793,7 @@ mod tests {
         app.proxy().send(list(&["test", "other"], PROJECT, Defaults::default())).unwrap();
         settled(&app);
 
-        app.press("alt+m");
+        crate::testing::shortcut(&app, "a m");
         let (options, resolved) = (BTreeMap::new(), BTreeMap::new());
         let third = ModelList::Listed { models: vec![model("third")], options, default: None, resolved };
         for (agent, models) in [("test", listed(Some("first"))), ("other", third)] {
@@ -862,7 +857,7 @@ mod tests {
             app.proxy().send(WorkspaceUpdate::NewThreads { mode: RuntimeMode::Auto, agent: last }).unwrap();
             settled(&app);
             if chooses {
-                app.press("alt+m");
+                crate::testing::shortcut(&app, "a m");
                 let (options, resolved) = (BTreeMap::new(), BTreeMap::new());
                 let third = ModelList::Listed { models: vec![model("third")], options, default: None, resolved };
                 for (agent, models) in [("test", listed(None)), ("other", third)] {
@@ -893,12 +888,12 @@ mod tests {
         };
         let (app, sent) = showing(80, 20, Thread { settings, ..earlier() });
 
-        app.press("alt+m");
-        app.press("alt+y");
+        crate::testing::shortcut(&app, "a m");
+        crate::testing::shortcut(&app, "a p");
         let frame = settled(&app);
 
         assert!(runs_on(&frame).contains("gpt-5"), "{frame}");
-        assert!(!frame.contains("Full access") && !frame.contains("alt+m") && !frame.contains("alt+y"), "{frame}");
+        assert!(!frame.contains("Full access"), "{frame}");
         assert!(sent.borrow().is_empty(), "{:?}", sent.borrow());
     }
 }

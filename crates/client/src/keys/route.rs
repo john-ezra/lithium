@@ -288,11 +288,9 @@ pub fn led<P: Copy + PartialEq>(command: Command, shown: &impl Shown<P>) -> Opti
     {
         return None;
     }
-    Some(if matches!(command, Command::Keys | Command::Palette | Command::NewWithoutProject) {
-        shown.available(command)
-    } else {
-        works(command, shown)
-    })
+    // The leader addresses the app wherever the keys are, so what works anywhere works from a terminal too, quitting
+    // included: only a key pressed on its own is the shell's there.
+    Some(if anywhere { shown.available(command) } else { works(command, shown) })
 }
 
 /// What the press runs where the keys are now, of the commands `reaches` holds.

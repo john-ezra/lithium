@@ -33,27 +33,24 @@ impl Origin {
             (_, Some(Spot::Draft(_))) => ("Draft actions", &[NewThread, Delete]),
             (Layer::Pane(Companion::Terminal(_)), _) => (
                 "Terminal actions",
-                &[TerminalNew, Terminal, TerminalClose, SplitRight, SplitDown, SplitLeft, SplitUp, ZoomPane, PaneMenu],
+                &[TerminalNew, Terminal, ClosePane, SplitRight, SplitDown, SplitLeft, SplitUp, ZoomPane],
             ),
-            (Layer::Pane(Companion::Child(_)), _) => (
-                "Conversation actions",
-                &[RenameCurrent, SettleCurrent, ToggleRead, AddToChat, Steps, Links, DeleteSideChat],
-            ),
-            (Layer::Pane(_), _) => {
-                ("Pane actions", &[PaneMenu, ZoomPane, SplitRight, SplitDown, SplitLeft, SplitUp, ClosePane])
+            (Layer::Pane(Companion::Child(_)), _) => {
+                ("Conversation actions", &[Rename, Settle, ToggleRead, AddToChat, Steps, Links, DeleteSideChat])
             }
+            (Layer::Pane(_), _) => ("Pane actions", &[ZoomPane, SplitRight, SplitDown, SplitLeft, SplitUp, ClosePane]),
             (_, None) if self.thread.is_none() => {
                 ("Draft actions", &[Project, Host, Branch, Worktree, Model, Mode, Delete])
             }
             _ => ("Thread actions", lithium_client::asking::THREAD_ACTIONS),
         };
-        let commands = actions.iter().map(|&action| {
-            if self.row.is_none() && keys::entry_of(action).place == CommandPlace::List {
-                action.counterpart().unwrap_or(action)
-            } else {
-                action
+        // The menu's rows are the list's own forms, of which a terminal names each by its one command, once.
+        let mut commands: Vec<Command> = Vec::new();
+        for command in actions.iter().map(|action| action.goes_by()) {
+            if !commands.contains(&command) {
+                commands.push(command);
             }
-        });
+        }
         palette.prioritize(title, commands);
     }
 }
@@ -79,9 +76,7 @@ impl SearchTarget {
                 Command::Stop => self.turn == current.turn,
                 Command::ToggleRead => self.unseen == current.unseen,
                 Command::Pin => self.placement.map(|p| p.pinned) == current.placement.map(|p| p.pinned),
-                Command::Settle | Command::SettleCurrent => {
-                    self.placement.map(|p| p.settled) == current.placement.map(|p| p.settled)
-                }
+                Command::Settle => self.placement.map(|p| p.settled) == current.placement.map(|p| p.settled),
                 Command::AddToMachine
                 | Command::RemoveProject
                 | Command::RenameProject
@@ -265,6 +260,7 @@ impl Screen {
     }
 
     pub(super) fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
+        let command = self.form(command);
         let entry = keys::entry_of(command);
         let side_chat_lacks = self
             .stack()
@@ -309,17 +305,19 @@ impl Screen {
         // A project's row has commands of its own, and those that rename or delete a thread do nothing on it.
         let listed = keys::COMMANDS.iter().filter(|entry| {
             entry.listed
-                && (entry.command.counterpart().is_none() || entry.place.holds(self.stack().place()))
+                && entry.supported(keys::Host::Terminal)
                 && !(project_row && matches!(entry.command, Command::Delete | Command::Rename))
         });
-        let offered = listed.map(|entry| {
-            let command = entry.command;
+        let offered = listed.map(|listed| {
+            let command = listed.command;
+            // Whom it acts on, and what it is called, are its form's here.
+            let entry = keys::entry_of(self.form(command));
             let unavailable = self.action_reason(app, command);
             let destination = match command {
                 Command::Jump(row) => Spot::jump(&jumps, row),
                 _ => self.destination(command),
             };
-            let target = match self.instance(entry.owner, command, Seat::Keys) {
+            let target = match self.instance(entry.owner, entry.command, Seat::Keys) {
                 _ if let Some(spot) = destination => {
                     search.destinations.insert(command, spot);
                     self.list.title_of(spot)
@@ -329,13 +327,13 @@ impl Screen {
                 _ if entry.owner == Owner::List
                     || matches!(command, Command::ProjectSettings | Command::AddToMachine) =>
                 {
-                    self.action_row(app, command).and_then(|spot| self.list.title_of(spot))
+                    self.action_row(app, entry.command).and_then(|spot| self.list.title_of(spot))
                 }
                 Some(Instance::Pane(opened)) => match opened.companion {
                     Companion::Child(id) => self.daemons.thread(id).map(|t| t.title().into_owned()),
                     _ => None,
                 },
-                _ if !searching::acts_on_page(command) => None,
+                _ if !searching::acts_on_page(entry.command) => None,
                 feature => Some(titled(feature.map_or(Chat::Main, |feature| self.chat_of(&feature)))),
             };
             Offered {
@@ -343,7 +341,7 @@ impl Screen {
                 target,
                 unavailable,
                 title: self.command_title(app, command),
-                slash: crate::slash::name(command),
+                slash: crate::slash::name(entry.command),
                 key: unavailable.is_none().then(|| self.action_key(app, command)).flatten(),
             }
         });
@@ -351,6 +349,7 @@ impl Screen {
     }
 
     pub(super) fn command_title(&self, app: &App, command: Command) -> &'static str {
+        let command = self.form(command);
         let entry = keys::entry_of(command);
         if entry.owner == Owner::Shell {
             return self.shell_title(command);

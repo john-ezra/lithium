@@ -331,7 +331,7 @@ mod tests {
         app.press("enter");
         assert_eq!(asked(&sent), LinearAsk::Connect { key: KEY.to_owned() });
         (0..2).for_each(|_| app.press("escape"));
-        app.press("alt+i");
+        crate::testing::shortcut(&app, "p i");
         settled(&app);
         assert_eq!(asked(&sent), LinearAsk::Status);
         let project = project_of(PROJECT);
