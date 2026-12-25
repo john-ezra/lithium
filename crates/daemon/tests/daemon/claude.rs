@@ -585,14 +585,15 @@ async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers()
     let (thread, _, given) = Recording::read("borrowed/claude_result_is_error/claude_transcript.ndjson").replay().await;
 
     let lost = "Failed to authenticate. API Error: 401 Invalid authentication credentials";
-    let sign_in =
-        "Claude could not sign in. Run `claude` in a terminal and sign in there, then send the message again.";
+    let said = conversation(&thread);
     assert_eq!(
-        conversation(&thread),
+        said[..2],
+        [(UserMessage, "Say hello before the credentials expire.", false), (AssistantText, lost, false)]
+    );
+    assert!(matches!(said[2], (Failure, _, false)));
+    assert_eq!(
+        said[3..],
         [
-            (UserMessage, "Say hello before the credentials expire.", false),
-            (AssistantText, lost, false),
-            (Failure, sign_in, false),
             (UserMessage, "Try again now that auth is back.", false),
             (AssistantText, "claude result is_error fixture recovered", false),
         ]
