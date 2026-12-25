@@ -350,7 +350,9 @@ Management starts off. Turn it on in **Settings > Skills & Instructions** to lin
 
 The hub keeps a private copy of every shared skill, the shared global file and supporting documents. Its local selections control which files it uses. Members send and receive updates through the hub and keep working on local copies while it is offline. Moving the hub transfers the shared library.
 
-When upgrading an existing group, update the hub first. Earlier hubs keep only their local selection. Reconnect machines with shared files so the hub can collect their latest versions before you take them offline.
+Use **Stop sharing** to end updates and keep existing files and links on each machine. Starting again creates a fresh shared library from the folder you approve, even on the same machine. To add or remove recipients while keeping the current library, change the selection of machines.
+
+When upgrading an existing group, update the hub first. Reconnect machines with shared files so the hub can collect their latest versions before you take them offline.
 
 Select a machine to inspect its setup or configure its library. When the hub forwards a conflict review between two other machines, the review lists the files that differ. Open the library on the machine you selected to compare the text of unpublished edits.
 
