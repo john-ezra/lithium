@@ -26,8 +26,21 @@ impl Configuration {
 
     pub(super) fn enrol(&self, roster: &Roster, machines: &Machines) -> io::Result<()> {
         let mut settings = self.read()?;
+        let publication = roster.publication();
+        // Bind a pre-upgrade approval to its existing group without moving its history.
+        if let Some(approval) = settings.peers.as_mut()
+            && approval.publication.is_none()
+            && publication.is_some_and(|p| p.number == 0)
+        {
+            approval.publication = publication;
+            self.save(settings.clone())?;
+        }
+        let changed = settings.peers.as_ref().is_some_and(|p| p.publication != publication);
+        if changed {
+            settings.peer_plans.clear();
+        }
         let Some(plan) = roster.participation(machines)? else {
-            if settings.following || roster.distribution().is_some() && settings.peers.is_some() {
+            if changed || settings.following || roster.distribution().is_some() && settings.peers.is_some() {
                 if settings.following {
                     settings.native_skills.clear();
                 }
@@ -39,7 +52,7 @@ impl Configuration {
         };
         if settings.following {
             settings.approved_library()?;
-            if settings.peers.as_ref().is_some_and(|p| p.plan == plan) {
+            if !changed && settings.peers.as_ref().is_some_and(|p| p.plan == plan) {
                 return Ok(());
             }
         }
@@ -55,7 +68,7 @@ impl Configuration {
             settings.select_library(home.to_owned(), home, true)?;
             settings.instructions = Some("AGENTS.md".to_owned());
         }
-        settings.follow(self.home.path(), plan)?;
+        settings.follow(self.home.path(), plan, roster)?;
         self.save(settings)
     }
 
@@ -78,10 +91,16 @@ impl Configuration {
 }
 
 impl Settings {
-    pub(super) fn follow(&mut self, home: &std::path::Path, plan: PeerPlan) -> io::Result<()> {
+    pub(super) fn follow(&mut self, home: &std::path::Path, plan: PeerPlan, roster: &Roster) -> io::Result<()> {
         let root = self.source.as_ref().ok_or_else(|| io::Error::other("Choose a library."))?;
         let receiver = plan.receive_only;
-        self.peers = Some(self.approve_peers(&root.display().to_string(), &self.instructions, plan, home)?);
+        self.peers = Some(self.approve_peers(
+            &root.display().to_string(),
+            &self.instructions,
+            plan,
+            home,
+            roster.publication(),
+        )?);
         if receiver
             && self.instructions.is_none()
             && root.join("AGENTS.md").symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)

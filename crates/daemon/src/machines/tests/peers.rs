@@ -732,3 +732,38 @@ async fn hub_can_enable_a_shared_skill_while_the_source_is_offline() {
         .unwrap();
     assert_eq!(fs::read_to_string(root.join("skills/check/SKILL.md")).unwrap(), "shared");
 }
+
+#[tokio::test]
+async fn a_new_library_does_not_redistribute_the_previous_sources_files() {
+    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
+    let (hub, receiver, address) = paired().await;
+    let other = Daemon::new();
+    assert_eq!(other.pair("hub", address, &hub.allow("other").await).await, MachinesAnswer::Done);
+    let id = |daemon: &Daemon| daemon.machines.key().unwrap().public().member_id();
+    let old = SkillDistribution { source: Some(id(&hub)), enabled: [id(&hub), id(&receiver)].into() };
+    let new = SkillDistribution { source: Some(id(&hub)), enabled: [id(&hub), id(&receiver), id(&other)].into() };
+    let set = |expected, desired| Configure::Distribute(Box::new(DistributionChange { expected, desired }));
+    let file = hub.create_library().await.join("skills/retired/SKILL.md");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(&file, "private after withdrawal").unwrap();
+    hub.configure(set(Default::default(), old.clone())).await;
+    receiver.sync("Mac mini").await;
+    let kept = receiver.store.home().path().join("skills/retired/SKILL.md");
+    assert!(kept.exists());
+    hub.configure(set(old.clone(), Default::default())).await;
+    let replacement = hub.directory.beside("replacement");
+    hub.configure(Configure::CreateAt(replacement.display().to_string())).await;
+    fs::create_dir(replacement.join("skills/new")).unwrap();
+    fs::write(replacement.join("skills/new/SKILL.md"), "fresh").unwrap();
+    // The returning member missed both changes and sees the same source and recipients.
+    hub.configure(set(Default::default(), old.clone())).await;
+    receiver.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(kept).unwrap(), "private after withdrawal");
+    assert_eq!(fs::read_to_string(receiver.store.home().path().join("skills/new/SKILL.md")).unwrap(), "fresh");
+
+    hub.configure(set(old, new)).await;
+    other.sync("hub").await;
+    assert_eq!(fs::read_to_string(other.store.home().path().join("skills/new/SKILL.md")).unwrap(), "fresh");
+    assert!(!other.store.home().path().join("skills/retired").exists());
+    assert!(!replacement.join("skills/retired").exists());
+}

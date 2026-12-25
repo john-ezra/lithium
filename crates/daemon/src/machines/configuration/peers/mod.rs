@@ -9,7 +9,7 @@ pub(super) use removal::Removal;
 mod watch;
 
 use super::{Configuration, Machines, PublicKey, Roster, Settings, lock, source};
-use crate::machines::library::{INSTRUCTIONS, Packet, Partner, Profile, Record, SKILL};
+use crate::machines::library::{INSTRUCTIONS, Offer, Packet, Partner, Profile, Publication, Record, SKILL};
 use crate::machines::{files::read_key, noise};
 use crate::thread::ListChange;
 use lithium_protocol::configuration::{AgentFolder, LibraryItem, PeerPlan, PeerUpdates};
@@ -23,6 +23,8 @@ use std::sync::Arc;
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Approval {
     library: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) publication: Option<Publication>,
     pub(super) plan: PeerPlan,
 }
 
@@ -48,6 +50,7 @@ impl Settings {
         instructions: &Option<String>,
         plan: PeerPlan,
         home: &Path,
+        publication: Option<Publication>,
     ) -> io::Result<Approval> {
         if self.source.as_deref() != Some(Path::new(folder)) || &self.instructions != instructions {
             return Err(io::Error::other("The library changed. Refresh and review it again."));
@@ -64,7 +67,7 @@ impl Settings {
         {
             return Err(io::Error::other("Select a global file from the library."));
         }
-        Ok(Approval { library: files::library_id(&path)?, plan })
+        Ok(Approval { library: files::library_id(&path)?, publication, plan })
     }
 }
 
@@ -99,14 +102,22 @@ impl Round {
         blocked
     }
 
-    fn offer(&mut self, unit: &str, record: &Record, editor: bool, partner: &Partner<'_>) {
+    fn offer(&mut self, unit: &str, record: &Record, offer: Offer, partner: &Partner<'_>) {
         if let Partner::Remote(remote) = partner {
-            self.packet.offer(unit, record, editor, remote, &mut self.size);
+            self.packet.offer(unit, record, offer, remote, &mut self.size);
         }
     }
 }
 
 impl Configuration {
+    fn history(&self, library: &str, roster: &Roster) -> PathBuf {
+        let folder = self.file.with_file_name("library-peers").join(library);
+        match roster.publication() {
+            Some(publication) if publication.number != 0 => folder.join(publication.directory()),
+            _ => folder,
+        }
+    }
+
     pub(super) fn peer_updates(
         &self,
         settings: &Settings,
@@ -146,7 +157,9 @@ impl Configuration {
         mut partner: Partner<'_>,
         review: Option<&str>,
     ) -> Round {
-        let Some(approval) = &settings.peers else { return Round::default() };
+        let Some(approval) = settings.peers.as_ref().filter(|p| p.publication == roster.publication()) else {
+            return Round::default();
+        };
         let mut plan = approval.plan.clone();
         plan.receive_only |= machines.standing().kind == MachineKind::Worker;
         let mut profile = Profile {
@@ -180,7 +193,18 @@ impl Configuration {
         let editor = !profile.plan.receive_only;
         let key = read_key(&machines.directory)?.ok_or_else(|| io::Error::other("Missing pairing identity."))?.public();
         let (root, library) = settings.approved_library()?;
-        let archive = self.file.with_file_name("library-peers").join(library);
+        let archive = self.history(library, roster);
+        // A receiver advertises what it has so the hub can skip unchanged files.
+        // Only the chosen source can seed or extend a managed publication.
+        let offer = |edits: bool| {
+            if settings.following && !editor {
+                Offer::InventoryOnly
+            } else if edits {
+                Offer::Edits
+            } else {
+                Offer::Accepted
+            }
+        };
         let paths = source::NativePaths::at(root)?;
         let local = settings.units(root, self.home.path())?;
         let mut units = local.clone();
@@ -216,12 +240,12 @@ impl Configuration {
                 Some(record) => record,
                 None => Record::new(name.to_owned())?,
             };
-            let mut receive = |record: &mut Record, editor| match partner {
+            let mut receive = |record: &mut Record, edits| match partner {
                 Partner::Inspect => Ok(false),
                 Partner::Remote(remote) => {
                     Ok(record.receive(remote.known(&unit), offered.remove(&unit).unwrap_or_default()))
                 }
-                Partner::Local(group) => group.exchange(&unit, record, editor),
+                Partner::Local(group) => group.exchange(&unit, record, offer(edits)),
             };
             // Only the spelling actually listed on disk can supply a local edit. Keep
             // a colliding peer version under its own name in the private archive.
@@ -251,7 +275,7 @@ impl Configuration {
                     {
                         result.packet.blocked.insert(unit.clone());
                     }
-                    result.offer(&unit, &record, false, partner);
+                    result.offer(&unit, &record, offer(false), partner);
                     continue;
                 }
             };
@@ -319,7 +343,7 @@ impl Configuration {
             {
                 profile.available.push(skill.to_owned());
             }
-            result.offer(&unit, &record, offer_edits, partner);
+            result.offer(&unit, &record, offer(offer_edits), partner);
             if record.conflict(editor) {
                 let authors: Vec<_> =
                     record.versions(editor).iter().map(|v| resolve::author(roster, key, v.revision.author)).collect();

@@ -2,8 +2,8 @@
 //! inherit another group's files just because the same machine is its hub.
 
 use super::{
-    Change, Listing, Machines, Packet, Partner, Profile, PublicKey, Record, Revision, Roster, SKILL, Version, lock,
-    package,
+    Change, Listing, Machines, Offer, Packet, Partner, Profile, PublicKey, Publication, Record, Revision, Roster,
+    SKILL, Version, lock, package,
 };
 use crate::machines::{
     files,
@@ -57,7 +57,7 @@ impl Packet {
         &mut self,
         unit: &str,
         record: &Record,
-        editor: bool,
+        offer: Offer,
         remote: &Packet,
         size: &mut usize,
     ) {
@@ -65,9 +65,10 @@ impl Packet {
         if remote.profile.as_ref().is_none_or(|p| !p.permits(unit)) {
             return;
         }
-        for version in record.versions(editor) {
+        for version in record.versions(offer == Offer::Edits) {
             inventory.entry(unit.to_owned()).or_default().push(version.revision.clone());
-            if !record.incomplete()
+            if offer != Offer::InventoryOnly
+                && !record.incomplete()
                 && !remote.blocked.contains(unit)
                 && remote.inventory.is_some()
                 && !remote.known(unit).iter().any(|r| r.covers(&version.revision))
@@ -84,8 +85,8 @@ impl Packet {
 
 impl Archive {
     fn path(machines: &Machines, roster: &Roster) -> io::Result<PathBuf> {
-        let group = roster.group_id().ok_or_else(|| io::Error::other("Missing group information."))?;
-        Ok(machines.directory.join("library").join(format!("{:032x}", u128::from_le_bytes(group))))
+        let publication = roster.publication().ok_or_else(|| io::Error::other("Missing group information."))?;
+        Ok(machines.directory.join("library").join(publication.directory()))
     }
 
     pub(super) fn open(machines: &Machines, roster: &Roster) -> io::Result<Self> {
@@ -121,11 +122,11 @@ impl Archive {
     /// The hub's own selected files participate just like a member's. A draft
     /// is acknowledged only after it is durable in the group archive.
     #[cfg(unix)]
-    pub(in crate::machines) fn exchange(&mut self, unit: &str, local: &mut Record, editor: bool) -> io::Result<bool> {
-        if !local.incomplete() {
+    pub(in crate::machines) fn exchange(&mut self, unit: &str, local: &mut Record, offer: Offer) -> io::Result<bool> {
+        if offer != Offer::InventoryOnly && !local.incomplete() {
             let held = self.records.get(unit);
             let versions = local
-                .versions(editor)
+                .versions(offer == Offer::Edits)
                 .into_iter()
                 .filter(|v| held.is_none_or(|r| !r.accepted.iter().any(|a| a.revision.covers(&v.revision))))
                 .cloned()
@@ -168,7 +169,7 @@ impl Archive {
             Packet { profile: Some(profile), inventory: remote.ready().then(BTreeMap::new), ..Packet::default() };
         let mut size = 0;
         for (unit, record) in &self.records {
-            packet.offer(unit, record, false, remote, &mut size);
+            packet.offer(unit, record, Offer::Accepted, remote, &mut size);
         }
         packet.hub = Some(listing);
         packet
@@ -206,7 +207,7 @@ impl Machines {
 
     // The roster freeze excludes new publications until the move is committed
     // or released. Include approved edits here even when all members are away.
-    fn frozen_library(&self, next: PublicKey) -> Result<([u8; 16], Archive), String> {
+    fn frozen_library(&self, next: PublicKey) -> Result<(Publication, Archive), String> {
         let _writing = lock(&self.writing);
         let roster = self.roster()?;
         if roster.moving != Some(next)
@@ -218,7 +219,7 @@ impl Machines {
         }
         let mut archive = Archive::open(self, &roster).map_err(said)?;
         self.configuration.library_round(self, &roster, None, Partner::Local(&mut archive)).map_err(said)?;
-        Ok((roster.group_id().ok_or("Missing group information.")?, archive))
+        Ok((roster.publication().ok_or("Missing group information.")?, archive))
     }
 
     pub(in crate::machines) async fn transfer_library(
@@ -226,9 +227,10 @@ impl Machines {
         next: PublicKey,
         addresses: &[SocketAddr],
     ) -> Result<(), String> {
-        let (group, archive) = self.frozen_library(next)?;
-        let send = async |packet| {
-            let request = Operation::StoreLibrary { group, packet: Box::new(packet) };
+        let (publication, archive) = self.frozen_library(next)?;
+        let send = async |mut packet: Packet| {
+            packet.publication = Some(publication);
+            let request = Operation::StoreLibrary { packet: Box::new(packet) };
             match self.operation(next, addresses.to_owned(), request).await? {
                 Outcome::Ready => Ok(()),
                 _ => Err("The replacement hub did not confirm the shared library.".to_owned()),
@@ -252,21 +254,14 @@ impl Machines {
                 size += bytes;
             }
         }
-        if !packet.changes.is_empty() {
-            send(packet).await?;
-        }
-        Ok(())
+        // Even an empty publication needs a successor that understands its number.
+        send(packet).await
     }
 
-    pub(in crate::machines) fn store_library(
-        &self,
-        caller: PublicKey,
-        group: [u8; 16],
-        mut packet: Packet,
-    ) -> Result<(), String> {
+    pub(in crate::machines) fn store_library(&self, caller: PublicKey, mut packet: Packet) -> Result<(), String> {
         let _writing = lock(&self.writing);
         let roster = self.roster()?;
-        if !roster.enabled(caller) || roster.hub() != Some(caller) || roster.group_id() != Some(group) {
+        if !roster.enabled(caller) || roster.hub() != Some(caller) || roster.publication() != packet.publication {
             return Err("Only the current hub can transfer this group's shared library.".into());
         }
         Archive::open(self, &roster).map_err(said)?.receive(&mut packet).map_err(said)
