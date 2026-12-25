@@ -7,7 +7,7 @@ use crate::data::{ItemKind, Thread, ThreadId, ThreadState};
 use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{Machine, ThreadAt};
 use crate::page_bar;
-use crate::standing::ThreadStanding;
+use crate::standing::{ThreadStanding, waiting};
 use crate::thread_list::ThreadList;
 use crate::unsent::Draft;
 
@@ -66,7 +66,7 @@ pub fn status(down: Option<&str>, thread: Option<&Thread>, follows: bool) -> Str
         (None, Some(_)) if !follows => page_bar::REFRESHING.to_owned(),
         (None, Some(thread)) if thread.place.settled.is_some() => "settled".to_owned(),
         (None, Some(thread)) if thread.state() == ThreadState::Waiting => {
-            thread.wait_reason().unwrap_or_else(|| "waiting".to_owned())
+            waiting(thread).unwrap_or_else(|| "waiting".to_owned())
         }
         (None, Some(thread)) => ThreadStanding::of(thread).word().to_owned(),
         (None, None) => String::new(),

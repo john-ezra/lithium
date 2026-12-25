@@ -1682,23 +1682,26 @@ impl Screen {
         // As T3 Code's thread says its side chat waits: one whose pane is not on screen asks nowhere to be seen.
         let listed = self.list.read();
         let family = self.list.family();
-        let children = shown.map(|at| family.children_activity(&listed, at)).unwrap_or_default();
         let side_chats = shown.map(|shown| listed.side_chats(shown)).unwrap_or_default();
         let asking = |(id, summary): &(ThreadAt, &ThreadSummary)| {
             listed.activity_current(id.machine)
                 && summary.state == ThreadState::Asking
                 && self.laid.area(Pane::Companion(Companion::Child(*id))).is_none()
         };
-        let (title, project) = match &*page.shown {
+        let (title, project, activity) = match &*page.shown {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                (self.list.titled(self.on, &thread), self.list.on(self.on).project_title(thread.project))
+                let activity = page_bar::activity(&thread, self.on, &family, &listed, &self.machines.read(), || {
+                    self.daemons.delegated(ThreadAt::new(self.on, thread.id))
+                });
+                (self.list.titled(self.on, &thread), self.list.on(self.on).project_title(thread.project), activity)
             }
-            PageContents::New(_) => {
+            PageContents::New(new) => {
                 let folder = self.daemons.unsent().new_thread().folder.clone();
                 let project = listed.project_in(self.on, &folder).map(|project| project.id);
-                (String::new(), project.and_then(|project| self.list.on(self.on).project_title(project)))
+                let project = project.and_then(|project| self.list.on(self.on).project_title(project));
+                (String::new(), project, page_bar::new_thread(new.starting()))
             }
         };
         let keyed = match self.stack().keys() {
@@ -1724,9 +1727,7 @@ impl Screen {
             project,
             awaiting_projects: main && self.awaiting_projects(),
             asking: asking.unwrap_or_default(),
-            child: children
-                .source
-                .and_then(|(at, kind)| Some((at.machine, page_bar::child_said(kind, listed.threads.get(&at)?)?))),
+            activity,
             down: self.daemons.down(self.on),
             not_listed: if main { self.list.not_listed(app) } else { Vec::new() },
             updates: if main { self.dialogs.borrow().settings.updates.unseen() } else { 0 },

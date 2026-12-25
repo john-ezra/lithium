@@ -3,19 +3,17 @@
 //! several. Where the bar is too narrow for all of it, [`Parts::fit`] drops parts in one order, so a narrower bar
 //! never shows what a wider one did not. Each app measures its own text, through [`Measure`].
 
-use crate::data::{IssueLink, Thread, ThreadState, ThreadSummary};
-use crate::family::ActivityKind;
-use crate::machine::Machine;
+use crate::data::{IssueLink, Thread, ThreadId, ThreadState};
+use crate::family::{ActivityKind, Family};
+use crate::machine::{Machine, Roster, ThreadAt};
 use crate::measure::Measure;
 use crate::palette::Tone;
-use crate::standing::{ThreadStanding, running_badge, watch_holds_for};
+use crate::standing::{ThreadStanding, agent_name, awaited_agents, running_badge, watch_holds_for};
 use crate::terminal_pane::label as terminal_label;
+use crate::thread_list::ThreadList;
 
 /// A new thread's title.
 pub const NEW_THREAD: &str = "new thread";
-
-/// How a thread stands while the conversation is being rewound.
-pub const REWINDING: &str = "rewinding conversation";
 
 /// How the page stands while the app catches up with the thread's daemon.
 pub const REFRESHING: &str = "refreshing";
@@ -39,60 +37,103 @@ pub fn badge(links: &[IssueLink]) -> String {
 /// A thread's title, with the title of the thread it does a task for, where it has one.
 pub fn titled(title: &str, parent: Option<&str>) -> String {
     match parent.filter(|parent| !parent.is_empty()) {
-        Some(parent) => format!("{title} · for {parent}"),
+        Some(parent) => format!("{} · for {parent}", agent_name(title)),
         None => title.to_owned(),
     }
 }
 
-/// What the child thread whose work holds the page's thread is doing, with its name.
-pub fn child_said(kind: ActivityKind, child: &ThreadSummary) -> Option<String> {
-    let name = if child.title.is_empty() { &child.agent } else { &child.title };
-    let reason = match kind {
-        ActivityKind::TerminalOpen => "terminal open",
-        ActivityKind::TerminalWorking | ActivityKind::TerminalBlocked => {
-            let terminal = terminal_label(*child.activity.terminals.first()?);
-            return Some(format!("{terminal} · {name}"));
-        }
-        ActivityKind::Asking => "asking",
-        ActivityKind::Unconfirmed => "status unknown",
-        ActivityKind::Waiting => child.activity.waiting_on.as_deref().unwrap_or("waiting"),
-        ActivityKind::Working => "working",
-        ActivityKind::Running => {
-            child.activity.commands.first().map_or("command running", |command| &command.description)
-        }
-    };
-    Some(format!("{reason} · {name}"))
+/// Keep the agent's name separate so a long name cannot push the request itself off the bar.
+#[derive(Default)]
+pub enum Activity {
+    #[default]
+    Idle,
+    Starting,
+    Rewinding,
+    NeedsInput {
+        name: String,
+        machine: Option<String>,
+    },
+    Thread {
+        state: String,
+        tone: Tone,
+    },
 }
 
-/// How the thread stands, in words: its own standing, what holds it, the child it waits on with the machine that
-/// child is on where it is not `on`, which `name` names, and its terminal.
+pub fn new_thread(starting: bool) -> Activity {
+    if starting { Activity::Starting } else { Activity::Idle }
+}
+
+/// The parent's state already accounts for work it delegated. A child can still need attention, or have
+/// a command or terminal running after its task ends.
 pub fn activity(
     thread: &Thread,
-    child: Option<&(Machine, String)>,
     on: Machine,
-    name: impl Fn(Machine) -> String,
-) -> String {
+    family: &Family,
+    list: &ThreadList,
+    roster: &Roster,
+    delegated: impl FnOnce() -> Vec<ThreadId>,
+) -> Activity {
+    use ThreadStanding::In;
+    let own = ThreadStanding::of(thread);
+    let children = family.children_activity(list, ThreadAt::new(on, thread.id));
+    let attention = matches!(children.kind(), Some(ActivityKind::TerminalBlocked | ActivityKind::Unconfirmed));
+    let mut child = None;
+    if let Some((at, kind)) = children.source
+        && own != In(ThreadState::Asking)
+    {
+        // The review prompt takes local requests in delegation order. A remote request has no local prompt.
+        let at = if kind == ActivityKind::Asking && list.activity_current(on) {
+            delegated()
+                .into_iter()
+                .map(|id| ThreadAt::new(on, id))
+                .find(|id| list.threads.get(id).is_some_and(|t| t.state == ThreadState::Asking))
+                .unwrap_or(at)
+        } else {
+            at
+        };
+        let summary = &list.threads[&at];
+        let title = if summary.title.is_empty() { &summary.agent } else { &summary.title };
+        let name = if summary.side_chat { title } else { agent_name(title) };
+        let machine = || (at.machine != on).then(|| roster.name(at.machine));
+        let activity = &summary.activity;
+        let busy = matches!(own, In(ThreadState::Working | ThreadState::Waiting));
+        let reason = match kind {
+            ActivityKind::Asking => return Activity::NeedsInput { name: name.to_owned(), machine: machine() },
+            ActivityKind::Unconfirmed => Some("status unknown".to_owned()),
+            ActivityKind::TerminalOpen => Some("terminal open".to_owned()),
+            ActivityKind::TerminalWorking | ActivityKind::TerminalBlocked => {
+                activity.terminals.first().copied().map(terminal_label)
+            }
+            ActivityKind::Running => {
+                Some(activity.commands.first().map_or("command running", |command| &command.description).to_owned())
+            }
+            ActivityKind::Working | ActivityKind::Waiting if busy => None,
+            ActivityKind::Working => Some("working".to_owned()),
+            ActivityKind::Waiting => Some(activity.waiting_on.clone().unwrap_or_else(|| "waiting".to_owned())),
+        };
+        child = reason.map(|reason| {
+            let place = machine().map(|m| format!(" on {m}")).unwrap_or_default();
+            format!("{reason} · {name}{place}")
+        });
+    }
     let mut parts = Vec::new();
     let terminal = thread.terminal_hints().next();
-    match ThreadStanding::of(thread) {
+    match own {
         ThreadStanding::Running | ThreadStanding::TerminalOpen | ThreadStanding::TerminalBlocked => {}
-        ThreadStanding::In(ThreadState::Idle) if child.is_some() || terminal.is_some() => {}
-        // As T3 Code's status line says of a settled thread: a side chat has no row on the Settled shelf to show it.
-        ThreadStanding::In(ThreadState::Idle) if thread.side_chat_of().is_some() && thread.place.settled.is_some() => {
+        In(ThreadState::Idle) if child.is_some() || terminal.is_some() => {}
+        In(ThreadState::Idle) if thread.side_chat_of().is_some() && thread.place.settled.is_some() => {
             parts.push("settled".to_owned());
         }
-        ThreadStanding::In(ThreadState::Waiting) => {
-            if thread.running_turn.is_some() || thread.awaits_a_command() || child.is_none() {
-                parts.push(thread.wait_reason().unwrap_or_else(|| "waiting".to_owned()));
-            }
+        In(ThreadState::Working | ThreadState::Waiting) if attention => {}
+        In(ThreadState::Waiting) => {
+            let agents = awaited_agents(thread, |task| roster.child_machine_name(on, task));
+            let wait = agents.map(|agents| format!("waiting for {agents}")).or_else(|| thread.wait_reason());
+            parts.push(wait.unwrap_or_else(|| "waiting".to_owned()));
         }
         own => parts.push(own.word().to_owned()),
     }
     parts.extend(watch_holds_for(thread));
-    if let Some((machine, label)) = child {
-        let place = if *machine == on { String::new() } else { format!(" on {}", name(*machine)) };
-        parts.push(format!("{label}{place}"));
-    }
+    parts.extend(child);
     if let Some(hint) = terminal {
         let mut label = if hint.unknown() && thread.terminals.len() == 1 {
             "terminal open".to_owned()
@@ -105,58 +146,55 @@ pub fn activity(
         }
         parts.push(label);
     }
-    parts.join(" · ")
-}
-
-/// How a new thread stands.
-pub fn new_thread_state(starting: bool) -> &'static str {
-    if starting { "starting" } else { "idle" }
+    let tone = if attention { Tone::Warning } else { own.tone() };
+    Activity::Thread { state: parts.join(" · "), tone }
 }
 
 /// What the bar says at its right.
 pub struct Status<'a> {
-    /// What is said of the daemon, where its link is down: [`crate::down::word`].
     pub down: Option<&'a str>,
-    /// Whether the app is catching up with the daemon for the thread shown.
     pub catching_up: bool,
-    /// How the thread stands: [`activity`], [`new_thread_state`] or [`REWINDING`].
-    pub state: &'a str,
-    /// The thread's commands running.
+    pub activity: &'a Activity,
     pub commands: u32,
-    /// The name of the machine the thread is on, where the app shows several.
     pub machine: Option<&'a str>,
 }
 
 impl Status<'_> {
-    pub fn said(&self) -> String {
-        let said = match self.down {
-            Some(down) => down.to_owned(),
-            None if self.catching_up => REFRESHING.to_owned(),
-            None => {
-                let running = Some(running_badge(0, self.commands, false)).filter(|running| !running.is_empty());
-                let state = Some(self.state.to_owned()).filter(|state| !state.is_empty());
-                [state, running].into_iter().flatten().collect::<Vec<_>>().join(" · ")
-            }
-        };
-        match self.machine {
-            Some(machine) => format!("on {machine} · {said}"),
-            None => said,
-        }
-    }
-
-    /// Its color: a warning while the daemon is out of reach or being caught up with, else that of how the thread
-    /// stands, where `standing` says it, and muted where not, as of a new thread or one being rewound.
-    pub fn tone(&self, standing: Option<ThreadStanding>) -> Tone {
-        match standing {
+    pub fn tone(&self) -> Tone {
+        match self.activity {
             _ if self.down.is_some() || self.catching_up => Tone::Warning,
-            Some(standing) => standing.tone(),
-            None => Tone::Muted,
+            Activity::NeedsInput { .. } => Tone::Warning,
+            Activity::Thread { tone, .. } => *tone,
+            _ => Tone::Muted,
         }
     }
 
     /// As much of what it says as the bar gives it, of `room` for the whole bar.
-    pub fn fitted(&self, room: usize, measure: &impl Measure) -> String {
-        measure.cut(&self.said(), room.saturating_sub((room / 4).min(measure.chars(STATUS_MOST))))
+    pub fn fitted(&self, room: usize, measure: &impl Measure, line: impl Fn(&str) -> String) -> String {
+        let room = room.saturating_sub((room / 4).min(measure.chars(STATUS_MOST)));
+        let place = self.machine.map(|m| format!("on {m} · ")).unwrap_or_default();
+        if let Some(down) = self.down.or(self.catching_up.then_some(REFRESHING)) {
+            return measure.cut(&format!("{place}{down}"), room);
+        }
+        let state = match self.activity {
+            Activity::Idle => "idle".to_owned(),
+            Activity::Starting => "starting".to_owned(),
+            Activity::Rewinding => "rewinding conversation".to_owned(),
+            Activity::Thread { state, .. } => line(state),
+            Activity::NeedsInput { name, machine } => {
+                let remote = machine.as_ref().map(|m| format!(" on {}", line(m))).unwrap_or_default();
+                let suffix = format!("{remote} needs input");
+                let left = room.saturating_sub(measure.width(&place) + measure.width(&suffix));
+                let name = measure.cut(&line(name), left);
+                if name.is_empty() {
+                    return measure.cut("needs input", room);
+                }
+                format!("{name}{suffix}")
+            }
+        };
+        let running = running_badge(0, self.commands, false);
+        let said = [state, running].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+        measure.cut(&format!("{place}{said}"), room)
     }
 }
 
