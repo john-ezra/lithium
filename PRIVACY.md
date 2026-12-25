@@ -52,7 +52,9 @@ Members exchange addresses, public keys and available Tailscale device IDs. If y
 
 Lithium never broadcasts its presence or scans for devices on a local network. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can inspect the invitation and pair within five minutes, so share it privately. Copying a link places it on your clipboard. You can revoke unused links on the machine that issued them.
 
-You choose where to share skills, instructions and private project files. Turning off sharing leaves existing copies in place. If you delete a shared skill, each machine that had it keeps a recovery copy for 30 days.
+The hub keeps a copy of every skill, instruction file and supporting document you share with the group, even if its own agents use none of them. It sends updates to machines that select them. Moving the hub copies the shared library to the new hub. Local-only skills stay on your machine. Stopping group sharing leaves existing files and links in place. If you start sharing again, only the files from the folder you approve enter the new shared library. The hub records a new publication number so machines that were offline can recognize the change. If you delete a shared skill, each machine that had it keeps a recovery copy for 30 days.
+
+You choose which checkouts receive private project files. They exchange those files directly.
 
 The masked secret field saves the value in a file Git ignores and keeps it out of chat. Agents and commands with file access can read it. Selected files also go to new worktrees.
 

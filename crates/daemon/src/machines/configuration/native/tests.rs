@@ -226,7 +226,8 @@ fn the_machine_selection_limits_new_links_without_withdrawing_existing_ones() {
         (SkillSelection::Selected(Default::default()), Install::Automatic, true),
     ] {
         let plan = lithium_protocol::configuration::PeerPlan { skills, receive_only: false };
-        settings.peers = Some(settings.approve_peers(&library.folder.path, &None, plan, &library.private).unwrap());
+        settings.peers =
+            Some(settings.approve_peers(&library.folder.path, &None, plan, &library.private, None).unwrap());
         let review = library.review(&settings, SkillSelection::All);
         assert!(settings.install(&review, mode).is_empty());
         assert_eq!(link.join("SKILL.md").is_file(), linked);

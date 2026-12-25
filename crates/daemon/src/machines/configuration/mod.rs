@@ -4,10 +4,12 @@ mod peers;
 mod personal_skills;
 mod source;
 
-use super::library::{LocalLibrary, Packet, Pending, Reports};
+use super::library::{LocalLibrary, Packet, Partner, Pending, Reports};
 use super::{Machines, lock, noise::PublicKey, roster::Roster};
 use crate::store;
-use lithium_protocol::configuration::{AgentFolder, Configuration as Status, Configure, Harness, PersonalSkills};
+use lithium_protocol::configuration::{
+    AgentFolder, Configuration as Status, Configure, Harness, PeerPlan, PersonalSkills,
+};
 use lithium_protocol::{Home, encode};
 pub(crate) use native::UninstallLibrary;
 use personal_skills::Profiles;
@@ -112,11 +114,10 @@ impl LocalLibrary for Configuration {
         &self,
         machines: &Machines,
         roster: &Roster,
-        peer: PublicKey,
-        contact: bool,
-        remote: Option<Packet>,
+        report: Option<(PublicKey, Option<PeerPlan>)>,
+        partner: Partner<'_>,
     ) -> io::Result<(Packet, bool)> {
-        machines.peer_round(self, roster, peer, contact, remote)
+        self.peer_round(machines, roster, report, partner)
     }
 
     fn is_library_merge(&self, folder: &str) -> bool {
@@ -241,7 +242,9 @@ impl Configuration {
             }
             Configure::Peers { folder, instructions, plan } => {
                 settings.peers = plan
-                    .map(|plan| settings.approve_peers(&folder, &instructions, plan, self.home.path()))
+                    .map(|plan| {
+                        settings.approve_peers(&folder, &instructions, plan, self.home.path(), roster.publication())
+                    })
                     .transpose()?;
             }
             Configure::NativeSkills(request) => {
@@ -309,7 +312,7 @@ impl Configuration {
         }
         let changed = before.source != settings.source || before.instructions != settings.instructions;
         if selecting && let Some(plan) = participation {
-            settings.follow(self.home.path(), plan)?;
+            settings.follow(self.home.path(), plan, roster)?;
             refresh = true;
         } else if changed {
             settings.peers = None;

@@ -25,9 +25,25 @@ pub struct SkillDistribution {
     pub enabled: std::collections::BTreeSet<crate::MemberId>,
 }
 
-/// Publish only if the group still has the selection the user reviewed.
+/// A source can be replaced on the same machine with the same recipients.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publication {
+    pub group: [u8; 16],
+    pub number: u64,
+}
+
+impl Publication {
+    /// Only a library that predates publication numbers can accept an unnumbered message.
+    pub fn accepts(self, incoming: Option<Self>) -> bool {
+        incoming.map_or(self.number == 0, |p| self == p)
+    }
+}
+
+/// Publish only if the group still has the library and selection the user reviewed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DistributionChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Publication>,
     pub expected: SkillDistribution,
     pub desired: SkillDistribution,
 }
@@ -258,6 +274,8 @@ pub struct PeerPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerUpdates {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_skills: Vec<String>,
     pub status: String,
     pub plan: Option<PeerPlan>,
     pub worker: bool,
@@ -354,10 +372,19 @@ pub struct ConflictFile {
 pub struct LibraryReport {
     pub member: Option<crate::MemberId>,
     pub distribution: Option<SkillDistribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Publication>,
     pub providers: std::collections::BTreeSet<Harness>,
     pub following: bool,
     pub observed: std::collections::BTreeMap<Harness, ObservedHarness>,
     pub problem: Option<String>,
+}
+
+impl LibraryReport {
+    pub fn review_distribution(&self) -> Option<DistributionChange> {
+        let expected = self.distribution.clone()?;
+        Some(DistributionChange { publication: self.publication, desired: expected.clone(), expected })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,7 +2,7 @@
 //! of work links.
 
 use super::catalogue;
-use super::library::{Packet, Selection};
+use super::library::Packet;
 use super::link::{Fault, LINKED_WITHIN, StandingLink, dial};
 use super::management::{self, Managed, Management, Route};
 use super::noise::{self, PrivateKey, PublicKey, read_frame};
@@ -105,7 +105,6 @@ pub(super) enum ExchangeFailure {
 struct Due {
     key: PublicKey,
     addresses: Vec<SocketAddr>,
-    direct: Option<Selection>,
 }
 
 pub(super) struct Exchanges {
@@ -214,11 +213,7 @@ impl Machines {
             let start = |due: Due| {
                 let machines = machines.clone();
                 async move {
-                    if let Some(selection) = due.direct {
-                        machines.exchange_library(due.key, due.addresses, selection).await;
-                    } else {
-                        machines.exchange(due.key, due.addresses).await;
-                    }
+                    machines.exchange(due.key, due.addresses).await;
                     due.key
                 }
             };
@@ -271,7 +266,7 @@ impl Machines {
     fn queue_exchange(&self, force: impl FnOnce(&PublicKey) -> bool) {
         let Some((key, addresses)) = self.hub_address() else { return };
         if force(&key) || !self.exchanges.has_present(&key) {
-            let _ = self.exchanges.asks.send(Due { key, addresses, direct: None });
+            let _ = self.exchanges.asks.send(Due { key, addresses });
         }
     }
 
@@ -304,7 +299,7 @@ impl Machines {
     /// So that it learns of its removal.
     pub(super) fn tell_removed(&self, key: PublicKey, addresses: Vec<SocketAddr>) {
         if !addresses.is_empty() {
-            let _ = self.exchanges.asks.send(Due { key, addresses, direct: None });
+            let _ = self.exchanges.asks.send(Due { key, addresses });
         }
     }
 
@@ -456,7 +451,7 @@ impl Machines {
                     }
                     if !library && !self.configuration.participating() {
                         self.configuration.peer_status().disabled(key);
-                    } else if self.share_library(key, &mut connection, Selection::new()).await.is_err() {
+                    } else if self.share_library(key, &mut connection).await.is_err() {
                         self.configuration.peer_status().offline(key);
                     }
                 }
@@ -607,52 +602,21 @@ impl Machines {
         }
     }
 
-    async fn exchange_library(self: &Arc<Self>, key: PublicKey, addresses: Vec<SocketAddr>, direct: Selection) {
-        if !self.configuration.participating() {
-            return;
-        }
-        if let Ok(mut connection) = self.connect(&key, addresses).await {
-            let shared = self.share_library(key, &mut connection, direct).await;
-            connection.close().await;
-            if shared.is_ok() {
-                return;
-            }
-        }
-        self.configuration.peer_status().offline(key);
-    }
-
     async fn share_library(
         self: &Arc<Self>,
         key: PublicKey,
         connection: &mut Connection,
-        direct: Selection,
     ) -> Result<(), ExchangeFailure> {
         let mut incoming = None;
         loop {
-            let mut packet = self.library_packet(key, incoming).await.map_err(|_| ExchangeFailure::Unanswered)?;
-            packet.direct = direct.clone();
+            let packet = self.library_packet(key, incoming).await.map_err(|_| ExchangeFailure::Unanswered)?;
             let request = Request::Library { packet: Box::new(packet) };
-            let Answer::Library { packet: mut reply } = connection.ask(&request).await? else {
+            let Answer::Library { packet: reply } = connection.ask(&request).await? else {
                 return Err(ExchangeFailure::Unanswered);
             };
             let Request::Library { packet } = request else { unreachable!() };
             if packet.complete(&reply) {
-                let mut routes = std::mem::take(&mut reply.routes);
                 self.library_packet(key, Some(*reply)).await.map_err(|_| ExchangeFailure::Unanswered)?;
-                if !routes.is_empty()
-                    && let Ok(roster) = self.roster()
-                    && roster.hub() == Some(key)
-                    && roster.enabled(key)
-                {
-                    for (entry, local) in roster.members() {
-                        let Some(units) = routes.remove(&entry.key) else { continue };
-                        let addresses = entry.dialed_at();
-                        if !local.off && entry.key != key && !units.is_empty() && !addresses.is_empty() {
-                            let due = Due { key: entry.key, addresses, direct: Some(units) };
-                            let _ = self.exchanges.asks.send(due);
-                        }
-                    }
-                }
                 return Ok(());
             }
             incoming = Some(*reply);
@@ -683,7 +647,12 @@ impl Machines {
         let GroupConnection { mut stream, mut transport, caller } = grouped;
         let subscription = StandingLink::new(self.clone(), caller);
         let mut reported = None;
-        let mut within = ANSWERED_WITHIN;
+        // A handover batch from the current hub may be the first request on a fresh connection.
+        let mut within = if self.roster().is_ok_and(|roster| roster.hub() == Some(caller)) {
+            LIBRARY_WITHIN
+        } else {
+            ANSWERED_WITHIN
+        };
         loop {
             let request = match tokio::time::timeout(within, receive::<Request>(&mut stream, &mut transport)).await {
                 Ok(Ok(Some(request))) => Some(request),
@@ -748,7 +717,8 @@ impl Machines {
         if roster.of(&caller).and_then(|m| m.here.as_ref()).is_some_and(|l| !l.off) {
             answer.library = self.configuration.participating()
                 || self.configuration.peer_status().participating(caller)
-                || roster.members().any(|(entry, _)| entry.key != caller);
+                || roster.members().any(|(entry, _)| entry.key != caller)
+                || self.has_shared_library(&roster);
         }
         Ok(answer)
     }
@@ -794,6 +764,9 @@ impl Connection {
         let within = match request {
             Request::Observe { .. } => std::time::Duration::from_secs(45),
             Request::Library { .. } => LIBRARY_WITHIN,
+            Request::Hub { operation } if matches!(**operation, super::hub::Operation::StoreLibrary { .. }) => {
+                LIBRARY_WITHIN
+            }
             Request::Release { action } => management::release_timeout(action),
             Request::Manage { action, .. } => action.within() + LINKED_WITHIN * 2,
             _ => ANSWERED_WITHIN,
