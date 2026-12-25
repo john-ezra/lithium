@@ -637,6 +637,8 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
         dialed_at: Vec::new(),
         codes: Vec::new(),
         pairing_requests: Vec::new(),
+        trust: Default::default(),
+        review_members: Default::default(),
     };
     assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
     let (code, _) = code_for(&target, "Framework");

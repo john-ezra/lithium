@@ -94,8 +94,7 @@ pub fn answered(response: Response) -> Result<MachinesResponse, String> {
 
 pub const THIS_MACHINE: &str = "This machine";
 
-/// What the machine asked to set its kind answered, which is its kind as it then stands. `name` is the member's, and
-/// `None` this machine.
+/// A hub can approve a role while the target or another member is offline.
 pub fn kind_set(name: Option<&str>, asked: MachineKind, kind: MachineKind) -> Result<String, String> {
     let name = name.unwrap_or(THIS_MACHINE);
     if kind != asked {
@@ -106,7 +105,7 @@ pub fn kind_set(name: Option<&str>, asked: MachineKind, kind: MachineKind) -> Re
         MachineKind::Worker => "takes delegated work and hosts no projects",
         MachineKind::Both => "sends and takes work and can host projects",
     };
-    Ok(format!("{name} is {} now. It {work}.", a_kind(kind)))
+    Ok(format!("{name} is set to {}. It {work}.", a_kind(kind)))
 }
 
 pub fn a_kind(kind: MachineKind) -> &'static str {

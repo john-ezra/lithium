@@ -5,7 +5,7 @@
 //! The hub admits each member. Members can then connect directly to one another.
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
 //! daemons only keys cross. Whether a member is switched off is kept by this daemon alone and copied to no other
-//! machine. A machine's [`MachineKind`] is its own to write, and every member is told it with the group.
+//! machine. The hub approves every member's [`MachineKind`] and publishes the same permissions to the group.
 //!
 //! A pairing code is 16 random bytes in Crockford's base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, most significant bit
 //! first, five bits to a character, so its 26th character ends with two zero bits. It is read without regard to case,
@@ -34,6 +34,7 @@
 
 use crate::configuration::{Configuration, Configure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -186,10 +187,60 @@ pub enum ConnectionHello {
     Tools(crate::tools::ToolsHello),
 }
 
+/// The local daemon's view of the group's permissions. Names are the aliases on this machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTrust {
+    /// A group formed before the hub took responsibility for permissions.
+    pub review: Option<[u8; 16]>,
+    pub pending: Vec<String>,
+    pub incompatible: Vec<String>,
+    pub conflict: bool,
+    pub replace_linear_key: bool,
+}
+
+impl GroupTrust {
+    /// The same warnings appear in Settings and on a headless hub.
+    pub fn notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if self.conflict {
+            notices.push("Group permissions disagree. Reconnect to the hub to resume work between machines.".into());
+        }
+        if self.review.is_some() {
+            notices
+                .push("Previous roles are unverified. Review permissions on the hub before using this group.".into());
+        }
+        if !self.incompatible.is_empty() {
+            let names = self.incompatible.join(", ");
+            notices.push(format!(
+                "Lithium cannot confirm that the version on {names} enforces Worker restrictions. Update and reconnect these machines or remove them at the hub."
+            ));
+        }
+        if !self.pending.is_empty() {
+            let names = self.pending.join(", ");
+            notices.push(format!("{names} may still use earlier permissions. Waiting for confirmation."));
+        }
+        if self.replace_linear_key {
+            notices.push("A previous member or Worker may have a copy of the Linear key. Revoke it in Linear and connect a new key in Lithium.".into());
+        }
+        notices
+    }
+}
+
+impl crate::MachinesListed {
+    pub fn can_review_group(&self) -> bool {
+        self.is_hub && self.trust.review.is_some() && self.trust.incompatible.is_empty() && !self.trust.conflict
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum HubAction {
     Status,
+    /// Every retained member, including the hub, must be explicitly approved together.
+    Review {
+        group: [u8; 16],
+        roles: BTreeMap<crate::MemberId, MachineKind>,
+    },
     Create,
     Move {
         name: String,
@@ -315,7 +366,7 @@ pub enum MachinesRequest {
     SetLan {
         enabled: bool,
     },
-    /// Ask this machine (None) or a reachable member to keep its new work role.
+    /// Ask the hub to approve a role, or set it locally before joining a group. None names this machine.
     SetKind {
         machine: Option<String>,
         kind: MachineKind,
@@ -391,6 +442,11 @@ pub enum MachinesAnswer {
         codes: Vec<UnusedCode>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pairing_requests: Vec<PairingRequest>,
+        #[serde(default)]
+        trust: GroupTrust,
+        /// Present only on the hub during a review. A missing name denotes the hub itself.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        review_members: BTreeMap<crate::MemberId, Option<String>>,
     },
     /// In the order of their names.
     Tailnet {
@@ -428,8 +484,7 @@ pub enum MachinesAnswer {
     },
 }
 
-/// What a machine of the group is for. The kinds of two machines alone decide whether the agents of one may work on the
-/// other: never out of a worker or into a controller, and always otherwise.
+/// A Worker can receive delegated work but cannot open work links to any other machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineKind {
@@ -437,7 +492,7 @@ pub enum MachineKind {
     Controller,
     /// Takes delegated work and hosts no projects.
     Worker,
-    /// What a machine is until it is set otherwise.
+    /// Full access, able to send and receive delegated work.
     #[default]
     Both,
 }
@@ -476,7 +531,7 @@ pub struct Member {
     pub name: String,
     /// Empty when no address is known.
     pub addresses: Vec<SocketAddr>,
-    /// As the group last heard it from the machine.
+    /// As approved by the hub, or the previous setting while the group awaits review.
     #[serde(default, skip_serializing_if = "MachineKind::is_both")]
     pub kind: MachineKind,
     /// Here alone: a member still, linked to by nothing of this machine's.

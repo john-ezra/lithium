@@ -30,7 +30,8 @@ New members default to worker. Grant controller or both only to trusted machines
 Both full roles can access group conversations, files and terminals.
 
 Manage the group:
-  --hub                        Show the current hub
+  --hub                        Show the current hub and pending permissions
+  --review-group               Review an existing group's roles on its hub
   --create-group               Create a group with this machine as hub
   --move-hub <name>            Transfer authority, or resume the move
   --recover-hub --confirm      Replace a lost group from this machine
@@ -121,7 +122,10 @@ impl PairCommand {
 /// Follows the member's name. For a member with no known address.
 const CANNOT_BE_DIALED: &str = "cannot be dialed";
 
-pub fn kind_name(kind: MachineKind) -> &'static str {
+fn kind_name(kind: MachineKind, reviewed: bool) -> &'static str {
+    if !reviewed {
+        return "unreviewed";
+    }
     match kind {
         MachineKind::Controller => "controller",
         MachineKind::Worker => "worker",
@@ -209,7 +213,8 @@ fn reachable_by(word: &str) -> Result<ReachableBy, String> {
 }
 
 /// `by` is `None` where it was never set and the daemon was started with no place to listen.
-pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[SocketAddr]) -> String {
+fn reachability(kind: Option<MachineKind>, by: Option<ReachableBy>, listening: &[SocketAddr]) -> String {
+    let role = kind.map_or("awaiting review", a_kind);
     let addresses: Vec<_> = listening.iter().map(SocketAddr::to_string).collect();
     let listens = match addresses.is_empty() {
         true => "No listener is active. Check the daemon log and Tailscale or LITHIUM_LISTEN.".to_owned(),
@@ -221,10 +226,9 @@ pub fn reachability(kind: MachineKind, by: Option<ReachableBy>, listening: &[Soc
     });
     match pairing {
         None => format!(
-            "This machine is {}. To accept connections, use lithium pair --reachable-by tailscale or lithium pair --lan on.",
-            a_kind(kind)
+            "This machine is {role}. To accept connections, use lithium pair --reachable-by tailscale or lithium pair --lan on."
         ),
-        Some(pairing) => format!("This machine is {} and {pairing}. {listens}", a_kind(kind)),
+        Some(pairing) => format!("This machine is {role} and {pairing}. {listens}"),
     }
 }
 
@@ -297,7 +301,9 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
             said += &format!("\nlithium pair --revoke {id} takes the code back before it is used.");
             Ok(said)
         }
-        (command, MachinesResponse::Done) if let Some(said) = command.done() => Ok(said),
+        (command, MachinesResponse::Done) if let Some(said) = command.done() => {
+            Ok(if matches!(command, PairCommand::Forget(_)) { with_notices(said, &mut link).await } else { said })
+        }
         (PairCommand::Switch { name, on }, MachinesResponse::Switched { told, not_told }) => {
             Ok(switched(&printable_line(&name), on, told, not_told))
         }
@@ -315,68 +321,79 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
             })
         }
         (PairCommand::SetReachability(_), MachinesResponse::Reachability { kind, by, listening, .. }) => {
-            Ok(reachability(kind, by, &listening))
-        }
-        (PairCommand::SetKind { machine: None, kind: asked }, MachinesResponse::Kind { machine: None, kind }) => {
-            let set = kind_set(None, asked, kind)?;
-            match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { kind, by, listening, .. } => {
-                    Ok(format!("{set}\n{}", reachability(kind, by, &listening)))
-                }
-                _ => Ok(set),
-            }
+            Ok(reachability(Some(kind), by, &listening))
         }
         (PairCommand::SetKind { machine, kind: asked }, MachinesResponse::Kind { machine: of, kind })
             if machine == of =>
         {
-            kind_set(machine.as_deref().map(printable_line).as_deref(), asked, kind)
-        }
-        (PairCommand::Kinds, MachinesResponse::Machines { members, .. }) => {
-            match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { needs_kind: true, .. } if members.is_empty() => {
-                    Ok("This machine is local only. Use lithium pair --help to connect another machine.".to_owned())
-                }
-                MachinesResponse::Reachability { kind, needs_kind, .. } => Ok(kinds_listed(kind, needs_kind, &members)),
-                _ => Err(NOT_ASKED.to_owned()),
+            let mut set = kind_set(machine.as_deref().map(printable_line).as_deref(), asked, kind)?;
+            if machine.is_none()
+                && let Ok(MachinesResponse::Reachability { kind, by, listening, .. }) =
+                    answered(link.read_reachability().await)
+            {
+                set.push('\n');
+                set.push_str(&reachability(Some(kind), by, &listening));
             }
+            Ok(with_notices(set, &mut link).await)
         }
         (PairCommand::Tailnet, MachinesResponse::Tailnet(devices)) => Ok(tailnet_listed(&devices)),
-        (PairCommand::List, MachinesResponse::Machines { members, dialed_at, codes }) => {
-            match answered(link.read_reachability().await)? {
-                MachinesResponse::Reachability { needs_kind: true, .. } if members.is_empty() => {
-                    Ok("This machine is local only. Use lithium pair --help to connect another machine.".to_owned())
-                }
-                MachinesResponse::Reachability { kind, by, listening, .. } => {
-                    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
-                    let unused = unused(&codes, now).map_or(String::new(), |unused| format!("{unused}\n"));
-                    let reached = reachability(kind, by, &listening);
-                    Ok(format!("{}\n{unused}{reached}", listed(&members, &dialed_at)))
-                }
-                _ => Err(NOT_ASKED.to_owned()),
+        (
+            what @ (PairCommand::List | PairCommand::Kinds),
+            MachinesResponse::Machines { members, dialed_at, codes, trust },
+        ) => {
+            let MachinesResponse::Reachability { needs_kind, kind, by, listening, .. } =
+                answered(link.read_reachability().await)?
+            else {
+                return Err(NOT_ASKED.to_owned());
+            };
+            let mut lines = trust.notices();
+            let reviewed = trust.review.is_none();
+            if needs_kind && members.is_empty() && reviewed {
+                lines.push("This machine is local only. Use lithium pair --help to connect another machine.".into());
+            } else if what == PairCommand::Kinds {
+                lines.push(kinds_listed(kind, needs_kind, &members, reviewed));
+            } else {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs());
+                lines.push(listed(&members, &dialed_at, reviewed));
+                lines.extend(unused(&codes, now));
+                lines.push(reachability(reviewed.then_some(kind), by, &listening));
             }
+            Ok(lines.join("\n"))
         }
         _ => Err(NOT_ASKED.to_owned()),
     }
 }
 
-fn kinds_listed(here: MachineKind, needs_kind: bool, members: &[Member]) -> String {
-    let mut listed = if needs_kind {
+async fn with_notices(mut set: String, link: &mut Link) -> String {
+    if let Ok(MachinesResponse::Machines { trust, .. }) = answered(link.list_machines().await) {
+        for notice in trust.notices() {
+            set.push('\n');
+            set.push_str(&notice);
+        }
+    }
+    set
+}
+
+fn kinds_listed(here: MachineKind, needs_kind: bool, members: &[Member], reviewed: bool) -> String {
+    let mut listed = if !reviewed {
+        "This machine is awaiting review.".to_owned()
+    } else if needs_kind {
         format!("Choose a kind for this machine. It currently acts as {}.", a_kind(here))
     } else {
         format!("This machine is {}.", a_kind(here))
     };
     if !members.is_empty() {
-        listed += "\nThe other machines of its group, each as the group last heard it from that machine:";
+        listed += "\nOther machines in this group";
         let names: Vec<String> = members.iter().map(|member| printable_line(&member.name)).collect();
         let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);
         for (name, member) in names.iter().zip(members) {
-            listed += &format!("\n    {name:width$}  {}", kind_name(member.kind));
+            listed += &format!("\n    {name:width$}  {}", kind_name(member.kind, reviewed));
         }
     }
     listed
 }
 
-fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
+fn listed(members: &[Member], dialed_at: &[SocketAddr], reviewed: bool) -> String {
     let rows: Vec<[String; 4]> = members
         .iter()
         .map(|member| {
@@ -394,7 +411,7 @@ fn listed(members: &[Member], dialed_at: &[SocketAddr]) -> String {
             {
                 status += &format!("  Last direct connection {}", clock(at));
             }
-            [printable_line(&member.name), kind_name(member.kind).to_owned(), addresses, status]
+            [printable_line(&member.name), kind_name(member.kind, reviewed).to_owned(), addresses, status]
         })
         .collect();
     let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max().unwrap_or(0);

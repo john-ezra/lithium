@@ -7,8 +7,8 @@ use super::noise::PublicKey;
 use super::roster::{MemberName, Roster};
 use super::succession::Succession;
 use super::{Machines, NOT_A_MEMBER, lock};
-use lithium_protocol::encode;
 use lithium_protocol::machines::MachineKind;
+use lithium_protocol::{MemberId, encode};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -287,5 +287,62 @@ impl Machines {
         if known.confirmed.remove(&peer) | known.refused.insert(peer) {
             self.changed.send_replace(());
         }
+    }
+    pub(super) fn group_trust(&self, r: &Roster, own: Option<PublicKey>) -> lithium_protocol::machines::GroupTrust {
+        let mut status = lithium_protocol::machines::GroupTrust::default();
+        let Some(hub) = r.hub() else { return status };
+        if r.permissions.empty() {
+            status.review = r.group_id();
+        }
+        status.conflict = r.permissions.conflict.is_some();
+        status.replace_linear_key = r.replace_key.is_some_and(|stamp| self.linear.key_generation() == Some(stamp));
+        let known = lock(&self.compatibility);
+        for (e, l) in r.members() {
+            if Some(hub) == own && r.awaiting.contains(&e.key) {
+                status.pending.push(l.name.clone());
+            }
+            if known.refused.contains(&e.key)
+                || (status.review.is_some() && Some(hub) == own && !known.confirmed.contains(&e.key))
+            {
+                status.incompatible.push(l.name.clone());
+            }
+        }
+        status
+    }
+
+    pub(super) fn review_group(
+        &self,
+        group: [u8; 16],
+        roles: BTreeMap<MemberId, MachineKind>,
+    ) -> Result<String, String> {
+        let own = self.key()?.public();
+        self.rewrite(|r| {
+            if r.group_id() != Some(group) || r.hub() != Some(own) || !r.permissions.empty() {
+                return Err("Only the existing hub can review an unsigned group.".into());
+            }
+            if r.moving.is_some() {
+                return Err("Resume the hub move first.".into());
+            }
+            if !self.group_trust(r, Some(own)).incompatible.is_empty() {
+                return Err(UPGRADE.into());
+            }
+            let peers = r.member_keys();
+            if roles.len() != peers.len() + 1 {
+                return Err(super::review::CHANGED.into());
+            }
+            r.identify_self(own, "");
+            for key in peers.into_iter().chain([own]) {
+                let kind = *roles.get(&key.member_id()).ok_or(super::review::CHANGED)?;
+                r.is_kind(key, kind);
+                if kind == MachineKind::Worker
+                    && let Some(authority) = &mut r.authority
+                    && authority.distribution.source.as_ref() == Some(&key.member_id())
+                {
+                    authority.distribution = Default::default();
+                }
+            }
+            self.publish_permissions(r, own)
+        })?;
+        Ok("Saved the reviewed group permissions.".into())
     }
 }

@@ -238,8 +238,16 @@ impl Machines {
         let summary = match action {
             HubAction::Status => {
                 let own = files::read_key(&self.directory).map_err(said)?.map(|k| k.public());
-                format!("Hub · {}", self.roster()?.hub_name(own))
+                let roster = self.roster()?;
+                let mut lines = vec![format!("Hub · {}", roster.hub_name(own))];
+                let trust = self.group_trust(&roster, own);
+                lines.extend(trust.notices());
+                if trust.review.is_some() {
+                    lines.push("Run lithiumd pair --review-group on the hub.".into());
+                }
+                lines.join("\n")
             }
+            HubAction::Review { group, roles } => self.review_group(group, roles)?,
             HubAction::Create => {
                 self.require_listener()?;
                 let own = self.key()?.public();
