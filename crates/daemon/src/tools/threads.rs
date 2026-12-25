@@ -413,9 +413,20 @@ pub(super) fn questions_of(asked: &[Question]) -> Value {
     Value::Array(asked.iter().enumerate().map(question).collect())
 }
 
-/// A run gone from the thread was cancelled: a message taken out of the queue leaves no trace.
+/// A message given to the running turn is listed as no run, and has one of its own all the same if that turn ends
+/// before the agent takes it in.
+fn waits(thread: &Snapshot, run: ItemId) -> bool {
+    thread.waiting.iter().any(|message| message.id == run)
+}
+
+/// A run gone from the thread was cancelled: a message taken out of the queue, or into the running turn, leaves no
+/// run behind.
 fn standing(thread: &Snapshot, run: ItemId) -> &'static str {
-    thread.runs().iter().find(|found| found.id == run).map_or("cancelled", |run| run.status.name())
+    match thread.runs().iter().find(|found| found.id == run) {
+        Some(run) => run.status.name(),
+        None if waits(thread, run) => RunStatus::Queued.name(),
+        None => "cancelled",
+    }
 }
 
 fn ended(status: &str) -> bool {
@@ -432,11 +443,10 @@ fn wait(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let mut target = caller.target(id, machine.as_deref()).await?;
         let mut said = json!({"threadId": id.0});
         target.tell(&mut said);
-        let runs = target.read(Snapshot::runs)?;
+        let (runs, waiting) = target.read(|thread| (thread.runs(), asked.is_some_and(|run| waits(thread, run))))?;
         let run = match asked {
-            Some(asked) => {
-                runs.iter().find(|run| run.id == asked).map_or_else(|| Err(no_run(&target, asked)), |run| Ok(run.id))?
-            }
+            Some(asked) if waiting || runs.iter().any(|run| run.id == asked) => asked,
+            Some(asked) => return Err(no_run(&target, asked)),
             None => match runs.last() {
                 Some(run) => run.id,
                 None => {
