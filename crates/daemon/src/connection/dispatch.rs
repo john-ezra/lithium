@@ -304,6 +304,15 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let daemon = daemon.clone();
                 Replying::read(asked.replier(request), async move { Ok(daemon.agents().sign_in(&asked.agent).await) })
             }
+            ClientMessage::ProviderLoginStatus(asked) => {
+                let daemon = daemon.clone();
+                Replying::read(asked.replier(request), async move { super::login::status(&daemon, &asked.agent).await })
+            }
+            ClientMessage::ProviderLogin(asked) => self.login(request, asked),
+            ClientMessage::ProviderLoginInput(asked) => {
+                let reply = asked.replier(request);
+                Replying::Now(reply.reply(self.type_in(asked)))
+            }
             ClientMessage::RefreshProviders(asked) => {
                 let daemon = daemon.clone();
                 Replying::run(asked.replier(request), async move {
@@ -314,6 +323,10 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let reply = asked.replier(request);
                 let daemon = daemon.clone();
                 Replying::run(reply, async move {
+                    #[cfg(unix)]
+                    if let lithium_protocol::AccountChange::SetPreference { account, before, edit } = asked.change {
+                        return listed(crate::provider_preferences::edit(daemon, account, before, edit).await);
+                    }
                     let changing = tokio::task::spawn_blocking(move || daemon.accounts().change(&daemon, asked.change));
                     let changed = changing.await.unwrap_or_else(|_| Err("Account change interrupted.".into()));
                     listed(changed.map(|(_, at)| ((), at)))

@@ -125,6 +125,7 @@ pub static THINGS: &[List] = &[
             Does("a", Agents),
             Does("o", PreviousAgents),
             Does("u", Usage),
+            Does("s", SignIn),
             Does("g", Goal),
             Does("c", Compact),
             Does("h", Handoff),

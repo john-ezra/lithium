@@ -492,7 +492,7 @@ impl Dialog for MachinesPage {
         self.model.point(&mark).then(PointerAction::enter)
     }
 
-    fn paste(&mut self, _: &App, text: &str) -> DialogOutcome {
+    fn paste(&mut self, _: &App, text: &str, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         self.model.paste(text);
         DialogOutcome::Took
     }
@@ -544,6 +544,7 @@ mod tests {
             provider: "codex".into(),
             enabled: false,
             isolated: false,
+            preferences: Vec::new(),
             missing_programs: vec![],
             name: "Codex".into(),
             arguments: None,

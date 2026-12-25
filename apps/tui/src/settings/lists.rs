@@ -42,7 +42,7 @@ impl Detail {
                 Choice::Connect(machine)
                 | Choice::Provider(machine, _)
                 | Choice::Accounts(machine)
-                | Choice::ShowAccounts(machine)
+                | Choice::ShowAccounts(machine, _)
                 | Choice::RefreshProviders(machine),
             ) => Some(Self::Host(machine)),
             Act::Chose(Choice::Writer) => Some(Self::Host(on)),

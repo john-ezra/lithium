@@ -4,9 +4,26 @@ use crate::response::Response;
 use crate::response::agent::AgentResponse;
 use lithium_protocol::{Account, SignIn};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Reveal {
+    #[default]
+    All,
+    Logins,
+}
+
+impl Reveal {
+    fn includes(self, account: &Account) -> bool {
+        match self {
+            Self::All => account.active(),
+            Self::Logins => super::logins::available(account) && (account.isolated || account.is_first()),
+        }
+    }
+}
+
 /// Only the open page holds addresses. A late answer must still belong to the same reveal, even on the same machine.
 pub struct SignIns<T> {
     shown: Option<Machine>,
+    reveal: Reveal,
     checks: Vec<Check<T>>,
 }
 
@@ -20,11 +37,12 @@ enum State<T> {
     AfterRefresh(T),
     Checking(T),
     Said(String),
+    Email(String),
 }
 
 impl<T> Default for SignIns<T> {
     fn default() -> Self {
-        Self { shown: None, checks: Vec::new() }
+        Self { shown: None, reveal: Reveal::All, checks: Vec::new() }
     }
 }
 
@@ -43,15 +61,22 @@ impl<T> SignIns<T> {
         }
     }
 
-    pub fn toggle(&mut self, machine: Machine, accounts: &[Account], mut ask: impl FnMut(String) -> Option<T>) {
+    pub fn toggle(
+        &mut self,
+        machine: Machine,
+        reveal: Reveal,
+        accounts: &[Account],
+        mut ask: impl FnMut(String) -> Option<T>,
+    ) {
         if self.showing(machine) {
             self.hide();
             return;
         }
         self.shown = Some(machine);
+        self.reveal = reveal;
         self.checks = accounts
             .iter()
-            .filter(|account| account.active())
+            .filter(|account| self.reveal.includes(account))
             .map(|account| Check {
                 agent: account.id.clone(),
                 arguments: account.arguments.clone(),
@@ -64,14 +89,30 @@ impl<T> SignIns<T> {
     pub fn follow(&mut self, hosts: &[Host]) {
         let Some(machine) = self.shown else { return };
         let host = hosts.iter().find(|host| host.machine == machine && host.up && !host.controller);
-        let active =
-            host.and_then(|host| host.accounts.as_ref()).into_iter().flatten().filter(|account| account.active());
+        let active = host
+            .and_then(|host| host.accounts.as_ref())
+            .into_iter()
+            .flatten()
+            .filter(|account| self.reveal.includes(account));
         if !active
             .map(|account| (&account.id, &account.arguments))
             .eq(self.checks.iter().map(|check| (&check.agent, &check.arguments)))
         {
             self.hide();
         }
+    }
+
+    pub(super) fn address(&self, machine: Machine, agent: &str) -> Option<&str> {
+        if !self.showing(machine) {
+            return None;
+        }
+        let check = self.checks.iter().find(|check| check.agent == agent)?;
+        Some(match &check.state {
+            State::Email(address) => address,
+            State::AfterRefresh(_) | State::Checking(_) => "Checking address…",
+            State::Said(reason) if reason == label(&SignIn::Unavailable) => "Address check failed",
+            State::Said(_) => "No address reported",
+        })
     }
 
     pub fn label(&self, machine: Machine, agent: &str) -> Option<&str> {
@@ -81,7 +122,7 @@ impl<T> SignIns<T> {
         let check = self.checks.iter().find(|check| check.agent == agent)?;
         Some(match &check.state {
             State::AfterRefresh(_) | State::Checking(_) => "Checking…",
-            State::Said(label) => label,
+            State::Said(label) | State::Email(label) => label,
         })
     }
 }
@@ -103,11 +144,14 @@ impl<T: Copy + Eq> SignIns<T> {
                     check.state = checking(ask(machine, check.agent.clone()));
                 }
                 State::Checking(t) | State::AfterRefresh(t) if t == ticket => {
-                    check.state = State::Said(match reply {
-                        Some(Response::Agent(AgentResponse::SignIn(status))) => label(status).into(),
-                        Some(Response::Refused(reason)) => reason.clone(),
-                        _ => label(&SignIn::Unavailable).into(),
-                    });
+                    check.state = match reply {
+                        Some(Response::Agent(AgentResponse::SignIn(SignIn::Email(email)))) => {
+                            State::Email(email.clone())
+                        }
+                        Some(Response::Agent(AgentResponse::SignIn(status))) => State::Said(label(status).into()),
+                        Some(Response::Refused(reason)) => State::Said(reason.clone()),
+                        _ => State::Said(label(&SignIn::Unavailable).into()),
+                    };
                 }
                 _ => {}
             }
@@ -119,7 +163,7 @@ fn checking<T>(ticket: Option<T>) -> State<T> {
     ticket.map_or_else(|| State::Said(label(&SignIn::Unavailable).into()), State::Checking)
 }
 
-fn label(status: &SignIn) -> &str {
+pub(super) fn label(status: &SignIn) -> &str {
     match status {
         SignIn::Email(address) => address,
         SignIn::SignedIn => "Signed in",
@@ -148,13 +192,14 @@ mod tests {
             name: "Codex".into(),
             enabled: true,
             isolated: false,
+            preferences: Vec::new(),
             missing_programs: vec![],
             arguments: None,
             limits: Limits::NotYetKnown,
         }];
         let mut shown = SignIns::default();
-        shown.toggle(Machine::HERE, &accounts, |_| Some(1));
-        shown.toggle(other, &accounts, |_| Some(2));
+        shown.toggle(Machine::HERE, Reveal::All, &accounts, |_| Some(1));
+        shown.toggle(other, Reveal::All, &accounts, |_| Some(2));
         let signed_in = |email: &str| Response::Agent(AgentResponse::SignIn(SignIn::Email(email.into())));
         shown.heard(1, Some(&signed_in("local@example.com")), |_, _| None);
         shown.heard(2, Some(&signed_in("remote@example.com")), |_, _| None);

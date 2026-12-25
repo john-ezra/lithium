@@ -33,6 +33,8 @@ mod local_daemon;
 mod machines;
 mod naming;
 mod projects;
+#[cfg(unix)]
+mod provider_preferences;
 mod pull_requests;
 mod remembered;
 mod schedules;

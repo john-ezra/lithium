@@ -40,9 +40,13 @@ Pair only your own machines. Members can run agents with the accounts signed in 
 
 Your hub handles remote updates, startup at login, machine kind and library settings. It can read the requests and replies it forwards over encrypted links. These can include installed versions, skill names, file paths and configuration choices. When the hub forwards a library conflict review between other machines, the owner leaves out the file excerpts. Each machine downloads its own updates.
 
-When you choose **Show accounts** in **Settings > Providers**, the selected machine asks its enabled providers which accounts they use. Only the requesting interface receives the reported email addresses or sign-in status. Lithium does not save the answers or send provider credentials between machines.
+In **Settings > Accounts**, each reachable machine checks the status of its enabled Claude and Codex logins. **Show addresses** there and **Show accounts** in **Settings > Providers** ask for identities on the selected machine. Only the requesting interface receives the results. Lithium does not save them. Labels you give separate accounts are visible to linked interfaces and agents choosing where to run work.
+
+Connecting an account starts the provider’s own sign-in program on the machine you choose. Its private terminal sends the screen directly to your interface and returns your input over the same connection. A sign-in link you open goes to your local browser. Lithium keeps this interaction out of conversations, terminal history and diagnostic logs. Each provider stores its credentials on the machine running its program. Removing an account from Lithium leaves that sign-in and its folder in place.
 
 In versions with group discovery, choosing Tailscale checks your own online devices for a running copy of Lithium. A daemon on Tailscale can answer these requests before you enable pairing. Both devices must be signed in as the same Tailscale user. Shared and tagged devices are excluded. The encrypted preview includes the machine’s name, public key, kind and pairing availability. For a group it also includes the group ID, hub and member names. It grants no access to projects or conversations.
+
+When you add a separate account, Lithium reads that provider’s native settings on the machine running it and updates shared preferences there. Linked interfaces can see the model, effort, theme and whether attribution is off. Editing a group default shares that preference with the hub and other members. Each machine keeps a local record of inherited values and overrides. Custom attribution text, commands, environment variables, permissions and credentials stay out of this exchange.
 
 Members exchange addresses, public keys and available Tailscale device IDs. If you allow your Tailscale devices, devices signed in to the same Tailscale account can pair without a code. You can require a code instead.
 

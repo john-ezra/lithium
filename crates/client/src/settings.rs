@@ -12,6 +12,8 @@ pub mod configuration;
 pub mod environment;
 mod index;
 mod kept;
+pub mod launch;
+pub mod logins;
 mod pages;
 pub mod projects;
 mod sign_ins;
@@ -20,12 +22,12 @@ mod updates;
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
 pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
-pub use sign_ins::SignIns;
+pub use sign_ins::{Reveal, SignIns};
 pub use updates::{
     Manage, Releases, STARTUP_CHECK_AFTER, UpdateReview, Updates, availability, found, package_versions,
 };
 
-use crate::data::{Account, AccountChange, Preference, PreferenceAction, RuntimeMode, ToolCalls};
+use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
 use crate::machine::Machine;
 use crate::search::SettingsPage;
 use crate::theme::ThemeChoice;
@@ -36,6 +38,7 @@ pub enum Section {
     Updates,
     Keybindings,
     Providers,
+    Accounts,
     Configuration,
     Threads,
     ScheduledTasks,
@@ -48,7 +51,10 @@ pub enum Section {
 /// The sections in order, each group under its heading, where it has one.
 pub const GROUPS: [(&str, &[Section]); 4] = [
     ("Preferences", &[Section::General, Section::Keybindings]),
-    ("Agents", &[Section::Providers, Section::Threads, Section::Configuration, Section::ScheduledTasks]),
+    (
+        "Agents",
+        &[Section::Providers, Section::Accounts, Section::Threads, Section::Configuration, Section::ScheduledTasks],
+    ),
     ("Workspace", &[Section::Projects, Section::SourceControl, Section::Archive]),
     ("System", &[Section::Environments, Section::Updates]),
 ];
@@ -87,6 +93,7 @@ impl Section {
             Section::Updates => "Updates",
             Section::Keybindings => "Keybindings",
             Section::Providers => "Providers",
+            Section::Accounts => "Accounts",
             Section::Configuration => "Skills & Instructions",
             Section::Threads => "Threads",
             Section::ScheduledTasks => "Scheduled tasks",
@@ -104,6 +111,7 @@ impl Section {
             Section::Keybindings => "Search commands and their shortcuts",
             Section::Configuration => "Library, distribution and status across machines",
             Section::Providers => "Providers by machine, launch options and text generation",
+            Section::Accounts => "Sign in to Claude and Codex on your machines",
             Section::Threads => "Permissions and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Defaults, setup, private files, secrets and machines",
@@ -156,6 +164,9 @@ impl Section {
                 "CLAUDE.md",
                 "GEMINI.md",
             ],
+            Section::Accounts => {
+                &["connect", "reconnect", "sign in", "sign-in", "login", "add account", "claude", "codex"]
+            }
             Section::Providers => &[
                 "agent setup",
                 "choose an agent",
@@ -235,6 +246,7 @@ impl Section {
             | Section::Configuration
             | Section::Updates
             | Section::Providers
+            | Section::Accounts
             | Section::Threads
             | Section::Projects => None,
         }
@@ -251,6 +263,7 @@ impl Section {
         match self {
             Section::General | Section::Providers | Section::Threads | Section::Projects => true,
             Section::Updates
+            | Section::Accounts
             | Section::Keybindings
             | Section::Configuration
             | Section::ScheduledTasks
@@ -323,10 +336,11 @@ pub enum Choice {
     Connect(Machine),
     /// The provider of the machine's first accounts, by its place among them, is switched on or off.
     Provider(Machine, usize),
-    ShowAccounts(Machine),
+    ShowAccounts(Machine, Reveal),
     RefreshProviders(Machine),
-    /// The machine whose accounts are being edited.
+    /// The launch options on this machine.
     Accounts(Machine),
+    Login(logins::Action),
     /// The model that writes titles and commit messages.
     Writer,
 }
@@ -370,65 +384,12 @@ impl Choice {
             | Choice::AgentsStartFast(_) => "choose",
             Choice::ResetPreference(_) => "reset",
             Choice::Connect(_) => "connect",
-            Choice::Provider(..) | Choice::ShowAccounts(_) => "toggle",
+            Choice::Provider(..) | Choice::ShowAccounts(..) => "toggle",
             Choice::RefreshProviders(_) => "refresh",
             Choice::Accounts(_) | Choice::Writer => "open",
+            Choice::Login(action) => action.verb(),
         }
     }
-}
-
-/// What launch options ask to be typed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LaunchAsk {
-    NewAccount,
-    /// The name of a new preset of the provider.
-    NewName,
-    Rename,
-    Arguments,
-}
-
-impl LaunchAsk {
-    pub fn change(self, target: String, typed: String) -> AccountChange {
-        match self {
-            Self::NewAccount => AccountChange::AddProfile { provider: target, name: typed },
-            Self::NewName => AccountChange::Add { provider: target, name: typed },
-            Self::Rename => AccountChange::Rename { account: target, name: typed },
-            Self::Arguments => AccountChange::SetArguments { account: target, arguments: typed },
-        }
-    }
-
-    pub fn question(self, of: &str) -> String {
-        match self {
-            LaunchAsk::NewAccount => format!("Name for a separate {of} login: "),
-            LaunchAsk::NewName => format!("Name of the new {of} preset: "),
-            LaunchAsk::Rename => format!("New name for {of}: "),
-            LaunchAsk::Arguments => format!("Launch arguments for {of}: "),
-        }
-    }
-}
-
-pub fn add_account(account: &Account) -> Option<String> {
-    (account.is_first() && matches!(account.provider.as_str(), "claude" | "codex"))
-        .then(|| format!("Add {} account", crate::models::provider_name(&account.provider)))
-}
-
-pub fn launch_label(account: &Account) -> String {
-    if account.isolated {
-        format!("{} · Separate login", account.name)
-    } else if !account.is_first() {
-        format!("{} · Shares default login", account.name)
-    } else {
-        account.name.clone()
-    }
-}
-
-pub fn removal_question(provider: &str, account: &str, isolated: bool) -> String {
-    if isolated {
-        return format!(
-            "Remove {account} from {provider}? Its threads will be unavailable after restart. Its folder and sign-in stay on this machine."
-        );
-    }
-    format!("Remove the {provider} preset {account}? Its threads will be unavailable after restart.")
 }
 
 /// The first page with nothing typed: the sections in their groups.

@@ -54,7 +54,7 @@ pub struct General<'a, A> {
     pub in_force: Values,
 }
 
-fn choice<A: From<Choice>>(act: Choice, name: &str, said: impl Into<String>, chosen: bool) -> Line<A> {
+pub(super) fn choice<A: From<Choice>>(act: Choice, name: &str, said: impl Into<String>, chosen: bool) -> Line<A> {
     Line::Choice { mark: Mark::Act(act.into()), name: name.to_owned(), said: said.into(), chosen }
 }
 
@@ -283,7 +283,7 @@ impl<T> Providers<'_, T> {
         }
         if accounts.iter().any(Account::active) {
             let name = if self.sign_ins.showing(host.machine) { "Hide accounts" } else { "Show accounts" };
-            lines.push(choice(Choice::ShowAccounts(host.machine), name, "", false));
+            lines.push(choice(Choice::ShowAccounts(host.machine, super::Reveal::All), name, "", false));
         }
         let refresh = Choice::RefreshProviders(host.machine);
         let result = self.refreshed.get(&host.machine);

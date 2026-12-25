@@ -440,3 +440,59 @@ fn what_is_asked_of_a_side_chat_with_the_keys_is_asked_of_it_and_not_of_the_main
     let side = ThreadId(2);
     assert_eq!(asked, [(side, "goal"), (side, "fork"), (side, "rewind")], "{:?}", sent.borrow());
 }
+
+#[test]
+fn reconnect_uses_the_focused_side_chats_own_login() {
+    let (app, sent) = showing(112, 35, Thread { agent: "claude".into(), ..earlier() });
+    let account = |id: &str| lithium_protocol::Account {
+        id: id.into(),
+        provider: "claude".into(),
+        enabled: true,
+        isolated: id != "claude",
+        preferences: vec![],
+        missing_programs: vec![],
+        name: id.into(),
+        arguments: Some(String::new()),
+        limits: Limits::NoSource,
+    };
+    let agents = vec!["claude".into(), "work".into()];
+    app.proxy()
+        .send(WholeList {
+            agents: agents.clone(),
+            choosing: agents,
+            accounts: vec![account("claude"), account("work")],
+            ..WholeList::default()
+        })
+        .unwrap();
+    settled(&app);
+    crate::testing::shortcut(&app, "c n");
+    let side_chat = Thread {
+        id: ThreadId(2),
+        agent: "work".into(),
+        started_by: None,
+        forked_from: Some(ForkedFrom {
+            thread: THREAD,
+            turn: Some(ItemId(0)),
+            title: "Side chat".to_owned(),
+            side_chat: true,
+        }),
+        turns: Vec::new(),
+        items: Vec::new(),
+        ended: None,
+        seen: None,
+        ..earlier()
+    };
+    app.proxy().send(thread_given(side_chat)).unwrap();
+    settled(&app);
+    crate::testing::shortcut(&app, "a s");
+    settled(&app);
+    let sent = sent.borrow();
+    let logins: Vec<_> = sent
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::ProviderLogin(asked) => Some(asked.agent.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logins, ["work"]);
+}

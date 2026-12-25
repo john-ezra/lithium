@@ -21,22 +21,23 @@ pub use lithium_protocol::machines::{
 pub use lithium_protocol::matching::{WHOLE_WORD, fold_search_query, match_class, score_search_terms, score_thread};
 pub use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile, ToolCalls, Values};
 pub use lithium_protocol::{
-    Account, AccountChange, Action, Answer, Attachment, BackgroundCommand, Binding, Branch, BranchList, Bytes, Change,
-    CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents, ContextUsage, Cost, Cut,
-    DefaultModel, Defaults, Diff, Discussion, FileDiff, FileEntry, Folder, FolderListing, FoundMessage, FoundThread,
-    GitAct, GitAction, GitStanding, GitStatus, Goal, GoalStatus, Head, Hint, HintField, Input, IssueLink,
-    IssueListState, IssueRow, Item, ItemId, ItemKind, ItemState, LimitReading, Limits, LinearAnswer, LinearAsk,
-    LinearStatus, MarkedSpan, MemberId, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewSchedule,
-    NotLoadedReason, OptionValue, Options, OrganizeAction, PeriodThreads, PeriodUsage, Project, ProjectAction,
-    ProjectId, PullRequestAccess, PullRequestAct, PullRequestActOutcome, PullRequestAddress, PullRequestBadge,
-    PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestStanding, PullRequestState,
-    Question, Remark, RememberedChoice, RemovableWorktree, Reply, Reviewer, RunStatus, RuntimeMode, Schedule,
-    ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId, Since, Skill, Switch, Task, TaskStatus, TeamIssues,
-    TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread, ThreadId, ThreadNotLoaded, ThreadPlace,
-    ThreadState, ThreadSummary, Todo, TodoState, Tokens, UncommittedCounts, Upload, UsageReport, Verdict,
-    WaitingMessage, Writer, checks_standing, folded,
+    Account, AccountChange, AccountPreference, Action, Answer, Attachment, BackgroundCommand, Binding, Branch,
+    BranchList, Bytes, Change, CheckRerun, CheckStatus, ChecksStanding, Command, CommandList, ContentHash, Contents,
+    ContextUsage, Cost, Cut, DefaultModel, Defaults, Diff, Discussion, FileDiff, FileEntry, Folder, FolderListing,
+    FoundMessage, FoundThread, GitAct, GitAction, GitStanding, GitStatus, Goal, GoalStatus, Head, Hint, HintField,
+    Input, IssueLink, IssueListState, IssueRow, Item, ItemId, ItemKind, ItemState, LimitReading, Limits, LinearAnswer,
+    LinearAsk, LinearStatus, MarkedSpan, MemberId, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models,
+    NewSchedule, NotLoadedReason, OptionValue, Options, OrganizeAction, PeriodThreads, PeriodUsage, PreferenceEdit,
+    PreferenceSource, Project, ProjectAction, ProjectId, ProviderSetting, PullRequestAccess, PullRequestAct,
+    PullRequestActOutcome, PullRequestAddress, PullRequestBadge, PullRequestCheck, PullRequestDetail, PullRequestLink,
+    PullRequestSnapshot, PullRequestStanding, PullRequestState, Question, Remark, RememberedChoice, RemovableWorktree,
+    Reply, Reviewer, RunStatus, RuntimeMode, Schedule, ScheduleAct, ScheduleId, ScheduledTask, Selection, SendId,
+    Since, Skill, Switch, Task, TaskStatus, TeamIssues, TerminalEvent, TerminalId, TerminalNumber, TerminalSize,
+    Thread, ThreadId, ThreadNotLoaded, ThreadPlace, ThreadState, ThreadSummary, Todo, TodoState, Tokens,
+    UncommittedCounts, Upload, UsageReport, Verdict, WaitingMessage, Writer, checks_standing, folded,
 };
 pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState, TerminalActivity, TerminalHint};
+pub use lithium_protocol::{LoginScreen, LoginStatus, SignIn};
 pub use lithium_protocol::{PrivatePrompt, PrivateRequest, SecretValue};
 
 /// A message and what the agent did with it, as the daemon's tools and `lithium thread` read a thread. Apart from the

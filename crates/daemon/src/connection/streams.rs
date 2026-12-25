@@ -73,6 +73,7 @@ impl<W> Connection<'_, W> {
     pub(super) fn leave_stream(&mut self, stream: RequestId) {
         self.streams.remove(&stream);
         self.terminals.retain(|_, (_, following)| *following != stream);
+        self.logins.retain(|_, (_, opening)| *opening != stream);
     }
 }
 

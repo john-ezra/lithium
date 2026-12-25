@@ -942,7 +942,7 @@ impl Translator {
                 // Claude Code accounts for a 403 in the same way, and signing in cannot grant the access it lacks.
                 let signed_out = self.signed_out && api_error_status != Some(403);
                 let outcome = outcome(&subtype, is_error, result, errors)
-                    .map_err(|why| if signed_out { SIGN_IN.to_owned() } else { why });
+                    .map_err(|why| if signed_out { crate::accounts::sign_in_again("Claude") } else { why });
                 // A result that names no message, as one of a turn Claude started by itself, does not say by that alone
                 // that the message sent into the turn will be answered next.
                 match !self.interrupted && !self.unread.is_empty() && (self.queued || !unnamed) {
@@ -1372,10 +1372,6 @@ const NAMES_ITS_FIRST_REPLY: &str = "2.1.282";
 
 /// The Agent SDK that came with it is the first to declare that a result of any outcome does.
 const NAMES_EVERY_RESULT: &str = "2.1.246";
-
-/// Claude Code's own words name a command of its own, which Lithium does not have.
-const SIGN_IN: &str =
-    "Claude could not sign in. Run `claude` in a terminal and sign in there, then send the message again.";
 
 fn names_its_first_reply(version: &str) -> bool {
     let needed = dotted(NAMES_ITS_FIRST_REPLY).expect("the version needed is dotted numbers");

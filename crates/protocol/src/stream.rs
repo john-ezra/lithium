@@ -90,7 +90,7 @@ fn raw(value: &impl Serialize) -> Box<RawValue> {
 }
 
 /// One line of a stream, its values still to be read as the types its request names.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamLine {
     /// Numbered one more than the item before it, or 1 where none came before.
@@ -104,6 +104,19 @@ pub enum StreamLine {
         value: Box<RawValue>,
     },
     End(End),
+}
+
+// Untyped values bypass the original type's Debug implementation, including a private login screen's.
+impl std::fmt::Debug for StreamLine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Item { number, .. } => formatter.debug_struct("Item").field("number", number).finish_non_exhaustive(),
+            Self::Whole { number, .. } => {
+                formatter.debug_struct("Whole").field("number", number).finish_non_exhaustive()
+            }
+            Self::End(_) => formatter.debug_struct("End").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Of each stream a connection carries, the number of its last item. An item that cannot follow it means a line was

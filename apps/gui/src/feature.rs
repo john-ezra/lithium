@@ -334,6 +334,8 @@ pub enum Opening {
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
+    /// Sign in to the account the conversation uses.
+    SignIn(Machine, String),
     /// Issues, at the personal API key that connects Linear, as Settings > Linear opens it.
     LinearKey,
     /// First launch offers where to work. Other openings go straight to the agent picker.
@@ -375,7 +377,7 @@ impl Opening {
             Self::Palette(Command::Keys, ..) => DialogKind::Keys,
             Self::Palette(..) => DialogKind::Search,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
-            Self::Settings(_) | Self::Project(_) | Self::AddProject(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::SignIn(..) | Self::Project(_) | Self::AddProject(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
             Self::Pairing(_) => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
