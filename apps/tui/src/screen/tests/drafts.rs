@@ -55,7 +55,8 @@ fn removing_a_draft_image_sends_only_the_other_files_with_the_text() {
         app.paste(&format!("\"{}\"", file.display()));
     }
     app.type_text("Look");
-    for key in ["ctrl+alt+v", "left", "backspace", "enter"] {
+    crate::testing::shortcut(&app, "m o");
+    for key in ["left", "backspace", "enter"] {
         app.press(key);
     }
 
@@ -138,17 +139,17 @@ fn returning_to_a_draft_after_visiting_another_machine_keeps_its_input_and_desti
         app.proxy().send(FromMachine { machine, said }).unwrap();
     }
     settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     choose(&app, "Remote notes");
-    app.press("ctrl+n");
+    crate::testing::shortcut(&app, "t n");
     app.type_text("An idea for later");
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     choose(&app, "Local notes");
     app.press("enter");
     app.proxy().send(FromMachine { machine: Machine::HERE, said: thread_given(earlier()) }).unwrap();
     let left = settled(&app);
     assert!(!boxed(&left).contains("An idea for later"), "{left}");
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     choose(&app, "An idea for later");
     app.press("enter");
     let back = settled(&app);
@@ -169,7 +170,7 @@ fn returning_to_a_draft_after_visiting_another_machine_keeps_its_input_and_desti
 fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_typed_for_it() {
     let (app, sent) = listing(80, 24, threads());
     app.type_text("Half a thought");
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     app.proxy().send(thread_given(notes(4))).unwrap();
     let opened = settled(&app);
@@ -182,12 +183,12 @@ fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_ty
         app.proxy().send(message).unwrap();
     }
     let away = settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     for key in ["down", "down", "enter"] {
         app.press(key);
     }
     let back = settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     let again = settled(&app);
 
@@ -206,16 +207,16 @@ fn going_back_to_a_thread_shows_at_once_what_happened_while_away_and_what_was_ty
 fn quit_protects_a_draft_outside_the_current_thread_and_cannot_repeat_through() {
     let (app, _) = listing(100, 28, threads());
     app.type_text("Keep this thought");
-    app.press("alt+pagedown");
+    crate::testing::shortcut(&app, "t j");
     app.proxy().send(thread_given(notes(4))).unwrap();
     settled(&app);
-    for key in ["ctrl+c", "ctrl+c", "enter"] {
-        app.press(key);
-    }
+    crate::testing::shortcut(&app, "s q");
+    crate::testing::shortcut(&app, "s q");
+    app.press("enter");
     assert!(!app.is_quitting());
-    app.press("alt+-");
+    crate::testing::shortcut(&app, "v b");
     assert!(boxed(&settled(&app)).contains("Keep this thought"));
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "f f");
     app.type_text(">quit");
     app.press("enter");
     assert!(!app.is_quitting());
@@ -228,15 +229,15 @@ fn quit_protects_a_draft_outside_the_current_thread_and_cannot_repeat_through() 
 fn a_threads_draft_outlasts_switching_to_it_from_a_thread_with_a_pane_open() {
     let (app, _) = listing(200, 30, threads());
     app.type_text("Half a thought");
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     app.proxy().send(thread_given(notes(4))).unwrap();
     settled(&app);
     app.type_text("For the notes");
-    app.press("alt+c");
-    app.press("alt+-");
+    crate::testing::shortcut(&app, "g c");
+    crate::testing::shortcut(&app, "v b");
     let back = settled(&app);
-    app.press("alt+=");
+    crate::testing::shortcut(&app, "v f");
     let forward = settled(&app);
 
     assert!(boxed(&back).contains("Half a thought") && !back.contains("For the notes"), "{back}");
@@ -267,12 +268,12 @@ fn an_edit_of_a_waiting_message_outlasts_opening_another_thread_and_is_kept_once
         settled(app)
     };
     app.type_text("draft");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(", changed");
     let back = away_and_back(&app, None);
     app.press("enter");
     let saved = settled(&app);
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(" again");
     let gone = away_and_back(&app, Some(ThreadEvent::Steered { message: ItemId(3), at: None }));
 

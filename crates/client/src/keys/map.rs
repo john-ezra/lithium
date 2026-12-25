@@ -29,7 +29,7 @@ pub enum About {
 
 #[derive(Debug)]
 pub enum Row {
-    /// The key runs the command. Two commands share a key where each works in a place the other does not.
+    /// The key runs the command.
     Does(&'static str, Command),
     Opens(List),
 }
@@ -50,7 +50,6 @@ pub static THINGS: &[List] = &[
             Does("d", RemoveProject),
             Does("s", ProjectSettings),
             Does("m", Host),
-            Does("c", CycleHost),
             Does("a", AddToMachine),
             Does("i", Issues),
             Does("t", TurnIntoProject),
@@ -63,15 +62,14 @@ pub static THINGS: &[List] = &[
         title: "Thread",
         about: About::Thread,
         rows: &[
-            Does("n", NewLocal),
+            Does("n", NewThread),
             Does("w", NewWithoutProject),
-            Does("r", RenameCurrent),
+            Does("r", Rename),
             Does("g", Retitle),
             Does("p", Pin),
             Does("u", ToggleRead),
-            Does("s", SettleCurrent),
+            Does("s", Settle),
             Does("a", Archive),
-            Does("a", Unarchive),
             Does("e", ArchiveSettled),
             Does("d", Delete),
             Does("f", Fork),
@@ -181,9 +179,7 @@ pub static THINGS: &[List] = &[
             Does("u", UndoArrangement),
             Does("c", ChoosePane),
             Does("o", OpenIn),
-            // Before the terminal's own close, which takes the key in the terminal.
             Does("x", ClosePane),
-            Does("x", TerminalClose),
             Does("h", HidePane),
             Does("j", NextPane),
             Does("k", PreviousPane),
@@ -272,44 +268,71 @@ pub fn places() -> Vec<(Vec<Key>, Command)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::table::COMMANDS;
-    use super::super::{KeyCode, Modifiers};
+    use super::super::table::{COMMANDS, Host, Scroll, entry_of};
+    use super::super::{KeyCode, Keys, Modifiers};
     use super::*;
 
     /// A command left out of the map can be run only by a key the user has to find for themselves, and a key the map
-    /// gives two commands that both work in one place runs only one of them.
+    /// gives two commands runs only one of them.
     #[test]
-    fn the_map_reaches_every_command_by_letters_alone_and_gives_no_key_two_commands_of_one_place() {
+    fn the_map_reaches_every_command_by_letters_alone_and_gives_no_key_two_commands() {
         let places = places();
-        // The leader itself, the menus the lists stand in for, and the moves made inside something else: scrolling in
-        // a terminal, and each step of the resizing that `w r` begins.
-        let apart = |command| {
-            matches!(
-                command,
-                Leader | PaneMenu | ThreadActions | ThreadActionsCurrent | TerminalScroll(_) | ResizePane(_)
-            )
-        };
-        let paged = |command: Command| command.counterpart().filter(|page| places.iter().any(|(_, at)| at == page));
-        for entry in COMMANDS {
+        // The leader itself, and the moves made inside something else: scrolling in a terminal, and each step of the
+        // resizing that `w r` begins.
+        let apart = |command| matches!(command, Leader | TerminalScroll(_) | ResizePane(_));
+        for entry in COMMANDS.iter().filter(|entry| entry.supported(Host::Terminal)) {
             let placed = places.iter().filter(|(_, command)| *command == entry.command).count();
-            let through = usize::from(paged(entry.command).is_some());
-            assert_eq!(placed + through, usize::from(!apart(entry.command)), "{} is placed that often", entry.name);
+            assert_eq!(placed, usize::from(!apart(entry.command)), "{} is placed that often", entry.name);
         }
-        for (keys, _) in &places {
+        for (at, (keys, command)) in places.iter().enumerate() {
             let plain = |key: &Key| {
                 let named = matches!(key.code(), KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down);
                 let typed = matches!(key.code(), KeyCode::Char(c) if c.is_ascii_lowercase() || c.is_ascii_digit());
                 key.modifiers() == Modifiers::NONE && (named || typed)
             };
             assert!(keys.iter().all(plain), "{keys:?} needs Shift, a symbol or a modifier");
-        }
-        // Each pair is two forms of one action, each for a place the other does not work in.
-        let shared = [(ClosePane, TerminalClose), (Archive, Unarchive)];
-        for (at, (keys, command)) in places.iter().enumerate() {
+            assert!(entry_of(*command).supported(Host::Terminal), "{command:?} is no command of a terminal's");
             for (other_keys, other) in &places[at + 1..] {
-                let pair = shared.contains(&(*command, *other));
-                assert!(keys != other_keys || pair, "{keys:?} runs both {command:?} and {other:?}");
+                assert!(keys != other_keys, "{keys:?} runs both {command:?} and {other:?}");
             }
         }
+    }
+
+    /// A key that came back for a command would be a second map beside the leader's, which nobody is told of and
+    /// which takes that key from the shell, the terminal or the user's own rules.
+    #[test]
+    fn a_terminal_binds_no_key_of_its_own_but_the_leader_and_those_that_move_scroll_or_choose() {
+        let keys = Keys::defaults();
+        let mut direct: Vec<(String, Command)> = COMMANDS
+            .iter()
+            .flat_map(|entry| {
+                let bound = keys.bounds(entry.command, |_| true).into_iter();
+                bound.filter(|bound| !bound.key.contains(' ')).map(|bound| (bound.key, entry.command))
+            })
+            .collect();
+        direct.sort_by(|(key, _), (other, _)| key.cmp(other));
+        let leader = keys.leader().expect("a leader").to_string();
+        let mut moves = vec![
+            (leader, Leader),
+            ("tab".to_owned(), Review),
+            ("ctrl+v".to_owned(), Image),
+            ("ctrl+shift+v".to_owned(), Image),
+            ("/".to_owned(), ChoosePane),
+            ("shift+pageup".to_owned(), TerminalScroll(Scroll::PageUp)),
+            ("shift+pagedown".to_owned(), TerminalScroll(Scroll::PageDown)),
+            ("ctrl+shift+home".to_owned(), TerminalScroll(Scroll::Top)),
+            ("ctrl+shift+end".to_owned(), TerminalScroll(Scroll::Bottom)),
+        ];
+        for (arrow, toward) in [
+            ("left", PaneDirection::Left),
+            ("right", PaneDirection::Right),
+            ("up", PaneDirection::Up),
+            ("down", PaneDirection::Down),
+        ] {
+            moves.push((format!("alt+{arrow}"), Focus(toward)));
+            moves.push((format!("ctrl+alt+{arrow}"), ResizePane(toward)));
+        }
+        moves.sort_by(|(key, _), (other, _)| key.cmp(other));
+        assert_eq!(direct, moves);
     }
 }

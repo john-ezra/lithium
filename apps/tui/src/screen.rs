@@ -765,7 +765,18 @@ impl Screen {
                 true
             }
             Routed::Taken => true,
-            Routed::Passed => false,
+            Routed::Passed => {
+                // The key a terminal program is left by runs nothing here unless a rule binds it, so it says what does,
+                // but in a running shell, whose key it is.
+                if key.matches("ctrl+c")
+                    && self.works(app, Command::Quit)
+                    && let Some(quit) = bindings.borrow().key_of(Command::Quit, |_| true)
+                {
+                    self.note(format!("{quit} quits Lithium."));
+                    self.marks.page(app);
+                }
+                false
+            }
         }
     }
 
@@ -961,7 +972,7 @@ impl Screen {
         if !self.stack().covered()
             && let Some(pane) = self.pane_at(event)
             && self.laid.area(pane).is_some_and(|area| area.y == event.y)
-            && self.works(app, Command::PaneMenu)
+            && (self.has_views() || self.panes.has_companions())
         {
             self.keys_to(app, pane);
             return self.pane_menu(app);
@@ -973,7 +984,8 @@ impl Screen {
         if event.x < self.columns.threads && !self.stack().covered() && self.works(app, Command::Threads) {
             self.cover_column(app, Column::Threads);
         }
-        self.run(app, Command::ThreadActions);
+        self.list.open_actions(app);
+        self.list_changed(app);
     }
 
     /// Offered down the stack of what has the keys, top first, to the layer whose row it is. The threads and the
@@ -1049,8 +1061,25 @@ impl Screen {
         keys::works(command, &self.seen(app))
     }
 
+    /// The command as the view that carries it out where the keys are knows it: the second form of one that acts on
+    /// the row chosen while the projects list has the keys and on the conversation with them otherwise, of archiving
+    /// in the archive, and of closing a pane in a terminal. [`Command::goes_by`] names each the other way.
+    fn form(&self, command: Command) -> Command {
+        let listed = self.stack().place() == CommandPlace::List;
+        match command {
+            Command::NewThread if !listed => Command::NewLocal,
+            Command::Rename if !listed => Command::RenameCurrent,
+            Command::Settle if !listed => Command::SettleCurrent,
+            Command::ToggleRead if listed => Command::Unread,
+            Command::Archive if listed && self.list.shows_archive() => Command::Unarchive,
+            Command::ClosePane if self.stack().in_terminal() => Command::TerminalClose,
+            command => command,
+        }
+    }
+
     /// Whether the feature that owns the command can run it now, as the keys stand.
     fn available(&self, app: &App, command: Command) -> bool {
+        let command = self.form(command);
         match keys::entry_of(command).owner {
             Owner::Shell => self.shell_works(app, command),
             _ if self.page_list_action(command) => {
@@ -1089,6 +1118,7 @@ impl Screen {
     }
 
     fn run(&mut self, app: &App, command: Command) {
+        let command = self.form(command);
         let owner = keys::entry_of(command).owner;
         if self.page_list_action(command) {
             return self.act_from_page(app, command);
@@ -1114,7 +1144,7 @@ impl Screen {
     /// The layout's, which is the shell's own.
     fn shell_works(&self, app: &App, command: Command) -> bool {
         match command {
-            Command::Quit => !self.stack().in_terminal(),
+            Command::Quit => true,
             Command::Palette | Command::Commands => {
                 self.stack().dialog() != Some(DialogKind::Search)
                     || self.dialogs.borrow().get(DialogKind::Search).opened_by() != Some(command)
@@ -1129,7 +1159,6 @@ impl Screen {
                 !self.starting() && self.stack().panes_have_the_screen() && self.destination(command).is_some()
             }
             Command::Back | Command::Forward => !self.starting() && self.destination(command).is_some(),
-            Command::ThreadActionsCurrent => matches!(self.action_row(app, command), Some(Spot::Thread(_))),
             Command::Threads => self.stack().place() == CommandPlace::List || !self.starting(),
             Command::ThreadsColumn | Command::DetailsColumn => true,
             Command::Jump(row) => !self.starting() && self.can_jump(row),
@@ -1160,17 +1189,6 @@ impl Screen {
             Command::Jump(_) => {
                 let choice = self.destination(command).and_then(choice);
                 self.list_chose(app, choice);
-            }
-            Command::ThreadActionsCurrent => {
-                if let Some(thread) = self.shown_id() {
-                    self.show_list(app);
-                    // The list scrolls as it first draws with the keys, and the menu then opens beside the row there.
-                    self.flush(app);
-                    if self.list.mark(thread) {
-                        self.run(app, Command::ThreadActions);
-                        self.cover.set_acting(self.list.asks_the_user());
-                    }
-                }
             }
             Command::Focus(toward) => match self.focus_to(toward) {
                 Some(Focus::List) => self.show_list(app),
@@ -1291,7 +1309,9 @@ impl Screen {
         // What the page itself shows answers for its own commands, but a pane's commands are the pane's either way.
         let answers = match seat {
             Seat::Page if owner != Owner::Pane => Answers::Owner,
-            _ if self.stack().in_terminal() && matches!(command, Command::SettleCurrent | Command::ToggleRead) => {
+            _ if self.stack().in_terminal()
+                && matches!(command, Command::SettleCurrent | Command::ToggleRead | Command::Stop) =>
+            {
                 Answers::Owner
             }
             _ => Answers::of(command, self.keyed())?,
@@ -1765,9 +1785,11 @@ impl Screen {
                 .unwrap_or_default(),
             now: (self.now)(),
             skills: conversation.as_ref().filter(|_| self.interface.shows_loaded_skills()).map(|c| c.skills()),
-            workspace: self
-                .has_views()
-                .then(|| lithium_client::details::Workspace { panes: &self.panes, changes: self.has_changes() }),
+            workspace: self.has_views().then(|| lithium_client::details::Workspace {
+                panes: &self.panes,
+                changes: self.has_changes(),
+                host: keys::Host::Terminal,
+            }),
         };
         let keys = self.keys.borrow();
         let said = details::DetailsContent {

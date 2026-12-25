@@ -9,7 +9,7 @@ fn a_title_on_another_machine_opens_there_even_when_its_thread_number_matches_th
     let list = WholeList { projects, threads, ..Default::default() };
     app.proxy().send(FromMachine { machine: mini, said: list }).unwrap();
     settled(&app);
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "f f");
     app.type_text("Port the app");
     app.advance(search::PAUSE);
     let frame = settled(&app);
@@ -28,7 +28,7 @@ fn two_machines_threads_show_together_each_acted_on_at_its_own_machine_and_one_d
     app.proxy().send(list(projects_of(&threads()), threads())).unwrap();
     let far = vec![summary(1, "/Users/someone/app", "Port the app", ThreadState::Asking)];
     app.proxy().send(FromMachine { machine: mini, said: list(projects_of(&far), far) }).unwrap();
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let both = settled(&app);
     choose(&app, "Port the app");
     app.press("enter");
@@ -38,7 +38,7 @@ fn two_machines_threads_show_together_each_acted_on_at_its_own_machine_and_one_d
     app.proxy().send(FromMachine { machine: mini, said: thread_given(far_thread) }).unwrap();
     let far_page = settled(&app);
     app.proxy().send(FromMachine { machine: mini, said: dropped() }).unwrap();
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let one_down = settled(&app);
     choose(&app, "Fix the flaky test");
     app.press("enter");
@@ -60,9 +60,9 @@ fn two_machines_threads_show_together_each_acted_on_at_its_own_machine_and_one_d
 #[test]
 fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder_and_mode() {
     let cases = [
-        ("alt+y", "Supervised", (RuntimeMode::ApprovalRequired, false)),
-        ("alt+y", "Propose a plan", (RuntimeMode::AutoAcceptEdits, true)),
-        ("alt+m", "first", (RuntimeMode::AutoAcceptEdits, false)),
+        ("a p", "Supervised", (RuntimeMode::ApprovalRequired, false)),
+        ("a p", "Propose a plan", (RuntimeMode::AutoAcceptEdits, true)),
+        ("a m", "first", (RuntimeMode::AutoAcceptEdits, false)),
     ];
     for (opens, named, runs_in) in cases {
         let start = StartPage::New { agent: None, folder: "/home/someone/lithium".to_owned() };
@@ -87,8 +87,8 @@ fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder_an
             let said = lithium_testing::reply(request, Ok(projects));
             app.proxy().send(FromMachine { machine, said }).unwrap();
         }
-        app.press(opens);
-        if opens == "alt+m" {
+        crate::testing::shortcut(&app, opens);
+        if opens == "a m" {
             let model = |id: &str| lithium_protocol::Model {
                 id: id.to_owned(),
                 name: id.to_owned(),
@@ -114,7 +114,7 @@ fn a_new_thread_moved_to_another_machine_starts_there_in_that_machines_folder_an
         assert!(on(), "{}", settled(&app));
         app.press("enter");
         app.type_text("Port it");
-        app.press("alt+h");
+        crate::testing::shortcut(&app, "p m");
         app.press("down");
         app.press("enter");
         let moved = settled(&app);
@@ -162,7 +162,7 @@ fn a_new_thread_moved_to_another_machines_project_from_its_headline_starts_there
         .unwrap();
     settled(&app);
     app.type_text("Write it down");
-    app.press("ctrl+alt+k");
+    crate::testing::shortcut(&app, "p p");
     app.type_text("not");
     app.press("enter");
     settled(&app);
@@ -203,7 +203,7 @@ fn the_issues_of_one_machine_neither_show_nor_act_on_another_machines_thread_of_
         app.proxy().send(lithium_testing::reply(request, Ok(answer))).unwrap();
         settled(&app)
     };
-    app.press("alt+i");
+    crate::testing::shortcut(&app, "p i");
     settled(&app);
     let project = project_of(PROJECT);
     let teams = vec![lithium_protocol::Team { key: "ENG".to_owned(), name: "Engineering".to_owned() }];
@@ -224,14 +224,14 @@ fn the_issues_of_one_machine_neither_show_nor_act_on_another_machines_thread_of_
         teams: vec![TeamIssues { team: "ENG".to_owned(), project, issues: vec![issue], error: None }],
     });
     app.press("escape");
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     choose(&app, "Port the app");
     app.press("enter");
     let far_thread =
         Thread { folder: "/Users/someone/app".to_owned(), project: project_of("/Users/someone/app"), ..earlier() };
     app.proxy().send(FromMachine { machine: mini, said: thread_given(far_thread) }).unwrap();
     settled(&app);
-    app.press("alt+i");
+    crate::testing::shortcut(&app, "p i");
     let there = settled(&app);
     let asked = sent.borrow().len();
     app.press("x");
@@ -299,7 +299,7 @@ fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
         GroupUpdate::Machines(lithium_protocol::MachinesListed { members: vec![b], ..Default::default() })
     };
     app.proxy().send(reached("192.0.2.8:7300")).unwrap();
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let left = settled(&app);
     choose(&app, "Fix the site");
     crate::testing::shortcut(&app, "t g");
@@ -320,7 +320,7 @@ fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
     app.press("enter");
     let (on, last) = sent.borrow().last().cloned().unwrap();
     app.proxy().send(reached("192.0.2.9:7300")).unwrap();
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let moved = settled(&app);
 
     assert!(!left.contains("Port the app") && left.contains("Fix the site"), "{left}");

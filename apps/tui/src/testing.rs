@@ -756,7 +756,7 @@ pub(crate) fn settled(app: &TestApp) -> String {
 }
 
 pub(crate) fn in_settings(app: &TestApp, path: &[&str]) {
-    app.press("alt+,");
+    shortcut(app, "s s");
     for name in path {
         mark(app, name);
         app.press("enter");

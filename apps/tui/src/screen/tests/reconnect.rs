@@ -10,7 +10,7 @@ fn while_the_link_is_down_the_page_says_why_and_that_it_reconnects_and_a_message
         app.press(key);
     }
     let frame = settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let list = settled(&app);
 
     assert!(sent.borrow().is_empty(), "sent {:?} while the link was down", sent.borrow());
@@ -49,13 +49,13 @@ fn earlier_and_meanwhile() -> Thread {
 #[test]
 fn once_the_link_is_back_each_thread_followed_is_opened_again_and_shows_what_happened_meanwhile_once() {
     let (app, sent) = listing(80, 30, threads());
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     app.proxy().send(thread_given(notes(4))).unwrap();
     settled(&app);
     // What is typed for it keeps it followed once it no longer shows.
     app.type_text("Typed for the notes");
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     for key in ["down", "down", "enter"] {
         app.press(key);
     }
@@ -85,7 +85,7 @@ fn once_the_link_is_back_each_thread_followed_is_opened_again_and_shows_what_hap
         app.proxy().send(thread_given(thread)).unwrap();
     }
     let shown = settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     let other = settled(&app);
 
@@ -255,7 +255,7 @@ fn a_thread_the_daemon_opens_again_of_another_start_than_the_one_shown_is_anothe
     back(&app, listed());
     app.proxy().send(thread_given(elsewhere())).unwrap();
     settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     app.proxy().send(thread_given(elsewhere())).unwrap();
     let other = settled(&app);
@@ -277,7 +277,7 @@ fn a_thread_the_daemon_does_not_have_is_forgotten_and_its_number_is_free_for_a_t
     let forgotten = settled(&app);
     app.proxy().send(listed(summary(1, PROJECT, "Made anew", ThreadState::Idle))).unwrap();
     settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     let chosen = settled(&app);
     app.proxy().send(thread_given(asked_in(1, PROJECT, "Made anew"))).unwrap();

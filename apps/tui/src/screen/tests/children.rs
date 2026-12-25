@@ -33,7 +33,7 @@ fn a_childs_pane_shows_that_childs_conversation_as_it_goes_on_and_once_the_link_
         app.proxy().send(thread_given(thread)).unwrap();
     }
     settled(&app);
-    app.press("alt+a");
+    crate::testing::shortcut(&app, "a a");
     app.press("enter");
     let said = |item, text: &str| ThreadEvent::ItemStarted {
         item: ItemId(item),
@@ -70,12 +70,12 @@ fn a_childs_request_asks_again_on_its_parents_page_once_the_page_comes_back_to_t
     app.proxy().send(thread_given(child)).unwrap();
     settled(&app);
     app.type_text("draft");
-    for key in ["alt+a", "ctrl+enter"] {
-        app.press(key);
-        settled(&app);
-    }
+    crate::testing::shortcut(&app, "a a");
+    settled(&app);
+    app.press("ctrl+enter");
+    settled(&app);
     let on_child = settled(&app);
-    app.press("alt+-");
+    crate::testing::shortcut(&app, "v b");
     settled(&app);
     app.press("tab");
     let back = settled(&app);
@@ -122,11 +122,11 @@ fn a_file_a_child_names_is_read_from_the_childs_folder_through_the_childs_thread
     let (app, machines, sent) = among(200, 30, thread_page(parent), &["mini"], |_| Machine::HERE);
     let mini = machines.named("mini").unwrap();
     app.proxy().send(list).unwrap();
-    app.press("alt+a");
+    crate::testing::shortcut(&app, "a a");
     app.press("enter");
     app.proxy().send(FromMachine { machine: mini, said: thread_given(far) }).unwrap();
     settled(&app);
-    app.press("ctrl+alt+f");
+    crate::testing::shortcut(&app, "m l");
     app.press("enter");
     let beside = settled(&app);
     let link = |(row, line): (usize, &str)| Some((row, line.split_once("Summary")?.0.chars().count()));
@@ -172,7 +172,7 @@ fn a_child_has_no_row_while_its_parent_is_held_archived_or_not_and_one_once_it_i
     ];
     app.proxy().send(FromMachine { machine: studio, said: list(here) }).unwrap();
     app.proxy().send(FromMachine { machine: mini, said: list(far) }).unwrap();
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let listed = settled(&app);
     let unlisted = WorkspaceUpdate::Unlisted { thread: ThreadId(2) };
     app.proxy().send(FromMachine { machine: studio, said: unlisted }).unwrap();

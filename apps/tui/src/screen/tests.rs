@@ -30,7 +30,7 @@ mod status;
 
 fn palette_open(app: &TestApp, title: &str, thread: u64) {
     use lithium_protocol::FoundThread;
-    app.press("alt+k");
+    crate::testing::shortcut(app, "f f");
     app.type_text(title);
     app.advance(search::PAUSE);
     let request = searched().pop().expect("nothing was searched for");

@@ -48,8 +48,8 @@ mod tests {
     fn a_new_thread_after_clearing_a_briefing_starts_in_the_project() {
         let (app, sent) = handoff_draft();
         app.press("ctrl+u");
-        app.press("alt+l");
-        app.press("ctrl+n");
+        crate::testing::shortcut(&app, "v l");
+        crate::testing::shortcut(&app, "t n");
         app.type_text("Unrelated task");
         app.press("enter");
         assert!(

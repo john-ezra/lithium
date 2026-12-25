@@ -279,11 +279,6 @@ impl View for Chooser {
                 cx.emit(Ask::PutUp(Opening::Welcome { on: page.on(), first: false }));
             }
             Command::Worktree => Self::want_worktree(!chooser::wants_worktree(&page), cx),
-            Command::CycleHost => {
-                if let Some(FolderAt { machine, folder }) = chooser::next_host(&page) {
-                    cx.emit(Ask::MoveNew { machine, folder });
-                }
-            }
             Command::Host | Command::Model | Command::Effort | Command::Mode => {
                 cx.emit(Ask::PutUp(Opening::Chooser(command, page.shown)));
             }

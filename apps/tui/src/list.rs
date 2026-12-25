@@ -844,6 +844,14 @@ impl List {
         }
     }
 
+    /// Opens the menu of what can be done to the row chosen, as a right click on it does.
+    pub fn open_actions(&mut self, app: &App) {
+        self.said = None;
+        if let Some(row) = self.chosen(app).filter(|_| self.offers(app, Command::ThreadActions)) {
+            self.open_menu(app, row);
+        }
+    }
+
     pub fn run_at(&mut self, app: &App, command: Command, spot: Option<Spot>, cx: &mut dyn Context) {
         self.said = None;
         match (command, self.acted_on(command, spot)) {
@@ -870,7 +878,6 @@ impl List {
                 let title = project.title.clone();
                 self.ask_rename(Target::Project(id), &title);
             }
-            (Command::ThreadActions, Some(row)) => self.open_menu(app, row),
             (Command::Delete, Some(Spot::Draft(id))) => self.ask_delete(app, Target::Draft(id), cx),
             (Command::RemoveProject, Some(Spot::Project(key))) => {
                 let list = self.copy.read();

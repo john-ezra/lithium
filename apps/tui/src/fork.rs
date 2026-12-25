@@ -248,7 +248,7 @@ mod tests {
     #[test]
     fn the_reply_chosen_is_forked_from_and_the_fork_shows_once_the_daemon_answers() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("ctrl+alt+e");
+        crate::testing::shortcut(&app, "t f");
         settled(&app);
         app.press("up");
         app.press("enter");
