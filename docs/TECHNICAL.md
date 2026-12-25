@@ -41,7 +41,9 @@ All providers start disabled on a new machine. Enable them during first launch o
 
 ![Provider settings showing the accounts on a connected machine](PROVIDERS.svg)
 
-- **Text generation model.** Under **Settings > Providers**, pick which enabled provider writes automatic thread titles, branch names, commit messages, and pull request descriptions. It defaults to Codex even when a thread uses another agent.
+- **Text generation model.** In **Settings > Providers**, the default is **Same as conversation**. A lightweight model from the conversation’s current provider writes titles, branch names, commit messages and pull request text. If it cannot write a title, a new thread keeps the first line of your message. Lithium never retries with another provider.
+  - Choose a provider and model to use them for every conversation on that machine. Select **Same as conversation** to clear the override.
+  - If you’re upgrading, Lithium keeps saved choices. Earlier versions sometimes left Codex unsaved because it was the default. If you want Codex to write for every conversation, select it here.
 - **Launch options.** Under **Settings > Providers**, define named CLI argument presets for Claude or Codex. **Show accounts** checks each preset separately. Linked machines can see the arguments, so keep credentials out of them.
 - **Fast mode for subagents.** Under **Settings > Threads**, this starts off by default. Delegated threads run at standard speed unless you enable it on that machine.
 
