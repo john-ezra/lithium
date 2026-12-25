@@ -228,14 +228,6 @@ fn folder_variables(provider: &str) -> (&'static [&'static str], &'static [&'sta
     }
 }
 
-/// What Lithium decides itself for every program it starts for the provider, whatever the account's variables say, so
-/// that a variable of the name could never take effect.
-fn own_variables(provider: &str, isolated: bool) -> impl Iterator<Item = &'static str> {
-    let launch: &[&str] = if provider == "claude" { &crate::claude::launch::OWN } else { &[] };
-    let folder = if isolated { folder_variables(provider).0 } else { &[] };
-    launch.iter().chain(folder).copied()
-}
-
 impl Setup {
     pub fn home(&self) -> Option<&Path> {
         self.profile.as_ref().map(|(_, home)| home.as_path())
@@ -482,15 +474,24 @@ impl LoadedAccount {
     }
 }
 
-/// The error says, for the user, why the account cannot have a variable of the name.
-fn variable_named(name: &str, stored: &StoredAccount) -> Result<(), String> {
+/// The error says, for the user, why the account of the provider named `provider` cannot have a variable of the name.
+fn variable_named(name: &str, stored: &StoredAccount, provider: &str) -> Result<(), String> {
     if !AccountVariable::named(name) {
         return Err(AccountVariable::NAMED.to_owned());
     }
-    if own_variables(&stored.provider, stored.home.is_some()).any(|own| own == name) {
+    let kind = stored.provider.as_str();
+    if kind == "claude" && crate::claude::launch::OWN.contains(&name) {
         return Err(format!(
             "Lithium decides {name} itself for every program it starts on {}, so a variable cannot set it.",
             stored.name
+        ));
+    }
+    // Every account has the folder Lithium gives it, its own or the provider's default, which its sign-in, the skill
+    // library and the shared preferences go by. A variable would move its conversations and its check to another.
+    if matches!(kind, "claude" | "codex") && folder_variables(kind).0.contains(&name) {
+        return Err(format!(
+            "{name} names the folder {provider} keeps its sign-in and settings in, which Lithium decides for every \
+             account and preset. For a separate folder, choose Add {provider} account."
         ));
     }
     Ok(())
@@ -902,7 +903,7 @@ impl Accounts {
                 return Err(format!("{} has no launch options", provider.name));
             }
             AccountChange::SetVariable { name, sensitive, value, .. } => {
-                variable_named(&name, &stored)?;
+                variable_named(&name, &stored, &provider.name)?;
                 let value = value.0;
                 if value.len() > LONGEST_VALUE {
                     return Err(format!("The value of {name} is longer than {LONGEST_VALUE} bytes."));
