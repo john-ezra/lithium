@@ -232,10 +232,7 @@ pub struct CommandEntry {
     pub title: &'static str,
     pub keywords: &'static [&'static str],
     pub hint: &'static str,
-    /// Its keys pressed on their own, as a keybindings file writes them, before the user's rules: only for moving,
-    /// scrolling, editing or choosing inside what has the keys, which a key does many times over. Every other command
-    /// is reached by its place under the leader, which is the [map](super::map)'s to say, and has a key of its own
-    /// only where the user gives it one.
+    /// Default direct shortcuts. The [map](super::map) gives the command's place under the leader separately.
     pub(super) keys: &'static [&'static str],
     pub place: CommandPlace,
     pub listed: bool,
@@ -304,7 +301,6 @@ const fn entry(
     }
 }
 
-/// A key pressed on its own in every app, for what moves, scrolls, edits or chooses inside what has the keys.
 const fn direct(keys: &'static [&'static str], entry: CommandEntry) -> CommandEntry {
     CommandEntry { keys, ..entry }
 }
@@ -344,8 +340,8 @@ const LEADER: &str = if cfg!(target_os = "macos") { "ctrl+x" } else { "ctrl+spac
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
     direct(&[LEADER], unlisted(entry(Command::Leader, Owner::Shell, "terminal.leader", CommandPlace::Anywhere, "shortcuts", "Show shortcuts", &["leader"]))),
-    in_list(unlisted(reaching(Reach::PANES, entry(Command::Commands, Owner::Shell, "commandPalette.commands", CommandPlace::Anywhere, "commands", "Show commands", &["actions", "palette"])))),
-    unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[])),
+    direct(&["ctrl+k"], in_list(unlisted(entry(Command::Commands, Owner::Shell, "commandPalette.commands", CommandPlace::Anywhere, "commands", "Show commands", &["actions", "palette"])))),
+    direct(&["ctrl+p"], unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[]))),
     entry(Command::Quit, Owner::Shell, "app.quit", CommandPlace::Anywhere, "quit", "Quit Lithium", &["quit", "exit", "close", "leave"]),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Threads, Owner::Shell, "sidebar.toggle", CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]))),
     in_list(reaching(Reach::BUT_TERMINAL, on_row(first(entry(Command::NewThread, Owner::MessageBox, "chat.new", CommandPlace::PageOrList, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))))),

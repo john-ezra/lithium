@@ -37,6 +37,8 @@ struct Binding {
     key: Shortcut,
     command: Command,
     when: Option<(When, String)>,
+    /// An app-wide default must yield to a matching user rule even if a later layer handles that rule.
+    fallback: bool,
 }
 
 /// The keys that run each command: the table's own, with the rules of the user's keybindings file over them.
@@ -152,6 +154,7 @@ impl Keys {
         context: &KeyContext,
     ) -> KeyResolution {
         let mut bound = false;
+        let mut claimed = false;
         for binding in self.bindings.iter().rev() {
             if binding.command == Command::Leader || !is(binding.key) || !entry_of(binding.command).place.holds(place) {
                 continue;
@@ -159,6 +162,10 @@ impl Keys {
             if !binding.when.as_ref().is_none_or(|(when, _)| when.holds(context)) {
                 continue;
             }
+            if claimed && binding.fallback {
+                continue;
+            }
+            claimed = true;
             match works(binding.command) {
                 Some(true) => return KeyResolution::Runs(binding.command),
                 Some(false) => bound = true,
@@ -277,9 +284,7 @@ pub enum KeyResolution {
     Unbound,
 }
 
-/// Each command's place under the leader, then its keys pressed on their own in the table's order, the last being the
-/// one a view names it by: the key that moves or scrolls where the command has one, and its place under the leader
-/// otherwise. The one key an app of the kind leaves to its text fields binds nothing there.
+/// Direct shortcuts come last so hints prefer them to the leader sequence.
 fn defaults(host: Host) -> Vec<Binding> {
     let places = map::places();
     let bindings = COMMANDS.iter().flat_map(|entry| {
@@ -287,11 +292,13 @@ fn defaults(host: Host) -> Vec<Binding> {
             key: Shortcut::Led(Steps::new(keys).expect("the map's lists are no deeper than a shortcut's steps")),
             command: entry.command,
             when: None,
+            fallback: false,
         });
         let direct = entry.keys.iter().filter(|key| !host.pastes_with(key)).map(|key| Binding {
             key: Shortcut::Key(Key::parse(key).expect("the table's keys are keys")),
             command: entry.command,
             when: None,
+            fallback: entry.place == CommandPlace::Anywhere,
         });
         led.collect::<Vec<_>>().into_iter().chain(direct)
     });
@@ -316,7 +323,7 @@ fn rules(text: &str) -> Vec<Binding> {
         if command == Command::Leader && (when.is_some() || !leader::valid(key)) {
             return None;
         }
-        leader::placed(key).then_some(Binding { key, command, when })
+        leader::placed(key).then_some(Binding { key, command, when, fallback: false })
     });
     let mut read: Vec<Binding> = read.collect();
     let extra = read.len().saturating_sub(MOST_RULES);
