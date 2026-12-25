@@ -39,6 +39,10 @@ struct Decision {
     removed: Vec<ContentHash>,
 }
 
+fn key_hash(key: &PublicKey) -> ContentHash {
+    ContentHash(Sha256::digest(key.0).into())
+}
+
 impl Decision {
     fn message(&self) -> Vec<u8> {
         [PURPOSE, &encode(self)].concat()
@@ -133,8 +137,17 @@ impl Permissions {
             let next = &record.decision;
             let id = record.id();
             if next.succession.generation() < authority.succession.generation()
-                || self.records.iter().any(|r| r.signature == record.signature || r.decision.ancestors.contains(&id))
+                || self.records.iter().any(|r| r.decision.ancestors.contains(&id))
             {
+                continue;
+            }
+            if let Some(held) = self.records.iter_mut().find(|r| r.signature == record.signature) {
+                // A copy that came by way of a former member has no member list. The hub's review needs it.
+                if held.members.is_empty() && !record.members.is_empty() {
+                    record.verify(authority)?;
+                    held.members.clone_from(&record.members);
+                    changed = true;
+                }
                 continue;
             }
             record.verify(authority)?;
@@ -162,8 +175,11 @@ impl Roster {
         self.permissions.current().is_some()
     }
 
+    // A restored backup, or a snapshot from one, can lack the entry of a machine that has left.
+    // The signed decisions still name it, and it still needs their proof.
     pub(super) fn exchanges_with(&self, key: PublicKey) -> bool {
-        self.enabled(key) || self.of(&key).is_some_and(|m| m.entry.removed)
+        let left = || self.permissions.records.iter().any(|r| r.decision.removed.contains(&key_hash(&key)));
+        self.enabled(key) || self.of(&key).is_some_and(|m| m.entry.removed) || (!self.is_member(&key) && left())
     }
 
     pub(super) fn permissions_for(&self, key: PublicKey) -> Permissions {
@@ -174,6 +190,19 @@ impl Roster {
             }
         }
         offer
+    }
+
+    // Everyone a held decision admitted or removed who is no longer a member, so that the
+    // list survives a hub whose own file never knew them.
+    fn removals(&self, members: &BTreeMap<PublicKey, Grant>) -> Vec<ContentHash> {
+        let held = self.permissions.records.iter();
+        let named = held.flat_map(|r| r.decision.removed.iter().copied().chain(r.members.keys().map(key_hash)));
+        let mut removed: Vec<_> = named.chain(self.entries().filter(|e| e.removed).map(|e| key_hash(&e.key))).collect();
+        let active: Vec<_> = members.keys().map(key_hash).collect();
+        removed.retain(|id| !active.contains(id));
+        removed.sort_unstable_by_key(|id| id.0);
+        removed.dedup();
+        removed
     }
 
     fn grants(&self) -> BTreeMap<PublicKey, Grant> {
@@ -209,7 +238,7 @@ impl Roster {
             self.permissions = permissions;
             return Ok(());
         };
-        if next.removed.contains(&ContentHash(Sha256::digest(own.0).into())) {
+        if next.removed.contains(&key_hash(&own)) {
             self.reset_members();
             return Ok(());
         }
@@ -257,19 +286,11 @@ impl Machines {
             return Err(INVALID.into());
         }
         let revision = roster.permissions.revision().checked_add(1).ok_or("Group permissions revision exhausted.")?;
-        let decision = Decision {
-            group: authority.group,
-            hub: own,
-            succession: authority.succession.clone(),
-            revision,
-            ancestors: roster.permissions.ancestors(authority),
-            grants: ContentHash(Sha256::digest(encode(&members)).into()),
-            removed: roster
-                .entries()
-                .filter(|e| e.removed)
-                .map(|e| ContentHash(Sha256::digest(e.key.0).into()))
-                .collect(),
-        };
+        let (group, succession) = (authority.group, authority.succession.clone());
+        let ancestors = roster.permissions.ancestors(authority);
+        let grants = ContentHash(Sha256::digest(encode(&members)).into());
+        let removed = roster.removals(&members);
+        let decision = Decision { group, hub: own, succession, revision, ancestors, grants, removed };
         let signature = self.signer(&decision.group)?.sign(&decision.message()).as_ref().to_vec();
         roster.permissions = Permissions { records: vec![Signed { decision, signature, members }] };
         roster.awaiting = roster.member_keys().into_iter().collect();
