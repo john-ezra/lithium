@@ -28,6 +28,8 @@ pub struct Account {
     /// Uses its own local CLI folder. The path stays on the machine that runs it.
     #[serde(default)]
     pub isolated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferences: Vec<AccountPreference>,
     /// Names only, from the daemon's PATH. No sign-in is checked.
     pub missing_programs: Vec<String>,
     pub name: String,
@@ -65,6 +67,13 @@ pub enum AccountChange {
         provider: String,
         name: String,
     },
+    /// Edit shared defaults on the first account, or the named account's own override.
+    /// Clearing an override returns that key to inheritance.
+    SetPreference {
+        account: String,
+        key: ProviderSetting,
+        value: Option<String>,
+    },
     Rename {
         account: String,
         name: String,
@@ -77,4 +86,64 @@ pub enum AccountChange {
         account: String,
         arguments: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSetting {
+    Model,
+    Effort,
+    Theme,
+    Attribution,
+}
+
+impl ProviderSetting {
+    pub const ALL: [Self; 4] = [Self::Model, Self::Effort, Self::Theme, Self::Attribution];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::Effort => "Effort",
+            Self::Theme => "Theme",
+            Self::Attribution => "Attribution",
+        }
+    }
+
+    /// Only portable identifiers, never arbitrary attribution text, paths or environment substitutions.
+    pub fn accepts(self, provider: &str, value: &str) -> bool {
+        if value.is_empty() || value.len() > 100 {
+            return false;
+        }
+        match self {
+            Self::Model | Self::Theme => {
+                value.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-[]".contains(&b))
+            }
+            Self::Effort if provider == "claude" => matches!(value, "low" | "medium" | "high" | "xhigh" | "max"),
+            Self::Effort => matches!(value, "none" | "minimal" | "low" | "medium" | "high" | "xhigh"),
+            Self::Attribution => value == "off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferenceSource {
+    /// The default shared by accounts of this provider on this machine.
+    Shared,
+    /// The default published by the group's hub.
+    Group,
+    Inherited,
+    Override,
+    /// An unsupported or private value, which stays out of the listing.
+    LocalOnly,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountPreference {
+    pub key: ProviderSetting,
+    pub value: Option<String>,
+    pub source: PreferenceSource,
+    pub default: Option<String>,
 }

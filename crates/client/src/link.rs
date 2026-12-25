@@ -769,6 +769,13 @@ impl Link {
 fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
     match &line.message {
         ClientMessage::ChangeAccount(ask)
+            if matches!(ask.change, lithium_protocol::AccountChange::SetPreference { .. })
+                && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_PREFERENCES) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to change provider preferences.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
+        ClientMessage::ChangeAccount(ask)
             if matches!(ask.change, lithium_protocol::AccountChange::AddProfile { .. })
                 && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_PROFILES) =>
         {
