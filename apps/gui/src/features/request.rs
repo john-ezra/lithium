@@ -112,8 +112,7 @@ impl Request {
             if let Some((_, review)) = &mut self.review {
                 review.leave(&written);
             }
-            self.review =
-                at.map(|at| (at, Review::new(at.machine, self.answers.clone(), lithium_client::keys::Host::Window)));
+            self.review = at.map(|at| (at, Review::new(at.machine, self.answers.clone())));
             self.details.forget();
             self.set_line(String::new(), window, cx);
         }

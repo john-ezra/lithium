@@ -811,7 +811,7 @@ impl List {
                 }
                 return self.sent(asked.is_ok(), "Not regenerated");
             }
-            Command::Unread => {
+            Command::ToggleRead => {
                 let sent = cx.daemons().mark_unread(id).is_ok();
                 return self.sent(sent, "Not marked unread");
             }
@@ -847,7 +847,8 @@ impl List {
     /// Opens the menu of what can be done to the row chosen, as a right click on it does.
     pub fn open_actions(&mut self, app: &App) {
         self.said = None;
-        if let Some(row) = self.chosen(app).filter(|_| self.offers(app, Command::ThreadActions)) {
+        let has_actions = |row| listing::has_actions(&self.chosen_for(Some(row), &self.copy.read()));
+        if let Some(row) = self.chosen(app).filter(|&row| has_actions(row)) {
             self.open_menu(app, row);
         }
     }

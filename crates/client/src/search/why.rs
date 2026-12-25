@@ -1,6 +1,6 @@
 //! Why a command search lists cannot run from where search was asked for, and what one that can acts on.
 
-use crate::keys::{Command, CommandPlace, Host, Owner, entry_of};
+use crate::keys::{Command, CommandPlace, Owner, entry_of};
 
 /// What is true, where search was asked for, of one command it lists.
 #[derive(Clone, Copy, Debug)]
@@ -26,14 +26,10 @@ pub struct Standing {
 }
 
 /// Why the command cannot run, the first thing in its way first, or `None` where it can.
-pub fn unavailable(command: Command, standing: &Standing, host: Host) -> Option<&'static str> {
+pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str> {
     let entry = entry_of(command);
-    if !entry.offered(host, standing.place) {
-        return Some(if entry.place_in(host) == CommandPlace::List {
-            "Open the projects list"
-        } else {
-            "Focus the conversation"
-        });
+    if !entry.offered(standing.place) {
+        return Some("Focus the conversation");
     }
     if entry.place != CommandPlace::Anywhere && standing.covered {
         return Some("Close the current dialog first");
@@ -72,16 +68,14 @@ pub fn unavailable(command: Command, standing: &Standing, host: Host) -> Option<
         Command::Queue | Command::SendAndNew | Command::SendInBackground => "Write a message first",
         Command::OpenImage => "Attach an image first",
         Command::AddToChat | Command::DeleteSideChat => "Focus a side chat",
-        Command::TerminalNew | Command::TerminalClose | Command::TerminalScroll(_) | Command::HidePane => {
-            "Focus a terminal"
-        }
+        Command::TerminalNew | Command::TerminalScroll(_) | Command::HidePane => "Focus a terminal",
         Command::PullRequest => "No pull request here",
         Command::Review => "No approval or question waiting",
         Command::Stop => "No running turn",
         Command::PreviousTurn => "No previous turn",
         Command::NextTurn => "No next turn",
         Command::Rewind | Command::Fork => "Needs a previous turn",
-        _ if entry.owner == Owner::List => "Choose a suitable row in Projects",
+        _ if entry.owner_in(standing.place) == Owner::List => "Choose a suitable row in Projects",
         _ if entry.owner == Owner::Pane => "Focus the matching pane",
         _ if !standing.thread => "Open a thread first",
         _ if !standing.reachable => "Reconnect to the machine",

@@ -1,7 +1,7 @@
 //! The keys view: the keys of where it was asked for, then every command's, by where it works, each with what it does,
 //! filtered by what is typed.
 
-use crate::keys::{BoundKey, COMMANDS, CommandEntry, CommandPlace, Hint, Host, Keys};
+use crate::keys::{BoundKey, COMMANDS, CommandEntry, CommandPlace, Hint, Keys};
 
 /// What the keys view writes for a command no key runs.
 pub const UNASSIGNED: &str = "unassigned";
@@ -60,11 +60,10 @@ impl Here {
     }
 }
 
-const PLACES: [(CommandPlace, &str); 4] = [
-    (CommandPlace::Anywhere, "Anywhere but the terminal"),
+const PLACES: [(CommandPlace, &str); 3] = [
+    (CommandPlace::Anywhere, "General"),
     (CommandPlace::Page, "On a thread's page"),
-    (CommandPlace::PageOrList, "On the page and in the list"),
-    (CommandPlace::List, "In the projects list"),
+    (CommandPlace::PageOrList, "Workspace"),
 ];
 
 pub fn capitalized(text: &str) -> String {
@@ -99,23 +98,12 @@ pub fn listed(from: &KeysOrigin, bindings: &Keys) -> Vec<KeySection> {
         words: Vec::new(),
     });
     let mut sections = vec![(from.heading, own.collect())];
-    let (navigation, other): (Vec<_>, Vec<_>) = COMMANDS
-        .iter()
-        .filter(|entry| entry.supported(bindings.host()))
-        .partition(|entry| entry.name.starts_with("navigation."));
+    let (navigation, other): (Vec<_>, Vec<_>) =
+        COMMANDS.iter().partition(|entry| entry.name.starts_with("navigation."));
     sections.push(("Navigation", navigation.into_iter().flat_map(listed).collect()));
     for (place, heading) in PLACES {
-        let heading = match (bindings.host(), place) {
-            (Host::Terminal, CommandPlace::Anywhere) => "General",
-            (Host::Terminal, CommandPlace::PageOrList) => "Workspace",
-            _ => heading,
-        };
-        let commands = other.iter().copied().filter(|entry| entry.place_in(bindings.host()) == place);
-        let commands: Vec<KeyEntry> = commands.flat_map(listed).collect();
-        // A terminal has no command of the list's alone.
-        if !commands.is_empty() {
-            sections.push((heading, commands));
-        }
+        let commands = other.iter().copied().filter(|entry| entry.place == place);
+        sections.push((heading, commands.flat_map(listed).collect()));
     }
     sections
 }

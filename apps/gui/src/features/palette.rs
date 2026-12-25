@@ -5,7 +5,7 @@
 
 use crate::daemons::Daemons;
 use crate::dialog;
-use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
+use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
 use crate::look::{Look, TEXT, UNIT};
@@ -29,6 +29,8 @@ use lithium_client::settings::Section;
 
 pub struct Palette {
     palette: search::Palette,
+    /// The command that showed it, which puts it away run again.
+    by: Command,
     input: Entity<InputState>,
     /// The search asked of the daemon and not yet answered.
     asked: Option<Ticket>,
@@ -248,6 +250,10 @@ impl View for Palette {
         self.palette.hints(&Listed::of(cx)).to_vec()
     }
 
+    fn key_state(&self, _cx: &App) -> KeyState {
+        KeyState { opened_by: Some(self.by), ..KeyState::default() }
+    }
+
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.input.read(cx).focus_handle(cx))
     }
@@ -273,9 +279,10 @@ impl View for Palette {
     }
 
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
-        let Opening::Palette(kind, offered, here) = opening else { return };
-        self.palette = match kind {
-            DialogKind::Keys => search::Palette::keys(here.clone(), &keys::bindings(cx)),
+        let Opening::Palette(by, offered, here) = opening else { return };
+        self.by = *by;
+        self.palette = match by {
+            Command::Keys => search::Palette::keys(here.clone(), &keys::bindings(cx)),
             _ => {
                 // Settings' pages are listed where Settings can open, as the terminal lists them.
                 let settings =
@@ -286,8 +293,11 @@ impl View for Palette {
         };
         self.asked = None;
         let asks = self.palette.asks();
+        // The list of commands is search with what lists the commands alone typed already.
+        let typed = if *by == Command::Commands { search::ACTIONS_ONLY } else { "" };
+        self.palette.typed(typed);
         self.input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
+            input.set_value(typed, window, cx);
             input.set_placeholder(asks, window, cx);
         });
         self.scroll.scroll_to_item(0);
@@ -307,6 +317,7 @@ impl Feature for Palette {
         });
         Self {
             palette: search::Palette::search(Vec::new(), Vec::new(), None),
+            by: Command::Palette,
             input,
             asked: None,
             typed: 0,
@@ -348,6 +359,7 @@ impl Render for Palette {
             .children(rows)
             .children(nothing);
         let status = self.palette.target(&listed).map(SharedString::from);
-        dialog::frame(self.palette.title(), status, cx).text_size(TEXT).child(field).child(list).children(said)
+        let title = if self.by == Command::Commands { "Commands" } else { self.palette.title() };
+        dialog::frame(title, status, cx).text_size(TEXT).child(field).child(list).children(said)
     }
 }

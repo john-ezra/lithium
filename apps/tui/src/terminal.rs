@@ -474,7 +474,7 @@ impl Feature for TerminalPage {
 
     fn run(&mut self, _app: &App, command: Command, cx: &mut dyn Context) {
         match command {
-            Command::TerminalClose => {
+            Command::ClosePane => {
                 let model = cx.model();
                 let (on, reachable) = (model.on(), model.reachable());
                 // One that has ended closes at once, as T3 Code closes it once its shell exits.

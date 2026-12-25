@@ -44,14 +44,7 @@ impl Origin {
             }
             _ => ("Thread actions", lithium_client::asking::THREAD_ACTIONS),
         };
-        // The menu's rows are the list's own forms, of which a terminal names each by its one command, once.
-        let mut commands: Vec<Command> = Vec::new();
-        for command in actions.iter().map(|action| action.goes_by()) {
-            if !commands.contains(&command) {
-                commands.push(command);
-            }
-        }
-        palette.prioritize(title, commands);
+        palette.prioritize(title, actions.to_vec());
     }
 }
 
@@ -260,8 +253,7 @@ impl Screen {
     }
 
     pub(super) fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
-        let command = self.form(command);
-        let entry = keys::entry_of(command);
+        let owner = self.stack().owner(command);
         let side_chat_lacks = self
             .stack()
             .companion()
@@ -271,7 +263,7 @@ impl Screen {
         let own = match crate::slash::name(command) {
             Some(_) if !works => {
                 let model = self.model();
-                let target = self.instance(entry.owner, command, Seat::Keys).and_then(|instance| instance.beside());
+                let target = self.instance(owner, command, Seat::Keys).and_then(|instance| instance.beside());
                 let model = target.map_or(model, |id| model.for_thread(id));
                 crate::slash::reason(command, &model)
             }
@@ -288,7 +280,7 @@ impl Screen {
             thread: self.shown_id().is_some(),
             reachable: self.reachable(),
         };
-        searching::unavailable(command, &standing, keys::Host::Terminal)
+        searching::unavailable(command, &standing)
     }
 
     pub(super) fn action_key(&self, app: &App, command: Command) -> Option<String> {
@@ -304,36 +296,31 @@ impl Screen {
         let project_row = matches!(search.origin.row, Some(Spot::Project(_)));
         // A project's row has commands of its own, and those that rename or delete a thread do nothing on it.
         let listed = keys::COMMANDS.iter().filter(|entry| {
-            entry.listed
-                && entry.supported(keys::Host::Terminal)
-                && !(project_row && matches!(entry.command, Command::Delete | Command::Rename))
+            entry.listed && !(project_row && matches!(entry.command, Command::Delete | Command::Rename))
         });
         let offered = listed.map(|listed| {
             let command = listed.command;
-            // Whom it acts on, and what it is called, are its form's here.
-            let entry = keys::entry_of(self.form(command));
+            let owner = self.stack().owner(command);
             let unavailable = self.action_reason(app, command);
             let destination = match command {
                 Command::Jump(row) => Spot::jump(&jumps, row),
                 _ => self.destination(command),
             };
-            let target = match self.instance(entry.owner, entry.command, Seat::Keys) {
+            let target = match self.instance(owner, command, Seat::Keys) {
                 _ if let Some(spot) = destination => {
                     search.destinations.insert(command, spot);
                     self.list.title_of(spot)
                 }
                 _ if unavailable.is_some() => None,
                 _ if command == Command::ArchiveSettled => Some("All projects".to_owned()),
-                _ if entry.owner == Owner::List
-                    || matches!(command, Command::ProjectSettings | Command::AddToMachine) =>
-                {
-                    self.action_row(app, entry.command).and_then(|spot| self.list.title_of(spot))
+                _ if owner == Owner::List || matches!(command, Command::ProjectSettings | Command::AddToMachine) => {
+                    self.action_row(app, command).and_then(|spot| self.list.title_of(spot))
                 }
                 Some(Instance::Pane(opened)) => match opened.companion {
                     Companion::Child(id) => self.daemons.thread(id).map(|t| t.title().into_owned()),
                     _ => None,
                 },
-                _ if !searching::acts_on_page(entry.command) => None,
+                _ if !searching::acts_on_page(command) => None,
                 feature => Some(titled(feature.map_or(Chat::Main, |feature| self.chat_of(&feature)))),
             };
             Offered {
@@ -341,7 +328,7 @@ impl Screen {
                 target,
                 unavailable,
                 title: self.command_title(app, command),
-                slash: crate::slash::name(entry.command),
+                slash: crate::slash::name(command),
                 key: unavailable.is_none().then(|| self.action_key(app, command)).flatten(),
             }
         });
@@ -349,15 +336,14 @@ impl Screen {
     }
 
     pub(super) fn command_title(&self, app: &App, command: Command) -> &'static str {
-        let command = self.form(command);
-        let entry = keys::entry_of(command);
-        if entry.owner == Owner::Shell {
+        let owner = self.stack().owner(command);
+        if owner == Owner::Shell {
             return self.shell_title(command);
         }
         if self.page_list_action(command) {
             return self.list.title_at(command, self.action_row(app, command));
         }
-        let title = self.reading(entry.owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
-        title.unwrap_or(entry.title)
+        let title = self.reading(owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
+        title.unwrap_or(keys::entry_of(command).title)
     }
 }

@@ -526,23 +526,14 @@ fn hosts(cx: &App) -> Vec<Host> {
 impl View for Settings {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Settings)];
 
-    fn available(&self, command: Command, cx: &App) -> bool {
-        match command {
-            Command::Settings | Command::Updates => true,
-            Command::AddToMachine => projects::addable(cx).is_some(),
-            _ => false,
-        }
+    fn available(&self, command: Command, _cx: &App) -> bool {
+        matches!(command, Command::Settings | Command::Updates)
     }
 
     fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
         match command {
             Command::Settings => cx.emit(Ask::PutUp(Opening::Settings(Section::General))),
             Command::Updates => cx.emit(Ask::PutUp(Opening::Settings(Section::Updates))),
-            Command::AddToMachine => {
-                if let Some(project) = projects::addable(cx) {
-                    cx.emit(Ask::PutUp(Opening::AddProject(project)));
-                }
-            }
             _ => {}
         }
     }

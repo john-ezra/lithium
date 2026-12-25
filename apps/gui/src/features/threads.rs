@@ -1,8 +1,8 @@
 //! The projects and their threads, in the column on the left, as the terminal interface lists them: the rows, their
 //! order and what each says are the client library's ([`lithium_client::listing`] and
 //! [`lithium_client::standing`]); this keeps which row is chosen, whether the archive or the Settled shelf shows, and
-//! what it asked of the daemons, and draws. Its commands act on the row chosen; the row actions and their answers are
-//! in [`actions`].
+//! what it asked of the daemons, and draws. Its commands act on the row chosen, or on the page's own row where they are
+//! run from the page; the row actions and their answers are in [`actions`].
 
 mod actions;
 mod browse;
@@ -27,6 +27,7 @@ use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
+use lithium_client::keys::Placed;
 use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::unsent::{DraftOf, has_draft};
@@ -270,6 +271,10 @@ impl View for Threads {
         self.titled(command, cx)
     }
 
+    fn acts_on(&self, command: Command, cx: &App) -> Option<String> {
+        self.named(command, cx)
+    }
+
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         self.said = None;
         self.act(command, window, cx);
@@ -322,7 +327,8 @@ impl View for Threads {
         }
     }
 
-    /// Enter's own word first, then the list's commands that work on the row chosen, as the terminal names them.
+    /// Enter's own word first, then the commands the table places on the list's keys line, each by its place under
+    /// the leader, as the terminal names them.
     fn hints(&self, cx: &App) -> Vec<Hint> {
         if let Some(asking) = self.asking_hints(cx) {
             return asking;
@@ -330,9 +336,11 @@ impl View for Threads {
         let enter = self.enter_hint(cx);
         let bindings = keys::bindings(cx);
         let works = |command: Command| self.works(command, cx);
-        let commands = keys::COMMANDS.iter().filter(|entry| keys::owner_of(entry.command) == keys::Owner::List);
+        let commands = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::List);
         let commands = commands.filter_map(|entry| {
-            let does = self.word(entry.command, cx)?;
+            // The list of commands is the shell's to show, whatever row is chosen.
+            let shells = entry.command == Command::Commands;
+            let does = if shells { entry.hint } else { self.word(entry.command, cx)? };
             (enter != Some(does)).then(|| bindings.hint(entry.command, does, works)).flatten()
         });
         let rows = self.archive || !Daemons::global(cx).snapshot().list().projects.is_empty();
@@ -398,6 +406,11 @@ impl View for Threads {
                 cx.notify();
             }
             Heard::Word(Word::DiscardDraft) => self.ask_discard_current(cx),
+            // A row's menu goes, and the leader's lists act on the row it was opened for.
+            Heard::Word(Word::Led) if matches!(self.asking, Some(Asking::Actions(..))) => {
+                self.asking = None;
+                cx.notify();
+            }
             Heard::Word(Word::Say(crate::feature::SaidIn::List, said)) => {
                 self.say(said.clone(), true);
                 cx.notify();

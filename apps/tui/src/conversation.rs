@@ -1066,7 +1066,7 @@ impl Feature for Conversation {
             Command::Find | Command::Links | Command::CopyReference => true,
             Command::ToggleRead => commands::toggles_read(&self.thread.read(), self.reachable),
             Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
-            Command::SettleCurrent => {
+            Command::Settle => {
                 let thread = self.thread.read();
                 thread.allows(settling(&thread.place))
             }
@@ -1105,7 +1105,7 @@ impl Feature for Conversation {
             Command::CopyReference => self.copy_reference(app, cx),
             Command::ToggleRead => self.toggle_read(cx),
             // The list settles it, as it does a row, and tells of a refusal where the user is.
-            Command::SettleCurrent => {
+            Command::Settle => {
                 let thread = self.thread.read();
                 cx.queue(Ask::Organize(ThreadAt::new(cx.model().on(), thread.id), settle_change(&thread.place)));
             }

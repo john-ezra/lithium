@@ -204,7 +204,7 @@ impl Stands {
                 self.reachable && self.new_thread && !self.starting && !self.unplaced && self.sendable()
             }
             Command::SendAndNew => thread_takes && !self.editing && self.sendable(),
-            Command::NewLocal => !self.new_thread,
+            Command::NewThread => !self.new_thread,
             _ => false,
         }
     }

@@ -77,7 +77,7 @@ pub fn detail(thread: &Thread, hint: TerminalHint) -> Option<String> {
 /// through, as while a program fills the screen, the key is its own.
 pub fn available(command: Command, has_history: bool) -> bool {
     match command {
-        Command::TerminalClose => true,
+        Command::ClosePane => true,
         Command::TerminalScroll(_) => has_history,
         _ => false,
     }
@@ -336,7 +336,7 @@ pub fn bar_parts<K>(
     let back = keys.back.as_ref().map(|key| keyed(key, Command::Terminal, back));
     let runs = session.is_some_and(Session::may_run) && !down;
     let close = keys.close.as_ref().filter(|_| runs);
-    let close = close.map(|key| keyed(key, Command::TerminalClose, if plain { "close terminal" } else { "close" }));
+    let close = close.map(|key| keyed(key, Command::ClosePane, if plain { "close terminal" } else { "close" }));
     [Some(BarPart { key: None, words: word.to_owned() }), back, close].into_iter().flatten().collect()
 }
 

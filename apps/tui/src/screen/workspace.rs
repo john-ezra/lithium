@@ -93,11 +93,16 @@ impl Screen {
             Command::SplitUp => self.split(app, PaneDirection::Up),
             Command::SplitRight => self.split(app, PaneDirection::Right),
             Command::SplitDown => self.split(app, PaneDirection::Down),
-            Command::ClosePane => {
-                if let Some(companion) = self.stack().companion() {
-                    self.close_companion(app, companion);
+            Command::ClosePane => match self.stack().companion() {
+                // A terminal's pane ends its shell as it closes, which its view asks about first.
+                Some(pane @ Companion::Terminal(_)) => {
+                    if let Some(instance) = self.companions.opened(pane).map(Instance::Pane) {
+                        self.act_in(app, &instance, |terminal, cx| terminal.run(app, command, cx));
+                    }
                 }
-            }
+                Some(companion) => self.close_companion(app, companion),
+                None => {}
+            },
             Command::ResizePane(toward) => self.resize_pane(app, toward),
             Command::MovePane(toward) => self.pane_action(app, Action::Arrange(Adjustment::Edge(toward))),
             Command::SwapPane => self.pane_action(app, Action::Swap),

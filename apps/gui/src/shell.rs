@@ -3,13 +3,15 @@
 //! the keys line in the middle; the details column on the right; and a layer over everything for a dialog or a
 //! confirmation), holds what the window shows, says what is up for the client library to route each key down it, in
 //! [`routing`], runs its own commands, and carries out what views ask, in [`asks`]. The page's thread's panes fill the
-//! middle, in [`workspace`]. The keys of what has the keys are named where it is, in [`keys_line`].
+//! middle, in [`workspace`]. The keys of what has the keys are named where it is, in [`keys_line`], and the leader's
+//! lists show over everything, in [`leader`].
 
 mod asks;
 mod confirming;
 mod controls;
 mod dividers;
 mod keys_line;
+mod leader;
 mod navigation;
 mod not_taken;
 mod notified;
@@ -25,7 +27,7 @@ use crate::features;
 use crate::frame::Frame;
 use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
-    PageLayer, Routed, Shown, Stack, entry_of, owner_of,
+    PageLayer, Routed, Shown, Stack, entry_of,
 };
 use crate::look::{self, HAIRLINE, Look, MARGIN, TEXT, UNIT};
 use crate::shown::{PaneOf, Showing};
@@ -47,6 +49,9 @@ use lithium_client::search::{self, Here, KeysOrigin, Offered, Standing};
 use navigation::Navigation;
 use routing::{Hearing, Seen};
 use std::path::Path;
+
+/// How far down the window what shows over everything starts: a dialog, a confirmation, or the leader's list.
+const OVER_FROM: Pixels = px(96.);
 
 /// Opens the window, on the machine named `on` where one is, and once the library has started, what `request` asks.
 pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) {
@@ -82,6 +87,8 @@ pub struct Shell {
     welcoming: bool,
     /// The column with the keys, as Alt and an arrow or a click gives them.
     column: Option<Column>,
+    /// The keys pressed since the leader, until one of them runs something.
+    led: Option<leader::Led>,
     /// The key last pressed, until it is let go: GPUI tells the shell no key held down, so a press of it again is the
     /// key repeating.
     down: Option<Keystroke>,
@@ -123,6 +130,8 @@ impl Shell {
             if window.is_window_active() {
                 keys::read_again(cx);
                 shell.navigation.visit(window, cx);
+            } else {
+                shell.dismiss_leader(cx);
             }
         });
         let told = cx.subscribe_in(&Daemons::entity(cx), window, |shell: &mut Self, _, told, window, cx| {
@@ -143,6 +152,7 @@ impl Shell {
             dialog: None,
             welcoming: false,
             column: None,
+            led: None,
             down: None,
             confirming: None,
             dialog_wide: crate::dialog::WIDE,
@@ -170,6 +180,10 @@ impl Shell {
     }
 
     fn told(&mut self, told: &Told, window: &mut Window, cx: &mut Context<Self>) {
+        // The leader's list says what each key does as the app stands, which this may have moved.
+        if self.led.is_some() {
+            cx.notify();
+        }
         match told {
             Told::Link => {
                 if Daemons::global(cx).client().is_some()
@@ -278,7 +292,8 @@ impl Shell {
 
     /// The client library routes the key down what is up, as it does for the terminal interface. A command it runs
     /// runs here; a key no layer takes goes on to what GPUI has focused, which types it. A confirmation takes every key,
-    /// and a key the platform says types a character, as AltGr does on many layouts, is typed.
+    /// then the leader and each key after it, and a key the platform says types a character, as AltGr does on many
+    /// layouts, is typed.
     fn pressed(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let keystroke = &event.keystroke;
         let repeat = self.down.as_ref() == Some(keystroke);
@@ -289,11 +304,11 @@ impl Shell {
         if keystroke.key == "escape" && self.let_go(window, cx) {
             return true;
         }
-        if self.confirming.is_none() && self.controls_key(keystroke, window, cx) {
-            return true;
-        }
         if self.confirming.is_some() {
             self.confirming_key(keystroke, repeat, window, cx);
+            return true;
+        }
+        if self.led_key(keystroke, repeat, window, cx) || self.controls_key(keystroke, window, cx) {
             return true;
         }
         if event.input_preference == InputPreference::CharacterInput {
@@ -341,7 +356,7 @@ impl Shell {
         if list.key_state(cx).asking {
             return false;
         }
-        let own = |command| (owner_of(command) == Owner::List).then(|| list.available(command, cx));
+        let own = |command| (self.owner(command, cx) == Owner::List).then(|| list.available(command, cx));
         let command =
             runs.or_else(|| match keys::bindings(cx).pressed(press, CommandPlace::List, own, &self.key_context(cx)) {
                 KeyResolution::Runs(command) => Some(command),
@@ -369,9 +384,19 @@ impl Shell {
         self.does(command, window, cx) == Some(true)
     }
 
-    /// As [`Shell::can`], but `None` where no part of the app does the command yet.
+    /// The view that does the command where the keys are: the table's, which is the projects column for a command of a
+    /// thread's while the column has the keys. The column also does the two of a project's that open Settings on it,
+    /// since only it knows the row chosen, where the terminal's screen hands its Settings the project.
+    fn owner(&self, command: Command, cx: &App) -> Owner {
+        match command {
+            Command::ProjectSettings | Command::AddToMachine => Owner::List,
+            command => self.stack(cx).owner(command),
+        }
+    }
+
+    /// As [`Shell::can`], but `None` where no part of the app does the command.
     fn does(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
-        match owner_of(command) {
+        match self.owner(command, cx) {
             Owner::Shell => self.shell_can(command, window, cx),
             owner => match self.answering(command, cx) {
                 Some(view) => Some(view.available(command, cx)),
@@ -395,18 +420,18 @@ impl Shell {
     /// for those its kind reaches, and else the view the table names by the command's owner. A command of the shell's
     /// goes to the shell, so none is found here.
     fn answering(&self, command: Command, cx: &App) -> Option<&Registered> {
-        self.answered(Answers::of(command, self.keyed_pane(cx))?, command, cx)
+        self.answered(Answers::of(self.owner(command, cx), command, self.keyed_pane(cx))?, command, cx)
     }
 
     /// Of the views the owner names, the first that can run it, where several do.
     fn answered(&self, answers: Answers<PaneOf>, command: Command, cx: &App) -> Option<&Registered> {
         match answers {
             Answers::Pane(pane) => self.workspace.view(pane),
-            Answers::Owner => self.features.doing(owner_of(command), command, cx),
+            Answers::Owner => self.features.doing(self.owner(command, cx), command, cx),
         }
     }
 
-    /// Whether each of the shell's own commands that is built can run.
+    /// Whether each of the shell's own commands can run.
     fn shell_can(&self, command: Command, window: &Window, cx: &App) -> Option<bool> {
         // As the terminal's screen has it, nothing moves the page while its new thread starts.
         let starting = Daemons::global(cx).snapshot().new_thread().starting;
@@ -417,10 +442,11 @@ impl Shell {
             // The list knows its rows, which these step among.
             Command::Jump(_) => self.list_can(command, cx).map(|can| !starting && can),
             command if command.cycles() => self.list_can(command, cx).map(|can| !starting && can),
-            Command::ThreadActionsCurrent => self.list_can(command, cx),
-            Command::Palette | Command::Keys => {
-                let kind = Self::shows(command)?;
-                self.dialog_view(kind).map(|_| self.dialog != Some(kind))
+            // Run again, each puts away what it shows, which the key that showed it does as the dialog hears it.
+            Command::Palette | Command::Commands | Command::Keys => {
+                let kind = if command == Command::Keys { DialogKind::Keys } else { DialogKind::Search };
+                let seen = Seen { shell: self, window, cx, under_dialog: false };
+                Some(self.dialog != Some(kind) || seen.opened_by(kind) != Some(command))
             }
             Command::Focus(toward) => Some(self.focus_to(toward, window, cx).is_some()),
             // The details column shows them, and says whether the page's thread has any.
@@ -428,8 +454,9 @@ impl Shell {
                 .features
                 .at(Place::Details)
                 .map(|details| self.frame.shows(Column::Details) && details.available(command, cx)),
-            command if Self::runs_pane(command) => Some(self.pane_works(command, window, cx)),
-            _ => None,
+            // No key runs it, since its own begins the lists; a click on its hint does.
+            Command::Leader => Some(keys::bindings(cx).leader().is_some()),
+            command => Some(self.pane_works(command, window, cx)),
         }
     }
 
@@ -447,22 +474,24 @@ impl Shell {
     /// a pane that lets it through gives the thread's pane the keys.
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let keyed = self.keyed_pane(cx);
-        let answers = Answers::of(command, keyed);
+        let owner = self.owner(command, cx);
+        let answers = Answers::of(owner, command, keyed);
         let before = self.stack(cx);
         if before.leaves_the_list(command) {
             self.column = None;
         }
-        if keys::returns_to_thread(command, keyed.map(|(_, keys)| keys)) {
+        if keys::returns_to_thread(owner, command, keyed.map(|(_, keys)| keys)) {
             self.give_pane(Pane::Thread, cx);
         }
         if self.stack(cx) != before {
             self.give_keys(window, cx);
         }
-        match owner_of(command) {
+        match owner {
             Owner::Shell => self.run_own(command, window, cx),
             owner => {
-                // A command of the list's that runs from the page shows the list, with the keys, first.
-                if owner == Owner::List && entry_of(command).from_page && self.column != Some(Column::Threads) {
+                // The list asks for a folder or a name in place, so run from the page it shows, with the keys, first.
+                let asks_in_place = matches!(command, Command::AddProject | Command::RenameProject);
+                if owner == Owner::List && asks_in_place && self.column != Some(Column::Threads) {
                     self.show_threads(window, cx);
                 }
                 if let Some(view) = answers.and_then(|answers| self.answered(answers, command, cx)) {
@@ -480,36 +509,24 @@ impl Shell {
             Command::Back | Command::Forward => self.step(command, window, cx),
             command @ Command::Jump(_) => self.list_runs(command, window, cx),
             command if command.cycles() => self.list_runs(command, window, cx),
-            // As the terminal's screen has it: the list takes the keys, and opens the menu on the page's thread.
-            Command::ThreadActionsCurrent => {
-                if self.column != Some(Column::Threads) {
-                    self.show_threads(window, cx);
-                }
-                self.list_runs(command, window, cx);
-            }
             Command::DetailsColumn => self.toggle(Column::Details, window, cx),
             Command::PreviousAgents => {
                 if let Some(details) = self.features.at(Place::Details) {
                     details.run(command, window, cx);
                 }
             }
-            Command::Palette | Command::Keys => {
-                if let Some(kind) = Self::shows(command) {
-                    self.put_up(Opening::Plain(kind), window, cx);
+            Command::Palette | Command::Commands => {
+                let opening = Opening::Palette(command, self.offered(window, cx), self.here(cx));
+                self.put_up(opening, window, cx);
+            }
+            Command::Keys => self.put_up(Opening::Plain(DialogKind::Keys), window, cx),
+            Command::Leader => {
+                if let Some(leader) = keys::bindings(cx).leader() {
+                    self.begin_leader(leader, window, cx);
                 }
             }
             Command::Focus(toward) => self.focus(toward, window, cx),
-            command if Self::runs_pane(command) => self.run_pane(command, window, cx),
-            _ => {}
-        }
-    }
-
-    /// The dialog a command of the shell's puts up: the palette, or the same dialog open on its keys.
-    fn shows(command: Command) -> Option<DialogKind> {
-        match command {
-            Command::Palette => Some(DialogKind::Search),
-            Command::Keys => Some(DialogKind::Keys),
-            _ => None,
+            command => self.run_pane(command, window, cx),
         }
     }
 
@@ -517,10 +534,10 @@ impl Shell {
     /// under it, and the keys of what had them.
     fn put_up(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
         let opening = match opening {
-            Opening::Plain(kind @ DialogKind::Search) => {
-                Opening::Palette(kind, self.offered(window, cx), self.here(cx))
+            Opening::Plain(DialogKind::Search) => {
+                Opening::Palette(Command::Palette, self.offered(window, cx), self.here(cx))
             }
-            Opening::Plain(kind @ DialogKind::Keys) => Opening::Palette(kind, Vec::new(), self.here(cx)),
+            Opening::Plain(DialogKind::Keys) => Opening::Palette(Command::Keys, Vec::new(), self.here(cx)),
             // A first launch's setup covers no dialog the user has opened.
             Opening::Welcome { first: true, .. } if self.dialog.is_some() => return,
             opening => opening,
@@ -551,48 +568,75 @@ impl Shell {
         }
     }
 
-    /// Each command the palette lists, as it stands under the palette: those no part of the app does yet are left out.
+    /// Why the command does nothing where the keys are, as search says under it and the leader's list says of a quiet
+    /// row chosen: `None` where it works. `under` is the shell as it stands, or as it stands under the palette.
+    fn why_not(&self, command: Command, under: &Seen, cx: &App) -> Option<&'static str> {
+        let answers = Answers::of(self.owner(command, cx), command, self.keyed_pane(cx));
+        // As the terminal's search has it: a conversation's pane with the keys, and not under the projects list.
+        let pane = under.stack().companion().and_then(|pane| Some((pane, under.pane(pane)?)));
+        let covered = self.dialog.is_some_and(|kind| !matches!(kind, DialogKind::Search | DialogKind::Keys));
+        // A slash command's own reason is said by the box that would send it: a side chat's, in its pane.
+        let speaks = match answers {
+            Some(Answers::Pane(pane)) => self.workspace.view(pane),
+            _ => self.features.owning(Owner::MessageBox),
+        };
+        let standing = Standing {
+            place: under.stack().place(),
+            covered: covered || under.list_asks(),
+            side_chat_lacks: pane.is_some_and(|(_, keys)| Reaches::of(keys).lacks(command)),
+            composer: under.context().composer,
+            reviews: keys::can_review(under),
+            works: keys::works(command, under),
+            own: speaks.and_then(|view| view.why_not(command, cx)),
+            thread: Showing::global(cx).page().thread().is_some(),
+            reachable: Daemons::global(cx).link() == Link::Linked,
+        };
+        search::unavailable(command, &standing)
+    }
+
+    /// What the command is called now, as the view that does it where the keys are says it.
+    fn command_title(&self, command: Command, cx: &App) -> &'static str {
+        match (self.answering(command, cx), command) {
+            (Some(owner), _) => owner.title(command, cx),
+            // The details column says whether the previous agents show.
+            (None, Command::PreviousAgents) => {
+                let details = self.features.at(Place::Details);
+                details.map_or(entry_of(command).title, |details| details.title(command, cx))
+            }
+            (None, _) => self.shell_title(command, cx),
+        }
+    }
+
+    /// What one of the shell's own commands is called as the window stands.
+    fn shell_title(&self, command: Command, cx: &App) -> &'static str {
+        let open = Showing::global(cx).panes().companions();
+        let terminals = open.iter().any(|pane| matches!(pane, PaneOf::Terminal(_)));
+        lithium_client::panes::title(command, self.stack(cx), terminals, |column| self.frame.shows(column))
+    }
+
+    /// Each command the palette lists, as it stands under the palette.
     fn offered(&self, window: &Window, cx: &App) -> Vec<Offered> {
         let under = Seen { shell: self, window, cx, under_dialog: true };
         let bindings = keys::bindings(cx);
         let snapshot = Daemons::global(cx).snapshot();
         let titled = |at| snapshot.thread(at).map(|of| of.thread().title().into_owned());
         let showing = Showing::global(cx);
-        let thread = showing.page().thread();
         let named = |page: Page| page.thread().map_or_else(|| Some("New thread".to_owned()), titled);
-        // As the terminal's search has it: a conversation's pane with the keys, and not under the projects list.
-        let pane = under.stack().companion().and_then(|pane| Some((pane, under.pane(pane)?)));
-        let covered = self.dialog.is_some_and(|kind| !matches!(kind, DialogKind::Search | DialogKind::Keys));
-        let listed = COMMANDS.iter().filter(|entry| {
-            entry.supported(lithium_client::keys::Host::Window)
-                && entry.listed
-                && self.does(entry.command, window, cx).is_some()
-        });
+        let listed = COMMANDS.iter().filter(|entry| entry.listed && self.does(entry.command, window, cx).is_some());
         listed
             .map(|entry| {
                 let command = entry.command;
-                let answers = Answers::of(command, self.keyed_pane(cx));
-                // A slash command's own reason is said by the box that would send it: a side chat's, in its pane.
-                let speaks = match answers {
-                    Some(Answers::Pane(pane)) => self.workspace.view(pane),
-                    _ => self.features.owning(Owner::MessageBox),
-                };
-                let standing = Standing {
-                    place: under.stack().place(),
-                    covered: covered || under.list_asks(),
-                    side_chat_lacks: pane.is_some_and(|(_, keys)| Reaches::of(keys).lacks(command)),
-                    composer: under.context().composer,
-                    reviews: keys::can_review(&under),
-                    works: keys::works(command, &under),
-                    own: speaks.and_then(|view| view.why_not(command, cx)),
-                    thread: thread.is_some(),
-                    reachable: Daemons::global(cx).link() == Link::Linked,
-                };
-                let unavailable = search::unavailable(command, &standing, lithium_client::keys::Host::Window);
+                let owner = self.owner(command, cx);
+                let answers = Answers::of(owner, command, self.keyed_pane(cx));
+                let unavailable = self.why_not(command, &under, cx);
                 let target = match answers {
                     _ if unavailable.is_some() => None,
                     Some(Answers::Pane(PaneOf::Child(at))) => titled(at),
                     Some(Answers::Pane(_)) => None,
+                    // The row a command of the projects column acts on, as the terminal's search names it.
+                    _ if owner == Owner::List => {
+                        self.features.at(Place::Threads).and_then(|list| list.acts_on(command, cx))
+                    }
                     // These two dialogs act on the chat the user is in, and the rest on the thread it is part of.
                     _ if matches!(command, Command::Rewind | Command::Fork) => named(showing.chat(cx)),
                     _ if search::acts_on_page(command) => named(showing.page()),
@@ -600,14 +644,7 @@ impl Shell {
                 };
                 Offered {
                     command,
-                    title: match (self.answering(command, cx), command) {
-                        (Some(owner), _) => owner.title(command, cx),
-                        // The details column says whether the previous agents show.
-                        (None, Command::PreviousAgents) => {
-                            self.features.at(Place::Details).map_or(entry.title, |details| details.title(command, cx))
-                        }
-                        (None, _) => entry.title,
-                    },
+                    title: self.command_title(command, cx),
                     key: unavailable.is_none().then(|| keys::key_shown(&bindings, command, &under)).flatten(),
                     slash: lithium_client::slash::name(command),
                     target,
@@ -752,7 +789,7 @@ impl Shell {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(96.))
+            .pt(OVER_FROM)
             .when(self.covers(), |layer| layer.p_0().items_stretch())
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())
@@ -819,7 +856,9 @@ impl Render for Shell {
                     }
                 }),
             )
+            .capture_any_mouse_down(cx.listener(|shell, _, _, cx| shell.clicked_while_led(cx)))
             .child(row)
             .children(self.layer(window, cx))
+            .children(self.led_list(window, cx))
     }
 }

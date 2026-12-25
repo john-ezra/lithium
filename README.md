@@ -100,9 +100,9 @@ Run `lithium uninstall`. It previews what it removes, asks first, and keeps loca
 
 Run `lithium` or open the desktop app. The local daemon starts automatically. Press `Esc` at the project step if you want to start without a project.
 
-In the terminal, every command is the leader, then a thing, then what to do to it. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release it, press the thing's letter, then the action's: `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. The terminal comes with no other shortcuts but the keys that move, such as `Alt+Arrow` between panes. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
+In the terminal interface and the desktop app alike, every command is the leader, then a thing, then what to do to it. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release it, press the thing's letter, then the action's: `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. Lithium comes with no other shortcuts but the keys that move, such as `Alt+Arrow` between panes. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
 
-- `Leader f f` in the terminal or `Alt+K` in the desktop app searches commands, projects, threads, and messages.
+- `Leader f f` searches commands, projects, threads, and messages.
 - `Leader f c` opens commands with actions for your current selection first.
 - `Leader p p` chooses a project. It carries an unstarted draft with you or resumes work in the chosen project. `Leader p n` adds a folder.
 - `Leader t n` starts a new thread. `Leader v l` opens projects. `Leader t j` and `Leader t k` switch threads.
@@ -114,7 +114,7 @@ In the message box, type `/` for conversation commands (`/model`, `/side`, `/com
 
 ## Connect your machines
 
-Open **Settings > Machines**, or search with `Leader f f` in the terminal or `Alt+K` in the desktop app, to form a group with another computer or join an existing group.
+Open **Settings > Machines**, or search with `Leader f f`, to form a group with another computer or join an existing group.
 
 Connect only your own machines: each can run agents with the accounts signed in on the others, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) forbid letting anyone else use yours.
 

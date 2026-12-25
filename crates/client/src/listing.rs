@@ -456,34 +456,35 @@ pub fn offers(command: Command, chosen: &Chosen) -> bool {
         Command::NewThread => {
             shown && (thread.is_some() || project || draft || (chosen.spot.is_none() && chosen.page_folder))
         }
-        Command::Rename => shown && (thread.is_some() || project),
+        Command::Rename => shown && thread.is_some(),
         Command::ProjectSettings | Command::RenameProject | Command::RemoveProject => shown && project,
         Command::Retitle => shown && thread.is_some(),
         Command::Pin => shown && allows(Action::Pin),
         Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(&thread.place))),
-        Command::Archive => shown && allows(Action::Archive),
+        Command::Archive => thread.is_some_and(|thread| thread.allows(archiving(&thread.place))),
         Command::ArchiveSettled => shown && chosen.shelf,
-        Command::Unread => shown && allows(Action::MarkUnread),
-        Command::Unarchive => chosen.archive && allows(Action::Unarchive),
+        Command::ToggleRead => shown && allows(Action::MarkUnread),
         Command::TurnIntoProject => shown && chosen.alone && allows(Action::ChangeProject),
-        Command::Delete => thread.is_some() || (shown && (project || draft)),
-        Command::ThreadActions => thread.is_some() || (shown && draft),
+        Command::Delete => thread.is_some() || (shown && draft),
         Command::AddProject => shown,
         _ => false,
     }
 }
 
+/// Whether the row chosen has a menu of a thread's actions: a thread's, or a new thread's put aside.
+pub fn has_actions(chosen: &Chosen) -> bool {
+    chosen.thread.is_some() || (!chosen.archive && matches!(chosen.spot, Some(Spot::Draft(_))))
+}
+
 /// What the palette calls one of the list's commands, of the row chosen.
 pub fn title(command: Command, chosen: &Chosen) -> &'static str {
     let place = chosen.thread.map(|thread| thread.place);
-    let project = matches!(chosen.spot, Some(Spot::Project(_)));
     match command {
         Command::Pin if place.is_some_and(|place| place.pinned.is_some()) => "Unpin thread",
         Command::Settle if place.is_some_and(|place| place.settled.is_some()) => "Un-settle thread",
-        Command::Delete if project => "Remove project",
+        Command::Archive if place.is_some_and(|place| place.archived.is_some()) => "Unarchive thread",
+        Command::ToggleRead => "Mark thread unread",
         Command::Delete if matches!(chosen.spot, Some(Spot::Draft(_))) => "Delete draft",
-        Command::Rename if project => "Rename project",
-        Command::Rename => "Rename thread",
         command => entry_of(command).title,
     }
 }
@@ -501,8 +502,9 @@ pub fn hint(command: Command, chosen: &Chosen, projects: bool, works: bool) -> O
         _ if !works => None,
         Command::Pin if place.pinned.is_some() => Some("unpin"),
         Command::Settle if place.settled.is_some() => Some("un-settle"),
+        Command::Archive if place.archived.is_some() => Some("unarchive"),
+        Command::ToggleRead => Some("mark unread"),
         Command::Retitle if chosen.thread.is_some_and(|thread| thread.titling) => Some("regenerating…"),
-        Command::Delete if project => Some("remove"),
         command => Some(entry_of(command).hint),
     }
 }
@@ -517,14 +519,19 @@ pub fn settle_change(place: &ThreadPlace) -> OrganizeAction {
     if place.settled.is_some() { OrganizeAction::Unsettle } else { OrganizeAction::Settle }
 }
 
+/// What archiving a thread so placed, or putting it back, as the one command does, asks of its daemon to allow.
+pub fn archiving(place: &ThreadPlace) -> Action {
+    if place.archived.is_some() { Action::Unarchive } else { Action::Archive }
+}
+
 /// The change asked of a thread by one of the list's commands that organizes it, as its place stands.
 pub fn organizing(command: Command, place: &ThreadPlace) -> Option<OrganizeAction> {
     Some(match command {
         Command::Pin if place.pinned.is_some() => OrganizeAction::Unpin,
         Command::Pin => OrganizeAction::Pin,
         Command::Settle => settle_change(place),
+        Command::Archive if place.archived.is_some() => OrganizeAction::Unarchive,
         Command::Archive => OrganizeAction::Archive,
-        Command::Unarchive => OrganizeAction::Unarchive,
         _ => return None,
     })
 }

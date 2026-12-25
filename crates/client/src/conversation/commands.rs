@@ -33,7 +33,7 @@ pub fn title(command: Command, thread: &Thread) -> Option<&'static str> {
         Command::CopyReference if thread.current_pull_request().is_some() => Some("Copy pull request link"),
         Command::ToggleRead if thread.unseen() => Some("Mark thread read"),
         Command::ToggleRead => Some("Mark thread unread"),
-        Command::SettleCurrent if thread.place.settled.is_some() => Some("Un-settle thread"),
+        Command::Settle if thread.place.settled.is_some() => Some("Un-settle thread"),
         _ => None,
     }
 }

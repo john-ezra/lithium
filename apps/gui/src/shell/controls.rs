@@ -1,6 +1,7 @@
-//! The pane menu, over the pane with the keys, and what its rows do: as the terminal interface's, whose rows, lists
-//! and keys are the client library's ([`menu`]). While it is up it takes every key but quitting, as the terminal's
-//! does, so nothing under it is typed into.
+//! The pane menu, which a right click on a pane's bar opens over the pane, and what its rows do: as the terminal
+//! interface's, whose rows, lists and keys are the client library's ([`menu`]). The leader's commands that arrange
+//! the panes go through its rows' actions too. While it is up it takes every key but the leader and one bound to
+//! quit, as the terminal's does, so nothing under it is typed into.
 
 use super::Shell;
 use super::confirming::Asker;
@@ -83,7 +84,7 @@ impl Shell {
     }
 
     /// The row's action carried out, or the list it leads to put up.
-    fn pane_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pane_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_controls();
         self.give_keys(window, cx);
         match self.menu_facts(window, cx, |facts| menu::then(action, facts)) {
@@ -172,11 +173,9 @@ impl Shell {
         if runs(Command::Quit) {
             return false;
         }
-        let menu_key = runs(Command::PaneMenu);
         match &mut self.workspace.controls {
             Controls::Off => return false,
             Controls::Resize => match menu::resizing(&press) {
-                _ if menu_key => self.end_resize(false, window, cx),
                 Some(Resizing::Done) => self.end_resize(true, window, cx),
                 Some(Resizing::Cancel) => self.end_resize(false, window, cx),
                 Some(Resizing::Step(toward, steps)) => {
@@ -185,7 +184,7 @@ impl Shell {
                 }
                 None => {}
             },
-            Controls::List(menu) => match if menu_key { Pressed::Back } else { menu.pressed(&press) } {
+            Controls::List(menu) => match menu.pressed(&press) {
                 Pressed::Back => {
                     self.reset_controls();
                     self.give_keys(window, cx);
@@ -199,7 +198,7 @@ impl Shell {
     }
 
     /// Resizing by key ends, the panes kept as resized, or put back as they were before it began.
-    fn end_resize(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_resize(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_controls();
         match keep {
             true => self.arranged(window, cx),

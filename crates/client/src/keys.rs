@@ -5,6 +5,7 @@
 //! stays with the app.
 
 mod focus;
+pub mod guide;
 mod key;
 mod leader;
 pub mod line;
@@ -48,6 +49,10 @@ pub struct Keys {
     file: Option<(PathBuf, Option<SystemTime>)>,
 }
 
+/// Removes a waiting message being edited, or stops the turn that asks a question: a key of those two views' own,
+/// which each names on its keys line.
+pub const DISCARD: &str = "ctrl+g";
+
 const MOST_RULES: usize = 256;
 
 const KEY_MOST: usize = 64;
@@ -73,7 +78,7 @@ impl Keys {
     }
 
     /// An app of the kind's, with the rules of `keybindings.json` in the state directory where there is one, which
-    /// [`Keys::read_again`] reads again once it changes. A rule rebinds a command in every kind of app.
+    /// [`Keys::read_again`] reads again once it changes. A rule means the same in every kind of app.
     pub fn of(host: Host, state: Option<&Path>) -> Self {
         let file = state.map(|state| (state.join("keybindings.json"), None));
         let mut keys = Self { host, leader: None, bindings: Vec::new(), file };
@@ -102,19 +107,11 @@ impl Keys {
         true
     }
 
-    pub fn host(&self) -> Host {
-        self.host
-    }
-
     /// A rule takes the place of its command's default keys of its own kind: one on a key pressed on its own of those,
     /// and one under the leader of the command's place there, so that a key added for a command leaves the leader's
     /// lists whole.
-    fn bind(&mut self, mut rules: Vec<Binding>) {
-        let host = self.host;
-        rules.retain(|rule| {
-            entry_of(rule.command).supported(host) && (host == Host::Terminal || rule.key.led().is_empty())
-        });
-        let mut bindings = defaults(host);
+    fn bind(&mut self, rules: Vec<Binding>) {
+        let mut bindings = defaults(self.host);
         let led = |binding: &Binding| !binding.key.led().is_empty();
         bindings
             .retain(|binding| !rules.iter().any(|rule| rule.command == binding.command && led(rule) == led(binding)));
@@ -156,10 +153,7 @@ impl Keys {
     ) -> KeyResolution {
         let mut bound = false;
         for binding in self.bindings.iter().rev() {
-            if binding.command == Command::Leader
-                || !is(binding.key)
-                || !entry_of(binding.command).place_in(self.host).holds(place)
-            {
+            if binding.command == Command::Leader || !is(binding.key) || !entry_of(binding.command).place.holds(place) {
                 continue;
             }
             if !binding.when.as_ref().is_none_or(|(when, _)| when.holds(context)) {
@@ -187,7 +181,7 @@ impl Keys {
     /// Each key that runs the command and that no later rule, for a command that works now where the two meet, takes
     /// from it, the latest first.
     pub fn bounds(&self, command: Command, works: impl Fn(Command) -> bool) -> Vec<BoundKey> {
-        let place = entry_of(command).place_in(self.host);
+        let place = entry_of(command).place;
         let mut taken: Vec<Shortcut> = Vec::new();
         let mut bounds = Vec::new();
         // Only a binding on one of the command's own keys can take that key from it, so no other is asked whether it
@@ -195,7 +189,7 @@ impl Keys {
         let own: Vec<Shortcut> =
             self.bindings.iter().filter(|binding| binding.command == command).map(|binding| binding.key).collect();
         for binding in self.bindings.iter().rev().filter(|binding| own.contains(&binding.key)) {
-            let other = entry_of(binding.command).place_in(self.host);
+            let other = entry_of(binding.command).place;
             let shares = other.holds(place) || place.holds(other);
             let other_idle = || binding.command != command && !works(binding.command);
             let never = binding.when.as_ref().is_some_and(|(when, _)| when.never());
@@ -285,16 +279,16 @@ pub enum KeyResolution {
 
 /// Each command's place under the leader, then its keys pressed on their own in the table's order, the last being the
 /// one a view names it by: the key that moves or scrolls where the command has one, and its place under the leader
-/// otherwise.
+/// otherwise. The one key an app of the kind leaves to its text fields binds nothing there.
 fn defaults(host: Host) -> Vec<Binding> {
     let places = map::places();
-    let bindings = COMMANDS.iter().filter(|entry| entry.supported(host)).flat_map(|entry| {
+    let bindings = COMMANDS.iter().flat_map(|entry| {
         let led = places.iter().filter(|(_, command)| *command == entry.command).map(|(keys, _)| Binding {
             key: Shortcut::Led(Steps::new(keys).expect("the map's lists are no deeper than a shortcut's steps")),
             command: entry.command,
             when: None,
         });
-        let direct = entry.keys_in(host).iter().map(|key| Binding {
+        let direct = entry.keys.iter().filter(|key| !host.pastes_with(key)).map(|key| Binding {
             key: Shortcut::Key(Key::parse(key).expect("the table's keys are keys")),
             command: entry.command,
             when: None,

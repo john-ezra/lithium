@@ -200,7 +200,8 @@ fn list<P: Copy + PartialEq>(keys: &Keys, press: &Press, app: &mut impl Hears<P>
 /// The command of a feature other than the list's that the press runs, which the projects list runs itself as it hears
 /// the key, a click on its row included.
 pub fn for_the_list<P: Copy + PartialEq>(keys: &Keys, press: &Press, shown: &impl Shown<P>) -> Option<Command> {
-    let theirs = |command| (entry_of(command).owner != Owner::List).then(|| works(command, shown));
+    let theirs =
+        |command| (entry_of(command).owner_in(CommandPlace::List) != Owner::List).then(|| works(command, shown));
     match keys.pressed(press, shown.stack().place(), theirs, &shown.context()) {
         KeyResolution::Runs(command) => Some(command),
         KeyResolution::Idle | KeyResolution::Unbound => None,

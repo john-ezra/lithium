@@ -11,10 +11,9 @@ pub const THREAD_ACTIONS: &[Command] = &[
     Command::Settle,
     Command::Rename,
     Command::Retitle,
-    Command::Unread,
+    Command::ToggleRead,
     Command::TurnIntoProject,
     Command::Archive,
-    Command::Unarchive,
     Command::Delete,
 ];
 

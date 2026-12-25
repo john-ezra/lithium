@@ -740,7 +740,7 @@ impl Page {
         // The page names no command's key here: the keys view lists every command's, and the cue its own.
         let hints = [
             enter.filter(|_| !steers),
-            (reachable && editing).then(|| Hint::own(lithium_client::keys::Host::Terminal.discard_key(), "remove")),
+            (reachable && editing).then(|| Hint::own(lithium_client::keys::DISCARD, "remove")),
             away.then(|| Hint::own("ctrl+end", "latest")),
             self.unattaches(unsent, on).then(|| Hint::own("backspace", "unattach")),
             (!naming && !subagent).then(|| Hint::own("ctrl+j", "new line")),
@@ -1179,9 +1179,7 @@ impl Page {
         match () {
             () if key.matches("enter") => self.message_box.send(SendMode::Queued, cx),
             () if key.matches("escape") => self.message_box.end_edit(EditEnd::Cancelled, cx),
-            () if key.matches(lithium_client::keys::Host::Terminal.discard_key()) => {
-                self.message_box.end_edit(EditEnd::Removed, cx)
-            }
+            () if key.matches(lithium_client::keys::DISCARD) => self.message_box.end_edit(EditEnd::Removed, cx),
             () => return feature::Keyed::Passed,
         }
         feature::Keyed::Took

@@ -206,9 +206,15 @@ impl<P: Copy + PartialEq> Stack<P> {
         !matches!(self.past_the_list(), Layer::Dialog(_) | Layer::Column(_))
     }
 
-    /// Where a command runs from: the list's own commands only while it has the keys.
+    /// Where a command runs from: the projects list while it has the keys, and else the page.
     pub fn place(self) -> CommandPlace {
         if self.keys() == Layer::Column(Column::Threads) { CommandPlace::List } else { CommandPlace::Page }
+    }
+
+    /// The feature that does the command where the keys are: the projects list, to the row marked there, for a
+    /// command of a thread's while the list has the keys, and else the one the table names.
+    pub fn owner(self, command: Command) -> Owner {
+        entry_of(command).owner_in(self.place())
     }
 
     /// Whether a command of the page gives the page the keys back before it runs from the list.
@@ -229,7 +235,7 @@ fn keeps_the_list(entry: &CommandEntry) -> bool {
     // The list hears these keys first, so that a question it asks keeps them.
     let through_the_list = matches!(entry.command, Command::Threads | Command::Jump(_));
     through_the_list
-        || entry.owner == Owner::List
+        || entry.owner_in(CommandPlace::List) == Owner::List
         || matches!(entry.command, Command::ProjectSettings | Command::AddToMachine)
         || runs_over_the_list(entry)
 }
@@ -320,15 +326,16 @@ pub enum Answers<P> {
 }
 
 impl<P> Answers<P> {
-    /// `keyed` is the pane beside the thread's that has the keys, or has them again once the projects list goes
-    /// ([`Stack::keyed_companion`]), with what the keys need of it. `None` where no view answers: the pane keeps the
-    /// command from the page and does not do it itself, as a terminal keeps a conversation's keys for its shell.
-    pub fn of(command: Command, keyed: Option<(P, PaneKeys)>) -> Option<Self> {
+    /// `owner` is the feature that does the command where the keys are ([`Stack::owner`]), and `keyed` the pane beside
+    /// the thread's that has the keys, or has them again once the projects list goes ([`Stack::keyed_companion`]),
+    /// with what the keys need of it. `None` where no view answers: the pane keeps the command from the page and does
+    /// not do it itself, as a terminal keeps a conversation's keys for its shell.
+    pub fn of(owner: Owner, command: Command, keyed: Option<(P, PaneKeys)>) -> Option<Self> {
         let entry = entry_of(command);
-        let Some((pane, keys)) = keyed else { return (entry.owner != Owner::Pane).then_some(Self::Owner) };
+        let Some((pane, keys)) = keyed else { return (owner != Owner::Pane).then_some(Self::Owner) };
         let reaches = Reaches::of(keys);
         let in_pane = reaches.pane(command).then_some(Self::Pane(pane));
-        match entry.owner {
+        match owner {
             Owner::Pane => in_pane,
             Owner::Conversation if reaches.thread(command) => Some(Self::Owner),
             Owner::Conversation => in_pane,
@@ -345,10 +352,10 @@ impl<P> Answers<P> {
 }
 
 /// Whether running the command, from its key or from search, first gives the keys back to the thread's pane: one of
-/// the thread's commands that the pane with the keys lets through to it. `keyed` is that pane's, as [`Answers::of`]
-/// takes it.
-pub fn returns_to_thread(command: Command, keyed: Option<PaneKeys>) -> bool {
-    keyed.is_some_and(|keys| Reaches::of(keys).thread(command))
+/// the thread's commands that the pane with the keys lets through to it, and never one the projects list does.
+/// `owner` and `keyed`, of which this takes the pane's keys, are as [`Answers::of`] takes them.
+pub fn returns_to_thread(owner: Owner, command: Command, keyed: Option<PaneKeys>) -> bool {
+    owner != Owner::List && keyed.is_some_and(|keys| Reaches::of(keys).thread(command))
 }
 
 #[cfg(test)]
@@ -359,22 +366,34 @@ mod tests {
         Some(((), PaneKeys { kind, over: None, holds_keys: false, running: false }))
     }
 
+    /// As the page has the keys, where the table's owner does each command.
+    fn answers(command: Command, kind: Reach) -> Option<Answers<()>> {
+        Answers::of(entry_of(command).owner, command, keyed(kind))
+    }
+
     fn returns(command: Command, kind: Reach) -> bool {
-        returns_to_thread(command, keyed(kind).map(|(_, keys)| keys))
+        returns_to_thread(entry_of(command).owner, command, keyed(kind).map(|(_, keys)| keys))
     }
 
     /// A command run on the wrong view, or with the keys left where they were, leaves the user unable to use or leave
     /// what it opened.
     #[test]
     fn a_command_goes_to_the_view_that_does_it_and_the_thread_takes_back_the_keys_for_its_own() {
-        assert_eq!(Answers::of(Command::Steps, keyed(Reach::CHANGES)), Some(Answers::Owner));
+        assert_eq!(answers(Command::Steps, Reach::CHANGES), Some(Answers::Owner));
         assert!(returns(Command::Steps, Reach::CHANGES));
-        assert_eq!(Answers::of(Command::Steps, keyed(Reach::CHILD)), Some(Answers::Pane(())));
-        assert_eq!(Answers::of(Command::Find, keyed(Reach::FILE)), Some(Answers::Pane(())));
-        assert_eq!(Answers::of(Command::Model, keyed(Reach::SIDE_CHAT)), Some(Answers::Pane(())));
+        assert_eq!(answers(Command::Steps, Reach::CHILD), Some(Answers::Pane(())));
+        assert_eq!(answers(Command::Find, Reach::FILE), Some(Answers::Pane(())));
+        assert_eq!(answers(Command::Model, Reach::SIDE_CHAT), Some(Answers::Pane(())));
         assert!(!returns(Command::Find, Reach::FILE));
         // A terminal keeps the conversation's keys for its shell.
-        assert_eq!(Answers::of(Command::Steps, keyed(Reach::TERMINAL)), None);
+        assert_eq!(answers(Command::Steps, Reach::TERMINAL), None);
         assert!(!returns(Command::Steps, Reach::TERMINAL));
+        // A side chat renames itself from its pane, and the projects list renames its marked row over that pane.
+        assert_eq!(answers(Command::Rename, Reach::SIDE_CHAT), Some(Answers::Pane(())));
+        let listed =
+            Stack { dialog: None, column: Some(Column::Threads), pane: Some(()), thread: ThreadPane::default() };
+        let owner = listed.owner(Command::Rename);
+        assert_eq!(Answers::of(owner, Command::Rename, keyed(Reach::SIDE_CHAT)), Some(Answers::Owner));
+        assert!(!returns_to_thread(owner, Command::Rename, keyed(Reach::CHANGES).map(|(_, keys)| keys)));
     }
 }

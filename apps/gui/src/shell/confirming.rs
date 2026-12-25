@@ -73,6 +73,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.confirming = Some(Confirming::new(by, confirmation));
+        self.dismiss_leader(cx);
         window.focus(&self.own, cx);
         cx.notify();
     }

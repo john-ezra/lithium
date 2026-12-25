@@ -1,18 +1,8 @@
-//! The leader and what follows it. A leader is local to the terminal running the interface, and changing it leaves
-//! every key after it as it was. What follows is the [map](super::map)'s, with the user's rules over it.
+//! The leader and what follows it. Changing the leader leaves every key after it as it was. What follows is the
+//! [map](super::map)'s, with the user's rules over it.
 
 use super::map::{self, List};
-use super::{Binding, Command, Host, Key, KeyCode, Keys, Modifiers, Shortcut};
-
-impl Host {
-    /// Removing a waiting message or stopping the turn asking a question.
-    pub fn discard_key(self) -> &'static str {
-        match self {
-            Self::Terminal => "ctrl+g",
-            Self::Window => "ctrl+x",
-        }
-    }
-}
+use super::{Binding, Command, Key, KeyCode, Keys, Modifiers, Shortcut};
 
 pub(super) fn valid(key: Shortcut) -> bool {
     matches!(key, Shortcut::Key(key) if key.modifiers() != Modifiers::NONE || matches!(key.code(), KeyCode::F(_)))

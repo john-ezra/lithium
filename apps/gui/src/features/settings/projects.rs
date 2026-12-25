@@ -13,7 +13,6 @@ use crate::feature::{Ask, Confirmation, Opening, SaidIn, Word};
 use crate::keys::Hint;
 use crate::listing::Listed;
 use crate::look::one_line;
-use crate::shown::Showing;
 use gpui::{AnyElement, App, Context, FocusHandle, Keystroke, Window};
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::Defaults;
@@ -23,7 +22,7 @@ use lithium_client::local::home;
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
-use lithium_client::settings::adding::{self, Add};
+use lithium_client::settings::adding::Add;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::{self, ProjectHeld, ProjectRow};
 
@@ -73,19 +72,6 @@ fn rows(held: &[ProjectHeld], cx: &App) -> Vec<Line> {
         })
     };
     projects::projects(held, &starts_on, &DesktopFit)
-}
-
-/// The project of the page's thread, or of its new thread, where another machine could be given it.
-pub fn addable(cx: &App) -> Option<ProjectAt> {
-    let read = Listed::of(cx);
-    let snapshot = read.snapshot();
-    let Some(thread) = Showing::global(cx).page().thread() else {
-        let new = snapshot.new_thread();
-        return new.addable.filter(|_| !new.starting);
-    };
-    let project = ProjectAt::new(thread.machine, snapshot.thread(thread)?.thread().project);
-    let group = read.group(read.group_of(project))?;
-    adding::targets(&group, &snapshot.roster(), &|machine| snapshot.up(machine)).map(|_| project)
 }
 
 /// What a reason the daemon gave reads as.

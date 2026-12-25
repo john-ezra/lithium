@@ -15,7 +15,7 @@ mod named;
 pub mod offers;
 
 pub use arrangement::{Adjustment, Arrangement, NoRoom, Proposed};
-pub use commands::{Standing, new_terminal, works};
+pub use commands::{Standing, new_terminal, title, works};
 pub use focus::{Focus, focus_to};
 pub use layout::{Area, Measures, PaneLayout, Space};
 pub use named::{FileId, PullRequestId};

@@ -340,7 +340,7 @@ impl MessageBox {
             Typed::Sent => {}
             Typed::Refused(name) => cx.note(format!("Lithium has no /{name} command")),
             Typed::Unavailable(why) => cx.note(why.to_owned()),
-            Typed::Carried(Command::RenameCurrent, title) if !title.is_empty() => {
+            Typed::Carried(Command::Rename, title) if !title.is_empty() => {
                 let Some(thread) = cx.model().shown() else { return true };
                 cx.queue(Ask::Rename { thread, title: title.to_owned() });
                 self.hold(String::new(), cx);
@@ -455,7 +455,7 @@ impl Feature for MessageBox {
             {
                 false
             }
-            Command::NewLocal => {
+            Command::NewThread => {
                 !model.starting()
                     && (model.shown().is_some()
                         || (!model.unsent().new_thread().folder.is_empty() && !model.draft().is_empty()))
@@ -484,10 +484,10 @@ impl Feature for MessageBox {
             }
             Command::Image => attach::clip(app, cx.model().page()),
             Command::OpenImage => self.tray.enlarge(app, cx.model().page(), None, cx),
-            Command::NewLocal => cx.queue(Ask::NewHere),
+            Command::NewThread => cx.queue(Ask::NewHere),
             Command::SideChat => self.side_chat(None, cx),
             Command::Usage => cx.cover(DialogKind::Usage),
-            Command::RenameCurrent => cx.cover(DialogKind::Rename),
+            Command::Rename => cx.cover(DialogKind::Rename),
             Command::Goal => cx.cover(DialogKind::Goal),
             Command::Compact | Command::Handoff => Self::directive(command, "", false, cx),
             _ => {}
