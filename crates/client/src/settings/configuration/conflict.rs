@@ -153,6 +153,10 @@ pub(super) fn lines<A: From<Action>, T>(
     }
     for (i, file) in conflict.files.iter().enumerate() {
         let path = if file.path.is_empty() { &name } else { &file.path };
+        if file.values.is_empty() {
+            lines.push(Line::Status { name: fit.one_line(path), said: "Compare on the library machine".into() });
+            continue;
+        }
         lines.push(row(Page::File(i), &fit.one_line(path), if detail == Some(i) { "Hide details" } else { "Details" }));
         if detail == Some(i) {
             for (j, text) in file.values.iter().enumerate() {

@@ -978,9 +978,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let request = match switch {
             Switch::On => Asked::Switch { name, on: member.off },
             Switch::Kind => {
-                match member.can_be_dialed() {
-                    true => (self.choosing, self.refused) = (Some(Choosing::Kind(Some(name), member.kind)), None),
-                    false => self.said = Some((kind_set_there(&name), false)),
+                if member.off {
+                    self.said = Some(("Switched off here".into(), false));
+                } else {
+                    (self.choosing, self.refused) = (Some(Choosing::Kind(Some(name), member.kind)), None);
                 }
                 return;
             }
@@ -1289,7 +1290,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 Some(Row::TransferHub) => Some("transfer hub"),
                 Some(Row::Switch(Switch::Remove)) => Some("remove"),
                 Some(Row::Switch(Switch::Kind)) => {
-                    self.shown_member().is_some_and(Member::can_be_dialed).then_some("choose")
+                    self.shown_member().is_some_and(|member| !member.off).then_some("choose")
                 }
                 Some(Row::Switch(Switch::On)) => {
                     Some(if self.shown_member().is_some_and(|member| member.off) { "switch on" } else { "switch off" })
@@ -1616,10 +1617,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     };
                     ("Switched on", Some(value), means)
                 }
-                Switch::Kind => {
-                    let means = if reached { kind_shortly(member.kind) } else { "as the group last heard it" };
-                    ("Kind", Some(kind_title(member.kind)), means)
-                }
+                Switch::Kind => ("Kind", Some(kind_title(member.kind)), kind_shortly(member.kind)),
                 Switch::Remove => ("Remove from the group", None, "for every machine in the group"),
             };
             let mut cells: Vec<Cell> = value.map(|value| Cell::new(value, Tone::Foreground)).into_iter().collect();
@@ -1772,12 +1770,6 @@ fn kind_means(kind: MachineKind) -> &'static str {
         MachineKind::Worker => "Receive delegated work from the group. Start new conversations on another machine.",
         MachineKind::Both => "Start conversations here, send work and receive work from the group.",
     }
-}
-
-/// Said of a member that cannot be dialed.
-fn kind_set_there(name: &str) -> String {
-    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    format!("{name} cannot be dialed, so its kind is set on {name} itself, and shows here as the group last heard it.")
 }
 
 fn reachable_by(by: ReachableBy) -> &'static str {

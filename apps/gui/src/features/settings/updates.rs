@@ -8,7 +8,8 @@ use crate::feature::Confirmation;
 use crate::preferences;
 use gpui::App;
 use lithium_client::client::{Client, Outcome, Snapshot, Ticket};
-use lithium_client::data::{Member, ReleaseAction};
+use lithium_client::daemons::MachinesListed;
+use lithium_client::data::ReleaseAction;
 use lithium_client::link::Outage;
 use lithium_client::revision::Revision;
 use lithium_client::settings::{Manage, Releases};
@@ -75,8 +76,8 @@ impl Releases for Releasing<'_> {
         self.snapshot.group_told().0
     }
 
-    fn members(&mut self) -> Option<Vec<Member>> {
-        self.snapshot.machines_listed().map(|group| group.members)
+    fn group(&mut self) -> Option<MachinesListed> {
+        self.snapshot.machines_listed()
     }
 
     fn apart(&mut self) -> Vec<String> {

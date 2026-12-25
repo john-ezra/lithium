@@ -346,7 +346,8 @@ pub struct Conflict {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictFile {
     pub path: String,
-    /// The local copy first, then each competing version or the proposed result.
+    /// The local copy first, then each competing version or the proposed result. Empty when the hub forwards
+    /// this comparison, so it receives no excerpts of unpublished edits.
     pub values: Vec<String>,
 }
 
