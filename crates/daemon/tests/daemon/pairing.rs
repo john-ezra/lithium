@@ -982,11 +982,11 @@ async fn sharing_a_private_file_reaches_only_selected_checkouts_and_preserves_a_
 #[cfg(unix)]
 #[tokio::test]
 async fn shared_provider_defaults_keep_existing_native_choices_until_reset() {
-    use lithium_protocol::{AccountChange, ProviderSetting};
+    use lithium_protocol::{AccountChange, PreferenceEdit, ProviderSetting};
     let (first, second) = (SocketPath::new(), SocketPath::new());
     let native = second.home().join(".claude/settings.json");
     std::fs::create_dir_all(native.parent().unwrap()).unwrap();
-    std::fs::write(&native, r#"{"model":"sonnet"}"#).unwrap();
+    std::fs::write(&native, r#"{"model":"sonnet","attribution":{"commit":"personal"}}"#).unwrap();
     let (_hub, _member) = paired(&first, &second);
     let mut hub = Client::join(&first.0).await;
     let mut member = Client::join(&second.0).await;
@@ -998,10 +998,14 @@ async fn shared_provider_defaults_keep_existing_native_choices_until_reset() {
             client.call(request::ChangeAccount { change }).await.unwrap();
         }
     }
-    let edit = |shared, value| request::ChangeAccount {
-        change: AccountChange::SetPreference { account: "claude".into(), shared, key: ProviderSetting::Model, value },
+    let edit = |before, edit| request::ChangeAccount {
+        change: AccountChange::SetPreference { account: "claude".into(), before, edit },
     };
-    hub.call(edit(true, Some("opus".into()))).await.unwrap();
+    let hub_settings = hub.workspace().await.accounts.into_iter().find(|a| a.id == "claude").unwrap();
+    for (key, value) in [(ProviderSetting::Attribution, "off"), (ProviderSetting::Model, "opus")] {
+        let before = hub_settings.preferences.iter().find(|p| p.key == key).unwrap();
+        hub.call(edit(before.clone(), PreferenceEdit::Set(Some(value.into())))).await.unwrap();
+    }
     let model = |path: &Path| {
         let bytes = std::fs::read(path).unwrap();
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["model"].clone()
@@ -1009,8 +1013,44 @@ async fn shared_provider_defaults_keep_existing_native_choices_until_reset() {
     let work = second.home().join(".claude-work/settings.json");
     until("the new account follows the group", || model(&work) == "opus");
     assert_eq!(model(&native), "sonnet");
-    member.call(edit(false, None)).await.unwrap();
+    let primary = member.workspace().await.accounts.into_iter().find(|a| a.id == "claude").unwrap();
+    let before = primary.preferences.into_iter().find(|p| p.key == ProviderSetting::Model).unwrap();
+    member.call(edit(before, PreferenceEdit::Inherit)).await.unwrap();
     assert_eq!(model(&native), "opus");
+    let attribution = |path: &Path| {
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()["attribution"]["commit"]
+            .clone()
+    };
+    assert_eq!(attribution(&native), "personal");
+    assert_eq!(attribution(&work), "");
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn editing_the_group_does_not_replace_newer_cli_settings() {
+    use lithium_protocol::{AccountChange, PreferenceEdit, ProviderSetting};
+    let (first, second) = (SocketPath::new(), SocketPath::new());
+    let (_hub, _member) = paired(&first, &second);
+    let mut hub = Client::join(&first.0).await;
+    for change in [
+        AccountChange::SetProviderEnabled { provider: "claude".into(), enabled: true },
+        AccountChange::AddProfile { provider: "claude".into(), name: "Work".into() },
+    ] {
+        hub.call(request::ChangeAccount { change }).await.unwrap();
+    }
+    let primary = hub.workspace().await.accounts.into_iter().find(|a| a.id == "claude").unwrap();
+    let before = primary.preferences.into_iter().find(|p| p.key == ProviderSetting::Model).unwrap();
+    let native = first.home().join(".claude/settings.json");
+    std::fs::create_dir_all(native.parent().unwrap()).unwrap();
+    std::fs::write(&native, r#"{"model":"haiku"}"#).unwrap();
+    let request = request::ChangeAccount {
+        change: AccountChange::SetPreference {
+            account: "claude".into(),
+            before,
+            edit: PreferenceEdit::Set(Some("opus".into())),
+        },
+    };
+    assert!(hub.call(request).await.is_err());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(native).unwrap()).unwrap()["model"], "haiku");
 }
 
 #[cfg(unix)]

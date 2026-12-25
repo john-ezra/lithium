@@ -1,7 +1,9 @@
 //! Launch options and the scope of a native provider preference. Only the machine that owns the account
 //! knows whether a value is shared or overridden, and whether it can be changed.
 
-use crate::data::{Account, AccountChange, AccountPreference, PreferenceSource as Source, ProviderSetting as Key};
+use crate::data::{
+    Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource as Source, ProviderSetting as Key,
+};
 use crate::keys::Hint;
 
 /// What launch options ask to be typed.
@@ -13,8 +15,7 @@ pub enum LaunchAsk {
     Rename,
     Arguments,
     Preference {
-        key: Key,
-        source: Source,
+        before: AccountPreference,
         provider: String,
     },
 }
@@ -26,23 +27,29 @@ impl LaunchAsk {
             Self::NewName => AccountChange::Add { provider: target, name: typed },
             Self::Rename => AccountChange::Rename { account: target, name: typed },
             Self::Arguments => AccountChange::SetArguments { account: target, arguments: typed },
-            Self::Preference { key, source, provider } => {
+            Self::Preference { before, provider } => {
+                let key = before.key;
                 let trimmed = typed.trim();
                 if !trimmed.is_empty() && !key.accepts(provider, trimmed) {
-                    return Err(if *key == Key::Effort {
+                    return Err(if key == Key::Effort {
                         format!("Choose {} or clear the field.", Key::efforts(provider).join(", "))
                     } else {
                         format!("Enter a valid {} identifier or clear the field.", key.label().to_lowercase())
                     });
                 }
-                set(target, *key, *source, (!trimmed.is_empty()).then(|| trimmed.to_owned()))
+                let edit = if trimmed.is_empty() && !before.source.shared() {
+                    PreferenceEdit::Inherit
+                } else {
+                    PreferenceEdit::Set((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+                };
+                set(target, before, edit)
             }
         })
     }
 
     pub fn submit(&self, typed: &str) -> &'static str {
         match self {
-            Self::Preference { source: Source::Shared | Source::Group, .. } if typed.trim().is_empty() => "reset",
+            Self::Preference { before, .. } if before.source.shared() && typed.trim().is_empty() => "reset",
             Self::Preference { .. } if typed.trim().is_empty() => "inherit",
             _ => "save",
         }
@@ -54,9 +61,10 @@ impl LaunchAsk {
             LaunchAsk::NewName => format!("Name of the new {of} preset: "),
             LaunchAsk::Rename => format!("New name for {of}: "),
             LaunchAsk::Arguments => format!("Launch arguments for {of}: "),
-            LaunchAsk::Preference { key, source, .. } => {
-                let scope = match source {
-                    Source::Group => "Group default",
+            LaunchAsk::Preference { before, .. } => {
+                let key = before.key;
+                let scope = match before.source {
+                    Source::Group | Source::Unpublished => "Group default",
                     Source::Shared => "Machine default",
                     _ => "Override",
                 };
@@ -129,9 +137,8 @@ impl<I> Row<I> {
             Self::Preference(_, key) => {
                 if let Some(pref) = editable(account, *key) {
                     let action = match pref.key {
-                        Key::Attribution if pref.source == Source::Inherited && pref.value.is_some() => "keep off",
-                        Key::Attribution if turns_off(pref) => "turn off",
-                        Key::Attribution => "reset",
+                        Key::Attribution if pref.value.is_none() => "turn off",
+                        Key::Attribution => "use built-in",
                         _ => "edit",
                     };
                     keys.push(Hint::own("enter", action));
@@ -206,13 +213,14 @@ impl Options {
                 }
                 let pref = editable(account, *key)?;
                 if inherit {
-                    return (pref.source == Source::Override).then(|| Action::Change(set(id, *key, pref.source, None)));
+                    return (pref.source == Source::Override)
+                        .then(|| Action::Change(set(id, pref, PreferenceEdit::Inherit)));
                 }
-                let ask = LaunchAsk::Preference { key: *key, source: pref.source, provider: account.provider.clone() };
                 if *key == Key::Attribution {
-                    let value = if turns_off(pref) { "off" } else { "" };
-                    return ask.change(id, value.to_owned()).ok().map(Action::Change);
+                    let value = pref.value.is_none().then(|| "off".to_owned());
+                    return Some(Action::Change(set(id, pref, PreferenceEdit::Set(value))));
                 }
+                let ask = LaunchAsk::Preference { before: pref.clone(), provider: account.provider.clone() };
                 Some(Action::Ask(ask, id, pref.value.clone().unwrap_or_default()))
             }
         }
@@ -226,19 +234,15 @@ fn editable(account: &Account, key: Key) -> Option<&AccountPreference> {
         .find(|pref| pref.key == key && !matches!(pref.source, Source::LocalOnly | Source::Unavailable))
 }
 
-fn turns_off(pref: &AccountPreference) -> bool {
-    pref.value.is_none() || pref.source == Source::Inherited
-}
-
-fn set(account: String, key: Key, source: Source, value: Option<String>) -> AccountChange {
-    let shared = matches!(source, Source::Group | Source::Shared);
-    AccountChange::SetPreference { account, shared, key, value }
+fn set(account: String, before: &AccountPreference, edit: PreferenceEdit) -> AccountChange {
+    AccountChange::SetPreference { account, before: before.clone(), edit }
 }
 
 fn describe(account: &Account, pref: &AccountPreference) -> String {
     let source = match pref.source {
         Source::LocalOnly => return "Local only · Edit in the provider’s settings".into(),
         Source::Unavailable => return "Unavailable · Could not read settings".into(),
+        Source::Unpublished => "Machine default · Edit for group",
         Source::Group => "Group default",
         Source::Shared => "Machine default",
         Source::Inherited => "Inherited",
@@ -278,7 +282,7 @@ mod tests {
         };
         let mut options = Options::default();
         options.choose(&Row::Preferences(0), &account, false);
-        for (source, shared) in [(Source::Override, false), (Source::Group, true)] {
+        for source in [Source::Override, Source::Group, Source::Unpublished] {
             account.preferences[0].source = source;
             let Some(Action::Ask(ask, target, _)) = options.choose(&Row::Preference(0, Key::Model), &account, false)
             else {
@@ -288,9 +292,8 @@ mod tests {
                 ask.change(target, "haiku".into()).unwrap(),
                 AccountChange::SetPreference {
                     account: "claude".into(),
-                    shared,
-                    key: Key::Model,
-                    value: Some("haiku".into()),
+                    before: account.preferences[0].clone(),
+                    edit: PreferenceEdit::Set(Some("haiku".into())),
                 }
             );
         }

@@ -787,9 +787,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         AccountChange::AddProfile { provider: account.clone(), name: name.clone() },
         AccountChange::SetPreference {
             account: account.clone(),
-            shared: true,
-            key: lithium_protocol::ProviderSetting::Model,
-            value: Some(name.clone()),
+            before: lithium_protocol::AccountPreference {
+                key: lithium_protocol::ProviderSetting::Model,
+                source: lithium_protocol::PreferenceSource::Shared,
+                value: None,
+                default: None,
+            },
+            edit: lithium_protocol::PreferenceEdit::Set(Some(name.clone())),
         },
         AccountChange::Rename { account: account.clone(), name: name.clone() },
         AccountChange::Remove { account: account.clone() },

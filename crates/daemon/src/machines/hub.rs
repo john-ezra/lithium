@@ -41,16 +41,38 @@ pub(super) struct Candidate {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct Published {
+    pub value: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) enum Change {
     Distribute(Box<DistributionChange>),
-    ProviderDefault { provider: String, key: lithium_protocol::ProviderSetting, value: Option<String> },
+    ProviderDefault {
+        provider: String,
+        key: lithium_protocol::ProviderSetting,
+        expected: Option<Published>,
+        value: Option<String>,
+    },
     Environment(Box<super::projects::environment::Change>),
-    Project { owner: PublicKey, project: lithium_protocol::ProjectId, change: lithium_protocol::request::ProjectChange },
-    Preferences { target: PublicKey, action: lithium_protocol::preferences::PreferenceAction },
+    Project {
+        owner: PublicKey,
+        project: lithium_protocol::ProjectId,
+        change: lithium_protocol::request::ProjectChange,
+    },
+    Preferences {
+        target: PublicKey,
+        action: lithium_protocol::preferences::PreferenceAction,
+    },
     Admit(Candidate),
     // A hub predating review must refuse the request instead of ignoring a condition on Admit.
-    Approve { candidate: Candidate, expected: GroupPreview },
-    Remove { key: PublicKey },
+    Approve {
+        candidate: Candidate,
+        expected: GroupPreview,
+    },
+    Remove {
+        key: PublicKey,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,13 +165,17 @@ impl Roster {
                 }
                 authority.distribution = change.desired;
             }
-            Change::ProviderDefault { provider, key, value } => {
+            Change::ProviderDefault { provider, key, expected, value } => {
                 if !matches!(provider.as_str(), "claude" | "codex")
                     || value.as_ref().is_some_and(|v| !key.accepts(&provider, v))
                 {
                     return Err("Choose a supported provider preference.".into());
                 }
-                authority.preferences.providers.entry(provider).or_default().insert(key, value);
+                let defaults = authority.preferences.providers.entry(provider).or_default();
+                if defaults.get(&key) != expected.as_ref().map(|e| &e.value) {
+                    return Err("The group default changed. Review it and try again.".into());
+                }
+                defaults.insert(key, value);
             }
             Change::Environment(change) => authority.projects.change_environment(caller, *change)?,
             Change::Preferences { target, action } => {

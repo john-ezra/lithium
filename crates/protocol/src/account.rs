@@ -71,9 +71,8 @@ pub enum AccountChange {
     /// Clearing an override returns that key to inheritance.
     SetPreference {
         account: String,
-        shared: bool,
-        key: ProviderSetting,
-        value: Option<String>,
+        before: AccountPreference,
+        edit: PreferenceEdit,
     },
     Rename {
         account: String,
@@ -139,6 +138,8 @@ impl ProviderSetting {
 pub enum PreferenceSource {
     /// The default shared by accounts of this provider on this machine.
     Shared,
+    /// Still using this machine's value. Editing publishes the first group default.
+    Unpublished,
     /// The default published by the group's hub.
     Group,
     Inherited,
@@ -146,6 +147,20 @@ pub enum PreferenceSource {
     /// An unsupported or private value, which stays out of the listing.
     LocalOnly,
     Unavailable,
+}
+
+impl PreferenceSource {
+    pub fn shared(self) -> bool {
+        matches!(self, Self::Shared | Self::Group | Self::Unpublished)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferenceEdit {
+    Inherit,
+    /// None selects the CLI's built-in behavior, even if a different default was shared.
+    Set(Option<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

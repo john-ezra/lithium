@@ -148,10 +148,12 @@ impl Machines {
     pub(crate) async fn set_provider_default(
         &self,
         provider: String,
-        key: ProviderSetting,
+        before: &lithium_protocol::AccountPreference,
         value: Option<String>,
     ) -> Result<(), String> {
-        self.administer(Change::ProviderDefault { provider, key, value }).await.map(|_| ())
+        let expected = (before.source == lithium_protocol::PreferenceSource::Group)
+            .then(|| super::hub::Published { value: before.value.clone() });
+        self.administer(Change::ProviderDefault { provider, key: before.key, expected, value }).await.map(|_| ())
     }
 
     pub(super) fn initial_preferences(&self) -> Result<Preferences, String> {

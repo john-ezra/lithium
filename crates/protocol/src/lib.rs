@@ -53,7 +53,9 @@ mod terminal;
 pub mod tools;
 mod usage;
 
-pub use account::{Account, AccountChange, AccountPreference, PreferenceSource, ProviderSetting, SignIn};
+pub use account::{
+    Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource, ProviderSetting, SignIn,
+};
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
 pub use attachment::{Attachment, ContentHash, Upload};
 pub use browse::{Folder, FolderListing};
