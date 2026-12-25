@@ -121,6 +121,8 @@ pub const ADD_CHECKOUT: &str = "add_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 
+pub const AGENT_SEND: &str = "agent_send";
+
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -133,7 +135,12 @@ impl Hello {
     pub fn current() -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
-            capabilities: vec![PROVIDER_SIGN_IN.into(), ADD_CHECKOUT.into(), ARCHIVE_SUBAGENTS.into()],
+            capabilities: vec![
+                PROVIDER_SIGN_IN.into(),
+                ADD_CHECKOUT.into(),
+                ARCHIVE_SUBAGENTS.into(),
+                AGENT_SEND.into(),
+            ],
         }
     }
 
@@ -233,6 +240,7 @@ requests! {
     // Each changes what a stream carries, and its reply says where the change took effect.
     committed {
         Send => (),
+        AgentSend => Option<Delivered>,
         EditWaiting => (),
         RemoveWaiting => (),
         Interrupt => (),
@@ -309,6 +317,30 @@ requests! {
         Group => (GroupUpdate, ()),
         Schedules => (ScheduleList, ()),
     }
+}
+
+/// A message new to a thread, as [`request::AgentSend`] is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delivered {
+    /// The message, as [`ThreadEvent::MessageWaiting`] names it.
+    pub item: ItemId,
+    pub joined: Joined,
+}
+
+/// How a message new to a thread joined it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Joined {
+    /// No turn ran and nothing waited ahead of it, so its turn starts now.
+    Started,
+    /// It waits for a turn of its own.
+    Queued,
+    /// The running turn's agent was handed it, as [`request::Send::steer`] asked. It waits there until the agent
+    /// takes it in, and for a turn of its own if the turn ends first.
+    Steered,
+    /// It waited for a turn of its own, and the running turn was ended so that it is answered next, as
+    /// [`request::AgentSend::restart`] asked.
+    Restarted,
 }
 
 /// What came of regenerating a thread's title.

@@ -62,6 +62,13 @@ impl Tasks<'_> {
         state.log.thread().tasks.iter().find(open).map(|task| task.id)
     }
 
+    /// The newest task delegated to that thread of that machine.
+    pub(crate) fn last_on(&self, machine: &str, child: ThreadId) -> Option<Task> {
+        let state = self.0.record.peek();
+        let there = |task: &&Task| task.machine.as_deref() == Some(machine) && task.child == child;
+        state.log.thread().tasks.iter().rev().find(there).cloned()
+    }
+
     pub(crate) fn disposed(&self, task: u32) -> bool {
         let state = self.0.record.peek();
         state.log.thread().task(task).is_some_and(|task| task.ended.is_none() && task.delivered.is_some())

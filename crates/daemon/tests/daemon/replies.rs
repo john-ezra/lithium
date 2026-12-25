@@ -85,10 +85,11 @@ fn kind(asked: &ClientMessage) -> usize {
         M::AddCheckout(_) => 68,
         M::StopCheckout(_) => 69,
         M::ArchiveSubagents(_) => 70,
+        M::AgentSend(_) => 71,
     }
 }
 
-const KINDS: usize = 71;
+const KINDS: usize = 72;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -128,6 +129,19 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
             selection: None,
             attachments: Vec::new(),
             steer: None,
+        }
+        .into(),
+        request::AgentSend {
+            send: request::Send {
+                agent: None,
+                thread,
+                text: "Hello".to_owned(),
+                send_id: send_id(),
+                selection: None,
+                attachments: Vec::new(),
+                steer: None,
+            },
+            restart: false,
         }
         .into(),
         request::SendNow { thread, item, turn: item }.into(),

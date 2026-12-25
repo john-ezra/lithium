@@ -117,6 +117,18 @@ pub struct SendNow {
     pub turn: ItemId,
 }
 
+/// A message the agent of a thread on another machine sends with its `thread_send` tool, which that machine's daemon
+/// passes on. Taken as [`Send`] takes one, except that no person wrote it, as [`crate::WaitingMessage::unattended`]
+/// says, and that it is answered with how it joined the thread: with nothing where the thread held it already, or was
+/// deleted meanwhile.
+/// Only of a daemon that offers [`crate::AGENT_SEND`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSend {
+    pub send: Send,
+    /// Ends the turn the thread runs so that the message, where it would wait for that turn's end, is answered next.
+    pub restart: bool,
+}
+
 /// Only while the message waits and its agent has yet to be given it; otherwise it fails, and the message is as it was.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditWaiting {

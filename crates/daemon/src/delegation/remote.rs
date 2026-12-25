@@ -1,18 +1,21 @@
 //! An agent works on another machine only where the two machines' kinds let it, and [`reach`] is the one way an
 //! agent's call comes to a machine. A task delegated there before a kind changed is this daemon's own work, so
 //! following and stopping it reach the machine all the same.
+//!
+//! The daemon reaches a thread there as any client of that machine does, with the requests a client sends, so
+//! that machine keeps the thread and decides what it takes.
 
-use super::{DelegationRequest, Refusal, inline, kept, result, title};
+use super::{DelegationRequest, Questions, Refusal, inline, kept, result, title};
 use crate::connection::{Lines, Writer};
 use crate::daemon::Daemon;
 use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, Hello, MemberId, ModelList,
-    OrganizeAction, Project, ProjectFolder, ProjectId, ProjectRepository, RequestId, Selection, SendId, StreamNumbers,
-    Streamed, Subscription, Task, TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace,
-    WorkspaceUpdate, decode, request,
+    AGENT_SEND, ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, Delivered, Ended, Failure,
+    Hello, ItemId, Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder, ProjectId, ProjectRepository,
+    Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -35,6 +38,8 @@ const MODELS_WITHIN: Duration = Duration::from_secs(10);
 /// A thread on the far daemon, kept as its stream tells it.
 pub(crate) struct FarThread {
     stream: RequestId,
+    /// Of the stream's last item, which is the far daemon's count of the thread's changes.
+    number: u64,
     thread: Snapshot,
 }
 
@@ -52,6 +57,7 @@ impl FarThread {
             Ok(Streamed::End(end)) => return Some(end),
             Err(failure) => return Some(Ended::Failed(failure)),
         }
+        self.number = line.number().unwrap_or(self.number);
         None
     }
 }
@@ -163,6 +169,32 @@ impl RemoteDaemon {
         .await
     }
 
+    /// Its reply, once the thread followed holds what the request changed in it: a reply comes ahead of the changes it
+    /// tells of. A thread deleted meanwhile holds no more.
+    async fn commit<C: Call<Kind = Commits>>(
+        &mut self,
+        asked: C,
+        following: &mut FarThread,
+    ) -> io::Result<Result<C::Reply, Failure>> {
+        let request = self.send(asked).await?;
+        let replied = |line| match line {
+            DaemonLine::Reply(replied) if replied.request == request => Some(replied),
+            _ => None,
+        };
+        let replied = self.until(Some(&mut *following), replied).await?;
+        let changed = Source::Thread(following.thread.id);
+        let reached = replied.at.points().iter().find(|point| point.source == changed).map_or(0, |point| point.number);
+        while following.number < reached {
+            let Some(line) = self.next().await? else {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the link dropped"));
+            };
+            if following.take(&line).is_some() {
+                break;
+            }
+        }
+        Ok(replied.read())
+    }
+
     /// Of all that comes, the first `takes` takes, the thread followed kept as it stands meanwhile.
     async fn until<T>(
         &mut self,
@@ -193,7 +225,9 @@ impl RemoteDaemon {
         }
         self.until(None, |line| match line {
             DaemonLine::Stream { stream: of, line } if of == stream => Some(match line.read::<ThreadUpdate, ()>() {
-                Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) => Ok(FarThread { stream, thread: *thread }),
+                Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) => {
+                    Ok(FarThread { stream, number: line.number().unwrap_or(0), thread: *thread })
+                }
                 Ok(Streamed::End(Ended::Failed(failure))) | Err(failure) => Err(failure),
                 Ok(_) => Err(Failure::not_found("the thread was deleted as it was opened")),
             }),
@@ -252,18 +286,146 @@ async fn opened(
     Ok(far.open(thread).await.map_err(dropped)?.map(|thread| (far, thread)))
 }
 
+/// A thread of another machine as an agent's call reaches it: read as its stream tells it, and acted on as a client
+/// of that machine acts.
+pub(crate) struct Reached {
+    machine: String,
+    far: RemoteDaemon,
+    thread: FarThread,
+}
+
+impl Reached {
+    /// `owner` is the member a task names the thread by, which the machine of that name must still be.
+    pub(crate) async fn open(
+        machines: &Arc<Machines>,
+        machine: &str,
+        thread: ThreadId,
+        owner: Option<&MemberId>,
+    ) -> Result<Self, Refusal> {
+        let far = reach(machines, machine).await.map_err(ReachFailure::refusal)?;
+        match opened(far, machine, thread, owner).await {
+            Ok(Some((far, thread))) => Ok(Self { machine: machine.to_owned(), far, thread }),
+            Ok(None) => Err(Refusal::new("thread_not_found", format!("{machine} has no thread {}.", thread.0))),
+            Err(unreached) => Err(unreached.refusal()),
+        }
+    }
+
+    pub(crate) fn machine(&self) -> &str {
+        &self.machine
+    }
+
+    /// As of the last request made of it.
+    pub(crate) fn thread(&self) -> &Snapshot {
+        &self.thread.thread
+    }
+
+    pub(crate) fn into_thread(self) -> Snapshot {
+        self.thread.thread
+    }
+
+    /// Returns once the thread held here shows what the request changed. A link that drops first leaves unknown
+    /// whether the machine took it.
+    async fn commit<C: Call<Kind = Commits>>(&mut self, asked: C) -> Result<C::Reply, Refusal> {
+        let machine = &self.machine;
+        let dropped = |_| {
+            let message = format!(
+                "The link to {machine} dropped before it answered, so whether it took this is not known. Read the \
+                 thread there before asking again."
+            );
+            Refusal::new("orchestration_error", message)
+        };
+        let answered = self.far.commit(asked, &mut self.thread).await.map_err(dropped)?;
+        answered
+            .map_err(|refused| Refusal::new("orchestration_error", format!("{machine} refused: {}", refused.message)))
+    }
+
+    /// As [`request::Reply`] says.
+    pub(crate) async fn reply(&mut self, item: ItemId, first: u32, replies: Vec<Reply>) -> Result<(), Refusal> {
+        self.commit(request::Reply { thread: self.thread.thread.id, item, first, replies }).await
+    }
+
+    /// Sends the thread a message of `parent`'s agent, steering the turn `steer` opened where it still runs, or ending
+    /// the turn it runs as [`request::AgentSend::restart`] says. `None` where the thread was deleted meanwhile. With
+    /// the message comes the task of `parent`'s it is part of: a message to a thread `parent` delegated to, once that
+    /// task has ended, starts a new task as one to a child on this machine does, followed to its end as the first was.
+    /// Only this machine can make it one, since the thread's parent is here.
+    pub(crate) async fn send(
+        mut self,
+        daemon: &Daemon,
+        parent: &Arc<Thread>,
+        text: String,
+        steer: Option<ItemId>,
+        restart: bool,
+    ) -> Result<Option<(Delivered, Option<u32>)>, Refusal> {
+        let unsent =
+            |why: io::Error| Refusal::new("internal_error", format!("Lithium could not send the message: {why}"));
+        let send = request::Send {
+            thread: self.thread.thread.id,
+            text,
+            send_id: SendId::new().map_err(unsent)?,
+            agent: None,
+            selection: None,
+            attachments: Vec::new(),
+            steer,
+        };
+        if !self.far.hello.capabilities.iter().any(|name| name == AGENT_SEND) {
+            let message = format!(
+                "Nothing was sent: Lithium on {} is older than this machine's and takes no message from an agent \
+                 here. Once the user has updated it, send the message again.",
+                self.machine
+            );
+            return Err(Refusal::new("orchestration_error", message));
+        }
+        let open = self.task_of(parent).filter(|task| task.ended.is_none()).map(|task| task.id);
+        let Some(delivered) = self.commit(request::AgentSend { send, restart }).await? else { return Ok(None) };
+        // One that found the thread at work is part of the work the task open then stood for, which may have ended, and
+        // the task with it, before the machine answered.
+        let joined = |task: &Task| delivered.joined != Joined::Started && open == Some(task.id);
+        let task = match self.task_of(parent) {
+            None => None,
+            Some(task) if task.ended.is_none() || joined(&task) => Some(task.id),
+            Some(ended) => self.follow_up(daemon, parent, ended),
+        };
+        Ok(Some((delivered, task)))
+    }
+
+    /// The newest task `parent` delegated to the thread.
+    fn task_of(&self, parent: &Thread) -> Option<Task> {
+        parent.tasks().last_on(&self.machine, self.thread.thread.id)
+    }
+
+    /// A new task of `parent`'s for the thread, which `ended` was delegated to, followed over the link held here.
+    fn follow_up(self, daemon: &Daemon, parent: &Arc<Thread>, ended: Task) -> Option<u32> {
+        let again = |id, after| Task {
+            id,
+            after,
+            request: None,
+            ended: None,
+            delivered: None,
+            progress: None,
+            started: None,
+            ..ended
+        };
+        let task = match parent.tasks().start(None, again) {
+            Ok(TaskStart::New(task) | TaskStart::Again(task)) => task,
+            Err(_) => {
+                eprintln!("lithiumd: a follow-up task of thread {} could not be kept", parent.id().0);
+                return None;
+            }
+        };
+        let (machines, store) = (daemon.machines.clone(), daemon.store().clone());
+        tokio::spawn(follow(machines, store, parent.clone(), task.id, Some((self.far, self.thread))));
+        Some(task.id)
+    }
+}
+
 pub(crate) async fn read(
     machines: &Arc<Machines>,
     machine: &str,
     thread: ThreadId,
     owner: Option<&MemberId>,
 ) -> Result<Snapshot, Refusal> {
-    let far = reach(machines, machine).await.map_err(ReachFailure::refusal)?;
-    match opened(far, machine, thread, owner).await {
-        Ok(Some((_, far))) => Ok(far.thread),
-        Ok(None) => Err(Refusal::new("thread_not_found", format!("{machine} has no thread {}.", thread.0))),
-        Err(unreached) => Err(unreached.refusal()),
-    }
+    Reached::open(machines, machine, thread, owner).await.map(Reached::into_thread)
 }
 
 pub(crate) async fn project_checkout(
@@ -370,30 +532,10 @@ pub(crate) async fn delegate(
         attachments: Vec::new(),
         steer: None,
     };
-    let request = far.send(send).await.map_err(dropped)?;
-    // Taken once kept and the thread has told it waits, so that the thread followed is not yet settled.
-    let (mut kept, mut waiting) = (None, false);
-    let stream = child.stream;
-    let taken = |line: DaemonLine| {
-        match line {
-            DaemonLine::Stream { stream: of, line } if of == stream => {
-                if let Ok(Streamed::Item(ThreadUpdate::Event { event })) = line.read::<ThreadUpdate, ()>()
-                    && matches!(event, ThreadEvent::MessageWaiting { send_id: Some(sent), .. } if sent == message)
-                {
-                    waiting = true;
-                }
-            }
-            DaemonLine::Reply(replied) if replied.request == request => kept = Some(replied.read::<()>()),
-            _ => {}
-        }
-        match &kept {
-            Some(Err(failure)) => Some(Err(failure.message.clone())),
-            Some(Ok(())) if waiting => Some(Ok(())),
-            _ => None,
-        }
-    };
     let id = child.thread.id;
-    far.until(Some(&mut child), taken).await.map_err(dropped)?.map_err(|reason| {
+    // Answered once the thread followed holds the message, so that it is not yet settled.
+    far.commit(send, &mut child).await.map_err(dropped)?.map_err(|refused| {
+        let reason = refused.message;
         Refusal::new("internal_error", format!("{machine} did not take the task's message: {reason}"))
     })?;
 
@@ -489,6 +631,8 @@ pub(crate) async fn follow(
     mut live: Option<(RemoteDaemon, FarThread)>,
 ) {
     let mut wait = FIRST_RETRY;
+    // Kept across reconnections, so that a question is told once.
+    let mut questions = Questions::default();
     let (machine, (status, text)) = loop {
         let Some(held) = parent.tasks().get(task).filter(|task| task.ended.is_none()) else { return };
         let (Some(machine), agent) = (held.machine, held.agent) else { return };
@@ -503,7 +647,7 @@ pub(crate) async fn follow(
         match following {
             Ok(Some((far, snapshot))) => {
                 wait = FIRST_RETRY;
-                match watch(far, snapshot, &parent, task).await {
+                match watch(far, snapshot, &parent, task, &mut questions).await {
                     Followed::Settled(settled) => {
                         let (mut far, snapshot) = *settled;
                         let models = async { far.models(&agent).await.ok().flatten() };
@@ -538,7 +682,13 @@ fn gone(machine: &str, thread: ThreadId) -> (TaskStatus, String) {
 }
 
 /// Stops the thread there first if the task was cancelled here while no link carried the stop.
-async fn watch(mut far: RemoteDaemon, mut thread: FarThread, parent: &Thread, task: u32) -> Followed {
+async fn watch(
+    mut far: RemoteDaemon,
+    mut thread: FarThread,
+    parent: &Thread,
+    task: u32,
+    questions: &mut Questions,
+) -> Followed {
     let Some(mut events) = parent.events() else { return Followed::EndedHere };
     if parent.tasks().disposed(task) && far.send(request::Stop { thread: thread.thread.id }).await.is_err() {
         return Followed::Dropped;
@@ -549,6 +699,7 @@ async fn watch(mut far: RemoteDaemon, mut thread: FarThread, parent: &Thread, ta
             return Followed::Settled(Box::new((far, thread)));
         }
         progress.show(parent, task, &thread.thread);
+        questions.tell(parent, task, &thread.thread);
         tokio::select! {
             line = far.next() => match line {
                 Ok(Some(line)) => match thread.take(&line) {

@@ -10,9 +10,9 @@ use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
 use lithium_protocol::{
-    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, OrganizeAction,
-    Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection, SendId, Settings,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, Writer,
+    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined,
+    OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
+    SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, Writer,
 };
 use std::io;
 use std::ops::{Deref, DerefMut};
@@ -254,17 +254,6 @@ pub(crate) struct Sent {
     pub at: At,
     pub message: ItemId,
     pub joined: Joined,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Joined {
-    /// No turn ran and nothing waited ahead of it, so its turn starts now.
-    Started,
-    /// It waits for a turn of its own.
-    Queued,
-    /// The running turn's agent was handed it, as [`SentMessage::steer`] asked. It waits there until the agent takes it
-    /// in, and for a turn of its own if the turn ends first.
-    Steered,
 }
 
 #[cfg(test)]
