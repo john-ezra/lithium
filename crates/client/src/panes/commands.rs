@@ -1,13 +1,13 @@
 //! Whether each command of the panes can run where the keys are now, as every app decides it.
 
-use super::{Companion, Panes};
+use super::{Arrangement, Companion};
 use crate::data::TerminalNumber;
 use crate::keys::{Command, Stack};
 
 /// What decides it, as the app stands.
 pub struct Standing<'a> {
     pub stack: Stack<Companion>,
-    pub panes: &'a Panes,
+    pub panes: &'a Arrangement,
     /// The page shows a thread whose daemon can be reached, which can show views beside it.
     pub views: bool,
     /// Its changes can show: it can show views, and it is in a project.
@@ -28,15 +28,21 @@ pub fn works(command: Command, standing: &Standing) -> bool {
         Command::NextPane | Command::PreviousPane | Command::ZoomPane => {
             stack.panes_have_the_screen() && panes.has_companions()
         }
-        Command::ChoosePane => views && matches!(stack.companion(), Some(Companion::Launcher(_))),
+        // What a pane beside the thread's shows can change. The thread's own always shows its conversation.
+        Command::ChoosePane => views && stack.companion().is_some(),
         Command::PaneMenu => stack.panes_have_the_screen() && (views || panes.has_companions()),
-        Command::SplitLeft | Command::SplitUp | Command::SplitRight | Command::SplitDown => {
+        Command::SplitLeft | Command::SplitUp | Command::SplitRight | Command::SplitDown | Command::OpenIn => {
             stack.panes_have_the_screen() && views
         }
+        Command::MovePane(_) | Command::SwapPane | Command::RotateSplit | Command::EqualizePanes => {
+            stack.panes_have_the_screen() && panes.has_companions()
+        }
+        Command::UndoArrangement => stack.panes_have_the_screen() && panes.can_undo(),
+        Command::HidePane => in_terminal,
         // In the terminal its key closes the shell, and the thread's pane is never closed.
         Command::ClosePane => stack.companion().is_some_and(|companion| !matches!(companion, Companion::Terminal(_))),
         // Only where the panes show side by side, zoomed or not.
-        Command::ResizePane(_) => stack.panes_have_the_screen() && panes.has_companions() && fits,
+        Command::ResizePane(_) | Command::Resize => stack.panes_have_the_screen() && panes.has_companions() && fits,
         // A pane's own key closes it whether the daemon can be reached or not.
         Command::Changes => stack.companion() == Some(Companion::Changes) || changes,
         Command::PullRequest => {

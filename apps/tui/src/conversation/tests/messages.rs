@@ -14,7 +14,7 @@ fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_remov
     // Pressing M before releasing Control sends Enter in a stock terminal. It must not send the draft.
     app.feed(&[crate::testing::LEADER, b'\r']);
     assert_eq!(unnamed(&sent.borrow()), [message_into(THREAD, "Also this", ItemId(2))]);
-    app.feed(&[crate::testing::LEADER, b'd']);
+    app.feed(&[crate::testing::LEADER, b'm', b'q']);
     for message in [waiting(4, "Queued one"), waiting(5, "Queued two")] {
         app.proxy().send(message).unwrap();
     }

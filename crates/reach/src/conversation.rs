@@ -321,7 +321,7 @@ fn converse_with_the_test_agent(
     terminal.type_keys(PROJECTS).map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Shows only once the daemon has listed its threads, which may come after the thread has opened.
     terminal.wait_for("› idle", WAIT)?;
-    terminal.type_keys(b"\0\x1b[3~").map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(DELETE).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("enter choose", WAIT)?;
     terminal.type_keys(b"\x1b[C\r").map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Drawn only once the daemon has answered that the thread is deleted, which it does once its file is gone.
@@ -425,13 +425,14 @@ fn woken(thread: &Thread) -> Result<String, String> {
 const DELEGATES_TO: &str = "This thread can delegate to: claude";
 
 const CONTROL_C: &[u8] = b"\x03";
-/// Linux leader then Shift+X.
-const STOP: &[u8] = b"\0X";
-const CHANGES: &[u8] = b"\0c";
-const CHOOSE_BRANCH: &[u8] = b"\0b";
+/// The leader on Linux, then the thread's list, then its stop.
+const STOP: &[u8] = b"\0tx";
+const DELETE: &[u8] = b"\0td";
+const CHANGES: &[u8] = b"\0gc";
+const CHOOSE_BRANCH: &[u8] = b"\0gb";
 const PROJECTS: &[u8] = b"\x0c";
-const TOGGLE_TERMINAL: &[u8] = b"\0t";
-const WORKTREE: &[u8] = b"\0w";
+const TOGGLE_TERMINAL: &[u8] = b"\0vt";
+const WORKTREE: &[u8] = b"\0gw";
 
 fn send(terminal: &mut Terminal, message: &str) -> Result<(), String> {
     terminal.type_keys(format!("{message}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))

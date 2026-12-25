@@ -21,7 +21,7 @@ fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unre
     let on_showing = unnamed(&sent.borrow());
     app.proxy().send(event(ThreadEvent::Seen { turn: Some(ItemId(2)) })).unwrap();
     app.press("alt+l");
-    crate::testing::shortcut(&app, "shift+u");
+    crate::testing::shortcut(&app, "t u");
     app.proxy().send(event(ThreadEvent::Seen { turn: None })).unwrap();
     app.press("escape");
     settled(&app);

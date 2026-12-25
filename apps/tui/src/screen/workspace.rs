@@ -6,6 +6,7 @@ use crate::companions::{self, PaneDrawFacts};
 use crate::launcher::Offer;
 use lithium_client::beside;
 use lithium_client::data::TerminalNumber;
+use lithium_client::panes::menu::Action;
 use lithium_client::panes::{Adjustment, Arrangement, Axis, NoRoom, Panes, kept, menu, offers};
 
 pub(super) struct Layout {
@@ -99,6 +100,18 @@ impl Screen {
                 }
             }
             Command::ResizePane(toward) => self.resize_pane(app, toward),
+            Command::MovePane(toward) => self.pane_action(app, Action::Arrange(Adjustment::Edge(toward))),
+            Command::SwapPane => self.pane_action(app, Action::Swap),
+            Command::RotateSplit => self.pane_action(app, Action::Arrange(Adjustment::Rotate)),
+            Command::EqualizePanes => self.pane_action(app, Action::Arrange(Adjustment::Equalize)),
+            Command::UndoArrangement => self.pane_action(app, Action::Undo),
+            Command::OpenIn => self.pane_action(app, Action::Choose),
+            Command::Resize => self.pane_action(app, Action::Resize),
+            Command::HidePane => {
+                if let Some(terminal) = self.stack().companion() {
+                    self.pane_action(app, Action::Hide(terminal));
+                }
+            }
             Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
             Command::Changes => self.open_pane(app, Companion::Changes),
             Command::PullRequest => self.toggle_pull_request(app, had_keys),

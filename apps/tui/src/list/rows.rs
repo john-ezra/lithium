@@ -274,9 +274,22 @@ impl List {
     }
 
     /// The project whose row is chosen, on the page's machine where it has one there.
+    /// The project the row chosen is of: its own row's, or the one a thread's row is under.
     pub fn chosen_project(&self) -> Option<ProjectAt> {
-        let Spot::Project(key) = self.rows.cursor? else { return None };
-        self.project_in_group(key, self.page.machine)
+        self.project_in_group(self.project_row(self.rows.cursor?)?, self.page.machine)
+    }
+
+    /// The project's row that the row is, or is under: none for a thread without a project, a draft or the shelf.
+    pub(super) fn project_row(&self, spot: Spot) -> Option<GroupKey> {
+        match spot {
+            Spot::Project(key) => Some(key),
+            Spot::Thread(id) => {
+                let project =
+                    self.copy.read().threads.get(&id).map(|thread| ProjectAt::new(id.machine, thread.project));
+                self.key_of(project?).filter(|&key| key != GroupKey::NoProject)
+            }
+            Spot::Draft(_) | Spot::Settled => None,
+        }
     }
 
     pub fn project_in_group(&self, key: GroupKey, machine: Machine) -> Option<ProjectAt> {

@@ -567,9 +567,19 @@ impl List {
         self.offers_at(command, self.chosen(app))
     }
 
+    /// The row the command acts on, of the row chosen. A project's own commands act on the project a thread's row is
+    /// under, and renaming or deleting a thread leaves a project's row to them.
+    pub fn acted_on(&self, command: Command, chosen: Option<Spot>) -> Option<Spot> {
+        match (command, chosen?) {
+            (Command::RenameProject | Command::RemoveProject, spot) => self.project_row(spot).map(Spot::Project),
+            (Command::Rename | Command::Delete, Spot::Project(_)) => None,
+            (_, spot) => Some(spot),
+        }
+    }
+
     pub fn offers_at(&self, command: Command, spot: Option<Spot>) -> bool {
         let list = self.copy.read();
-        let mut chosen = self.chosen_for(spot, &list);
+        let mut chosen = self.chosen_for(self.acted_on(command, spot), &list);
         // Ordering every row to count the shelf is left to the one command that needs it.
         chosen.shelf = command == Command::ArchiveSettled && !self.on_shelf().is_empty();
         listing::offers(command, &chosen)
@@ -596,7 +606,7 @@ impl List {
     }
 
     pub fn title_at(&self, command: Command, spot: Option<Spot>) -> &'static str {
-        listing::title(command, &self.chosen_for(spot, &self.copy.read()))
+        listing::title(command, &self.chosen_for(self.acted_on(command, spot), &self.copy.read()))
     }
 
     fn inside(&self) -> usize {
@@ -836,7 +846,7 @@ impl List {
 
     pub fn run_at(&mut self, app: &App, command: Command, spot: Option<Spot>, cx: &mut dyn Context) {
         self.said = None;
-        match (command, spot) {
+        match (command, self.acted_on(command, spot)) {
             (Command::NewWithoutProject, _) => {
                 let Some(machine) = cx.model().starts_alone() else { return };
                 if let Ok(ticket) = cx.daemons().open_scratch_project(machine) {
@@ -853,7 +863,7 @@ impl List {
             (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
             (Command::AddProject, _) if cx.model().controller_setup().is_some() => cx.queue(Ask::Run(Command::Pair)),
             (Command::AddProject, _) => self.ask_to_add(),
-            (Command::Rename | Command::RenameProject, Some(Spot::Project(key))) => {
+            (Command::RenameProject, Some(Spot::Project(key))) => {
                 let list = self.copy.read();
                 let Some(group) = self.group(&list, key) else { return };
                 let (id, project) = group.acts_on(cx.model().on());
@@ -862,7 +872,7 @@ impl List {
             }
             (Command::ThreadActions, Some(row)) => self.open_menu(app, row),
             (Command::Delete, Some(Spot::Draft(id))) => self.ask_delete(app, Target::Draft(id), cx),
-            (Command::Delete | Command::RemoveProject, Some(Spot::Project(key))) => {
+            (Command::RemoveProject, Some(Spot::Project(key))) => {
                 let list = self.copy.read();
                 let Some(group) = self.group(&list, key) else { return };
                 let (id, _) = group.acts_on(cx.model().on());

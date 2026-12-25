@@ -40,7 +40,7 @@ fn a_deleted_thread_is_opened_afresh_even_if_its_number_is_reused() {
 fn a_deletion_confirmed_is_sent_and_answered_in_the_order_asked() {
     let (app, sent) = listing(80, 24, threads());
     app.press("alt+l");
-    crate::testing::shortcut(&app, "delete");
+    crate::testing::shortcut(&app, "t d");
     app.press("right");
     app.press("enter");
     app.press("down");
@@ -66,7 +66,7 @@ fn nothing_is_deleted_by_a_number_from_before_the_link_came_back_until_the_daemo
     app.proxy().send(dropped()).unwrap();
     app.proxy().send(Reconnected).unwrap();
     settled(&app);
-    crate::testing::shortcut(&app, "delete");
+    crate::testing::shortcut(&app, "t d");
     let waiting = settled(&app);
     app.press("right");
     app.press("enter");
@@ -83,7 +83,7 @@ fn nothing_is_deleted_by_a_number_from_before_the_link_came_back_until_the_daemo
         })
         .unwrap();
     settled(&app);
-    crate::testing::shortcut(&app, "delete");
+    crate::testing::shortcut(&app, "t d");
     let asked = settled(&app);
     app.press("right");
     app.press("enter");

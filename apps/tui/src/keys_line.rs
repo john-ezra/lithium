@@ -4,7 +4,7 @@
 use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys;
-use lithium_client::keys::{Hint, Keys, line};
+use lithium_client::keys::{Hint, Keys, Shortcut, line};
 use opentui::prelude::{App, Color, Theme, Widget};
 use opentui::style::{Span, Stylize};
 use std::cell::RefCell;
@@ -91,10 +91,10 @@ fn terminal_hints(mut hints: Vec<Hint>, bindings: &Keys) -> Vec<Hint> {
     for hint in &mut hints {
         if *hint == Hint::NEWLINE {
             hint.key = "ctrl+j".into();
-        } else if let Some(leader) = bindings.leader()
-            && let Some((_, next)) = hint.local_sequence
+        } else if bindings.leader().is_some()
+            && let Some((_, steps)) = hint.local_sequence
         {
-            hint.key = format!("{leader} {next}").into();
+            hint.key = bindings.label(Shortcut::Led(steps)).into();
         }
     }
     hints

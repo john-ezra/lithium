@@ -1067,7 +1067,10 @@ impl TestDirectory {
 
 pub(crate) const LEADER: u8 = if cfg!(target_os = "macos") { 0x18 } else { 0 };
 
-pub(crate) fn shortcut(app: &TestApp, next: &str) {
+/// Presses the leader, then each key of `after`.
+pub(crate) fn shortcut(app: &TestApp, after: &str) {
     app.feed(&[LEADER]);
-    app.press(next);
+    for key in after.split(' ') {
+        app.press(key);
+    }
 }

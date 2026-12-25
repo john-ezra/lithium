@@ -264,7 +264,7 @@ impl Screen {
         }
     }
 
-    fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
+    pub(super) fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
         let entry = keys::entry_of(command);
         let side_chat_lacks = self
             .stack()
@@ -306,7 +306,7 @@ impl Screen {
         };
         let jumps = self.jump_rows();
         let project_row = matches!(search.origin.row, Some(Spot::Project(_)));
-        // The older row bindings still work on project rows, which have their own named commands now.
+        // A project's row has commands of its own, and those that rename or delete a thread do nothing on it.
         let listed = keys::COMMANDS.iter().filter(|entry| {
             entry.listed
                 && (entry.command.counterpart().is_none() || entry.place.holds(self.stack().place()))

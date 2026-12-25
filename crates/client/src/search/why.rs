@@ -61,13 +61,20 @@ pub fn unavailable(command: Command, standing: &Standing, host: Host) -> Option<
         Command::PreviousProject | Command::NextProject => "No other project to open",
         Command::Focus(_) => "No pane in that direction",
         Command::NextPane | Command::PreviousPane | Command::ZoomPane | Command::ResizePane(_) => "Open another pane",
+        Command::MovePane(_) | Command::SwapPane | Command::RotateSplit | Command::EqualizePanes | Command::Resize => {
+            "Open another pane"
+        }
+        Command::UndoArrangement => "No arrangement to undo",
+        Command::ChoosePane if standing.thread => "Focus a pane beside the conversation",
         Command::Jump(_) => "No thread in this position",
         Command::SendNow => "Needs a waiting message and a running turn",
         Command::EditQueued => "No waiting message",
         Command::Queue | Command::SendAndNew | Command::SendInBackground => "Write a message first",
         Command::OpenImage => "Attach an image first",
         Command::AddToChat | Command::DeleteSideChat => "Focus a side chat",
-        Command::TerminalNew | Command::TerminalClose | Command::TerminalScroll(_) => "Focus a terminal",
+        Command::TerminalNew | Command::TerminalClose | Command::TerminalScroll(_) | Command::HidePane => {
+            "Focus a terminal"
+        }
         Command::PullRequest => "No pull request here",
         Command::Review => "No approval or question waiting",
         Command::Stop => "No running turn",

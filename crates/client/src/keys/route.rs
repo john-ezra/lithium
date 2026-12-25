@@ -3,7 +3,7 @@
 //! a command's owner can run it, and carries out what its layers hear; the order and the rules are all here.
 
 use super::focus::{Ahead, Column, Layer, PageLayer, PaneKeys, Reaches, Stack, runs_over_the_list};
-use super::key::{Key, KeyCode, Modifiers, Press};
+use super::key::{Key, KeyCode, Modifiers, Press, Shortcut};
 use super::table::{Command, CommandEntry, CommandPlace, DialogKind, Owner, Reach, entry_of};
 use super::{KeyContext, KeyResolution, Keys};
 
@@ -214,35 +214,15 @@ pub fn key_shown<P: Copy + PartialEq>(keys: &Keys, command: Command, shown: &imp
 }
 
 /// Whether this particular binding reaches the command, even if it has another, preferred shortcut.
-pub fn key_runs<P: Copy + PartialEq>(keys: &Keys, key: Key, command: Command, shown: &impl Shown<P>) -> bool {
+pub fn key_runs<P: Copy + PartialEq>(keys: &Keys, key: Shortcut, command: Command, shown: &impl Shown<P>) -> bool {
     let stack = shown.stack();
-    let press = &Press::of(key);
     let is = |pressed: KeyResolution| pressed == KeyResolution::Runs(command);
-    // A leader explicitly addresses the app. A shell or an editor keeps its direct keys.
-    if key.following().is_some() {
-        let dialog = stack.dialog();
-        let closes = dialog.and_then(|kind| shown.opened_by(kind));
-        let context = shown.context();
-        let available = |cmd: Command| {
-            if closes == Some(cmd) {
-                return Some(true);
-            }
-            let entry = entry_of(cmd);
-            if (dialog.is_some() && !Ahead::Anywhere.holds(entry))
-                || (shown.list_asks() && !runs_over_the_list(entry) && !Ahead::Anywhere.holds(entry))
-                || (cmd.sends() && !context.composer)
-                || stack.companion().and_then(|pane| shown.pane(pane)).is_some_and(|pane| Reaches::of(pane).lacks(cmd))
-            {
-                return None;
-            }
-            Some(if matches!(cmd, Command::Keys | Command::Palette | Command::NewWithoutProject) {
-                shown.available(cmd)
-            } else {
-                works(cmd, shown)
-            })
-        };
-        return is(keys.pressed(press, stack.place(), available, &context));
-    }
+    let key = match key {
+        Shortcut::Key(key) => key,
+        // The leader explicitly addresses the app. A shell or an editor keeps its direct keys.
+        Shortcut::Led(_) => return is(keys.typed(key, stack.place(), |command| led(command, shown), &shown.context())),
+    };
+    let press = &Press::of(key);
     for (layer, ahead) in stack.walk() {
         for ahead in ahead {
             match resolve(keys, press, shown, |entry| ahead.holds(entry)) {
@@ -289,6 +269,30 @@ pub fn key_runs<P: Copy + PartialEq>(keys: &Keys, key: Key, command: Command, sh
         }
     }
     false
+}
+
+/// Whether the command works now from the leader's lists, which reach it wherever it applies, over what the keys
+/// pressed on their own would go to first: `None` where the lists do not reach it.
+pub fn led<P: Copy + PartialEq>(command: Command, shown: &impl Shown<P>) -> Option<bool> {
+    let stack = shown.stack();
+    let dialog = stack.dialog();
+    if dialog.and_then(|kind| shown.opened_by(kind)) == Some(command) {
+        return Some(true);
+    }
+    let entry = entry_of(command);
+    let anywhere = Ahead::Anywhere.holds(entry);
+    if (dialog.is_some() && !anywhere)
+        || (shown.list_asks() && !runs_over_the_list(entry) && !anywhere)
+        || (command.sends() && !shown.context().composer)
+        || stack.companion().and_then(|pane| shown.pane(pane)).is_some_and(|pane| Reaches::of(pane).lacks(command))
+    {
+        return None;
+    }
+    Some(if matches!(command, Command::Keys | Command::Palette | Command::NewWithoutProject) {
+        shown.available(command)
+    } else {
+        works(command, shown)
+    })
 }
 
 /// What the press runs where the keys are now, of the commands `reaches` holds.

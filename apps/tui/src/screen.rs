@@ -1193,6 +1193,9 @@ impl Screen {
             Command::Threads if self.stack().place() == CommandPlace::List => "Hide projects",
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
+            Command::ChoosePane if !matches!(self.stack().companion(), Some(Companion::Launcher(_))) => {
+                "Change pane contents"
+            }
             command => keys::entry_of(command).title,
         }
     }
@@ -1209,7 +1212,7 @@ impl Screen {
     fn action_row(&self, app: &App, command: Command) -> Option<Spot> {
         match command {
             Command::AddProject | Command::ArchiveSettled | Command::NewWithoutProject => None,
-            _ if self.stack().place() == CommandPlace::List => self.list.chosen(app),
+            _ if self.stack().place() == CommandPlace::List => self.list.acted_on(command, self.list.chosen(app)),
             Command::RenameProject | Command::RemoveProject | Command::Defaults | Command::AddToMachine => {
                 let project = self.here().2.or_else(|| self.new_project())?;
                 self.list.key_of(project).filter(|&key| key != GroupKey::NoProject).map(Spot::Project)
