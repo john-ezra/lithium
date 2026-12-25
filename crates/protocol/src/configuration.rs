@@ -258,6 +258,8 @@ pub struct PeerPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerUpdates {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_skills: Vec<String>,
     pub status: String,
     pub plan: Option<PeerPlan>,
     pub worker: bool,

@@ -1,7 +1,7 @@
 //! Local absence is a question, never a revision. An explicit group decision
 //! uses the same causal history and live-file checks as conflict resolution.
 
-use super::{Configuration, Machines, Packet, Record, Roster, Settings, files::Working, resolve::Dispute};
+use super::{Configuration, Machines, Partner, Record, Roster, Settings, files::Working, resolve::Dispute};
 use crate::machines::library::Package;
 use lithium_protocol::configuration::{ConflictKey, LibraryItem, LibraryItemState};
 use lithium_protocol::{ContentHash, encode};
@@ -56,7 +56,7 @@ impl Configuration {
         action: Removal,
     ) -> io::Result<&'static str> {
         let changed = || io::Error::other("The library or the files changed. Refresh and review again.");
-        let round = self.round(settings, machines, roster, Packet::default(), Some(&key.unit));
+        let round = self.round(settings, machines, roster, Partner::Inspect, Some(&key.unit));
         let item = round.items.iter().find(|i| i.key == key).ok_or_else(changed)?;
         let Dispute { mut record, working, key: me, editor } = round.selected.ok_or_else(changed)?;
         let (root, library) = settings.approved_library()?;

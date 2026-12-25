@@ -3,6 +3,7 @@ mod discovery;
 mod package;
 pub(super) use discovery::{Discovery, Profiles, header};
 
+pub(super) use crate::machines::library::package::provider_synced;
 use lithium_protocol::configuration::{PersonalSkill, PersonalSkills, SkillFolder, SkillLocation, SkillVersion};
 pub(super) use package::{LibraryFiles, Package};
 use sha2::{Digest, Sha256};
@@ -60,11 +61,6 @@ impl Profiles {
     pub fn reserved(&self, path: &Path) -> bool {
         reserved(&self.home, &self.codex, &self.claude).iter().any(|root| path.starts_with(root))
     }
-}
-
-pub(super) fn provider_synced(name: &str) -> bool {
-    name.eq_ignore_ascii_case("synced")
-        || name.split(':').next().is_some_and(|prefix| prefix.eq_ignore_ascii_case("anthropic-skills"))
 }
 
 pub(super) fn plugin(root: &Path) -> io::Result<bool> {

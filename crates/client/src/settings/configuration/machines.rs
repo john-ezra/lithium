@@ -489,7 +489,7 @@ impl<T: Copy + Eq> Group<T> {
             say(
                 fit,
                 lines,
-                "Edit skills, instructions and docs on the library machine. Lithium sends current and future skills to enabled machines and adds missing links. Existing files stay in place.",
+                "Edit skills, instructions and docs on the library machine. The hub keeps a copy even when its switch is off. Enabled machines get current and future skills and missing links. Existing files stay in place.",
             );
         }
         lines.push(row(Edit::Back, "Cancel", "", false));

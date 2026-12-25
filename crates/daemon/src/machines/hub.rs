@@ -59,6 +59,7 @@ pub(super) enum Operation {
     Prepare { roster: Box<Shared> },
     // Earlier hubs would accept the move but discard the unknown distribution field.
     PrepareWithSkills { roster: Box<Shared> },
+    StoreLibrary { group: [u8; 16], packet: Box<super::library::Packet> },
     Transfer { roster: Box<Shared> },
 }
 
@@ -372,6 +373,10 @@ impl Machines {
                 received.require_transfer_members()?;
                 Ok(Outcome::Prepared(self.verifier(&received.group_id().ok_or("Missing group information.")?)?))
             }
+            Operation::StoreLibrary { group, packet } => {
+                self.store_library(caller, group, *packet)?;
+                Ok(Outcome::Ready)
+            }
             Operation::Transfer { roster: shared } => {
                 if shared.authority.as_ref().is_none_or(|a| a.hub != own || Some(a.group) != roster.group_id()) {
                     return Err("This transfer belongs to a different group.".into());
@@ -430,6 +435,7 @@ impl Machines {
                     return Err("Could not verify the next hub.".to_owned());
                 };
                 self.sync_catalogue(next).await?;
+                self.transfer_library(next, &addresses).await?;
                 Ok(verifier)
             };
             let verifier = match prepare.await {

@@ -1,6 +1,5 @@
-//! The hub matches participating members by their selections and revision clocks. Only
-//! selected recipients exchange inventories and the versions missing at the other end.
-//! All rounds recheck membership, the effective kind, the user's selection and the live files.
+//! Each approved folder exchanges its selection with the group archive.
+//! On the hub that archive is local. Elsewhere the same revisions travel in batches.
 
 mod files;
 mod record;
@@ -10,22 +9,16 @@ pub(super) use removal::Removal;
 mod watch;
 
 use super::{Configuration, Machines, PublicKey, Roster, Settings, lock, source};
-use crate::machines::library::{Change, INSTRUCTIONS, Packet, Profile, SKILL, Version};
+use crate::machines::library::{INSTRUCTIONS, Packet, Partner, Profile, Record, SKILL};
 use crate::machines::{files::read_key, noise};
 use crate::thread::ListChange;
 use lithium_protocol::configuration::{AgentFolder, LibraryItem, PeerPlan, PeerUpdates};
-use lithium_protocol::encode;
 use lithium_protocol::machines::MachineKind;
-use record::Record;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-fn selection(unit: &str) -> &str {
-    if unit.starts_with("docs/") { "docs" } else { unit }
-}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Approval {
@@ -106,33 +99,9 @@ impl Round {
         blocked
     }
 
-    // Stay below the encrypted exchange's 32 MiB frame limit, including JSON and the inventory.
-    fn offer(&mut self, unit: &str, record: &Record, editor: bool, profile: &mut Profile, remote: &Packet) {
-        let versions = record.versions(editor);
-        let selection = selection(unit);
-        if !versions.is_empty() && remote.direct.is_empty() {
-            let stamp = Version::stamp(&versions, profile.stamps.get(selection));
-            profile.stamps.insert(selection.to_owned(), stamp);
-        }
-        let Some(inventory) = self.packet.inventory.as_mut() else { return };
-        if remote.profile.as_ref().is_none_or(|p| !p.permits(unit))
-            || !remote.direct.is_empty() && !remote.direct.contains(selection)
-        {
-            return;
-        }
-        for version in versions {
-            inventory.entry(unit.to_owned()).or_default().push(version.revision.clone());
-            if !record.incomplete()
-                && !remote.blocked.contains(unit)
-                && let Some(other) = &remote.inventory
-                && other.get(unit).is_none_or(|known| !known.iter().any(|r| r.covers(&version.revision)))
-            {
-                let size = encode(version).len();
-                if self.size + size <= 25 * 1024 * 1024 {
-                    self.size += size;
-                    self.packet.changes.push(Change { unit: unit.to_owned(), version: version.clone() });
-                }
-            }
+    fn offer(&mut self, unit: &str, record: &Record, editor: bool, partner: &Partner<'_>) {
+        if let Partner::Remote(remote) = partner {
+            self.packet.offer(unit, record, editor, remote, &mut self.size);
         }
     }
 }
@@ -146,7 +115,11 @@ impl Configuration {
         folder: Option<&AgentFolder>,
     ) -> Option<Box<PeerUpdates>> {
         folder?;
-        let round = self.round(settings, machines, roster, Packet::default(), None);
+        let mut round = self.round(settings, machines, roster, Partner::Inspect, None);
+        let shared_skills = machines.shared_skills(roster).unwrap_or_else(|e| {
+            round.issues.push(format!("Cannot check shared skills · {e}"));
+            Vec::new()
+        });
         let status = match &round.packet.profile {
             None => "Off",
             Some(p) if p.conflict => "Conflict",
@@ -154,6 +127,7 @@ impl Configuration {
             Some(_) => "Current",
         };
         Some(Box::new(PeerUpdates {
+            shared_skills,
             plan: settings.peers.as_ref().map(|approval| approval.plan.clone()),
             worker: machines.standing().kind == MachineKind::Worker,
             status: status.to_owned(),
@@ -169,7 +143,7 @@ impl Configuration {
         settings: &Settings,
         machines: &Machines,
         roster: &Roster,
-        mut remote: Packet,
+        mut partner: Partner<'_>,
         review: Option<&str>,
     ) -> Round {
         let Some(approval) = &settings.peers else { return Round::default() };
@@ -179,19 +153,17 @@ impl Configuration {
             plan,
             instructions: settings.instructions.is_some(),
             available: vec![],
-            stamps: BTreeMap::new(),
             pending: false,
             conflict: false,
             ready: true,
         };
         let mut result =
-            self.reconcile(settings, machines, roster, &mut remote, &mut profile, review).unwrap_or_else(|e| {
+            self.reconcile(settings, machines, roster, &mut partner, &mut profile, review).unwrap_or_else(|e| {
                 profile.ready = false;
                 profile.pending = true;
                 Round { issues: vec![format!("Pending · {e}")], ..Round::default() }
             });
         result.packet.profile = Some(profile);
-        result.packet.direct = remote.direct;
         result
     }
 
@@ -200,7 +172,7 @@ impl Configuration {
         settings: &Settings,
         machines: &Machines,
         roster: &Roster,
-        remote: &mut Packet,
+        partner: &mut Partner<'_>,
         profile: &mut Profile,
         review: Option<&str>,
     ) -> io::Result<Round> {
@@ -218,24 +190,23 @@ impl Configuration {
                 units.insert(name.clone());
             }
         }
-        let mut offered = BTreeMap::<String, Vec<Version>>::new();
-        if remote.ready() {
+        let mut offered = BTreeMap::new();
+        if let Partner::Local(group) = partner {
+            units.extend(group.units().filter(|name| settings.permits(name)).cloned());
+        }
+        if let Partner::Remote(remote) = partner
+            && remote.ready()
+        {
             result.packet.inventory = Some(BTreeMap::new());
-            for change in std::mem::take(&mut remote.changes) {
-                if settings.permits(&change.unit) {
-                    if !change.version.package.deleted() {
-                        change.version.package.check(change.unit.starts_with(SKILL))?;
-                    }
-                    if change.version.revision.digest != change.version.package.digest() {
-                        return Err(io::Error::other("The library transfer could not be verified."));
-                    }
-                    units.insert(change.unit.clone());
-                    offered.entry(change.unit).or_default().push(change.version);
-                }
-            }
+            offered = remote.take_changes(|unit| settings.permits(unit))?;
+            units.extend(offered.keys().cloned());
         }
         // Include the whole announced inventory even if the versions span several batches.
-        let advertised = remote.inventory.iter().flat_map(|m| m.keys()).filter(|name| settings.permits(name));
+        let inventory = match partner {
+            Partner::Remote(remote) => remote.inventory.as_ref(),
+            _ => None,
+        };
+        let advertised = inventory.into_iter().flat_map(|m| m.keys()).filter(|name| settings.permits(name));
         let names = units.iter().chain(advertised).flat_map(|u| Path::new(settings.local_name(u)).ancestors());
         let aliases = result.report_aliases(profile, "", paths.aliases(names));
         for unit in units.into_iter().filter(|unit| settings.permits(unit)) {
@@ -245,7 +216,13 @@ impl Configuration {
                 Some(record) => record,
                 None => Record::new(name.to_owned())?,
             };
-            let known = remote.inventory.as_ref().and_then(|i| i.get(&unit)).map(Vec::as_slice).unwrap_or_default();
+            let mut receive = |record: &mut Record, editor| match partner {
+                Partner::Inspect => Ok(false),
+                Partner::Remote(remote) => {
+                    Ok(record.receive(remote.known(&unit), offered.remove(&unit).unwrap_or_default()))
+                }
+                Partner::Local(group) => group.exchange(&unit, record, editor),
+            };
             // Only the spelling actually listed on disk can supply a local edit. Keep
             // a colliding peer version under its own name in the private archive.
             let read = if ambiguous && !local.contains(&unit) {
@@ -258,7 +235,7 @@ impl Configuration {
                 Err(error) => {
                     // Retain the peer version privately so the obstruction stays visible
                     // on refresh and restart, even if no local skill was discovered.
-                    if record.receive(known, offered.remove(&unit).unwrap_or_default()) {
+                    if receive(&mut record, false)? {
                         record.save(&archive)?;
                         result.changed = true;
                     }
@@ -269,10 +246,12 @@ impl Configuration {
                     }
                     result.issues.push(format!("{name} · {error}"));
                     // A retry must wait for a filesystem change, not spin on this exchange.
-                    if remote.profile.as_ref().is_some_and(|p| p.permits(&unit)) {
+                    if let Partner::Remote(remote) = partner
+                        && remote.profile.as_ref().is_some_and(|p| p.permits(&unit))
+                    {
                         result.packet.blocked.insert(unit.clone());
                     }
-                    result.offer(&unit, &record, false, profile, remote);
+                    result.offer(&unit, &record, false, partner);
                     continue;
                 }
             };
@@ -301,10 +280,15 @@ impl Configuration {
                 && !record.has_local_history()
                 && working.as_ref().is_some_and(|w| w.package.blank());
             let edited = editor && !held && !placeholder && working.as_ref().is_some_and(|w| record.observe(w, key));
-            let learned = record.receive(known, offered.remove(&unit).unwrap_or_default());
-            if learned || edited {
+            // Only a confirmed deletion may publish a draft when the working files are gone.
+            let offer_edits = editor && !held && (working.is_some() || record.deleting());
+            // Persist the counter before a local hub can accept this revision.
+            if edited {
                 record.save(&archive)?;
-                result.changed |= learned;
+            }
+            if receive(&mut record, offer_edits)? {
+                record.save(&archive)?;
+                result.changed = true;
             }
             let package_conflict = record
                 .versions(editor)
@@ -327,17 +311,15 @@ impl Configuration {
                     }
                 }
             }
-            if editor && record.unpublished() && remote.profile.as_ref().is_none_or(|p| p.permits(&unit)) {
+            if editor && record.unpublished() {
                 profile.pending = true;
             }
-            // Only a confirmed deletion may publish a draft when the working files are gone.
-            let offer_edits = editor && !held && (working.is_some() || record.deleting());
             if let Some(skill) = unit.strip_prefix(SKILL)
                 && record.versions(offer_edits).iter().any(|version| !version.package.deleted())
             {
                 profile.available.push(skill.to_owned());
             }
-            result.offer(&unit, &record, offer_edits, profile, remote);
+            result.offer(&unit, &record, offer_edits, partner);
             if record.conflict(editor) {
                 let authors: Vec<_> =
                     record.versions(editor).iter().map(|v| resolve::author(roster, key, v.revision.author)).collect();
@@ -350,7 +332,7 @@ impl Configuration {
                     result.conflicts.push(unit);
                 }
             } else if eligible
-                && remote.profile.is_none()
+                && matches!(partner, Partner::Inspect)
                 && let Some(item) = record.item(&unit, root, library, working.as_ref(), editor)
             {
                 if review == Some(&unit) {
@@ -363,54 +345,31 @@ impl Configuration {
     }
 }
 
-impl Machines {
-    pub(in crate::machines::configuration) fn peer_round(
+impl Configuration {
+    pub(super) fn peer_round(
         &self,
-        config: &Configuration,
+        machines: &Machines,
         roster: &Roster,
-        peer: PublicKey,
-        contact: bool,
-        mut remote: Option<Packet>,
+        report: Option<(PublicKey, Option<PeerPlan>)>,
+        partner: Partner<'_>,
     ) -> io::Result<(Packet, bool)> {
-        let _guard = lock(&config.writing);
-        let mut settings = config.read()?;
-        if let Some(plan) = roster.distribution() {
-            // The hub may route between participants without taking any files itself.
-            // A previous opt-in on either end must never bypass the group switch.
-            if roster.hub() != Some(peer) && !plan.enabled.contains(&peer.member_id()) {
-                config.peer_status.disabled(peer);
-                return Ok(Default::default());
-            }
-            if !settings.following || roster.participation(self)?.is_none() {
-                settings.peers = None;
-            }
+        let _guard = lock(&self.writing);
+        let mut settings = self.read()?;
+        if roster.distribution().is_some() && (!settings.following || roster.participation(machines)?.is_none()) {
+            return Ok(Default::default());
         }
-        if roster.hub() == Some(peer)
-            && let Some(directory) = remote.as_mut().and_then(|r| r.directory.take())
+        if let Some((peer, plan)) = report
+            && settings.peers.is_some()
+            && settings.peer_plans.get(&peer) != plan.as_ref()
         {
-            config.peer_status.take_directory(roster, peer, directory);
-        }
-        let initial = remote.as_ref().is_some_and(|r| r.inventory.is_none());
-        let report = remote.as_ref().map(|r| r.profile.clone());
-        let mut round = config.round(&settings, self, roster, remote.unwrap_or_default(), None);
-        if roster.hub() != Some(peer)
-            && let Some(profile) = &mut round.packet.profile
-        {
-            profile.stamps.clear();
-        }
-        if let Some(profile) = report {
-            let plan = profile.as_ref().map(|p| &p.plan);
-            if settings.peers.is_some() && settings.peer_plans.get(&peer) != plan {
-                if let Some(plan) = plan {
-                    settings.peer_plans.insert(peer, plan.clone());
-                } else {
-                    settings.peer_plans.remove(&peer);
-                }
-                config.save(settings)?;
+            if let Some(plan) = plan {
+                settings.peer_plans.insert(peer, plan);
+            } else {
+                settings.peer_plans.remove(&peer);
             }
-            let hub = contact && roster.hub() != Some(peer);
-            round.changed |= config.peer_status.record(roster, peer, profile, hub, initial, &mut round.packet);
+            self.save(settings.clone())?;
         }
+        let round = self.round(&settings, machines, roster, partner, None);
         Ok((round.packet, round.changed))
     }
 }

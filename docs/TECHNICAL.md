@@ -176,7 +176,7 @@ Known gaps:
 - Updates can report a failed restart or remove the previous version early. Check the running version after updating.
 - Turning login startup on in Settings requires registering the task first with `lithium service install`.
 - ConPTY terminals block on writes and poll output. Windows paths and drive letters such as `C:` do not cross to Linux interfaces.
-- Local [agent configuration](#agent-configuration) libraries, private project file sync, and project secrets are unsupported. A Windows hub can still manage sharing and relay library updates between Linux and macOS peers.
+- Local [agent configuration](#agent-configuration) libraries, private project file sync, and project secrets are unsupported. A Windows hub can still keep the group’s shared library and distribute updates to Linux and macOS members.
 - `lithium uninstall` does not work on Windows. Run `lithium service uninstall`, or `schtasks /Delete /TN lithiumd` if installed from an administrator shell, then delete `~\.lithium\versions`.
 - Signed-in providers and pairing on Windows are untried. The service ignores PowerShell profile `PATH` additions.
 
@@ -345,6 +345,10 @@ lithium preferences reset <key>
 ### Agent configuration
 
 Management starts off. Turn it on in **Settings > Skills & Instructions** to link one shared library of global instructions and personal skills across harnesses and machines.
+
+The hub keeps a private copy of every shared skill, the shared global file and supporting documents. Its local selections control which files it uses. Members send and receive updates through the hub and keep working on local copies while it is offline. Moving the hub transfers the shared library.
+
+When upgrading an existing group, update the hub first. Earlier hubs keep only their local selection. Reconnect machines with shared files so the hub can collect their latest versions before you take them offline.
 
 A library folder defaults to `~/.lithium`, or you can point to an existing folder. It holds one global Markdown file (`GLOBAL-AGENTS.md`, `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md`), optional files in `docs/`, and one folder per skill under `skills/<name>/` containing `SKILL.md` and its supporting files. Lithium limits each shared document or skill package to 16 MiB and 4,096 entries.
 

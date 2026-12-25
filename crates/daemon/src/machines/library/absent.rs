@@ -1,7 +1,6 @@
-//! A machine whose system cannot link, swap and watch files as the library needs keeps none. It answers the group
-//! as a machine with the library turned off does, and still routes between members when it is their hub.
+//! A machine without native library support can still hold the group's shared versions as hub.
 
-use super::{LocalLibrary, Packet, Pending, Reports};
+use super::{LocalLibrary, Packet, Partner, PeerPlan, Pending, Reports};
 use crate::machines::{Machines, noise::PublicKey, roster::Roster};
 use lithium_protocol::configuration::{Configuration as Status, Configure, LibraryReport, PersonalSkills};
 use std::io;
@@ -37,29 +36,11 @@ impl LocalLibrary for NoLocalLibrary {
     fn library_round(
         &self,
         _: &Machines,
-        roster: &Roster,
-        peer: PublicKey,
-        contact: bool,
-        remote: Option<Packet>,
+        _: &Roster,
+        _: Option<(PublicKey, Option<PeerPlan>)>,
+        _: Partner<'_>,
     ) -> io::Result<(Packet, bool)> {
-        let mut packet = Packet::default();
-        if roster
-            .distribution()
-            .is_some_and(|plan| roster.hub() != Some(peer) && !plan.enabled.contains(&peer.member_id()))
-        {
-            self.0.disabled(peer);
-            return Ok((packet, false));
-        }
-        let Some(mut remote) = remote else { return Ok((packet, false)) };
-        if roster.hub() == Some(peer)
-            && let Some(directory) = remote.directory.take()
-        {
-            self.0.take_directory(roster, peer, directory);
-        }
-        let hub = contact && roster.hub() != Some(peer);
-        let initial = remote.inventory.is_none();
-        let changed = self.0.record(roster, peer, remote.profile, hub, initial, &mut packet);
-        Ok((packet, changed))
+        Ok(Default::default())
     }
 
     fn is_library_merge(&self, _: &str) -> bool {
