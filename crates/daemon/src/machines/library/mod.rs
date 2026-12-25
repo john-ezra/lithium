@@ -120,6 +120,10 @@ pub(super) struct Packet {
 }
 
 impl Packet {
+    pub(super) fn report_only(&self) -> bool {
+        self.changes.is_empty() && self.directory.is_none() && self.routes.is_empty()
+    }
+
     pub(super) fn complete(&self, other: &Self) -> bool {
         !self.ready()
             || !other.ready()
@@ -198,6 +202,15 @@ impl Reports {
 }
 
 impl Roster {
+    pub(super) fn receives_library(&self, worker: PublicKey) -> bool {
+        let id = worker.member_id();
+        self.distribution().is_some_and(|plan| plan.enabled.contains(&id) && plan.source.as_ref() != Some(&id))
+    }
+
+    fn shares_library(&self, from: PublicKey, to: PublicKey) -> bool {
+        self.full(from) && (self.full(to) || self.worker(to) && self.receives_library(to))
+    }
+
     pub(super) fn distribution(&self) -> Option<&SkillDistribution> {
         self.authority.as_ref().map(|a| &a.distribution).filter(|d| d.source.is_some())
     }
@@ -308,7 +321,7 @@ impl Machines {
 
     // A roster exchange can change membership. Recheck it before every round
     // and hold it through the local read or install, never across network I/O.
-    fn library_round(&self, peer: PublicKey, remote: Option<Packet>) -> io::Result<(Packet, bool)> {
+    fn library_round(&self, peer: PublicKey, mut remote: Option<Packet>) -> io::Result<(Packet, bool)> {
         let _writing = lock(&self.writing);
         let roster = self.roster().map_err(io::Error::other)?;
         let contact = self.hub_contact(&roster, peer);
@@ -319,7 +332,35 @@ impl Machines {
         {
             return Err(io::Error::other("Machine is unavailable."));
         }
-        self.configuration.library_round(self, &roster, peer, contact, remote)
+        let own =
+            files::read_key(&self.directory)?.ok_or_else(|| io::Error::other("Missing pairing identity."))?.public();
+        if !roster.shares_library(own, peer) && !roster.shares_library(peer, own) {
+            self.configuration.peer_status().disabled(peer);
+            return Ok(Default::default());
+        }
+        if roster.worker(peer)
+            && let Some(report) = &mut remote
+        {
+            // This path also takes replies to transfers the full machine started.
+            if !report.report_only() {
+                return Err(io::Error::other("A Worker cannot publish library changes."));
+            }
+            if let Some(profile) = &mut report.profile {
+                profile.plan.receive_only = true;
+                profile.available.clear();
+            }
+        }
+        let (mut packet, changed) = self.configuration.library_round(self, &roster, peer, contact, remote)?;
+        if roster.worker(peer) {
+            packet.directory = None;
+            packet.routes.retain(|key, _| roster.full(*key));
+        }
+        if roster.worker(own) {
+            packet.changes.clear();
+            packet.directory = None;
+            packet.routes.clear();
+        }
+        Ok((packet, changed))
     }
 
     pub(super) async fn library_packet(

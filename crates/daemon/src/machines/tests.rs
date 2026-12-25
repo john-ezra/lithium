@@ -10,8 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::Path;
 
-struct Daemon {
-    machines: Arc<Machines>,
+pub(super) struct Daemon {
+    pub(super) machines: Arc<Machines>,
     listening: Option<tokio::task::JoinHandle<()>>,
     store: Store,
     directory: TestDirectory,
@@ -23,6 +23,15 @@ impl Daemon {
         let store = Store::open(&directory.0).unwrap();
         let machines = Arc::new(Machines::new(&store, ListSender::new(8), crate::linear::ENDPOINT));
         Self { machines, listening: None, store, directory }
+    }
+
+    pub(super) fn demote(&self, member: PublicKey) {
+        self.machines
+            .rewrite(|r| {
+                r.is_kind(member, MachineKind::Worker);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[cfg(unix)]
@@ -127,7 +136,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     }
 }
 
-async fn paired() -> (Daemon, Daemon, SocketAddr) {
+pub(super) async fn paired() -> (Daemon, Daemon, SocketAddr) {
     paired_to(Daemon::new()).await
 }
 
@@ -505,4 +514,38 @@ fn a_lan_place_takes_a_port_and_answers_only_nearby_machines() {
     let near = ["192.168.1.2", "10.0.0.5", "127.0.0.1", "100.101.2.3", "169.254.0.9", "8.8.8.8", "100.128.0.1"]
         .map(|ip| nearby(ip.parse().unwrap()));
     assert_eq!(near, [true, true, true, true, true, false, false]);
+}
+
+#[tokio::test]
+async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_role() {
+    use super::exchange::{Answer, Request, ask_direct};
+    use lithium_protocol::machines::{Channel, ReleaseAction};
+
+    let (hub, member, address) = paired().await;
+    let peer = member.machines.key().unwrap();
+    let hub_key = hub.machines.key().unwrap().public();
+    let earlier = member.machines.roster().unwrap().told_to(&hub_key);
+    hub.demote(peer.public());
+
+    // Send the old full member's requests directly over its authenticated connection.
+    let ask = async |request: Request| ask_direct(&peer, &hub_key, vec![address], &request).await;
+    assert!(matches!(ask(Request::Roster(Box::new(earlier))).await, Ok(Answer::Roster(_))));
+    for request in [
+        Request::Release { action: ReleaseAction::Choose(Channel::Dev) },
+        Request::PersonalSkills,
+        Request::Configure { action: lithium_protocol::configuration::Configure::Inspect },
+        Request::Environment {
+            project: lithium_protocol::ProjectId(1),
+            action: Box::new(lithium_protocol::environment::EnvironmentAction::Inspect),
+        },
+        Request::Library { packet: Box::default() },
+        Request::Linear(Default::default()),
+        Request::Hub {
+            operation: Box::new(hub::Operation::Locate { group: hub.machines.roster().unwrap().group_id().unwrap() }),
+        },
+    ] {
+        assert!(ask(request).await.is_err());
+    }
+    let status = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
+    assert!(matches!(hub.ask(status).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
 }

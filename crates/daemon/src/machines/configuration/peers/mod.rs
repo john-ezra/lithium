@@ -234,6 +234,13 @@ impl Configuration {
                 }
             }
         }
+        // A recipient's report can acknowledge local versions. It cannot reserve names on this volume.
+        if remote.profile.as_ref().is_some_and(|p| p.plan.receive_only)
+            && offered.is_empty()
+            && let Some(inventory) = &mut remote.inventory
+        {
+            inventory.retain(|unit, _| units.contains(unit));
+        }
         // Include the whole announced inventory even if the versions span several batches.
         let advertised = remote.inventory.iter().flat_map(|m| m.keys()).filter(|name| settings.permits(name));
         let names = units.iter().chain(advertised).flat_map(|u| Path::new(settings.local_name(u)).ancestors());
@@ -400,7 +407,7 @@ impl Machines {
         }
         if let Some(profile) = report {
             let plan = profile.as_ref().map(|p| &p.plan);
-            if settings.peers.is_some() && settings.peer_plans.get(&peer) != plan {
+            if roster.full(peer) && settings.peers.is_some() && settings.peer_plans.get(&peer) != plan {
                 if let Some(plan) = plan {
                     settings.peer_plans.insert(peer, plan.clone());
                 } else {

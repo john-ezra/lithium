@@ -1,4 +1,4 @@
-//! The key leaves the daemon only for Linear and other members over encrypted group connections. It never reaches a client,
+//! The key leaves the daemon only for Linear and full members over encrypted group connections. It never reaches a client,
 //! the log, a thread's file, or what an agent is told. Its file, `linear.json` in the state directory, is readable only
 //! by the user, and is written whole beside itself and renamed into place. Linear is reached only when a client or an
 //! agent asks something of it, never by the daemon itself.
@@ -22,6 +22,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,6 +41,7 @@ pub(crate) struct Linear {
     file: PathBuf,
     endpoint: String,
     agent: ureq::Agent,
+    allowed: AtomicBool,
     /// Held while the file is read to be changed and written, so that no change is lost to another made meanwhile.
     writing: Mutex<()>,
 }
@@ -186,7 +188,24 @@ impl Linear {
             .max_redirects(0)
             .timeout_global(Some(ANSWERED_WITHIN))
             .build();
-        Self { file, endpoint, agent: ureq::Agent::new_with_config(config), writing: Mutex::new(()) }
+        Self {
+            file,
+            endpoint,
+            agent: ureq::Agent::new_with_config(config),
+            allowed: AtomicBool::new(true),
+            writing: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn set_allowed(&self, allowed: bool) -> bool {
+        self.allowed.swap(allowed, Ordering::AcqRel) != allowed
+    }
+
+    fn require_access(&self) -> Result<(), String> {
+        self.allowed
+            .load(Ordering::Acquire)
+            .then_some(())
+            .ok_or_else(|| "Use Linear on a full machine. The parent supplies issue context to Workers.".to_owned())
     }
 
     fn read(&self) -> Result<LinearFile, String> {
@@ -268,6 +287,7 @@ impl Linear {
     }
 
     pub(crate) fn connected(&self, projects: &[ProjectRepository]) -> Result<LinearConnection, Refusal> {
+        self.require_access().map_err(|detail| Refusal { reason: Reason::Unauthenticated, detail })?;
         let kept = self.read().map_err(Refusal::failed)?;
         if kept.shared.stamp == CONFLICT {
             return Err(Refusal::failed(
@@ -314,6 +334,7 @@ impl Linear {
     }
 
     pub(crate) fn connect(&self, key: &str, projects: &[ProjectRepository]) -> Result<LinearStatus, String> {
+        self.require_access()?;
         let key = key.trim();
         if key.is_empty() || key.chars().count() > LONGEST_KEY {
             return Err("A personal API key is needed.".to_owned());
@@ -330,6 +351,7 @@ impl Linear {
             None
         };
         let _writing = self.writing.lock().expect("the file's writer is consistent");
+        self.require_access()?;
         let mut kept = self.read()?;
         if kept.shared.generation() == previous.generation() && legacy_workspace.is_some() {
             kept.shared.workspace = legacy_workspace;
@@ -353,6 +375,7 @@ impl Linear {
     }
 
     pub(crate) fn disconnect(&self) -> Result<LinearStatus, String> {
+        self.require_access()?;
         let _writing = self.writing.lock().expect("the file's writer is consistent");
         let mut kept = self.read()?;
         kept.replace(Shared { stamp: next(kept.shared.stamp), ..Shared::default() });
@@ -361,6 +384,7 @@ impl Linear {
     }
 
     pub(crate) fn bind(&self, entry: &ProjectRepository, teams: Vec<String>) -> Result<(), String> {
+        self.require_access()?;
         let project = entry.project;
         let _writing = self.writing.lock().expect("the file's writer is consistent");
         let mut kept = self.read()?;

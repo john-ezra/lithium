@@ -2,6 +2,7 @@
 //! of work links.
 
 use super::catalogue;
+use super::hub::{Change, Operation};
 use super::library::{Packet, Selection};
 use super::link::{Fault, LINKED_WITHIN, StandingLink, dial};
 use super::noise::{self, PrivateKey, PublicKey, read_frame};
@@ -72,6 +73,35 @@ pub(super) enum Request {
     SetKind {
         kind: MachineKind,
     },
+}
+
+impl Request {
+    fn permitted(&self, roster: &Roster, own: PublicKey, caller: PublicKey) -> bool {
+        if !roster.enabled(caller) {
+            // A removed machine may still need its own removal notice.
+            return matches!(self, Self::Roster(_)) && roster.of(&caller).is_some_and(|m| m.entry.removed);
+        }
+        if roster.full(caller) {
+            return true;
+        }
+        if !roster.worker(caller) {
+            return false;
+        }
+        let hub = roster.hub() == Some(own);
+        match self {
+            Self::Roster(_) | Self::Observe { .. } | Self::Catalogue { .. } => hub,
+            Self::Hub { operation } => {
+                hub && matches!(
+                    &**operation,
+                    Operation::Change { change: Change::Remove { key }, .. } if *key == caller
+                )
+            }
+            Self::Library { packet } => roster.full(own) && roster.receives_library(caller) && packet.report_only(),
+            // The source checks the caller, checkout, file and revision again before handing over any bytes.
+            Self::PrivateFile { .. } => roster.full(own),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -260,6 +290,18 @@ impl Machines {
         self.exchange_with_hub(true);
     }
 
+    pub(super) fn apply_data_permissions(&self, roster: &Roster, own: PublicKey) {
+        let full = roster.hub().is_none() || roster.full(own);
+        if self.linear.set_allowed(full) {
+            self.list.send(crate::thread::ListChange::LinearChanged);
+        }
+        if roster.worker(own) {
+            for key in roster.member_keys() {
+                self.catalogue.forget(&self.directory, key);
+            }
+        }
+    }
+
     // Membership must still hold when taking or copying the key, even for an exchange
     // started before a removal. No network operation holds the roster lock.
     fn linear_for(
@@ -268,7 +310,9 @@ impl Machines {
         incoming: Option<linear::Shared>,
     ) -> Result<Option<linear::Shared>, String> {
         let _writing = lock(&self.writing);
-        if !self.hub_contact(&self.roster()?, *member) {
+        let roster = self.roster()?;
+        let own = super::files::read_key(&self.directory).map_err(super::said)?.ok_or(NOT_A_MEMBER)?.public();
+        if !roster.full(*member) || !roster.full(own) || !self.hub_contact(&roster, *member) {
             return Ok(None);
         }
         if let Some(shared) = incoming
@@ -409,7 +453,10 @@ impl Machines {
         let presence = standing.snapshot().unwrap_or_default();
         *sent = Some(presence.clone());
         let catalogue = *published.borrow();
-        let (confirm, current) = self.catalogue.confirmed(link, ready.then_some(own));
+        let (confirm, mut current) = self.catalogue.confirmed(link, ready.then_some(own));
+        if !self.roster()?.full(caller) {
+            current.retain(|owner, _| *owner == caller);
+        }
         Ok(Answer::Changed { revision: self.exchanges.present(), catalogue, presence, current, confirm })
     }
 
@@ -606,6 +653,7 @@ impl Machines {
 
     pub(super) async fn serve_group(self: &Arc<Self>, grouped: GroupConnection) {
         let GroupConnection { mut stream, mut transport, caller } = grouped;
+        let Ok(own) = self.key() else { return };
         let subscription = StandingLink::new(self.clone(), caller);
         let mut reported = None;
         let mut within = ANSWERED_WITHIN;
@@ -615,25 +663,11 @@ impl Machines {
                 Ok(Ok(None)) => None,
                 Ok(Err(_)) | Err(_) => return,
             };
-            if matches!(
-                request,
-                Some(
-                    Request::Release { .. }
-                        | Request::Startup { .. }
-                        | Request::SetKind { .. }
-                        | Request::Environment { .. }
-                        | Request::EnvironmentStatus { .. }
-                        | Request::PrivateFile { .. }
-                        | Request::Configure { .. }
-                        | Request::PersonalSkills
-                )
-            ) {
-                let allowed = self.roster().is_ok_and(|roster| {
-                    roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
-                });
-                if !allowed {
-                    return;
-                }
+            if !self.roster().is_ok_and(|roster| match &request {
+                Some(request) => request.permitted(&roster, own.public(), caller),
+                None => roster.enabled(caller) && roster.full(caller),
+            }) {
+                return;
             }
             let answered = match request {
                 Some(Request::Hub { operation }) => Ok(Answer::Hub { result: self.hub_operation(caller, *operation) }),
@@ -702,7 +736,9 @@ impl Machines {
     fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
         let roster = self.take(caller, members)?;
         let mut answer = roster.told_to(&caller);
-        if roster.of(&caller).and_then(|m| m.here.as_ref()).is_some_and(|l| !l.off) {
+        if roster.worker(caller) {
+            answer.library = roster.receives_library(caller);
+        } else if roster.enabled(caller) && roster.full(caller) {
             answer.library = self.configuration.participating()
                 || self.configuration.peer_status().participating(caller)
                 || roster.members().any(|(entry, _)| entry.key != caller);

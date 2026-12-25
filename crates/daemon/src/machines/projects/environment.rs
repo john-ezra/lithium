@@ -67,7 +67,7 @@ impl Sharing {
 
 #[derive(Serialize, Deserialize)]
 pub(in crate::machines) enum Change {
-    Select { project: ProjectId, repository: Option<String>, expected: SharedFiles, plan: SharedFiles },
+    Select { source: CheckoutId, repository: Option<String>, expected: SharedFiles, plan: SharedFiles },
     Publish { project: ProjectId, file: String, expected: Option<[u8; 16]>, token: [u8; 16] },
 }
 
@@ -79,12 +79,26 @@ fn validate(files: &BTreeSet<String>) -> Result<(), String> {
 }
 
 impl Definitions {
+    pub(in crate::machines) fn for_worker(&mut self, worker: PublicKey) {
+        // A matching repository is self-reported. Only a full machine can add the checkout to the sharing plan.
+        let worker = worker.member_id();
+        self.0.retain_mut(|definition| {
+            let selected = &definition.environment.plan.participants;
+            if !selected.iter().any(|at| at.member == worker) {
+                return false;
+            }
+            definition.folders.retain(|at| selected.contains(&at.id()));
+            definition.preferred = None;
+            true
+        });
+    }
+
     pub(in crate::machines) fn change_environment(&mut self, caller: PublicKey, change: Change) -> Result<(), String> {
-        let project = match &change {
-            Change::Select { project, .. } | Change::Publish { project, .. } => *project,
+        let source = match &change {
+            Change::Select { source, .. } => source.clone(),
+            Change::Publish { project, .. } => Checkout { owner: caller, project: *project }.id(),
         };
-        let at = Checkout { owner: caller, project };
-        let definition = self.0.iter_mut().find(|d| d.folders.contains(&at)).ok_or(CHANGED)?;
+        let definition = self.0.iter_mut().find(|d| d.folders.iter().any(|at| at.id() == source)).ok_or(CHANGED)?;
         let sharing = &mut definition.environment;
         match change {
             Change::Select { repository, expected, plan, .. } => {
@@ -105,7 +119,7 @@ impl Definitions {
                 sharing.plan = plan;
             }
             Change::Publish { file, expected, token, .. } => {
-                let writer = at.id();
+                let writer = source;
                 if !sharing.plan.participants.contains(&writer)
                     || !sharing.plan.files.contains(&file)
                     || sharing.versions.get(&file).map(|held| held.token) != expected
@@ -247,7 +261,7 @@ impl Machines {
                 return Err("Choose an enabled machine that can host work.".into());
             }
             let change = Change::Select {
-                project,
+                source: here,
                 repository: view.repository.clone(),
                 expected: expected.shared,
                 plan: choices.shared,

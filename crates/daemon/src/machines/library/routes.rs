@@ -66,7 +66,7 @@ impl Reports {
         if let Some(sender) = profile.as_ref().filter(|p| hub && p.ready) {
             for (key, report) in &*reports {
                 let Some(other) = report.profile.as_ref().filter(|p| p.ready) else { continue };
-                if *key == peer || !roster.enabled(*key) {
+                if *key == peer || !roster.enabled(*key) || !roster.full(*key) {
                     continue;
                 }
                 let units = sender.uncovered(other, packet.profile.as_ref());

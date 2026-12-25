@@ -58,6 +58,9 @@ impl Links {
                 continue;
             }
             view.direct.insert(*peer);
+            if !roster.full(*peer) {
+                continue;
+            }
             let Some(latest) = latest else { continue };
             view.reports.insert(
                 *peer,

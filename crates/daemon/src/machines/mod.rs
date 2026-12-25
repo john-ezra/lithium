@@ -520,10 +520,14 @@ impl Machines {
             let mut roster = before.clone();
             let value = change(&mut roster)?;
             self.say_own(&mut roster)?;
+            let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
+            if let Some(own) = own {
+                roster.restrict_data(own);
+            }
             if let Some(hub) = roster.hub()
                 && before.hub() == Some(hub)
                 && !roster.holds_exactly(&before.shared())
-                && files::read_key(&self.directory).map_err(said)?.is_some_and(|key| key.public() == hub)
+                && own == Some(hub)
             {
                 let authority = roster.authority.as_mut().expect("the hub has an authority");
                 authority.revision = authority.revision.checked_add(1).ok_or("Group revision exhausted.")?;
@@ -541,6 +545,9 @@ impl Machines {
                 if before.authority.as_ref().map(|a| &a.projects) != roster.authority.as_ref().map(|a| &a.projects) {
                     self.apply_projects(&roster);
                 }
+            }
+            if let Some(own) = own {
+                self.apply_data_permissions(&roster, own);
             }
             // This also runs at startup. A stream never reopens the roster for a thread update.
             *lock(&self.child_owners) = roster.child_owners();
