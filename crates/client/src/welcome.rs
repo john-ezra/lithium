@@ -405,6 +405,7 @@ mod tests {
             provider: "codex".into(),
             name: "Codex".into(),
             enabled: false,
+            isolated: false,
             missing_programs: Vec::new(),
             arguments: None,
             limits: Limits::NoSource,

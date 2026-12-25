@@ -147,6 +147,7 @@ mod tests {
             provider: "codex".into(),
             name: "Codex".into(),
             enabled: true,
+            isolated: false,
             missing_programs: vec![],
             arguments: None,
             limits: Limits::NotYetKnown,

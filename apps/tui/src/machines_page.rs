@@ -543,6 +543,7 @@ mod tests {
             id: "codex".into(),
             provider: "codex".into(),
             enabled: false,
+            isolated: false,
             missing_programs: vec![],
             name: "Codex".into(),
             arguments: None,
