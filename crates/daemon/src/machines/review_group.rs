@@ -12,6 +12,9 @@ pub(super) async fn review(daemon: &mut LocalDaemon) -> Result<String, String> {
             if review_members.is_empty() {
                 return Err(trust.notices().join("\n"));
             }
+            if trust.conflict {
+                println!("Signed permissions conflict. Check every member before granting access again.");
+            }
             (group, review_members)
         }
         MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason } => return Err(reason),

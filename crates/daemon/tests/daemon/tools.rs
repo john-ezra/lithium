@@ -2572,9 +2572,9 @@ async fn a_full_members_agent_uses_the_team_of_the_matching_repository_even_when
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_demoted_member_stops_using_its_copy_of_the_linear_key() {
-    let (home, away) = (SocketPath::new(), SocketPath::new());
+    let (home, away, desk) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
     let (url, _) = linear_stand_in().await;
-    for path in [&home, &away] {
+    for path in [&home, &away, &desk] {
         crate::client::start_daemon_listening(
             path,
             Agents::new().reaching_linear_at(url.clone()),
@@ -2596,13 +2596,28 @@ async fn a_demoted_member_stops_using_its_copy_of_the_linear_key() {
         .await;
     };
     connected(true).await;
-    wait_for_address(&home, "away").await;
+    let (code, address) = code_from(&home, "desk").await;
+    let join = MachinesRequest::Pair { kind: None, name: "home".to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&desk.0, &join).await, MachinesAnswer::Done);
+    let mut controller = Client::join(&desk.0).await;
+    until("the full member received the shared key", async || {
+        let (answer, _) = linear_ask(&mut controller, LinearAsk::Status).await;
+        matches!(answer, LinearAnswer::Status { status } if status.connected).then_some(())
+    })
+    .await;
+    wait_for_address(&desk, "away").await;
     let demote = MachinesRequest::SetKind { machine: Some("away".into()), kind: MachineKind::Worker };
     assert!(matches!(
-        Client::ask_machines(&home.0, &demote).await,
+        Client::ask_machines(&desk.0, &demote).await,
         MachinesAnswer::Kind { kind: MachineKind::Worker, .. }
     ));
     connected(false).await;
+    for path in [&home, &desk] {
+        let MachinesAnswer::Machines { trust, .. } = Client::ask_machines(&path.0, &MachinesRequest::List).await else {
+            panic!()
+        };
+        assert!(trust.replace_linear_key);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -557,16 +557,16 @@ impl Machines {
             let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
             if let Some(own) = own
                 && roster.hub() == Some(own)
-                && (before.group_id() != roster.group_id() || !roster.permissions.empty())
+                // A conflict must survive background writes and restarts until an explicit review.
+                && (before.group_id() != roster.group_id() || roster.reviewed())
                 && roster.moving.is_none()
             {
                 self.publish_permissions(&mut roster, own)?;
             }
             let permissions_changed = before.permissions != roster.permissions;
             let demoted = before.member_keys().into_iter().any(|key| before.full(key) && !roster.full(key));
-            if roster.hub() == own
-                && roster.reviewed()
-                && (demoted || (before.group_id().is_some() && before.permissions.empty()))
+            if own.is_some_and(|key| roster.full(key))
+                && (demoted || (before.group_id().is_some() && !before.reviewed()))
             {
                 roster.replace_key = self.linear.key_generation();
             }

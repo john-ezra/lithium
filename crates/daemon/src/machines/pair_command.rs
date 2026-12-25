@@ -17,7 +17,8 @@ Usage: lithiumd pair <action>
   --reachable-by code|tailscale  Require a link or also accept pairing requests
   --lan on|off                   Listen on a trusted local network
   --hub                          Show the current hub
-  --review-group                 Review an existing group after upgrading
+  --review-group                 Approve roles after an upgrade or a permissions conflict
+  --move-hub <name>              Transfer this hub to another full member
   --forget <name>                Remove a machine from the group
 
 New members default to worker. Only grant controller or both to machines
@@ -60,6 +61,7 @@ async fn run(args: &[&str]) -> Result<String, String> {
     let request = match args {
         ["--hub"] => MachinesRequest::Hub { action: HubAction::Status },
         ["--review-group"] => return super::review_group::review(&mut daemon).await,
+        ["--move-hub", name] => MachinesRequest::Hub { action: HubAction::Move { name: (*name).into() } },
         ["--requests"] => MachinesRequest::List,
         ["--forget", name] => MachinesRequest::Forget { name: (*name).into() },
         ["--approve", id] => {

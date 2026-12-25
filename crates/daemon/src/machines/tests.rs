@@ -592,12 +592,42 @@ async fn a_returning_member_can_learn_a_demotion_from_another_peer_while_the_hub
     let change = MachinesRequest::SetKind { machine: Some("Build".into()), kind: MachineKind::Worker };
     assert!(matches!(hub.ask(change).await, MachinesAnswer::Kind { .. }));
     relay.machines.clone().exchange(chief, vec![address]).await;
+    assert!(relay.machines.list().unwrap().trust.pending.iter().any(|name| name == "Build"));
+    worker.machines.clone().exchange(chief, vec![address]).await;
+    assert!(worker.machines.list().unwrap().trust.pending.is_empty());
+    relay.machines.clone().exchange(chief, vec![address]).await;
+    assert!(!relay.machines.list().unwrap().trust.pending.iter().any(|name| name == "Build"));
     drop(hub);
     returning.machines.clone().exchange(relay.machines.key().unwrap().public(), vec![relay_at]).await;
     let restarted = Machines::new(&returning.store, ListSender::new(8), crate::linear::ENDPOINT);
     assert!(restarted.roster().unwrap().worker(build));
     restarted.take(build, stale.shared()).unwrap();
     assert!(restarted.roster().unwrap().worker(build));
+}
+
+#[tokio::test]
+async fn a_verified_hub_move_supersedes_a_later_edit_on_a_restored_former_hub() {
+    let (hub, successor, _) = paired().await;
+    let chief = hub.machines.key().unwrap().public();
+    let next = successor.machines.key().unwrap().public();
+    let mut moved = hub.machines.roster().unwrap();
+    let mut restored = moved.clone();
+    let group = moved.group_id().unwrap();
+    hub.machines
+        .retire(moved.authority_mut(chief).unwrap(), next, successor.machines.verifier(&group).unwrap())
+        .unwrap();
+    moved.is_kind(chief, MachineKind::Worker);
+    successor.machines.publish_permissions(&mut moved, next).unwrap();
+    for kind in [MachineKind::Controller, MachineKind::Both] {
+        restored.is_kind(next, kind);
+        hub.machines.publish_permissions(&mut restored, chief).unwrap();
+    }
+    let old = restored.permissions.current.clone().unwrap();
+    restored.apply_record(chief, moved.permissions.current.unwrap()).unwrap();
+    assert_eq!(restored.hub(), Some(next));
+    assert!(restored.worker(chief));
+    restored.apply_record(chief, old).unwrap();
+    assert!(restored.worker(chief));
 }
 
 #[tokio::test]
@@ -622,9 +652,15 @@ async fn only_an_authentic_disagreement_suspends_work_until_the_hub_resolves_it(
     let conflicted = restarted.roster().unwrap();
     assert!(!conflicted.full(own) && !conflicted.reviewed());
     restarted.clone().exchange(chief, vec![address]).await;
-    let resolved = restarted.roster().unwrap();
-    assert!(resolved.full(own));
-    assert_eq!(resolved.permissions.kind(own), Some(MachineKind::Controller));
+    assert!(!restarted.roster().unwrap().reviewed());
+    assert!(hub.machines.list().unwrap().can_review_group());
+    let recovered = Machines::new(&hub.store, ListSender::new(8), crate::linear::ENDPOINT);
+    let pending = recovered.roster().unwrap();
+    assert!(!pending.reviewed() && !pending.full(own));
+    let roles = [(chief.member_id(), MachineKind::Both), (own.member_id(), MachineKind::Worker)];
+    recovered.review_group(pending.group_id().unwrap(), roles.into()).unwrap();
+    restarted.clone().exchange(chief, vec![address]).await;
+    assert!(restarted.roster().unwrap().worker(own));
 }
 
 #[tokio::test]

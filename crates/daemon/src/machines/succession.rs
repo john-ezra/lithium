@@ -36,6 +36,10 @@ impl Authority {
 }
 
 impl Succession {
+    pub(super) fn generation(&self) -> usize {
+        self.moves.len()
+    }
+
     pub(super) fn follows(&self, earlier: &Authority, hub: PublicKey) -> bool {
         let history = &self.moves;
         let known = &earlier.succession.moves;

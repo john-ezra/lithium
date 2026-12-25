@@ -190,7 +190,7 @@ pub enum ConnectionHello {
 /// The local daemon's view of the group's permissions. Names are the aliases on this machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupTrust {
-    /// A group formed before the hub took responsibility for permissions.
+    /// The group requiring explicit review after an upgrade or conflicting signed decisions.
     pub review: Option<[u8; 16]>,
     pub pending: Vec<String>,
     pub incompatible: Vec<String>,
@@ -203,9 +203,11 @@ impl GroupTrust {
     pub fn notices(&self) -> Vec<String> {
         let mut notices = Vec::new();
         if self.conflict {
-            notices.push("Group permissions disagree. Reconnect to the hub to resume work between machines.".into());
-        }
-        if self.review.is_some() {
+            notices.push(
+                "Group permissions conflict. Work between machines is paused. Review every role on the hub to resume."
+                    .into(),
+            );
+        } else if self.review.is_some() {
             notices
                 .push("Previous roles are unverified. Review permissions on the hub before using this group.".into());
         }
@@ -228,7 +230,7 @@ impl GroupTrust {
 
 impl crate::MachinesListed {
     pub fn can_review_group(&self) -> bool {
-        self.is_hub && self.trust.review.is_some() && self.trust.incompatible.is_empty() && !self.trust.conflict
+        self.is_hub && self.trust.review.is_some() && (self.trust.conflict || self.trust.incompatible.is_empty())
     }
 }
 

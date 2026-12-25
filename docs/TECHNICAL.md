@@ -604,12 +604,14 @@ One full machine is the hub. It approves membership and roles, and publishes sha
 
 1. Let delegated tasks finish and collect their results. An older parent can lose contact when its child upgrades. Finish any hub transfer. If the current hub is a Worker you want to keep as a Worker, transfer the hub to a trusted listening machine before upgrading.
 2. From the existing app, use **Settings > Updates > Update all** while the machines still run compatible versions. It updates reachable members before the local machine. If you already upgraded, update any remaining older machines locally or over SSH. An upgraded daemon cannot manage an earlier one.
-3. Let each daemon reconnect to the existing hub. Remove any retired machine on the hub with `lithiumd pair --forget <name>`. Open **Settings > Machines** or run `lithiumd pair --review-group` on the hub. Check every identity and choose every role, including Controller or Both for the hub. Review cannot keep a Worker as hub.
+3. Let each daemon reconnect to the existing hub. If a machine cannot upgrade now, remove it on the hub with `lithiumd pair --forget <name>` and pair it again after it updates. Open **Settings > Machines** or run `lithiumd pair --review-group` on the hub. Check every identity and choose every role, including Controller or Both for the hub. Review cannot keep a Worker as hub.
 4. Revoke any Linear key shared by earlier versions and connect a new key on a full member.
 
-**While the hub is offline.** Only the hub can change membership or roles. Each machine keeps the last signed list it verified. Members exchange lists on connection and pass on changes. The newest valid revision wins regardless of which member supplied it. Access has no time limit. If two valid lists disagree at the same revision, work between machines pauses until the hub resolves it. No machine takes over automatically.
+**While the hub is offline.** Only the hub can change membership or roles. Each machine keeps the last signed list it verified. Members exchange lists on connection and pass on changes. A verified move to a new hub takes precedence over any revision from a former hub. For the same hub, the newest valid revision wins regardless of which member supplied it. Access has no time limit. No machine takes over automatically.
 
-**After a demotion.** Machines close unauthorized work links as soon as they learn the decision. Check **Settings > Machines** or `lithiumd pair --hub` on the hub for members that have yet to confirm it. An isolated set of machines can keep using earlier permissions until one of them receives the change. A demotion cannot erase copies of data a full member already received. Revoke its old Linear key in Linear and connect a new key in Lithium.
+**After restoring a backup.** Reconnect to the group before editing roles. A newer signed decision from a peer can replace edits made in isolation. If two valid lists from the same hub disagree at the same revision, work and administration between machines pause. On the hub, review each role in **Settings > Machines** or run `lithiumd pair --review-group`. Only explicit approval ends the conflict.
+
+**After a demotion.** Machines close unauthorized work links as soon as they learn the decision. **Settings > Machines** on full members shows the hub’s last report of members that have yet to confirm it. Run `lithiumd pair --hub` on the hub for the current list. An isolated set of machines can keep using earlier permissions until one of them receives the change. A demotion cannot erase copies of data a full member already received. Revoke its old Linear key in Linear and connect a new key in Lithium.
 
 ### What a machine is for
 
@@ -640,7 +642,7 @@ If pairing fails, check four things: `lithiumd` is running on both machines, fir
 
 ### Moving or replacing the hub
 
-- **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Machines** or run `lithium pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
+- **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Machines** or run `lithiumd pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
 - **Permanent loss.** On one surviving full member that accepts connections, run `lithium pair --recover-hub --confirm` to create a replacement group from its last confirmed state. For each other machine, including a returning former hub, run `lithium pair --allow <name>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine.
 
 ## Working on Lithium

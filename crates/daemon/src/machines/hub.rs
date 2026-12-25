@@ -342,8 +342,8 @@ impl Machines {
                 return Err(NOT_A_MEMBER.into());
             }
             let leaving = matches!(change, Change::Remove{key} if key == caller && roster.worker(caller));
-            let legacy_removal = caller == own && roster.permissions.empty() && matches!(change, Change::Remove { .. });
-            if !roster.full(caller) && !leaving && !legacy_removal {
+            let review_removal = caller == own && !roster.reviewed() && matches!(change, Change::Remove { .. });
+            if !roster.full(caller) && !leaving && !review_removal {
                 return Err(super::permissions::DENIED.into());
             }
             if let Change::Distribute(change) = &change {

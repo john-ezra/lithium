@@ -179,6 +179,8 @@ pub(super) struct Roster {
 pub(super) struct Shared {
     #[serde(default, skip_serializing_if = "Permissions::empty")]
     pub permissions: Permissions,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    awaiting: BTreeSet<PublicKey>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<super::preferences::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,6 +408,7 @@ impl Roster {
         self.favorites.merge(&incoming.favorites);
         self.authority = Some(authority);
         self.permissions = incoming.permissions;
+        self.awaiting = incoming.awaiting;
         self.members.retain(|kept| incoming.members.iter().any(|entry| entry.key == kept.entry.key));
         for mut entry in incoming.members {
             let key = entry.key;
@@ -481,6 +484,7 @@ impl Roster {
         let members = self.members.iter().map(|kept| kept.entry.clone()).collect();
         Shared {
             permissions: self.permissions.clone(),
+            awaiting: self.awaiting.clone(),
             authority: self.authority.clone(),
             members,
             favorites: self.favorites.clone(),
@@ -494,6 +498,7 @@ impl Roster {
             let mut shared = self.shared();
             if !self.full(*key) {
                 shared.favorites = Favorites::default();
+                shared.awaiting.clear();
                 if let Some(authority) = &mut shared.authority {
                     authority.for_worker(*key);
                 }
@@ -516,6 +521,7 @@ impl Roster {
     /// The same members can have learned about one another by different routes.
     pub fn holds_exactly(&self, shared: &Shared) -> bool {
         self.permissions == shared.permissions
+            && self.awaiting == shared.awaiting
             && self.authority == shared.authority
             && self.favorites == shared.favorites
             && self.members.len() == shared.members.len()

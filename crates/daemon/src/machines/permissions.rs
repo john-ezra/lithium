@@ -40,6 +40,11 @@ impl Decision {
         [PURPOSE, &encode(self)].concat()
     }
 
+    // A restored former hub may have advanced its own counter after handing over.
+    fn version(&self) -> (usize, u64) {
+        (self.succession.generation(), self.revision)
+    }
+
     fn matches(&self, authority: &Authority) -> bool {
         self.group == authority.group && self.hub == authority.hub && self.succession == authority.succession
     }
@@ -118,13 +123,13 @@ impl Roster {
     // A relayed decision never supplies another member's addresses, preferences or project data.
     pub(super) fn apply_record(&mut self, own: PublicKey, record: Signed) -> Result<(), String> {
         let next = &record.decision;
-        let current = self.permissions.revision();
-        if next.revision < current || self.permissions.current.as_ref() == Some(&record) {
+        let current = self.permissions.current.as_ref().map(|r| r.decision.version());
+        if Some(next.version()) < current || self.permissions.current.as_ref() == Some(&record) {
             return Ok(());
         }
         let authority = self.authority.as_ref().ok_or(INVALID)?;
         record.verify(authority)?;
-        if next.revision == current {
+        if Some(next.version()) == current {
             self.permissions.conflict = Some(record);
             return Ok(());
         }
@@ -136,6 +141,8 @@ impl Roster {
         if !next.matches(authority) {
             authority.hub = next.hub;
             authority.succession = next.succession.clone();
+            // Settings revisions from the previous hub cannot order the successor's snapshots.
+            authority.revision = 0;
         }
         for key in self.member_keys() {
             if !next.members.contains_key(&key) {
@@ -190,34 +197,36 @@ impl Machines {
         Ok(())
     }
 
-    fn synchronize(&self, peer: PublicKey, offered: Permissions) -> Result<Roster, String> {
+    fn synchronize(&self, peer: PublicKey, offered: &Permissions) -> Result<Roster, String> {
         let own = self.key()?.public();
         let current = self.roster()?;
         if !current.enabled(peer) {
             return Err(NOT_A_MEMBER.into());
         }
-        if current.permissions == offered {
+        if &current.permissions == offered {
             return Ok(current);
         }
         let saved = self.rewrite(|roster| {
             if !roster.enabled(peer) {
                 return Err(NOT_A_MEMBER.into());
             }
-            if let Some(record) = offered.current {
-                roster.apply_record(own, record)?;
+            if let Some(record) = &offered.current {
+                roster.apply_record(own, record.clone())?;
             }
-            if let Some(conflict) = offered.conflict {
-                roster.apply_record(own, conflict)?;
+            if let Some(conflict) = &offered.conflict {
+                roster.apply_record(own, conflict.clone())?;
             }
             Ok(())
         })?;
         Ok(saved.roster)
     }
 
-    fn acknowledge(&self, peer: PublicKey, revision: u64) -> Result<(), String> {
-        if self.roster()?.awaiting.contains(&peer) {
+    fn acknowledge(&self, peer: PublicKey, confirmed: &Permissions) -> Result<(), String> {
+        // Other full machines display the hub's last confirmation list. Only the hub edits it.
+        let current = self.roster()?;
+        if current.awaiting.contains(&peer) && current.hub() == Some(self.key()?.public()) {
             self.rewrite(|r| {
-                if r.permissions.revision() == revision && r.reviewed() {
+                if &r.permissions == confirmed && r.reviewed() {
                     r.awaiting.remove(&peer);
                 }
                 Ok(())
@@ -240,13 +249,12 @@ impl Machines {
         send(stream, transport, &offered).await?;
         let reply = receive::<Permissions>(stream, transport).await?.ok_or_else(|| io::Error::other(UPGRADE))?;
         self.confirm_protocol(peer);
-        let seen = if reply.conflict.is_none() { reply.revision() } else { 0 };
         let saved =
-            if roster.enabled(peer) { self.synchronize(peer, reply).map_err(io::Error::other)? } else { roster };
-        let received = if saved.reviewed() { saved.permissions.revision() } else { 0 };
+            if roster.enabled(peer) { self.synchronize(peer, &reply).map_err(io::Error::other)? } else { roster };
+        let received = if saved.reviewed() && saved.permissions == reply { reply.revision() } else { 0 };
         send(stream, transport, &received).await?;
-        if seen == received && saved.reviewed() {
-            self.acknowledge(peer, seen).map_err(io::Error::other)?;
+        if received != 0 {
+            self.acknowledge(peer, &reply).map_err(io::Error::other)?;
         }
         Ok(saved.reviewed() && saved.enabled(peer))
     }
@@ -260,12 +268,12 @@ impl Machines {
         let offered = receive::<Permissions>(stream, transport).await?.ok_or_else(|| io::Error::other(UPGRADE))?;
         self.confirm_protocol(peer);
         let here = self.roster().map_err(io::Error::other)?;
-        let saved = if here.enabled(peer) { self.synchronize(peer, offered).map_err(io::Error::other)? } else { here };
+        let saved = if here.enabled(peer) { self.synchronize(peer, &offered).map_err(io::Error::other)? } else { here };
         let permissions = if saved.enabled(peer) { saved.permissions.clone() } else { Permissions::default() };
         send(stream, transport, &permissions).await?;
         let revision = receive::<u64>(stream, transport).await?.ok_or_else(|| io::Error::other(UPGRADE))?;
-        if revision == permissions.revision() {
-            self.acknowledge(peer, revision).map_err(io::Error::other)?;
+        if revision != 0 && revision == permissions.revision() {
+            self.acknowledge(peer, &permissions).map_err(io::Error::other)?;
         }
         Ok(saved.reviewed() && saved.enabled(peer))
     }
@@ -294,18 +302,18 @@ impl Machines {
     pub(super) fn group_trust(&self, r: &Roster, own: Option<PublicKey>) -> lithium_protocol::machines::GroupTrust {
         let mut status = lithium_protocol::machines::GroupTrust::default();
         let Some(hub) = r.hub() else { return status };
-        if r.permissions.empty() {
+        if !r.reviewed() {
             status.review = r.group_id();
         }
         status.conflict = r.permissions.conflict.is_some();
         status.replace_linear_key = r.replace_key.is_some_and(|stamp| self.linear.key_generation() == Some(stamp));
         let known = lock(&self.compatibility);
         for (e, l) in r.members() {
-            if Some(hub) == own && r.awaiting.contains(&e.key) {
+            if own.is_some_and(|key| r.full(key)) && r.awaiting.contains(&e.key) {
                 status.pending.push(l.name.clone());
             }
             if known.refused.contains(&e.key)
-                || (status.review.is_some() && Some(hub) == own && !known.confirmed.contains(&e.key))
+                || (r.permissions.empty() && Some(hub) == own && !known.confirmed.contains(&e.key))
             {
                 status.incompatible.push(l.name.clone());
             }
@@ -320,13 +328,13 @@ impl Machines {
     ) -> Result<String, String> {
         let own = self.key()?.public();
         self.rewrite(|r| {
-            if r.group_id() != Some(group) || r.hub() != Some(own) || !r.permissions.empty() {
-                return Err("Only the existing hub can review an unsigned group.".into());
+            if r.group_id() != Some(group) || r.hub() != Some(own) || r.reviewed() {
+                return Err("Only the current hub can review unresolved permissions.".into());
             }
             if r.moving.is_some() {
                 return Err("Resume the hub move first.".into());
             }
-            if !self.group_trust(r, Some(own)).incompatible.is_empty() {
+            if r.permissions.empty() && !self.group_trust(r, Some(own)).incompatible.is_empty() {
                 return Err(UPGRADE.into());
             }
             let peers = r.member_keys();
