@@ -436,7 +436,7 @@ impl GitActions {
         if self.reviewing.is_some() {
             return [
                 idle.then_some(Hint::own("enter", "commit")),
-                idle.then_some(Hint::local("alt+n", "n", "commit on new branch")),
+                idle.then_some(Hint::local("alt+n", "g n", "commit on new branch")),
                 Some(if on_files { Hint::own("tab", "message") } else { Hint::own("tab", "files") }),
                 on_files.then_some(Hint::own("space", "include")),
                 on_files.then_some(Hint::own("a", "all")),

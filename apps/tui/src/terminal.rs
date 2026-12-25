@@ -13,7 +13,7 @@ use lithium_client::beside;
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
 use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize, Thread, ThreadId};
-use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Press, Reach, Scroll};
+use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Reach, Scroll};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
@@ -455,12 +455,8 @@ impl CompanionPane for TerminalPage {
         };
         let key = |command| {
             bindings.effective(command, |key| {
-                bindings.pressed(
-                    &Press::of(key),
-                    CommandPlace::Page,
-                    |other| Some(other == command || works(other)),
-                    &context,
-                ) == KeyResolution::Runs(command)
+                bindings.typed(key, CommandPlace::Page, |other| Some(other == command || works(other)), &context)
+                    == KeyResolution::Runs(command)
             })
         };
         let keys = BarKeys {

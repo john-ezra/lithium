@@ -27,7 +27,7 @@ impl Origin {
         use Command::*;
         let (title, actions): (_, &[Command]) = match (self.focus, self.row) {
             (_, Some(Spot::Project(_))) => {
-                ("Project actions", &[NewThread, RenameProject, Defaults, AddToMachine, RemoveProject])
+                ("Project actions", &[NewThread, RenameProject, ProjectSettings, AddToMachine, RemoveProject])
             }
             (_, Some(Spot::Settled)) => ("Settled threads", &[ArchiveSettled]),
             (_, Some(Spot::Draft(_))) => ("Draft actions", &[NewThread, Delete]),
@@ -85,7 +85,7 @@ impl SearchTarget {
                 Command::AddToMachine
                 | Command::RemoveProject
                 | Command::RenameProject
-                | Command::Defaults
+                | Command::ProjectSettings
                 | Command::Delete
                 | Command::Rename => self.project == current.project,
                 _ => true,
@@ -264,7 +264,7 @@ impl Screen {
         }
     }
 
-    fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
+    pub(super) fn action_reason(&self, app: &App, command: Command) -> Option<&'static str> {
         let entry = keys::entry_of(command);
         let side_chat_lacks = self
             .stack()
@@ -306,7 +306,7 @@ impl Screen {
         };
         let jumps = self.jump_rows();
         let project_row = matches!(search.origin.row, Some(Spot::Project(_)));
-        // The older row bindings still work on project rows, which have their own named commands now.
+        // A project's row has commands of its own, and those that rename or delete a thread do nothing on it.
         let listed = keys::COMMANDS.iter().filter(|entry| {
             entry.listed
                 && (entry.command.counterpart().is_none() || entry.place.holds(self.stack().place()))
@@ -326,7 +326,9 @@ impl Screen {
                 }
                 _ if unavailable.is_some() => None,
                 _ if command == Command::ArchiveSettled => Some("All projects".to_owned()),
-                _ if entry.owner == Owner::List || matches!(command, Command::Defaults | Command::AddToMachine) => {
+                _ if entry.owner == Owner::List
+                    || matches!(command, Command::ProjectSettings | Command::AddToMachine) =>
+                {
                     self.action_row(app, command).and_then(|spot| self.list.title_of(spot))
                 }
                 Some(Instance::Pane(opened)) => match opened.companion {

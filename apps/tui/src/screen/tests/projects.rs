@@ -99,7 +99,7 @@ fn a_project_removed_from_the_list_while_the_page_drafts_in_it_leaves_the_page_o
     app.proxy().send(listed).unwrap();
     settled(&app);
     app.press("alt+l");
-    crate::testing::shortcut(&app, "delete");
+    crate::testing::shortcut(&app, "p d");
     app.press("right");
     app.press("enter");
     app.press("escape");
@@ -175,10 +175,10 @@ fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or
     app.press("alt+l");
     let grouped = settled(&app);
     choose(&app, "Read the paper");
-    crate::testing::shortcut(&app, "shift+g");
+    crate::testing::shortcut(&app, "t g");
     let retitled = sent.borrow().last().cloned();
     choose(&app, "No project");
-    crate::testing::shortcut(&app, "delete");
+    crate::testing::shortcut(&app, "p d");
     app.press("right");
     app.press("enter");
     let removed = sent.borrow().last().cloned();
@@ -188,7 +188,7 @@ fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or
     settled(&app);
     app.press("alt+l");
     choose(&app, "No project");
-    crate::testing::shortcut(&app, "shift+r");
+    crate::testing::shortcut(&app, "p r");
     app.type_text(" of mine");
     app.press("enter");
 

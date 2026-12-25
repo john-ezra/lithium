@@ -1193,13 +1193,16 @@ impl Screen {
             Command::Threads if self.stack().place() == CommandPlace::List => "Hide projects",
             Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
             Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
+            Command::ChoosePane if !matches!(self.stack().companion(), Some(Companion::Launcher(_))) => {
+                "Change pane contents"
+            }
             command => keys::entry_of(command).title,
         }
     }
 
     fn page_list_action(&self, command: Command) -> bool {
         let entry = keys::entry_of(command);
-        (entry.owner == Owner::List || command == Command::Defaults)
+        (entry.owner == Owner::List || command == Command::ProjectSettings)
             && command != Command::NewWithoutProject
             && self.stack().place() == CommandPlace::Page
             && entry.offered(keys::Host::Terminal, CommandPlace::Page)
@@ -1209,8 +1212,8 @@ impl Screen {
     fn action_row(&self, app: &App, command: Command) -> Option<Spot> {
         match command {
             Command::AddProject | Command::ArchiveSettled | Command::NewWithoutProject => None,
-            _ if self.stack().place() == CommandPlace::List => self.list.chosen(app),
-            Command::RenameProject | Command::RemoveProject | Command::Defaults | Command::AddToMachine => {
+            _ if self.stack().place() == CommandPlace::List => self.list.acted_on(command, self.list.chosen(app)),
+            Command::RenameProject | Command::RemoveProject | Command::ProjectSettings | Command::AddToMachine => {
                 let project = self.here().2.or_else(|| self.new_project())?;
                 self.list.key_of(project).filter(|&key| key != GroupKey::NoProject).map(Spot::Project)
             }
@@ -1223,7 +1226,7 @@ impl Screen {
     }
 
     fn action_project(&self, app: &App) -> Option<ProjectAt> {
-        let Spot::Project(key) = self.action_row(app, Command::Defaults)? else { return None };
+        let Spot::Project(key) = self.action_row(app, Command::ProjectSettings)? else { return None };
         self.list.project_in_group(key, self.on)
     }
 
@@ -1231,11 +1234,10 @@ impl Screen {
         if self.starting() {
             return;
         }
-        if command == Command::Defaults {
+        if command == Command::ProjectSettings {
             if let Some(project) = self.action_project(app) {
-                self.dialogs.borrow_mut().settings.open_defaults(project, false);
+                self.dialogs.borrow_mut().settings.open_project(project, false);
                 self.cover(app, DialogKind::Settings);
-                self.show_defaults(app, project);
             }
             return;
         }

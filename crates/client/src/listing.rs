@@ -457,7 +457,7 @@ pub fn offers(command: Command, chosen: &Chosen) -> bool {
             shown && (thread.is_some() || project || draft || (chosen.spot.is_none() && chosen.page_folder))
         }
         Command::Rename => shown && (thread.is_some() || project),
-        Command::Defaults | Command::RenameProject | Command::RemoveProject => shown && project,
+        Command::ProjectSettings | Command::RenameProject | Command::RemoveProject => shown && project,
         Command::Retitle => shown && thread.is_some(),
         Command::Pin => shown && allows(Action::Pin),
         Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(&thread.place))),

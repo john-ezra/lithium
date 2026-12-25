@@ -286,7 +286,8 @@ impl Settings {
         }
     }
 
-    pub fn open_defaults(&mut self, project: ProjectAt, from_list: bool) {
+    /// At the project's own rows, the mark on the first, which chooses what its new threads start on.
+    pub fn open_project(&mut self, project: ProjectAt, from_list: bool) {
         self.open(Section::Projects, from_list);
         self.enter(Section::Projects);
         self.choose(Act::Project(project));
@@ -882,7 +883,7 @@ impl Settings {
 impl Feature for Settings {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         match command {
-            Command::Defaults => matches!(model.listed(), Some(Listed::Projects(Some(_)))),
+            Command::ProjectSettings => matches!(model.listed(), Some(Listed::Projects(Some(_)))),
             Command::AddToMachine => !model.starting() && model.project_to_add().is_some(),
             _ => !model.starting(),
         }
@@ -951,10 +952,9 @@ impl Feature for Settings {
     fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
         let listed = cx.model().listed();
         match (command, listed) {
-            (Command::Defaults, Some(Listed::Projects(Some(project)))) => {
-                self.open_defaults(project, true);
+            (Command::ProjectSettings, Some(Listed::Projects(Some(project)))) => {
+                self.open_project(project, true);
                 cx.cover(DialogKind::Settings);
-                cx.queue(Ask::ChooseDefaults(project));
             }
             (Command::AddToMachine, _) => {
                 if let Some(project) = cx.model().project_to_add() {

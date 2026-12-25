@@ -141,7 +141,7 @@ impl Screen {
         self.controls.draw(app, area);
     }
 
-    fn pane_action(&mut self, app: &App, action: Action) {
+    pub(super) fn pane_action(&mut self, app: &App, action: Action) {
         self.controls.dismiss();
         self.give_keys(app);
         let then = self.menu_facts(app, |facts| menu::then(action, facts));

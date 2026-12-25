@@ -16,7 +16,6 @@ impl Modifiers {
     /// The Super, Windows, or Command key.
     pub const SUPER: Self = Self(1 << 3);
     pub const HYPER: Self = Self(1 << 4);
-    const LEADER: Self = Self(1 << 6);
     pub const META: Self = Self(1 << 5);
 
     pub const fn contains(self, other: Self) -> bool {
@@ -126,10 +125,7 @@ impl Key {
     /// means the same in every app; `cmd` and `meta` are the Super key a terminal reports.
     pub fn parse(text: &str) -> Option<Self> {
         let lower = text.to_lowercase();
-        let (mut modifiers, lower) = match lower.strip_prefix("leader ") {
-            Some(key) => (Modifiers::LEADER, key),
-            None => (Modifiers::NONE, lower.as_str()),
-        };
+        let mut modifiers = Modifiers::NONE;
         let mut tokens: Vec<&str> = lower.split('+').map(str::trim).collect();
         let mut trailing = 0;
         while tokens.last() == Some(&"") {
@@ -160,13 +156,6 @@ impl Key {
         }
         let (code, shifted) = code_named(key?)?;
         Some(Self::new(code, if shifted { modifiers | Modifiers::SHIFT } else { modifiers }))
-    }
-
-    /// The physical second key of a shortcut, independent of the configured prefix.
-    pub fn following(self) -> Option<Self> {
-        self.modifiers
-            .contains(Modifiers::LEADER)
-            .then(|| Self::new(self.code, self.modifiers.without(Modifiers::LEADER)))
     }
 
     pub fn code(self) -> KeyCode {
@@ -218,9 +207,6 @@ fn single_uppercase(character: char) -> char {
 /// [`Key::parse`] reads back.
 impl fmt::Display for Key {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(next) = self.following() {
-            return write!(formatter, "leader {next}");
-        }
         let mut modifiers = self.modifiers;
         let name = match self.code {
             KeyCode::Char(' ') => "space".to_owned(),
@@ -251,6 +237,72 @@ impl fmt::Display for Key {
             }
         }
         formatter.write_str(&name)
+    }
+}
+
+/// The most keys after the leader: a thing's letter, the letter of one of its lists, and a key in that list.
+const MOST_STEPS: usize = 3;
+
+/// The keys pressed after the leader, one at a time, each released before the next: a thing's letter and then an
+/// action's, as `p d`. Never empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Steps {
+    keys: [Key; MOST_STEPS],
+    length: usize,
+}
+
+impl Steps {
+    /// `None` for no keys, or for more than the leader's lists are deep.
+    pub fn new(steps: &[Key]) -> Option<Self> {
+        let first = *steps.first()?;
+        let mut made = Self { keys: [first; MOST_STEPS], length: steps.len() };
+        made.keys.get_mut(..steps.len())?.copy_from_slice(steps);
+        Some(made)
+    }
+
+    pub fn keys(&self) -> &[Key] {
+        &self.keys[..self.length]
+    }
+}
+
+/// What a command is bound to: a key pressed on its own, or the leader and the keys after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shortcut {
+    Key(Key),
+    Led(Steps),
+}
+
+impl Shortcut {
+    /// As a keybindings file writes it: a key as [`Key::parse`] reads it, or `leader` and the keys after it, each
+    /// apart by a space, as `leader p d`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut words = text.split_whitespace();
+        if !words.next()?.eq_ignore_ascii_case("leader") {
+            return Key::parse(text).map(Self::Key);
+        }
+        let steps: Vec<Key> = words.map(Key::parse).collect::<Option<_>>()?;
+        Steps::new(&steps).map(Self::Led)
+    }
+
+    /// The keys after the leader, or none for a key pressed on its own.
+    pub fn led(&self) -> &[Key] {
+        match self {
+            Self::Key(_) => &[],
+            Self::Led(steps) => steps.keys(),
+        }
+    }
+}
+
+/// As [`Shortcut::parse`] reads it back.
+impl fmt::Display for Shortcut {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key(key) => key.fmt(formatter),
+            Self::Led(steps) => {
+                formatter.write_str("leader")?;
+                steps.keys().iter().try_for_each(|step| write!(formatter, " {step}"))
+            }
+        }
     }
 }
 

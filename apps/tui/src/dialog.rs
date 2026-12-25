@@ -59,7 +59,7 @@ pub struct Layer {
     pub view: View,
     panel: View,
     room: Room,
-    width: u16,
+    width: Cell<u16>,
     /// Whether its panel is the whole screen, which leaves nothing of the page to dim.
     fills: Cell<bool>,
     dims: Cell<bool>,
@@ -81,7 +81,19 @@ impl Layer {
         // What the dialog dims is no longer what the user works on, so a click there puts the dialog away, as escape
         // does.
         clicks.around(&view, &panel, put_away());
-        Self { view, panel, room: Room::default(), width, fills: Cell::new(false), dims: Cell::new(false) }
+        Self {
+            view,
+            panel,
+            room: Room::default(),
+            width: Cell::new(width),
+            fills: Cell::new(false),
+            dims: Cell::new(false),
+        }
+    }
+
+    /// The widest its panel is from the next [`Layer::fit`], for one sized to what it shows.
+    pub fn set_width(&self, width: u16) {
+        self.width.set(width);
     }
 
     /// Shown, it dims the page, which the pictures there are told as [`picture::dim`] says.
@@ -127,7 +139,7 @@ impl Layer {
             self.room.set(width.saturating_sub(2 * SIDES + left), height.saturating_sub(SPACING));
             return;
         }
-        let panel = self.width.min(width.saturating_sub(2 * MARGIN));
+        let panel = self.width.get().min(width.saturating_sub(2 * MARGIN));
         self.panel.size(panel, Length::Auto);
         self.room.set(panel.saturating_sub(2 * SIDES), height.saturating_sub(top + SPACING + CLEAR));
     }

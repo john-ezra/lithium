@@ -48,7 +48,7 @@ fn expanding_settled_while_a_thread_opens_keeps_the_next_shortcut_in_the_list() 
     let opened = settled(&app);
     sent.borrow_mut().clear();
     app.press("down");
-    shortcut(&app, "shift+e");
+    shortcut(&app, "t a");
 
     let archive = request::Organize { thread: ThreadId(5), change: lithium_protocol::OrganizeAction::Archive };
     assert!(opened.contains("Write notes.txt"), "{opened}");
