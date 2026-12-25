@@ -17,6 +17,7 @@ use gpui::{
     Window, div, px,
 };
 use gpui_component::input::{Textarea, TextareaState};
+use lithium_client::agents::thread_title;
 use lithium_client::client::{Notice, Outcome as Came, Ticket};
 use lithium_client::data::GitAct;
 use lithium_client::git_actions::{self, GitActions, Outcome, Pending, Read, Said};
@@ -290,7 +291,7 @@ impl Render for Actions {
         let colors = Look::global(cx).colors;
         let snapshot = Daemons::global(cx).snapshot();
         let thread = self.thread.and_then(|at| snapshot.thread(at)).map(|of| of.thread());
-        let title = thread.as_ref().map_or_else(String::new, |thread| look::one_line(&thread.title()));
+        let title = thread.as_ref().map_or_else(String::new, |thread| look::one_line(&thread_title(thread)));
         let state = match Daemons::global(cx).link() {
             Link::Down(reason) => reason,
             _ => self.actions.state().to_owned(),

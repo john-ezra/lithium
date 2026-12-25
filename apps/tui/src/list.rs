@@ -22,7 +22,7 @@ use crate::not_loaded;
 use crate::window::Window;
 pub use display::{StandingWord, branch_shown, standing_word};
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{OrganizeAction, Thread, ThreadId};
+use lithium_client::data::{OrganizeAction, Thread};
 pub use lithium_client::group::PickableProject;
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Keys};
@@ -359,11 +359,7 @@ impl List {
     /// Named as a page or a pane's bar names it, with the thread it is for where it is a child: of a thread on the
     /// machine of the page shown.
     pub fn titled(&self, on: Machine, thread: &Thread) -> String {
-        self.titled_for(on, &thread.title(), thread.delegated_from.as_ref().map(|from| from.thread))
-    }
-
-    pub fn titled_for(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
-        self.copy.read().titled(on, title, parent)
+        self.copy.read().titled(on, thread)
     }
 
     pub fn show(&mut self, here: &PageContext) {
