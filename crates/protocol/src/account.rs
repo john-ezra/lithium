@@ -71,6 +71,7 @@ pub enum AccountChange {
     /// Clearing an override returns that key to inheritance.
     SetPreference {
         account: String,
+        shared: bool,
         key: ProviderSetting,
         value: Option<String>,
     },
