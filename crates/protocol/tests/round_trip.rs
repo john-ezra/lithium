@@ -740,10 +740,36 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let other =
         Account { enabled: false, missing_programs: vec!["claude".to_owned()], arguments: None, ..account.clone() };
     let accounts = vec![account, other];
+    let pooled =
+        |limits, failed| lithium_protocol::PooledAccount { provider: "claude".to_owned(), number: 2, limits, failed };
+    let status = lithium_protocol::ProxyFailure::Status { status: 401 };
+    let proxy = |address: Option<&str>, reading| lithium_protocol::ProxyConnection {
+        id: "connection".to_owned(),
+        name: text.clone(),
+        enabled: true,
+        address: address.map(str::to_owned),
+        reading,
+    };
+    let proxies = vec![
+        proxy(None, lithium_protocol::ProxyReading::NotYetRead),
+        proxy(Some("http://proxy.example:8317"), lithium_protocol::ProxyReading::Failed { why: status }),
+        proxy(
+            None,
+            lithium_protocol::ProxyReading::Read {
+                accounts: vec![
+                    pooled(Limits::Heard { windows: Vec::new() }, None),
+                    pooled(Limits::Unavailable, Some(lithium_protocol::PooledFailure::Proxy { why: status })),
+                    pooled(Limits::Unavailable, Some(lithium_protocol::PooledFailure::Refused { status: 403 })),
+                    pooled(Limits::Unavailable, Some(lithium_protocol::PooledFailure::RateLimited)),
+                ],
+            },
+        ),
+    ];
     round_trip(&WorkspaceUpdate::Accounts {
         agents: agents.clone(),
         choosing: choosing.clone(),
         accounts: accounts.clone(),
+        proxies: proxies.clone(),
     });
     let writer = Some(Writer { agent: text.clone(), model: None, options: Options::new() });
     let whole = |workspace| WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) };
@@ -752,6 +778,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         agents,
         choosing,
         accounts,
+        proxies,
         projects,
         remembered: remembered.clone(),
         threads,
@@ -768,6 +795,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         agents: Vec::new(),
         choosing: Vec::new(),
         accounts: Vec::new(),
+        proxies: Vec::new(),
         projects: Vec::new(),
         remembered: BTreeMap::new(),
         threads: Vec::new(),
@@ -812,6 +840,23 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     ] {
         round_trip(&ClientMessage::ChangeAccount(request::ChangeAccount { change }));
     }
+    let key = || lithium_protocol::SecretValue(text.clone());
+    let connection = account.clone();
+    for change in [
+        lithium_protocol::ProxyChange::Add { address: text.clone(), management_key: key() },
+        lithium_protocol::ProxyChange::SetAddress {
+            connection: connection.clone(),
+            address: text.clone(),
+            management_key: key(),
+        },
+        lithium_protocol::ProxyChange::SetManagementKey { connection: connection.clone(), management_key: key() },
+        lithium_protocol::ProxyChange::Rename { connection: connection.clone(), name: name.clone() },
+        lithium_protocol::ProxyChange::SetEnabled { connection: connection.clone(), enabled: false },
+        lithium_protocol::ProxyChange::Remove { connection: connection.clone() },
+    ] {
+        round_trip(&ClientMessage::ChangeProxy(request::ChangeProxy { change }));
+    }
+    round_trip(&ClientMessage::PooledAccounts(request::PooledAccounts { connection }));
     let remembered =
         RememberedChoice { options: BTreeMap::from([(text.clone(), Options::new())]), ..RememberedChoice::default() };
     round_trip(&WorkspaceUpdate::Remembered { agent: text.clone(), remembered });

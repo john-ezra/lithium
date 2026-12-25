@@ -2,8 +2,8 @@ use crate::client::{Client, SocketPath, start_daemon, temp_folder};
 use lithium_protocol::environment::CheckoutId;
 use lithium_protocol::{
     AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, ItemId, LinearAsk, MemberId,
-    MergeMethod, OrganizeAction, ProjectId, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct, ScheduleId,
-    SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, request,
+    MergeMethod, OrganizeAction, ProjectId, ProxyChange, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct,
+    ScheduleId, SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, request,
 };
 use lithiumd::{Agents, TestAgent};
 use std::collections::HashMap;
@@ -92,10 +92,12 @@ fn kind(asked: &ClientMessage) -> usize {
         M::MoveWaiting(_) => 72,
         M::AgentInterrupt(_) => 73,
         M::ListThreads(_) => 74,
+        M::ChangeProxy(_) => 78,
+        M::PooledAccounts(_) => 79,
     }
 }
 
-const KINDS: usize = 78;
+const KINDS: usize = 80;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -232,6 +234,8 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Organize { thread, change: OrganizeAction::Pin }.into(),
         request::ArchiveSubagents { threads: vec![thread] }.into(),
         request::ChangeAccount { change: AccountChange::Remove { account: "nobody".to_owned() } }.into(),
+        request::ChangeProxy { change: ProxyChange::Remove { connection: "none".to_owned() } }.into(),
+        request::PooledAccounts { connection: "none".to_owned() }.into(),
         request::SetWriter { writer: None }.into(),
         request::RegenerateTitle { thread }.into(),
         request::Schedules {}.into(),

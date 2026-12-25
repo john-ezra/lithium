@@ -1,0 +1,193 @@
+//! A CLIProxyAPI connection: a proxy the user runs, which pools several of their subscriptions behind one address.
+//! The machine that reaches the proxy keeps the connection, and everything Lithium does with that proxy hangs off it.
+//! So far that is reading the usage limits of each account the proxy pools, which a thread that runs through it has
+//! none of its own to show.
+
+use crate::{Limits, SecretValue};
+use serde::{Deserialize, Serialize};
+
+/// As a machine lists it. Its management key is told to nobody.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConnection {
+    /// Made by the machine that keeps it, and never another connection's, so that what names it keeps naming it.
+    pub id: String,
+    /// The user's name for it, or the one it was given as it was added. No other connection of the machine has it.
+    pub name: String,
+    /// Whether the machine contacts the proxy at all.
+    pub enabled: bool,
+    /// Told only on a workspace stream opened with [`crate::request::Workspace::variables`], which an interface that
+    /// manages the machine does; every other reader is told none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    pub reading: ProxyReading,
+}
+
+/// What the machine last read of the accounts a proxy pools. Held in memory alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProxyReading {
+    /// Not since the daemon started, or since the connection last changed.
+    NotYetRead,
+    /// The proxy itself failed, which leaves nothing of its accounts to show.
+    Failed { why: ProxyFailure },
+    /// In the order the accounts are numbered.
+    Read { accounts: Vec<PooledAccount> },
+}
+
+/// One account a proxy pools. It is told by its provider and a number of Lithium's own, since what the proxy calls it
+/// names its owner: [`crate::request::PooledAccounts`] asks for that.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PooledAccount {
+    /// By the name of the provider's first account, as [`crate::Account::provider`].
+    pub provider: String,
+    /// Among the proxy's accounts of the provider, from 1.
+    pub number: u32,
+    /// As last read whole. [`Limits::Unavailable`] where no reading has succeeded.
+    pub limits: Limits,
+    /// Why the latest reading failed, where it did. What `limits` holds is then from an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<PooledFailure>,
+}
+
+/// Why nothing could be read from a proxy. It names what failed and holds nothing the proxy sent, since a reply's body
+/// or headers can hold credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProxyFailure {
+    /// The machine cannot read the management key it saved, so nothing was asked.
+    KeyLost,
+    /// It did not answer within the time allowed.
+    TimedOut,
+    /// No request reached it.
+    Unreachable,
+    /// It answered with this HTTP status, which for a refused key is 401. A redirect is one of these, never followed.
+    Status { status: u16 },
+    /// It answered with something other than what was asked for.
+    Unreadable,
+}
+
+/// Why one pooled account's limits could not be read, while the proxy answered for others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PooledFailure {
+    /// The proxy failed to relay the request.
+    Proxy { why: ProxyFailure },
+    /// The provider answered the relayed request with this HTTP status.
+    Refused { status: u16 },
+    /// The provider is limiting how often the account's usage may be asked.
+    RateLimited,
+    /// The provider's answer says nothing of the account's limits that could be read.
+    Unreadable,
+}
+
+/// What a pooled account is called by the proxy that pools it, as [`crate::request::PooledAccounts`] is answered.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PooledName {
+    pub provider: String,
+    pub number: u32,
+    /// `None` where the proxy gave no address for it.
+    pub email: Option<String>,
+}
+
+impl std::fmt::Debug for PooledName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PooledName").field("provider", &self.provider).field("number", &self.number).finish()
+    }
+}
+
+/// A change to the CLIProxyAPI connections a machine keeps. Only of a daemon that offers [`crate::CLIPROXYAPI`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProxyChange {
+    /// The machine names it for the proxy until the user renames it.
+    Add {
+        address: String,
+        management_key: SecretValue,
+    },
+    /// The key saved for the address before is deleted with it, so that it is never sent to an address it was not
+    /// typed for. `management_key` is the one typed for the new address.
+    SetAddress {
+        connection: String,
+        address: String,
+        management_key: SecretValue,
+    },
+    SetManagementKey {
+        connection: String,
+        management_key: SecretValue,
+    },
+    Rename {
+        connection: String,
+        name: String,
+    },
+    SetEnabled {
+        connection: String,
+        enabled: bool,
+    },
+    /// Deletes its saved key with it.
+    Remove {
+        connection: String,
+    },
+}
+
+/// The address of a proxy as it is kept: `http` or `https`, a host, and any path before the proxy's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyAddress(String);
+
+impl ProxyAddress {
+    pub const LONGEST: usize = 2048;
+
+    /// Where CLIProxyAPI listens on the machine it runs on, unless it is set up otherwise.
+    pub const USUAL: &str = "http://127.0.0.1:8317";
+
+    /// A user often pastes the address of the proxy's management page, so that page's name and a closing slash are
+    /// dropped. The error says, for the user, why the address will not do.
+    pub fn parse(typed: &str) -> Result<Self, &'static str> {
+        const FORM: &str = "Enter the proxy's address as http:// or https://, a host and any port, such as \
+                            http://127.0.0.1:8317.";
+        let typed = typed.trim();
+        if typed.len() > Self::LONGEST {
+            return Err("That address is too long.");
+        }
+        let (scheme, rest) = typed.split_once("://").ok_or(FORM)?;
+        let scheme = scheme.to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "http" | "https") {
+            return Err(FORM);
+        }
+        if rest.contains(['?', '#']) || rest.chars().any(|char| char.is_whitespace() || char.is_control()) {
+            return Err("Enter the proxy's address without a query, a fragment or spaces.");
+        }
+        let (host, path) = rest.split_once('/').map_or((rest, ""), |(host, path)| (host, path));
+        if host.contains('@') {
+            return Err("Enter the proxy's address without a user name or password. Its management key is asked next.");
+        }
+        if host.is_empty() || host.starts_with(':') {
+            return Err(FORM);
+        }
+        let mut path = path.trim_end_matches('/');
+        const PAGE: &str = "management.html";
+        if path.len() >= PAGE.len()
+            && path.is_char_boundary(path.len() - PAGE.len())
+            && path[path.len() - PAGE.len()..].eq_ignore_ascii_case(PAGE)
+            && (path.len() == PAGE.len() || path[..path.len() - PAGE.len()].ends_with('/'))
+        {
+            path = path[..path.len() - PAGE.len()].trim_end_matches('/');
+        }
+        let host = host.to_ascii_lowercase();
+        Ok(Self(if path.is_empty() { format!("{scheme}://{host}") } else { format!("{scheme}://{host}/{path}") }))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Where the proxy answers `path` of its own.
+    pub fn at(&self, path: &str) -> String {
+        format!("{}/{path}", self.0)
+    }
+}
+
+impl From<ProxyAddress> for String {
+    fn from(address: ProxyAddress) -> Self {
+        address.0
+    }
+}

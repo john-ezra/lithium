@@ -311,6 +311,7 @@ impl From<WholeList> for WorkspaceUpdate {
             agents,
             choosing,
             accounts,
+            proxies: Vec::new(),
             projects,
             remembered,
             threads,

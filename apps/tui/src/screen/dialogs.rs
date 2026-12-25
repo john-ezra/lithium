@@ -306,6 +306,10 @@ impl Screen {
                 self.dialogs.borrow_mut().accounts.on_machine(machine);
                 self.cover(app, DialogKind::Accounts);
             }
+            Act::Chose(Choice::Proxies(machine)) => {
+                self.dialogs.borrow_mut().proxies.on_machine(machine);
+                self.cover(app, DialogKind::Proxies);
+            }
             Act::Chose(Choice::Writer) => self.cover(app, DialogKind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),

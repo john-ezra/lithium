@@ -154,6 +154,7 @@ fn holding(project: ProjectId) -> Workspace {
         agents: Vec::new(),
         choosing: Vec::new(),
         accounts: Vec::new(),
+        proxies: Vec::new(),
         projects: vec![project],
         remembered: Default::default(),
         threads: Vec::new(),

@@ -15,6 +15,7 @@ mod forking;
 mod home;
 mod organizing;
 mod pairing;
+mod proxies;
 mod replies;
 mod repository;
 mod resending;

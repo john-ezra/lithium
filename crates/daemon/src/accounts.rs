@@ -644,6 +644,12 @@ impl Accounts {
         self.running().get(name).map(Account::limits)
     }
 
+    /// Whether the provider is switched on here and its programs are installed, so that it may be asked anything.
+    pub(crate) fn runs(&self, provider: &str) -> bool {
+        let held = self.lock();
+        held.takes_work && held.enabled.contains(provider) && !held.missing.contains_key(provider)
+    }
+
     #[cfg_attr(windows, expect(dead_code, reason = "only the library engine uses it, which Windows lacks yet"))]
     pub(crate) fn enabled_harnesses(&self) -> BTreeSet<lithium_protocol::configuration::Harness> {
         use lithium_protocol::configuration::Harness;
@@ -719,6 +725,8 @@ impl Accounts {
         }
         if provider {
             self.forget_provider(agents, &id);
+            // A provider switched on is one a proxy may now be asked about, and one switched off is asked of no more.
+            daemon.proxies().refresh();
         } else if !rename {
             agents.forget_models(&id);
             self.asking.afresh(&id, || self.forget_limits(&id));
@@ -779,6 +787,8 @@ impl Accounts {
         daemon.machines.standing().require_work()?;
         let _guard = self.refreshing.try_lock().map_err(|_| "A provider refresh is already running.")?;
         self.refresh(daemon.agents(), daemon.remembered(), true);
+        // Not waited for: a proxy that is slow or gone would hold the accounts' own answers up.
+        daemon.proxies().refresh();
         let mut models = tokio::task::JoinSet::new();
         for account in self.listed(daemon.agents()).into_iter().filter(|account| account.active()) {
             let refreshed = self.refresh_models(daemon.agents(), account.id);

@@ -863,7 +863,8 @@ impl Settings {
         let sent = match act {
             Act::Chose(Choice::ShowAccounts(_, reveal)) => {
                 if let Some(offer) = cx.model().offered(machine).filter(|_| cx.up(machine)) {
-                    self.sign_ins.toggle(machine, reveal, &offer.accounts, |agent| check_sign_in(cx, machine, agent));
+                    let ask = |asked| reveal_asked(cx, machine, asked);
+                    self.sign_ins.toggle(machine, reveal, &offer.accounts, &offer.proxies, ask);
                 }
                 return;
             }
@@ -1039,7 +1040,7 @@ impl Feature for Settings {
             cx.keep_hearing(ticket, machine);
             return;
         }
-        self.sign_ins.heard(ticket, updates::answered(&answer), |on, agent| check_sign_in(cx, on, agent));
+        self.sign_ins.heard(ticket, updates::answered(&answer), |on, asked| reveal_asked(cx, on, asked));
         if let Some(editor) = &mut self.environment
             && editor.waiting_for(ticket)
         {
@@ -1118,8 +1119,12 @@ impl Feature for Settings {
     }
 }
 
-fn check_sign_in(cx: &mut dyn Context, machine: Machine, agent: String) -> Option<Ticket> {
-    let ticket = cx.daemons().provider_sign_in(machine, agent).ok()?;
+fn reveal_asked(cx: &mut dyn Context, machine: Machine, asked: settings::Revealed) -> Option<Ticket> {
+    let ticket = match asked {
+        settings::Revealed::SignIn(agent) => cx.daemons().provider_sign_in(machine, agent),
+        settings::Revealed::Pooled(connection) => cx.daemons().pooled_accounts(machine, connection),
+    };
+    let ticket = ticket.ok()?;
     cx.hear(ticket);
     Some(ticket)
 }

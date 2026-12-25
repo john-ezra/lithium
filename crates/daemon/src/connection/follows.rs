@@ -57,7 +57,8 @@ impl Source<TerminalEvent, ()> for Option<Feed> {
 /// count. A connection that falls behind is sent it whole again.
 pub(super) struct WorkspaceFeed {
     linked: bool,
-    /// Whether the client asked for the accounts' variables, as [`lithium_protocol::request::Workspace`] says.
+    /// Whether the client asked for the accounts' variables and the CLIProxyAPI connections' addresses, as
+    /// [`lithium_protocol::request::Workspace`] says.
     variables: bool,
     daemon: Arc<Daemon>,
     /// `None` until the workspace is next read whole.
@@ -85,6 +86,7 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
                 self.daemon.read_heads();
                 // Only now, since the limits are asked for only while the workspace is followed.
                 self.daemon.accounts().asking().look();
+                self.daemon.proxies().look();
                 return Streamed::Item((at, WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) }));
             };
             match changes.numbered().await {
@@ -113,6 +115,7 @@ async fn whole(daemon: &Daemon, variables: bool) -> (u64, Workspace, ListChanges
         agents: agents.offered(),
         choosing: agents.choosing(),
         accounts: daemon.accounts().listed_to(agents, variables),
+        proxies: daemon.proxies().listed_to(variables),
         projects,
         remembered: remembered.choices(),
         threads,
@@ -143,6 +146,7 @@ fn update(daemon: &Daemon, change: ListChange, variables: bool) -> WorkspaceUpda
             agents: daemon.agents().offered(),
             choosing: daemon.agents().choosing(),
             accounts: daemon.accounts().listed_to(daemon.agents(), variables),
+            proxies: daemon.proxies().listed_to(variables),
         },
         ListChange::ConfigurationChanged => WorkspaceUpdate::ConfigurationChanged,
         ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },

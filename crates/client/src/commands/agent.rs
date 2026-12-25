@@ -5,7 +5,7 @@ use crate::machine::Machine;
 use crate::response::agent::AgentResponse;
 use crate::response::{self, Response};
 use lithium_protocol::{
-    AccountChange, Bytes, Ended, Failure, ModelList, RuntimeMode, SendId, Streamed, Writer, request,
+    AccountChange, Bytes, Ended, Failure, ModelList, ProxyChange, RuntimeMode, SendId, Streamed, Writer, request,
 };
 
 impl Daemons {
@@ -70,6 +70,22 @@ impl Daemons {
     pub fn change_account(&self, machine: Machine, change: AccountChange) -> Result<Ticket, NotSent> {
         self.call(machine, request::ChangeAccount { change }, |_, _, changed| {
             Some(response::read(changed, |_| Response::Agent(AgentResponse::AccountChanged)))
+        })
+    }
+
+    /// Answered once the daemon's file of CLIProxyAPI connections holds the change, or refused when nothing changes.
+    /// The connections as changed are held in [`Daemons::offers`].
+    pub fn change_proxy(&self, machine: Machine, change: ProxyChange) -> Result<Ticket, NotSent> {
+        self.call(machine, request::ChangeProxy { change }, |_, _, changed| {
+            Some(response::read(changed, |_| Response::Agent(AgentResponse::ProxyChanged)))
+        })
+    }
+
+    /// What the connection's proxy calls the accounts it pools, which name their owners: asked only when the user asks
+    /// to see them.
+    pub fn pooled_accounts(&self, machine: Machine, connection: String) -> Result<Ticket, NotSent> {
+        self.call(machine, request::PooledAccounts { connection }, |_, _, reply| {
+            Some(response::read(reply, |names| Response::Agent(AgentResponse::PooledAccounts(names))))
         })
     }
 

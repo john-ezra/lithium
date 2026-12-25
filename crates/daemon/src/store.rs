@@ -51,6 +51,7 @@ struct Inner {
     secrets: PathBuf,
     projects: PathBuf,
     accounts: PathBuf,
+    proxies: PathBuf,
     remembered: PathBuf,
     linear: PathBuf,
     defaults: PathBuf,
@@ -330,6 +331,7 @@ impl Store {
         let secrets = directory.join("secrets");
         let projects = directory.join(PROJECTS);
         let accounts = directory.join(ACCOUNTS);
+        let proxies = directory.join("cliproxyapi.json");
         let (last_thread, remembered) = (directory.join(LAST_THREAD), directory.join("remembered"));
         let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
@@ -339,6 +341,7 @@ impl Store {
         // Left by a daemon that died as it wrote one of them.
         let _ = std::fs::remove_file(incoming(&projects));
         let _ = std::fs::remove_file(incoming(&accounts));
+        let _ = std::fs::remove_file(incoming(&proxies));
         let _ = std::fs::remove_file(incoming(&schedules));
         let _ = std::fs::remove_file(incoming(&used));
         let _ = std::fs::remove_file(incoming(&last_thread));
@@ -357,6 +360,7 @@ impl Store {
             secrets,
             projects,
             accounts,
+            proxies,
             remembered,
             linear,
             defaults,
@@ -425,6 +429,10 @@ impl Store {
 
     pub(crate) fn accounts(&self) -> &Path {
         &self.0.accounts
+    }
+
+    pub(crate) fn proxies(&self) -> &Path {
+        &self.0.proxies
     }
 
     pub(crate) fn remembered(&self) -> &Path {

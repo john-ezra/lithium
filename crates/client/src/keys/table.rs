@@ -492,6 +492,8 @@ pub enum DialogKind {
     /// Shown in the palette's dialog.
     Keys,
     Accounts,
+    /// A machine's CLIProxyAPI connections.
+    Proxies,
     Welcome,
     Usage,
     Goal,
@@ -519,7 +521,8 @@ impl DialogKind {
             Self::Fork => Some(Self::Issues),
             Self::Issues => Some(Self::Search),
             Self::Search | Self::Keys => Some(Self::Accounts),
-            Self::Accounts => Some(Self::Welcome),
+            Self::Accounts => Some(Self::Proxies),
+            Self::Proxies => Some(Self::Welcome),
             Self::Welcome => Some(Self::Usage),
             Self::Usage => Some(Self::Goal),
             Self::Goal => Some(Self::Rename),

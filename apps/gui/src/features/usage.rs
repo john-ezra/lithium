@@ -336,20 +336,23 @@ fn chart(chart: &Chart, measure: Measure, cx: &App) -> Option<AnyElement> {
     Some(drawn.into_any_element())
 }
 
-/// Each provider's account on the thread's machine, with its windows or why there are none.
+/// Each provider's account on the thread's machine, and each account its CLIProxyAPI connections pool, with its
+/// windows or why there are none.
 fn limits(cx: &App) -> Vec<AnyElement> {
-    let snapshot = Daemons::global(cx).snapshot();
-    let accounts = snapshot.offer(Showing::global(cx).machine()).map(|offer| offer.accounts).unwrap_or_default();
-    let shown = of_accounts(accounts, now());
+    let offer = Daemons::global(cx).snapshot().offer(Showing::global(cx).machine());
+    let (accounts, proxies) = offer.map(|offer| (offer.accounts, offer.proxies)).unwrap_or_default();
+    let shown = of_accounts(accounts, &proxies, now());
     if shown.is_empty() {
         return vec![look::note(NO_LIMITS_HERE, cx).into_any_element()];
     }
-    let shown = shown.into_iter().map(|AccountLimits { heading, shows }| {
+    let shown = shown.into_iter().map(|AccountLimits { heading, note, shows }| {
         let under: Vec<AnyElement> = match shows {
             AccountShows::Gauges(windows) => windows.into_iter().map(|gauge| gauge_row(gauge, cx)).collect(),
             AccountShows::Said(why) => vec![look::note(why, cx).into_any_element()],
         };
-        div().child(look::heading(heading)).children(under).into_any_element()
+        // Why what shows is from an earlier reading.
+        let note = note.map(|why| look::note(why, cx));
+        div().child(look::heading(heading)).children(under).children(note).into_any_element()
     });
     shown.collect()
 }

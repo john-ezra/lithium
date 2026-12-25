@@ -52,7 +52,7 @@ pub(super) fn agent(cx: &App) -> Option<(Machine, String)> {
 
 impl Settings {
     pub(super) fn follow_logins(&mut self, cx: &App) {
-        if self.page == Some(super::Section::Accounts) && self.accounts.is_none() {
+        if self.page == Some(super::Section::Accounts) && self.within.is_none() {
             self.logins.follow(&hosts(cx), &mut SigningIn::new(cx));
         }
     }

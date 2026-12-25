@@ -338,6 +338,19 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 })
             }
 
+            ClientMessage::ChangeProxy(asked) => {
+                let (reply, daemon) = (asked.replier(request), daemon.clone());
+                Replying::run(reply, async move {
+                    let changing = tokio::task::spawn_blocking(move || daemon.proxies().change(asked.change));
+                    let changed = changing.await.unwrap_or_else(|_| Err("Connection change interrupted.".into()));
+                    listed(changed.map(|at| ((), at)))
+                })
+            }
+            ClientMessage::PooledAccounts(asked) => {
+                let named = daemon.proxies().names(&asked.connection).map_err(Failure::refused);
+                Replying::Now(asked.replier(request).reply(named))
+            }
+
             ClientMessage::StopSubagent(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 let request::StopSubagent { thread, task } = asked;

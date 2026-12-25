@@ -2,10 +2,11 @@
 //! resets and how old the reading is, in the words and the [`Tone`] every app shows them in. An app draws the meters.
 
 use crate::amounts::tokens;
-use crate::data::{Account, ContextUsage, LimitReading, Limits, Models};
+use crate::data::{Account, ContextUsage, LimitReading, Limits, Models, ProxyConnection, ProxyReading};
 use crate::measure::Measure;
 use crate::models::provider_name;
 use crate::palette::Tone;
+use crate::proxy;
 use std::cmp::Reverse;
 
 const OLD_AFTER: u64 = 15 * 60;
@@ -151,17 +152,21 @@ pub fn with_context(mut said: LimitsText, context: Option<ContextUsage>) -> Limi
     said
 }
 
-/// The limits of one provider's account, as the usage dialog shows each.
+/// The limits of one provider's account, as the usage dialog shows each: an account of the machine's own, or one a
+/// CLIProxyAPI proxy pools.
 pub struct AccountLimits {
     /// The provider, the account where it is not the provider's own, and how old the readings are once that matters.
+    /// An account a proxy pools is named after its connection.
     pub heading: String,
+    /// Why the latest reading failed, where what shows is from an earlier one.
+    pub note: Option<String>,
     pub shows: AccountShows,
 }
 
 pub enum AccountShows {
     Gauges(Vec<Gauge>),
     /// Why there are none, in a sentence.
-    Said(&'static str),
+    Said(String),
 }
 
 const LIMITS_NOT_YET_KNOWN: &str = "Not yet known. They show once the provider has said them.";
@@ -171,33 +176,67 @@ const NONE_REPORTED: &str = "The provider reported none.";
 /// Said where no account on the machine follows its limits.
 pub const NO_LIMITS_HERE: &str = "No usage limits available on this machine.";
 
-/// Of every account that is on and has a source of limits, each provider's together, its first account first.
+/// Of every account that is on and has a source of limits, each provider's together, its first account first, and
+/// then of every account the machine's CLIProxyAPI connections that are on pool, each connection's together.
 /// `now` is seconds since the Unix epoch.
-pub fn of_accounts(accounts: Vec<Account>, now: u64) -> Vec<AccountLimits> {
+pub fn of_accounts(accounts: Vec<Account>, proxies: &[ProxyConnection], now: u64) -> Vec<AccountLimits> {
     let follows = |account: &Account| account.active() && account.limits != Limits::NoSource;
     let shown = by_provider(accounts).into_iter().filter(follows);
-    shown
-        .map(|account| {
-            let (shows, age) = match gauges(&account.limits, now) {
-                LimitGauges::Heard { windows, age } if !windows.is_empty() => (AccountShows::Gauges(windows), age),
-                LimitGauges::Heard { .. } => (AccountShows::Said(NONE_REPORTED), None),
-                LimitGauges::Unknown(_) if account.limits == Limits::NotYetKnown => {
-                    (AccountShows::Said(LIMITS_NOT_YET_KNOWN), None)
-                }
-                LimitGauges::Unknown(_) => (AccountShows::Said(LIMITS_NOT_AVAILABLE), None),
-            };
-            let provider = provider_name(&account.provider);
-            let mut heading = provider.to_owned();
-            if account.name != provider {
-                heading.push_str(&format!(" · {}", account.name));
+    let own = shown.map(|account| {
+        let (shows, age) = match gauges(&account.limits, now) {
+            LimitGauges::Heard { windows, age } if !windows.is_empty() => (AccountShows::Gauges(windows), age),
+            LimitGauges::Heard { .. } => (AccountShows::Said(NONE_REPORTED.into()), None),
+            LimitGauges::Unknown(_) if account.limits == Limits::NotYetKnown => {
+                (AccountShows::Said(LIMITS_NOT_YET_KNOWN.into()), None)
             }
-            if let Some(age) = age {
-                heading.push_str(&format!(" · {age}"));
-            }
-            AccountLimits { heading, shows }
-        })
+            LimitGauges::Unknown(_) => (AccountShows::Said(LIMITS_NOT_AVAILABLE.into()), None),
+        };
+        let provider = provider_name(&account.provider);
+        let mut heading = provider.to_owned();
+        if account.name != provider {
+            heading.push_str(&format!(" · {}", account.name));
+        }
+        if let Some(age) = age {
+            heading.push_str(&format!(" · {age}"));
+        }
+        AccountLimits { heading, note: None, shows }
+    });
+    own.chain(proxies.iter().filter(|connection| connection.enabled).flat_map(|connection| pooled(connection, now)))
         .collect()
 }
+
+/// A proxy that failed, or is yet to be read, shows once, with why it shows no account.
+fn pooled(connection: &ProxyConnection, now: u64) -> Vec<AccountLimits> {
+    let alone = |why: String| {
+        vec![AccountLimits { heading: connection.name.clone(), note: None, shows: AccountShows::Said(why) }]
+    };
+    let accounts = match &connection.reading {
+        ProxyReading::NotYetRead => return alone(PROXY_NOT_YET_READ.into()),
+        ProxyReading::Failed { why } => return alone(proxy::proxy_failure(*why)),
+        ProxyReading::Read { accounts } if accounts.is_empty() => return alone(format!("{}.", proxy::NONE_POOLED)),
+        ProxyReading::Read { accounts } => accounts,
+    };
+    let shown = accounts.iter().map(|account| {
+        let failed = account.failed.map(proxy::pooled_failure);
+        let (shows, age, note) = match gauges(&account.limits, now) {
+            LimitGauges::Heard { windows, age } if !windows.is_empty() => (AccountShows::Gauges(windows), age, failed),
+            LimitGauges::Heard { .. } => {
+                (AccountShows::Said(failed.unwrap_or_else(|| NONE_REPORTED.into())), None, None)
+            }
+            LimitGauges::Unknown(_) => {
+                (AccountShows::Said(failed.unwrap_or_else(|| LIMITS_NOT_YET_KNOWN.into())), None, None)
+            }
+        };
+        let mut heading = format!("{} · {}", connection.name, proxy::pooled_name(accounts, account));
+        if let Some(age) = age {
+            heading.push_str(&format!(" · {age}"));
+        }
+        AccountLimits { heading, note, shows }
+    });
+    shown.collect()
+}
+
+const PROXY_NOT_YET_READ: &str = "Not yet read. Its accounts show once the proxy has answered.";
 
 /// Each provider's together, its first account first, so that a view heads each provider once.
 pub fn by_provider(mut accounts: Vec<Account>) -> Vec<Account> {

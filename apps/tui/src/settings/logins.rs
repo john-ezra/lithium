@@ -55,6 +55,7 @@ pub(crate) fn hosts(app: &App, daemons: &Daemons, on: Machine) -> Vec<Host> {
                 dormant: daemons.dormant(machine),
                 up,
                 accounts: daemons.offered(machine).filter(|_| up && held).map(|offer| offer.accounts),
+                proxies: daemons.offered(machine).filter(|_| up && held).map(|offer| offer.proxies).unwrap_or_default(),
             }
         })
         .collect()

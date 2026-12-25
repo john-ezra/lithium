@@ -7,7 +7,7 @@ mod meter;
 mod options;
 mod subagents;
 mod translate;
-mod usage;
+pub(crate) mod usage;
 
 use crate::account::Account;
 use crate::accounts::{LaunchSetup, ProviderGeneration, StandardSpeed, required_program};

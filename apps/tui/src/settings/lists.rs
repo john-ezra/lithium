@@ -42,6 +42,7 @@ impl Detail {
                 Choice::Connect(machine)
                 | Choice::Provider(machine, _)
                 | Choice::Accounts(machine)
+                | Choice::Proxies(machine)
                 | Choice::ShowAccounts(machine, _)
                 | Choice::RefreshProviders(machine),
             ) => Some(Self::Host(machine)),

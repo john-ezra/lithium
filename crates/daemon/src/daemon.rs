@@ -11,6 +11,7 @@ use crate::linear::{self, Linear};
 use crate::machines::{Machines, Standing};
 use crate::naming::BranchNaming;
 use crate::projects::{Projects, home_of, no_such_project, resolve_folder};
+use crate::proxies::Proxies;
 use crate::remembered::Remembered;
 use crate::schedules::Schedules;
 use crate::scratch::{self, Scratch};
@@ -56,6 +57,7 @@ pub(crate) struct Daemon {
     projects: Arc<Projects>,
     pub(crate) adding: Adding,
     accounts: Arc<Accounts>,
+    proxies: Proxies,
     remembered: Arc<Remembered>,
     schedules: Schedules,
     /// Where the threads without a project are kept, and whether this daemon offers them.
@@ -275,9 +277,11 @@ impl Daemon {
             };
             history.push(loaded);
         })?;
+        let secrets = crate::secrets::Secrets::open(store.secrets())?;
+        let proxies = Proxies::open(store.proxies().to_owned(), secrets.clone(), list.clone())?;
         let accounts = Accounts::open(
             store.accounts().to_owned(),
-            crate::secrets::Secrets::open(store.secrets())?,
+            secrets,
             &agents,
             list.clone(),
             machines.standing().takes_work(),
@@ -367,6 +371,7 @@ impl Daemon {
             projects,
             adding: Adding::default(),
             accounts,
+            proxies,
             schedules,
             syncing,
             natives,
@@ -1181,6 +1186,10 @@ impl Daemon {
 
     pub(crate) fn accounts(&self) -> &Accounts {
         &self.accounts
+    }
+
+    pub(crate) fn proxies(&self) -> &Proxies {
+        &self.proxies
     }
 
     pub(crate) fn remembered(&self) -> &Remembered {

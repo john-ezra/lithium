@@ -16,6 +16,8 @@ Providers can receive messages, images, instructions, code and command output. A
 
 The provider writing a title can receive your first message, attached images and project name. Asking for a new title can send later messages and images too. Naming a branch can send your first message and images. Generating commit messages and pull request text can send code changes, commit history and repository instructions. Pull request text can also draw on recent messages and replies.
 
+**CLIProxyAPI.** If you connect a CLIProxyAPI proxy in **Settings > Providers > CLIProxyAPI**, the machine you connect it on contacts that proxy at the address you gave. It sends your management key to that address to list the Claude and Codex accounts the proxy pools, then asks the proxy to pass one usage request per account to Anthropic or OpenAI. The proxy adds each account’s sign-in itself, so Lithium never holds it. The request to Anthropic names Claude Code as its sender, because Anthropic’s usage endpoint can refuse one that does not. From each answer Lithium reads the limits and nothing else. It asks when you add or change a connection, on the same schedule as other limits while an interface is open, and when you refresh providers. It never follows a redirect from the proxy, and it skips accounts of a provider you turned off on that machine.
+
 Turning off a provider stops new work and usage checks. A running turn can finish. Check the terms and settings of each provider for what it keeps and whether it uses your data for training.
 
 ## What Lithium saves
@@ -25,6 +27,8 @@ The machine running a thread saves messages, attachments and tool results so you
 Lithium reads files to show their contents and changes. Local Git snapshots for diffs and rewinds include untracked files unless Git ignores them.
 
 A variable you give an account in **Launch options** stays on the machine running that account. Its name and a plain value are saved with the settings. A sensitive value is saved in a file of its own that only your user can read, and Lithium gives it only to the provider programs it starts for that account. Lithium itself never shows or sends the value. The provider’s program can pass it to the commands it runs, keep it in its own files or print it in an error, and Lithium shows what that program says like the rest of its output. Removing the variable or the account deletes the saved value.
+
+A CLIProxyAPI connection’s name and address are saved with the settings of the machine you connected it on. Its management key is saved in a file of its own that only your user can read, and goes only to that connection’s address. Changing the address or removing the connection deletes the saved key. The limits read through the proxy stay in memory, and nothing the proxy or a provider answered is written to a log.
 
 Lithium keeps conversations out of diagnostic logs. Terminal history can include secrets printed on screen. Lithium clears that history when you end the terminal, its shell exits or you archive or delete the thread.
 
@@ -45,6 +49,8 @@ A Worker can receive delegated tasks. It sees the task, its context and the file
 Your hub decides each machine’s kind and passes along a full member’s requests for remote updates, startup at login and library settings. It can read the requests and replies it forwards over encrypted links. These can include installed versions, skill names, file paths and configuration choices. When the hub forwards a library conflict review between other machines, the owner leaves out the file excerpts. Each machine downloads its own updates.
 
 In **Settings > Accounts**, each reachable machine checks the status of its enabled Claude and Codex logins. **Show addresses** there and **Show accounts** in **Settings > Providers** ask for identities on the selected machine. Only the requesting interface receives the results. Lithium does not save them. Labels you give separate accounts are visible to linked interfaces and agents choosing where to run work. An interface managing a machine also sees the names of its accounts’ variables and the values you left plain. Sensitive values are never sent to an interface, another machine or an agent.
+
+An interface managing a machine sees the names and addresses of its CLIProxyAPI connections. Other machines receive each connection’s name and its pooled accounts’ limits, with every account told as a provider and a number. **Show accounts** also asks the selected machine what the proxy calls each pooled account, which is usually an email address. The management key is never sent to an interface, another machine or an agent.
 
 Connecting an account starts the provider’s own sign-in program on the machine you choose. Its private terminal sends the screen directly to your interface and returns your input over the same connection. A sign-in link you open goes to your local browser. Lithium keeps this interaction out of conversations, terminal history and diagnostic logs. Each provider stores its credentials on the machine running its program. Removing an account from Lithium leaves that sign-in and its folder in place.
 
