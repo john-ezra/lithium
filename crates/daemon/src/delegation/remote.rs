@@ -693,7 +693,6 @@ async fn watch(
         progress.show(parent, task, &thread.thread);
         questions.tell(parent, task, &thread.thread);
         tokio::select! {
-            () = questions.turn_ended() => {}
             line = far.next() => match line {
                 Ok(Some(line)) => match thread.take(&line) {
                     Some(Ended::Deleted) => return Followed::Gone,
