@@ -783,6 +783,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     for change in [
         AccountChange::SetProviderEnabled { provider: account.clone(), enabled: true },
         AccountChange::Add { provider: account.clone(), name: name.clone() },
+        AccountChange::AddProfile { provider: account.clone(), name: name.clone() },
         AccountChange::Rename { account: account.clone(), name: name.clone() },
         AccountChange::Remove { account: account.clone() },
         AccountChange::SetArguments { account: account.clone(), arguments: text.clone() },

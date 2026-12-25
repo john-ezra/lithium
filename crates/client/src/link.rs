@@ -773,7 +773,7 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
                 && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_PROFILES) =>
         {
             let reason = Failure::refused("Update Lithium on that machine to add separate accounts.");
-            Some(ask.replier(line.id).reply(Err(reason)))
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
         }
         ClientMessage::ProviderSignIn(ask) if !hello.capabilities.iter().any(|name| name == PROVIDER_SIGN_IN) => {
             let reason = Failure::refused("Update this machine's daemon to check accounts.");
