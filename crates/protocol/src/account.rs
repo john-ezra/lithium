@@ -25,6 +25,9 @@ pub struct Account {
     pub provider: String,
     /// The machine's choice for the whole provider. A missing program never changes that choice.
     pub enabled: bool,
+    /// Uses its own local CLI folder. The path stays on the machine that runs it.
+    #[serde(default)]
+    pub isolated: bool,
     /// Names only, from the daemon's PATH. No sign-in is checked.
     pub missing_programs: Vec<String>,
     pub name: String,
@@ -57,12 +60,16 @@ pub enum AccountChange {
         provider: String,
         name: String,
     },
+    /// Create an account with a fresh CLI folder and a permanent id.
+    AddProfile {
+        provider: String,
+        name: String,
+    },
     Rename {
         account: String,
         name: String,
     },
-    /// Only for an account that is not its provider's first. Its threads stay on disk, and run again once an account of
-    /// the same id is added.
+    /// Only for an account that is not its provider's first. Its threads and CLI folder stay on disk.
     Remove {
         account: String,
     },
