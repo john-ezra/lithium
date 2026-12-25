@@ -3,8 +3,8 @@
 
 use super::follow;
 use crate::daemon::Daemon;
-use crate::thread::{SentMessage, TaskStart, Thread};
-use lithium_protocol::{Action, At, Selection, Task, ThreadId};
+use crate::thread::{Joined, Sent, SentMessage, TaskStart, Thread};
+use lithium_protocol::{Action, At, ItemId, Selection, Task, ThreadId};
 use std::sync::Arc;
 
 /// A message the thread took.
@@ -13,6 +13,8 @@ pub(crate) struct Taken {
     pub(crate) task: Option<u32>,
     /// Where it took effect, and where the task it began did.
     pub(crate) at: At,
+    pub(crate) message: ItemId,
+    pub(crate) joined: Joined,
 }
 
 /// `None` where the thread held the message already, as one sent again.
@@ -35,13 +37,14 @@ pub(crate) fn send(
         daemon.agents().require(agent)?;
     }
     let selection = sent.selection.clone();
-    let Some(at) = thread.send(sent)? else {
+    let Some(Sent { at, message, joined }) = thread.send(sent)? else {
         return Ok(None);
     };
-    Ok(Some(match task_of(daemon, thread, another, selection, sender) {
-        Some((task, begun)) => Taken { task: Some(task), at: at.and(begun) },
-        None => Taken { task: None, at },
-    }))
+    let (task, at) = match task_of(daemon, thread, another, selection, sender) {
+        Some((task, begun)) => (Some(task), at.and(begun)),
+        None => (None, at),
+    };
+    Ok(Some(Taken { task, at, message, joined }))
 }
 
 /// With where the parent took a task it began. `another` is the agent the thread goes on with, where the message names

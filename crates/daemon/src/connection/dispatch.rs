@@ -213,12 +213,11 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::SendNow(asked) => {
                 let reply = asked.replier(request);
                 let request::SendNow { thread, item, turn } = asked;
-                let sent = daemon
-                    .machines
-                    .standing()
-                    .require_work()
-                    .map_err(Failure::refused)
-                    .and_then(|()| self.with_thread(thread, |thread| thread.send_now(item, turn)));
+                let sent = daemon.machines.standing().require_work().map_err(Failure::refused).and_then(|()| {
+                    self.with_thread(thread, |thread| {
+                        thread.send_now(item, turn);
+                    })
+                });
                 Replying::Now(reply.reply(sent))
             }
             ClientMessage::EditWaiting(asked) => {
