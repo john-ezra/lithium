@@ -235,7 +235,7 @@ echo '[{"type":"system"},{"type":"result","result":"Done.","structured_output":{
     async fn claude_gets_the_accounts_settings_without_their_contents_in_its_arguments() {
         let directory = TestDirectory::new();
         let arguments = vec!["--settings".to_owned(), "account.json".to_owned()];
-        let launching = LaunchSetup::of(crate::accounts::Setup { arguments });
+        let launching = LaunchSetup::of(crate::accounts::Setup { arguments, ..Default::default() });
         let (writer, bin) = claude_stand_in(&directory, launching);
         let account = r#"{
             // The account's own endpoint.

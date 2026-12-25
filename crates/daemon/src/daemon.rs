@@ -1573,7 +1573,7 @@ mod tests {
         let folder = directory.0.to_str().unwrap();
         let path = directory.state().join("accounts.json");
         with_providers(&directory, |runtime, daemon| {
-            let change = |change| daemon.accounts().change(daemon.agents(), daemon.remembered(), change).unwrap();
+            let change = |change| daemon.accounts().change(daemon, change).unwrap();
             change(AccountChange::SetProviderEnabled { provider: "claude".into(), enabled: true });
             let (id, _) = change(AccountChange::Add { provider: "claude".into(), name: "Work".into() });
             runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&id), folder, None, None)).unwrap();
@@ -1603,12 +1603,12 @@ mod tests {
         let folder = directory.0.to_str().unwrap();
         let set = |daemon: &Daemon, enabled| {
             let change = AccountChange::SetProviderEnabled { provider: "claude".into(), enabled };
-            daemon.accounts().change(daemon.agents(), daemon.remembered(), change).unwrap();
+            daemon.accounts().change(daemon, change).unwrap();
         };
         with_providers(&directory, |runtime, daemon| {
             set(daemon, true);
             let add = AccountChange::Add { provider: "claude".into(), name: "Work".into() };
-            let (id, _) = daemon.accounts().change(daemon.agents(), daemon.remembered(), add).unwrap();
+            let (id, _) = daemon.accounts().change(daemon, add).unwrap();
             let thread = runtime.block_on(daemon.start(SendId::new().unwrap(), Some(&id), folder, None, None)).unwrap();
             set(daemon, false);
             assert!(thread.send(SentMessage::typed("blocked".to_owned())).is_err());

@@ -1,11 +1,10 @@
 use super::{WRITING_LIMIT, WriteFn, WriteInput, printed_text};
-use crate::accounts::LaunchSetup;
+use crate::accounts::{LaunchSetup, Setup};
 use crate::claude::{CLIENT_APP, launch};
 use crate::git::Git;
 use crate::git::actions::Scratch;
 use lithium_protocol::Bytes;
 use serde_json::{Value, json};
-use std::ffi::OsStr;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,7 +18,7 @@ pub fn claude(git: &Git, launching: LaunchSetup) -> WriteFn {
     let git = git.clone();
     Arc::new(move |writing| {
         let (git, setup) = (git.clone(), launching.now());
-        Box::pin(async move { write(&git, &setup.arguments, writing).await })
+        Box::pin(async move { write(&git, &setup, writing).await })
     })
 }
 
@@ -30,9 +29,9 @@ struct CommandOutput {
     stderr: String,
 }
 
-async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<Value, String> {
+async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value, String> {
     // Over the account's own, which may name its endpoint or credentials, so that Claude writes as the account does.
-    let preset = launch::settings(arguments, &writing.folder)?;
+    let preset = launch::settings(&account.arguments, &writing.folder)?;
     let custom = preset.is_some();
     let mut settings = Value::Object(preset.unwrap_or_default());
     settings["disableAllHooks"] = json!(true);
@@ -49,10 +48,11 @@ async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<V
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
     // A preset can contain credentials. Only Lithium's own flags can go on the command line.
     let settings = if custom { launch::settings_file(&scratch.0, &settings)? } else { settings };
-    let mut ran = attempt(git, folder, &scratch.0, &writing, &settings, images.as_deref()).await?;
+    let request = Request { git, account, folder, scratch: &scratch.0, writing: &writing, settings: &settings };
+    let mut ran = request.attempt(images.as_deref()).await?;
     // A model behind an endpoint that takes no images rejects them, so the writing goes on without.
     if !ran.success && images.is_some() {
-        ran = attempt(git, folder, &scratch.0, &writing, &settings, None).await?;
+        ran = request.attempt(None).await?;
     }
     if !ran.success {
         let detail = error_result(ran.stdout.trim())
@@ -75,76 +75,76 @@ async fn write(git: &Git, arguments: &[String], writing: WriteInput) -> Result<V
     }
 }
 
-async fn attempt(
-    git: &Git,
-    folder: &Path,
-    scratch: &Path,
-    writing: &WriteInput,
-    settings: &str,
-    images: Option<&[Value]>,
-) -> Result<CommandOutput, String> {
-    let ran = run(git, folder, scratch, writing, settings, images, true).await?;
-    if ran.success || !ran.stderr.contains(NO_SESSION_PERSISTENCE_REJECTED) {
-        return Ok(ran);
-    }
-    run(git, folder, scratch, writing, settings, images, false).await
+struct Request<'a> {
+    git: &'a Git,
+    account: &'a Setup,
+    folder: &'a Path,
+    scratch: &'a Path,
+    writing: &'a WriteInput,
+    settings: &'a str,
 }
 
-async fn run(
-    git: &Git,
-    folder: &Path,
-    scratch: &Path,
-    writing: &WriteInput,
-    settings: &str,
-    images: Option<&[Value]>,
-    no_session: bool,
-) -> Result<CommandOutput, String> {
-    let chosen = |id: &str| writing.options.get(id).map(|value| value.id.as_str());
-    let mut args: Vec<String> = vec!["-p".into()];
-    let input = match images {
-        Some(images) => {
-            args.extend(
-                ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"].map(String::from),
-            );
-            let content: Vec<Value> = std::iter::once(json!({ "type": "text", "text": writing.prompt }))
-                .chain(images.iter().cloned())
-                .collect();
-            let message = json!({ "type": "user", "message": { "role": "user", "content": content } });
-            format!("{message}\n")
+impl Request<'_> {
+    async fn attempt(&self, images: Option<&[Value]>) -> Result<CommandOutput, String> {
+        let ran = self.run(images, true).await?;
+        if ran.success || !ran.stderr.contains(NO_SESSION_PERSISTENCE_REJECTED) {
+            return Ok(ran);
         }
-        None => {
-            args.extend(["--output-format", "json"].map(String::from));
-            writing.prompt.clone()
+        self.run(images, false).await
+    }
+
+    async fn run(&self, images: Option<&[Value]>, no_session: bool) -> Result<CommandOutput, String> {
+        let Self { git, account, folder, scratch, writing, settings } = *self;
+        let chosen = |id: &str| writing.options.get(id).map(|value| value.id.as_str());
+        let mut args: Vec<String> = vec!["-p".into()];
+        let input = match images {
+            Some(images) => {
+                args.extend(
+                    ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"].map(String::from),
+                );
+                let content: Vec<Value> = std::iter::once(json!({ "type": "text", "text": writing.prompt }))
+                    .chain(images.iter().cloned())
+                    .collect();
+                let message = json!({ "type": "user", "message": { "role": "user", "content": content } });
+                format!("{message}\n")
+            }
+            None => {
+                args.extend(["--output-format", "json"].map(String::from));
+                writing.prompt.clone()
+            }
+        };
+        args.extend(["--json-schema".into(), writing.schema.to_string()]);
+        if let Some(model) = &writing.model {
+            let window = if chosen("contextWindow") == Some("1m") { "[1m]" } else { "" };
+            args.extend(["--model".into(), format!("{model}{window}")]);
         }
-    };
-    args.extend(["--json-schema".into(), writing.schema.to_string()]);
-    if let Some(model) = &writing.model {
-        let window = if chosen("contextWindow") == Some("1m") { "[1m]" } else { "" };
-        args.extend(["--model".into(), format!("{model}{window}")]);
+        if let Some(effort) = chosen("effort").filter(|effort| *effort != "default") {
+            args.extend(["--effort".into(), effort.to_owned()]);
+        }
+        args.extend(["--settings".into(), settings.to_owned(), "--tools".into(), String::new()]);
+        args.push("--disable-slash-commands".into());
+        if no_session {
+            args.push(NO_SESSION_PERSISTENCE.into());
+        }
+        args.extend(["--strict-mcp-config", "--permission-mode", "dontAsk"].map(String::from));
+        let file = scratch.join("input");
+        let cannot = |error: std::io::Error| format!("the daemon cannot hand Claude what to write: {error}");
+        std::fs::write(&file, input).map_err(cannot)?;
+        let input = File::open(&file).map_err(cannot)?;
+        let configure = |command: &mut tokio::process::Command| {
+            command.env(CLIENT_APP.0, &CLIENT_APP.1);
+            account.apply_home(command);
+        };
+        let ran = git.program("claude", folder, &args, Some(input), configure, WRITING_LIMIT).await?;
+        let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
+        // A stream of JSON is a message to a line, the result last.
+        let stdout = match images {
+            Some(_) => stdout.trim().lines().last().unwrap_or_default().to_owned(),
+            None => stdout,
+        };
+        let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
+        Ok(CommandOutput { success: ran.status.success(), code: ran.status.code(), stdout, stderr })
     }
-    if let Some(effort) = chosen("effort").filter(|effort| *effort != "default") {
-        args.extend(["--effort".into(), effort.to_owned()]);
-    }
-    args.extend(["--settings".into(), settings.to_owned(), "--tools".into(), String::new()]);
-    args.push("--disable-slash-commands".into());
-    if no_session {
-        args.push(NO_SESSION_PERSISTENCE.into());
-    }
-    args.extend(["--strict-mcp-config", "--permission-mode", "dontAsk"].map(String::from));
-    let file = scratch.join("input");
-    let cannot = |error: std::io::Error| format!("the daemon cannot hand Claude what to write: {error}");
-    std::fs::write(&file, input).map_err(cannot)?;
-    let input = File::open(&file).map_err(cannot)?;
-    let named = [(CLIENT_APP.0, OsStr::new(&CLIENT_APP.1))];
-    let ran = git.program("claude", folder, &args, Some(input), &named, WRITING_LIMIT).await?;
-    let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();
-    // A stream of JSON is a message to a line, the result last.
-    let stdout = match images {
-        Some(_) => stdout.trim().lines().last().unwrap_or_default().to_owned(),
-        None => stdout,
-    };
-    let stderr = String::from_utf8_lossy(&ran.stderr).into_owned();
-    Ok(CommandOutput { success: ran.status.success(), code: ran.status.code(), stdout, stderr })
 }
 
 async fn image_blocks(writing: &WriteInput) -> Option<Vec<Value>> {

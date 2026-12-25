@@ -581,6 +581,7 @@ mod tests {
             id: agent.clone(),
             provider: agent.clone(),
             enabled: true,
+            isolated: false,
             missing_programs: Vec::new(),
             name: agent.clone(),
             arguments: None,
