@@ -422,6 +422,7 @@ impl Reached {
             attachments: Vec::new(),
             steer,
         };
+        let message = send.send_id;
         let open = self.task_of(parent).filter(|task| task.ended.is_none()).map(|task| task.id);
         let Some(delivered) = self.commit(request::AgentSend { send, restart }).await? else { return Ok(None) };
         // One that found the thread at work is part of the work the task open then stood for, which may have ended, and
@@ -430,7 +431,7 @@ impl Reached {
         let task = match self.task_of(parent) {
             None => None,
             Some(task) if task.ended.is_none() || joined(&task) => Some(task.id),
-            Some(ended) => self.follow_up(daemon, parent, ended),
+            Some(ended) => self.follow_up(daemon, parent, ended, message),
         };
         Ok(Some((delivered, task)))
     }
@@ -440,10 +441,14 @@ impl Reached {
         parent.tasks().last_on(&self.machine, self.thread.thread.id)
     }
 
-    /// A new task of `parent`'s for the thread, which `ended` was delegated to, followed over the link held here.
-    fn follow_up(self, daemon: &Daemon, parent: &Arc<Thread>, ended: Task) -> Option<u32> {
+    /// A new task of `parent`'s for the thread, which `ended` was delegated to, followed over the link held here. It
+    /// begins with `message`, and is titled as the thread is by now, as one for a child on this machine is.
+    fn follow_up(self, daemon: &Daemon, parent: &Arc<Thread>, ended: Task, message: SendId) -> Option<u32> {
+        let title = self.thread.thread.title().into_owned();
         let again = |id, after| Task {
             id,
+            child_message: Some(message),
+            title,
             after,
             request: None,
             ended: None,
@@ -603,6 +608,7 @@ pub(crate) async fn delegate(
     let begun = parent.tasks().start(asked.request.as_deref(), |task, after| Task {
         id: task,
         child: id,
+        child_message: Some(message),
         machine: Some(machine.clone()),
         member: Some(far.member.clone()),
         title,
@@ -712,7 +718,7 @@ pub(crate) async fn follow(
                     Followed::Settled(settled) => {
                         let (mut far, snapshot) = *settled;
                         let models = async { far.models(&agent).await.ok().flatten() };
-                        let came_to = result(&snapshot.thread, requested.as_deref(), models).await;
+                        let came_to = result(&snapshot.thread, held.child_message, requested.as_deref(), models).await;
                         break (machine, came_to);
                     }
                     Followed::Gone => break (machine.clone(), gone(&machine, held.child)),
