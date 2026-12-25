@@ -6,6 +6,7 @@ pub enum AgentResponse {
     AccountChanged,
     SignIn(lithium_protocol::SignIn),
     DefaultModeSet,
+    WriterSet,
     ProvidersRefreshed {
         unavailable: Vec<String>,
     },

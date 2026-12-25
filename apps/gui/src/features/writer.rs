@@ -1,22 +1,23 @@
 //! The text generation model, put up from Settings as the terminal interface puts it up over its own: the providers
-//! the page's machine writes with, and the models and options of the one that does. Escape goes back to Settings.
+//! this machine writes with, and the models and options of the one that does. Escape goes back to Settings.
 //! What it lists and what a choice takes are the client library's ([`lithium_client::writer`]); this draws it and
 //! sends what is chosen.
 
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::dialog;
-use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
+use crate::feature::{Ask, Feature, Heard, Opening, Place, SaidIn, View, Word};
 use crate::keys::{DialogKind, Hint, Owner};
 use crate::look::{TEXT, one_line};
-use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
     ScrollHandle, Styled, Window,
 };
-use lithium_client::client::{Notice, Part, Snapshot};
+use lithium_client::client::{Notice, Outcome, Part, Snapshot, Ticket};
 use lithium_client::data::Account;
+use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
+use lithium_client::response::Response;
 use lithium_client::settings::Section;
 use lithium_client::writer::{Chosen, Key, Row, WriterPicker};
 
@@ -24,6 +25,7 @@ pub struct Writer {
     focus: FocusHandle,
     picker: WriterPicker,
     scroll: ScrollHandle,
+    saving: Option<Ticket>,
 }
 
 fn accounts(snapshot: &Snapshot, on: Machine) -> Vec<Account> {
@@ -33,16 +35,15 @@ fn accounts(snapshot: &Snapshot, on: Machine) -> Vec<Account> {
 impl Writer {
     fn take(&mut self, key: Key, cx: &mut Context<Self>) {
         let daemons = Daemons::global(cx);
-        let (snapshot, on, agent) = (daemons.snapshot(), self.picker.on(), self.picker.agent());
+        let (snapshot, on) = (daemons.snapshot(), self.picker.on());
         match self.picker.key(key, snapshot, &accounts(snapshot, on)) {
             None => {}
             Some(Chosen::Back) => cx.emit(Ask::PutUp(Opening::Settings(Section::Providers))),
             Some(Chosen::Chose(writer)) => {
                 if let Some(client) = daemons.client().filter(|_| snapshot.up(on)) {
-                    if agent.as_ref() != Some(&writer.agent) {
-                        client.refresh_models(on, writer.agent.clone());
-                    }
-                    client.set_writer(on, writer);
+                    self.saving = Some(client.set_writer(on, writer));
+                } else {
+                    self.picker.refused(DROPPED.to_owned());
                 }
             }
         }
@@ -86,12 +87,32 @@ impl View for Writer {
     }
 
     /// Takes the writer as its daemon tells of it anew, and draws again as the models are listed.
-    fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
+    fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
-            Heard::Notice(Notice::Changed(Part::Offers)) => {
-                let offer = Daemons::global(cx).snapshot().offer(self.picker.on());
-                if let Some(told) = offer.and_then(|offer| offer.writer) {
-                    self.picker.told(told);
+            Heard::Notice(Notice::Answered { ticket, outcome, last: true }) if self.saving == Some(*ticket) => {
+                self.saving = None;
+                let reason = match outcome {
+                    Outcome::Response(Response::Refused(reason)) => reason.clone(),
+                    Outcome::Dropped | Outcome::NotSent(_) => DROPPED.to_owned(),
+                    _ => return,
+                };
+                if self.focus.is_focused(window) {
+                    self.picker.refused(reason);
+                    cx.notify();
+                } else {
+                    cx.emit(Ask::Say(Word::Say(SaidIn::Settings, reason)));
+                }
+            }
+            Heard::Notice(Notice::Changed(Part::Offers)) if self.focus.is_focused(window) => {
+                let daemons = Daemons::global(cx);
+                let on = self.picker.on();
+                let snapshot = daemons.snapshot();
+                if let Some(told) = snapshot.offer(on).and_then(|offer| offer.writer)
+                    && let Some(agent) = self.picker.told(told)
+                    && snapshot.up(on)
+                    && let Some(client) = daemons.client()
+                {
+                    client.refresh_models(on, agent.to_owned());
                 }
                 cx.notify();
             }
@@ -101,16 +122,16 @@ impl View for Writer {
     }
 
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
-        let on = Showing::global(cx).machine();
+        // Settings offers this choice under This machine, even when viewing a remote thread.
+        let on = Machine::HERE;
         let daemons = Daemons::global(cx);
         let snapshot = daemons.snapshot();
         let told = snapshot.offer(on).and_then(|offer| offer.writer);
         self.picker.show(on, told, snapshot);
-        if self.picker.offered()
-            && snapshot.up(on)
+        if snapshot.up(on)
             && let (Some(client), Some(agent)) = (daemons.client(), self.picker.agent())
         {
-            client.refresh_models(on, agent);
+            client.refresh_models(on, agent.to_owned());
         }
         self.scroll = ScrollHandle::new();
         cx.notify();
@@ -121,7 +142,7 @@ impl Feature for Writer {
     const PLACE: Place = Place::Dialog;
 
     fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self { focus: cx.focus_handle(), picker: WriterPicker::default(), scroll: ScrollHandle::new() }
+        Self { focus: cx.focus_handle(), picker: WriterPicker::default(), scroll: ScrollHandle::new(), saving: None }
     }
 }
 
@@ -133,19 +154,22 @@ impl Render for Writer {
             let machines = snapshot.machines().into_iter();
             machines.filter(|state| state.machine == on).map(|state| one_line(&state.name)).next().unwrap_or_default()
         });
-        let mut lines: Vec<Line> =
-            self.picker.asking().map(|asking| Line::Said(asking.to_owned())).into_iter().collect();
-        lines.extend(self.picker.rows(&snapshot, &accounts(&snapshot, on)).into_iter().map(|row| match row {
-            Row::Heading(heading) => Line::Heading(one_line(&heading)),
-            Row::Said(said) => Line::Said(said),
-            Row::Choice { choice, name, description, chosen } => Line::Choice {
-                on_cursor: self.picker.on_cursor(&choice),
-                name: one_line(&name),
-                description: one_line(&description),
-                beside: None,
-                chosen,
-            },
-        }));
+        let lines = self
+            .picker
+            .rows(&snapshot, &accounts(&snapshot, on))
+            .into_iter()
+            .map(|row| match row {
+                Row::Heading(heading) => Line::Heading(one_line(&heading)),
+                Row::Said(said) => Line::Said(said),
+                Row::Choice { choice, name, description, chosen } => Line::Choice {
+                    on_cursor: self.picker.on_cursor(&choice),
+                    name: one_line(&name),
+                    description: one_line(&description),
+                    beside: None,
+                    chosen,
+                },
+            })
+            .collect();
         let clicked = |writer: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| {
             writer.picker.point(at, Daemons::global(cx).snapshot());
             writer.take(Key::Enter, cx);

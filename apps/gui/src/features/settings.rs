@@ -193,7 +193,7 @@ impl Settings {
             Section::Providers => {
                 let hosts = hosts(cx);
                 let offer = snapshot.offer(Machine::HERE);
-                let writer = offer.as_ref().and_then(|offer| offer.writer.as_ref()).map(|offer| &offer.writer);
+                let writer = offer.as_ref().and_then(|offer| offer.writer.as_ref());
                 let pending = |choice| self.asked.waits_on(Act::Chose(choice));
                 let model_name =
                     |agent: &str, model: &str| snapshot.model_name(Machine::HERE, agent.to_owned(), model.to_owned());

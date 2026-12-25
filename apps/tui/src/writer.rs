@@ -2,15 +2,17 @@ use crate::chooser::{ChooserLine, draw_choices};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
-use crate::feature::{Context, Feature};
+use crate::feature::{Answer, Ask, Context, Feature, SaidIn};
 use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
-use lithium_client::daemons::{Offers, WriterOffer};
+use lithium_client::daemons::{Offers, Ticket, WriterOffer};
 use lithium_client::keys::Hint;
+use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 use lithium_client::models::Catalog;
+use lithium_client::response::Response;
 use lithium_client::revision::Revision;
 use lithium_client::writer::{Chosen, Key, Row, WriterPicker};
 use opentui::input::KeyEvent;
@@ -81,12 +83,6 @@ impl WriterPage {
         let inside = usize::from(width).saturating_sub(2);
         self.title.set_text(cut_end(app, &self.picker.title(self.machine.as_deref()), inside));
         self.keys.set_text(self.named.row(app, self.picker.hints(&self.models), usize::from(width)));
-        if let Some(asking) = self.picker.asking() {
-            self.rows.clear();
-            let said = Text::new(app, asking).fg(theme.muted).wrap(WrapMode::None);
-            self.rows.add(&View::new(app).padding_x(1).child(&said));
-            return;
-        }
         let accounts = self.offers.accounts(self.picker.on());
         let mut lines = Vec::new();
         for row in self.picker.rows(&self.models, &accounts) {
@@ -121,18 +117,17 @@ impl Dialog for WriterPage {
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
         let on = around.on();
         let told = around.writer(on);
-        if let Some(WriterOffer { writer, writers }) = &told
-            && writers.contains(&writer.agent)
-            && around.up(on)
-        {
-            let _ = around.daemons().refresh_models(on, writer.agent.clone());
-        }
         let machine = around.machine_named(app, on);
         self.show(app, on, told, machine);
+        if let Some(agent) = self.picker.agent()
+            && around.up(on)
+        {
+            let _ = around.daemons().refresh_models(on, agent.to_owned());
+        }
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let (agent, on) = (self.picker.agent(), self.picker.on());
+        let on = self.picker.on();
         if key.matches("f")
             && let Some((on, agent, id)) = self.picker.starring()
         {
@@ -140,13 +135,17 @@ impl Dialog for WriterPage {
             return DialogOutcome::Took;
         }
         match WriterPage::key(self, app, key) {
-            Some(Chosen::Chose(writer)) if around.up(on) => {
-                if agent.as_ref() != Some(&writer.agent) {
-                    let _ = around.daemons().refresh_models(on, writer.agent.clone());
+            Some(Chosen::Chose(writer)) => {
+                if around.up(on)
+                    && let Ok(ticket) = around.daemons().set_writer(on, writer)
+                {
+                    around.hear(ticket);
+                } else {
+                    self.picker.refused(DROPPED.to_owned());
+                    self.draw(app);
                 }
-                let _ = around.daemons().set_writer(on, writer);
             }
-            Some(Chosen::Chose(_)) | None => {}
+            None => {}
             Some(Chosen::Back) => return DialogOutcome::Settings(None),
         }
         DialogOutcome::Took
@@ -167,15 +166,31 @@ impl Dialog for WriterPage {
 /// listing of models changes no state of its own, and the screen draws the dialog on top again whenever the library
 /// moves.
 impl Feature for WriterPage {
+    fn heard(&mut self, app: &App, _: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        let reason = match answer {
+            Answer::Response(Response::Refused(reason)) => reason,
+            Answer::Dropped => DROPPED.to_owned(),
+            _ => return,
+        };
+        if machine == self.picker.on() && cx.model().has_keys() {
+            self.picker.refused(reason);
+            self.draw(app);
+        } else {
+            cx.queue(Ask::Say(SaidIn::Settings, reason));
+        }
+    }
+
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
-        // Only an offer the daemon made since overrides the writer just chosen here.
         let on = self.picker.on();
         let now = (on, self.offers.revision());
         if now == self.drawn || !cx.model().has_keys() {
             return false;
         }
-        if let Some(told) = self.offers.of(on).and_then(|offered| offered.writer) {
-            self.picker.told(told);
+        if let Some(told) = self.offers.of(on).and_then(|offered| offered.writer)
+            && let Some(agent) = self.picker.told(told)
+            && cx.model().up(on)
+        {
+            let _ = cx.daemons().refresh_models(on, agent.to_owned());
         }
         self.drawn = now;
         self.draw(app);
@@ -186,38 +201,33 @@ impl Feature for WriterPage {
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
-    use lithium_client::data::{Model, ModelList, Writer};
-    use lithium_client::writer::provider_default;
-    use lithium_protocol::request;
-    use lithium_protocol::{ClientMessage, WorkspaceUpdate};
+    use lithium_protocol::{ClientMessage, WorkspaceUpdate, Writer, request};
 
     #[test]
-    fn choosing_another_provider_has_it_write_on_its_default_at_once() {
+    fn settings_can_set_and_clear_an_explicit_codex_override() {
         let (app, sent) = showing(100, 24, earlier());
-        let writers = vec!["antigravity".to_owned(), "claude".to_owned(), "codex".to_owned()];
-        app.proxy().send(WorkspaceUpdate::Writer { writer: Writer::default(), writers }).unwrap();
+        let writers = vec!["claude".to_owned(), "codex".to_owned()];
+        app.proxy().send(WorkspaceUpdate::Writer { writer: None, writers: writers.clone() }).unwrap();
         in_settings(&app, &["Providers", "This machine", "Text generation model"]);
-        let model =
-            |id: &str, name: &str| Model { id: id.to_owned(), name: name.to_owned(), description: String::new() };
-        let models = vec![model("gpt-6-luna", "GPT-6 Luna"), model("gpt-6", "GPT-6")];
-        let listed =
-            ModelList::Listed { models, options: Default::default(), default: None, resolved: Default::default() };
-        app.proxy().send(models_offered("codex", listed)).unwrap();
-        let frame = settled(&app);
-        app.press("up");
+        mark(&app, "codex");
+        app.press("enter");
+        settled(&app);
+        let writer = Some(Writer::for_provider("codex", "codex"));
+        app.proxy().send(WorkspaceUpdate::Writer { writer, writers }).unwrap();
+        mark(&app, "Same as conversation");
         app.press("enter");
         settled(&app);
 
-        assert!(frame.contains("● GPT-6 Luna"), "{frame}");
         let sent = sent.borrow();
-        let chosen = sent.iter().rev().find_map(|sent| match sent {
-            ClientMessage::SetWriter(request::SetWriter { writer }) => Some(writer.clone()),
-            _ => None,
-        });
-        assert_eq!(chosen, Some(provider_default("claude", "claude")));
-        assert!(
-            sent.iter()
-                .any(|sent| matches!(sent, ClientMessage::Models(request::Models { agent }) if agent == "claude"))
-        );
+        let choices: Vec<_> = sent
+            .iter()
+            .filter_map(|sent| match sent {
+                ClientMessage::SetWriter(request::SetWriter { writer }) => {
+                    Some(writer.as_ref().map(|writer| writer.agent.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(choices, [Some("codex"), None]);
     }
 }

@@ -3,10 +3,12 @@
 
 use super::{Choice, Line, Mark, SignIns};
 use crate::chooser::{mode_description, mode_name};
-use crate::data::{Account, Preference, Profile, RuntimeMode, ToolCalls, Values, Writer};
+use crate::daemons::WriterOffer;
+use crate::data::{Account, Preference, Profile, RuntimeMode, ToolCalls, Values};
 use crate::machine::Machine;
 use crate::models::provider_name;
 use crate::theme::ThemeChoice;
+use crate::writer::SAME_AS_CONVERSATION;
 use std::collections::HashMap;
 
 /// How the app sets text it did not write in a row: a name, on one line, or a reason, over as many as it takes.
@@ -223,7 +225,7 @@ pub struct Providers<'a, T> {
     /// The machine Settings is on, whose launch options and writer show.
     pub on: Machine,
     /// The model that writes titles and commit messages on `on`, once its daemon has said.
-    pub writer: Option<&'a Writer>,
+    pub writer: Option<&'a WriterOffer>,
     /// What the last refresh of each machine's providers came to: done, or why not all of it.
     pub refreshed: &'a HashMap<Machine, Result<(), String>>,
     /// Whether the daemon is yet to answer the choice.
@@ -314,12 +316,13 @@ impl<T> Providers<'_, T> {
 }
 
 fn writes<T>(page: &Providers<'_, T>, accounts: &[Account], fit: &dyn Fit) -> String {
-    let Some(writer) = page.writer else { return "Asking the daemon".to_owned() };
+    let Some(offer) = page.writer else { return "Asking the daemon".to_owned() };
+    let Some(writer) = &offer.writer else { return SAME_AS_CONVERSATION.to_owned() };
     let account = accounts.iter().find(|account| account.id == writer.agent);
-    if account.is_some_and(|account| !account.active()) {
-        return "Choose an enabled provider".to_owned();
-    }
     let name = account.map_or_else(|| provider_name(&writer.agent).to_owned(), |account| fit.one_line(&account.name));
+    if offer.agent().is_none() {
+        return format!("{name} · Unavailable");
+    }
     match &writer.model {
         Some(model) => format!("{name} · {}", fit.one_line(&(page.model_name)(&writer.agent, model))),
         None => name,
