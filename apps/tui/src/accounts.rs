@@ -30,21 +30,17 @@ pub enum AccountsChoice {
 
 type Row = launch::Row<String>;
 
-/// Each holds the account's id.
 #[derive(Clone, Debug)]
 enum AccountPrompt {
+    /// With the account's id, or the provider's for a new account.
     Edit(LaunchAsk, String),
-    /// The account's name, and its provider's.
-    Remove {
-        id: String,
-        name: String,
-        provider: String,
-        isolated: bool,
-        choice: Confirm,
-    },
+    /// What is asked of the daemon once confirmed.
+    Remove { change: AccountChange, question: String, choice: Confirm },
 }
 
-use lithium_client::settings::launch::{self, Action, LaunchAsk, removal_question};
+use crate::keys::press;
+use crate::private_prompt::SecretInput;
+use lithium_client::settings::launch::{self, Action, LaunchAsk};
 
 pub struct Accounts {
     pub view: View,
@@ -63,6 +59,9 @@ pub struct Accounts {
     options: launch::Options,
     /// What is asked, and what has been typed.
     asking: Option<(AccountPrompt, String)>,
+    /// What is typed of a variable's sensitive value, in place of the text beside what is asked. Only its mask reaches
+    /// a widget.
+    secret: SecretInput,
     /// Seconds since the Unix epoch.
     now: Box<dyn Fn() -> u64>,
     room: Room,
@@ -86,7 +85,7 @@ impl Accounts {
     ) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
+        let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::Word).visible(false);
         let prompt = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&rows).child(&notice).child(&prompt);
@@ -108,6 +107,7 @@ impl Accounts {
             window,
             options: launch::Options::default(),
             asking,
+            secret: SecretInput::default(),
             now,
             room: room.clone(),
             on: Machine::HERE,
@@ -136,7 +136,8 @@ impl Accounts {
     }
 
     pub fn show(&mut self, app: &App, machine: Option<String>) {
-        (self.machine, self.asking) = (machine, None);
+        self.machine = machine;
+        self.stop_asking();
         self.options = launch::Options::default();
         self.cursor = self.first();
         self.notice.visible(false);
@@ -189,18 +190,10 @@ impl Accounts {
                 self.ask(AccountPrompt::Edit(LaunchAsk::NewName, account.provider), "")
             }
             Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Edit(LaunchAsk::Rename, id), &account.name),
-            Row::Account(_) if key.matches("d") && !account.is_first() => {
-                let provider = provider_name(&account.provider).to_owned();
-                self.ask(
-                    AccountPrompt::Remove {
-                        id,
-                        name: account.name.clone(),
-                        provider,
-                        isolated: account.isolated,
-                        choice: Confirm::new("Keep", "Remove"),
-                    },
-                    "",
-                );
+            _ if key.matches("d") => {
+                if let Some((change, question)) = cursor.removal(&account) {
+                    self.ask(AccountPrompt::Remove { change, question, choice: Confirm::new("Keep", "Remove") }, "");
+                }
             }
             _ if key.kind != KeyEventKind::Repeat
                 && (key.matches("enter") || matches!(cursor, Row::Preference(..)) && key.matches("r")) =>
@@ -219,35 +212,57 @@ impl Accounts {
 
     fn typed(&mut self, app: &App, key: &KeyEvent) -> Option<AccountsChoice> {
         let (asking, typed) = self.asking.as_mut()?;
-        if let AccountPrompt::Remove { id, choice, .. } = asking {
-            let answer = choice.key(key)?;
-            let account = id.clone();
-            self.asking = None;
-            return (answer == 1).then_some(AccountsChoice::Change(AccountChange::Remove { account }));
-        }
+        let (ask, target) = match asking {
+            AccountPrompt::Remove { change, choice, .. } => {
+                let answer = choice.key(key)?;
+                let change = change.clone();
+                self.stop_asking();
+                return (answer == 1).then_some(AccountsChoice::Change(change));
+            }
+            AccountPrompt::Edit(ask, target) => (ask, target),
+        };
         match key.code {
-            KeyCode::Escape => self.asking = None,
+            KeyCode::Escape => self.stop_asking(),
+            KeyCode::Enter => {
+                let answer = if ask.masked() { self.secret.take().0 } else { typed.clone() };
+                match ask.answer(target.clone(), answer) {
+                    Ok(Some(Action::Change(change))) => {
+                        self.stop_asking();
+                        return Some(AccountsChoice::Change(change));
+                    }
+                    Ok(Some(Action::Ask(next, target, text))) => self.ask(AccountPrompt::Edit(next, target), &text),
+                    Ok(None) => self.stop_asking(),
+                    Err(why) => self.tell(app, &why),
+                }
+            }
+            KeyCode::Tab => match ask.turn() {
+                // What stands typed turns sensitive with it. Nothing typed masked ever turns plain.
+                Some(true) => self.secret.paste(&std::mem::take(typed)),
+                Some(false) => self.secret.clear(),
+                None => {}
+            },
+            _ if ask.masked() => self.secret.key(&press(key)),
             KeyCode::Backspace => drop(typed.pop()),
             _ if key.matches("ctrl+u") => typed.clear(),
             KeyCode::Char(char) if (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => typed.push(char),
-            KeyCode::Enter => {
-                if let AccountPrompt::Edit(ask, target) = asking {
-                    match ask.change(target.clone(), typed.clone()) {
-                        Ok(change) => {
-                            self.asking = None;
-                            return Some(AccountsChoice::Change(change));
-                        }
-                        Err(why) => self.tell(app, &why),
-                    }
-                }
-            }
             _ => {}
         }
         None
     }
 
     fn ask(&mut self, asking: AccountPrompt, value: &str) {
+        self.secret.clear();
         self.asking = Some((asking, value.to_owned()));
+    }
+
+    fn stop_asking(&mut self) {
+        self.secret.clear();
+        self.asking = None;
+    }
+
+    /// Whether nothing but spaces is typed in answer to `ask`.
+    fn blank(&self, ask: &LaunchAsk, typed: &str) -> bool {
+        if ask.masked() { self.secret.is_blank() } else { typed.trim().is_empty() }
     }
 
     fn cursor_rows(&self) -> Vec<Row> {
@@ -260,11 +275,10 @@ impl Accounts {
 
     fn keys_now(&self) -> Vec<Hint> {
         if let Some((AccountPrompt::Edit(ask, _), typed)) = &self.asking {
-            return vec![
-                Hint::own("enter", ask.submit(typed)),
-                Hint::own("esc", "cancel"),
-                Hint::own("ctrl+u", "clear"),
-            ];
+            let mut keys = vec![Hint::own("enter", ask.submit(self.blank(ask, typed))), Hint::own("esc", "cancel")];
+            keys.extend(ask.turns().map(|turn| Hint::own("tab", turn)));
+            keys.push(Hint::own("ctrl+u", "clear"));
+            return keys;
         }
         let mut keys = self
             .cursor
@@ -284,10 +298,13 @@ impl Accounts {
             AccountPrompt::Edit(ask @ (LaunchAsk::NewName | LaunchAsk::NewAccount), provider) => {
                 ask.question(provider_name(provider))
             }
-            AccountPrompt::Edit(ask, id) => ask.question(name(id)),
-            AccountPrompt::Remove { name: account, provider, isolated, .. } => {
-                return Some(removal_question(provider, account, *isolated));
+            AccountPrompt::Edit(ask, id) if ask.masked() => {
+                let question = ask.question(name(id));
+                let room = usize::from(self.room.width()).saturating_sub(3 + columns(app, &question));
+                return Some(format!("{question}{}▏", self.secret.masked(room)));
             }
+            AccountPrompt::Edit(ask, id) => ask.question(name(id)),
+            AccountPrompt::Remove { question, .. } => return Some(question.clone()),
         };
         let typed = one_line(app, typed);
         Some(format!("{question}{typed}▏"))
@@ -376,7 +393,7 @@ impl Accounts {
     fn detail(&self, app: &App, row: &Row, label: &str, said: &str) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
-        let indent = if matches!(row, Row::Preference(..)) { 6 } else { 4 };
+        let indent = 2 + 2 * usize::from(row.depth());
         let label = format!("{:indent$}{label}  ", "");
         let room = usize::from(self.room.width()).saturating_sub(6 + columns(app, &label));
         view.add(&Text::new(app, label).fg(theme.muted).wrap(WrapMode::None));
@@ -404,7 +421,12 @@ impl Dialog for Accounts {
     }
 
     fn has_input(&self) -> bool {
-        self.asking.as_ref().is_some_and(|(_, text)| !text.is_empty())
+        self.asking.as_ref().is_some_and(|(_, text)| !text.is_empty()) || !self.secret.is_empty()
+    }
+
+    fn hide(&mut self) {
+        self.view.visible(false);
+        self.stop_asking();
     }
 
     fn view(&self) -> &View {
@@ -449,10 +471,15 @@ impl Dialog for Accounts {
     }
 
     fn paste(&mut self, app: &App, text: &str, _: &mut dyn DialogSurroundings) -> DialogOutcome {
-        if let Some((asking, typed)) = &mut self.asking
-            && !matches!(asking, AccountPrompt::Remove { .. })
-        {
-            typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
+        if let Some((AccountPrompt::Edit(ask, _), typed)) = &mut self.asking {
+            if ask.masked() {
+                self.secret.paste(text);
+                if let Some(issue) = self.secret.issue() {
+                    self.tell(app, issue);
+                }
+            } else {
+                typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
+            }
             Accounts::draw(self, app);
         }
         DialogOutcome::Took

@@ -2,7 +2,7 @@ use super::Host;
 use crate::machine::Machine;
 use crate::response::Response;
 use crate::response::agent::AgentResponse;
-use lithium_protocol::{Account, SignIn};
+use lithium_protocol::{Account, AccountVariable, SignIn};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Reveal {
@@ -30,6 +30,7 @@ pub struct SignIns<T> {
 struct Check<T> {
     agent: String,
     arguments: Option<String>,
+    variables: Vec<AccountVariable>,
     state: State<T>,
 }
 
@@ -80,6 +81,7 @@ impl<T> SignIns<T> {
             .map(|account| Check {
                 agent: account.id.clone(),
                 arguments: account.arguments.clone(),
+                variables: account.variables.clone(),
                 state: checking(ask(account.id.clone())),
             })
             .collect();
@@ -95,8 +97,8 @@ impl<T> SignIns<T> {
             .flatten()
             .filter(|account| self.reveal.includes(account));
         if !active
-            .map(|account| (&account.id, &account.arguments))
-            .eq(self.checks.iter().map(|check| (&check.agent, &check.arguments)))
+            .map(|account| (&account.id, &account.arguments, &account.variables))
+            .eq(self.checks.iter().map(|check| (&check.agent, &check.arguments, &check.variables)))
         {
             self.hide();
         }
@@ -195,6 +197,7 @@ mod tests {
             preferences: Vec::new(),
             missing_programs: vec![],
             arguments: None,
+            variables: Vec::new(),
             limits: Limits::NotYetKnown,
         }];
         let mut shown = SignIns::default();

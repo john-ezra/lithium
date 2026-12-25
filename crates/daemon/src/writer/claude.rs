@@ -18,7 +18,7 @@ pub fn claude(git: &Git, launching: LaunchSetup) -> WriteFn {
     let git = git.clone();
     Arc::new(move |writing| {
         let (git, setup) = (git.clone(), launching.now());
-        Box::pin(async move { write(&git, &setup, writing).await })
+        Box::pin(async move { write(&git, &setup?, writing).await })
     })
 }
 
@@ -132,8 +132,8 @@ impl Request<'_> {
         std::fs::write(&file, input).map_err(cannot)?;
         let input = File::open(&file).map_err(cannot)?;
         let configure = |command: &mut tokio::process::Command| {
+            account.apply(command);
             command.env(CLIENT_APP.0, &CLIENT_APP.1);
-            account.apply_home(command);
         };
         let ran = git.program("claude", folder, &args, Some(input), configure, WRITING_LIMIT).await?;
         let stdout = String::from_utf8_lossy(&ran.stdout).into_owned();

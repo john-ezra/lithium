@@ -365,7 +365,12 @@ impl Client {
 
     /// Follows the workspace, and waits for it whole. What else comes meanwhile is passed over.
     pub async fn workspace(&mut self) -> Workspace {
-        let workspace = self.subscribe(request::Workspace {}).await.expect("the workspace's stream opens");
+        self.workspace_asked(request::Workspace::default()).await
+    }
+
+    /// As [`Self::workspace`], asked as `asked` says.
+    pub async fn workspace_asked(&mut self, asked: request::Workspace) -> Workspace {
+        let workspace = self.subscribe(asked).await.expect("the workspace's stream opens");
         match self.streamed::<request::Workspace>(workspace).await {
             Streamed::Item(WorkspaceUpdate::Snapshot { workspace }) => *workspace,
             other => panic!("the workspace's stream did not begin whole: {other:?}"),

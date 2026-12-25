@@ -40,6 +40,7 @@ mod remembered;
 mod schedules;
 mod scratch;
 mod search;
+mod secrets;
 mod service;
 mod setup;
 mod skills;

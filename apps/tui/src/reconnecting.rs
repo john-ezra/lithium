@@ -526,7 +526,7 @@ impl Client {
 
     /// The workspace, read whole from its stream, past every line before it.
     async fn workspace(&mut self) -> Workspace {
-        let stream = self.send(request::Workspace {}).await;
+        let stream = self.send(request::Workspace::default()).await;
         loop {
             if let DaemonLine::Stream { stream: of, line } = self.line().await
                 && of == stream

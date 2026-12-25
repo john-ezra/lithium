@@ -586,6 +586,7 @@ mod tests {
             missing_programs: Vec::new(),
             name: agent.clone(),
             arguments: None,
+            variables: Vec::new(),
             limits: Limits::NoSource,
         };
         let projects = vec![Project { defaults, ..project(folder) }];

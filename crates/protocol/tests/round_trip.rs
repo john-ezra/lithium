@@ -681,7 +681,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         });
         round_trip(&line);
     }
-    round_trip(&ClientMessage::Workspace(request::Workspace {}));
+    round_trip(&ClientMessage::Workspace(request::Workspace { variables: true }));
     round_trip(&ClientMessage::Group(request::Group {}));
     round_trip(&ClientMessage::Schedules(request::Schedules {}));
     let states =
@@ -731,6 +731,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         missing_programs: Vec::new(),
         name: text.clone(),
         arguments: Some("--add-dir \"/a b\"".to_owned()),
+        variables: vec![
+            lithium_protocol::AccountVariable { name: "PLAIN".to_owned(), sensitive: false, value: Some(text.clone()) },
+            lithium_protocol::AccountVariable { name: "SENSITIVE".to_owned(), sensitive: true, value: None },
+        ],
         limits: Limits::NotYetKnown,
     };
     let other =
@@ -776,7 +780,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         not_loaded: Vec::new(),
     });
     round_trip(&empty);
-    let mut streamer = request::Workspace {}.streamer(RequestId(8));
+    let mut streamer = request::Workspace::default().streamer(RequestId(8));
     round_trip(&streamer.at(41, &empty));
     round_trip(&streamer.at(42, &WorkspaceUpdate::Unlisted { thread: ThreadId(1) }));
     round_trip(&WorkspaceUpdate::Writer { writer, writers: vec![text.clone()] });
@@ -798,6 +802,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         AccountChange::Rename { account: account.clone(), name: name.clone() },
         AccountChange::Remove { account: account.clone() },
         AccountChange::SetArguments { account: account.clone(), arguments: text.clone() },
+        AccountChange::SetVariable {
+            account: account.clone(),
+            name: name.clone(),
+            sensitive: true,
+            value: lithium_protocol::SecretValue(text.clone()),
+        },
+        AccountChange::RemoveVariable { account: account.clone(), name: name.clone() },
     ] {
         round_trip(&ClientMessage::ChangeAccount(request::ChangeAccount { change }));
     }

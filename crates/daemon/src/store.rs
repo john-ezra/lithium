@@ -48,6 +48,7 @@ struct Inner {
     home: Home,
     threads: PathBuf,
     machines: PathBuf,
+    secrets: PathBuf,
     projects: PathBuf,
     accounts: PathBuf,
     remembered: PathBuf,
@@ -326,6 +327,7 @@ impl Store {
         let threads = private_directory(directory, "threads")?;
         let content = private_directory(directory, "content")?;
         let machines = private_directory(directory, "machines")?;
+        let secrets = directory.join("secrets");
         let projects = directory.join(PROJECTS);
         let accounts = directory.join(ACCOUNTS);
         let (last_thread, remembered) = (directory.join(LAST_THREAD), directory.join("remembered"));
@@ -352,6 +354,7 @@ impl Store {
             home,
             threads,
             machines,
+            secrets,
             projects,
             accounts,
             remembered,
@@ -410,6 +413,10 @@ impl Store {
 
     pub(crate) fn machines(&self) -> &Path {
         &self.0.machines
+    }
+
+    pub(crate) fn secrets(&self) -> &Path {
+        &self.0.secrets
     }
 
     pub(crate) fn projects(&self) -> &Path {

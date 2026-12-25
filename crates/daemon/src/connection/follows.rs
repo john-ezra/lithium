@@ -57,14 +57,16 @@ impl Source<TerminalEvent, ()> for Option<Feed> {
 /// count. A connection that falls behind is sent it whole again.
 pub(super) struct WorkspaceFeed {
     linked: bool,
+    /// Whether the client asked for the accounts' variables, as [`lithium_protocol::request::Workspace`] says.
+    variables: bool,
     daemon: Arc<Daemon>,
     /// `None` until the workspace is next read whole.
     changes: Option<ListChanges>,
 }
 
 impl WorkspaceFeed {
-    pub(super) fn of(daemon: Arc<Daemon>, linked: bool) -> Self {
-        Self { daemon, linked, changes: None }
+    pub(super) fn of(daemon: Arc<Daemon>, linked: bool, variables: bool) -> Self {
+        Self { daemon, linked, variables, changes: None }
     }
 }
 
@@ -72,7 +74,7 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
     async fn next(&mut self) -> Streamed<(u64, WorkspaceUpdate), ()> {
         loop {
             let Some(changes) = &mut self.changes else {
-                let (at, mut workspace, changes) = whole(&self.daemon).await;
+                let (at, mut workspace, changes) = whole(&self.daemon, self.variables).await;
                 if self.linked {
                     for thread in &mut workspace.threads {
                         self.daemon.machines.linked_summary(thread);
@@ -92,7 +94,7 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
                     {
                         self.daemon.machines.linked_summary(thread);
                     }
-                    return Streamed::Item((number, update(&self.daemon, change)));
+                    return Streamed::Item((number, update(&self.daemon, change, self.variables)));
                 }
                 Err(RecvError::Lagged(_)) => self.changes = None,
                 Err(RecvError::Closed) => return Streamed::End(Ended::Failed(stopping())),
@@ -103,14 +105,14 @@ impl Source<(u64, WorkspaceUpdate), ()> for WorkspaceFeed {
 
 /// The workspace as it stands at the count it is read at, and its changes after. What the list leaves out is read
 /// after it, and so is as new, or newer, as the changes that follow say again.
-async fn whole(daemon: &Daemon) -> (u64, Workspace, ListChanges) {
+async fn whole(daemon: &Daemon, variables: bool) -> (u64, Workspace, ListChanges) {
     let (threads, changes, projects) = daemon.list();
     let (agents, remembered) = (daemon.agents(), daemon.remembered());
     let workspace = Workspace {
         favorites: daemon.machines.favorites(),
         agents: agents.offered(),
         choosing: agents.choosing(),
-        accounts: daemon.accounts().listed(agents),
+        accounts: daemon.accounts().listed_to(agents, variables),
         projects,
         remembered: remembered.choices(),
         threads,
@@ -129,7 +131,7 @@ fn stopping() -> Failure {
     Failure::failed("the daemon is stopping")
 }
 
-fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
+fn update(daemon: &Daemon, change: ListChange, variables: bool) -> WorkspaceUpdate {
     match change {
         ListChange::Listed(thread) => WorkspaceUpdate::Listed { thread },
         ListChange::Unlisted(thread) => WorkspaceUpdate::Unlisted { thread },
@@ -140,7 +142,7 @@ fn update(daemon: &Daemon, change: ListChange) -> WorkspaceUpdate {
         ListChange::Accounts => WorkspaceUpdate::Accounts {
             agents: daemon.agents().offered(),
             choosing: daemon.agents().choosing(),
-            accounts: daemon.accounts().listed(daemon.agents()),
+            accounts: daemon.accounts().listed_to(daemon.agents(), variables),
         },
         ListChange::ConfigurationChanged => WorkspaceUpdate::ConfigurationChanged,
         ListChange::Commands(agent, folder, commands) => WorkspaceUpdate::Commands { agent, folder, commands },
