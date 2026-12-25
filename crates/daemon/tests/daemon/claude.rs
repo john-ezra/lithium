@@ -2659,6 +2659,34 @@ async fn an_accounts_variables_are_what_its_claude_starts_with_on_the_turn_after
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_account_removed_starts_nothing_more_by_its_variables_and_one_made_again_gives_its_threads_its_own() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    let started_with = r#"printf '%s\n' "${TOKEN-unset}" >> "$1.variables"; "#;
+    let mut client = with_a_preset(&path, stand_in_after(&launches, "lasts", started_with)).await;
+    change_account(&mut client, variable("TOKEN", true, "first-token")).await;
+    let mut thread = client.start("claude_proxy", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+
+    change_account(&mut client, AccountChange::Remove { account: "claude_proxy".to_owned() }).await;
+    client.exchange(&mut thread, "Second").await;
+    change_account(&mut client, AccountChange::Add { provider: "claude".to_owned(), name: "Proxy".to_owned() }).await;
+    change_account(&mut client, variable("TOKEN", true, "second-token")).await;
+    client.exchange(&mut thread, "Third").await;
+
+    let started = std::fs::read_to_string(launches.with_extension("variables")).unwrap();
+    let started: Vec<&str> = started.lines().collect();
+    let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
+    let sent: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let sent: Vec<&str> = sent.iter().map(|message| message["message"]["content"].as_str().unwrap()).collect();
+    assert_eq!(
+        (started, sent),
+        (vec!["first-token", "second-token"], vec!["First", "Third"]),
+        "a program went on with a removed account's variables, or the thread did not take up the account made again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_sensitive_value_is_kept_in_a_private_file_of_its_own_and_told_to_no_one() {
     let path = SocketPath::new();
     let mut client = with_a_preset(&path, stand_in(&path.folder().join("launches"), "lasts")).await;

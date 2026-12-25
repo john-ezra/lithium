@@ -160,13 +160,19 @@ fn launch_label(account: &Account) -> String {
     }
 }
 
-fn removal_question(provider: &str, account: &str, isolated: bool) -> String {
-    if isolated {
-        return format!(
-            "Remove {account} from {provider}? Its threads will be unavailable after restart. Its folder and sign-in stay on this machine."
-        );
+fn removal_question(account: &Account) -> String {
+    let (provider, name) = (provider_name(&account.provider), &account.name);
+    // Its threads go on by what is left of it until the daemon restarts, which is nothing they may start by once its
+    // variables are gone.
+    let threads = if account.variables.is_empty() {
+        "Its threads will be unavailable after restart."
+    } else {
+        "Its variables are deleted, and its threads will be unavailable until it is added again."
+    };
+    if account.isolated {
+        return format!("Remove {name} from {provider}? {threads} Its folder and sign-in stay on this machine.");
     }
-    format!("Remove the {provider} preset {account}? Its threads will be unavailable after restart.")
+    format!("Remove the {provider} preset {name}? {threads}")
 }
 
 /// The terminal keeps a row by account id, the desktop by the account's place in the list.
@@ -210,8 +216,7 @@ impl<I> Row<I> {
         let id = account.id.clone();
         match self {
             Self::Account(_) if !account.is_first() => {
-                let question = removal_question(provider_name(&account.provider), &account.name, account.isolated);
-                Some((AccountChange::Remove { account: id }, question))
+                Some((AccountChange::Remove { account: id }, removal_question(account)))
             }
             Self::Variable(_, at) => {
                 let variable = account.variables.get(*at)?;

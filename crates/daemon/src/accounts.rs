@@ -105,7 +105,7 @@ pub struct LaunchSetup {
 struct Read {
     setup: Setup,
     /// Why no program may start as it says, in words for the user.
-    unreadable: Option<String>,
+    cannot_start: Option<String>,
 }
 
 /// A provider process opened before a refresh may still be using the previous login.
@@ -166,11 +166,12 @@ impl LaunchSetup {
         self.refreshed.send_replace(());
     }
 
-    /// The error says, for the user, why no program may start: one started without a variable whose saved value cannot
-    /// be read would run on other credentials than the account names.
+    /// The error says, for the user, why no program may start: one started without a variable the account had, whose
+    /// saved value cannot be read or which was removed with the account, would run on other credentials than the
+    /// account names.
     pub fn now(&self) -> Result<Setup, String> {
         let read = self.lock();
-        read.unreadable.clone().map_or_else(|| Ok(read.setup.clone()), Err)
+        read.cannot_start.clone().map_or_else(|| Ok(read.setup.clone()), Err)
     }
 
     /// Known even of a setup no program may start on.
@@ -178,13 +179,24 @@ impl LaunchSetup {
         self.lock().setup.home().map(Path::to_owned)
     }
 
-    fn set(&self, setup: Setup, unreadable: Option<String>) {
-        *self.lock() = Read { setup, unreadable };
+    fn set(&self, setup: Setup, cannot_start: Option<String>) {
+        *self.lock() = Read { setup, cannot_start };
+    }
+
+    /// The account was removed with its variables. Its threads still hold this, so nothing of the variables stays in
+    /// it, and no program starts by it, for the reason given, until an account is made again under its id.
+    fn forget_variables(&self, why: String) {
+        {
+            let mut read = self.lock();
+            read.setup.variables.clear();
+            read.cannot_start = Some(why);
+        }
+        self.login_changed.send_replace(());
     }
 
     #[cfg(test)]
     pub(crate) fn of(setup: Setup) -> Self {
-        Self { setup: Arc::new(Mutex::new(Read { setup, unreadable: None })), ..Self::default() }
+        Self { setup: Arc::new(Mutex::new(Read { setup, cannot_start: None })), ..Self::default() }
     }
 
     fn lock(&self) -> MutexGuard<'_, Read> {
@@ -403,6 +415,9 @@ impl File {
 
 struct Held {
     accounts: Vec<LoadedAccount>,
+    /// By its id, what each account removed since the daemon started had its programs start by, which its threads
+    /// still hold. An account made again under the id takes it up, and those threads go on as the new one says.
+    removed: HashMap<String, LaunchSetup>,
     enabled: BTreeSet<String>,
     takes_work: bool,
     missing: HashMap<String, Vec<String>>,
@@ -575,6 +590,7 @@ impl Accounts {
             .collect();
         let held = Held {
             accounts,
+            removed: HashMap::new(),
             enabled: file.enabled_providers,
             takes_work,
             missing: missing_programs(agents, takes_work),
@@ -959,8 +975,17 @@ impl Accounts {
         }
         match (index, removed) {
             (Some(index), true) => {
-                held.accounts.remove(index);
+                let account = held.accounts.remove(index);
                 agents.remove(&id);
+                if !account.stored.variables.is_empty() {
+                    // A thread of it would otherwise go on with them, or without them on other credentials.
+                    account.launching.forget_variables(format!(
+                        "{0} was removed, and its variables with it. Add {0} again in Settings > Providers > Launch \
+                         options to go on with its conversations.",
+                        account.stored.name
+                    ));
+                }
+                held.removed.insert(id.clone(), account.launching);
             }
             (Some(index), false) => {
                 let account = &mut held.accounts[index];
@@ -972,8 +997,11 @@ impl Accounts {
                 }
             }
             (None, _) => {
-                let account = LoadedAccount { stored, launching: first.another_account() };
+                let launching = held.removed.remove(&id).unwrap_or_else(|| first.another_account());
+                let account = LoadedAccount { stored, launching };
                 account.launch(&self.secrets);
+                // A thread of an account removed under this id may keep a program open that started as that one said.
+                account.launching.login_changed.send_replace(());
                 agents.add(&id, &account.stored.provider, account.launching.clone());
                 held.accounts.push(account);
             }
