@@ -74,15 +74,15 @@ pub struct Writer {
     pub options: Options,
 }
 
-impl Default for Writer {
-    fn default() -> Self {
-        let low =
-            OptionValue { id: "low".to_owned(), label: "Low".to_owned(), description: String::new(), default: false };
-        Self {
-            agent: "codex".to_owned(),
-            model: Some("gpt-6-luna".to_owned()),
-            options: BTreeMap::from([("reasoningEffort".to_owned(), low)]),
-        }
+impl Writer {
+    /// Antigravity offers its models when the writing session opens.
+    pub fn for_provider(provider: &str, agent: &str) -> Self {
+        let model = match provider {
+            "claude" => Some("haiku".to_owned()),
+            "codex" => Some("gpt-6-luna".to_owned()),
+            _ => None,
+        };
+        Self { agent: agent.to_owned(), model, options: Options::new() }
     }
 }
 
