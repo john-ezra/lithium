@@ -41,9 +41,13 @@ Shared actions reuse the same letters: `n` new, `r` rename, `d` delete, `j` next
 
 ### Direct keys, terminals, and search
 
-Search and the command palette also have direct shortcuts outside embedded terminals: `Ctrl+P` searches commands, projects, threads, and messages, and `Ctrl+K` opens the command palette. Both still work via `Leader f f` and `Leader f c`. Beyond those two, only repeated or local controls stay direct: `Alt+Arrow` focuses panes and columns, `Ctrl+Alt+Arrow` resizes an edge, `Tab` reviews a waiting request, `/` fills an empty pane, `Ctrl+V` attaches a clipboard image, and `Shift+PageUp` or `Shift+PageDown` scroll a terminal.
+Press `Alt+PageUp` or `Alt+PageDown` to move up or down the thread list, even across projects. Hold `Ctrl` as well to switch projects and pick up where you left off. These shortcuts work inside a terminal too. On a keyboard without page keys, use `Leader t k` and `Leader t j` for threads or `Leader p k` and `Leader p j` for projects.
 
-In a built-in terminal, your shell gets every other key, including `Ctrl+P`, `Ctrl+K`, and `Ctrl+C`. The leader still works there: `Leader v t` hides open terminals while leaving their shells running, and `Leader s q` quits. Use `Alt+Arrow` to return to the conversation with the terminal visible, or press the leader twice to send it to the shell.
+Outside a terminal, `Ctrl+P` searches commands, projects, threads, and messages, and `Ctrl+K` opens the command palette. Inside a terminal, use `Leader f f` and `Leader f c` instead. The shell keeps `Ctrl+P`, `Ctrl+K`, and `Ctrl+C`.
+
+Use `Alt+Arrow` to focus a pane or column and `Ctrl+Alt+Arrow` to resize a pane. Press `Shift+PageUp` or `Shift+PageDown` to scroll terminal history, `Leader v t` to hide terminals while leaving their shells running, or `Leader s q` to quit. Press the leader twice to send it to the shell.
+
+In the conversation, `Tab` reviews a waiting request and `Ctrl+V` attaches a clipboard image. In an empty pane, `/` lets you choose what to show.
 
 Press `Leader s k` at any time for the full key guide. If a Linux input method such as fcitx5 claims `Ctrl+Space`, free it there or change the leader in [custom keybindings](TECHNICAL.md#custom-keybindings), where you can also bind direct shortcuts of your own.
 
