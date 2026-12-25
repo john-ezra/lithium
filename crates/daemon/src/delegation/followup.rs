@@ -4,7 +4,7 @@
 use super::follow;
 use crate::daemon::Daemon;
 use crate::thread::{Sent, SentMessage, TaskStart, Thread};
-use lithium_protocol::{Action, At, ItemId, Joined, Selection, Task, ThreadId};
+use lithium_protocol::{Action, At, ItemId, Joined, Selection, SendId, Task, ThreadId};
 use std::sync::Arc;
 
 /// Who wrote a message a thread is sent.
@@ -58,22 +58,23 @@ pub(crate) fn send(
     if let Some(agent) = &another {
         daemon.agents().require(agent)?;
     }
-    let selection = sent.selection.clone();
+    let (selection, send_id) = (sent.selection.clone(), sent.send_id);
     let Some(Sent { at, message, joined }) = thread.send(sent)? else {
         return Ok(None);
     };
-    let (task, at) = match task_of(daemon, thread, another, selection, author) {
+    let (task, at) = match task_of(daemon, thread, send_id, another, selection, author) {
         Some((task, begun)) => (Some(task), at.and(begun)),
         None => (None, at),
     };
     Ok(Some(Taken { task, at, message, joined }))
 }
 
-/// With where the parent took a task it began. `another` is the agent the thread goes on with, where the message names
-/// one it is not on.
+/// The task the message `thread` took as `send_id` is part of, with where the parent took a task it began. `another`
+/// is the agent the thread goes on with, where the message names one it is not on.
 fn task_of(
     daemon: &Daemon,
     thread: &Arc<Thread>,
+    send_id: SendId,
     another: Option<String>,
     selection: Option<Selection>,
     author: Author,
@@ -95,12 +96,15 @@ fn task_of(
         Some(agent) => (agent, selection),
         None => (thread.runs_on().0, thread.selection().map(|held| selection.unwrap_or(held))),
     };
+    // Titled as the thread is by now, as T3 Code titles a follow-up task: as it was delegated, unless renamed since.
+    let title = thread.title();
     let begun = parent.tasks().start(None, |id, after| Task {
         id,
         child: thread.id(),
+        child_message: Some(send_id),
         machine: None,
         member: None,
-        title: from.title,
+        title,
         agent,
         selection,
         request: None,

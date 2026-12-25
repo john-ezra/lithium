@@ -17,6 +17,7 @@ fn a_thread_whose_subagent_still_runs_stands_waiting_until_it_ends() {
     let task = lithium_protocol::Task {
         id: 1,
         child: ThreadId(7),
+        child_message: None,
         machine: None,
         member: None,
         title: "Survey the parser".to_owned(),

@@ -114,6 +114,7 @@ fn a_folded_turn_keeps_its_last_reply_a_task_still_running_and_the_work_of_a_tur
     let task = Task {
         id: 1,
         child: ThreadId(7),
+        child_message: None,
         machine: None,
         member: None,
         title: "Review the diff".to_owned(),
