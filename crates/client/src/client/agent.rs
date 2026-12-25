@@ -31,6 +31,18 @@ impl Client {
         self.ask(move |daemons| daemons.provider_sign_in(machine, agent))
     }
 
+    pub fn provider_login_status(&self, machine: Machine, agent: String) -> Ticket {
+        self.ask(move |daemons| daemons.provider_login_status(machine, agent))
+    }
+
+    pub fn provider_login(&self, machine: Machine, agent: String) -> Ticket {
+        self.ask(move |daemons| daemons.provider_login(machine, agent))
+    }
+
+    pub fn provider_login_input(&self, machine: Machine, session: lithium_protocol::SendId, bytes: Vec<u8>) -> Ticket {
+        self.ask(move |daemons| daemons.provider_login_input(machine, session, bytes))
+    }
+
     pub fn toggle_favorite(&self, machine: Machine, agent: String, id: String) {
         self.change(move |daemons| daemons.toggle_favorite(machine, &agent, &id));
     }
