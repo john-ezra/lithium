@@ -248,6 +248,25 @@ pub struct SentMessage {
     pub unattended: bool,
 }
 
+/// A message new to the thread.
+pub(crate) struct Sent {
+    /// Where it took effect.
+    pub at: At,
+    pub message: ItemId,
+    pub joined: Joined,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Joined {
+    /// No turn ran and nothing waited ahead of it, so its turn starts now.
+    Started,
+    /// It waits for a turn of its own.
+    Queued,
+    /// The running turn's agent was handed it, as [`SentMessage::steer`] asked. It waits there until the agent takes it
+    /// in, and for a turn of its own if the turn ends first.
+    Steered,
+}
+
 #[cfg(test)]
 impl SentMessage {
     pub(crate) fn typed(text: impl Into<String>) -> Self {
@@ -374,16 +393,15 @@ impl Thread {
     /// A message whose `send_id` the thread holds already is one sent again, and changes nothing, whatever its text.
     /// The message is taken only once the thread's file has it, before anyone is told it waits; on error, in words for
     /// the user, nothing of it is in the thread. A thread deleted, or whose daemon is stopping, takes nothing and says
-    /// nothing here, as its clients are told of that otherwise. Returns, of a message new to the thread, where it took
-    /// effect.
-    pub fn send(&self, sent: SentMessage) -> Result<Option<At>, String> {
+    /// nothing here, as its clients are told of that otherwise. Returns, of a message new to the thread, how it joined.
+    pub fn send(&self, sent: SentMessage) -> Result<Option<Sent>, String> {
         self.standing.borrow().require_work()?;
         // Another agent than the thread's may run where the thread's may not.
         if sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
             require_enabled(&self.attendance.lock().enabled)?;
         }
         let SentMessage { text, send_id, agent, selection, steer, attachments, unattended } = sent;
-        let (added, at, stopping) = {
+        let (added, at, stopping, starts) = {
             let mut state = self.record.lock();
             let thread = state.log.thread();
             let command = goal::command(&text).filter(|_| attachments.is_empty());
@@ -393,16 +411,20 @@ impl Thread {
             let Some(added) = state.wait(text, send_id, agent, selection, attachments, unattended)? else {
                 return Ok(None);
             };
-            (added, state.log.at(), stopping)
+            let next = state.log.thread().next_waiting().map(|next| next.id);
+            (added, state.log.at(), stopping, !state.turn.running() && next == Some(added))
         };
         self.wake_answering();
-        if let Some(turn) = steer {
-            self.send_now(added, turn);
-        }
+        let steered = steer.is_some_and(|turn| self.send_now(added, turn));
         if let Some(turn) = stopping {
             self.interrupt(turn);
         }
-        Ok(Some(at))
+        let joined = match (steered, starts) {
+            (true, _) => Joined::Steered,
+            (false, true) => Joined::Started,
+            (false, false) => Joined::Queued,
+        };
+        Ok(Some(Sent { at, message: added, joined }))
     }
 
     pub fn resume(&self) -> At {
@@ -637,10 +659,18 @@ impl Thread {
         state.log.at()
     }
 
-    /// Changes nothing now: the agent's turn takes the message up later, if at all.
-    pub(crate) fn send_now(&self, message: ItemId, turn: ItemId) {
+    /// Changes nothing now: the agent's turn takes the message up later, if at all. Whether the agent was handed it.
+    pub(crate) fn send_now(&self, message: ItemId, turn: ItemId) -> bool {
         let state = self.record.peek();
-        state.turn.send_now(&state.log, message, turn);
+        state.turn.send_now(&state.log, message, turn)
+    }
+
+    /// Ends the running turn so that `message`, which waits, is answered next: ahead of every other message but a wake
+    /// and one the agent was handed to open a turn. False, with nothing changed, where the message is held or no turn
+    /// runs to be ended.
+    pub(crate) fn restart_with(&self, message: ItemId) -> bool {
+        let state = &mut *self.record.lock();
+        state.turn.restart_with(&mut state.log, message)
     }
 
     pub fn hold_waiting(&self) {

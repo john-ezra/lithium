@@ -293,15 +293,35 @@ impl TurnState {
         waits.then(|| log.thread().waiting.iter().find(|waiting| waiting.id == message)).flatten()
     }
 
-    pub(super) fn send_now(&self, log: &Log, message: ItemId, turn: ItemId) {
-        let Some(running) = &self.live else { return };
+    /// Whether the agent was handed the message.
+    pub(super) fn send_now(&self, log: &Log, message: ItemId, turn: ItemId) -> bool {
+        let Some(running) = &self.live else { return false };
         let taken_up = running.pending.is_none() && log.thread().running_turn == Some(turn);
-        let Some(waiting) = self.users_waiting(log, message) else { return };
+        let Some(waiting) = self.users_waiting(log, message) else { return false };
         // One for another agent needs a turn of its own, as T3 Code has it wait for the one that runs.
         let here = waiting.agent.as_ref().is_none_or(|agent| *agent == log.thread().agent);
-        if taken_up && here && running.interrupt.is_some() && !super::is_command(&waiting.text) {
-            let _ = running.to_agent.send(FromUser::Steer(message));
+        let steers = taken_up && here && running.interrupt.is_some() && !super::is_command(&waiting.text);
+        steers && running.to_agent.send(FromUser::Steer(message)).is_ok()
+    }
+
+    /// As [`super::Thread::restart_with`] says.
+    pub(super) fn restart_with(&mut self, log: &mut Log, message: ItemId) -> bool {
+        let held = self.users_waiting(log, message).map(|waiting| waiting.held);
+        if held != Some(false) || !self.running() || self.interrupted() {
+            return false;
         }
+        // One the agent's program holds unread is left to a turn of its own as this turn ends, so it is passed too.
+        let thread = log.thread();
+        let stays = |id: &ItemId| thread.is_wake(*id) || self.pending() == Some(*id) || self.handed == Some(*id);
+        let mut ahead = thread.waiting.iter().map(|waiting| waiting.id).take_while(|id| *id != message);
+        if let Some(before) = ahead.find(|id| !stays(id)) {
+            let moved = ThreadEvent::WaitingMoved { item: message, before: Some(before) };
+            if self.change_waiting(log, message, moved).is_err() {
+                return false;
+            }
+        }
+        self.interrupt(log, None, false);
+        true
     }
 
     /// Once the file has the change whole, the message is the agent's until the turn ends.
