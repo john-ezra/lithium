@@ -354,7 +354,7 @@ Management starts off. Turn it on in **Settings > Skills & Instructions** to lin
 
 The hub keeps a private copy of every shared skill, the shared global file and supporting documents. Its local selections control which files it uses. Members send and receive updates through the hub and keep working on local copies while it is offline. Moving the hub transfers the shared library.
 
-Use **Stop sharing** to end updates and keep existing files and links on each machine. Starting again creates a fresh shared library from the folder you approve, even on the same machine. To add or remove recipients while keeping the current library, change the selection of machines.
+Use **Stop sharing** to end updates and keep existing files and links on each machine. Starting again creates a fresh shared library from the folder you approve, even on the same machine. To add or remove recipients while keeping the current library, change the selection of machines. If sharing restarts while a review is open, review the new library before saving. A deleted skill stays recoverable in its original folder for the rest of its 30 days. Choosing **Recover skill** shares it with the current recipients.
 
 When upgrading an existing group, update the hub first. Reconnect machines with shared files so the hub can collect their latest versions before you take them offline.
 

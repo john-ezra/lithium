@@ -631,6 +631,33 @@ async fn an_unchanged_peer_applies_only_confirmed_removals_and_can_recover_the_w
 }
 
 #[tokio::test]
+async fn starting_again_keeps_deleted_skills_recoverable_only_by_a_fresh_choice() {
+    let (hub, member, _) = paired().await;
+    let source = hub.machines.key().unwrap().public().member_id();
+    let enabled = [source.clone(), member.machines.key().unwrap().public().member_id()].into();
+    let plan = SkillDistribution { source: Some(source), enabled };
+    let name = "skills/review";
+    let file = hub.create_library().await.join(name).join("SKILL.md");
+    fs::create_dir(file.parent().unwrap()).unwrap();
+    fs::write(&file, "recoverable").unwrap();
+    hub.distribute(plan.clone()).await;
+    let item = library_item(&hub, name).await;
+    hub.configure(Configure::Delete(item.key)).await;
+    let restore =
+        |item: lithium_protocol::configuration::LibraryItem| Configure::Restore { key: item.key, backup: Some(0) };
+    let old = restore(library_item(&hub, name).await);
+    hub.distribute(Default::default()).await;
+    hub.distribute(plan).await;
+    let _ = hub.ask(MachinesRequest::Configure { machine: None, action: old }).await;
+    member.sync("Mac mini").await;
+    let copy = member.store.home().path().join(name).join("SKILL.md");
+    assert!(!file.exists() && !copy.exists());
+    hub.configure(restore(library_item(&hub, name).await)).await;
+    member.sync("Mac mini").await;
+    assert_eq!(fs::read_to_string(copy).unwrap(), "recoverable");
+}
+
+#[tokio::test]
 async fn a_concurrent_edit_survives_group_deletion_and_is_available_for_resolution() {
     let (desk, laptop, _) = paired().await;
     let name = "docs/guide.md";
