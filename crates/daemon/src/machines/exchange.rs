@@ -30,17 +30,6 @@ const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
-    EnvironmentStatus {
-        project: lithium_protocol::ProjectId,
-        expected: Box<super::projects::environment::Sharing>,
-    },
-    Environment {
-        project: lithium_protocol::ProjectId,
-        action: Box<lithium_protocol::environment::EnvironmentAction>,
-    },
-    PrivateFile {
-        request: Box<super::projects::environment::Transfer>,
-    },
     Hub {
         operation: Box<super::hub::Operation>,
     },
@@ -91,8 +80,6 @@ impl Request {
                 )
             }
             Self::Library { packet } => roster.full(own) && roster.receives_library(caller) && packet.report_only(),
-            // The source checks the caller, checkout, file and revision again before handing over any bytes.
-            Self::PrivateFile { .. } => roster.full(own),
             _ => false,
         }
     }
@@ -101,15 +88,6 @@ impl Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
-    EnvironmentStatus {
-        result: Result<std::collections::BTreeMap<String, String>, String>,
-    },
-    Environment {
-        result: Result<Box<lithium_protocol::environment::ProjectEnvironment>, String>,
-    },
-    PrivateFile {
-        bytes: Option<lithium_protocol::Bytes>,
-    },
     Hub {
         result: Result<super::hub::Outcome, String>,
     },
@@ -842,15 +820,6 @@ impl Machines {
                 }
                 Some(Request::Manage { route, action }) => {
                     Ok(Answer::Managed { result: self.receive_management(caller, route, action).await })
-                }
-                Some(Request::EnvironmentStatus { project, expected }) => {
-                    Ok(Answer::EnvironmentStatus { result: self.shared_status(project, &expected).await })
-                }
-                Some(Request::Environment { project, action }) => {
-                    Ok(Answer::Environment { result: self.environment(project, *action).await.map(Box::new) })
-                }
-                Some(Request::PrivateFile { request }) => {
-                    Ok(Answer::PrivateFile { bytes: self.private_file(caller, *request).await.ok() })
                 }
                 Some(Request::Catalogue { packet }) => self
                     .catalogue_packet(caller, Some(*packet))

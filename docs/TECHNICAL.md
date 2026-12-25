@@ -596,7 +596,7 @@ lithium pair (--switch-off | --switch-on) <name>
 lithium pair --forget <name>
 ```
 
-One full machine is the hub. It approves membership and roles, and publishes shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay on the owning machine. A full member connects directly to a Worker to delegate, follow, and stop tasks.
+One full machine is the hub. It approves membership and roles, and publishes shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay on the owning machine. The hub arranges a direct connection when one machine first needs another. Threads, terminals, delegated tasks and private file transfers share that connection. A full member uses it to delegate, follow, and stop tasks on a Worker. A Worker can use it only to fetch the private files a full member chose for its checkout. If the hub goes offline, existing connections remain available, including for follow-ups after a task ends. New connections and reconnections need the hub. When upgrading from a version that opens a separate connection for each task, update all machines in the group. Earlier versions cannot use shared work connections. No machine takes over automatically.
 
 ### Group permissions and upgrades
 

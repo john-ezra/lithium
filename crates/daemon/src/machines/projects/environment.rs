@@ -1,7 +1,7 @@
 //! The hub orders revisions. Only a participating checkout knows which bytes a revision names.
 mod joining;
+mod peer;
 mod sync;
-pub(in crate::machines) use sync::Transfer;
 
 use super::{Checkout, Definitions, Machines, PublicKey, Roster, files};
 use crate::git::Git;
@@ -278,7 +278,7 @@ impl Machines {
     }
 
     pub(crate) async fn environment(
-        &self,
+        self: &Arc<Self>,
         project: ProjectId,
         action: EnvironmentAction,
     ) -> Result<ProjectEnvironment, String> {
@@ -315,13 +315,13 @@ impl Machines {
     }
 
     pub(crate) async fn destination_status(
-        &self,
+        self: &Arc<Self>,
         target: &EnvironmentCheckout,
         source: &ProjectEnvironment,
     ) -> Result<BTreeMap<String, String>, String> {
-        use crate::machines::exchange::{Answer, Request};
+        use peer::{Answer, Request};
         let machine = target.machine.as_deref().ok_or(CHANGED)?;
-        let (key, addresses) = self.settings_target(machine)?;
+        let (key, _) = self.settings_target(machine)?;
         let expected = self.environment_view(source.here.project, &self.roster()?)?.sharing;
         if key.member_id() != target.id.member
             || expected.plan != source.choices.shared
@@ -330,14 +330,14 @@ impl Machines {
             return Err(CHANGED.into());
         }
         let request = Request::EnvironmentStatus { project: target.id.project, expected: Box::new(expected) };
-        let Ok(Answer::EnvironmentStatus { result }) = self.ask(&key, addresses, &request).await else {
+        let Ok(Answer::EnvironmentStatus { result }) = self.ask_project(key, &request).await else {
             return Err("No reply from that checkout. Check again before running setup.".into());
         };
         result
     }
 
     pub(in crate::machines) async fn shared_status(
-        &self,
+        self: &Arc<Self>,
         project: ProjectId,
         expected: &Sharing,
     ) -> Result<BTreeMap<String, String>, String> {
@@ -393,7 +393,7 @@ impl Machines {
 
 impl Machines {
     pub(crate) async fn supply_secret(
-        &self,
+        self: &Arc<Self>,
         project: ProjectId,
         expected: EnvironmentChoices,
         file: &str,

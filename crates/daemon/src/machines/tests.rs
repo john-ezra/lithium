@@ -9,6 +9,7 @@ use lithium_protocol::machines::{MachineKind, Member, PairingGoal, PairingPlan};
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::Path;
+use tokio::sync::mpsc;
 
 pub(super) struct Daemon {
     pub(super) machines: Arc<Machines>,
@@ -52,11 +53,12 @@ impl Daemon {
         self.listen_for_links(mpsc::unbounded_channel().0).await
     }
 
-    async fn listen_for_links(&mut self, serve: mpsc::UnboundedSender<DuplexStream>) -> SocketAddr {
+    async fn listen_for_links(&mut self, serve: mpsc::UnboundedSender<Channel>) -> SocketAddr {
         let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
         let first = place.bind().await;
         let address = first.as_ref().unwrap().1;
-        self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first, serve)));
+        self.machines.work.listening(serve);
+        self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first)));
         address
     }
 
@@ -87,9 +89,13 @@ impl Daemon {
     }
 
     fn serving() -> Self {
+        Self::serving_links(mpsc::unbounded_channel().0)
+    }
+
+    fn serving_links(serve: mpsc::UnboundedSender<Channel>) -> Self {
         let mut daemon = Self::new();
         let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
-        daemon.listening = Some(tokio::spawn(daemon.machines.keep_listening(vec![place], mpsc::unbounded_channel().0)));
+        daemon.listening = Some(tokio::spawn(daemon.machines.keep_listening(vec![place], serve)));
         daemon
     }
 
@@ -447,12 +453,15 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     let address = target.listen_for_links(serve).await;
     let code = target.allow("Laptop").await;
     assert_eq!(caller.pair("Desk", address, &code).await, MachinesAnswer::Done);
-    let (_stream, _transport) =
+    let (mut stream, _transport) =
         link::dial(LINK, address, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
             .await
             .map_err(|_| "handshake failed")
             .unwrap();
 
+    // A handshake without an encrypted introduction must never be served or counted.
+    stream.shutdown().await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     assert!(links.try_recv().is_err());
     let member = &target.list().await[0];
     assert!(!member.connected && member.last_connected.is_none());
@@ -578,41 +587,60 @@ fn a_lan_place_takes_a_port_and_answers_only_nearby_machines() {
 
 #[tokio::test]
 async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another() {
-    let mut hub = Daemon::new();
+    use super::broker::{READY, THREADS};
+    use super::streams::Streams;
+
     let (serve, mut links) = mpsc::unbounded_channel();
-    let address = hub.listen_for_links(serve).await;
-    let caller = Daemon::serving();
+    let hub = Daemon::serving_links(serve);
+    let address = loop {
+        if let Some(at) = lock(&hub.machines.listening).first().copied() {
+            break at;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    // A connection lasts only while its machine can serve the streams the other end opens.
+    let (serve, _served) = mpsc::unbounded_channel();
+    let caller = Daemon::serving_links(serve);
     assert_eq!(caller.pair("Hub", address, &hub.allow("Laptop").await).await, MachinesAnswer::Done);
-    caller.machines.clone().exchange(hub.machines.key().unwrap().public(), vec![address]).await;
+    let hub_key = hub.machines.key().unwrap().public();
+    caller.machines.clone().exchange(hub_key, vec![address]).await;
     let stale = caller.machines.roster().unwrap().permissions;
-    let channel = caller.machines.link("Hub").await.map_err(|e| e.for_agent()).unwrap();
-    let (mut local, peer) = tokio::io::duplex(128);
-    let (reader, writer) = tokio::io::split(peer);
-    let carrying = tokio::spawn(carry(channel, reader, writer));
+    let mut local = caller.machines.link("Hub").await.map_err(|e| e.for_agent()).unwrap().stream;
     let mut remote = links.recv().await.unwrap();
+    assert_eq!(remote.admitted(&hub.machines).await.unwrap(), Some(THREADS));
     local.write_all(b"connected").await.unwrap();
     let mut message = [0; 9];
-    remote.read_exact(&mut message).await.unwrap();
+    remote.stream.read_exact(&mut message).await.unwrap();
     assert_eq!(&message, b"connected");
     let change = MachinesRequest::SetKind { machine: Some("Laptop".into()), kind: MachineKind::Worker };
     let answer = hub.ask(change).await;
     assert!(matches!(answer, MachinesAnswer::Kind { kind: MachineKind::Worker, .. }), "{answer:?}");
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), remote.read_u8()).await.unwrap().unwrap_err().kind(),
+        tokio::time::timeout(Duration::from_secs(5), remote.stream.read_u8()).await.unwrap().unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
-    drop(local);
-    carrying.await.unwrap().ok();
-    // Use the old full decision directly. Do not ask the caller to enforce its new role.
-    let hub_key = hub.machines.key().unwrap().public();
-    let (mut stream, mut transport) =
+    // A Worker keeps a connection, to take work on. Open a stream on one with the old full decision, by hand, so
+    // that nothing asks the caller to enforce its new role.
+    let (mut socket, mut transport) =
         link::dial(LINK, address, &caller.machines.key().unwrap(), &hub_key).await.map_err(|_| "handshake").unwrap();
-    exchange::send(&mut stream, &mut transport, &stale).await.unwrap();
-    let response = exchange::receive::<permissions::Permissions>(&mut stream, &mut transport).await.unwrap().unwrap();
+    exchange::send(&mut socket, &mut transport, &stale).await.unwrap();
+    let response = exchange::receive::<permissions::Permissions>(&mut socket, &mut transport).await.unwrap().unwrap();
     assert_eq!(response.kind(caller.machines.key().unwrap().public()), Some(MachineKind::Worker));
-    exchange::send(&mut stream, &mut transport, &0u64).await.unwrap();
-    assert_eq!(exchange::receive::<bool>(&mut stream, &mut transport).await.unwrap(), Some(false));
-    assert!(links.try_recv().is_err());
+    exchange::send(&mut socket, &mut transport, &0u64).await.unwrap();
+    noise::write_transport(&mut socket, &mut transport, &[]).await.unwrap();
+    assert_eq!(noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.unwrap(), [READY]);
+    let (streams, driver) = Streams::pair(true);
+    let (network, wire) = tokio::io::duplex(64 * 1024);
+    let carrying = tokio::spawn(async move {
+        tokio::select! {
+            _ = driver.run(wire, |_| Ok(())) => {}
+            _ = link::transport(socket, transport, network) => {}
+        }
+    });
+    streams.open().await.unwrap().write_u8(THREADS).await.unwrap();
+    let mut reopened = links.recv().await.unwrap();
+    assert_eq!(reopened.admitted(&hub.machines).await.unwrap(), None);
+    carrying.abort();
 }
 
 #[tokio::test]
@@ -763,11 +791,6 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
         manage(Management::Startup(None)),
         manage(Management::PersonalSkills),
         manage(Management::Configure(lithium_protocol::configuration::Configure::Inspect)),
-        Request::EnvironmentStatus { project: lithium_protocol::ProjectId(1), expected: Box::default() },
-        Request::Environment {
-            project: lithium_protocol::ProjectId(1),
-            action: Box::new(lithium_protocol::environment::EnvironmentAction::Inspect),
-        },
         Request::Library { packet: Box::default() },
         Request::Linear(Default::default()),
         Request::Hub {
@@ -778,6 +801,17 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
         },
     ] {
         assert!(ask(request).await.is_err());
+    }
+    // A project's requests travel on a work stream, which a Worker may open. Each answers to its caller's role too.
+    let inspect = lithium_protocol::environment::EnvironmentAction::Inspect;
+    for request in [
+        serde_json::json!({ "Environment": { "project": 1, "action": inspect } }),
+        serde_json::json!({ "EnvironmentStatus": { "project": 1, "expected": projects::environment::Sharing::default() } }),
+    ] {
+        let (mut asking, serving) = tokio::io::duplex(64 * 1024);
+        asking.write_all(&lithium_protocol::encode(&request)).await.unwrap();
+        hub.machines.serve_project(peer.public(), serving).await.unwrap();
+        assert_eq!(asking.read_to_end(&mut Vec::new()).await.unwrap(), 0);
     }
     let status = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
     assert!(matches!(hub.ask(status).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));

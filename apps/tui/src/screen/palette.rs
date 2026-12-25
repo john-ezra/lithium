@@ -317,7 +317,7 @@ impl Screen {
                     self.action_row(app, command).and_then(|spot| self.list.title_of(spot))
                 }
                 Some(Instance::Pane(opened)) => match opened.companion {
-                    Companion::Child(id) => self.daemons.thread(id).map(|t| t.title().into_owned()),
+                    Companion::Child(id) => self.daemons.thread(id).map(|thread| thread_title(&thread)),
                     _ => None,
                 },
                 _ if !searching::acts_on_page(command) => None,

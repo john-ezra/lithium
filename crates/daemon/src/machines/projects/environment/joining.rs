@@ -7,6 +7,7 @@ use lithium_protocol::environment::{CheckoutId, SharedFiles};
 use lithium_protocol::{MemberId, ProjectId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -86,7 +87,7 @@ impl Machines {
     /// Takes part in the files the checkout `from` shares, with `files` of its own shared too. Returns once they are
     /// here, or with what kept each of the rest.
     pub(crate) async fn join_environment(
-        &self,
+        self: &Arc<Self>,
         project: ProjectId,
         from: &CheckoutId,
         files: &BTreeSet<String>,
@@ -144,7 +145,7 @@ impl Machines {
     }
 
     async fn wait_for_files(
-        &self,
+        self: &Arc<Self>,
         project: ProjectId,
         mut kept: BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, String>, String> {
@@ -172,7 +173,7 @@ impl Machines {
         Ok(())
     }
 
-    async fn share(&self, project: ProjectId, change: impl Fn(&mut SharedFiles)) -> Result<(), String> {
+    async fn share(self: &Arc<Self>, project: ProjectId, change: impl Fn(&mut SharedFiles)) -> Result<(), String> {
         for _ in 0..TRIES {
             let expected = self.environment_view(project, &self.roster()?)?.choices();
             let mut choices = expected.clone();
@@ -189,7 +190,7 @@ impl Machines {
     }
 
     /// Each shared file that is not here in its current copy, with why.
-    async fn missing(&self, project: ProjectId) -> Result<BTreeMap<String, String>, String> {
+    async fn missing(self: &Arc<Self>, project: ProjectId) -> Result<BTreeMap<String, String>, String> {
         let _guard = self.environments.editing(project).await;
         let mut view = self.environment_view(project, &self.roster()?)?;
         view.verify(&self.environments.git).await?;

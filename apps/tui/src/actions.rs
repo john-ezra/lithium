@@ -11,6 +11,7 @@ use crate::keys::{key_named, press};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::agents::thread_title;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::GitAct;
 use lithium_client::git_actions::{self, GitActions, Outcome, Pending, Read, Said};
@@ -522,7 +523,7 @@ impl Dialog for Actions {
         let Some(thread) = around.thread() else { return };
         let folder = one_line(app, &folder_as_shown(&thread.folder, around.home()));
         let (down, reachable) = (around.down(), around.reachable());
-        Actions::draw(self, app, &thread.title(), &folder, down, reachable);
+        Actions::draw(self, app, &thread_title(&thread), &folder, down, reachable);
     }
 }
 

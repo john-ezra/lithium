@@ -7,7 +7,7 @@
 //! app that has none of it yet draws nothing there.
 
 use crate::addresses;
-use crate::agents::{Agent, AgentGroup};
+use crate::agents::{Agent, AgentGroup, thread_title};
 use crate::amounts::dollars;
 use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
@@ -304,7 +304,7 @@ fn panes(Workspace { panes, changes }: &Workspace, thread: Option<&Thread>) -> S
 }
 
 fn title(thread: Option<&Thread>) -> String {
-    let title = thread.map(|thread| thread.title().into_owned()).filter(|title| !title.trim().is_empty());
+    let title = thread.map(thread_title).filter(|title| !title.trim().is_empty());
     title.unwrap_or_else(|| NEW.to_owned())
 }
 

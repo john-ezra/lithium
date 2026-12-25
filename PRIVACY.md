@@ -36,7 +36,7 @@ A full `lithium uninstall` keeps local data by default. Its optional cleanup del
 
 ## What paired machines share
 
-Pair only your own machines. A full member (Controller or Both) can manage the group, open conversations, files and terminals on other machines, and run agents with the accounts signed in there. Full members keep project paths, thread titles, linked work and usage totals across the group. Titles can include your first line. A compromised full member can expose the whole group.
+Pair only your own machines. A full member (Controller or Both) can manage the group, open conversations, files and terminals on other machines, and run agents with the accounts signed in there. The hub knows which machines ask to connect. Conversations, terminals and private project files travel directly between the machines using them over encrypted connections. Full members keep project paths, thread titles, linked work and usage totals across the group. Titles can include your first line. A compromised full member can expose the whole group.
 
 A Worker can receive delegated tasks. It sees the task, its context and the files and tools available where it runs. A full machine can follow and stop the task. Workers cannot open work on other machines, read the group’s catalogue, publish skills or instructions, change membership or manage other machines. Treat the contents of a task and any files, instructions or credentials you give a Worker as visible to that machine.
 

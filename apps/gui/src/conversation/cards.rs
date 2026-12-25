@@ -12,6 +12,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
+use lithium_client::agents::task_name;
 use lithium_client::conversation::words;
 use lithium_client::data::{Task, TaskStatus};
 
@@ -66,7 +67,7 @@ fn card(task: &Task, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyEl
         .pl(UNIT * 3.)
         .line_height(LINE)
         .child(standing)
-        .child(div().child(one_line(&task.title)))
+        .child(div().child(one_line(task_name(task))))
         .child(div().child(runs_on))
         .children((!detail.is_empty()).then(|| div().text_color(colors.muted).child(detail.join("\n"))))
         .when_some(drawing.chosen(Mark::Card(task.id), cx), |card, chosen| card.bg(chosen))

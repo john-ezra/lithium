@@ -255,7 +255,7 @@ impl Screen {
             About::Thread => {
                 let thread = self.model_of(self.chat_acted_on()).thread_shown();
                 let child = match self.stack().keyed_companion() {
-                    Some(Companion::Child(id)) => self.daemons.thread(id).map(|thread| thread.title().into_owned()),
+                    Some(Companion::Child(id)) => self.daemons.thread(id).map(|thread| thread_title(&thread)),
                     _ => None,
                 };
                 let titled =

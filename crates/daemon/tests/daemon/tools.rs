@@ -970,15 +970,13 @@ async fn wait_for_address(path: &SocketPath, name: &str) {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
-    let (path, far) = (SocketPath::new(), SocketPath::new());
+async fn introduced(path: &SocketPath, far: &SocketPath, child: Agents) -> (SocketPath, Claude) {
     let hub = SocketPath::new();
     let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
     crate::client::start_daemon_listening(&hub, agents(&hub, Duration::from_millis(5)).0, loopback);
-    crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
-    let _claude = start_daemon(&path);
-    for (member, name) in [(&far, "Mac mini"), (&path, "Framework")] {
+    crate::client::start_daemon_listening(far, child, loopback);
+    let claude = start_daemon(path);
+    for (member, name) in [(far, "Mac mini"), (path, "Framework")] {
         let (code, address) = code_from(&hub, name).await;
         let pair = MachinesRequest::Pair { kind: None, name: "Hub".to_owned(), address, alternates: vec![], code };
         assert_eq!(Client::ask_machines(&member.0, &pair).await, MachinesAnswer::Done);
@@ -991,7 +989,16 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
         members.iter().any(|m| m.name == "Framework").then_some(())
     })
     .await;
-    wait_for_address(&path, "Mac mini").await;
+    wait_for_address(path, "Mac mini").await;
+    (hub, claude)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_the_parent() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (hub, _claude) = introduced(&path, &far, agents(&far, Duration::from_millis(5)).0).await;
+    // No client needs to stay open for the delegation to reuse the work connection.
+    drop(Client::join_on(&path.0, "Mac mini").await);
     drop(hub);
     let mut there = Client::join(&far.0).await;
     let added = there.call(request::AddProject { folder: temp_folder() }).await.unwrap();
@@ -1061,7 +1068,10 @@ impl Agent for TakesSteer {
 async fn a_parent_steers_its_running_child_on_another_machine_and_a_message_after_its_end_is_a_new_task() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
     let there = agents(&far, Duration::from_millis(5)).0.register("steered", |_, _| Box::new(TakesSteer(false)));
-    let (_claude, mut there, project) = reaching_with(&path, &far, there, "127.0.0.1:0".parse().unwrap()).await;
+    let (hub, _claude) = introduced(&path, &far, there).await;
+    let mut there = Client::join(&far.0).await;
+    let added = there.call(request::AddProject { folder: temp_folder() }).await.unwrap();
+    let project = Client::project(&far.0, added).await;
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
@@ -1081,6 +1091,9 @@ async fn a_parent_steers_its_running_child_on_another_machine_and_a_message_afte
 
     let steered = send("Change course.").await;
     client.follow_until(&mut thread, |thread| ended(thread, 1).is_some()).await;
+    // The original task is over. Its parent's follow-up must still reach the same
+    // conversation when there is no longer a hub to open a fresh connection.
+    drop(hub);
     let followed = send("And again.").await;
     interrupt(&mut client, &mut thread).await;
     client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;

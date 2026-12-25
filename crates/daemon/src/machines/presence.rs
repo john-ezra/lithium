@@ -1,10 +1,10 @@
-//! Only live, authenticated links carry observations. Each link owns its last snapshot, so closing it withdraws
-//! everything learned through it. The path back to each observer prevents a cycle from keeping a departed machine
-//! online. Local names and switches never cross a link.
+//! Direct links are local facts. The hub reports its own neighbors once, on the subscription
+//! that owns the report, so no chain of observations can keep a departed member online.
 
 use super::noise::PublicKey;
 use super::roster::Roster;
-use lithium_protocol::machines::{LINK_PAYLOAD, Member};
+use super::{Machines, lock};
+use lithium_protocol::machines::Member;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,14 +17,9 @@ pub(super) struct Links {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     direct: BTreeSet<PublicKey>,
-    reports: BTreeMap<PublicKey, Report>,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Report {
-    /// Intermediaries between the sender and the observer. Empty for a direct neighbor.
-    via: Vec<PublicKey>,
-    direct: BTreeSet<PublicKey>,
+    // Older subscribers require this empty map. Never accept secondhand reports.
+    #[serde(skip_deserializing)]
+    reports: BTreeMap<PublicKey, ()>,
 }
 
 impl Links {
@@ -48,82 +43,74 @@ impl Links {
         }
     }
 
-    /// Keep one account per observer, preferring the shortest path. The roster's members exclude this machine,
-    /// so a report that has already been here cannot come back through another link.
     pub fn snapshot(&self, roster: &Roster) -> Snapshot {
-        let mut view = Snapshot::default();
-        let known = |key: &PublicKey| roster.is_member(key);
-        for (peer, latest) in self.open.values() {
-            if !known(peer) {
-                continue;
-            }
-            view.direct.insert(*peer);
-            if !roster.full(*peer) {
-                continue;
-            }
-            let Some(latest) = latest else { continue };
-            view.reports.insert(
-                *peer,
-                Report { via: Vec::new(), direct: latest.direct.iter().copied().filter(known).collect() },
-            );
-            for (observer, report) in &latest.reports {
-                if !known(observer) || !report.via.iter().all(known) {
-                    continue;
-                }
-                let via = std::iter::once(*peer).chain(report.via.iter().copied()).collect::<Vec<_>>();
-                if view.reports.get(observer).is_some_and(|held| (held.via.len(), &held.via) <= (via.len(), &via)) {
-                    continue;
-                }
-                let direct = report.direct.iter().copied().filter(known).collect();
-                view.reports.insert(*observer, Report { via, direct });
-            }
-        }
-        view
-    }
-}
-
-impl Snapshot {
-    /// A large group can fit in a roster frame while all its links together cannot. Withdraw indirect
-    /// observations before exceeding the frame limit, without interrupting the thread carried by the link.
-    pub fn message(&self) -> Vec<u8> {
-        let full = lithium_protocol::encode(self);
-        if full.len() < LINK_PAYLOAD {
-            return full;
-        }
-        let direct = lithium_protocol::encode(&Self { direct: self.direct.clone(), reports: BTreeMap::new() });
-        if direct.len() < LINK_PAYLOAD { direct } else { lithium_protocol::encode(&Self::default()) }
+        let direct = self.open.values().map(|(key, _)| *key).filter(|key| roster.is_member(key)).collect();
+        Snapshot { direct, ..Snapshot::default() }
     }
 
     pub fn members(&self, roster: &Roster) -> Vec<Member> {
-        let mut members = Vec::new();
-        for (entry, local) in roster.members() {
-            let key = &entry.key;
-            let connected = self.direct.contains(key);
-            let addresses = entry.dialed_at();
-            let mut other_links = Vec::new();
-            let mut complete = true;
-            for (other, here) in roster.members().filter(|(other, _)| other.key != *key) {
-                let reported = self.reports.get(&other.key);
-                if reported.is_some_and(|report| report.direct.contains(key))
-                    || self.reports.get(key).is_some_and(|report| report.direct.contains(&other.key))
-                {
-                    other_links.push(here.name.clone());
+        let here = self.snapshot(roster);
+        let hub = roster.hub().and_then(|key| roster.of(&key)?.here.as_ref().map(|local| (key, &local.name)));
+        let report = hub.and_then(|(key, name)| {
+            self.open.values().find_map(|(peer, seen)| (*peer == key).then_some((name, seen.as_ref()?)))
+        });
+        roster
+            .members()
+            .map(|(entry, local)| {
+                let connected = here.direct.contains(&entry.key);
+                let other_links = match report {
+                    Some((name, seen)) if seen.direct.contains(&entry.key) => Some(vec![name.clone()]),
+                    _ if connected || hub.is_none_or(|(key, _)| key == entry.key) || report.is_some() => {
+                        Some(Vec::new())
+                    }
+                    _ => None,
+                };
+                Member {
+                    name: local.name.clone(),
+                    addresses: entry.dialed_at(),
+                    kind: entry.kind(),
+                    off: local.off,
+                    connected,
+                    other_links,
+                    last_connected: local.last_connected,
                 }
-                // A missing witness matters only if a link between these two machines is possible.
-                if reported.is_none() && (!addresses.is_empty() || !other.dialed_at().is_empty()) {
-                    complete = false;
-                }
+            })
+            .collect()
+    }
+}
+
+impl Machines {
+    /// Wake a parent waiting on a task as soon as its owner comes back, even
+    /// when retry delays have grown to several minutes. Unrelated changes and
+    /// a machine that is visible but unreachable must not force repeated dials.
+    pub(crate) async fn reconnected(&self, name: &str) {
+        let mut changes = self.follow();
+        let Some(key) = self.roster().ok().and_then(|roster| roster.member(name).map(|(entry, _)| entry.key)) else {
+            return;
+        };
+        // A work connection can be restored while a hub subscription reports
+        // the owner online throughout. Observe that connection independently.
+        let mut work = self.work.follow(key);
+        let online = || {
+            let roster = self.roster().ok()?;
+            roster.member(name).filter(|(entry, _)| entry.key == key)?;
+            let hub = roster.hub()?;
+            let seen = lock(&self.seen);
+            Some(seen.open.values().any(|(peer, report)| {
+                *peer == key || (*peer == hub && report.as_ref().is_some_and(|r| r.direct.contains(&key)))
+            }))
+        };
+        let mut previous = online();
+        loop {
+            tokio::select! {
+                _ = work.changed() => return,
+                changed = changes.changed() => if changed.is_err() { return; },
             }
-            members.push(Member {
-                name: local.name.clone(),
-                addresses,
-                kind: entry.kind(),
-                off: local.off,
-                connected,
-                other_links: (complete || connected || !other_links.is_empty()).then_some(other_links),
-                last_connected: local.last_connected,
-            });
+            let current = online();
+            if current.is_none() || (current == Some(true) && previous != current) {
+                return;
+            }
+            previous = current;
         }
-        members
     }
 }
