@@ -120,7 +120,7 @@ impl Configuration {
                     if approved != &resolution {
                         return Err(changed());
                     }
-                    let archive = self.history(library, roster);
+                    let archive = self.history(library);
                     record.publish(me, package.clone(), root, working.as_ref(), &archive)?;
                     return Ok(None);
                 }

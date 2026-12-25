@@ -27,11 +27,11 @@ impl Record {
             return None;
         }
         let versions = self.versions(editor);
-        let version = versions.first()?;
+        let version = versions.first();
         let state = match working {
-            Some(w) if w.package == version.package && editor => LibraryItemState::Present,
+            Some(w) if editor && version.is_some_and(|v| w.package == v.package) => LibraryItemState::Present,
             Some(_) => return None,
-            None if version.package.deleted() => LibraryItemState::Deleted,
+            None if version.is_none_or(|v| v.package.deleted()) => LibraryItemState::Deleted,
             None => LibraryItemState::Missing,
         };
         let recovery = if state == LibraryItemState::Deleted && editor { self.recovery() } else { vec![] };
@@ -39,7 +39,7 @@ impl Record {
             return None;
         }
         let revisions: Vec<_> = versions.iter().map(|v| &v.revision).collect();
-        let identity = (root, library, &self.name, state, revisions);
+        let identity = (root, library, &self.name, state, revisions, self.publication, self.recovery_ids());
         let revision = ContentHash(Sha256::digest(encode(&identity)).into());
         let key = ConflictKey { unit: unit.to_owned(), revision };
         Some(LibraryItem { key, state, name: self.name.clone(), recovery })
@@ -60,7 +60,7 @@ impl Configuration {
         let item = round.items.iter().find(|i| i.key == key).ok_or_else(changed)?;
         let Dispute { mut record, working, key: me, editor } = round.selected.ok_or_else(changed)?;
         let (root, library) = settings.approved_library()?;
-        let archive = self.history(library, roster);
+        let archive = self.history(library);
         match (action, item.state) {
             (Removal::Restore(None), LibraryItemState::Missing) => {
                 record.restore(root, &archive)?;

@@ -62,7 +62,7 @@ impl Settings {
         let folder = source::inspect(&path, home)?;
         if let Some(name) = instructions
             && !folder.documents.contains(name)
-            && (self.approved_library().is_err()
+            && (self.approved_library().is_err() && !self.waiting_for_instructions()
                 || !path.join(name).symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
         {
             return Err(io::Error::other("Select a global file from the library."));
@@ -110,12 +110,8 @@ impl Round {
 }
 
 impl Configuration {
-    fn history(&self, library: &str, roster: &Roster) -> PathBuf {
-        let folder = self.file.with_file_name("library-peers").join(library);
-        match roster.publication() {
-            Some(publication) if publication.number != 0 => folder.join(publication.directory()),
-            _ => folder,
-        }
+    fn history(&self, library: &str) -> PathBuf {
+        self.file.with_file_name("library-peers").join(library)
     }
 
     pub(super) fn peer_updates(
@@ -193,7 +189,7 @@ impl Configuration {
         let editor = !profile.plan.receive_only;
         let key = read_key(&machines.directory)?.ok_or_else(|| io::Error::other("Missing pairing identity."))?.public();
         let (root, library) = settings.approved_library()?;
-        let archive = self.history(library, roster);
+        let archive = self.history(library);
         // A receiver advertises what it has so the hub can skip unchanged files.
         // Only the chosen source can seed or extend a managed publication.
         let offer = |edits: bool| {
@@ -208,7 +204,7 @@ impl Configuration {
         let paths = source::NativePaths::at(root)?;
         let local = settings.units(root, self.home.path())?;
         let mut units = local.clone();
-        let mut records = Record::load(&archive)?;
+        let mut records = Record::local(&archive, roster.publication())?;
         for name in records.keys() {
             if settings.permits(name) {
                 units.insert(name.clone());
@@ -238,7 +234,7 @@ impl Configuration {
             let ambiguous = Path::new(name).ancestors().any(|p| aliases.contains(p));
             let mut record = match records.remove(name) {
                 Some(record) => record,
-                None => Record::new(name.to_owned())?,
+                None => Record::new(name.to_owned(), roster.publication())?,
             };
             let mut receive = |record: &mut Record, edits| match partner {
                 Partner::Inspect => Ok(false),

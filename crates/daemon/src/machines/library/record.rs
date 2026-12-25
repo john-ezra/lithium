@@ -1,7 +1,7 @@
 //! Each document or complete skill has one causal history. Keep incomparable revisions,
 //! even when their bytes match. The next edit of those bytes descends from both.
 
-use super::{Package, Revision, SKILL, Version};
+use super::{Package, Publication, Revision, SKILL, Version};
 #[cfg(unix)]
 use crate::machines::noise;
 use crate::store;
@@ -43,6 +43,8 @@ impl Revision {
 #[derive(Default, PartialEq, Serialize, Deserialize)]
 pub(in crate::machines) struct Record {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::machines) publication: Option<Publication>,
     // A new library on the same machine must not reuse an earlier library's counters.
     pub(in crate::machines) actor: String,
     pub(in crate::machines) applied: Option<Revision>,
@@ -77,8 +79,33 @@ impl Record {
     }
 
     #[cfg(unix)]
-    pub(in crate::machines) fn new(name: String) -> io::Result<Self> {
-        Ok(Self { name, actor: Self::new_actor()?, ..Self::default() })
+    pub(in crate::machines) fn new(name: String, publication: Option<Publication>) -> io::Result<Self> {
+        Ok(Self { name, publication, actor: Self::new_actor()?, ..Self::default() })
+    }
+
+    // A recovery copy belongs to this folder. The revisions that could publish it
+    // belong only to the library the user approved at the time.
+    #[cfg(unix)]
+    pub(in crate::machines) fn local(
+        folder: &Path,
+        publication: Option<Publication>,
+    ) -> io::Result<BTreeMap<String, Self>> {
+        let mut records = BTreeMap::new();
+        for (name, mut record) in Self::load(folder)? {
+            if record.publication == publication {
+                records.insert(name, record);
+            } else if record.publication.is_none() && publication.is_some_and(|p| p.number == 0) {
+                record.publication = publication;
+                record.save(folder)?;
+                records.insert(name, record);
+            } else if !record.recovery.is_empty() && record.publication.map(|p| p.group) == publication.map(|p| p.group)
+            {
+                let mut fresh = Self::new(name.clone(), publication)?;
+                fresh.recovery = record.recovery;
+                records.insert(name, fresh);
+            }
+        }
+        Ok(records)
     }
 
     pub(in crate::machines) fn load(folder: &Path) -> io::Result<BTreeMap<String, Self>> {
@@ -111,6 +138,11 @@ impl Record {
             self.recovery.retain(|copy| copy.package != package);
             self.recovery.insert(0, Recovery { expires: now() + 30 * DAY, package });
         }
+    }
+
+    #[cfg(unix)]
+    pub(in crate::machines) fn recovery_ids(&self) -> Vec<ContentHash> {
+        self.recovery.iter().map(|copy| copy.package.digest()).collect()
     }
 
     #[cfg(unix)]
@@ -149,7 +181,8 @@ impl Record {
         let delivered = !incoming.is_empty();
         for version in incoming {
             if !self.accepted.iter().any(|held| held.revision.covers(&version.revision)) {
-                if version.package.deleted() && self.name.starts_with(SKILL) {
+                // The group archive has no working copy to restore. Keep backups only in local folders.
+                if !self.actor.is_empty() && version.package.deleted() && self.name.starts_with(SKILL) {
                     let replaced: Vec<_> = self
                         .accepted
                         .iter()
