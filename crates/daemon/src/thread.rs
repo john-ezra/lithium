@@ -192,7 +192,7 @@ pub(crate) enum ListChange {
     AgentsStartFast(bool),
     Accounts,
     Models(String, lithium_protocol::ModelList),
-    Writer(Writer),
+    Writer(Option<Writer>),
     LinearChanged,
     Favorites(lithium_protocol::Favorites),
 }
@@ -1063,7 +1063,12 @@ impl State {
         let another = agent.as_ref().is_some_and(|agent| *agent != thread.agent);
         let selection = selection.filter(|_| another || thread.selection.is_some());
         let (item, held, send_id) = (self.log.upcoming_id(), self.turn.arrives_held(&self.log), Some(send_id));
-        let first = self.branch.wants_first().then(|| (text.clone(), attachments.clone()));
+        // A first message can select a different provider before its turn starts.
+        let first = self.branch.wants_first().then(|| FirstMessage {
+            agent: agent.as_ref().unwrap_or(&thread.agent).clone(),
+            text: text.clone(),
+            attachments: attachments.clone(),
+        });
         let waiting =
             ThreadEvent::MessageWaiting { item, text, send_id, agent, selection, attachments, held, unattended };
         match self.log.publish_whole(waiting) {

@@ -2,7 +2,7 @@
 //! whether it writes text for the user.
 
 use crate::accounts::{LaunchSetup, Provider, ProviderParts, StandardSpeed};
-use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister, SignInCheck};
+use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, Lister, SignInCheck};
 use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
@@ -49,7 +49,7 @@ struct RegisteredAgent {
     live: bool,
     /// Only the agents that are the user's accounts.
     launching: Option<LaunchSetup>,
-    /// With its provider's name.
+    /// With the provider ID, which can differ from the agent's launch preset ID.
     writer: Option<(String, WriteFn)>,
 }
 
@@ -153,7 +153,7 @@ impl Agents {
                 changing: changed,
                 live,
                 launching: Some(launching),
-                writer: writer.map(|write| (provider.name.clone(), write)),
+                writer: writer.map(|write| (kind.to_owned(), write)),
             },
         );
     }
@@ -249,17 +249,18 @@ impl Agents {
         self.read().enabled().filter(|(_, entry)| entry.writer.is_some()).map(|(name, _)| name.clone()).collect()
     }
 
-    /// Writes as `chosen` says, with the models its agent offers.
-    pub(crate) fn writer(&self, chosen: lithium_protocol::Writer) -> Writer {
-        let (writer, (lister, live, launching)) =
-            self.read().active(&chosen.agent).map(|entry| (entry.writer.clone(), entry.listing())).unwrap_or_default();
-        let (provider, write) = writer.unzip();
-        let (agent, models) = (chosen.agent.clone(), Arc::clone(&self.models));
-        let checking = launching.clone();
-        let listing = Arc::new(move || -> ListFuture {
-            Box::pin(held_or_listed(agent.clone(), lister.clone(), live, checking.clone(), Arc::clone(&models)))
+    pub(crate) fn writer(&self, conversation: &str, chosen: Option<lithium_protocol::Writer>) -> Writer {
+        let agent = chosen.as_ref().map_or(conversation, |writer| writer.agent.as_str());
+        let registry = self.read();
+        let entry = registry.active(agent);
+        let writer = entry.and_then(|entry| entry.writer.as_ref());
+        let automatic = chosen.is_none();
+        let chosen = chosen.unwrap_or_else(|| {
+            let provider = writer.map_or(conversation, |(provider, _)| provider.as_str());
+            lithium_protocol::Writer::for_provider(provider, conversation)
         });
-        Writer::new(chosen.clone(), provider.unwrap_or(chosen.agent), write, listing).for_provider(launching)
+        Writer::new(chosen, automatic, writer.map(|(_, write)| write.clone()))
+            .for_provider(entry.and_then(|entry| entry.launching.clone()))
     }
 
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static + use<> {

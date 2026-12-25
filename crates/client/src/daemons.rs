@@ -490,8 +490,17 @@ pub struct DaemonOffer {
 /// The writer the daemon uses, and the agents it offers to write with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriterOffer {
-    pub writer: Writer,
+    /// No override means a light model from each conversation's provider.
+    pub writer: Option<Writer>,
     pub writers: Vec<String>,
+}
+
+impl WriterOffer {
+    /// Only a fixed, available writer needs its model list.
+    pub fn agent(&self) -> Option<&str> {
+        let writer = self.writer.as_ref()?;
+        self.writers.contains(&writer.agent).then_some(&writer.agent)
+    }
 }
 
 impl DaemonOffer {

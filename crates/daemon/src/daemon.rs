@@ -21,7 +21,7 @@ use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Seated, Seating, SentMessage, Thread};
 use crate::usage::Reporting;
-use crate::writer::Writer;
+use crate::writer::Writers;
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project,
@@ -56,7 +56,7 @@ pub(crate) struct Daemon {
     projects: Arc<Projects>,
     pub(crate) adding: Adding,
     accounts: Arc<Accounts>,
-    remembered: Remembered,
+    remembered: Arc<Remembered>,
     schedules: Schedules,
     /// Where the threads without a project are kept, and whether this daemon offers them.
     scratch: Scratch,
@@ -259,7 +259,7 @@ impl Daemon {
         let projects =
             Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
         machines.attach_projects(&projects);
-        let remembered = Remembered::open(&store, list.clone());
+        let remembered = Arc::new(Remembered::open(&store, list.clone()));
         let schedules = Schedules::open(store.schedules().to_owned())?;
         let syncing = Arc::default();
         let (natives, heard) = Natives::channel();
@@ -284,8 +284,8 @@ impl Daemon {
                 let mut used: HashSet<_> = history.iter().map(|loaded| loaded.thread.agent.clone()).collect();
                 used.extend(remembered.choices().into_keys());
                 used.extend(schedules.list().into_iter().map(|task| task.agent));
-                if store.writer().is_file() {
-                    used.insert(remembered.writer().agent);
+                if let Some(writer) = remembered.writer() {
+                    used.insert(writer.agent);
                 }
                 used
             },
@@ -519,11 +519,11 @@ impl Daemon {
         };
         let id = stored.thread.id;
         let setup = self.setup_of(project, made.is_some(), asked_by);
-        let (writer, home) = (self.writer(), self.projects.get(project).map(|project| project.folder));
-        let renaming = match (&made, worktree, home) {
-            (Some(made), Some(NewWorktree { branch: None, .. }), Some(home)) if writer.can_write() => {
-                Some((made.worktree.path.clone(), made.worktree.branch.clone(), home))
-            }
+        let renaming = match (&made, worktree) {
+            (Some(made), Some(NewWorktree { branch: None, .. })) => self
+                .projects
+                .get(project)
+                .map(|project| (made.worktree.path.clone(), made.worktree.branch.clone(), project.folder)),
             _ => None,
         };
         let mut starting = self.starting();
@@ -533,7 +533,8 @@ impl Daemon {
         let thread = served.thread.clone();
         if let Some((worktree, branch, project)) = renaming {
             let (git, store, heads) = (self.git.clone(), self.store.clone(), served.head.clone());
-            crate::naming::name_branch(&thread, BranchNaming { writer, git, store, project, worktree, branch, heads });
+            let naming = BranchNaming { git, store, project, worktree, branch, heads, writers: self.writers() };
+            crate::naming::name_branch(&thread, naming);
         }
         threads.insert(id, served);
         forget(&mut starting, send_id, under_way);
@@ -980,12 +981,16 @@ impl Daemon {
             git: self.git.clone(),
             thread: served.thread.clone(),
             heads: served.head.clone(),
-            writer: self.writer(),
+            writers: self.writers(),
         })
     }
 
-    pub(crate) fn writer(&self) -> Writer {
-        self.agents.writer(self.remembered.writer()).for_machine(self.machines.standing())
+    pub(crate) fn writers(&self) -> Writers {
+        Writers {
+            agents: self.agents.clone(),
+            remembered: self.remembered.clone(),
+            standing: self.machines.follow_reachability(),
+        }
     }
 
     /// A task can finish with other work still running. Check that work here, including side chats, since
