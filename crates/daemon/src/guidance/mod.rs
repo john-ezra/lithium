@@ -1,5 +1,4 @@
-//! The text is T3 Code's, with Lithium's name and tools in place of its own and what Lithium lacks left out, as
-//! `SOURCES.md` beside this file records.
+//! `SOURCES.md` beside this file records where the text comes from and what was changed in it.
 
 /// `model` and `effort` only where the program takes them from Lithium for each turn rather than choosing them itself.
 pub(crate) struct Guidance<'a> {

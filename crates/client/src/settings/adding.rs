@@ -1,7 +1,6 @@
 //! Adding a project to another machine, as every app shows it: which machine, the folder there, and what comes with the
-//! repository, then how it goes and what came of it. T3 Code asks the same in its "Add to another machine" dialog. The
-//! machine that gets the project does all the work, so the page can close before it ends; an app sends what
-//! [`Adding::step`] asks, draws the rows, and takes the keys.
+//! repository, then how it goes and what came of it. The machine that gets the project does all the work, so the page
+//! can close before it ends; an app sends what [`Adding::step`] asks, draws the rows, and takes the keys.
 //!
 //! `T` is the app's ticket, under which a daemon's answer comes back.
 

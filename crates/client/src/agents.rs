@@ -182,7 +182,6 @@ impl Lineage {
                 (at.machine == on && summary.handed_off_from == Some(thread.id)).then_some(at.id)
             })
             .filter_map(|id| related(id, "handoff →"));
-        // As T3 Code lists a thread's side chats among its relationships, where each opens beside it.
         let side_chats = listed.side_chats(ThreadAt::new(on, thread.id));
         let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
             let state = if listed.activity_current(at.machine) && summary.state == ThreadState::Asking {

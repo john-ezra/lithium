@@ -73,7 +73,7 @@ pub fn title(
     }
 }
 
-/// The terminal a new one opens as: the least number that is neither running nor shown, as T3 Code numbers a new one.
+/// The terminal a new one opens as: the least number that is neither running nor shown.
 pub fn new_terminal(taken: impl IntoIterator<Item = TerminalNumber>) -> TerminalNumber {
     let taken: std::collections::BTreeSet<TerminalNumber> = taken.into_iter().collect();
     taken

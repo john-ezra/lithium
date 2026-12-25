@@ -246,8 +246,8 @@ impl Conversation {
     }
 
     /// The pictures the step's calls returned, under it: a step alone shows its own, and the step that leads a run
-    /// those of every call the run gathers, each once, whether the run is open or closed, as T3 Code shows a group's
-    /// in a row under the group. A step gathered under another shows none.
+    /// those of every call the run gathers, each once, whether the run is open or closed. A step gathered under another
+    /// shows none.
     pub(super) fn hang_pictures(&mut self, app: &App, step: ItemId) {
         let Some(at) = self.items.position(step) else { return };
         if !matches!(self.items.displays[at], ItemDisplay::Own { body: Body::Step(_), .. }) {
@@ -560,7 +560,6 @@ impl ItemDisplay {
                 text.visible(!said.is_empty()).set_text(said);
             }
             Body::Note(text) => {
-                // As T3 Code marks where a new provider session started, and where the thread went on with another.
                 let words = words::note(item, |text| one_line(app, text)).unwrap_or_else(|| printable(&item.text));
                 text.set_text(words);
             }
@@ -691,8 +690,8 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, asking: O
     }
 }
 
-/// Shown as T3 Code's setup card shows it: what is running, the last lines it printed while it runs, and why it failed
-/// where it did. Opened once it has ended, it shows the command and all it printed.
+/// What is running, the last lines it printed while it runs, and why it failed where it did. Opened once it has ended,
+/// it shows the command and all it printed.
 fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, drawing: &Drawing) {
     let theme = drawing.theme;
     let command = match &item.input {
@@ -715,8 +714,8 @@ fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, 
             let printed = drawing.thread.setup_printed.iter().map(|printed| printable(printed));
             (printed.filter(|printed| !printed.trim().is_empty()).collect(), theme.muted)
         }
-        // As T3 Code's card shows the end of what a failed setup printed. Where that was kept apart, the daemon gives
-        // its end with why it failed.
+        // The end of what a failed setup printed. Where that was kept apart, the daemon gives its end with why it
+        // failed.
         ItemState::Failed => {
             lines.show(app, room, mark, &line, "", false);
             // The last says why, in full.
@@ -743,7 +742,6 @@ fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, 
     lines.under.set_text(under.join("\n").fg(color)).visible(!under.is_empty());
 }
 
-/// As many as T3 Code's setup card shows.
 const SETUP_LINES: usize = 4;
 
 const TODOS: &str = "≡";
@@ -804,7 +802,7 @@ impl Lines {
         self.under.visible(true);
     }
 
-    /// As T3 Code's row for the list: how many are done and the one at hand, opening to every one.
+    /// How many are done and the one at hand, opening to every one.
     fn show_todos(&self, app: &App, room: usize, todos: &[Todo], opened: bool, theme: &Theme) {
         // One text, so that the current task is what gives way, from its end, and the count always shows.
         let mut said = format!("{} {}/{}", todos::HEADING, todos::done(todos), todos.len());

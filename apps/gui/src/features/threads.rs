@@ -327,8 +327,7 @@ impl View for Threads {
         }
     }
 
-    /// Enter's own word first, then the commands the table places on the list's keys line, each by its place under
-    /// the leader, as the terminal names them.
+    /// Enter's own word first, then the commands the table places on the list's keys line.
     fn hints(&self, cx: &App) -> Vec<Hint> {
         if let Some(asking) = self.asking_hints(cx) {
             return asking;

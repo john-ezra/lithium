@@ -477,7 +477,7 @@ impl Feature for TerminalPage {
             Command::ClosePane => {
                 let model = cx.model();
                 let (on, reachable) = (model.on(), model.reachable());
-                // One that has ended closes at once, as T3 Code closes it once its shell exits.
+                // One that has ended closes at once.
                 if !self.may_run() {
                     // Its history goes with it, as the question for one that runs says.
                     if let Some(close) = self.at(on).filter(|_| reachable) {

@@ -4,8 +4,8 @@
 //!
 //! Source shows the file's lines, numbered. A Markdown file opens in Preview unless a link names a line, which belongs
 //! to Source, and the user switches between the two. Find searches the original text once per change, without keeping
-//! a list of matches. An image opens as its picture, fitted to the pane, by its name alone, as T3 Code's viewer judges
-//! one with [`links::is_picture`](crate::conversation::links::is_picture).
+//! a list of matches. An image opens as its picture, fitted to the pane, by its name alone, as
+//! [`links::is_picture`](crate::conversation::links::is_picture) judges one.
 
 use crate::data::folded;
 use crate::find;
@@ -14,7 +14,7 @@ use std::cell::OnceCell;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// As T3 Code searches at most: past it, its plain viewer for large files has no find.
+/// Past this size the viewer has no find.
 pub const SEARCHED_MOST: usize = 64 * 1024 * 1024;
 
 /// As far as a diff is colored. Preview and syntax highlighting both hold a whole document in memory. Past this size
@@ -61,7 +61,7 @@ pub fn front_matter(text: &str) -> (Option<&str>, &str) {
 }
 
 /// A tab as four spaces, as Lithium shows one elsewhere; a carriage return, which ends a Windows line, as nothing; and
-/// any other control character, which would reach a terminal as a command, as a `•`, as T3 Code's editor marks one.
+/// any other control character, which would reach a terminal as a command, as a `•`.
 fn shows_as(character: char) -> Option<&'static str> {
     match character {
         '\t' => Some("    "),
@@ -310,7 +310,7 @@ pub fn does(press: &Press, standing: &Standing) -> Option<Does> {
         () if is("escape") => Some(Does::Close),
         () if is("r") => Some(Does::ReadAgain),
         () if is("p") && standing.previews => Some(Does::Switch),
-        // As T3 Code opens any file in the editor, those its viewer will not show included.
+        // Any file opens in the editor, those the viewer will not show included.
         () if is("e") => Some(Does::Edit),
         () => scroll(&is),
     }
@@ -369,8 +369,8 @@ pub enum Read {
 }
 
 /// What the pane's bar says of the file at its right: how its read stands, which view shows, how many lines it has, or
-/// how large its picture is, as T3 Code says it; and `on`, the machine it is on, where that is another than the thread shown's, as the page's bar names a
-/// thread's. `down` stands in for what it says of the file, where its daemon cannot be reached.
+/// how large its picture is; and `on`, the machine it is on, where that is another than the thread shown's, as the
+/// page's bar names a thread's. `down` stands in for what it says of the file, where its daemon cannot be reached.
 pub fn status(read: Read, standing: &Standing, on: Option<&str>, down: Option<&str>) -> String {
     let status = match (down, read) {
         (Some(down), _) => down.to_owned(),

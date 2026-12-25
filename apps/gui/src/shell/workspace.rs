@@ -375,8 +375,7 @@ impl Shell {
         }
     }
 
-    /// As T3 Code's drawer: every terminal the thread has, or else its first; or, where any shows, none, the terminals
-    /// running on.
+    /// Shows every terminal the thread has, or else its first; or, where any shows, none, the terminals running on.
     fn toggle_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open =
             Showing::global(cx).panes().companions().into_iter().filter(|pane| matches!(pane, PaneOf::Terminal(_)));
@@ -633,7 +632,7 @@ fn new_terminal(cx: &App) -> TerminalNumber {
     lithium_client::panes::new_terminal(running.unwrap_or_default().into_iter().chain(open))
 }
 
-/// The pull request of the page's thread a pane would show, as T3 Code's panel opens it.
+/// The pull request of the page's thread a pane would show.
 fn current_pull_request(cx: &App) -> Option<PullRequestId> {
     let at = Showing::global(cx).page().thread()?;
     let of = Daemons::global(cx).snapshot().thread(at)?;

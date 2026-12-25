@@ -160,7 +160,7 @@ fn a_thread_that_cannot_be_opened_says_why_in_the_list_and_one_opened_before_sti
 }
 
 #[test]
-fn ctrl_k_shows_what_the_daemon_found_for_the_last_query_and_opens_a_message_match_at_find() {
+fn search_shows_what_the_daemon_found_for_the_last_query_and_opens_a_message_match_at_find() {
     use lithium_protocol::{FoundMessage, FoundThread};
     let (app, sent) = listing(100, 24, threads());
     let found = |thread: u64| vec![FoundThread { thread: ThreadId(thread), hint: None }];

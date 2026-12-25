@@ -212,7 +212,7 @@ impl Shell {
     }
 
     /// The page shows the thread at once where the library holds it, and else once it does. A side chat lives inside
-    /// its thread, as T3 Code opens one: its thread shows, with it beside.
+    /// its thread: its thread shows, with it beside.
     pub(super) fn open(
         &mut self,
         at: ThreadAt,

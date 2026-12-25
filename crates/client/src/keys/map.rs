@@ -297,10 +297,9 @@ mod tests {
         }
     }
 
-    /// A key that came back for a command would be a second map beside the leader's, which nobody is told of and
-    /// which takes that key from the shell, a text field or the user's own rules.
+    /// An extra default can take input meant for an editor or shell and silently run a command instead.
     #[test]
-    fn an_app_binds_no_key_of_its_own_but_the_leader_and_those_that_move_scroll_or_choose() {
+    fn both_apps_reserve_only_the_documented_direct_shortcuts() {
         for host in [Host::Terminal, Host::Window] {
             let keys = Keys::of(host, None);
             let mut direct: Vec<(String, Command)> = COMMANDS
@@ -312,8 +311,10 @@ mod tests {
                 .collect();
             direct.sort_by(|(key, _), (other, _)| key.cmp(other));
             let leader = keys.leader().expect("a leader").to_string();
-            let mut moves = vec![
+            let mut expected = vec![
                 (leader, Leader),
+                ("ctrl+p".to_owned(), Palette),
+                ("ctrl+k".to_owned(), Commands),
                 ("tab".to_owned(), Review),
                 ("/".to_owned(), ChoosePane),
                 ("shift+pageup".to_owned(), TerminalScroll(Scroll::PageUp)),
@@ -323,7 +324,7 @@ mod tests {
             ];
             // A window's text fields paste with these, and its message box attaches an image pasted into it.
             if host == Host::Terminal {
-                moves.extend([("ctrl+v".to_owned(), Image), ("ctrl+shift+v".to_owned(), Image)]);
+                expected.extend([("ctrl+v".to_owned(), Image), ("ctrl+shift+v".to_owned(), Image)]);
             }
             for (arrow, toward) in [
                 ("left", PaneDirection::Left),
@@ -331,11 +332,11 @@ mod tests {
                 ("up", PaneDirection::Up),
                 ("down", PaneDirection::Down),
             ] {
-                moves.push((format!("alt+{arrow}"), Focus(toward)));
-                moves.push((format!("ctrl+alt+{arrow}"), ResizePane(toward)));
+                expected.push((format!("alt+{arrow}"), Focus(toward)));
+                expected.push((format!("ctrl+alt+{arrow}"), ResizePane(toward)));
             }
-            moves.sort_by(|(key, _), (other, _)| key.cmp(other));
-            assert_eq!(direct, moves, "in a {host:?}");
+            expected.sort_by(|(key, _), (other, _)| key.cmp(other));
+            assert_eq!(direct, expected, "in a {host:?}");
         }
     }
 }

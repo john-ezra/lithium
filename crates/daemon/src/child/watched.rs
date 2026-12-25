@@ -11,7 +11,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-/// As many as T3 Code's setup card shows, each cut to its length.
+/// How many of the last lines printed are shown, each cut to [`PRINTED_LINE`] characters.
 const PRINTED_LINES: usize = 4;
 const PRINTED_LINE: usize = 400;
 
@@ -140,8 +140,8 @@ impl OutputTail {
     }
 }
 
-/// As T3 Code's `stripTerminalControl`: escape sequences, one cut off at the end included, and every control character
-/// but a tab and the ends of lines.
+/// Takes out escape sequences, one cut off at the end included, and every control character but a tab and the ends of
+/// lines.
 fn without_terminal_control(text: &str) -> String {
     let (mut kept, mut chars) = (String::with_capacity(text.len()), text.chars().peekable());
     while let Some(char) = chars.next() {

@@ -219,8 +219,8 @@ impl Conversation {
         Some(vec![Hint::own("↑↓", "step"), Hint::own("enter", enter), Hint::own("esc", "back")])
     }
 
-    /// As in T3 Code's timeline, counting from the first message of the user's in sight, or the one above where only
-    /// its reply shows. None where there is no such turn, or for the next, at the conversation's end.
+    /// Counted from the first message of the user's in sight, or the one above where only its reply shows. None where
+    /// there is no such turn, or for the next, at the conversation's end.
     pub(super) fn adjacent_turn(&self, command: Command) -> Option<usize> {
         let thread = self.thread.as_ref()?;
         if command == Command::NextTurn && self.list.is_scrolled_to_end() != Some(false) {

@@ -7,7 +7,7 @@ use lithium_protocol::{Action, ForkedFrom, Item, ItemId, ItemKind, ProjectId, Se
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// As T3 Code titles one until its first message does.
+/// A side chat's title until its first message gives it one.
 const SIDE_CHAT: &str = "Side chat";
 
 /// What a fork shows ahead of its own items, unless it is a side chat, which shows none: those of the thread it was
@@ -160,8 +160,8 @@ fn fork_from(record: &Record, reply: ItemId) -> Result<ForkedFrom, String> {
     }
 }
 
-/// What a side chat beside this thread is forked from: the end of its last turn that ended whole, as T3 Code starts one
-/// from the latest that completed, or nothing where none has.
+/// What a side chat beside this thread is forked from: the end of its last turn that ended whole, or nothing where none
+/// has.
 fn side_chat_from(record: &Record) -> Result<ForkedFrom, String> {
     let state = record.lock();
     let thread = state.log.thread();

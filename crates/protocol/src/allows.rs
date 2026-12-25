@@ -29,7 +29,7 @@ pub enum Action {
     MarkUnread,
     /// Into another project, as turning a thread without one into a project does.
     ChangeProject,
-    /// One of its pull requests, as T3 Code offers to a thread that is not a child's, settled, or archived.
+    /// One of its pull requests, by a thread that is not a child's, settled, or archived.
     Watch,
 }
 

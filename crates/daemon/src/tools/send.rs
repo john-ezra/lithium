@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 /// In characters.
 const MESSAGE_LIMIT: usize = 120_000;
 
-/// T3 Code's `steer` is left out: it differs from `auto` only for a provider that cannot steer a running turn.
+/// There is no `steer`: it would differ from `auto` only for a provider that cannot steer a running turn.
 const MODES: [&str; 3] = ["auto", "queue", "restart"];
 
 pub(super) const TOOL: Tool = Tool {
@@ -84,7 +84,7 @@ fn send(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
 }
 
 /// An agent's program reads nothing sent into its turn until its question is answered, so the sender is told how to
-/// answer instead, as T3 Code tells it.
+/// answer instead.
 fn blocked(target: &Target, asking: &[u64]) -> String {
     let requests: Vec<String> = asking.iter().map(u64::to_string).collect();
     format!(

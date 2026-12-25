@@ -977,7 +977,7 @@ impl Conversation {
         self.has_rows && self.scroll.content_view().rect().height > self.scroll.rect().height
     }
 
-    /// As in T3 Code's timeline, count from the first user message in sight, or the one above if only its reply shows.
+    /// Counted from the first user message in sight, or the one above if only its reply shows.
     fn adjacent_turn(&self, command: Command) -> Option<f64> {
         if !self.scrolls() || (command == Command::NextTurn && !self.away_from_end()) {
             return None;

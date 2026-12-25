@@ -100,10 +100,10 @@ Run `lithium uninstall`. It previews what it removes, asks first, and keeps loca
 
 Run `lithium` or open the desktop app. The local daemon starts automatically. Press `Esc` at the project step if you want to start without a project.
 
-In the terminal interface and the desktop app alike, every command is the leader, then a thing, then what to do to it. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release it, press the thing's letter, then the action's: `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. Lithium comes with no other shortcuts but the keys that move, such as `Alt+Arrow` between panes. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
+In both apps you can reach every command in three steps. Press and release the leader (`Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS), then press the letter for a thing and the letter for what to do to it. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. Inside an embedded terminal, the shell keeps `Ctrl+P` and `Ctrl+K`. Use the leader there. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
 
-- `Leader f f` searches commands, projects, threads, and messages.
-- `Leader f c` opens commands with actions for your current selection first.
+- `Ctrl+P` or `Leader f f` searches commands, projects, threads, and messages.
+- `Ctrl+K` or `Leader f c` opens the command palette.
 - `Leader p p` chooses a project. It carries an unstarted draft with you or resumes work in the chosen project. `Leader p n` adds a folder.
 - `Leader t n` starts a new thread. `Leader v l` opens projects. `Leader t j` and `Leader t k` switch threads.
 - `Leader a m` chooses the agent and model. `Leader a p` changes permissions.
