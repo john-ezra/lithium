@@ -3,8 +3,8 @@
 
 use super::follow;
 use crate::daemon::Daemon;
-use crate::thread::{Joined, Sent, SentMessage, TaskStart, Thread};
-use lithium_protocol::{Action, At, ItemId, Selection, Task, ThreadId};
+use crate::thread::{Sent, SentMessage, TaskStart, Thread};
+use lithium_protocol::{Action, At, ItemId, Joined, Selection, Task, ThreadId};
 use std::sync::Arc;
 
 /// A message the thread took.
@@ -15,6 +15,18 @@ pub(crate) struct Taken {
     pub(crate) at: At,
     pub(crate) message: ItemId,
     pub(crate) joined: Joined,
+}
+
+impl Taken {
+    /// Ends the turn `thread` runs so that the message, where it waits for that turn's end, is answered next.
+    #[must_use]
+    pub(crate) fn restarting(mut self, thread: &Thread) -> Self {
+        if self.joined == Joined::Queued && thread.restart_with(self.message) {
+            self.joined = Joined::Restarted;
+            self.at = self.at.and(thread.at());
+        }
+        self
+    }
 }
 
 /// `None` where the thread held the message already, as one sent again.

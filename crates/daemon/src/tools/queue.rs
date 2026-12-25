@@ -53,16 +53,18 @@ pub(super) const QUEUE: Tool = Tool {
 pub(super) const PENDING_REQUEST: Tool = Tool {
     name: "pending_request",
     title: "Answer a thread's questions",
-    description: "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals \
-                  are not listed. read: one by `requestId`. respond: answer one with `answers`, by question id: a \
-                  label of its options, a list of them where it allows several, or words of your own. This cannot \
-                  approve a permission request.",
+    description: "Pending user questions in a thread. Omit `threadId` for this thread; with `environmentId`, the \
+                  thread is that machine's. list: their ids; approvals are not listed. read: one by `requestId`. \
+                  respond: answer one with `answers`, by question id: a label of its options, a list of them where \
+                  it allows several, or words of your own. This cannot approve a permission request.",
     input: || {
         json!({
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": REQUEST_ACTIONS},
                 "threadId": {"type": "integer", "minimum": 0},
+                "environmentId": {"type": "string", "description": "A machine `environment_links` lists, whose \
+                    thread `threadId` names, as `remoteChild` names a task delegated there."},
                 "requestId": {"type": "integer", "minimum": 0},
                 "answers": {"type": "object", "additionalProperties": {"anyOf": [
                     {"type": "string"},
@@ -198,10 +200,21 @@ pub(super) fn open_requests(thread: &Snapshot) -> Vec<u64> {
 fn pending_request(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let action = needed(one_of(&arguments, "action", REQUEST_ACTIONS)?, "action")?;
-        let target = target(&caller, &arguments, action == "respond")?;
+        let machine = text(&arguments, "environmentId", usize::MAX)?;
+        // A thread of another machine is named by that machine's number for it, never by this thread's.
+        let id = match (thread(&arguments, "threadId")?, &machine) {
+            (None, Some(_)) => {
+                return Err(invalid("`environmentId` needs the `threadId` of a thread there.".to_owned()));
+            }
+            (id, _) => id.unwrap_or(caller.thread),
+        };
+        let mut target = match action {
+            "respond" => caller.acting_at(id, machine.as_deref()).await?,
+            _ => caller.target(id, machine.as_deref()).await?,
+        };
         let asking = |item: &&lithium_protocol::Item| item.kind == ItemKind::Question;
         if action == "list" {
-            return Ok(json!({"requestIds": target.read(open_requests).ok_or_else(|| gone(&target))?}));
+            return Ok(json!({"requestIds": target.read(open_requests)?}));
         }
         let request = needed(item(&arguments, "requestId")?, "requestId")?;
         let found = |thread: &Snapshot| {
@@ -209,7 +222,7 @@ fn pending_request(caller: Caller, arguments: Map<String, Value>) -> CallFuture 
             Some((item.state == ItemState::Open, item.questions.clone()?))
         };
         let not_found = || invalid("The pending user-input request was not found.".to_owned());
-        let (open, asked) = target.read(found).ok_or_else(|| gone(&target))?.ok_or_else(not_found)?;
+        let (open, asked) = target.read(found)?.ok_or_else(not_found)?;
         if !open {
             return Err(invalid("The user-input request was already answered.".to_owned()));
         }
@@ -231,9 +244,9 @@ fn pending_request(caller: Caller, arguments: Map<String, Value>) -> CallFuture 
             .map(|(question, answer)| reply(question, answer))
             .collect::<Result<Vec<_>, Failure>>()?;
         if !replies.is_empty() {
-            target.reply(request, first, replies);
+            target.reply(request, first, replies).await?;
         }
-        let left = target.read(found).ok_or_else(|| gone(&target))?;
+        let left = target.read(found)?;
         if left.is_some_and(|(open, asked)| open && asked.replies.len() == first as usize) {
             return Err(invalid(format!("No answer fit question {first}: answers are keyed by question id.")));
         }

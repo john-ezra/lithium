@@ -235,25 +235,9 @@ fn read(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             chars: count(&arguments, "maxCharsPerItem", ITEM_CHARS.0, ITEM_CHARS.1)?,
         };
         let machine = text(&arguments, "environmentId", usize::MAX)?;
-        let (mut said, result) = match &machine {
-            Some(machine) => {
-                let refused = |refusal: delegation::Refusal| Failure { code: refusal.code, message: refusal.message };
-                let thread =
-                    delegation::remote::read(&caller.daemon.machines, machine, id, None).await.map_err(refused)?;
-                read_page(&thread, &page)?
-            }
-            None => {
-                let target = caller.thread(id)?;
-                let gone = || Failure {
-                    code: "thread_not_found",
-                    message: format!("Thread {} is no longer available.", id.0),
-                };
-                target.read(|thread| read_page(thread, &page)).ok_or_else(gone)??
-            }
-        };
-        if let Some(machine) = machine.as_deref() {
-            said["thread"]["environmentId"] = json!(machine);
-        }
+        let target = caller.target(id, machine.as_deref()).await?;
+        let (mut said, result) = target.read(|thread| read_page(thread, &page))??;
+        target.tell(&mut said["thread"]);
         // Reading a child's final result counts as telling its parent of it.
         if let Some(result) = result
             && let Some(parent) = caller.daemon.thread(caller.thread)

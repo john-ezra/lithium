@@ -399,10 +399,7 @@ pub(crate) fn wake_text(tasks: &[&Task]) -> String {
         .iter()
         .map(|task| {
             let status = task.ended.as_ref().map_or("ended", |ended| status_name(ended.status));
-            let place = match &task.machine {
-                Some(machine) => format!("thread {} on {machine}", task.child.0),
-                None => format!("child thread {}", task.child.0),
-            };
+            let place = place(task);
             let label = match task.is_native() {
                 true => format!("Subagent {status}: {}", task.title),
                 false => format!("Delegated task {} ({}) in {place} [{status}]", task.id, task.title),
@@ -424,16 +421,27 @@ pub(crate) fn wake_text(tasks: &[&Task]) -> String {
     told.join("\n\n")
 }
 
-/// What the parent's agent is told of `question`, which the child of `task` asks.
+/// Where a task's child is, as its parent's agent is told.
+fn place(task: &Task) -> String {
+    match &task.machine {
+        Some(machine) => format!("thread {} on {machine}", task.child.0),
+        None => format!("child thread {}", task.child.0),
+    }
+}
+
+/// What the parent's agent is told of `question`, which the child of `task` asks. A child on another machine is named
+/// with that machine, which `pending_request` needs to reach it.
 pub(crate) fn question_text(task: &Task, question: ItemId) -> String {
     let (id, title, child, question) = (task.id, &task.title, task.child.0, question.0);
+    let (place, machine) = (place(task), task.machine.as_ref().map(|machine| format!("environmentId {machine:?}, ")));
+    let machine = machine.unwrap_or_default();
     format!(
-        "Delegated task {id} ({title}) in child thread {child} has asked a question, and its work is stopped until \
-         the question is answered. To see the question, call pending_request with action \"read\", threadId {child} \
-         and requestId {question}. Where the task you gave it or what the user asked of you already settles the \
-         answer, give it with action \"respond\". Where neither does, put the question to the user first, then \
-         respond with their answer. A request that is no longer pending was answered or dismissed, and needs nothing \
-         more from you."
+        "Delegated task {id} ({title}) in {place} has asked a question, and its work is stopped until the question is \
+         answered. To see the question, call pending_request with action \"read\", {machine}threadId {child} and \
+         requestId {question}. Where the task you gave it or what the user asked of you already settles the answer, \
+         give it with the same arguments and action \"respond\". Where neither does, put the question to the user \
+         first, then respond with their answer. A request that is no longer pending was answered or dismissed, and \
+         needs nothing more from you."
     )
 }
 

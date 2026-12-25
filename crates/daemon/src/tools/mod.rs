@@ -18,6 +18,7 @@ mod pull_requests;
 mod queue;
 mod schedule;
 mod send;
+mod target;
 mod threads;
 mod watching;
 
@@ -37,6 +38,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
+use target::Target;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinSet;
 
@@ -222,19 +224,33 @@ impl Caller {
 
     fn acting_on(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
         let thread = self.thread(id)?;
-        let held = self.held()?;
-        let target = thread.selection().unwrap_or_default();
-        if let Err(refusal) = delegation::within(&held, target.mode, target.plan) {
-            let message = format!(
-                "Thread {} runs in {}{}, broader than this thread's {}{}. The user can act on it directly.",
-                id.0,
-                mode_name(target.mode),
-                if target.plan { " with plan" } else { "" },
-                mode_name(held.mode),
-                if held.plan { " with plan" } else { "" },
-            );
-            return Err(Failure { code: refusal.code, message });
-        }
+        self.within(&format!("thread {}", id.0), thread.selection())?;
         Ok(thread)
+    }
+
+    /// The thread `id` names on this machine, or on the one `machine` names.
+    async fn target(&self, id: ThreadId, machine: Option<&str>) -> Result<Target, Failure> {
+        Target::of(self, id, machine).await
+    }
+
+    /// As [`Self::target`], for a call that changes the thread, which the same rule holds for on either machine.
+    async fn acting_at(&self, id: ThreadId, machine: Option<&str>) -> Result<Target, Failure> {
+        let target = self.target(id, machine).await?;
+        self.within(&target.named(), target.glance(|thread| thread.selection.clone())?)?;
+        Ok(target)
+    }
+
+    /// An agent acts only on a thread whose modes are within its own.
+    fn within(&self, named: &str, target: Option<Selection>) -> Result<(), Failure> {
+        let (held, target) = (self.held()?, target.unwrap_or_default());
+        let Err(refusal) = delegation::within(&held, target.mode, target.plan) else { return Ok(()) };
+        let message = format!(
+            "Nothing was done: {named} runs in {}{}, broader than this thread's {}{}. The user can act on it directly.",
+            mode_name(target.mode),
+            if target.plan { " with plan" } else { "" },
+            mode_name(held.mode),
+            if held.plan { " with plan" } else { "" },
+        );
+        Err(Failure { code: refusal.code, message })
     }
 }

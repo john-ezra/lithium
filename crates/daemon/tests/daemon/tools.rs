@@ -725,8 +725,18 @@ async fn reaching(path: &SocketPath, far: &SocketPath) -> (Claude, Client, Proje
 }
 
 async fn reaching_at(path: &SocketPath, far: &SocketPath, listen: SocketAddr) -> (Claude, Client, Project) {
+    reaching_with(path, far, agents(far, Duration::from_millis(5)).0, listen).await
+}
+
+/// `there` are the agents of the machine reached.
+async fn reaching_with(
+    path: &SocketPath,
+    far: &SocketPath,
+    there: Agents,
+    listen: SocketAddr,
+) -> (Claude, Client, Project) {
     let claude = start_daemon(path);
-    crate::client::start_daemon_listening(far, agents(far, Duration::from_millis(5)).0, listen);
+    crate::client::start_daemon_listening(far, there, listen);
     let (code, address) = code_from(far, "Framework").await;
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
@@ -948,6 +958,128 @@ async fn a_task_delegated_to_a_paired_machine_runs_there_and_its_result_wakes_th
     let archived = Client::join(&far.0).await.open(child.id).await;
     assert!(archived.place.archived.is_some(), "the remote subagent became a standalone thread");
     assert_eq!(archived.items, child.items);
+}
+
+/// Holds its first turn until a message is steered into it, and answers every later turn at once.
+struct TakesSteer(bool);
+
+impl Agent for TakesSteer {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            turn.handing_over()?;
+            if std::mem::replace(&mut self.0, true) {
+                turn.say(ItemKind::AssistantText, "Followed up.");
+                return Ok(());
+            }
+            turn.say(ItemKind::AssistantText, "Working.");
+            loop {
+                match turn.from_user().await {
+                    FromUser::Steer(message) if turn.steer(message).is_some() => {
+                        turn.steered(message);
+                        turn.say(ItemKind::AssistantText, "Steered.");
+                        return Ok(());
+                    }
+                    FromUser::Interrupt => return Ok(()),
+                    _ => {}
+                }
+            }
+        })
+    }
+}
+
+/// A message that reached only this machine's threads would leave a task on another machine to run to its end
+/// unredirected, and a follow-up to it answered there with nothing here to say so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_steers_its_running_child_on_another_machine_and_a_message_after_its_end_is_a_new_task() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let there = agents(&far, Duration::from_millis(5)).0.register("steered", |_, _| Box::new(TakesSteer(false)));
+    let (_claude, mut there, project) = reaching_with(&path, &far, there, "127.0.0.1:0".parse().unwrap()).await;
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "steered"});
+    let task = bridge.delegate(json!({"task": "Say hello.", "target": target})).await;
+    let child = ThreadId(task["structuredContent"]["remoteChild"]["threadId"].as_u64().unwrap());
+    let mut held = there.open(child).await;
+    there.follow_until(&mut held, |child| child.running_turn.is_some()).await;
+    let first = held.running_turn.unwrap();
+    let mut send = async |message: &str| {
+        let arguments = json!({"environmentId": "Mac mini", "threadId": child.0, "message": message});
+        let answer = bridge.ask("tools/call", json!({"name": "thread_send", "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+    let ended = |thread: &Thread, task: u32| thread.task(task).and_then(|task| task.ended.clone());
+
+    let steered = send("Change course.").await;
+    client.follow_until(&mut thread, |thread| ended(thread, 1).is_some()).await;
+    let followed = send("And again.").await;
+    interrupt(&mut client, &mut thread).await;
+    client.follow_until(&mut thread, |thread| told(thread, 2).is_some()).await;
+
+    let said = |text: &str| Attachment::Inline { media_type: "text/markdown".to_owned(), text: text.to_owned() };
+    assert_eq!(
+        (&steered["delivery"], &steered["runId"], &steered["taskId"], &steered["environmentId"]),
+        (&json!("steered"), &json!(first.0), &json!(1), &json!("Mac mini")),
+        "{steered}"
+    );
+    assert_eq!(ended(&thread, 1).map(|ended| ended.result), Some(said("Steered.")), "the turn was not steered");
+    assert_eq!((&followed["delivery"], &followed["taskId"]), (&json!("started"), &json!(2)), "{followed}");
+    let again = thread.task(2).unwrap();
+    assert_eq!((again.machine.as_deref(), again.child), (Some("Mac mini"), child));
+    assert_eq!(
+        ended(&thread, 2).map(|ended| (ended.status, ended.result)),
+        Some((TaskStatus::Completed, said("Followed up.")))
+    );
+    there.follow_until(&mut held, |child| child.turns.len() == 2 && child.running_turn.is_none()).await;
+    // The steered message opened no turn of its own there, and the one after the task's end did.
+    let again = held.items.iter().find(|item| item.kind == ItemKind::UserMessage && item.text == "And again.");
+    assert_eq!(again.map(|item| vec![first, item.id]), Some(held.turns.clone()), "{:?}", held.items);
+}
+
+/// Without the wake a child on another machine would go on asking, its task open, with nothing in its parent to say
+/// so, and the parent's answer could not reach it. The task is titled so that the stand-in holds the turn the wake
+/// opens, as an agent's turn lasts while it answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_a_child_on_another_machine_asks_wakes_its_parent_whose_answer_lets_the_task_finish() {
+    let (path, far, ask) = (SocketPath::new(), SocketPath::new(), Arc::new(Notify::new()));
+    let told_to = ask.clone();
+    let there = agents(&far, Duration::from_millis(5)).0;
+    let there = there.register("asks", move |_, _| Box::new(Asks(told_to.clone())));
+    let (_claude, _there, project) = reaching_with(&path, &far, there, "127.0.0.1:0".parse().unwrap()).await;
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "asks"});
+    let task = bridge.delegate(json!({"task": "Pick a library.", "title": HOLD, "target": target})).await;
+    let child = task["structuredContent"]["remoteChild"]["threadId"].as_u64().unwrap();
+    interrupt(&mut client, &mut thread).await;
+
+    ask.notify_one();
+    let woken = |thread: &Thread| thread.running_turn.filter(|turn| thread.asked_by(*turn).is_some());
+    client.follow_until(&mut thread, |thread| woken(thread).is_some()).await;
+    let wake = thread.items.iter().find(|item| Some(item.id) == woken(&thread)).unwrap().text.clone();
+    let request = wake.split("requestId ").nth(1).map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap());
+    let request: u64 = request.and_then(|id| id.parse().ok()).unwrap_or_else(|| panic!("no request id in: {wake}"));
+    let mut call = async |action: &str, answers: Value| {
+        let named = json!({"environmentId": "Mac mini", "threadId": child, "requestId": request});
+        let mut arguments = json!({"action": action, "answers": answers});
+        arguments.as_object_mut().unwrap().extend(named.as_object().unwrap().clone());
+        bridge.ask("tools/call", json!({"name": "pending_request", "arguments": arguments})).await["result"].clone()
+    };
+    let read = call("read", json!({})).await;
+    let answered = call("respond", json!({"0": "Luxon"})).await;
+    assert_eq!(answered["isError"], false, "{answered}");
+    client.follow_until(&mut thread, |thread| thread.task(1).is_some_and(|task| task.ended.is_some())).await;
+
+    let named = format!("environmentId \"Mac mini\", threadId {child} and requestId {request}");
+    assert!(wake.starts_with(&format!("Delegated task 1 ({HOLD}) in thread {child} on Mac mini ")), "{wake}");
+    assert!(wake.contains(&named), "the wake does not say how to reach the question: {wake}");
+    assert_eq!(read["structuredContent"]["questions"][0]["question"], "Which library?", "{read}");
+    let ended = thread.task(1).unwrap().ended.clone().unwrap();
+    let text = format!("{:?}", [Reply::Chose(vec![1])]);
+    let chose = Attachment::Inline { media_type: "text/markdown".to_owned(), text };
+    assert_eq!((ended.status, ended.result), (TaskStatus::Completed, chose));
 }
 
 #[tokio::test(flavor = "multi_thread")]
