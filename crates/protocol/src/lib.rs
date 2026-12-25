@@ -588,6 +588,8 @@ pub struct MachinesListed {
     pub dialed_at: Vec<std::net::SocketAddr>,
     /// Still good and unused, oldest first.
     pub codes: Vec<machines::UnusedCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairing_requests: Vec<machines::PairingRequest>,
 }
 
 /// A member's last listing. It can identify an open request but carries no request text or authority to act.

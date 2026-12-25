@@ -18,11 +18,11 @@
 //! length, then one Noise message, of at most [`HANDSHAKE_FRAME`] bytes during the handshake. Every handshake payload
 //! is empty. A target closes having sent nothing a connection of a kind it does not know, one it refuses, and one whose
 //! handshake has not ended five seconds after it was accepted. The kinds:
-//! - [`PAIRING`]: `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`, keyed by the code. The target then sends [`GRANTED`] or
-//!   [`REFUSED`] and closes.
+//! - [`PAIRING`]: `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`, keyed by the code. Each single-use code authorizes
+//!   a specific role. The full member submits the admission to its hub.
 //! - [`TAILNET_PAIRING`]: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, which proves nothing itself: the target goes on only
 //!   where its own Tailscale says the connection's source is a device of its own user. The caller then sends
-//!   [`JOIN_AT`] and a port, or [`JOIN`], and the target answers [`GRANTED`] or [`REFUSED`] and closes.
+//!   [`JOIN_AT`] and a port, or [`JOIN`]. The target requires local approval for this caller before admission.
 //! - [`LINK`]: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, so that the target learns which member calls before it answers.
 //!   Both sides exchange signed permissions before the target accepts or declines work. There is no fallback.
 //!   Empty messages keep a link alive. A nonempty message begins with zero for connection
@@ -250,6 +250,12 @@ pub enum MachinesRequest {
     /// where a member has that name.
     Allow {
         name: String,
+        kind: MachineKind,
+    },
+    /// Approve one Tailscale request. The same device must reconnect before the request expires.
+    Approve {
+        id: u32,
+        kind: MachineKind,
     },
     /// Contact only this user's online Tailscale devices. Listing devices alone never sends a discovery request.
     Discover,
@@ -383,6 +389,8 @@ pub enum MachinesAnswer {
         members: Vec<Member>,
         dialed_at: Vec<SocketAddr>,
         codes: Vec<UnusedCode>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pairing_requests: Vec<PairingRequest>,
     },
     /// In the order of their names.
     Tailnet {
@@ -513,7 +521,22 @@ pub struct UnusedCode {
     /// Unique among this daemon's codes while it runs.
     pub id: u64,
     pub name: String,
+    #[serde(default)]
+    pub kind: MachineKind,
     /// Seconds since the Unix epoch.
+    pub expires: u64,
+}
+
+/// A request from a device on this user's Tailscale account. Only shown on the accepting machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingRequest {
+    pub id: u32,
+    pub name: String,
+    /// When present, the caller wants this machine to join its group in the given role.
+    pub joining_as: Option<MachineKind>,
+    /// The role requested by a caller that reviewed the pairing. A direct CLI pairing leaves this open.
+    pub requested: Option<MachineKind>,
+    pub approved: Option<MachineKind>,
     pub expires: u64,
 }
 
@@ -523,6 +546,8 @@ pub struct PairingPreview {
     pub peer: [u8; 32],
     pub name: String,
     pub kind: MachineKind,
+    /// A code grants this role to the machine that redeems it.
+    pub invited_as: Option<MachineKind>,
     pub group: Option<GroupPreview>,
     pub local_group: Option<[u8; 16]>,
     pub address: SocketAddr,
@@ -553,11 +578,21 @@ pub struct PairingPlan {
     pub code: Option<PairingCode>,
     pub goal: PairingGoal,
     pub kind: MachineKind,
+    /// When this machine invites the other one, this is the role it grants.
+    pub invitee: MachineKind,
     /// Explicit consent to enable local network listening on this machine.
     pub lan: bool,
 }
 
 impl PairingPlan {
+    pub fn inviting(&self) -> bool {
+        matches!(self.goal, PairingGoal::FormHere | PairingGoal::Add)
+    }
+
+    pub fn peer_kind(&self) -> MachineKind {
+        if self.inviting() { self.invitee } else { self.preview.kind }
+    }
+
     /// Adding a member keeps this machine as it is. An outgoing controller needs no new listener unless it is the hub.
     pub fn needs_listener(&self) -> bool {
         self.goal != PairingGoal::Add && (self.goal == PairingGoal::FormHere || self.kind != MachineKind::Controller)
@@ -595,11 +630,11 @@ pub const CODE_LABEL: &str = "lithium pairing code v1";
 
 pub const PROLOGUE: &str = "lithium link";
 
-pub const PAIRING: u8 = 0x21;
+pub const PAIRING: u8 = 0x31;
 
 pub const LINK: u8 = 0x32;
 
-pub const TAILNET_PAIRING: u8 = 0x23;
+pub const TAILNET_PAIRING: u8 = 0x33;
 
 pub const GROUP: u8 = 0x36;
 
@@ -648,6 +683,11 @@ impl PairingCode {
 
     pub fn bytes(&self) -> &[u8; 16] {
         &self.0
+    }
+
+    pub fn link(&self, addresses: &[SocketAddr]) -> String {
+        let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
+        format!("lithium://{}#{}", addresses.join(","), self.written())
     }
 
     pub fn written(&self) -> String {

@@ -66,8 +66,12 @@ impl Daemons {
 
     /// A code good once and for five minutes, for the machine to be known by `name`. Refused where a member has that
     /// name.
-    pub fn make_pairing_code(&self, name: String) -> Ticket {
-        self.ask_group(MachinesRequest::Allow { name })
+    pub fn make_pairing_code(&self, name: String, kind: MachineKind) -> Ticket {
+        self.ask_group(MachinesRequest::Allow { name, kind })
+    }
+
+    pub fn approve_pairing(&self, id: u32, kind: MachineKind) -> Ticket {
+        self.ask_group(MachinesRequest::Approve { id, kind })
     }
 
     /// Answered once both sides keep the machine at `address`, known by `name`.
@@ -156,8 +160,8 @@ impl Link {
         }
     }
 
-    pub async fn make_pairing_code(&mut self, name: String) -> Response {
-        self.ask_group(MachinesRequest::Allow { name }).await
+    pub async fn make_pairing_code(&mut self, name: String, kind: MachineKind) -> Response {
+        self.ask_group(MachinesRequest::Allow { name, kind }).await
     }
 
     pub async fn pair_machine(&mut self, name: String, link: PairingLink) -> Response {

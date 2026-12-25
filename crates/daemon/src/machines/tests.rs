@@ -61,7 +61,11 @@ impl Daemon {
     }
 
     async fn allow(&self, name: &str) -> PairingCode {
-        match self.ask(MachinesRequest::Allow { name: name.to_owned() }).await {
+        self.allow_as(name, MachineKind::Both).await
+    }
+
+    async fn allow_as(&self, name: &str, kind: MachineKind) -> PairingCode {
+        match self.ask(MachinesRequest::Allow { name: name.to_owned(), kind }).await {
             MachinesAnswer::Code { code, .. } => code,
             other => panic!("no code: {other:?}"),
         }
@@ -82,8 +86,15 @@ impl Daemon {
         let inspect =
             MachinesRequest::InspectPairing { name: "Desktop".into(), address, alternates: vec![], code: code.clone() };
         let MachinesAnswer::Preview { preview } = self.ask(inspect).await else { panic!("no preview") };
-        let plan =
-            PairingPlan { preview: *preview, code: Some(code.clone()), goal, kind: MachineKind::Both, lan: false };
+        let kind = if goal == PairingGoal::FormHere { MachineKind::Both } else { preview.invited_as.unwrap() };
+        let plan = PairingPlan {
+            preview: *preview,
+            code: Some(code.clone()),
+            goal,
+            kind,
+            invitee: MachineKind::Both,
+            lan: false,
+        };
         MachinesRequest::ConfirmPairing { plan: Box::new(plan) }
     }
 
@@ -268,6 +279,11 @@ async fn the_new_machine_can_be_hub_and_admit_a_third_machine_through_the_first(
     let mut first = Daemon::new();
     let address = first.listen().await;
     let hub = Daemon::serving();
+    let code = first.allow_as("Laptop", MachineKind::Worker).await;
+    let refused = hub.review(address, &code, PairingGoal::FormHere).await;
+    assert!(matches!(hub.ask(refused).await, MachinesAnswer::Refused { .. }));
+    assert!(hub.list().await.is_empty() && first.list().await.is_empty());
+
     let form = hub.review(address, &first.allow("Laptop").await, PairingGoal::FormHere).await;
     let paired = hub.ask(form).await;
     assert!(matches!(paired, MachinesAnswer::Paired { .. }), "{paired:?}");
@@ -275,11 +291,12 @@ async fn the_new_machine_can_be_hub_and_admit_a_third_machine_through_the_first(
     assert_eq!(first.machines.list().unwrap().hub, "Laptop");
 
     let third = Daemon::serving();
-    let join = third.review(address, &first.allow("Worker").await, PairingGoal::Join).await;
+    let code = first.allow_as("Worker", MachineKind::Worker).await;
+    let join = third.review(address, &code, PairingGoal::Join).await;
     let joined = third.ask(join).await;
     assert!(matches!(joined, MachinesAnswer::Paired { .. }), "{joined:?}");
     assert_eq!(third.machines.list().unwrap().hub, "Laptop");
-    assert!(hub.list().await.iter().any(|m| m.name == "Worker"));
+    assert!(hub.list().await.iter().any(|m| m.name == "Worker" && m.kind == MachineKind::Worker));
 }
 
 #[tokio::test]
