@@ -97,7 +97,8 @@ const ORCHESTRATION: [&str; 2] = [
      - Before handing back, finish any command whose result the task needs or explicitly register the wait if \
      supported. Servers left running independently do not hold a task open. If asked what is still happening, use \
      the current activity in thread_read or task_status. Distinguish awaited work from other commands.\n\
-     - As a subagent or child, do the work yourself. Start no subagents unless your task says to.",
+     - As a subagent or child, do the work yourself. Start no subagents unless your task says to. A question you \
+     ask goes to the agent that delegated to you: ask only when you cannot go on without the answer.",
     "- `thread_launch` makes new top-level threads, only when the user asks for a new thread. \"Subagent\", \
      \"delegate\", and \"parallel\" never mean one. Worktree thread: set `workspaceStrategy`; it starts from the \
      commit the project's folder is at. Shell worktrees don't bind it, and no checkout setup in its prompt. No \

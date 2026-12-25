@@ -2,7 +2,9 @@
 //! is told of their end.
 
 use super::log::{Log, Shown};
+use super::turn::{Ending, WakeOf};
 use super::{Record, Thread};
+use crate::delegation;
 use lithium_protocol::{Attachment, ItemId, MemberId, Selection, Task, TaskStatus, ThreadEvent, ThreadId};
 
 pub(crate) enum TaskStart {
@@ -125,6 +127,26 @@ impl Tasks<'_> {
             }
         }
         told
+    }
+
+    /// Wakes the agent to answer `question`, which the child of `task` asks, unless a turn runs: that turn is returned
+    /// instead, and nobody is woken, since the agent is told once the turn is over only if the question is still open
+    /// then. A task that has ended, that the agent is not to be told of, or that its provider runs wakes nobody.
+    pub(crate) fn asks(&self, task: u32, question: ItemId) -> Option<Ending> {
+        let queued = {
+            let state = &mut *self.0.record.peek();
+            let wakes = |task: &&Task| task.ended.is_none() && task.delivered.is_none() && !task.is_native();
+            let task = state.log.thread().task(task).filter(wakes)?;
+            if let Some(turn) = state.turn.ending() {
+                return Some(turn);
+            }
+            let (text, task) = (delegation::question_text(task, question), task.id);
+            state.turn.queue_wake(&mut state.log, text, WakeOf::Question(task))
+        };
+        if queued {
+            self.0.wake_answering();
+        }
+        None
     }
 
     pub(crate) fn select(&self, task: u32, selection: Selection) {

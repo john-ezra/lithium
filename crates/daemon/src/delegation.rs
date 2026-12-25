@@ -14,10 +14,10 @@ use crate::child;
 use crate::daemon::Daemon;
 use crate::machines::Machines;
 use crate::store::Store;
-use crate::thread::{Changes, TaskStart, Thread};
+use crate::thread::{Changes, Ending, TaskStart, Thread};
 use lithium_protocol::{
-    At, Attachment, Item, ItemKind, ModelList, NewWorktree, RuntimeMode, Selection, Task, TaskStatus,
-    Thread as Snapshot, ThreadId, ThreadState,
+    At, Attachment, Item, ItemId, ItemKind, ItemState, ModelList, NewWorktree, RuntimeMode, Selection, Task,
+    TaskStatus, Thread as Snapshot, ThreadId, ThreadState,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -236,9 +236,53 @@ impl Progress {
     }
 }
 
+/// Wakes the parent's agent for each question a task's child asks with its provider's question tool, once, as T3
+/// Code does, so that a child that asks is not left waiting for the user to notice. What was told is remembered here,
+/// as [`Progress`] remembers its line, and for the same reason. A permission request stays the user's to answer.
+#[derive(Default)]
+struct Questions {
+    /// The newest question the parent was given. An item is numbered after every item that started before it, so
+    /// each question numbered after this one is new.
+    told: Option<ItemId>,
+    /// The parent's turn that ran when a question was to be told. The question waits for it to be over, and is told
+    /// then only if it is still open.
+    turn: Option<Ending>,
+}
+
+impl Questions {
+    fn tell(&mut self, parent: &Thread, task: u32, child: &Snapshot) {
+        let Some(turn) = child.running_turn.filter(|_| self.turn.is_none()) else { return };
+        let new = |item: &&Item| {
+            let open = item.kind == ItemKind::Question && item.state == ItemState::Open;
+            open && self.told.is_none_or(|told| told.0 < item.id.0)
+        };
+        // A question is open only while its turn runs, so only that turn's items are looked at.
+        let asked = child.items.iter().rev().take_while(|item| item.id != turn).filter(new).map(|item| item.id);
+        let mut asked: Vec<ItemId> = asked.collect();
+        asked.reverse();
+        for question in asked {
+            self.turn = parent.tasks().asks(task, question);
+            if self.turn.is_some() {
+                return;
+            }
+            self.told = Some(question);
+        }
+    }
+
+    /// Returns once the parent's turn that kept a question from being told is over, for [`Self::tell`] to be called
+    /// again. Never returns while no question waits for one.
+    async fn turn_ended(&mut self) {
+        match &mut self.turn {
+            Some(turn) => turn.ended().await,
+            None => std::future::pending().await,
+        }
+        self.turn = None;
+    }
+}
+
 async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
     let requested = parent.tasks().get(task).and_then(|task| task.selection?.model);
-    let mut progress = Progress::default();
+    let (mut progress, mut questions) = (Progress::default(), Questions::default());
     let settled = 'followed: loop {
         let Some((mut snapshot, mut events)) = child.subscribe() else { break None };
         loop {
@@ -246,10 +290,14 @@ async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32
                 break 'followed Some(snapshot);
             }
             progress.show(&parent, task, &snapshot);
-            match events.recv().await {
-                Ok(event) => snapshot.apply(&event),
-                Err(RecvError::Lagged(_)) => continue 'followed,
-                Err(RecvError::Closed) => break 'followed None,
+            questions.tell(&parent, task, &snapshot);
+            tokio::select! {
+                event = events.recv() => match event {
+                    Ok(event) => snapshot.apply(&event),
+                    Err(RecvError::Lagged(_)) => continue 'followed,
+                    Err(RecvError::Closed) => break 'followed None,
+                },
+                () = questions.turn_ended() => {}
             }
         }
     };
@@ -374,6 +422,19 @@ pub(crate) fn wake_text(tasks: &[&Task]) -> String {
         })
         .collect();
     told.join("\n\n")
+}
+
+/// What the parent's agent is told of `question`, which the child of `task` asks.
+pub(crate) fn question_text(task: &Task, question: ItemId) -> String {
+    let (id, title, child, question) = (task.id, &task.title, task.child.0, question.0);
+    format!(
+        "Delegated task {id} ({title}) in child thread {child} has asked a question, and its work is stopped until \
+         the question is answered. To see the question, call pending_request with action \"read\", threadId {child} \
+         and requestId {question}. Where the task you gave it or what the user asked of you already settles the \
+         answer, give it with action \"respond\". Where neither does, put the question to the user first, then \
+         respond with their answer. A request that is no longer pending was answered or dismissed, and needs nothing \
+         more from you."
+    )
 }
 
 /// Also returns once the child asks the user something. Says whether the task ended.

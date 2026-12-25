@@ -2,7 +2,7 @@
 
 use super::Thread;
 use super::log::Log;
-use super::turn;
+use super::turn::WakeOf;
 use crate::watch::{self, WatchRead};
 use lithium_protocol::{
     Action, At, Attachment, Input, IssueLink, Item, ItemId, ItemKind, ItemState, LinkSource, PullRequestLink,
@@ -153,13 +153,10 @@ impl PullRequests<'_> {
             news.extend(found);
         }
         let Some((text, summary)) = watch::wake(news) else { return };
-        let (item, held) = (state.log.next_id(), state.turn.arrives_held(&state.log));
-        let woken = ThreadEvent::WakeWaiting { item, text, tasks: Vec::new(), news: Some(summary), held };
-        let queued = state.log.publish(woken);
-        if queued && !held {
-            turn::ahead_of_held(&mut state.log, item);
-        }
-        turn::unsettle(&mut state.log);
+        let queued = {
+            let state = &mut *state;
+            state.turn.queue_wake(&mut state.log, text, WakeOf::News(summary))
+        };
         drop(state);
         if queued {
             self.0.wake_answering();

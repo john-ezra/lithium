@@ -113,7 +113,7 @@ pub fn package_info(name: &str) -> String {
 }
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 119;
+pub const PROTOCOL_VERSION: u32 = 120;
 
 pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 
@@ -1103,6 +1103,10 @@ pub enum ThreadEvent {
         tasks: Vec<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         news: Option<String>,
+        /// The task whose child asks the question this tells of, as [`QuestionWake::task`]. The task has yet to end,
+        /// so it is not among `tasks`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<u32>,
         /// It waits held, as [`WaitingMessage::held`] says.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         held: bool,
@@ -1530,6 +1534,9 @@ pub struct Thread {
     /// In the order they came.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_wakes: Vec<WatchWake>,
+    /// In the order they came.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub question_wakes: Vec<QuestionWake>,
     /// Its agent can take the conversation back to before one of its turns. Not kept: the daemon says so as it serves
     /// the thread.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1549,6 +1556,13 @@ pub struct WatchWake {
     pub item: ItemId,
     /// In a line for the user, as `#7: checks failed, new comments`.
     pub summary: String,
+}
+
+/// The daemon's message that told the agent of a question a delegated task's child asked while the task ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionWake {
+    pub item: ItemId,
+    pub task: u32,
 }
 
 /// `repository` is `owner/name`; it and `host` are lowercase.
@@ -2412,6 +2426,7 @@ impl Thread {
             pull_requests: Vec::new(),
             branch_pull_request: None,
             watch_wakes: Vec::new(),
+            question_wakes: Vec::new(),
             rewinds: false,
         }
     }
@@ -2591,9 +2606,12 @@ impl Thread {
                     task.delivered.get_or_insert(Delivery::Read);
                 }
             }
-            ThreadEvent::WakeWaiting { item, text, tasks, news, held } => {
+            ThreadEvent::WakeWaiting { item, text, tasks, news, question, held } => {
                 if let Some(summary) = news {
                     self.watch_wakes.push(WatchWake { item: *item, summary: summary.clone() });
+                }
+                if let Some(task) = question {
+                    self.question_wakes.push(QuestionWake { item: *item, task: *task });
                 }
                 let text = text.clone();
                 self.waiting.push(WaitingMessage {
@@ -2758,7 +2776,9 @@ impl Thread {
     }
 
     pub fn is_wake(&self, message: ItemId) -> bool {
-        self.woken_by(message).next().is_some() || self.watch_wake(message).is_some()
+        self.woken_by(message).next().is_some()
+            || self.watch_wake(message).is_some()
+            || self.asked_by(message).is_some()
     }
 
     pub fn watch_wake(&self, message: ItemId) -> Option<&WatchWake> {
@@ -2827,6 +2847,12 @@ impl Thread {
 
     pub fn woken_by(&self, message: ItemId) -> impl Iterator<Item = &Task> {
         self.tasks.iter().filter(move |task| task.delivered == Some(Delivery::Wake(message)))
+    }
+
+    /// The task whose child asked the question `message` told the agent of.
+    pub fn asked_by(&self, message: ItemId) -> Option<&Task> {
+        let wake = self.question_wakes.iter().find(|wake| wake.item == message)?;
+        self.task(wake.task)
     }
 
     fn item_mut(&mut self, id: ItemId) -> Option<&mut Item> {

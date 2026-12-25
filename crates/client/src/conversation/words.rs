@@ -53,10 +53,14 @@ pub fn failure(text: &str) -> String {
     format!("Turn failed: {text}")
 }
 
-/// What woke the agent for `message`: a pull request it watches, or tasks it delegated that ended.
+/// What woke the agent for `message`: a pull request it watches, a question a task it delegated asks, or tasks it
+/// delegated that ended.
 pub fn wake(thread: &Thread, message: ItemId, line: impl Fn(&str) -> String) -> Option<String> {
     if let Some(wake) = thread.watch_wake(message) {
         return Some(format!("Lithium PR watch · {}", line(&wake.summary)));
+    }
+    if let Some(task) = thread.asked_by(message) {
+        return Some(format!("Delegated task \"{}\" asked a question", line(&task.title)));
     }
     let tasks: Vec<&Task> = thread.woken_by(message).collect();
     let statuses = || tasks.iter().filter_map(|task| task.ended.as_ref().map(|ended| ended.status));
