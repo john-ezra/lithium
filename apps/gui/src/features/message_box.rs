@@ -424,7 +424,7 @@ impl MessageBox {
             Typed::Sent => {}
             Typed::Refused(name) => cx.emit(Ask::Note(format!("Lithium has no /{name} command"))),
             Typed::Unavailable(why) => cx.emit(Ask::Note(why.to_owned())),
-            Typed::Carried(Command::RenameCurrent, title) if !title.is_empty() => {
+            Typed::Carried(Command::Rename, title) if !title.is_empty() => {
                 let Some(at) = at else { return true };
                 cx.emit(Ask::Say(Word::Organize(at, OrganizeAction::Rename(title.to_owned()))));
                 self.hold(String::new(), 0, window, cx);
@@ -583,7 +583,9 @@ impl MessageBox {
         match keystroke.key.as_str() {
             "enter" if plain => self.send(SendMode::Queued, window, cx),
             "escape" if plain => self.end_edit(EditEnd::Cancelled, cx),
-            "x" if held.control && held.number_of_modifiers() == 1 => self.end_edit(EditEnd::Removed, cx),
+            _ if keys::press(keystroke, false).is_some_and(|press| press.matches(keys::DISCARD)) => {
+                self.end_edit(EditEnd::Removed, cx)
+            }
             _ => return false,
         }
         true
@@ -974,9 +976,9 @@ impl View for MessageBox {
                 self.replaced(cx);
             }
             Command::OpenImage => self.enlarge(None, cx),
-            Command::NewLocal => cx.emit(Ask::NewHere),
+            Command::NewThread => cx.emit(Ask::NewHere),
             Command::Usage => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage))),
-            Command::RenameCurrent => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
+            Command::Rename => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
             Command::Goal if self.ready(cx) => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
             Command::SideChat => self.side_chat(None, cx),
             Command::Compact | Command::Handoff => _ = self.direct(command, cx),
@@ -1034,9 +1036,13 @@ impl View for MessageBox {
             hints.push(Hint::own("enter", "save"));
         }
         if stands.reachable && stands.editing {
-            hints.extend([Hint::own("esc", "cancel"), Hint::own("ctrl+x", "remove")]);
+            hints.extend([Hint::own("esc", "cancel"), Hint::own(keys::DISCARD, "remove")]);
         }
         hints.push(Hint::own("shift+enter", "new line"));
+        // As the terminal's message box names them: the key that reaches every command, and search.
+        let bindings = keys::bindings(cx);
+        hints.extend(bindings.hint(Command::Leader, "shortcuts", |command| command == Command::Leader));
+        hints.extend(bindings.hint(Command::Palette, "search", |command| command == Command::Palette));
         hints
     }
 

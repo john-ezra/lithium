@@ -9,21 +9,24 @@ use super::Shell;
 use super::controls::Controls;
 use super::dividers::Grip;
 use crate::daemons::Daemons;
-use crate::feature::{BarPart, Registered};
+use crate::feature::Registered;
 use crate::keys::{Column, Command, PaneDirection};
 use crate::look::{HAIRLINE, Look, SMALL, TEXT, UNIT};
 use crate::panes;
 use crate::shown::{PaneOf, Showing};
 use gpui::{
     AnyElement, App, Context, EntityId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    Pixels, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
+    Pixels, SharedString, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
 use lithium_client::machine::Machine;
 use lithium_client::panes::kept::{self, Layouts};
 use lithium_client::panes::layout::{self, PaneLayout};
-use lithium_client::panes::{Arrangement, Axis, Focus, Measures, Pane, Panes, PullRequestId, Space, Standing, menu};
+use lithium_client::panes::menu::{self, Action};
+use lithium_client::panes::{
+    Adjustment, Arrangement, Axis, Focus, Measures, Pane, Panes, PullRequestId, Space, Standing,
+};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -284,28 +287,6 @@ impl Shell {
         lithium_client::panes::works(command, &standing)
     }
 
-    /// The commands of the panes the desktop app carries out.
-    pub(super) fn runs_pane(command: Command) -> bool {
-        matches!(
-            command,
-            Command::NextPane
-                | Command::PreviousPane
-                | Command::ZoomPane
-                | Command::SplitLeft
-                | Command::SplitUp
-                | Command::SplitRight
-                | Command::SplitDown
-                | Command::ResizePane(_)
-                | Command::ClosePane
-                | Command::PaneMenu
-                | Command::ChoosePane
-                | Command::Changes
-                | Command::Terminal
-                | Command::TerminalNew
-                | Command::PullRequest
-        )
-    }
-
     pub(super) fn run_pane(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let keyed = self.stack(cx).keyed_companion();
         match command {
@@ -314,7 +295,6 @@ impl Shell {
                 self.arrange(|panes, _| panes.step(back), window, cx);
             }
             Command::ZoomPane => self.arrange(|panes, _| panes.zoom(), window, cx),
-            Command::PaneMenu => self.pane_menu(window, cx),
             Command::ChoosePane => self.choose_contents(window, cx),
             Command::SplitLeft => self.split(PaneDirection::Left, window, cx),
             Command::SplitUp => self.split(PaneDirection::Up, window, cx),
@@ -323,11 +303,28 @@ impl Shell {
             Command::ResizePane(toward) => {
                 self.arrange(|panes, space| panes.resize(toward, menu::RESIZE_STEP, space), window, cx);
             }
-            Command::ClosePane => {
-                if let Some(pane) = keyed {
-                    self.close_pane(pane, window, cx);
+            Command::ClosePane => match keyed {
+                // A terminal's pane ends its shell as it closes, which its view asks about first.
+                Some(pane @ PaneOf::Terminal(_)) => {
+                    if let Some(terminal) = self.workspace.view(pane) {
+                        terminal.run(command, window, cx);
+                    }
+                }
+                Some(pane) => self.close_pane(pane, window, cx),
+                None => {}
+            },
+            Command::HidePane => {
+                if let Some(terminal) = keyed {
+                    self.pane_action(Action::Hide(terminal), window, cx);
                 }
             }
+            Command::MovePane(toward) => self.pane_action(Action::Arrange(Adjustment::Edge(toward)), window, cx),
+            Command::SwapPane => self.pane_action(Action::Swap, window, cx),
+            Command::RotateSplit => self.pane_action(Action::Arrange(Adjustment::Rotate), window, cx),
+            Command::EqualizePanes => self.pane_action(Action::Arrange(Adjustment::Equalize), window, cx),
+            Command::UndoArrangement => self.pane_action(Action::Undo, window, cx),
+            Command::OpenIn => self.pane_action(Action::Choose, window, cx),
+            Command::Resize => self.pane_action(Action::Resize, window, cx),
             Command::Changes => self.toggle_pane(PaneOf::Changes, window, cx),
             Command::Terminal => self.toggle_terminals(window, cx),
             Command::TerminalNew => self.open_pane(PaneOf::Terminal(new_terminal(cx)), window, cx),
@@ -467,7 +464,10 @@ impl Shell {
                     at.on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
-                            if event.position.y < top + PAGE_BAR && shell.works(Command::PaneMenu, window, cx) {
+                            let showing = Showing::global(cx);
+                            let offers = showing.views(cx) || showing.panes().has_companions();
+                            if event.position.y < top + PAGE_BAR && offers {
+                                shell.keys_to(pane, window, cx);
                                 shell.pane_menu(window, cx);
                             }
                         }),
@@ -531,16 +531,22 @@ impl Shell {
             (false, false) => (colors.surface, colors.muted),
         };
         let title = said.title.clone().unwrap_or_else(|| Pane::Companion(pane).name());
-        let measure = |text: String, size: Pixels| {
-            let run = TextRun { len: text.len(), font: font(sans.clone()), color: ink, ..TextRun::default() };
-            window.text_system().shape_line(text.into(), size, &[run], None).width
+        let measure = |text: &str, face: &SharedString, size: Pixels| {
+            let run = TextRun { len: text.len(), font: font(face.clone()), color: ink, ..TextRun::default() };
+            window.text_system().shape_line(text.to_owned().into(), size, &[run], None).width
         };
-        let spoken = |part: &BarPart, short: bool| {
-            let words = if short { &part.short } else { &part.words };
-            part.key.as_ref().map_or_else(|| words.clone(), |(key, _)| format!("{key} {words}"))
-        };
-        let full = said.parts.iter().map(|part| spoken(part, false)).collect::<Vec<_>>().join(" · ");
-        let short = measure(full, SMALL) + measure(title.clone(), TEXT) + UNIT * 8. > width;
+        // As the parts are drawn below: a key in the keys' face, and a gap between any two things on the line.
+        let full: Pixels = said
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(at, part)| {
+                let key = part.key.as_ref().map_or(px(0.), |(key, _)| measure(key, &mono, SMALL) + UNIT);
+                let between = if at > 0 { measure("·", &sans, SMALL) + UNIT * 2. } else { px(0.) };
+                between + key + measure(&part.words, &sans, SMALL)
+            })
+            .sum();
+        let short = full + measure(&title, &sans, TEXT) + UNIT * 8. > width;
         let parts = said.parts.iter().enumerate().map(|(at, part)| {
             let words = if short { part.short.clone() } else { part.words.clone() };
             let shown = div().id(("bar", at)).flex().gap(UNIT).when(at > 0, |shown| shown.child("·"));
@@ -569,9 +575,10 @@ impl Shell {
             .map(|title| if by_path { title.text_ellipsis_start() } else { title.text_ellipsis() })
             .when(said.detail.is_some(), |title| title.flex_none())
             .child(title);
-        let named = div().min_w_0().flex().gap(UNIT).child(title).when_some(said.detail, |named, detail| {
-            named.child(div().flex_none().child("·")).child(div().min_w_0().text_ellipsis_start().child(detail))
-        });
+        let named =
+            div().min_w_0().overflow_hidden().flex().gap(UNIT).child(title).when_some(said.detail, |named, detail| {
+                named.child(div().flex_none().child("·")).child(div().min_w_0().text_ellipsis_start().child(detail))
+            });
         // Keys are lit among quiet words, as the keys line lights them, but on the warning's fill, where only one color
         // reads.
         let quiet = if said.asking { ink } else { colors.muted };
@@ -586,7 +593,20 @@ impl Shell {
             .text_color(ink)
             .child(named)
             .child(div().flex_1())
-            .child(div().flex_none().flex().gap(UNIT).text_size(SMALL).text_color(quiet).children(parts))
+            // Where even the short words are too many, they are cut at their end and the name gives way, as in the
+            // terminal.
+            .child(
+                div()
+                    .flex_none()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .flex()
+                    .gap(UNIT)
+                    .text_size(SMALL)
+                    .text_color(quiet)
+                    .children(parts),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),

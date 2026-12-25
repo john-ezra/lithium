@@ -1,29 +1,19 @@
-//! Where GPUI's keys meet the client library's. The commands, the keybindings file, and what a press runs are the
-//! library's, in [`lithium_client::keys`]: the app keeps no list of keys of its own. This turns a GPUI keystroke into
-//! the library's press, and holds the user's keybindings, read again as the window comes back to the front. The keys
-//! are a window's: where the table gives a window other keys than a terminal, as Ctrl+C copying rather than quitting,
-//! these are those.
+//! Where GPUI's keys meet the client library's. The commands, the leader's lists, the keybindings file, and what a
+//! press runs are the library's, in [`lithium_client::keys`]: the app keeps no list of keys of its own, and has the
+//! keys the terminal interface has. This turns a GPUI keystroke into the library's press, and back, and holds the
+//! user's keybindings, read again as the window comes back to the front. The one difference a window makes is the
+//! table's: Ctrl+V and Ctrl+Shift+V are left to the field that has the keys, which pastes.
 
 use gpui::{App, Global, Keystroke};
-use lithium_client::keys::{Host, KeyCode, Keys, Modifiers, Press};
+use lithium_client::keys::{Host, Keys};
 use std::path::Path;
 use std::rc::Rc;
 
 pub use lithium_client::keys::{
-    Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, Hears, Hint, KeyContext, KeyResolution, Layer, Owner,
-    PageLayer, PaneDirection, Routed, Shown, Stack, ThreadPane, can_review, entry_of, key_shown, returns_to_thread,
-    route, works,
+    Answers, COMMANDS, Column, Command, CommandPlace, DISCARD, DialogKind, Hears, Hint, Key, KeyCode, KeyContext,
+    KeyResolution, Layer, Modifiers, Owner, PageLayer, PaneDirection, Press, Routed, Shown, Stack, ThreadPane,
+    can_review, entry_of, guide, key_shown, returns_to_thread, route, works,
 };
-
-/// The owner that answers the command in the window: the table's, but the projects column for each command that
-/// runs only in the list. Each of those acts on the row marked in the column, which only the column holds; the
-/// terminal's screen hands that row to whichever feature the table names, as it does to Settings for a project's
-/// defaults. A command the list's keys line only names beside the page's, as opening Settings, keeps the table's
-/// owner: it needs no row, and must run from the page too.
-pub fn owner_of(command: Command) -> Owner {
-    let entry = entry_of(command);
-    if entry.place_in(Host::Window) == CommandPlace::List { Owner::List } else { entry.owner }
-}
 
 /// Shared, so that a key can be routed through them while the views it reaches change the app.
 pub struct Bindings(Rc<Keys>);
@@ -89,6 +79,39 @@ pub fn press(keystroke: &Keystroke, repeat: bool) -> Option<Press> {
     // GPUI names a character key by the character it gives on a US layout, as the table writes its keys, so a layout
     // of another script needs no character of its own here.
     Some(Press { code, modifiers, base_layout: None, repeat })
+}
+
+/// The keystroke GPUI would tell of for the library's key, to press a view's own key for it.
+pub fn keystroke(key: Key) -> Option<Keystroke> {
+    let named = match key.code() {
+        KeyCode::Enter => "enter".to_owned(),
+        KeyCode::Tab => "tab".to_owned(),
+        KeyCode::Backspace => "backspace".to_owned(),
+        KeyCode::Escape => "escape".to_owned(),
+        KeyCode::Up => "up".to_owned(),
+        KeyCode::Down => "down".to_owned(),
+        KeyCode::Left => "left".to_owned(),
+        KeyCode::Right => "right".to_owned(),
+        KeyCode::Home => "home".to_owned(),
+        KeyCode::End => "end".to_owned(),
+        KeyCode::PageUp => "pageup".to_owned(),
+        KeyCode::PageDown => "pagedown".to_owned(),
+        KeyCode::Insert => "insert".to_owned(),
+        KeyCode::Delete => "delete".to_owned(),
+        KeyCode::Char(' ') => "space".to_owned(),
+        KeyCode::Char(character) => character.to_string(),
+        KeyCode::F(number) => format!("f{number}"),
+        _ => return None,
+    };
+    let held = key.modifiers();
+    let modifiers = gpui::Modifiers {
+        control: held.contains(Modifiers::CTRL),
+        alt: held.contains(Modifiers::ALT),
+        shift: held.contains(Modifiers::SHIFT),
+        platform: held.contains(Modifiers::SUPER),
+        function: false,
+    };
+    Some(Keystroke { modifiers, key: named, key_char: None })
 }
 
 /// As [`press`], but a key that types a character is the character it types, with whatever Shift or the layout makes of

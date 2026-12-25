@@ -3,7 +3,20 @@
 //! the width the app draws a run of hints at, in whatever unit it lays out by, the space around and between them
 //! included.
 
-use super::{Command, Hint, Keys, entry_of};
+use super::{Command, Hint, Keys, Shortcut, entry_of};
+
+/// The hints as a keys line names them: a view's own action with a place under the leader by that place, as a command
+/// is named by its own, while there is a leader.
+pub fn named(mut hints: Vec<Hint>, keys: &Keys) -> Vec<Hint> {
+    for hint in &mut hints {
+        if keys.leader().is_some()
+            && let Some((_, steps)) = hint.local_sequence
+        {
+            hint.key = keys.label(Shortcut::Led(steps)).into();
+        }
+    }
+    hints
+}
 
 /// A row of keys a view names on lines of its own ends with the key to the keys view, which lists every one, where it
 /// names any.

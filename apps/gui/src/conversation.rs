@@ -328,7 +328,7 @@ impl View for Conversation {
             Command::PreviousTurn | Command::NextTurn => self.adjacent_turn(command).is_some(),
             Command::Stop => self.stopping(cx).is_some(),
             Command::ToggleRead => self.thread.as_ref().is_some_and(|thread| toggles_read(thread, self.reachable(cx))),
-            Command::SettleCurrent => self.thread.as_ref().is_some_and(|thread| thread.allows(settling(&thread.place))),
+            Command::Settle => self.thread.as_ref().is_some_and(|thread| thread.allows(settling(&thread.place))),
             _ => false,
         }
     }
@@ -351,7 +351,7 @@ impl View for Conversation {
             Command::Stop => self.stop(cx),
             Command::CopyReference => self.copy_reference(cx),
             Command::ToggleRead => self.toggle_read(cx),
-            Command::SettleCurrent => self.settle(cx),
+            Command::Settle => self.settle(cx),
             _ => {}
         }
     }

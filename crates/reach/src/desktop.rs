@@ -144,19 +144,20 @@ fn converse(
     };
     shown(window_focused(screen))?;
     // Typed again until the thread is shown, since keys typed before the window has the keyboard go nowhere; jumping to
-    // the one thread shows it however often it is typed.
+    // the one thread shows it however often it is typed. The leader takes every key after it, so none is ever typed
+    // into the message box.
     let mut typed: Option<Instant> = None;
     let jump = || {
         if typed.is_some_and(|at| at.elapsed() < TYPE_AGAIN) {
             return Ok(());
         }
         typed = Some(Instant::now());
-        screen.type_keys(CONTROL_1)
+        screen.type_keys(&led("t1"))
     };
     let seen = |thread: &lithium_protocol::Thread| thread.ended.is_some() && thread.seen == thread.ended;
     shown(shown_thread.until("its turn seen in the app", jump, seen))?;
     // The new thread is on the agent the app was started with.
-    screen.type_keys(ALT_N)?;
+    screen.type_keys(&led(NEW_THREAD))?;
     std::thread::sleep(SETTLE);
     screen.type_keys(&[TYPED_IN_APP])?;
     screen.type_keys(&["-k", "Return"])?;
@@ -165,9 +166,9 @@ fn converse(
     started_in_app.holds(&[Turn { message: TYPED_IN_APP, items: vec![said(lithiumd::REPLY)] }])?;
     let (_, kept) = started_in_app.found()?;
 
-    screen.type_keys(ALT_C)?;
+    screen.type_keys(&led(CHANGES))?;
     std::thread::sleep(SETTLE);
-    screen.type_keys(ALT_T)?;
+    screen.type_keys(&led(TERMINAL))?;
     let library = places.libraries[0].join(OPENTUI);
     showing.wait_until(
         "load the terminal's emulator",
@@ -180,15 +181,15 @@ fn converse(
         std::thread::sleep(SETTLE);
     }
     // Hidden, the terminal gives the keys back to the thread, which Settings and usage open from.
-    screen.type_keys(ALT_T)?;
+    screen.type_keys(&led(TERMINAL))?;
     std::thread::sleep(SETTLE);
-    for dialog in [ALT_COMMA, ALT_U] {
-        screen.type_keys(dialog)?;
+    for dialog in [SETTINGS, USAGE] {
+        screen.type_keys(&led(dialog))?;
         std::thread::sleep(SETTLE);
         screen.type_keys(&["-k", "Escape"])?;
         std::thread::sleep(SETTLE);
     }
-    screen.type_keys(CONTROL_Q)?;
+    screen.type_keys(&led(QUIT))?;
     let shows = vec![
         Expected::Connect(places.socket.clone()),
         Expected::Connect(screen.display()),
@@ -219,13 +220,17 @@ fn window_focused(screen: &Screen) -> Result<(), String> {
     }
 }
 
-const CONTROL_1: &[&str] = &["-M", "ctrl", "1", "-m", "ctrl"];
-const ALT_C: &[&str] = &["-M", "alt", "c", "-m", "alt"];
-const ALT_N: &[&str] = &["-M", "alt", "n", "-m", "alt"];
-const ALT_T: &[&str] = &["-M", "alt", "t", "-m", "alt"];
-const ALT_U: &[&str] = &["-M", "alt", "u", "-m", "alt"];
-const ALT_COMMA: &[&str] = &["-M", "alt", ",", "-m", "alt"];
-const CONTROL_Q: &[&str] = &["-M", "ctrl", "q", "-m", "ctrl"];
+/// The leader on Linux, then a thing's letter and an action's, as `wtype` takes them.
+fn led(place: &'static str) -> [&'static str; 7] {
+    ["-M", "ctrl", "-k", "space", "-m", "ctrl", place]
+}
+
+const NEW_THREAD: &str = "tn";
+const CHANGES: &str = "gc";
+const TERMINAL: &str = "vt";
+const SETTINGS: &str = "ss";
+const USAGE: &str = "au";
+const QUIT: &str = "sq";
 
 /// With the user's home directory, as the terminal interface is, and the check's desktop in place of the user's.
 fn start_app(scratch: &Scratch, screen: &Screen, places: &Places, app: &Path) -> Result<ObservedProcess, String> {

@@ -47,11 +47,13 @@ impl Shell {
         }
     }
 
+    /// The hints of what has the keys, a view's own action with a place under the leader named by that place.
     fn hints_now(&self, cx: &App) -> Vec<Hint> {
-        match &self.confirming {
+        let hints = match &self.confirming {
             Some(asking) => confirming::hints(asking),
             None => self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default(),
-        }
+        };
+        line::named(hints, &keys::bindings(cx))
     }
 
     /// What the pane names at its foot. One that shows a page, the thread's or a side chat's, keeps a line for its keys,
@@ -82,7 +84,7 @@ impl Shell {
             return Some(foot.child(line).into_any_element());
         }
         let Pane::Companion(companion) = pane else { return None };
-        let hints = self.workspace.view(companion)?.hints(cx);
+        let hints = line::named(self.workspace.view(companion)?.hints(cx), &keys::bindings(cx));
         if hints.is_empty() {
             return None;
         }

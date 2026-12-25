@@ -70,7 +70,7 @@ pub fn unavailable(command: Command, here: &Here) -> Option<&'static str> {
         Command::Goal if here.needs_provider => "Choose an agent first",
         Command::Goal if !here.shown => return (!here.placed).then_some("Choose a project first"),
         _ if !here.shown => "Open a thread first",
-        Command::RenameCurrent => return None,
+        Command::Rename => return None,
         Command::SideChat => {
             return (!here.allows(Action::SideChat)).then_some("Open a thread that allows side chats");
         }

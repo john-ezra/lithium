@@ -5,42 +5,19 @@ use super::*;
 use crate::fit::columns;
 use crate::keys::{event, press};
 use crate::keys_line::{Line, NamedKeys, stacked};
+use lithium_client::keys::guide::{self, Choice, Does, PAUSE, Row};
 use lithium_client::keys::map::About;
-use lithium_client::keys::{Key, Shortcut, Shown as _};
-use lithium_client::search::capitalized;
+use lithium_client::keys::{Key, Shown as _};
 use opentui::style::Stylize;
-
-const PAUSE: Duration = Duration::from_millis(200);
 
 /// The widest a list is drawn.
 const WIDEST: u16 = 96;
-
-/// A list longer than this takes a second column where there is room for one.
-const TALLEST: usize = 12;
 
 /// The least columns a column of a list is given.
 const NARROWEST: usize = 30;
 
 /// Between a column of a list and the next.
 const BETWEEN: usize = 4;
-
-/// What a key of the list the keys have opened does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Does {
-    Opens,
-    Runs(Shortcut, Command),
-    /// An action of the view's own, which its own key runs.
-    Own(Key),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Choice {
-    key: Key,
-    title: String,
-    does: Does,
-    /// Drawn quiet where it does nothing here.
-    works: bool,
-}
 
 struct Pending {
     leader: Key,
@@ -109,11 +86,11 @@ impl Guide {
     pub(super) fn draw(&mut self, app: &App) {
         let Some(pending) = self.pending.as_mut().filter(|pending| pending.timer.is_none()) else { return };
         let (width, height) = app.size();
-        let rows = rows(&pending.choices);
+        let rows = guide::rows(&pending.choices);
         let most = usize::from(height.saturating_sub(6)).max(1);
         let room = usize::from(width.saturating_sub(8)).min(usize::from(WIDEST) - 4);
         let fits = (room + BETWEEN) / (NARROWEST + BETWEEN);
-        let count = rows.len().div_ceil(most.min(TALLEST)).clamp(1, fits.clamp(1, 3));
+        let count = guide::columns(rows.len(), most, fits);
         let pages = rows.len().div_ceil(count * most).max(1);
         pending.page %= pages;
         let page = rows.chunks(count * most).nth(pending.page).unwrap_or_default();
@@ -126,11 +103,9 @@ impl Guide {
         };
         let widths: Vec<(usize, usize)> = page.chunks(tall).map(wide).collect();
         let theme = app.theme();
-        let more = if pages > 1 { format!("tab {}/{}   ", pending.page + 1, pages) } else { String::new() };
-        let back = if pending.after.is_empty() { "cancel" } else { "back" };
-        let shell = if pending.to_shell { format!("{} to shell   ", pending.leader) } else { String::new() };
-        let controls = format!("{more}{shell}esc {back}");
-        let pressed = pending.after.iter().fold(pending.leader.to_string(), |keys, key| format!("{keys} {key}"));
+        let paged = (pages > 1).then_some((pending.page, pages));
+        let controls = guide::controls(pending.leader, &pending.after, paged, pending.to_shell);
+        let pressed = guide::pressed(pending.leader, &pending.after);
         let listed: usize = widths.iter().map(|(_, wide)| wide + BETWEEN).sum::<usize>().saturating_sub(BETWEEN);
         let least = columns(app, &pressed) + 3 + columns(app, &pending.heading) + 3 + controls.len();
         let inside = listed.max(least.min(room)).max(NARROWEST.min(room));
@@ -171,56 +146,6 @@ impl Guide {
         self.rows.set_text(stacked(lines));
         self.named.show(clicks);
         self.popup.show(true);
-    }
-}
-
-/// A row of a list as drawn: a key and what it does, or the keys that do the same in each direction or by each number.
-struct Row {
-    keys: String,
-    title: String,
-    works: bool,
-    /// The key a click on the row presses, where the row has one key.
-    press: Option<Key>,
-}
-
-fn rows(choices: &[Choice]) -> Vec<Row> {
-    let mut rows: Vec<Row> = Vec::new();
-    let mut last = None;
-    for choice in choices {
-        let together = match choice.does {
-            Does::Runs(_, command) => command.together(),
-            _ => None,
-        };
-        match rows.last_mut() {
-            Some(row) if together.is_some() && together == last => {
-                row.keys = match (row.keys.split_once('-'), choice.key.code()) {
-                    (Some((first, _)), keys::KeyCode::Char(digit)) => format!("{first}-{digit}"),
-                    (None, keys::KeyCode::Char(digit)) => format!("{}-{digit}", row.keys),
-                    _ => format!("{} {}", row.keys, shown(choice.key)),
-                };
-                row.works |= choice.works;
-                row.press = None;
-            }
-            _ => rows.push(Row {
-                keys: shown(choice.key),
-                title: together.map_or_else(|| choice.title.clone(), str::to_owned),
-                works: choice.works,
-                press: Some(choice.key),
-            }),
-        }
-        last = together;
-    }
-    rows
-}
-
-/// An arrow as it is drawn on its key.
-fn shown(key: Key) -> String {
-    match (key.code(), key.modifiers() == keys::Modifiers::NONE) {
-        (keys::KeyCode::Left, true) => "←".to_owned(),
-        (keys::KeyCode::Down, true) => "↓".to_owned(),
-        (keys::KeyCode::Up, true) => "↑".to_owned(),
-        (keys::KeyCode::Right, true) => "→".to_owned(),
-        _ => key.to_string(),
     }
 }
 
@@ -318,8 +243,7 @@ impl Screen {
 
     /// What the list those keys have opened is called, with what its actions act on.
     fn heading(&self, app: &App, after: &[Key]) -> String {
-        let Some(list) = keys::map::list(after) else { return "Shortcuts".to_owned() };
-        let on = match list.about {
+        let on = |about| match about {
             About::App => None,
             About::Project => self.action_row(app, Command::RenameProject).and_then(|spot| self.list.title_of(spot)),
             About::Pane => Some(self.panes.keys().name()),
@@ -339,78 +263,14 @@ impl Screen {
                 Some(child.unwrap_or_else(titled))
             }
         };
-        match on {
-            Some(on) => format!("{} · {}", list.title, one_line(app, &on)),
-            None => list.title.to_owned(),
-        }
+        guide::named(after, |about| on(about).map(|on| one_line(app, &on)))
     }
 
-    /// The keys of the list that `after` have opened, each with what it does here: the list's in its own order, then
-    /// what the view with the keys adds of its own.
+    /// The keys of the list that `after` have opened, each with what it does here.
     fn choices(&self, app: &App, after: &[Key], from_commands: bool) -> Vec<Choice> {
-        let bindings = self.keys.borrow();
-        let seen = self.seen(app);
-        let closes = self.stack().dialog().and_then(|dialog| seen.opened_by(dialog));
         let own = self.keys_here().own;
-        let own = || own.iter().filter_map(|hint| Some((hint.local_sequence?, hint.does)));
-        let mut choices = Vec::new();
-        for listed in bindings.listed(after) {
-            let here: Vec<Key> = after.iter().copied().chain([listed.key]).collect();
-            if let Some(list) = listed.opens {
-                let inside =
-                    self.live(app, &bindings, &here) || own().any(|((_, steps), _)| steps.keys().starts_with(&here));
-                // Every row of the first list opens one. Under a thing, a row that does is told from its actions.
-                let title = if after.is_empty() { list.title.to_owned() } else { format!("{}…", list.title) };
-                choices.push(Choice { key: listed.key, title, does: Does::Opens, works: inside });
-                continue;
-            }
-            let Some(&(shortcut, first)) = listed.runs.last() else { continue };
-            let runs =
-                bindings.typed(shortcut, self.stack().place(), |command| keys::led(command, &seen), &self.context());
-            let (command, works) = match runs {
-                KeyResolution::Runs(command) => (command, true),
-                KeyResolution::Idle | KeyResolution::Unbound => (first, false),
-            };
-            let title = match command {
-                _ if works && closes == Some(command) => "Close",
-                Command::Commands if from_commands => "Close commands",
-                _ => self.command_title(app, command),
-            };
-            choices.push(Choice {
-                key: listed.key,
-                title: title.to_owned(),
-                does: Does::Runs(shortcut, command),
-                works,
-            });
-        }
-        for ((direct, steps), does) in own() {
-            let Some((key, lists)) = steps.keys().split_last() else { continue };
-            if lists != after {
-                continue;
-            }
-            let choice = Choice { key: *key, title: capitalized(does), does: Does::Own(direct), works: true };
-            match choices.iter_mut().find(|choice| choice.key == *key) {
-                Some(taken) if taken.works => {}
-                Some(idle) => *idle = choice,
-                None => choices.push(choice),
-            }
-        }
-        choices
-    }
-
-    /// Whether any action in the list those keys open, or in a list under it, works here.
-    fn live(&self, app: &App, bindings: &Keys, keys: &[Key]) -> bool {
-        let seen = self.seen(app);
-        bindings.listed(keys).iter().any(|listed| match listed.runs.last() {
-            Some(&(shortcut, _)) if listed.opens.is_none() => matches!(
-                bindings.typed(shortcut, self.stack().place(), |command| keys::led(command, &seen), &self.context()),
-                KeyResolution::Runs(_)
-            ),
-            _ => {
-                let inside: Vec<Key> = keys.iter().copied().chain([listed.key]).collect();
-                self.live(app, bindings, &inside)
-            }
-        })
+        let title = |command| self.command_title(app, command);
+        guide::choices(&self.keys.borrow(), after, &self.seen(app), &own, title, from_commands)
     }
 
     pub(super) fn follow_leader(&mut self, app: &App, key: &KeyEvent) -> bool {

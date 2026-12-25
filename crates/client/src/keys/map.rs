@@ -268,7 +268,7 @@ pub fn places() -> Vec<(Vec<Key>, Command)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::table::{COMMANDS, Host, Scroll, entry_of};
+    use super::super::table::{COMMANDS, Host, Scroll};
     use super::super::{KeyCode, Keys, Modifiers};
     use super::*;
 
@@ -280,7 +280,7 @@ mod tests {
         // The leader itself, and the moves made inside something else: scrolling in a terminal, and each step of the
         // resizing that `w r` begins.
         let apart = |command| matches!(command, Leader | TerminalScroll(_) | ResizePane(_));
-        for entry in COMMANDS.iter().filter(|entry| entry.supported(Host::Terminal)) {
+        for entry in COMMANDS {
             let placed = places.iter().filter(|(_, command)| *command == entry.command).count();
             assert_eq!(placed, usize::from(!apart(entry.command)), "{} is placed that often", entry.name);
         }
@@ -291,7 +291,6 @@ mod tests {
                 key.modifiers() == Modifiers::NONE && (named || typed)
             };
             assert!(keys.iter().all(plain), "{keys:?} needs Shift, a symbol or a modifier");
-            assert!(entry_of(*command).supported(Host::Terminal), "{command:?} is no command of a terminal's");
             for (other_keys, other) in &places[at + 1..] {
                 assert!(keys != other_keys, "{keys:?} runs both {command:?} and {other:?}");
             }
@@ -299,40 +298,44 @@ mod tests {
     }
 
     /// A key that came back for a command would be a second map beside the leader's, which nobody is told of and
-    /// which takes that key from the shell, the terminal or the user's own rules.
+    /// which takes that key from the shell, a text field or the user's own rules.
     #[test]
-    fn a_terminal_binds_no_key_of_its_own_but_the_leader_and_those_that_move_scroll_or_choose() {
-        let keys = Keys::defaults();
-        let mut direct: Vec<(String, Command)> = COMMANDS
-            .iter()
-            .flat_map(|entry| {
-                let bound = keys.bounds(entry.command, |_| true).into_iter();
-                bound.filter(|bound| !bound.key.contains(' ')).map(|bound| (bound.key, entry.command))
-            })
-            .collect();
-        direct.sort_by(|(key, _), (other, _)| key.cmp(other));
-        let leader = keys.leader().expect("a leader").to_string();
-        let mut moves = vec![
-            (leader, Leader),
-            ("tab".to_owned(), Review),
-            ("ctrl+v".to_owned(), Image),
-            ("ctrl+shift+v".to_owned(), Image),
-            ("/".to_owned(), ChoosePane),
-            ("shift+pageup".to_owned(), TerminalScroll(Scroll::PageUp)),
-            ("shift+pagedown".to_owned(), TerminalScroll(Scroll::PageDown)),
-            ("ctrl+shift+home".to_owned(), TerminalScroll(Scroll::Top)),
-            ("ctrl+shift+end".to_owned(), TerminalScroll(Scroll::Bottom)),
-        ];
-        for (arrow, toward) in [
-            ("left", PaneDirection::Left),
-            ("right", PaneDirection::Right),
-            ("up", PaneDirection::Up),
-            ("down", PaneDirection::Down),
-        ] {
-            moves.push((format!("alt+{arrow}"), Focus(toward)));
-            moves.push((format!("ctrl+alt+{arrow}"), ResizePane(toward)));
+    fn an_app_binds_no_key_of_its_own_but_the_leader_and_those_that_move_scroll_or_choose() {
+        for host in [Host::Terminal, Host::Window] {
+            let keys = Keys::of(host, None);
+            let mut direct: Vec<(String, Command)> = COMMANDS
+                .iter()
+                .flat_map(|entry| {
+                    let bound = keys.bounds(entry.command, |_| true).into_iter();
+                    bound.filter(|bound| !bound.key.contains(' ')).map(|bound| (bound.key, entry.command))
+                })
+                .collect();
+            direct.sort_by(|(key, _), (other, _)| key.cmp(other));
+            let leader = keys.leader().expect("a leader").to_string();
+            let mut moves = vec![
+                (leader, Leader),
+                ("tab".to_owned(), Review),
+                ("/".to_owned(), ChoosePane),
+                ("shift+pageup".to_owned(), TerminalScroll(Scroll::PageUp)),
+                ("shift+pagedown".to_owned(), TerminalScroll(Scroll::PageDown)),
+                ("ctrl+shift+home".to_owned(), TerminalScroll(Scroll::Top)),
+                ("ctrl+shift+end".to_owned(), TerminalScroll(Scroll::Bottom)),
+            ];
+            // A window's text fields paste with these, and its message box attaches an image pasted into it.
+            if host == Host::Terminal {
+                moves.extend([("ctrl+v".to_owned(), Image), ("ctrl+shift+v".to_owned(), Image)]);
+            }
+            for (arrow, toward) in [
+                ("left", PaneDirection::Left),
+                ("right", PaneDirection::Right),
+                ("up", PaneDirection::Up),
+                ("down", PaneDirection::Down),
+            ] {
+                moves.push((format!("alt+{arrow}"), Focus(toward)));
+                moves.push((format!("ctrl+alt+{arrow}"), ResizePane(toward)));
+            }
+            moves.sort_by(|(key, _), (other, _)| key.cmp(other));
+            assert_eq!(direct, moves, "in a {host:?}");
         }
-        moves.sort_by(|(key, _), (other, _)| key.cmp(other));
-        assert_eq!(direct, moves);
     }
 }

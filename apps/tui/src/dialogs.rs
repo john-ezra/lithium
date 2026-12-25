@@ -221,7 +221,7 @@ impl Dialogs {
         let welcome = mounted(layer, Welcome::new(app, room, named(), clicks));
         let usage = mounted(layer, Usage::new(app, room, named(), clicks));
         let goal = mounted(layer, ThreadEdit::new(app, room, named(), clicks, Command::Goal));
-        let rename = mounted(layer, ThreadEdit::new(app, room, named(), clicks, Command::RenameCurrent));
+        let rename = mounted(layer, ThreadEdit::new(app, room, named(), clicks, Command::Rename));
         let schedules = mounted(layer, Schedules::new(app, room, named(), clicks));
         let writer = mounted(layer, WriterPage::new(app, room, named(), clicks, offers.clone(), models.clone()));
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));

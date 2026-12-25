@@ -1,7 +1,9 @@
-//! The list's commands, which act on the row chosen, what they ask of the daemons, and what the list says of each
-//! answer, in the terminal's words. Which command works on which row is the client library's
+//! The list's commands, what they ask of the daemons, and what the list says of each answer, in the terminal's words.
+//! Each acts on a row: the row chosen while the list has the keys, and else the page's own, so that the leader reaches
+//! it from the page as from the list. Which command works on which row is the client library's
 //! ([`lithium_client::listing::offers`]); so is the order the cycling keys and the numbers go by.
 
+use super::prompts::Asking;
 use super::{Threads, current_draft};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Confirmation, Opening, Question};
@@ -11,6 +13,7 @@ use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::{App, Context, Window};
 use lithium_client::client::{Outcome, Ticket};
+use lithium_client::daemons::Page;
 use lithium_client::data::{OrganizeAction, RemovableWorktree};
 use lithium_client::group::GroupKey;
 use lithium_client::link::{DROPPED, UNREACHED};
@@ -19,6 +22,7 @@ use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::{RetitleOutcome, ThreadResponse};
+use lithium_client::settings::adding;
 
 /// What the list asked of a daemon, kept by the ticket its answer comes back under.
 pub(super) enum Awaiting {
@@ -62,9 +66,9 @@ pub(super) enum Removal {
 }
 
 impl Threads {
-    /// The row chosen, as the commands act on it.
-    fn chosen<'a>(&self, read: &'a Listed) -> Chosen<'a> {
-        let thread = match self.cursor {
+    /// The row, as the commands act on it.
+    fn chosen<'a>(&self, spot: Option<Spot>, read: &'a Listed) -> Chosen<'a> {
+        let thread = match spot {
             Some(Spot::Thread(at)) => read.list().threads.get(&at).map(|thread| (at, thread)),
             _ => None,
         };
@@ -74,7 +78,7 @@ impl Threads {
         });
         let page_folder = !read.snapshot().new_thread().choices.folder.is_empty();
         Chosen {
-            spot: self.cursor,
+            spot,
             thread: thread.map(|(_, thread)| thread),
             alone,
             archive: self.archive,
@@ -83,49 +87,118 @@ impl Threads {
         }
     }
 
-    /// Of the list's commands, and of the shell's that step among its rows, whether one runs now. The list's own act on
-    /// the row chosen, so only while it has the keys, but for starting a thread without a project and adding one.
+    /// The row the command acts on: the row chosen while the list has the keys, and else the page's own. A project's
+    /// commands act on the project a thread's row is under, and renaming or deleting a thread leaves a project's row
+    /// to them, as the terminal's list has it.
+    fn acted_on(&self, command: Command, read: &Listed, cx: &App) -> Option<Spot> {
+        let of_project = matches!(
+            command,
+            Command::RenameProject | Command::RemoveProject | Command::ProjectSettings | Command::AddToMachine
+        );
+        match self.keyed {
+            true if of_project => self.project_row(self.cursor?, read).map(Spot::Project),
+            true if matches!(command, Command::Rename | Command::Delete) => {
+                self.cursor.filter(|spot| !matches!(spot, Spot::Project(_)))
+            }
+            true => self.cursor,
+            false if of_project => {
+                self.current_group(read, cx).filter(|key| *key != GroupKey::NoProject).map(Spot::Project)
+            }
+            false => self.page_row(command, read, cx),
+        }
+    }
+
+    /// The project's row that the row is, or is under: none for a thread without a project, a new thread or the
+    /// shelf.
+    fn project_row(&self, spot: Spot, read: &Listed) -> Option<GroupKey> {
+        match spot {
+            Spot::Project(key) => Some(key),
+            Spot::Thread(at) => {
+                let thread = read.list().threads.get(&at)?;
+                Some(read.group_of(ProjectAt::new(at.machine, thread.project)))
+                    .filter(|key| *key != GroupKey::NoProject)
+            }
+            Spot::Draft(_) | Spot::Settled => None,
+        }
+    }
+
+    /// The page's own row: its thread's, where the list gives it one, and of a new thread's page, to delete what was
+    /// begun there, that new thread's.
+    fn page_row(&self, command: Command, read: &Listed, cx: &App) -> Option<Spot> {
+        match Showing::global(cx).page() {
+            Page::Thread(at) => {
+                let thread = read.list().threads.get(&at)?;
+                let listed = read.list().projects.contains_key(&ProjectAt::new(at.machine, thread.project))
+                    && read.family().lists(at, thread);
+                (!self.archive && listed).then_some(Spot::Thread(at))
+            }
+            Page::New(_) => (command == Command::Delete && self.drafted(read, cx).is_some())
+                .then(|| Spot::Draft(current_draft(read))),
+        }
+    }
+
+    /// The project the command acts on, on the page's machine where it has a checkout there.
+    fn project_acted_on(&self, command: Command, read: &Listed, cx: &App) -> Option<ProjectAt> {
+        let Spot::Project(key) = self.acted_on(command, read, cx)? else { return None };
+        Some(read.group(key)?.acts_on(Showing::global(cx).machine()).0)
+    }
+
+    /// The project acted on, where another machine could be given it.
+    fn addable(&self, read: &Listed, cx: &App) -> Option<ProjectAt> {
+        let at = self.project_acted_on(Command::AddToMachine, read, cx)?;
+        let group = read.group(read.group_of(at))?;
+        let snapshot = read.snapshot();
+        adding::targets(&group, &snapshot.roster(), &|machine| snapshot.up(machine)).map(|_| at)
+    }
+
+    /// What the row the command acts on is called, which the leader's list names over its actions.
+    pub(super) fn named(&self, command: Command, cx: &App) -> Option<String> {
+        let read = Listed::of(cx);
+        Some(match self.acted_on(command, &read, cx)? {
+            Spot::Project(key) => read.group(key)?.title().to_owned(),
+            Spot::Thread(at) => read.list().threads.get(&at)?.title.clone(),
+            Spot::Draft(_) => "New thread".to_owned(),
+            Spot::Settled => "Settled".to_owned(),
+        })
+    }
+
+    /// Of the list's commands, and of the shell's that step among its rows, whether one runs now. From the page none
+    /// of its own runs while the page's new thread starts, as none does in the terminal.
     pub(super) fn works(&self, command: Command, cx: &App) -> bool {
         let read = Listed::of(cx);
+        let held = !self.keyed && read.snapshot().new_thread().starting;
         match command {
             Command::NewWithoutProject => self.starts_alone(&read).is_some(),
-            // Offered from the page too, as the first launch's "Open a project" is: it acts on no row. The shell then
-            // shows the list, with the keys, first.
-            Command::AddProject => listing::offers(command, &self.chosen(&read)),
             Command::Jump(row) => Spot::jump(&self.jump_rows(&read, cx), row).is_some(),
             command if command.cycles() => self.destination(&read, command, cx).is_some(),
-            Command::ThreadActionsCurrent => self.row_of_shown(&read, cx).is_some(),
+            _ if held => false,
+            Command::AddToMachine => self.addable(&read, cx).is_some(),
             Command::ArchiveSettled => {
                 let rows = self.ordered(&read, listing::Listing::Projects { here: None, open: true }, cx);
-                let chosen = Chosen { shelf: !listing::on_shelf(&rows).is_empty(), ..self.chosen(&read) };
-                self.keyed && listing::offers(command, &chosen)
+                let chosen = Chosen { shelf: !listing::on_shelf(&rows).is_empty(), ..self.chosen(None, &read) };
+                listing::offers(command, &chosen)
             }
-            command => self.keyed && listing::offers(command, &self.chosen(&read)),
+            command => listing::offers(command, &self.chosen(self.acted_on(command, &read, cx), &read)),
         }
     }
 
     pub(super) fn titled(&self, command: Command, cx: &App) -> &'static str {
-        listing::title(command, &self.chosen(&Listed::of(cx)))
+        let read = Listed::of(cx);
+        listing::title(command, &self.chosen(self.acted_on(command, &read, cx), &read))
     }
 
     /// The word the keys line names a command of the list's by.
     pub(super) fn word(&self, command: Command, cx: &App) -> Option<&'static str> {
         let read = Listed::of(cx);
         let projects = !read.list().projects.is_empty();
-        listing::hint(command, &self.chosen(&read), projects, self.works(command, cx))
+        let chosen = self.chosen(self.acted_on(command, &read, cx), &read);
+        listing::hint(command, &chosen, projects, self.works(command, cx))
     }
 
     /// The machine a thread without a project starts on: the page's, unless the page's new thread is starting.
     fn starts_alone(&self, read: &Listed) -> Option<Machine> {
         let new = read.snapshot().new_thread();
         (!new.starting).then_some(new.starts_alone).flatten()
-    }
-
-    /// The page's thread, where it has a row of its own in the projects list and the list asks nothing.
-    fn row_of_shown(&self, read: &Listed, cx: &App) -> Option<ThreadAt> {
-        let shown = Showing::global(cx).page().thread()?;
-        let has = !self.archive && self.asking.is_none() && self.order(read, cx).contains(&Spot::Thread(shown));
-        has.then_some(shown)
     }
 
     /// Where a cycling key goes from the page's thread: a thread's row, or a project's.
@@ -164,11 +237,11 @@ impl Threads {
     /// The group of the project of the page: its thread's, or its new thread's.
     fn current_group(&self, read: &Listed, cx: &App) -> Option<GroupKey> {
         let project = match Showing::global(cx).page() {
-            lithium_client::daemons::Page::Thread(at) => {
+            Page::Thread(at) => {
                 let thread = read.list().threads.get(&at)?;
                 ProjectAt::new(at.machine, thread.project)
             }
-            lithium_client::daemons::Page::New(machine) => {
+            Page::New(machine) => {
                 let folder = read.snapshot().new_thread().choices.folder;
                 ProjectAt::new(machine, read.list().project_in(machine, &folder)?.id)
             }
@@ -200,37 +273,58 @@ impl Threads {
                 _ => {}
             },
             _ if !self.works(command, cx) => {}
-            Command::NewThread => self.new_thread(&read, cx),
-            Command::ArchiveSettled => self.archive_settled(&read, cx),
-            Command::Delete => self.ask_delete(&read, cx),
-            Command::Rename => self.ask_rename(&read, window, cx),
-            Command::ProjectSettings => {
-                let Some(Spot::Project(key)) = self.cursor else { return };
+            command => self.act_on(command, self.acted_on(command, &read, cx), &read, window, cx),
+        }
+    }
+
+    /// One of the list's own, on the row it acts on. One that asks for a name in place does so with the keys, which
+    /// the shell gives the list first, and gives them back to the page it was run from once that is answered.
+    fn act_on(
+        &mut self,
+        command: Command,
+        row: Option<Spot>,
+        read: &Listed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = Daemons::global(cx).client() else { return };
+        let on = Showing::global(cx).machine();
+        let from_page = !self.keyed;
+        match (command, row) {
+            (Command::NewThread, row) => self.new_thread(row, read, cx),
+            (Command::ArchiveSettled, _) => self.archive_settled(read, cx),
+            (Command::AddProject, _) => self.ask_to_add(read, window, cx),
+            (Command::Delete, Some(Spot::Thread(at))) => self.ask_delete(read, at, cx),
+            (Command::Delete, Some(Spot::Draft(id))) => self.ask_discard(read, id, cx),
+            (Command::RemoveProject, Some(Spot::Project(key))) => self.ask_removal(read, key, cx),
+            (Command::Rename, Some(Spot::Thread(at))) => {
+                let Some(thread) = read.list().threads.get(&at) else { return };
+                self.ask(Asking::Thread(at), &thread.title.clone(), window, cx);
+            }
+            (Command::RenameProject, Some(Spot::Project(key))) => {
                 let Some(group) = read.group(key) else { return };
-                let (at, _) = group.acts_on(Showing::global(cx).machine());
-                cx.emit(Ask::PutUp(Opening::Project(at)));
+                let (at, project) = group.acts_on(on);
+                self.cursor = row;
+                self.ask(Asking::Project(at), &project.title.clone(), window, cx);
+                self.acting = from_page;
             }
-            Command::AddProject => self.ask_to_add(&read, window, cx),
-            Command::ThreadActions => self.open_menu(window, cx),
-            // The shell gives the list the keys for it, which it hears of as it next draws.
-            Command::ThreadActionsCurrent => {
-                let Some(at) = self.row_of_shown(&read, cx) else { return };
-                self.keyed = true;
-                self.cursor = Some(Spot::Thread(at));
-                self.remember(&read, self.order(&read, cx));
-                self.follow_cursor();
-                self.open_menu(window, cx);
-                self.acting = self.asking.is_some();
+            (Command::ProjectSettings, Some(Spot::Project(key))) => {
+                let Some(group) = read.group(key) else { return };
+                cx.emit(Ask::PutUp(Opening::Project(group.acts_on(on).0)));
             }
-            command => {
-                let Some(Spot::Thread(at)) = self.cursor else { return };
+            (Command::AddToMachine, _) => {
+                if let Some(project) = self.addable(read, cx) {
+                    cx.emit(Ask::PutUp(Opening::AddProject(project)));
+                }
+            }
+            (command, Some(Spot::Thread(at))) => {
                 let Some(thread) = read.list().threads.get(&at) else { return };
                 if let Some(change) = listing::organizing(command, &thread.place) {
                     return self.organize_one(at, change, cx);
                 }
                 let (ticket, awaiting) = match command {
                     Command::Retitle => (client.regenerate_title(at), Awaiting::Retitle),
-                    Command::Unread => (client.mark_unread(at), Awaiting::Unread),
+                    Command::ToggleRead => (client.mark_unread(at), Awaiting::Unread),
                     Command::TurnIntoProject => {
                         (client.make_project_from(at), Awaiting::TurnIntoProject(thread.title.clone()))
                     }
@@ -238,12 +332,13 @@ impl Threads {
                 };
                 self.awaiting.insert(ticket, awaiting);
             }
+            _ => {}
         }
     }
 
-    /// A new thread in the project of the row chosen, or the page's folder with none chosen.
-    fn new_thread(&mut self, read: &Listed, cx: &mut Context<Self>) {
-        let (machine, folder) = match self.cursor {
+    /// A new thread in the project of the row, or the page's folder with none.
+    fn new_thread(&mut self, row: Option<Spot>, read: &Listed, cx: &mut Context<Self>) {
+        let (machine, folder) = match row {
             Some(Spot::Thread(at)) => {
                 let Some(thread) = read.list().threads.get(&at) else { return };
                 let project = read.list().projects.get(&ProjectAt::new(at.machine, thread.project));
@@ -308,14 +403,8 @@ impl Threads {
         }
     }
 
-    /// Deleting a thread or removing a project asks first, in the terminal's words.
-    fn ask_delete(&mut self, read: &Listed, cx: &mut Context<Self>) {
-        let at = match self.cursor {
-            Some(Spot::Thread(at)) => at,
-            Some(Spot::Project(key)) => return self.ask_removal(read, key, cx),
-            Some(Spot::Draft(id)) => return self.ask_discard(read, id, cx),
-            _ => return,
-        };
+    /// Deleting a thread asks first, in the terminal's words.
+    fn ask_delete(&mut self, read: &Listed, at: ThreadAt, cx: &mut Context<Self>) {
         let Some(thread) = read.list().threads.get(&at) else { return };
         if self.deleting.contains(&at) {
             return self.say("It is being deleted already: the daemon has yet to answer.".to_owned(), true);
@@ -401,7 +490,8 @@ impl Threads {
     /// the row it asked of, as the terminal's list keeps its row through its own question.
     fn confirm(&mut self, removal: Removal, asked: Confirmation, cx: &mut Context<Self>) {
         self.confirming = Some(removal);
-        self.questioned = true;
+        // Asked from the page, the keys never were the list's to take back.
+        self.questioned = self.keyed || self.acting;
         cx.emit(Ask::Confirm(asked));
     }
 

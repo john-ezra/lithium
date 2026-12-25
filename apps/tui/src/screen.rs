@@ -1061,26 +1061,9 @@ impl Screen {
         keys::works(command, &self.seen(app))
     }
 
-    /// The command as the view that carries it out where the keys are knows it: the second form of one that acts on
-    /// the row chosen while the projects list has the keys and on the conversation with them otherwise, of archiving
-    /// in the archive, and of closing a pane in a terminal. [`Command::goes_by`] names each the other way.
-    fn form(&self, command: Command) -> Command {
-        let listed = self.stack().place() == CommandPlace::List;
-        match command {
-            Command::NewThread if !listed => Command::NewLocal,
-            Command::Rename if !listed => Command::RenameCurrent,
-            Command::Settle if !listed => Command::SettleCurrent,
-            Command::ToggleRead if listed => Command::Unread,
-            Command::Archive if listed && self.list.shows_archive() => Command::Unarchive,
-            Command::ClosePane if self.stack().in_terminal() => Command::TerminalClose,
-            command => command,
-        }
-    }
-
     /// Whether the feature that owns the command can run it now, as the keys stand.
     fn available(&self, app: &App, command: Command) -> bool {
-        let command = self.form(command);
-        match keys::entry_of(command).owner {
+        match self.stack().owner(command) {
             Owner::Shell => self.shell_works(app, command),
             _ if self.page_list_action(command) => {
                 !self.starting() && self.list.offers_at(command, self.action_row(app, command))
@@ -1094,7 +1077,7 @@ impl Screen {
 
     /// A command of the thread takes focus with it, including when chosen from search.
     fn returns_to_thread(&self, command: Command) -> bool {
-        keys::returns_to_thread(command, self.keyed().map(|(_, keys)| keys))
+        keys::returns_to_thread(self.stack().owner(command), command, self.keyed().map(|(_, keys)| keys))
     }
 
     /// The pane beside the thread's that has the keys, or has them again once the list goes, as the keys see it.
@@ -1118,8 +1101,7 @@ impl Screen {
     }
 
     fn run(&mut self, app: &App, command: Command) {
-        let command = self.form(command);
-        let owner = keys::entry_of(command).owner;
+        let owner = self.stack().owner(command);
         if self.page_list_action(command) {
             return self.act_from_page(app, command);
         }
@@ -1205,16 +1187,10 @@ impl Screen {
     }
 
     fn shell_title(&self, command: Command) -> &'static str {
+        let terminals = !self.companions.terminals().is_empty();
         match command {
-            Command::Terminal if !self.companions.terminals().is_empty() => "Hide terminals",
             Command::PreviousAgents if self.previous_open() => lithium_client::agents::HIDE_PREVIOUS,
-            Command::Threads if self.stack().place() == CommandPlace::List => "Hide projects",
-            Command::ThreadsColumn if !self.interface.shows(Column::Threads) => "Show projects column",
-            Command::DetailsColumn if !self.interface.shows(Column::Details) => "Show details column",
-            Command::ChoosePane if !matches!(self.stack().companion(), Some(Companion::Launcher(_))) => {
-                "Change pane contents"
-            }
-            command => keys::entry_of(command).title,
+            command => panes::title(command, self.stack(), terminals, |column| self.interface.shows(column)),
         }
     }
 
@@ -1223,7 +1199,7 @@ impl Screen {
         (entry.owner == Owner::List || command == Command::ProjectSettings)
             && command != Command::NewWithoutProject
             && self.stack().place() == CommandPlace::Page
-            && entry.offered(keys::Host::Terminal, CommandPlace::Page)
+            && entry.offered(CommandPlace::Page)
     }
 
     /// A hidden mark never decides the target of a page action. A focused row never falls back to the open thread.
@@ -1310,11 +1286,11 @@ impl Screen {
         let answers = match seat {
             Seat::Page if owner != Owner::Pane => Answers::Owner,
             _ if self.stack().in_terminal()
-                && matches!(command, Command::SettleCurrent | Command::ToggleRead | Command::Stop) =>
+                && matches!(command, Command::Settle | Command::ToggleRead | Command::Stop) =>
             {
                 Answers::Owner
             }
-            _ => Answers::of(command, self.keyed())?,
+            _ => Answers::of(owner, command, self.keyed())?,
         };
         match (owner, answers) {
             (_, Answers::Pane(pane)) => self.companions.opened(pane).map(Instance::Pane),
@@ -1785,11 +1761,9 @@ impl Screen {
                 .unwrap_or_default(),
             now: (self.now)(),
             skills: conversation.as_ref().filter(|_| self.interface.shows_loaded_skills()).map(|c| c.skills()),
-            workspace: self.has_views().then(|| lithium_client::details::Workspace {
-                panes: &self.panes,
-                changes: self.has_changes(),
-                host: keys::Host::Terminal,
-            }),
+            workspace: self
+                .has_views()
+                .then(|| lithium_client::details::Workspace { panes: &self.panes, changes: self.has_changes() }),
         };
         let keys = self.keys.borrow();
         let said = details::DetailsContent {
@@ -2021,7 +1995,7 @@ impl Screen {
                 return Some((entry.command, entry.hint));
             }
             let hint = |feature: &dyn Feature, model: &Model| feature.hint(app, entry.command, model);
-            let word = self.reading(entry.owner, entry.command, Seat::Keys, hint).flatten();
+            let word = self.reading(self.stack().owner(entry.command), entry.command, Seat::Keys, hint).flatten();
             word.map(|word| (entry.command, word))
         });
         named.collect()

@@ -126,7 +126,7 @@ impl Review {
                 let question = call.question(questions);
                 let line = question_line_rows(app, room, heading.is_empty(), question);
                 let lead = if heading.is_empty() || question.is_none() { 1 } else { 2 };
-                let hints = question::hint_sets(questions, lithium_client::keys::Host::Terminal);
+                let hints = question::hint_sets(questions);
                 let whole = hints.iter().flatten().all(|hint| hint.to_string().chars().count() <= room);
                 let keys = if requests.reachable && whole { answer_rows(call, questions, room) } else { 0 };
                 page::RequestRows { line: rows(line), lead, keys: rows(keys), ..Default::default() }
@@ -210,7 +210,7 @@ impl Review {
                     None => _ = panel.own.visible(false),
                 }
                 let padding = if answers { QUESTION_PADDING } else { 0 };
-                (line, Vec::new(), question::hints(call, questions, lithium_client::keys::Host::Terminal), padding)
+                (line, Vec::new(), question::hints(call, questions), padding)
             }
         };
         let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click(at)));
@@ -457,10 +457,7 @@ fn answer_rows(call: &Call, questions: &[Question], room: usize) -> usize {
         }
         None => questions.len(),
     };
-    let hints = question::hint_sets(questions, lithium_client::keys::Host::Terminal)
-        .iter()
-        .map(|hints| hint_rows(hints, room).len())
-        .max();
+    let hints = question::hint_sets(questions).iter().map(|hints| hint_rows(hints, room).len()).max();
     1 + answers + 1 + hints.unwrap_or_default() + usize::from(QUESTION_PADDING) * 2
 }
 

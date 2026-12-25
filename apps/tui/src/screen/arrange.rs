@@ -109,7 +109,7 @@ impl Screen {
     /// What the menu is made from as the screen stands, given to `made`.
     fn menu_facts<R>(&self, app: &App, made: impl FnOnce(&Facts) -> R) -> R {
         let command = |command: Command| {
-            let key = self.keys.borrow().key_of(command.goes_by(), |_| true);
+            let key = self.keys.borrow().key_of(command, |_| true);
             Row { label: self.command_title(app, command).to_owned(), key, action: Action::Run(command) }
         };
         let runs = |number| self.companions.terminals().get(&number).is_some_and(TerminalPage::may_run);

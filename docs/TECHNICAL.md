@@ -190,7 +190,7 @@ Doctor suggests a repair for each problem. It leaves files and services alone, r
 
 ### Upgrading
 
-Open **Settings > Updates** (`Leader s u` in the terminal, `Ctrl+Alt+U` in the desktop app) to check package versions and switch channels between Stable and Dev for one machine or the whole group. You can also turn on **Check group on startup** for this machine, which starts off by default, and update one or all ready machines. From the terminal, run:
+Open **Settings > Updates** (`Leader s u`) to check package versions and switch channels between Stable and Dev for one machine or the whole group. You can also turn on **Check group on startup** for this machine, which starts off by default, and update one or all ready machines. From the terminal, run:
 
 ```sh
 lithium update [--yes]
@@ -256,7 +256,7 @@ lithiumd [--login]
 
 Every binary accepts `-h`, `--help`, `-V`, `--version`, and `--package-info`, which prints the package name, version, thread protocol, and machines protocol. Pass `--help` after any subcommand for details.
 
-- Neither `lithium` nor `lithium-gui` accepts folder arguments. Add projects inside the app, with `Leader p n` in the terminal or `Alt+L` then `a` in the desktop app.
+- Neither `lithium` nor `lithium-gui` accepts folder arguments. Add projects inside the app, with `Leader p n`.
 - `lithium thread send` reads from stdin when `<message>` is `-`. With `--wait`, it prints the reply and exits `0` on completion, `1` if the turn did not complete, or `2` if the thread needs user input.
 
 `lithium serve` runs the daemon in your terminal, with its log on screen, until you press Ctrl+C. Use it to see why a daemon does not start, or on a machine where the login service is off and no interface opens.
@@ -299,7 +299,7 @@ Environment variables:
 
 A daemon run as a login service reads `LITHIUM_*` from the service definition, not your shell.
 
-Open Settings with `Leader s s` in the terminal or `Alt+,` in the desktop app and type to search sections and settings.
+Open Settings with `Leader s s` and type to search sections and settings.
 
 ![The Interface section shows the current value of each preference and whether it comes from the group, a preset or a machine override](SETTINGS.svg)
 
@@ -367,7 +367,9 @@ Press `Leader a u`, type `/usage`, or click **Usage** to view live provider limi
 
 ## Keys
 
-In the terminal, every command is three steps: the leader, then a thing, then what to do to it. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release it, press the thing's letter, then the action's: `Leader p d` removes a project and `Leader t r` renames a thread. Keys pressed without a pause run at once and show nothing. These are the only shortcuts the terminal interface comes with. A key pressed on its own runs a command only once you [bind it yourself](#custom-keybindings).
+In the terminal interface and the desktop app alike, every command is three steps: the leader, then a thing, then what to do to it. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release it, press the thing's letter, then the action's: `Leader p d` removes a project and `Leader t r` renames a thread. Keys pressed without a pause run at once and show nothing. These are the only shortcuts Lithium comes with, the same in both apps. A key pressed on its own runs a command only once you [bind it yourself](#custom-keybindings).
+
+An input method that claims `Ctrl+Space` for itself, as fcitx5 does unless told otherwise, takes the key before either app sees it. Free the key there, or [set another leader](#custom-keybindings).
 
 | Key | Thing | Holds |
 | --- | --- | --- |
@@ -382,17 +384,17 @@ In the terminal, every command is three steps: the leader, then a thing, then wh
 | `f` | Find | Universal search, commands, and find in the thread or file |
 | `s` | Settings | Settings, keys, updates, pairing and quitting |
 
-Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. Actions shared by several things have the same letter under each: `n` new, `r` rename, `d` delete, `j` next and `k` previous. `Leader w r` starts resizing: the arrows move the pane's edge, `Enter` keeps the size and `Esc` puts it back.
+Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. In the desktop app a click on a row presses its key, and a click beside the list cancels. Actions shared by several things have the same letter under each: `n` new, `r` rename, `d` delete, `j` next and `k` previous. `Leader w r` starts resizing: the arrows move the pane's edge, `Enter` keeps the size and `Esc` puts it back.
 
-The keys that move are the exception, since a move is repeated and is not a command: `Alt+Arrow` gives the keys to the pane or column on that side, `Ctrl+Alt+Arrow` moves the pane's edge, and `Shift+PageUp`, `Shift+PageDown`, `Ctrl+Shift+Home` and `Ctrl+Shift+End` scroll an embedded terminal's history. The first two are also in the pane's list. The keys that move, edit or choose inside whatever has the keyboard are not commands either, and its bottom line names them: the arrows, `PageUp`, `PageDown`, `Enter`, `Esc`, `Tab`, paste with `Ctrl+V`, and `/` to search in an empty pane.
+The keys that move are the exception, since a move is repeated and is not a command: `Alt+Arrow` gives the keys to the pane or column on that side, `Ctrl+Alt+Arrow` moves the pane's edge, and `Shift+PageUp`, `Shift+PageDown`, `Ctrl+Shift+Home` and `Ctrl+Shift+End` scroll an embedded terminal's history. The first two are also in the pane's list. The keys that move, edit or choose inside whatever has the keyboard are not commands either, and its bottom line names them: the arrows, `PageUp`, `PageDown`, `Enter`, `Esc`, `Tab`, paste with `Ctrl+V`, and `/` to search in an empty pane. The desktop app's text fields also copy and cut with `Ctrl+C` and `Ctrl+X`.
 
-An embedded shell takes every other key, `Ctrl+C` included. The leader reaches every command from inside it, quitting among them: `Leader v t` returns to the conversation, and the leader twice sends the leader to the shell, as the first list says beside `Esc`. Outside a shell `Ctrl+C` runs nothing and says that `Leader s q` quits.
+An embedded shell takes every other key, `Ctrl+C` included. The leader reaches every command from inside it, quitting among them: `Leader v t` returns to the conversation, and the leader twice sends the leader to the shell, as the first list says beside `Esc`. Outside a shell `Ctrl+C` runs nothing in the terminal interface and says that `Leader s q` quits. In the desktop app it copies what is selected, and closing the window quits as `Leader s q` does, asking first where something typed would be lost.
 
-`Leader f f` in the terminal or `Alt+K` in the desktop app searches commands, projects, threads and messages. Prefix a query with `>` to search commands. In the terminal, `Leader f c` opens that mode directly, with actions for the selected thread, project or pane first. `Leader p p` chooses a project. It moves an unstarted draft with its contents or resumes the last thread you visited in the project. Use `Leader t n` to start a new thread.
+`Leader f f` searches commands, projects, threads and messages. Prefix a query with `>` to search commands. `Leader f c` opens that mode directly, and in the terminal lists the actions for the selected thread, project or pane first. `Leader p p` chooses a project. It moves an unstarted draft with its contents or resumes the last thread you visited in the project. Use `Leader t n` to start a new thread.
 
-Thread and project actions act on the open conversation or its project. While the projects list has focus, a thread's actions act on the highlighted thread, and a project's on the highlighted project or the project the highlighted thread is in. A thread's action is unavailable on a project row. Press `Leader s k` for the key guide, or `F1` in the desktop app.
+Thread and project actions act on the open conversation or its project. While the projects list has focus, a thread's actions act on the highlighted thread, and a project's on the highlighted project or the project the highlighted thread is in. A thread's action is unavailable on a project row. Press `Leader s k` for the key guide.
 
-Insert a newline in the message box with `Shift+Enter`, or `Ctrl+J` in the terminal. While editing a waiting message or answering an agent question, `Ctrl+G` in the terminal or `Ctrl+X` in the desktop app discards the edit or stops the turn.
+Insert a newline in the message box with `Shift+Enter`, or `Ctrl+J` in the terminal. While editing a waiting message or answering an agent question, `Ctrl+G` discards the edit or stops the turn.
 
 Message box prefixes:
 
@@ -410,107 +412,107 @@ Message box prefixes:
 
 In a side chat, commands about a conversation act on the side chat, such as choosing its model, renaming it, or editing from one of its messages. Changes, the pull request, terminals, Git actions, and issues stay with the main thread.
 
-The table gives the commands in the order of the leader's lists, and ends with what has no place under the leader: the leader itself, and the moves made inside a terminal or a resize. The Where column describes the target. The Direct shortcut column gives the key that runs the command when pressed on its own, which in the terminal only a move has. The desktop app has no leader yet, so it keeps direct shortcuts of its own, shown in brackets. It reserves `Ctrl+C` and `Ctrl+V` for copy and paste.
+The table gives the commands in the order of the leader's lists, and ends with what has no place under the leader: the leader itself, and the moves made inside a terminal or a resize. The Where column describes the target. The Direct shortcut column gives the key that runs the command when pressed on its own, which only a move has. Both apps have the same commands at the same places.
 
 | Command | Name | After the leader | Direct shortcut | Where |
 | --- | --- | --- | --- | --- |
-| Choose project | `composer.project` | `Leader p p` | None (desktop `Ctrl+Alt+K`) | Conversation or new thread |
-| Add project | `project.add` | `Leader p n` | None (desktop `a`) | Workspace |
+| Choose project | `composer.project` | `Leader p p` | None | Conversation or new thread |
+| Add project | `project.add` | `Leader p n` | None | Workspace |
 | Rename project | `project.rename` | `Leader p r` | None | Active or highlighted project in the terminal interface |
 | Remove project | `project.remove` | `Leader p d` | None | Active or highlighted project in the terminal interface |
-| Project settings | `project.settings` | `Leader p s` | None (desktop `s`) | Active or highlighted project. Opens **Settings > Projects** at the project, on the row that sets what its new threads start on |
-| Choose machine | `composer.host` | `Leader p m` | None (desktop `Alt+H`) | New thread page and list |
+| Project settings | `project.settings` | `Leader p s` | None | Active or highlighted project. Opens **Settings > Projects** at the project, on the row that sets what its new threads start on |
+| Choose machine | `composer.host` | `Leader p m` | None | New thread page and list |
 | Add project to another machine | `project.addToMachine` | `Leader p a` | None | Active or highlighted project |
-| Open issues | `issues.open` | `Leader p i` | None (desktop `Alt+I`) | Page, side chat, and list |
-| Turn into project | `thread.turnIntoProject` | `Leader p t` | None (desktop `m`) | Active or highlighted thread without a project |
-| Next or previous project | `navigation.nextProject`, `navigation.previousProject` | `Leader p j`, `Leader p k` | None (desktop `Ctrl+Alt+PageDown`, `Ctrl+Alt+PageUp`) | Page, panes, and list |
-| New thread | `chat.new` | `Leader t n` | None (desktop `Alt+N`, and `n` on a highlighted row) | The open conversation's project, or the highlighted row's while the projects list has the keys |
-| New thread without a project | `chat.newWithoutProject` | `Leader t w` | None (desktop `Ctrl+Alt+N`) | Anywhere but the terminal |
-| Rename thread | `thread.rename` | `Leader t r` | None (desktop `r` on a highlighted row, which also renames a highlighted project) | Open thread, side chat or highlighted thread |
-| Regenerate title | `thread.regenerateTitle` | `Leader t g` | None (desktop `g`) | Active or highlighted thread |
-| Pin or unpin thread | `thread.pin` | `Leader t p` | None (desktop `p`) | Active or highlighted thread |
-| Mark thread read or unread | `thread.toggleRead` | `Leader t u` | None (desktop `u` on a highlighted row) | Open conversation, or the highlighted thread, which it marks unread |
-| Settle or un-settle thread | `thread.settle` | `Leader t s` | None (desktop `Alt+S`, and `s` on a highlighted row) | Open thread, side chat or highlighted thread |
-| Archive or unarchive thread | `thread.archive` | `Leader t a` | None (desktop `e` on a highlighted row, and `u` in the archive) | Active or highlighted thread, which it unarchives in the archive |
-| Archive settled threads | `thread.archiveSettled` | `Leader t e` | None (desktop `Shift+E`) | All projects |
-| Delete thread or draft | `thread.delete` | `Leader t d` | None (desktop `d`) | Active thread, draft or highlighted thread |
-| Fork from a reply | `thread.fork` | `Leader t f` | None (desktop `Ctrl+Alt+E`) | Page, side chat, and list |
-| Stop thread | `thread.stop` | `Leader t x` | None (desktop `Ctrl+Alt+X`) | Page or running side chat |
+| Open issues | `issues.open` | `Leader p i` | None | Page, side chat, and list |
+| Turn into project | `thread.turnIntoProject` | `Leader p t` | None | Active or highlighted thread without a project |
+| Next or previous project | `navigation.nextProject`, `navigation.previousProject` | `Leader p j`, `Leader p k` | None | Page, panes, and list |
+| New thread | `chat.new` | `Leader t n` | None | The open conversation's project, or the highlighted row's while the projects list has the keys |
+| New thread without a project | `chat.newWithoutProject` | `Leader t w` | None | Anywhere but the terminal |
+| Rename thread | `thread.rename` | `Leader t r` | None | Open thread, side chat or highlighted thread |
+| Regenerate title | `thread.regenerateTitle` | `Leader t g` | None | Active or highlighted thread |
+| Pin or unpin thread | `thread.pin` | `Leader t p` | None | Active or highlighted thread |
+| Mark thread read or unread | `thread.toggleRead` | `Leader t u` | None | Open conversation, or the highlighted thread, which it marks unread |
+| Settle or un-settle thread | `thread.settle` | `Leader t s` | None | Open thread, side chat or highlighted thread |
+| Archive or unarchive thread | `thread.archive` | `Leader t a` | None | Active or highlighted thread, which it unarchives in the archive |
+| Archive settled threads | `thread.archiveSettled` | `Leader t e` | None | All projects |
+| Delete thread or draft | `thread.delete` | `Leader t d` | None | Active thread, draft or highlighted thread |
+| Fork from a reply | `thread.fork` | `Leader t f` | None | Page, side chat, and list |
+| Stop thread | `thread.stop` | `Leader t x` | None | Page or running side chat |
 | Copy thread reference or PR link | `thread.copyReference` | `Leader t c` | None | Page, agent or side chat pane, list |
-| Next or previous thread | `navigation.nextThread`, `navigation.previousThread` | `Leader t j`, `Leader t k` | None (desktop `Alt+PageDown`, `Alt+PageUp`) | Page, panes, and list |
-| Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | `Leader t 1` to `Leader t 9` | None (desktop `Ctrl+1` to `Ctrl+9`) | Page, list, panes except terminals |
-| Start a side chat | `thread.sideChat` | `Leader c n` | None (desktop `Ctrl+Alt+A`) | Thread page |
-| Add side chat to the thread's message | `sideChat.addToChat` | `Leader c a` | None (desktop `Ctrl+Alt+A`) | Side chat pane |
-| Delete side chat | `sideChat.delete` | `Leader c d` | None (desktop `Ctrl+Alt+D`) | Side chat pane |
-| Queue message for the next turn | `composer.sendAlternate` | `Leader m q` | None (desktop `Alt+Enter`) | Page and side chats |
-| Send waiting message now | `thread.steerQueuedMessage` | `Leader m s` | None (desktop `Alt+Shift+Enter`) | Page and side chats |
-| Edit waiting message | `thread.editQueuedMessage` | `Leader m e` | None (desktop `Alt+Q`) | Page, side chat, and list |
-| Start in background | `composer.sendBackground` | `Leader m b` | None (desktop `Ctrl+Alt+Enter`, `Alt+Enter`) | New thread page |
-| Send and start new thread | `composer.sendAndNewThread` | `Leader m n` | None (desktop `Ctrl+Alt+Enter`) | Thread page and side chats |
-| Edit from here | `thread.rewind` | `Leader m r` | None (desktop `Alt+E`) | Page, side chat, and list |
-| Attach image from clipboard | `composer.pasteImage` | `Leader m i` | `Ctrl+V`, `Ctrl+Shift+V` (desktop pastes with `Ctrl+V`) | Page and side chats |
-| Preview or remove an attached image | `composer.openImage` | `Leader m o` | None (desktop `Ctrl+Alt+V`) | Page and side chats |
-| Choose messages, steps, and images | `thread.calls` | `Leader m m` | None (desktop `Alt+V`) | Page, agent or side chat pane, list |
-| Choose links | `thread.links` | `Leader m l` | None (desktop `Ctrl+Alt+F`) | Page, agent or side chat pane, list |
+| Next or previous thread | `navigation.nextThread`, `navigation.previousThread` | `Leader t j`, `Leader t k` | None | Page, panes, and list |
+| Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | `Leader t 1` to `Leader t 9` | None | Page, list, panes except terminals |
+| Start a side chat | `thread.sideChat` | `Leader c n` | None | Thread page |
+| Add side chat to the thread's message | `sideChat.addToChat` | `Leader c a` | None | Side chat pane |
+| Delete side chat | `sideChat.delete` | `Leader c d` | None | Side chat pane |
+| Queue message for the next turn | `composer.sendAlternate` | `Leader m q` | None | Page and side chats |
+| Send waiting message now | `thread.steerQueuedMessage` | `Leader m s` | None | Page and side chats |
+| Edit waiting message | `thread.editQueuedMessage` | `Leader m e` | None | Page, side chat, and list |
+| Start in background | `composer.sendBackground` | `Leader m b` | None | New thread page |
+| Send and start new thread | `composer.sendAndNewThread` | `Leader m n` | None | Thread page and side chats |
+| Edit from here | `thread.rewind` | `Leader m r` | None | Page, side chat, and list |
+| Attach image from clipboard | `composer.pasteImage` | `Leader m i` | `Ctrl+V`, `Ctrl+Shift+V` in the terminal. The desktop app's message box attaches an image pasted into it | Page and side chats |
+| Preview or remove an attached image | `composer.openImage` | `Leader m o` | None | Page and side chats |
+| Choose messages, steps, and images | `thread.calls` | `Leader m m` | None | Page, agent or side chat pane, list |
+| Choose links | `thread.links` | `Leader m l` | None | Page, agent or side chat pane, list |
 | Next or previous turn | `thread.nextTurn`, `thread.previousTurn` | `Leader m j`, `Leader m k` | None | Page, agent or side chat pane, list |
-| Choose model | `modelPicker.toggle` | `Leader a m` | None (desktop `Alt+M`) | Page, side chat, and list |
+| Choose model | `modelPicker.toggle` | `Leader a m` | None | Page, side chat, and list |
 | Choose reasoning effort | `composer.effort` | `Leader a e` | None | Page, side chat, and list |
-| Choose permissions | `composer.mode` | `Leader a p` | None (desktop `Alt+Y`) | Page, side chat, and list |
+| Choose permissions | `composer.mode` | `Leader a p` | None | Page, side chat, and list |
 | Review approval or question | `thread.review` | `Leader a r` | `Tab` | Message box or side chat with a waiting request |
-| Show agents | `thread.agents` | `Leader a a` | None (desktop `Alt+A`) | Page, list, panes except terminals |
+| Show agents | `thread.agents` | `Leader a a` | None | Page, list, panes except terminals |
 | Show previous agents | `thread.previousAgents` | `Leader a o` | None | Thread page and list |
-| Show usage and limits | `usage.show` | `Leader a u` | None (desktop `Alt+U`) | Page, list, panes except terminals |
+| Show usage and limits | `usage.show` | `Leader a u` | None | Page, list, panes except terminals |
 | Manage agent goal | `thread.goal` | `Leader a g` | None | Page and side chats |
 | Ask agent to compact context | `thread.compact` | `Leader a c` | None | Idle started thread |
 | Ask agent for a handoff | `thread.handoff` | `Leader a h` | None | Idle conversation |
-| Show projects | `sidebar.toggle` | `Leader v l` | None (desktop `Alt+L`) | Page, list, panes except terminals |
-| Hide or show projects column | `sidebar.collapse` | `Leader v h` | None (desktop `Alt+;`) | Page, list, panes except terminals |
-| Hide or show details column | `threadPanel.toggle` | `Leader v d` | None (desktop `Alt+'`) | Page, list, panes except terminals |
-| Toggle terminal | `terminal.toggle` | `Leader v t` | None (desktop `Alt+T`) | Page, panes, and list |
-| New terminal | `terminal.new` | `Leader v n` | None (desktop `Alt+N`) | Open thread |
-| Go back | `navigation.back` | `Leader v b` | None (desktop `Alt+-`) | Page, list, panes except terminals |
-| Go forward | `navigation.forward` | `Leader v f` | None (desktop `Alt+=`) | Page, list, panes except terminals |
+| Show projects | `sidebar.toggle` | `Leader v l` | None | Page, list, panes except terminals |
+| Hide or show projects column | `sidebar.collapse` | `Leader v h` | None | Page, list, panes except terminals |
+| Hide or show details column | `threadPanel.toggle` | `Leader v d` | None | Page, list, panes except terminals |
+| Toggle terminal | `terminal.toggle` | `Leader v t` | None | Page, panes, and list |
+| New terminal | `terminal.new` | `Leader v n` | None | Open thread |
+| Go back | `navigation.back` | `Leader v b` | None | Page, list, panes except terminals |
+| Go forward | `navigation.forward` | `Leader v f` | None | Page, list, panes except terminals |
 | Split left or above | `pane.splitLeft`, `pane.splitUp` | `Leader w s ←`, `Leader w s ↑` | None | Thread, panes, and list |
-| Split right | `pane.splitRight` | `Leader w s →` | None (desktop `Alt+\`) | Page, panes, and list |
-| Split below | `pane.splitDown` | `Leader w s ↓` | None (desktop `Ctrl+Alt+\`) | Page, panes, and list |
-| Move pane to an edge | `pane.moveLeft`, `pane.moveRight`, `pane.moveUp`, `pane.moveDown` | `Leader w m Arrow` | None | Panes beside a conversation in the terminal interface |
-| Resize pane with the arrows | `pane.resize` | `Leader w r` | None | Panes beside a conversation in the terminal interface |
-| Swap pane with another | `pane.swap` | `Leader w w` | None | Panes beside a conversation in the terminal interface |
-| Rotate split | `pane.rotate` | `Leader w t` | None | Panes beside a conversation in the terminal interface |
-| Equalize panes | `pane.equalize` | `Leader w e` | None | Panes beside a conversation in the terminal interface |
-| Zoom pane | `rightPanel.toggleMaximized` | `Leader w z` | None (desktop `Alt+Z`) | Page, panes, and list |
-| Undo pane arrangement | `pane.undo` | `Leader w u` | None | After arranging panes in the terminal interface |
+| Split right | `pane.splitRight` | `Leader w s →` | None | Page, panes, and list |
+| Split below | `pane.splitDown` | `Leader w s ↓` | None | Page, panes, and list |
+| Move pane to an edge | `pane.moveLeft`, `pane.moveRight`, `pane.moveUp`, `pane.moveDown` | `Leader w m Arrow` | None | Panes beside a conversation |
+| Resize pane with the arrows | `pane.resize` | `Leader w r` | None | Panes beside a conversation |
+| Swap pane with another | `pane.swap` | `Leader w w` | None | Panes beside a conversation |
+| Rotate split | `pane.rotate` | `Leader w t` | None | Panes beside a conversation |
+| Equalize panes | `pane.equalize` | `Leader w e` | None | Panes beside a conversation |
+| Zoom pane | `rightPanel.toggleMaximized` | `Leader w z` | None | Page, panes, and list |
+| Undo pane arrangement | `pane.undo` | `Leader w u` | None | After arranging panes |
 | Change or search pane contents | `pane.choose` | `Leader w c` | `/` in an empty pane | Pane beside a conversation |
-| Open in a pane | `pane.openIn` | `Leader w o` | None | Thread, panes, and list in the terminal interface |
-| Close pane or terminal | `rightPanel.close` | `Leader w x` | None (desktop `Alt+X`) | Pane beside a conversation. A terminal's shell ends once you confirm |
-| Hide terminal | `pane.hide` | `Leader w h` | None | Terminal in the terminal interface |
-| Focus next pane | `workspace.focusNext` | `Leader w j` | None (desktop `Alt+O`) | Page, panes, and list |
-| Focus previous pane | `workspace.focusPrevious` | `Leader w k` | None (desktop `Ctrl+Alt+O`) | Page, panes, and list |
+| Open in a pane | `pane.openIn` | `Leader w o` | None | Thread, panes, and list |
+| Close pane or terminal | `rightPanel.close` | `Leader w x` | None | Pane beside a conversation. A terminal's shell ends once you confirm |
+| Hide terminal | `pane.hide` | `Leader w h` | None | Terminal |
+| Focus next pane | `workspace.focusNext` | `Leader w j` | None | Page, panes, and list |
+| Focus previous pane | `workspace.focusPrevious` | `Leader w k` | None | Page, panes, and list |
 | Focus pane or column | `workspace.focusLeft`, `workspace.focusRight`, `workspace.focusUp`, `workspace.focusDown` | `Leader w Arrow` | `Alt+Arrow` | Page, panes, list, and details |
-| Git actions | `git.actions` | `Leader g g` | None (desktop `Alt+G`) | Thread page, side chat, and list |
-| Show changes | `diff.toggle` | `Leader g c` | None (desktop `Alt+C`) | Page, list, panes except terminals |
-| Show pull request | `pullRequest.toggle` | `Leader g p` | None (desktop `Alt+P`) | Thread with a pull request |
-| Choose branch | `composer.branch` | `Leader g b` | None (desktop `Alt+J`) | New thread page and list |
-| Start in a new worktree | `composer.workspace` | `Leader g w` | None (desktop `Alt+W`) | New thread page and list |
-| Universal search | `commandPalette.toggle` | `Leader f f` | None (desktop `Alt+K`) | Anywhere |
-| Search commands | `commandPalette.commands` | `Leader f c` | None | Terminal interface |
-| Find in current thread or file | `chat.find` | `Leader f t` | None (desktop `Ctrl+F`) | Page, agent or side chat pane, file viewer, list |
-| Open settings | `settings.open` | `Leader s s` | None (desktop `Alt+,`) | Workspace |
-| Show keys | `keybindings.toggle` | `Leader s k` | None (desktop `F1`, `Alt+/`) | Workspace |
-| Check for updates | `settings.updates` | `Leader s u` | None (desktop `Ctrl+Alt+U`) | Workspace |
+| Git actions | `git.actions` | `Leader g g` | None | Thread page, side chat, and list |
+| Show changes | `diff.toggle` | `Leader g c` | None | Page, list, panes except terminals |
+| Show pull request | `pullRequest.toggle` | `Leader g p` | None | Thread with a pull request |
+| Choose branch | `composer.branch` | `Leader g b` | None | New thread page and list |
+| Start in a new worktree | `composer.workspace` | `Leader g w` | None | New thread page and list |
+| Universal search | `commandPalette.toggle` | `Leader f f` | None | Anywhere |
+| Search commands | `commandPalette.commands` | `Leader f c` | None | Anywhere |
+| Find in current thread or file | `chat.find` | `Leader f t` | None | Page, agent or side chat pane, file viewer, list |
+| Open settings | `settings.open` | `Leader s s` | None | Workspace |
+| Show keys | `keybindings.toggle` | `Leader s k` | None | Workspace |
+| Check for updates | `settings.updates` | `Leader s u` | None | Workspace |
 | Pair a machine | `machines.pair` | `Leader s p` | None | Page and list |
 | Form a group | `machines.formGroup` | `Leader s f` | None | Page and list |
 | Join an existing group | `machines.joinGroup` | `Leader s j` | None | Page and list |
 | Create pairing link | `machines.createPairingLink` | `Leader s l` | None | Page and list |
-| Quit Lithium | `app.quit` | `Leader s q` | None (desktop `Ctrl+Q`) | Anywhere, an embedded terminal included |
-| Show shortcuts | `terminal.leader` | The leader itself | `Ctrl+Space`, or `Ctrl+X` on macOS | Terminal interface |
+| Quit Lithium | `app.quit` | `Leader s q` | None | Anywhere, an embedded terminal included |
+| Show shortcuts | `terminal.leader` | The leader itself | `Ctrl+Space`, or `Ctrl+X` on macOS | Anywhere, in both apps |
 | Move pane edge | `pane.resizeLeft`, `pane.resizeRight`, `pane.resizeUp`, `pane.resizeDown` | None | `Ctrl+Alt+Arrow` | Page, panes, and list |
 | Scroll terminal a page | `terminal.scrollPageUp`, `terminal.scrollPageDown` | None | `Shift+PageUp`, `Shift+PageDown` | Terminal with history |
 | Scroll terminal to start or end | `terminal.scrollToTop`, `terminal.scrollToBottom` | None | `Ctrl+Shift+Home`, `Ctrl+Shift+End` | Terminal with history |
 
 ### Custom keybindings
 
-Put a JSON array in `userdata/keybindings.json`. Lithium reloads changes within a second and skips invalid rules without warning, so check the key guide at `Leader s k` to verify.
+Put a JSON array in `userdata/keybindings.json`. The terminal interface and the desktop app read the same file, so a rule holds in both. The terminal interface reloads changes within a second, and the desktop app when its window next takes the focus. Invalid rules are skipped without warning, so check the key guide at `Leader s k` to verify.
 
 ```json
 [
@@ -523,13 +525,12 @@ Put a JSON array in `userdata/keybindings.json`. Lithium reloads changes within 
 ```
 
 - `key` joins modifiers (`ctrl` or `control`, `alt` or `option`, `shift`, `cmd` or `meta`, and `mod` for `ctrl`) and a character or key name (`enter`, `esc`, `tab`, `space`, `up`, `f5`) with `+`. For a place under the leader, write `leader` and then the keys pressed after it, each apart by a space: a thing's letter and the action's key, as `leader p d`, or `leader w s left` for an action inside one of the pane's lists. Write `leader t shift+s` for uppercase S.
-- A rule with a direct key gives the command a shortcut pressed on its own, and leaves its place under the leader. The second rule above adds `Alt+D` for deleting a thread, which stays at `Leader t d`. A file written for an earlier release, when the terminal came with direct shortcuts, keeps working this way. On a command that moves, the rule takes the place of its default key.
-- A key bound to quitting stays an embedded shell's while the shell runs, so the last rule above quits with `Ctrl+C` everywhere else and still interrupts what runs in a terminal.
+- A rule with a direct key gives the command a shortcut pressed on its own, and leaves its place under the leader. The second rule above adds `Alt+D` for deleting a thread, which stays at `Leader t d`. A file written for an earlier release, when the apps came with direct shortcuts, keeps working this way. On a command that moves, the rule takes the place of its default key.
+- A key bound to quitting stays an embedded shell's while the shell runs, so the last rule above quits with `Ctrl+C` everywhere else and still interrupts what runs in a terminal. In the desktop app that rule takes `Ctrl+C` from copying.
 - A rule with a `leader` key moves the command to that place and leaves its direct shortcuts. The third rule above moves choosing a project from `Leader p p` to `Leader p o`. The keys before the last must open one of the leader's lists.
 - A rule written as `leader` and one key, as files from before the three steps have them, still means the leader and then that key. The command shows in the first list after the things. On a thing's letter, the rule takes that letter and the thing's list can no longer be opened.
-- Set `terminal.leader` to a modified key or function key on the machine running the terminal interface. Omit `when` for the leader. The first rule above changes the leader for every list. Assigning the default leader to another command disables the lists until you choose a free leader.
-- `command` names an entry from the table above. A rule that names anything else is skipped. These names went from the terminal as the leader's lists took over, each with the name that does its job now: `chat.newLocal` is `chat.new`, `thread.renameCurrent` is `thread.rename`, `thread.settleCurrent` is `thread.settle`, `thread.markUnread` is `thread.toggleRead`, `thread.unarchive` is `thread.archive`, `terminal.close` is `rightPanel.close`, and `project.defaults` is `project.settings`. `pane.menu`, `thread.actions` and `thread.actionsCurrent` opened menus that the pane's and the thread's lists replace, and `composer.cycleHost` is covered by `composer.host`.
-- The desktop app ignores leader rules. Until it takes the leader it keeps its own direct shortcuts and every name above but `composer.cycleHost` and `project.defaults`, with these keys: `chat.newLocal` on `Alt+N`, `thread.settleCurrent` on `Alt+S`, `thread.markUnread` and `thread.unarchive` on `u`, `terminal.close` on `Alt+X`, `pane.menu` on `Alt+R`, `thread.actions` on `.` and `thread.actionsCurrent` on `Alt+.`.
+- Set `terminal.leader` to a modified key or function key on the machine running the interface, where it is the leader of both apps. Omit `when` for the leader. The first rule above changes the leader for every list. Assigning the default leader to another command disables the lists until you choose a free leader.
+- `command` names an entry from the table above. A rule that names anything else is skipped. These names went as the leader's lists took over, each with the name that does its job now: `chat.newLocal` is `chat.new`, `thread.renameCurrent` is `thread.rename`, `thread.settleCurrent` is `thread.settle`, `thread.markUnread` is `thread.toggleRead`, `thread.unarchive` is `thread.archive`, `terminal.close` is `rightPanel.close`, and `project.defaults` is `project.settings`. `pane.menu`, `thread.actions` and `thread.actionsCurrent` opened menus that the pane's and the thread's lists replace, and `composer.cycleHost` is covered by `composer.host`.
 - `when` is optional. Combine `composerFocus`, `editableFocus`, `composerEmpty`, `terminalFocus`, `terminalOpen`, `turnRunning`, `draftThreadRoute`, `true`, and `false` with `!`, `&&`, `||`, and parentheses. Set `"when": "false"` on a direct key to leave a command no direct shortcut, or on a `leader` key to take it out of the leader's lists.
 
 ## Running as a service

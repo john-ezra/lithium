@@ -76,8 +76,11 @@
 //! widget that has it: a view takes the keys by focusing itself, and one that can be clicked focuses itself on the
 //! click, so the keys always go where the user last put them.
 //!
-//! The keys are a window's: Ctrl+C copies and Ctrl+Q quits, and Ctrl+V pastes text into a field, or an image into
-//! the message box as an attachment. Cut, select all and undo are the text field's own, which no command takes.
+//! The app has the terminal interface's keys and no others: the leader, then a thing's letter, then an action's, with
+//! the shell showing the list the keys so far have opened, and the few keys pressed on their own that move, scroll or
+//! choose. A view's own keys move, edit or choose inside it, and its hints name each command by its place under the
+//! leader. What a window adds is its text fields': copy, cut, paste, select all and undo, which no command takes, with
+//! a picture pasted into the message box attached.
 use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::shown::PaneOf;
 use gpui::{
@@ -222,6 +225,9 @@ pub enum Word {
     /// The projects list, which has the keys, asks whether the page's new thread goes, and gives the keys back to the
     /// page once it is answered.
     DiscardDraft,
+    /// The leader was pressed: a menu a view has up over its own rows goes, for the leader's lists to act on what it
+    /// was opened for.
+    Led,
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
@@ -320,10 +326,10 @@ impl From<&str> for Question {
 pub enum Opening {
     /// A dialog its kind says all of.
     Plain(DialogKind),
-    /// The palette, as search or open on its keys, with each command listed as it stands under the palette, and the
-    /// keys of what had them. The shell makes this of [`Opening::Plain`] with [`DialogKind::Search`] or
-    /// [`DialogKind::Keys`].
-    Palette(DialogKind, Vec<Offered>, KeysOrigin),
+    /// The palette, as the command that shows it has it: search, search among the commands alone, or the keys view.
+    /// With each command listed as it stands under the palette, and the keys of what had them. The shell makes this
+    /// of the command run, or of [`Opening::Plain`] with [`DialogKind::Search`] or [`DialogKind::Keys`].
+    Palette(Command, Vec<Offered>, KeysOrigin),
     /// The chooser, choosing what the command chooses, for the thread named or else the page's.
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
@@ -365,7 +371,9 @@ pub struct Enlarged {
 impl Opening {
     pub fn kind(&self) -> DialogKind {
         match self {
-            Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
+            Self::Plain(kind) => *kind,
+            Self::Palette(Command::Keys, ..) => DialogKind::Keys,
+            Self::Palette(..) => DialogKind::Search,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
             Self::Settings(_) | Self::Project(_) | Self::AddProject(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
@@ -472,6 +480,12 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
     }
 
     fn run(&mut self, _command: Command, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    /// Of the projects column: what the row the command would act on now is called, which the leader's list names
+    /// over its actions. `None` where it would act on none.
+    fn acts_on(&self, _command: Command, _cx: &App) -> Option<String> {
+        None
+    }
 
     /// A key offered to the view where the keys go down to it, the table's commands it lets through having passed it
     /// by. Says whether it took it; one no view takes goes on to what GPUI has focused, which types it.
@@ -607,6 +621,7 @@ trait Held {
     fn available(&self, command: Command, cx: &App) -> bool;
     fn title(&self, command: Command, cx: &App) -> &'static str;
     fn run(&self, command: Command, window: &mut Window, cx: &mut App);
+    fn acts_on(&self, command: Command, cx: &App) -> Option<String>;
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
     fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
     fn key_state(&self, cx: &App) -> KeyState;
@@ -637,6 +652,10 @@ impl<V: View> Held for Entity<V> {
 
     fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.run(command, window, cx));
+    }
+
+    fn acts_on(&self, command: Command, cx: &App) -> Option<String> {
+        self.read(cx).acts_on(command, cx)
     }
 
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
@@ -733,6 +752,10 @@ impl Registered {
 
     pub fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
         self.held.run(command, window, cx);
+    }
+
+    pub fn acts_on(&self, command: Command, cx: &App) -> Option<String> {
+        self.held.acts_on(command, cx)
     }
 
     pub fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {

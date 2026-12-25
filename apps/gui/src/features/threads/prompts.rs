@@ -50,23 +50,6 @@ pub(super) const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::ow
 const CHOOSE_KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "cancel"), Hint::own("↑↓", "move")];
 
 impl Threads {
-    pub(super) fn ask_rename(&mut self, read: &Listed, window: &mut Window, cx: &mut Context<Self>) {
-        match self.cursor {
-            Some(Spot::Thread(at)) => {
-                let Some(thread) = read.list().threads.get(&at) else { return };
-                let title = thread.title.clone();
-                self.ask(Asking::Thread(at), &title, window, cx);
-            }
-            Some(Spot::Project(key)) => {
-                let Some(group) = read.group(key) else { return };
-                let (at, project) = group.acts_on(Showing::global(cx).machine());
-                let title = project.title.clone();
-                self.ask(Asking::Project(at), &title, window, cx);
-            }
-            _ => {}
-        }
-    }
-
     /// As the terminal's: a machine that controls others and has none paired pairs first; with one machine to add on,
     /// its folder is asked at once.
     pub(super) fn ask_to_add(&mut self, read: &Listed, window: &mut Window, cx: &mut Context<Self>) {
@@ -129,7 +112,7 @@ impl Threads {
         self.ask(Asking::Folder(machine, true), &lithium_client::welcome::project_path(machine), window, cx);
     }
 
-    fn ask(&mut self, asking: Asking, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn ask(&mut self, asking: Asking, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.asking = Some(asking);
         self.browser = match asking {
             Asking::Folder(machine, _) => Some(Browser::new(machine, self.start_from(&Listed::of(cx), machine, cx))),

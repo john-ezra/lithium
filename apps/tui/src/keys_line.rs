@@ -4,7 +4,7 @@
 use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys;
-use lithium_client::keys::{Hint, Keys, Shortcut, line};
+use lithium_client::keys::{Hint, Keys, line};
 use opentui::prelude::{App, Color, Theme, Widget};
 use opentui::style::{Span, Stylize};
 use std::cell::RefCell;
@@ -87,14 +87,12 @@ impl NamedKeys {
     }
 }
 
-fn terminal_hints(mut hints: Vec<Hint>, bindings: &Keys) -> Vec<Hint> {
+/// A terminal cannot tell Shift and Enter from Enter, so its new line is Ctrl+J.
+fn terminal_hints(hints: Vec<Hint>, bindings: &Keys) -> Vec<Hint> {
+    let mut hints = line::named(hints, bindings);
     for hint in &mut hints {
         if *hint == Hint::NEWLINE {
             hint.key = "ctrl+j".into();
-        } else if bindings.leader().is_some()
-            && let Some((_, steps)) = hint.local_sequence
-        {
-            hint.key = bindings.label(Shortcut::Led(steps)).into();
         }
     }
     hints

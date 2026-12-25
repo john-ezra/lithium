@@ -56,7 +56,7 @@
 //!
 //! 1. A command that runs anywhere, as search, runs first, but in a terminal, whose keys are its shell's.
 //! 2. A command whose row in the table reaches the pane's kind runs, and for the pane's view where the view is the one
-//!    that does it ([`lithium_client::keys::Answers`]): the pane's own (`Owner::Pane`, as `TerminalClose`), the
+//!    that does it ([`lithium_client::keys::Answers`]): the pane's own (`Owner::Pane`, as `HidePane`), the
 //!    conversation's (`Find` in a file, `Steps` in a subagent's), and, in a subagent's or side chat's pane, the
 //!    message box's and the choosers' (`Model` in a side chat). The view says whether it can now in
 //!    [`View::available`] and does it in [`View::run`]; one it cannot do now runs nowhere, never on the page, and the

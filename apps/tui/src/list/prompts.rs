@@ -130,7 +130,7 @@ impl List {
     fn act(&mut self, app: &App, key: &KeyEvent, actions: ThreadActionsMenu) -> Option<ListChoice> {
         let offered = self.actions(app);
         let bindings = self.bindings.clone();
-        let entry = |command| offered.iter().any(|offered| offered.goes_by() == command).then_some(true);
+        let entry = |command| offered.contains(&command).then_some(true);
         if let KeyResolution::Runs(command) =
             bindings.borrow().pressed(&keys::press(key), CommandPlace::List, entry, &KeyContext::default())
         {
@@ -304,9 +304,7 @@ impl List {
         let entries: Vec<(Command, &'static str, String)> = self
             .actions(app)
             .into_iter()
-            .map(|command| {
-                (command, self.title(app, command), bindings.key_of(command.goes_by(), works).unwrap_or_default())
-            })
+            .map(|command| (command, self.title(app, command), bindings.key_of(command, works).unwrap_or_default()))
             .collect();
         let titles = entries.iter().map(|(_, title, _)| columns(app, title)).max().unwrap_or(0);
         let keys = entries.iter().map(|(_, _, key)| columns(app, key)).max().unwrap_or(0);

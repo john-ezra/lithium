@@ -82,7 +82,7 @@ impl View for Rename {
     }
 
     fn key_state(&self, _cx: &App) -> KeyState {
-        KeyState { opened_by: Some(Command::RenameCurrent), ..KeyState::default() }
+        KeyState { opened_by: Some(Command::Rename), ..KeyState::default() }
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {

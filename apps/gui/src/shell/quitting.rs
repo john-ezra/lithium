@@ -1,5 +1,6 @@
-//! The app ends by the user's hand, by Ctrl+Q or by the window's close, and asks first where anything typed would be
-//! lost, as the terminal interface asks: in the client library's words, with keeping on working chosen first.
+//! The app ends by the user's hand, by the command to quit or by the window's close, and asks first where anything
+//! typed would be lost, as the terminal interface asks: in the client library's words, with keeping on working chosen
+//! first.
 
 use super::{Asker, Confirming, Shell};
 use crate::daemons::Daemons;
