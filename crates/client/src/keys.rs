@@ -292,8 +292,9 @@ pub enum KeyResolution {
     Unbound,
 }
 
-/// Each command's keys with the one a view names it by last: its keys that need Alt, which not every terminal sends,
-/// then its place under the leader, then its other keys.
+/// Each command's keys in the table's order, the last being the one a view names it by, with its place under the
+/// leader after the last key a terminal may never send. So a view names a key that every terminal sends, where the
+/// command ends on one, and its place under the leader otherwise.
 fn defaults(host: Host) -> Vec<Binding> {
     let places = map::places();
     let bindings = COMMANDS.iter().filter(|entry| entry.supported(host)).flat_map(|entry| {
@@ -307,9 +308,15 @@ fn defaults(host: Host) -> Vec<Binding> {
             }
             .map(|condition| (When::parse(condition).unwrap(), condition.to_owned())),
         });
-        let needs_alt =
-            |binding: &Binding| matches!(binding.key, Shortcut::Key(key) if key.modifiers().contains(Modifiers::ALT));
-        let (alt, other): (Vec<Binding>, Vec<Binding>) = direct.partition(needs_alt);
+        let mut direct: Vec<Binding> = direct.collect();
+        // A terminal may keep Alt for typing characters, and only one that reports keys in full tells Ctrl and a
+        // digit from the digit.
+        let unsure = |binding: &Binding| {
+            let Shortcut::Key(key) = binding.key else { return false };
+            let digit = matches!(key.code(), KeyCode::Char(digit) if digit.is_ascii_digit());
+            key.modifiers().contains(Modifiers::ALT) || (digit && key.modifiers().contains(Modifiers::CTRL))
+        };
+        let sent = direct.split_off(direct.iter().rposition(unsure).map_or(0, |last| last + 1));
         // A row's command has the place of the page's, as it has its keys.
         let placed = [Some(entry.command), entry.command.counterpart().filter(|_| entry.place == CommandPlace::List)];
         let led = places.iter().filter(move |(_, command)| placed.contains(&Some(*command))).map(|(keys, _)| Binding {
@@ -317,7 +324,7 @@ fn defaults(host: Host) -> Vec<Binding> {
             command: entry.command,
             when: None,
         });
-        alt.into_iter().chain(led.collect::<Vec<_>>()).chain(other)
+        direct.into_iter().chain(led.collect::<Vec<_>>()).chain(sent)
     });
     bindings.collect()
 }
