@@ -64,9 +64,11 @@ impl Reports {
         let mut changed = false;
         let connected = roster.of(&peer).and_then(|m| m.here.as_ref()?.last_connected);
         if let Some(sender) = profile.as_ref().filter(|p| hub && p.ready) {
+            let source = roster.full(peer) && roster.distribution().is_some_and(|d| d.source == Some(peer.member_id()));
             for (key, report) in &*reports {
                 let Some(other) = report.profile.as_ref().filter(|p| p.ready) else { continue };
-                if *key == peer || !roster.enabled(*key) || !roster.full(*key) {
+                let destination = roster.full(*key) || source && roster.worker(*key) && roster.receives_library(*key);
+                if *key == peer || !roster.enabled(*key) || !destination {
                     continue;
                 }
                 let units = sender.uncovered(other, packet.profile.as_ref());

@@ -708,3 +708,37 @@ async fn enabling_a_personal_library_does_not_publish_its_private_skills_to_the_
     assert!(!shared.join("skills/private").exists());
     assert_eq!(fs::read_to_string(private.join("SKILL.md")).unwrap(), "local only");
 }
+
+#[tokio::test]
+async fn an_outgoing_only_source_can_update_a_worker_through_a_hub_without_a_library() {
+    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
+
+    let (hub, source, address) = paired_to(Daemon::without_library()).await;
+    let worker = Daemon::serving();
+    let code = hub.allow_as("worker", MachineKind::Worker).await;
+    assert_eq!(worker.pair("hub", address, &code).await, MachinesAnswer::Done);
+    let origin = source.create_library().await.join("AGENTS.md");
+    let from = source.machines.key().unwrap().public().member_id();
+    let to = worker.machines.key().unwrap().public().member_id();
+    let desired = SkillDistribution { source: Some(from.clone()), enabled: [from, to].into() };
+    source
+        .configure(Configure::Distribute(Box::new(DistributionChange { expected: Default::default(), desired })))
+        .await;
+    worker.sync("hub").await;
+    let copy = worker.store.home().path().join("AGENTS.md");
+    let mut updates = worker.machines.follow();
+    let mut running = tokio::task::JoinSet::new();
+    running.spawn(source.machines.keep_exchanging());
+    for text in ["First", "Updated"] {
+        fs::write(&origin, text).unwrap();
+        source.sync("Mac mini").await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while fs::read_to_string(&copy).as_deref().ok() != Some(text) {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+    running.shutdown().await;
+}
