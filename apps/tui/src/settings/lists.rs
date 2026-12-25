@@ -106,6 +106,7 @@ impl Settings {
         let page = Providers {
             hosts: &held.providers,
             sign_ins: &self.sign_ins,
+            launch_on: held.on,
             on: held.on,
             writer: held.writer.as_ref(),
             refreshed: &self.refreshed,
@@ -120,7 +121,8 @@ impl Settings {
         {
             let mut lines = vec![Line::Heading("Agents".into())];
             lines.extend(page.switches(host, fit));
-            if let Some(options) = page.options(host, fit) {
+            let options = page.options(host, fit);
+            if !options.is_empty() {
                 lines.push(Line::Heading("Preferences".into()));
                 lines.extend(options);
             }

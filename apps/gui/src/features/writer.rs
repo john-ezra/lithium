@@ -1,5 +1,5 @@
 //! The text generation model, put up from Settings as the terminal interface puts it up over its own: the providers
-//! this machine writes with, and the models and options of the one that does. Escape goes back to Settings.
+//! the page's machine writes with, and the models and options of the one that does. Escape goes back to Settings.
 //! What it lists and what a choice takes are the client library's ([`lithium_client::writer`]); this draws it and
 //! sends what is chosen.
 
@@ -9,6 +9,7 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, Opening, Place, SaidIn, View, Word};
 use crate::keys::{DialogKind, Hint, Owner};
 use crate::look::{TEXT, one_line};
+use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
     ScrollHandle, Styled, Window,
@@ -122,8 +123,7 @@ impl View for Writer {
     }
 
     fn opened(&mut self, _opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
-        // Settings offers this choice under This machine, even when viewing a remote thread.
-        let on = Machine::HERE;
+        let on = Showing::global(cx).machine();
         let daemons = Daemons::global(cx);
         let snapshot = daemons.snapshot();
         let told = snapshot.offer(on).and_then(|offer| offer.writer);

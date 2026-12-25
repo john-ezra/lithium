@@ -201,19 +201,17 @@ impl Feature for WriterPage {
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
-    use lithium_protocol::{ClientMessage, WorkspaceUpdate, Writer, request};
+    use lithium_protocol::{ClientMessage, WorkspaceUpdate, request};
 
     #[test]
-    fn settings_can_set_and_clear_an_explicit_codex_override() {
+    fn settings_can_clear_a_codex_override_before_its_confirmation_arrives() {
         let (app, sent) = showing(100, 24, earlier());
         let writers = vec!["claude".to_owned(), "codex".to_owned()];
-        app.proxy().send(WorkspaceUpdate::Writer { writer: None, writers: writers.clone() }).unwrap();
+        app.proxy().send(WorkspaceUpdate::Writer { writer: None, writers }).unwrap();
         in_settings(&app, &["Providers", "This machine", "Text generation model"]);
         mark(&app, "codex");
         app.press("enter");
         settled(&app);
-        let writer = Some(Writer::for_provider("codex", "codex"));
-        app.proxy().send(WorkspaceUpdate::Writer { writer, writers }).unwrap();
         mark(&app, "Same as conversation");
         app.press("enter");
         settled(&app);

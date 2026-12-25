@@ -6,12 +6,19 @@ use crate::chooser::{Models, favorite_hint};
 use crate::daemons::WriterOffer;
 use crate::keys::Hint;
 use crate::machine::Machine;
+use crate::models::provider_name;
 use crate::revision::Revision;
 use lithium_protocol::{Account, Model, ModelList, OptionValue, Options, Writer};
 
 pub const TITLE: &str = "Text generation model";
 pub(crate) const SAME_AS_CONVERSATION: &str = "Same as conversation";
 const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
+
+pub(crate) fn writer_name(accounts: &[Account], agent: &str) -> String {
+    let Some(account) = accounts.iter().find(|a| a.id == agent) else { return agent.to_owned() };
+    let provider = provider_name(&account.provider);
+    if account.name == provider { account.name.clone() } else { format!("{provider} · {}", account.name) }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Choice {
@@ -96,7 +103,7 @@ impl WriterPicker {
         self.agent().map_or(Choice::Conversation, |agent| Choice::Agent(agent.to_owned()))
     }
 
-    /// The key; with Enter, the writer it takes, or nothing where it is the writer already.
+    /// The key and, on Enter, the choice to send.
     pub fn key(&mut self, key: Key, models: &impl Models, accounts: &[Account]) -> Option<Chosen> {
         self.refusal = None;
         let by: isize = match key {
@@ -129,15 +136,13 @@ impl WriterPicker {
     fn take(&self, accounts: &[Account]) -> Option<Chosen> {
         let mut writer = self.offer.as_ref()?.writer.clone();
         match &self.cursor {
-            Choice::Conversation => {
-                writer.take()?;
-            }
+            // A previous choice may still be on its way to the daemon. Let it decide what is unchanged.
+            Choice::Conversation => writer = None,
             Choice::Agent(agent) => {
-                if writer.as_ref().is_some_and(|chosen| chosen.agent == *agent) {
-                    return None;
+                if writer.as_ref().is_none_or(|chosen| chosen.agent != *agent) {
+                    let account = accounts.iter().find(|account| account.id == *agent);
+                    writer = Some(Writer::for_provider(account.map_or(agent, |account| &account.provider), agent));
                 }
-                let account = accounts.iter().find(|account| account.id == *agent);
-                writer = Some(Writer::for_provider(account.map_or(agent, |account| &account.provider), agent));
             }
             Choice::Model(model) => {
                 let chosen = writer.as_mut()?;
@@ -189,8 +194,7 @@ impl WriterPicker {
             description,
             chosen,
         };
-        let named =
-            |agent: &str| accounts.iter().find(|a| a.id == agent).map_or_else(|| agent.to_owned(), |a| a.name.clone());
+        let named = |agent: &str| writer_name(accounts, agent);
         let mut rows = Vec::new();
         rows.extend(self.refusal.clone().map(Row::Said));
         rows.push(choice(
@@ -244,7 +248,11 @@ impl WriterPicker {
         for option in options {
             rows.push(Row::Heading(option.label.clone()));
             for value in &option.values {
-                let chosen = writer.options.get(&option.id).map_or(value.default, |chosen| chosen.id == value.id);
+                let chosen = match writer.options.get(&option.id) {
+                    Some(chosen) => chosen.id == value.id,
+                    None if option.id == "reasoningEffort" => value.id == Writer::CODEX_EFFORT,
+                    None => value.default,
+                };
                 let (name, description) = (value.label.clone(), value.description.clone());
                 rows.push(choice(Choice::Value(option.id.clone(), value.clone()), name, description, chosen));
             }

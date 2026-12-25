@@ -20,6 +20,7 @@ use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::notify;
 use crate::preferences;
+use crate::shown::Showing;
 use asked::Asked;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -192,15 +193,16 @@ impl Settings {
             },
             Section::Providers => {
                 let hosts = hosts(cx);
-                let offer = snapshot.offer(Machine::HERE);
+                let on = Showing::global(cx).machine();
+                let offer = snapshot.offer(on);
                 let writer = offer.as_ref().and_then(|offer| offer.writer.as_ref());
                 let pending = |choice| self.asked.waits_on(Act::Chose(choice));
-                let model_name =
-                    |agent: &str, model: &str| snapshot.model_name(Machine::HERE, agent.to_owned(), model.to_owned());
+                let model_name = |agent: &str, model: &str| snapshot.model_name(on, agent.to_owned(), model.to_owned());
                 let page = Providers {
                     hosts: &hosts,
                     sign_ins: &self.asked.sign_ins,
-                    on: Machine::HERE,
+                    launch_on: Machine::HERE,
+                    on,
                     writer,
                     refreshed: &self.refreshed,
                     pending: &pending,
