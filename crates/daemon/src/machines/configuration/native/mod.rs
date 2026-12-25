@@ -31,10 +31,19 @@ enum Install {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Managed {
     selection: SkillSelection,
-    destination: PathBuf,
-    links: BTreeMap<String, LinkId>,
     #[serde(default)]
     include_instructions: bool,
+    #[serde(flatten)]
+    primary: Links,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    profiles: BTreeMap<PathBuf, Links>,
+}
+
+// A provider shares its selection, but the right to change a link belongs to just one installation.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Links {
+    destination: PathBuf,
+    links: BTreeMap<String, LinkId>,
     global: Option<OwnedLink>,
 }
 
@@ -63,6 +72,16 @@ impl OwnedLink {
 }
 
 impl Managed {
+    fn new(selection: SkillSelection, destination: &Path) -> Self {
+        Self { selection, include_instructions: false, primary: Links::new(destination), profiles: BTreeMap::new() }
+    }
+}
+
+impl Links {
+    fn new(destination: &Path) -> Self {
+        Self { destination: destination.to_owned(), links: BTreeMap::new(), global: None }
+    }
+
     fn owns(&self, name: &str, target: &Path) -> bool {
         self.links.get(name).is_some_and(|id| id.owns(&self.destination.join(name), target))
     }
@@ -73,6 +92,7 @@ impl Settings {
         &mut self,
         action: NativeSkills,
         home: &Path,
+        accounts: &BTreeMap<PathBuf, Harness>,
         notices: &mut Vec<String>,
     ) -> io::Result<Option<Box<SkillPlan>>> {
         let overwrite = matches!(action, NativeSkills::Overwrite(_));
@@ -93,8 +113,9 @@ impl Settings {
             }
             NativeSkills::Apply(approved) | NativeSkills::Overwrite(approved) => {
                 let folder = self.local_folder(home)?;
+                let profiles = Profiles::current()?;
                 let current = self.skill_plan(
-                    &Profiles::current()?,
+                    &profiles,
                     &folder,
                     home,
                     approved.harness,
@@ -106,6 +127,12 @@ impl Settings {
                     return Err(io::Error::other("The library or native files changed. Review the changes again."));
                 }
                 notices.extend(self.install(&current, if overwrite { Install::Overwrite } else { Install::Keep }));
+                // The replacement review only covered the primary installation.
+                for (path, &harness) in accounts {
+                    if harness == current.harness {
+                        notices.extend(self.link_profile(&profiles, &folder, home, harness, path, Install::Keep));
+                    }
+                }
                 Ok(None)
             }
         }
@@ -143,7 +170,7 @@ impl Settings {
                         other_files: Vec::new(),
                     },
                     library: folder.map(|f| f.path.clone()).unwrap_or_default(),
-                    destination: managed.destination.display().to_string(),
+                    destination: managed.primary.destination.display().to_string(),
                     problem: Some(error.to_string()),
                     changes: BTreeMap::new(),
                 });
@@ -168,21 +195,76 @@ impl Settings {
         }
     }
 
+    fn link_profile(
+        &mut self,
+        defaults: &Profiles,
+        folder: &AgentFolder,
+        home: &Path,
+        harness: Harness,
+        path: &Path,
+        mode: Install,
+    ) -> Vec<String> {
+        let Some(managed) = self.native_skills.get(&harness) else { return Vec::new() };
+        let links = managed.profiles.get(path);
+        let mode = if mode == Install::Automatic && links.is_none() { Install::Group } else { mode };
+        let plan = self.profile_plan(defaults, folder, home, harness, path, managed);
+        let Ok(plan) = plan else {
+            return vec![format!("Cannot register the library in {}.", path.display())];
+        };
+        let managed = self.native_skills.get_mut(&harness).unwrap();
+        let links = managed.profiles.entry(path.to_owned()).or_insert_with(|| Links::new(Path::new(&plan.destination)));
+        let mut notices = links.install(&plan, mode);
+        if matches!(plan.instructions.change, InstructionChange::Conflict(_) | InstructionChange::Blocked(_))
+            || plan.changes.values().any(|change| matches!(change, SkillChange::Conflict(_) | SkillChange::Blocked(_)))
+        {
+            notices.push(format!(
+                "Some library links in {} could not be shared. Existing files were kept.",
+                path.display()
+            ));
+        }
+        notices
+    }
+
+    fn profile_plan(
+        &self,
+        defaults: &Profiles,
+        folder: &AgentFolder,
+        home: &Path,
+        harness: Harness,
+        path: &Path,
+        managed: &Managed,
+    ) -> io::Result<SkillPlan> {
+        if !path.symlink_metadata()?.is_dir() || path.join("skills").is_symlink() {
+            return Err(io::Error::other("The account folder has been redirected."));
+        }
+        let mut profiles = defaults.clone();
+        match harness {
+            Harness::Claude => profiles.claude = path.to_owned(),
+            Harness::Codex => profiles.codex = path.to_owned(),
+            Harness::Antigravity => unreachable!("Antigravity has no account folders"),
+        }
+        let selection = (managed.selection.clone(), managed.include_instructions, managed.profiles.get(path));
+        self.skill_plan_including(&profiles, folder, home, harness, selection, None)
+    }
+
+    fn install(&mut self, plan: &SkillPlan, mode: Install) -> Vec<String> {
+        let managed = self
+            .native_skills
+            .entry(plan.harness)
+            .or_insert_with(|| Managed::new(plan.selection.clone(), Path::new(&plan.destination)));
+        managed.selection = plan.selection.clone();
+        if mode != Install::Automatic {
+            managed.include_instructions = plan.instructions.included;
+        }
+        managed.primary.install(plan, mode)
+    }
+}
+
+impl Links {
     fn install(&mut self, plan: &SkillPlan, mode: Install) -> Vec<String> {
         let automatic = mode == Install::Automatic;
         let destination = Path::new(&plan.destination);
         let skills = Path::new(&plan.library).join("skills");
-        let managed = self.native_skills.entry(plan.harness).or_insert_with(|| Managed {
-            selection: plan.selection.clone(),
-            destination: destination.to_owned(),
-            links: BTreeMap::new(),
-            include_instructions: false,
-            global: None,
-        });
-        managed.selection = plan.selection.clone();
-        if !automatic {
-            managed.include_instructions = plan.instructions.included;
-        }
         let mut notices = Vec::new();
         // Group enrollment permits additions for enabled providers. Replacing or withdrawing
         // a link still requires review on the affected machine.
@@ -192,7 +274,7 @@ impl Settings {
                     plan.instructions.change,
                     InstructionChange::Link | InstructionChange::Linked | InstructionChange::Existing(_)
                 ))
-            && let Err(error) = managed.install_instructions(&plan.instructions, mode, &mut notices)
+            && let Err(error) = self.install_instructions(&plan.instructions, mode, &mut notices)
         {
             notices.push(format!("Cannot change {}. {error}", plan.instructions.destination));
         }
@@ -201,21 +283,21 @@ impl Settings {
             let target = skills.join(name);
             let mut apply = || -> io::Result<()> {
                 match change {
-                    SkillChange::Link if !automatic || !managed.links.contains_key(name) => {
+                    SkillChange::Link if !automatic || !self.links.contains_key(name) => {
                         fs::DirBuilder::new().mode(0o700).recursive(true).create(destination)?;
                         if destination.canonicalize()? != destination || target.canonicalize()? != target {
                             return Err(io::Error::other("A skill location changed. Review the changes again."));
                         }
                         symlink(&target, &path)?;
-                        managed.links.insert(name.clone(), LinkId::at(&path, &target)?);
+                        self.links.insert(name.clone(), LinkId::at(&path, &target)?);
                     }
                     SkillChange::Conflict(original) if mode == Install::Overwrite => {
                         replacement::exchange(&path, &target, original, &mut notices)?;
-                        managed.links.insert(name.clone(), LinkId::at(&path, &target)?);
+                        self.links.insert(name.clone(), LinkId::at(&path, &target)?);
                     }
-                    SkillChange::Remove if !automatic && mode != Install::Group && managed.owns(name, &target) => {
+                    SkillChange::Remove if !automatic && mode != Install::Group && self.owns(name, &target) => {
                         fs::remove_file(&path)?;
-                        managed.links.remove(name);
+                        self.links.remove(name);
                     }
                     _ => {}
                 }
@@ -231,18 +313,35 @@ impl Settings {
 }
 
 #[derive(PartialEq)]
-struct Inventory {
+pub(super) struct Inventory {
     library: PathBuf,
     providers: Option<std::collections::BTreeSet<Harness>>,
     instructions: Option<SystemTime>,
     locations: Vec<Option<SystemTime>>,
+    accounts: BTreeMap<PathBuf, Harness>,
     packages: Vec<(String, Option<SystemTime>)>,
 }
 
 impl Configuration {
-    fn register_additions(&self, last: &mut Option<Inventory>) -> io::Result<bool> {
+    pub(super) fn profile_homes(&self) -> BTreeMap<PathBuf, Harness> {
+        let Some(accounts) = self.accounts.get() else { return BTreeMap::new() };
+        let enabled = self.providers();
+        accounts
+            .profile_homes()
+            .into_iter()
+            .filter_map(|(_, provider, path)| {
+                let harness = enabled.iter().find(|h| h.id() == provider)?;
+                Some((path, *harness))
+            })
+            .collect()
+    }
+
+    pub(super) fn register_additions(&self, last: &mut Option<Inventory>) -> io::Result<bool> {
         let _guard = lock(&self.writing);
         let mut settings = self.read()?;
+        if !settings.following && settings.native_skills.is_empty() {
+            return Ok(false);
+        }
         let folder = settings.local_folder(self.home.path())?;
         let library = PathBuf::from(&folder.path);
         let skills = library.join("skills");
@@ -269,7 +368,7 @@ impl Configuration {
                 [profile, profiles.skill_directory(harness)].map(|path| path.metadata().and_then(|m| m.modified()).ok())
             })
             .collect();
-        let stamp = Inventory { library, packages, providers, instructions, locations };
+        let stamp = Inventory { library, packages, providers, instructions, locations, accounts: self.profile_homes() };
         if last.as_ref() == Some(&stamp) {
             return Ok(false);
         }
@@ -283,6 +382,10 @@ impl Configuration {
                     settings.install(plan, Install::Automatic);
                 }
             }
+        }
+        let mode = if settings.following { Install::Group } else { Install::Automatic };
+        for (path, &harness) in &stamp.accounts {
+            settings.link_profile(&profiles, &folder, self.home.path(), harness, path, mode);
         }
         if settings != before {
             self.save(settings)?;
