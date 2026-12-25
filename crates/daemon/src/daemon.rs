@@ -21,7 +21,7 @@ use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Seated, Seating, SentMessage, Thread};
 use crate::usage::Reporting;
-use crate::writer::Writer;
+use crate::writer::Writers;
 use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project,
@@ -533,12 +533,8 @@ impl Daemon {
         let thread = served.thread.clone();
         if let Some((worktree, branch, project)) = renaming {
             let (git, store, heads) = (self.git.clone(), self.store.clone(), served.head.clone());
-            let naming = BranchNaming { git, store, project, worktree, branch, heads };
-            let (agents, remembered) = (self.agents.clone(), self.remembered.clone());
-            let standing = self.machines.follow_reachability();
-            crate::naming::name_branch(&thread, naming, move |agent| {
-                agents.writer(agent, remembered.writer()).for_machine(*standing.borrow())
-            });
+            let naming = BranchNaming { git, store, project, worktree, branch, heads, writers: self.writers() };
+            crate::naming::name_branch(&thread, naming);
         }
         threads.insert(id, served);
         forget(&mut starting, send_id, under_way);
@@ -985,12 +981,16 @@ impl Daemon {
             git: self.git.clone(),
             thread: served.thread.clone(),
             heads: served.head.clone(),
-            writer: self.writer(&served.thread.runs_on().0),
+            writers: self.writers(),
         })
     }
 
-    pub(crate) fn writer(&self, agent: &str) -> Writer {
-        self.agents.writer(agent, self.remembered.writer()).for_machine(self.machines.standing())
+    pub(crate) fn writers(&self) -> Writers {
+        Writers {
+            agents: self.agents.clone(),
+            remembered: self.remembered.clone(),
+            standing: self.machines.follow_reachability(),
+        }
     }
 
     /// A task can finish with other work still running. Check that work here, including side chats, since

@@ -75,6 +75,9 @@ pub struct Writer {
 }
 
 impl Writer {
+    /// Text generation uses low reasoning even when the chat model advertises a different default.
+    pub const CODEX_EFFORT: &str = "low";
+
     /// Antigravity offers its models when the writing session opens.
     pub fn for_provider(provider: &str, agent: &str) -> Self {
         let model = match provider {

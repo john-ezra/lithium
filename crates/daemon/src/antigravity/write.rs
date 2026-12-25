@@ -301,7 +301,7 @@ fn holds_only_its_own(folder: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::child::tests::{Script, playing};
-    use lithium_protocol::{ModelList, Options};
+    use lithium_protocol::Options;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
@@ -325,9 +325,6 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let launch = playing("Antigravity's agy", vec![script], Arc::clone(&sent), Arc::new(AtomicUsize::new(0)));
         let write = Antigravity::new(move |_| launch()).writer();
-        let unlisted = Arc::new(|| -> crate::agent::ListFuture {
-            Box::pin(async { ModelList::Unavailable { reason: String::new() } })
-        });
         let writing = WriteInput {
             folder: "/".into(),
             prompt: "Name it.".to_owned(),
@@ -337,7 +334,6 @@ mod tests {
             automatic: false,
             model: None,
             options: Options::new(),
-            models: unlisted,
         };
 
         let written = write(writing).await;

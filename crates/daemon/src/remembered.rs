@@ -217,7 +217,7 @@ struct RememberedWriter {
 impl RememberedWriter {
     /// A file that cannot be read is replaced by the next choice.
     fn open(path: PathBuf) -> Self {
-        let writer = read(&path, "who writes text for the user").unwrap_or_default();
+        let writer = read(&path, "who writes text for the user").flatten();
         Self { path, writer: Mutex::new(writer) }
     }
 

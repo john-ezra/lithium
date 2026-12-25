@@ -5,7 +5,7 @@ use crate::git_actions::branch_fragment;
 use crate::head::Heads;
 use crate::store::Store;
 use crate::thread::{FirstMessage, Thread};
-use crate::writer::{Kind, WriteRequest, Writer, limited};
+use crate::writer::{Kind, WriteRequest, Writer, Writers, limited};
 use lithium_protocol::{At, Attachment, Failure, Retitled, SendId};
 use std::path::Path;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ pub(crate) struct ConversationMessage {
 
 /// Returns where the thread showed it begun, if it was; the title comes later.
 pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId, agent: &str) -> At {
-    let writer = daemon.writer(agent);
+    let writer = daemon.writers().for_agent(agent);
     if !writer.can_write() {
         return At::default();
     }
@@ -79,10 +79,10 @@ pub(crate) enum TitleOutcome {
 /// With where the title, or that none came, took effect; nothing where it was overtaken, and the change that overtook it
 /// says so.
 pub(crate) async fn title_again(daemon: Arc<Daemon>, thread: Arc<Thread>) -> (Result<Retitled, Failure>, At) {
-    let writer = daemon.writer(&thread.runs_on().0);
-    let Some(titling) = thread.titling().begin_again() else {
+    let Some((agent, titling)) = thread.titling().begin_again() else {
         return (Err(Failure::not_found(crate::daemon::no_such_thread(thread.id()))), At::default());
     };
+    let writer = daemon.writers().for_agent(&agent);
     match title(&daemon, &thread, &writer, titling).await {
         Some((TitleOutcome::Renamed { .. }, at)) => (Ok(Retitled::Renamed), at),
         Some((TitleOutcome::Kept, at)) => (Ok(Retitled::Kept), at),
@@ -390,20 +390,17 @@ pub(crate) struct BranchNaming {
     pub(crate) worktree: String,
     pub(crate) branch: String,
     pub(crate) heads: Heads,
+    pub(crate) writers: Writers,
 }
 
 /// The agent is given the first message only once the renaming has ended, whether or not it took.
-pub(crate) fn name_branch(
-    thread: &Arc<Thread>,
-    naming: BranchNaming,
-    writer: impl FnOnce(&str) -> Writer + Send + 'static,
-) {
+pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
     let (sending, sent) = oneshot::channel();
     thread.branch().name_from(sending);
     let thread = Arc::downgrade(thread);
     tokio::spawn(async move {
         let Ok(first) = sent.await else { return };
-        let writer = writer(&first.agent);
+        let writer = naming.writers.for_agent(&first.agent);
         let notice = if writer.can_write() {
             let renamed = renamed(&naming, &writer, first).await;
             naming.heads.read();

@@ -2,7 +2,7 @@
 //! whether it writes text for the user.
 
 use crate::accounts::{LaunchSetup, Provider, ProviderParts, StandardSpeed};
-use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister, SignInCheck};
+use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, Lister, SignInCheck};
 use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
@@ -251,18 +251,16 @@ impl Agents {
 
     pub(crate) fn writer(&self, conversation: &str, chosen: Option<lithium_protocol::Writer>) -> Writer {
         let agent = chosen.as_ref().map_or(conversation, |writer| writer.agent.as_str());
-        let (writer, (lister, live, launching)) =
-            self.read().active(agent).map(|entry| (entry.writer.clone(), entry.listing())).unwrap_or_default();
-        let (provider, write) = writer.unzip();
-        let (agent, models) = (agent.to_owned(), Arc::clone(&self.models));
+        let registry = self.read();
+        let entry = registry.active(agent);
+        let writer = entry.and_then(|entry| entry.writer.as_ref());
         let automatic = chosen.is_none();
-        let chosen = chosen
-            .unwrap_or_else(|| lithium_protocol::Writer::for_provider(provider.as_deref().unwrap_or(&agent), &agent));
-        let checking = launching.clone();
-        let listing = Arc::new(move || -> ListFuture {
-            Box::pin(held_or_listed(agent.clone(), lister.clone(), live, checking.clone(), Arc::clone(&models)))
+        let chosen = chosen.unwrap_or_else(|| {
+            let provider = writer.map_or(conversation, |(provider, _)| provider.as_str());
+            lithium_protocol::Writer::for_provider(provider, conversation)
         });
-        Writer::new(chosen, automatic, write, listing).for_provider(launching)
+        Writer::new(chosen, automatic, writer.map(|(_, write)| write.clone()))
+            .for_provider(entry.and_then(|entry| entry.launching.clone()))
     }
 
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static + use<> {

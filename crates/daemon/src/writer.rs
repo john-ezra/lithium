@@ -8,7 +8,6 @@ pub use claude::claude;
 pub use codex::codex;
 
 use crate::accounts::LaunchSetup;
-use crate::agent::ListFuture;
 use crate::attachments::Attached;
 use lithium_protocol::{Options, Writer as Chosen};
 use serde_json::{Value, json};
@@ -33,7 +32,6 @@ pub struct WriteInput {
     /// `None` for the provider's own default.
     pub model: Option<String>,
     pub options: Options,
-    pub models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
 }
 
 pub type WriteFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
@@ -41,13 +39,24 @@ pub type WriteFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send
 /// The error is for the user, saying why nothing was written.
 pub type WriteFn = Arc<dyn Fn(WriteInput) -> WriteFuture + Send + Sync>;
 
-#[derive(Clone)]
+/// Resolve each request when its input is ready. A Git action can span several provider changes.
+pub(crate) struct Writers {
+    pub(crate) agents: Arc<crate::Agents>,
+    pub(crate) remembered: Arc<crate::remembered::Remembered>,
+    pub(crate) standing: tokio::sync::watch::Receiver<crate::machines::Standing>,
+}
+
+impl Writers {
+    pub(crate) fn for_agent(&self, agent: &str) -> Writer {
+        self.agents.writer(agent, self.remembered.writer()).for_machine(*self.standing.borrow())
+    }
+}
+
 pub(crate) struct Writer {
     chosen: Chosen,
     automatic: bool,
     write: Option<WriteFn>,
     launching: Option<LaunchSetup>,
-    models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
 }
 
 pub(crate) struct WriteRequest {
@@ -91,13 +100,8 @@ impl WriteRequest {
 }
 
 impl Writer {
-    pub(crate) fn new(
-        chosen: Chosen,
-        automatic: bool,
-        write: Option<WriteFn>,
-        models: Arc<dyn Fn() -> ListFuture + Send + Sync>,
-    ) -> Self {
-        Self { chosen, automatic, write, models, launching: None }
+    pub(crate) fn new(chosen: Chosen, automatic: bool, write: Option<WriteFn>) -> Self {
+        Self { chosen, automatic, write, launching: None }
     }
 
     pub(crate) fn for_provider(mut self, launching: Option<LaunchSetup>) -> Self {
@@ -132,7 +136,6 @@ impl Writer {
             automatic: self.automatic,
             model: self.chosen.model.clone(),
             options: self.chosen.options.clone(),
-            models: Arc::clone(&self.models),
         };
         let written = write(writing).await?;
         match asked.fits(&written) {
@@ -189,7 +192,6 @@ mod tests {
     use super::*;
     use crate::git::Git;
     use crate::store::tests::TestDirectory;
-    use lithium_protocol::ModelList;
     use std::ffi::OsStr;
 
     fn claude_stand_in(directory: &TestDirectory, launching: LaunchSetup) -> (Writer, PathBuf) {
@@ -210,9 +212,7 @@ echo '[{"type":"system"},{"type":"result","result":"Done.","structured_output":{
         let path = lithium_testing::path_with(&bin);
         let git = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let chosen = Chosen { agent: "claude".to_owned(), model: None, options: Options::new() };
-        let unlisted =
-            Arc::new(|| -> ListFuture { Box::pin(async { ModelList::Unavailable { reason: String::new() } }) });
-        (Writer::new(chosen, false, Some(claude_writer(&git, launching)), unlisted), bin)
+        (Writer::new(chosen, false, Some(claude_writer(&git, launching))), bin)
     }
 
     #[tokio::test(flavor = "multi_thread")]
