@@ -50,7 +50,7 @@ impl Agents {
     fn lineage(cx: &App) -> Option<(String, Lineage)> {
         let at = Self::thread(cx)?;
         let snapshot = Daemons::global(cx).snapshot();
-        let title = snapshot.thread(at)?.thread().title().into_owned();
+        let title = agents::thread_title(&snapshot.thread(at)?.thread());
         Some((title, snapshot.lineage(at, now_ms() / 1000)?))
     }
 

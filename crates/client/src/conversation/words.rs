@@ -2,6 +2,7 @@
 //! cards of the tasks it delegated. A name or title from elsewhere goes through `line`, which each app gives to say how
 //! it fits outside text on one line.
 
+use crate::agents::task_name;
 use crate::data::{Attachment, BackgroundCommand, Item, ItemId, ItemKind, Switch, Task, TaskStatus, Thread};
 use crate::models::provider_name;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -60,7 +61,7 @@ pub fn wake(thread: &Thread, message: ItemId, line: impl Fn(&str) -> String) -> 
         return Some(format!("Lithium PR watch · {}", line(&wake.summary)));
     }
     if let Some(task) = thread.asked_by(message) {
-        return Some(format!("Delegated task \"{}\" asked a question", line(&task.title)));
+        return Some(format!("Delegated task \"{}\" asked a question", line(task_name(task))));
     }
     let tasks: Vec<&Task> = thread.woken_by(message).collect();
     let statuses = || tasks.iter().filter_map(|task| task.ended.as_ref().map(|ended| ended.status));
@@ -75,9 +76,9 @@ pub fn wake(thread: &Thread, message: ItemId, line: impl Fn(&str) -> String) -> 
     };
     match &tasks[..] {
         [] => None,
-        [task] => Some(format!("{one} \"{}\" {verb}", line(&task.title))),
+        [task] => Some(format!("{one} \"{}\" {verb}", line(task_name(task)))),
         tasks => {
-            let titles: Vec<String> = tasks.iter().map(|task| line(&task.title)).collect();
+            let titles: Vec<String> = tasks.iter().map(|task| line(task_name(task))).collect();
             Some(format!("{} {many} {verb}: {}", tasks.len(), titles.join(", ")))
         }
     }
