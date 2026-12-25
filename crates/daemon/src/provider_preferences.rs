@@ -226,12 +226,15 @@ impl Snapshot {
                 self.unavailable(id);
                 return Defaults::new();
             }
-            let previous = if resolved.source == Source::Override {
-                Previous::Override
+            // Until a group value exists, the first CLI's own settings are the source.
+            // Treating them as inherited would overwrite an existing choice when another member first publishes.
+            if first && inherited.is_none() {
+                history.remove(&key);
+            } else if resolved.source == Source::Override {
+                history.insert(key, Previous::Override);
             } else {
-                Previous::Inherited(resolved.value.clone())
-            };
-            history.insert(key, previous);
+                history.insert(key, Previous::Inherited(resolved.value.clone()));
+            }
             rows.push(resolved);
         }
         if file.save().is_err() {
