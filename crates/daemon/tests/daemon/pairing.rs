@@ -945,3 +945,58 @@ async fn sharing_a_private_file_reaches_only_selected_checkouts_and_preserves_a_
     assert!(std::fs::read(left.join("conflict.private")).unwrap() == b"desk copy");
     assert!(std::fs::read(right.join("conflict.private")).unwrap() == b"laptop copy");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_remote_sign_in_changes_only_the_selected_account() {
+    use lithium_protocol::{AccountChange, Bytes, Ended, SignIn, Streamed};
+
+    let (target, caller) = (SocketPath::new(), SocketPath::new());
+    target.without_providers();
+    lithium_testing::program(
+        &target.folder().join("providers"),
+        "claude",
+        r#"#!/bin/sh
+case "$CLAUDE_CONFIG_DIR" in
+    "$HOME"/*) account=$CLAUDE_CONFIG_DIR ;;
+    *) account=$HOME ;;
+esac
+case "$*" in
+    "auth login")
+        echo 'Continue in your browser'
+        read -r answer && [ "$answer" = ok ] || exit 1
+        : > "$account/connected" ;;
+    "auth status")
+        if [ -f "$account/connected" ]; then
+            echo '{"loggedIn":true,"email":"user@example.test"}'
+        else
+            echo '{"loggedIn":false}'
+            exit 1
+        fi ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let (_target, _caller) = paired(&target, &caller);
+    let mut client = Client::join_on(&caller.0, "Mac mini").await;
+    for change in [
+        AccountChange::SetProviderEnabled { provider: "claude".into(), enabled: true },
+        AccountChange::AddProfile { provider: "claude".into(), name: "Work".into() },
+    ] {
+        client.call(request::ChangeAccount { change }).await.unwrap();
+    }
+    let work = client.workspace().await.accounts.into_iter().find(|account| account.isolated).unwrap();
+    let stream = client.subscribe(request::ProviderLogin { agent: work.id }).await.unwrap();
+    let Streamed::Item(screen) = client.streamed::<request::ProviderLogin>(stream).await else {
+        panic!("the sign-in did not open");
+    };
+    client.call(request::ProviderLoginInput { session: screen.session, bytes: Bytes(b"ok\r".to_vec()) }).await.unwrap();
+    let signed_in = loop {
+        if let Streamed::End(end) = client.streamed::<request::ProviderLogin>(stream).await {
+            let Ended::Completed(status) = end else { panic!("the sign-in did not complete") };
+            break status.sign_in;
+        }
+    };
+    let default = client.call(request::ProviderLoginStatus { agent: "claude".into() }).await.unwrap();
+    assert_eq!((signed_in, default.sign_in), (SignIn::SignedIn, SignIn::SignedOut));
+}

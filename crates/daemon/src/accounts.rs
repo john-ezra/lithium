@@ -78,6 +78,8 @@ pub struct ProviderParts {
 #[derive(Clone)]
 pub struct LaunchSetup {
     setup: Arc<Mutex<Setup>>,
+    /// Claimed on the home that actually signs in. Presets use the first account's claim.
+    signing_in: Arc<tokio::sync::Mutex<()>>,
     refreshed: watch::Sender<()>,
     /// Shared by all accounts of this provider, including threads already open.
     enabled: watch::Sender<bool>,
@@ -95,13 +97,22 @@ impl ProviderGeneration {
 
 impl Default for LaunchSetup {
     fn default() -> Self {
-        Self { setup: Arc::default(), refreshed: watch::Sender::new(()), enabled: watch::Sender::new(true) }
+        Self {
+            setup: Arc::default(),
+            signing_in: Arc::default(),
+            refreshed: watch::Sender::new(()),
+            enabled: watch::Sender::new(true),
+        }
     }
 }
 
 impl LaunchSetup {
     fn another_account(&self) -> Self {
         Self { enabled: self.enabled.clone(), ..Self::default() }
+    }
+
+    pub(crate) fn claim_sign_in(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.signing_in.clone().try_lock_owned().ok()
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
@@ -512,22 +523,49 @@ impl Accounts {
         }
     }
 
+    /// Presets share the first account's login. Resolve both the home and its lock while the account is still
+    /// known, so removing it cannot silently select the default home.
+    pub(crate) fn login(&self, id: &str) -> Option<(String, LaunchSetup)> {
+        let held = self.lock();
+        let find = |name: &str| held.accounts.iter().find(|account| account.stored.id == name);
+        let account = find(id)?;
+        let provider = &account.stored.provider;
+        let owner = if account.stored.home.is_some() { account } else { find(provider)? };
+        owner.launching.enabled().then(|| (provider.clone(), owner.launching.clone()))
+    }
+
+    pub(crate) fn signed_in(&self, agents: &Agents, provider: &str, home: Option<&Path>) {
+        let held = self.lock();
+        for account in &held.accounts {
+            let stored = &account.stored;
+            if stored.provider != provider || stored.home.as_deref() != home || !account.launching.enabled() {
+                continue;
+            }
+            tokio::spawn(self.refresh_models(agents, stored.id.clone()));
+            self.asking.afresh(&stored.id, || self.forget_limits(&stored.id));
+        }
+    }
+
+    fn refresh_models(&self, agents: &Agents, id: String) -> impl Future<Output = bool> + Send + 'static + use<> {
+        agents.forget_models(&id);
+        let listed = agents.models(id.clone());
+        let list = self.list.clone();
+        async move {
+            let offered = listed.await;
+            let available = !matches!(offered, lithium_protocol::ModelList::Unavailable { .. });
+            list.send(ListChange::Models(id, offered));
+            available
+        }
+    }
+
     pub(crate) async fn refresh_providers(&self, daemon: &Arc<crate::Daemon>) -> Result<(Vec<String>, u64), String> {
         daemon.machines.standing().require_work()?;
         let _guard = self.refreshing.try_lock().map_err(|_| "A provider refresh is already running.")?;
         self.refresh(daemon.agents(), daemon.remembered(), true);
         let mut models = tokio::task::JoinSet::new();
         for account in self.listed(daemon.agents()).into_iter().filter(|account| account.active()) {
-            let id = account.id;
-            daemon.agents().forget_models(&id);
-            let listed = daemon.agents().models(id.clone());
-            let list = self.list.clone();
-            models.spawn(async move {
-                let offered = listed.await;
-                let missing = matches!(offered, lithium_protocol::ModelList::Unavailable { .. });
-                list.send(ListChange::Models(id, offered));
-                missing.then(|| format!("{} models", account.name))
-            });
+            let refreshed = self.refresh_models(daemon.agents(), account.id);
+            models.spawn(async move { (!refreshed.await).then(|| format!("{} models", account.name)) });
         }
         let (results, _) = tokio::join!(models.join_all(), crate::limits::poll(daemon, true));
         let mut unavailable: Vec<_> = results.into_iter().flatten().collect();
