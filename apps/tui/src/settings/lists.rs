@@ -41,10 +41,11 @@ impl Detail {
             Act::Chose(
                 Choice::Connect(machine)
                 | Choice::Provider(machine, _)
+                | Choice::Accounts(machine)
                 | Choice::ShowAccounts(machine)
                 | Choice::RefreshProviders(machine),
             ) => Some(Self::Host(machine)),
-            Act::Chose(Choice::Accounts | Choice::Writer) => Some(Self::Host(on)),
+            Act::Chose(Choice::Writer) => Some(Self::Host(on)),
             _ => None,
         }
     }
@@ -106,7 +107,6 @@ impl Settings {
         let page = Providers {
             hosts: &held.providers,
             sign_ins: &self.sign_ins,
-            launch_on: held.on,
             on: held.on,
             writer: held.writer.as_ref(),
             refreshed: &self.refreshed,
