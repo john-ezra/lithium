@@ -135,6 +135,27 @@ fn resolve(action: Resolve) -> Configure {
 }
 
 #[tokio::test]
+async fn a_forwarded_review_does_not_send_unpublished_file_excerpts_through_the_hub() {
+    let (hub, source, _, _) = competing_documents().await;
+    let viewer = Daemon::new();
+    let address = source.list().await[0].addresses[0];
+    assert_eq!(viewer.pair("Hub", address, &hub.allow("Viewer").await).await, MachinesAnswer::Done);
+    source.sync("Mac mini").await;
+    let action = resolve(Resolve::Review("instructions".into()));
+    let local = source.configure(action.clone()).await.conflict.unwrap();
+    assert!(!local.files[0].values.is_empty());
+
+    let mut running = tokio::task::JoinSet::new();
+    running.spawn(source.machines.keep_exchanging());
+    let review = MachinesRequest::Configure { machine: Some("Framework".into()), action };
+    let MachinesAnswer::Configuration { status } = viewer.ask(review).await else { panic!("review unavailable") };
+    let remote = status.conflict.unwrap();
+    assert_eq!(remote.key, local.key);
+    assert!(remote.files[0].values.is_empty());
+    running.shutdown().await;
+}
+
+#[tokio::test]
 async fn keeping_the_local_version_retires_both_histories_even_though_its_bytes_are_unchanged() {
     let (desk, laptop, left, right) = competing_documents().await;
     let review = resolve(Resolve::Review("instructions".into()));

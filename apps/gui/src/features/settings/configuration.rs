@@ -49,8 +49,6 @@ impl Configuration {
         };
         let mut reaching = Reaching { client, snapshot: daemons.snapshot(), drafted: None, edited: None };
         ask(&mut self.model, &mut reaching);
-        let machine = self.model.machine();
-        client.connect(machine);
         let Reaching { drafted, edited, .. } = reaching;
         if let Some(file) = edited {
             edit(file, cx);
@@ -81,9 +79,7 @@ impl Configuration {
     }
 
     pub fn lines(&self, hosts: &[Host]) -> Vec<Line> {
-        let machine = self.model.machine();
-        let can_run = hosts.iter().any(|host| host.machine == machine && !host.controller && host.accounts.is_some());
-        self.model.lines(&DesktopFit, can_run)
+        self.model.lines(&DesktopFit, hosts)
     }
 
     pub fn title(&self) -> String {

@@ -354,6 +354,43 @@ async fn the_machines_files_are_the_users_alone() {
 }
 
 #[tokio::test]
+async fn the_hub_can_reach_a_member_without_a_listener_but_cannot_override_its_switch_for_the_requester() {
+    use lithium_protocol::machines::{Channel, ReleaseAction};
+
+    let (hub, target, address) = paired().await;
+    let caller = Daemon::new();
+    assert_eq!(caller.pair("Hub", address, &hub.allow("Desk").await).await, MachinesAnswer::Done);
+    let mut changes = target.machines.follow();
+    let mut running = JoinSet::new();
+    running.spawn(target.machines.keep_exchanging());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let members = target.list().await;
+            if members.iter().any(|m| m.name == "Desk") && members.iter().any(|m| m.connected) {
+                break;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let choose = |channel| MachinesRequest::Release {
+        machine: Some("Framework".into()),
+        action: ReleaseAction::Choose(channel),
+    };
+    let here = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
+    assert!(matches!(caller.ask(choose(Channel::Dev)).await, MachinesAnswer::Release { .. }));
+    let off = MachinesRequest::Switch { name: "Desk".into(), on: false };
+    assert!(matches!(target.ask(off).await, MachinesAnswer::Switched { .. }));
+    assert!(matches!(caller.ask(choose(Channel::Stable)).await, MachinesAnswer::Refused { .. }));
+    assert!(
+        matches!(target.ask(here.clone()).await, MachinesAnswer::Release { status } if status.channel == Channel::Dev)
+    );
+    assert!(matches!(hub.ask(here).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
+    running.shutdown().await;
+}
+
+#[tokio::test]
 async fn changing_a_members_channel_preserves_its_other_settings_and_the_callers_channel() {
     use lithium_protocol::machines::{Channel, ReleaseAction};
     let (target, caller, _) = paired().await;

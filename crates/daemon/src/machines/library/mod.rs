@@ -204,21 +204,21 @@ impl Roster {
 }
 
 impl Machines {
-    pub(super) async fn remote_configuration(&self, name: &str, request: &Request) -> Result<MachinesAnswer, String> {
+    pub(super) async fn remote_environment(
+        &self,
+        name: &str,
+        project: lithium_protocol::ProjectId,
+        action: Box<lithium_protocol::environment::EnvironmentAction>,
+    ) -> Result<MachinesAnswer, String> {
         let (key, addresses) = self.settings_target(name)?;
         // A local alias can be assigned to another member while the entry dialog is open.
-        if let Request::Environment { project, action } = request
-            && let lithium_protocol::environment::EnvironmentAction::Secret { checkout, .. } = &**action
-            && (checkout.member != key.member_id() || checkout.project != *project)
+        if let lithium_protocol::environment::EnvironmentAction::Secret { checkout, .. } = &*action
+            && (checkout.member != key.member_id() || checkout.project != project)
         {
             return Err("The checkout changed. Reopen its project environment.".into());
         }
-        match self.ask(&key, addresses, request).await {
+        match self.ask(&key, addresses, &Request::Environment { project, action }).await {
             Ok(Answer::Environment { result }) => result.map(|status| MachinesAnswer::Environment { status }),
-            Ok(Answer::Configuration { result }) => result.map(|status| MachinesAnswer::Configuration { status }),
-            Ok(Answer::PersonalSkills { result }) => {
-                result.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
-            }
             Ok(_) => Err("Update Lithium on that machine first".into()),
             Err(ExchangeFailure::NotTaken) => Err("Connection refused".into()),
             Err(_) => Ok(MachinesAnswer::Unreachable {
