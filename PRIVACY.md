@@ -38,7 +38,9 @@ A full `lithium uninstall` keeps local data by default. Its optional cleanup del
 
 Pair only your own machines. A full member (Controller or Both) can manage the group, open conversations, files and terminals on other machines, and run agents with the accounts signed in there. Full members keep project paths, thread titles, linked work and usage totals across the group. Titles can include your first line. A compromised full member can expose the whole group.
 
-A Worker can receive delegated tasks. It sees the task, its context and the files and tools available where it runs. A full machine can follow and stop the task. Workers cannot open work on other machines, read the group's catalogue, publish skills or instructions, change membership or manage other machines. Treat the contents of a task and any files, instructions or credentials you give a Worker as visible to that machine.
+A Worker can receive delegated tasks. It sees the task, its context and the files and tools available where it runs. A full machine can follow and stop the task. Workers cannot open work on other machines, read the group’s catalogue, publish skills or instructions, change membership or manage other machines. Treat the contents of a task and any files, instructions or credentials you give a Worker as visible to that machine.
+
+Your hub decides each machine’s kind and passes along a full member’s requests for remote updates, startup at login and library settings. It can read the requests and replies it forwards over encrypted links. These can include installed versions, skill names, file paths and configuration choices. When the hub forwards a library conflict review between other machines, the owner leaves out the file excerpts. Each machine downloads its own updates.
 
 When you choose **Show accounts** in **Settings > Providers**, the selected machine asks its enabled providers which accounts they use. Only the requesting interface receives the reported email addresses or sign-in status. Lithium does not save the answers or send provider credentials between machines.
 

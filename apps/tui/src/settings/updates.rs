@@ -4,8 +4,8 @@
 use super::{Answer, Context, Settings, TerminalFit};
 use crate::feature::Ask;
 use crate::fit::{columns, cut_end};
-use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{Member, ReleaseAction};
+use lithium_client::daemons::{Daemons, MachinesListed, Ticket};
+use lithium_client::data::ReleaseAction;
 use lithium_client::link::Outage;
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
@@ -49,8 +49,8 @@ impl Releases for Releasing<'_> {
         self.0.daemons().group_told().0
     }
 
-    fn members(&mut self) -> Option<Vec<Member>> {
-        self.0.daemons().machines_listed().map(|group| group.members.clone())
+    fn group(&mut self) -> Option<MachinesListed> {
+        self.0.daemons().machines_listed().cloned()
     }
 
     fn apart(&mut self) -> Vec<String> {

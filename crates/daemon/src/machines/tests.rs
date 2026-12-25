@@ -389,6 +389,43 @@ async fn the_machines_files_are_the_users_alone() {
 }
 
 #[tokio::test]
+async fn the_hub_can_reach_a_member_without_a_listener_but_cannot_override_its_switch_for_the_requester() {
+    use lithium_protocol::machines::{Channel, ReleaseAction};
+
+    let (hub, target, address) = paired().await;
+    let caller = Daemon::new();
+    assert_eq!(caller.pair("Hub", address, &hub.allow("Desk").await).await, MachinesAnswer::Done);
+    let mut changes = target.machines.follow();
+    let mut running = JoinSet::new();
+    running.spawn(target.machines.keep_exchanging());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let members = target.list().await;
+            if members.iter().any(|m| m.name == "Desk") && members.iter().any(|m| m.connected) {
+                break;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let choose = |channel| MachinesRequest::Release {
+        machine: Some("Framework".into()),
+        action: ReleaseAction::Choose(channel),
+    };
+    let here = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
+    assert!(matches!(caller.ask(choose(Channel::Dev)).await, MachinesAnswer::Release { .. }));
+    let off = MachinesRequest::Switch { name: "Desk".into(), on: false };
+    assert!(matches!(target.ask(off).await, MachinesAnswer::Switched { .. }));
+    assert!(matches!(caller.ask(choose(Channel::Stable)).await, MachinesAnswer::Refused { .. }));
+    assert!(
+        matches!(target.ask(here.clone()).await, MachinesAnswer::Release { status } if status.channel == Channel::Dev)
+    );
+    assert!(matches!(hub.ask(here).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
+    running.shutdown().await;
+}
+
+#[tokio::test]
 async fn changing_a_members_channel_preserves_its_other_settings_and_the_callers_channel() {
     use lithium_protocol::machines::{Channel, ReleaseAction};
     let (target, caller, _) = paired().await;
@@ -704,6 +741,7 @@ async fn only_an_authentic_disagreement_suspends_work_until_the_hub_resolves_it(
 #[tokio::test]
 async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_role() {
     use super::exchange::{Answer, Request, ask_direct};
+    use super::management::{Management, Route};
     use lithium_protocol::machines::{Channel, ReleaseAction};
 
     let (hub, member, address) = paired().await;
@@ -711,16 +749,21 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     let hub_key = hub.machines.key().unwrap().public();
     let earlier = member.machines.roster().unwrap().told_to(&hub_key);
     hub.demote(peer.public()).await;
+    let group = hub.machines.roster().unwrap().group_id().unwrap();
+    let route = serde_json::json!({ "group": group, "hub": hub_key, "origin": peer.public(), "target": hub_key });
+    let route: Route = serde_json::from_value(route).unwrap();
+    let manage = |action| Request::Manage { route, action };
 
     // Send the old full member's requests directly over its authenticated connection.
     let ask = async |request: Request| ask_direct(&peer, &hub_key, vec![address], &request).await;
     assert!(matches!(ask(Request::Roster(Box::new(earlier))).await, Ok(Answer::Roster(_))));
     for request in [
         Request::Release { action: ReleaseAction::Choose(Channel::Dev) },
-        Request::Startup { enabled: None },
+        manage(Management::Release(ReleaseAction::Choose(Channel::Dev))),
+        manage(Management::Startup(None)),
+        manage(Management::PersonalSkills),
+        manage(Management::Configure(lithium_protocol::configuration::Configure::Inspect)),
         Request::EnvironmentStatus { project: lithium_protocol::ProjectId(1), expected: Box::default() },
-        Request::PersonalSkills,
-        Request::Configure { action: lithium_protocol::configuration::Configure::Inspect },
         Request::Environment {
             project: lithium_protocol::ProjectId(1),
             action: Box::new(lithium_protocol::environment::EnvironmentAction::Inspect),
@@ -729,7 +772,7 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
         Request::Linear(Default::default()),
         Request::Hub {
             operation: Box::new(hub::Operation::Change {
-                group: hub.machines.roster().unwrap().group_id().unwrap(),
+                group,
                 change: hub::Change::Kind { key: peer.public(), kind: MachineKind::Both },
             }),
         },

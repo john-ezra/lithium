@@ -13,6 +13,7 @@ mod hub;
 mod kind;
 mod library;
 mod link;
+mod management;
 mod noise;
 mod pair_command;
 mod pairing;
@@ -47,6 +48,7 @@ use lithium_protocol::machines::{
     SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use lithium_protocol::{Favorites, MachinesListed};
+use management::{Managed, Management};
 use noise::{PrivateKey, PublicKey, pre_shared_key, read_frame, read_handshake, remote, write_handshake};
 use roster::{MemberName, Roster, TAKEN};
 use std::collections::HashMap;
@@ -251,7 +253,7 @@ impl Machines {
                 .await
                 .map(|status| MachinesAnswer::Environment { status: Box::new(status) }),
             MachinesRequest::Environment { machine: Some(name), project, action } => {
-                self.remote_configuration(&name, &exchange::Request::Environment { project, action }).await
+                self.remote_environment(&name, project, action).await
             }
             MachinesRequest::Preferences { machine, action } => self.preferences(machine, action).await,
             MachinesRequest::Hub { action } => self.hub(action).await,
@@ -259,16 +261,26 @@ impl Machines {
                 self.configuration.personal_skills().await.map(|inventory| MachinesAnswer::PersonalSkills { inventory })
             }
             MachinesRequest::PersonalSkills { machine: Some(name) } => {
-                self.remote_configuration(&name, &exchange::Request::PersonalSkills).await
+                self.manage_member(name, Management::PersonalSkills).await
             }
             MachinesRequest::Configure { machine: None, action } => {
                 self.configure(action).await.map(|status| MachinesAnswer::Configuration { status })
             }
             MachinesRequest::Configure { machine: Some(name), action } => {
-                self.remote_configuration(&name, &exchange::Request::Configure { action }).await
+                self.manage_member(name, Management::Configure(action)).await
             }
-            MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
-            MachinesRequest::Release { machine, action } => self.release(machine, action).await,
+            MachinesRequest::Startup { machine: None, enabled } => {
+                self.own_startup(enabled).await.map(Managed::for_client)
+            }
+            MachinesRequest::Startup { machine: Some(name), enabled } => {
+                self.manage_member(name, Management::Startup(enabled)).await
+            }
+            MachinesRequest::Release { machine: None, action } => {
+                self.handle_release(action).await.map(|status| MachinesAnswer::Release { status })
+            }
+            MachinesRequest::Release { machine: Some(name), action } => {
+                self.manage_member(name, Management::Release(action)).await
+            }
             MachinesRequest::Stop { offer } => self.stop(offer).await,
             MachinesRequest::Allow { name, kind } => self.allow(name, kind).await,
             MachinesRequest::Approve { id, kind } => self.approve(id, kind),
@@ -335,30 +347,12 @@ impl Machines {
         MachinesReply::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
     }
 
-    async fn startup(&self, machine: Option<String>, enabled: Option<bool>) -> Result<MachinesAnswer, String> {
-        let answer = match machine {
-            None => self.own_startup(enabled).await,
-            Some(name) => {
-                let (key, addresses) = self.settings_target(&name)?;
-                self.ask(&key, addresses, &exchange::Request::Startup { enabled })
-                    .await
-                    .map_err(|_| "No reply. Refresh to check startup at login.")?
-            }
-        };
-        match answer {
-            exchange::Answer::Startup { result, uses_linger, managed } => {
-                result.map(|enabled| MachinesAnswer::Startup { enabled, uses_linger, managed })
-            }
-            _ => Err("Update Lithium on that machine first".into()),
-        }
-    }
-
-    async fn own_startup(&self, enabled: Option<bool>) -> exchange::Answer {
+    async fn own_startup(&self, enabled: Option<bool>) -> Result<Managed, String> {
         let launcher = self.launcher.clone();
         let result = tokio::task::spawn_blocking(move || crate::service::startup(launcher, enabled))
             .await
             .unwrap_or_else(|_| Err("Could not check startup at login".into()));
-        exchange::Answer::Startup { result, uses_linger: false, managed: crate::service::running_as_service() }
+        Ok(Managed::Startup { enabled: result?, uses_linger: false, managed: crate::service::running_as_service() })
     }
 
     async fn allow(&self, name: String, kind: MachineKind) -> Result<MachinesAnswer, String> {

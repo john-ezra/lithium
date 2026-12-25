@@ -7,6 +7,7 @@ pub use review::UpdateReview;
 
 use super::pages::Fit;
 use super::{Line, Mark};
+use crate::daemons::MachinesListed;
 use crate::data::{Availability, Channel, Member, PackageVersion, ReleaseAction, ReleaseStatus, UpdateOffer};
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
@@ -52,21 +53,15 @@ pub trait Releases {
     fn reopen(&mut self);
     /// Of the group as this machine's daemon last told it, which moves every time it tells it.
     fn group_told(&mut self) -> Revision;
-    fn members(&mut self) -> Option<Vec<Member>>;
+    fn group(&mut self) -> Option<MachinesListed>;
     /// The machines whose daemons speak another protocol than this interface, and so are up, though no daemon of
     /// this one's protocol holds a link to them and the group may say they are offline.
     fn apart(&mut self) -> Vec<String>;
 }
 
-/// Whether the member can be reached from here, or why not.
+/// The group may have no work link or listening address for a member that follows its hub.
 pub fn availability(member: &Member) -> Result<Availability, &'static str> {
-    if member.off {
-        Err("Switched off here")
-    } else if !member.can_be_dialed() {
-        Err("No address. Check “Can be reached by” there.")
-    } else {
-        Ok(member.availability())
-    }
+    if member.off { Err("Switched off here") } else { Ok(member.availability()) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +113,8 @@ pub struct Updates<T> {
     listed: (Revision, Vec<String>),
     rows: Vec<Row<T>>,
     error: Option<String>,
-    local_last: bool,
+    /// The local row comes first. Pop the hub before it so every other installation can be verified.
+    waiting: Vec<usize>,
 }
 
 #[derive(Default, PartialEq)]
@@ -185,25 +181,24 @@ impl<T: Copy + Eq> Row<T> {
     }
 
     fn can_ask(&self) -> bool {
-        matches!(self.availability, Ok(Availability::Online | Availability::Unknown))
+        self.availability.is_ok()
     }
 
-    // A direct retry can succeed even without a thread link. Only a change in availability
-    // invalidates that evidence. A restart itself drops the link and must still be verified.
+    // Only the management reply can establish that a member is unreachable through the hub.
+    // A restart itself drops the link and must still be verified.
     fn observe(&mut self, now: Result<Availability, &'static str>, cx: &mut dyn Releases<Ticket = T>) {
         let was = std::mem::replace(&mut self.availability, now);
         if was == now || matches!(self.pending, Some((_, ReleaseAction::Install { .. }))) {
             return;
         }
-        if !self.can_ask() || (now == Ok(Availability::Unknown) && self.ready()) {
+        if !self.can_ask() {
             self.stop_asking(cx);
             self.status = None;
             self.result.take_if(|result| matches!(result, Outcome::Current(_)));
             self.selected = false;
             self.check_after = None;
-        }
-        if self.can_ask() && self.status.is_none() && self.pending.is_none() {
-            self.send(ReleaseAction::Status, cx);
+        } else {
+            self.reread(cx);
         }
     }
 
@@ -230,7 +225,7 @@ impl<T: Copy + Eq> Row<T> {
         self.machine.as_deref().unwrap_or("This machine")
     }
 
-    fn progress(&self, local_last: bool) -> Option<&'static str> {
+    fn progress(&self, waiting: bool) -> Option<&'static str> {
         match self.pending {
             Some((_, ReleaseAction::Status)) if self.check_after == Some(CheckAfter::Status) => Some("Checking…"),
             Some((_, ReleaseAction::Status)) => Some("Reading versions…"),
@@ -238,7 +233,7 @@ impl<T: Copy + Eq> Row<T> {
             Some((_, ReleaseAction::Choose(Channel::Dev))) => Some("Switching to Dev…"),
             Some((_, ReleaseAction::Choose(Channel::Stable))) => Some("Switching to Stable…"),
             Some((_, ReleaseAction::Install { .. })) => Some("Installing…"),
-            None if local_last && self.machine.is_none() => Some("Waiting for remote machines…"),
+            None if waiting => Some("Waiting for remote machines…"),
             None => None,
         }
     }
@@ -247,8 +242,8 @@ impl<T: Copy + Eq> Row<T> {
         self.availability.err().or_else(|| self.result.as_ref().map(Outcome::said)).unwrap_or("Offline")
     }
 
-    fn summary(&self, local_last: bool) -> String {
-        let progress = self.progress(local_last);
+    fn summary(&self, waiting: bool) -> String {
+        let progress = self.progress(waiting);
         let Some(status) = &self.status else {
             return progress.unwrap_or_else(|| self.unavailable()).into();
         };
@@ -343,7 +338,7 @@ impl<T> Default for Updates<T> {
             listed: Default::default(),
             rows: Vec::new(),
             error: None,
-            local_last: false,
+            waiting: Vec::new(),
         }
     }
 }
@@ -416,7 +411,7 @@ impl<T: Copy + Eq> Updates<T> {
             return self.refresh(cx);
         }
         if !self.installing()
-            && let Some(members) = cx.members()
+            && let Some(MachinesListed { members, .. }) = cx.group()
         {
             self.rows.retain(|row| {
                 row.machine.as_ref().is_none_or(|name| members.iter().any(|member| &member.name == name))
@@ -474,7 +469,7 @@ impl<T: Copy + Eq> Updates<T> {
             return;
         }
         self.listed = told;
-        let Some(members) = cx.members() else { return };
+        let Some(MachinesListed { members, .. }) = cx.group() else { return };
         for row in &mut self.rows {
             let Some(name) = &row.machine else { continue };
             let member = members.iter().find(|member| &member.name == name);
@@ -498,9 +493,13 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     fn finish_remote_installs(&mut self, cx: &mut dyn Releases<Ticket = T>) {
-        if self.local_last && !self.installing() {
-            self.local_last = false;
-            self.rows[0].install(cx);
+        while !self.installing()
+            && let Some(index) = self.waiting.pop()
+        {
+            let row = &mut self.rows[index];
+            if row.selected {
+                row.install(cx);
+            }
         }
     }
 
@@ -568,9 +567,12 @@ impl<T: Copy + Eq> Updates<T> {
                         row.behind = row.left_out().map(str::to_owned);
                     }
                 }
-                for row in self.rows.iter_mut().filter(|row| row.selected) {
-                    if row.machine.is_none() {
-                        self.local_last = true;
+                let hub = cx.group().filter(|group| !group.is_hub).map(|group| group.hub);
+                for (index, row) in self.rows.iter_mut().enumerate().filter(|(_, row)| row.selected) {
+                    let restarts =
+                        row.status.as_ref().and_then(|s| s.update.as_ref()).is_some_and(UpdateOffer::restarts);
+                    if row.machine.is_none() || (row.machine == hub && restarts) {
+                        self.waiting.push(index);
                     } else {
                         row.install(cx);
                     }
@@ -717,7 +719,7 @@ impl<T: Copy + Eq> Updates<T> {
         lines.push(Line::Heading("Machines".into()));
         for (i, row) in self.rows.iter().enumerate() {
             let name = fit.cut_name(&fit.one_line(row.name()));
-            lines.push(choice(Manage::Machine(i), &name, fit.one_line(&row.summary(self.local_last))));
+            lines.push(choice(Manage::Machine(i), &name, fit.one_line(&row.summary(self.waiting.contains(&i)))));
         }
         if !installing {
             let (startup, startup_checks) = startup;
@@ -736,12 +738,12 @@ impl<T: Copy + Eq> Updates<T> {
     fn machine<A: From<Manage>>(&self, i: usize, fit: &dyn Fit) -> Vec<Line<A>> {
         let row = &self.rows[i];
         let mut lines = Vec::new();
-        let progress = row.progress(self.local_last);
+        let progress = row.progress(self.waiting.contains(&i));
         let Some(status) = &row.status else {
             let why = progress.unwrap_or_else(|| row.unavailable());
             lines.extend(fit.wrapped(why).into_iter().map(Line::Said));
             if progress.is_none() && row.availability.is_ok() && !self.installing() {
-                lines.push(choice(Manage::Retry(i), "Retry", "Connect directly"));
+                lines.push(choice(Manage::Retry(i), "Retry", "Read versions again"));
             }
             return lines;
         };
@@ -790,8 +792,8 @@ impl<T: Copy + Eq> Updates<T> {
 
     fn group_channel<A: From<Manage>>(&self, fit: &dyn Fit) -> Vec<Line<A>> {
         let mut lines = vec![Line::Heading("All reachable machines".into())];
-        for row in &self.rows {
-            let state = match (row.progress(self.local_last), &row.status) {
+        for (i, row) in self.rows.iter().enumerate() {
+            let state = match (row.progress(self.waiting.contains(&i)), &row.status) {
                 (Some(progress), _) => progress.into(),
                 (_, Some(status)) => format!("{:?}", status.channel),
                 (_, None) => row.unavailable().to_owned(),

@@ -198,6 +198,8 @@ Open **Settings > Updates** (`Leader s u`) to check package versions and switch 
 lithium update [--yes]
 ```
 
+For remote updates, keep the hub online. Each machine checks its own channel and downloads its own packages. **Update all** waits for other remote installations to finish before restarting the hub and updates the machine running your interface last. If a restart interrupts the reply, Lithium checks the running version and installed packages before reporting success.
+
 Lithium checks only the packages installed on each machine and verifies protocol compatibility before installing. An interface update leaves the daemon, running turns, and thread terminals alone. Open copies of the updated interface replace themselves through a private handoff file, `userdata/left-<pid>.json`, so unsent drafts carry over. If reopening fails, recover drafts with `lithium --resume <file>` or `lithium-gui --resume <file>`. A daemon update asks before restarting because restarting ends running turns and thread terminal processes.
 
 Lithium removes unused version sets, or unused mise versions of Lithium's tools, when `lithiumd` starts or an interface opens, once no running process still uses them.
@@ -345,6 +347,8 @@ lithium preferences reset <key>
 ### Agent configuration
 
 Management starts off. Turn it on in **Settings > Skills & Instructions** to link one shared library of global instructions and personal skills across harnesses and machines.
+
+Select a machine to inspect its setup or configure its library. When the hub forwards a conflict review between two other machines, the review lists the files that differ. Open the library on the machine you selected to compare the text of unpublished edits.
 
 A library folder defaults to `~/.lithium`, or you can point to an existing folder. It holds one global Markdown file (`GLOBAL-AGENTS.md`, `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md`), optional files in `docs/`, and one folder per skill under `skills/<name>/` containing `SKILL.md` and its supporting files. Lithium limits each shared document or skill package to 16 MiB and 4,096 entries.
 
@@ -612,6 +616,8 @@ One full machine is the hub. It approves membership and roles, and publishes sha
 **After restoring a backup.** Reconnect to the group before editing roles. If both the restored hub and the original hub made changes since the backup, their decisions can conflict even if one has a higher revision number. When a machine learns of conflicting decisions, it pauses work and administration between machines. On the hub, review each role in **Settings > Machines** or run `lithiumd pair --review-group`. Remove any machine that no longer belongs, then explicitly approve the remaining roles. The reviewed decision covers both histories. A machine paired since the backup is missing from the restored hub’s list, so the review removes it. Pair it again afterwards.
 
 **After a demotion.** Machines close unauthorized work links as soon as they learn the decision. **Settings > Machines** on full members shows the hub’s last report of members that have yet to confirm it. Run `lithiumd pair --hub` on the hub for the current list. An isolated set of machines can keep using earlier permissions until one of them receives the change. A demotion cannot erase copies of data a full member already received. Revoke its old Linear key in Linear and connect a new key in Lithium.
+
+Remote updates, startup at login, machine kind, and **Skills & Instructions** go through the hub. You can manage a machine that connects out to the hub even if it has no listening address. Each machine along the way checks membership, its own switches, and that the request came from a full member. With the hub offline, you can still check for updates and change local settings on each machine.
 
 ### What a machine is for
 

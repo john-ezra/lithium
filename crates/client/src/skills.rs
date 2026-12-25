@@ -35,13 +35,7 @@ impl Daemons {
                 id: identity(Some(&member.name)),
                 switched_off: member.off,
                 worker: member.kind == crate::data::MachineKind::Worker,
-                availability: if member.off {
-                    Err("Switched off here")
-                } else if !member.can_be_dialed() {
-                    Err("No direct address")
-                } else {
-                    Ok(member.availability())
-                },
+                availability: crate::settings::availability(member),
             }));
         }
         rows
@@ -50,7 +44,7 @@ impl Daemons {
 
 impl Destination {
     pub fn can_inspect(&self) -> bool {
-        self.machine.is_some() && matches!(self.availability, Ok(Availability::Online | Availability::Unknown))
+        self.machine.is_some() && self.availability.is_ok()
     }
 
     pub fn enabled(&self, plan: &SkillDistribution) -> bool {
