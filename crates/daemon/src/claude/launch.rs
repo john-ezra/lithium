@@ -54,6 +54,11 @@ pub(super) fn appended(arguments: &[String], folder: &Path) -> Result<Option<Str
     Ok((!texts.is_empty()).then(|| texts.join("\n\n")))
 }
 
+pub(crate) fn private_environment(command: &mut Command) {
+    // `DEBUG=1` in a shell has `claude` write a debug log of every session.
+    command.env_remove("DEBUG").env("BUN_ENABLE_CRASH_REPORTING", "0");
+}
+
 pub(super) fn configure(
     command: &mut Command,
     agent: &ClaudeAgent,
@@ -61,8 +66,7 @@ pub(super) fn configure(
     arguments: &[String],
     purpose: &Purpose<'_>,
 ) -> Result<Option<Scratch>, String> {
-    // `DEBUG=1` in a shell has `claude` write a debug log of every session.
-    command.env_remove("DEBUG").env("BUN_ENABLE_CRASH_REPORTING", "0");
+    private_environment(command);
     command.current_dir(&agent.folder).env("PWD", &agent.folder).env(CLIENT_APP.0, &CLIENT_APP.1).args([
         "-p",
         "--input-format",

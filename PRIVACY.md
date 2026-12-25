@@ -38,7 +38,9 @@ A full `lithium uninstall` keeps local data by default. Its optional cleanup del
 
 Pair only your own machines. Members can run agents with the accounts signed in on each other. They connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
 
-When you choose **Show accounts** in **Settings > Providers**, the selected machine asks its enabled providers which accounts they use. Only the requesting interface receives the reported email addresses or sign-in status. Lithium does not save the answers or send provider credentials between machines.
+In **Settings > Accounts**, each reachable machine checks the status of its enabled Claude and Codex logins. **Show addresses** there and **Show accounts** in **Settings > Providers** ask for identities on the selected machine. Only the requesting interface receives the results. Lithium does not save them. Labels you give separate accounts are visible to linked interfaces and agents choosing where to run work.
+
+Connecting an account starts the provider’s own sign-in program on the machine you choose. Its private terminal sends the screen directly to your interface and returns your input over the same connection. A sign-in link you open goes to your local browser. Lithium keeps this interaction out of conversations, terminal history and diagnostic logs. Each provider stores its credentials on the machine running its program. Removing an account from Lithium leaves that sign-in and its folder in place.
 
 In versions with group discovery, choosing Tailscale checks your own online devices for a running copy of Lithium. A daemon on Tailscale can answer these requests before you enable pairing. Both devices must be signed in as the same Tailscale user. Shared and tagged devices are excluded. The encrypted preview includes the machine’s name, public key, kind and pairing availability. For a group it also includes the group ID, hub and member names. It grants no access to projects or conversations.
 

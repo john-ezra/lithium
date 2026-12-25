@@ -111,6 +111,9 @@ fn cli(provider: &str, launching: &LaunchSetup) -> Result<Command, Failure> {
     let home = lithium_protocol::home().ok_or_else(|| Failure::failed("The user has no home folder."))?;
     let mut command = Command::new(program);
     command.current_dir(home).env_clear().envs(terminal::environment(std::env::vars_os()));
+    if provider == "claude" {
+        crate::claude::launch::private_environment(&mut command);
+    }
     launching.now().apply_home(&mut command);
     Ok(command)
 }
