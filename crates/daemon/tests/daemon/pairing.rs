@@ -576,7 +576,13 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     assert_eq!(code_only, stands(both, vec![address]));
     let pair = MachinesRequest::PairTailnet { device: "framework".to_owned(), name: None, port: Some(address.port()) };
     assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
-    let nothing = MachinesAnswer::Machines { members: Vec::new(), dialed_at: Vec::new(), codes: Vec::new() };
+    let nothing = MachinesAnswer::Machines {
+        members: Vec::new(),
+        dialed_at: Vec::new(),
+        codes: Vec::new(),
+        trust: Default::default(),
+        review_members: Default::default(),
+    };
     assert_eq!((caller.ask(&MachinesRequest::List), target.ask(&MachinesRequest::List)), (nothing.clone(), nothing));
     let (code, _) = code_for(&target, "Framework");
     let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };

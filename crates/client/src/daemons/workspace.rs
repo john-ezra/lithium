@@ -151,7 +151,7 @@ impl Daemons {
                 self.machines.member_names(&list.member_names);
                 self.update_links(&list.members);
                 self.group_told.0.bump();
-                self.machines_listed = Some(list);
+                self.machines_listed = Some(*list);
             }
             GroupUpdate::Catalogue { listings } => {
                 self.list.change(|list| {

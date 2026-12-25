@@ -577,6 +577,8 @@ pub struct MachinesListed {
     #[serde(default)]
     pub is_hub: bool,
     #[serde(default)]
+    pub trust: machines::GroupTrust,
+    #[serde(default)]
     pub can_create_group: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<String>,
@@ -612,7 +614,7 @@ pub enum GroupUpdate {
     /// Whenever a member comes, goes, or changes, a known link in the group starts or ends, or a code is made, used, or
     /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
     /// not sent, and the next change sends it.
-    Machines(MachinesListed),
+    Machines(Box<MachinesListed>),
     Catalogue {
         listings: Vec<CachedListing>,
     },

@@ -120,8 +120,7 @@ impl Daemons {
         self.ask_group(MachinesRequest::SetReachability { by })
     }
 
-    /// `None` is this machine. Kept by `machine`, which a member is asked once to set, starting or stopping its
-    /// listening at once. Answered with its kind as it then stands, or refused where it is not asked.
+    /// The group hub can approve a role change while the affected member is offline. `None` names this machine.
     pub fn set_kind(&self, machine: Option<String>, kind: MachineKind) -> Ticket {
         self.ask_group(MachinesRequest::SetKind { machine, kind })
     }

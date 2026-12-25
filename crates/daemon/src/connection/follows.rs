@@ -195,7 +195,7 @@ impl Source<GroupUpdate, ()> for GroupFeed {
                     Ok(list) => {
                         // The catalogue is addressed by the names in this roster, and projects can change with it.
                         self.catalogue.mark_changed();
-                        return Streamed::Item(GroupUpdate::Machines(list));
+                        return Streamed::Item(GroupUpdate::Machines(Box::new(list)));
                     }
                     Err(_) => continue,
                 },

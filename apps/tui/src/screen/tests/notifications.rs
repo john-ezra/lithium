@@ -65,14 +65,14 @@ fn a_remote_approval_rings_only_when_the_owner_reports_it_through_the_hub() {
         last_connected: None,
     };
     let group = |online: bool| {
-        GroupUpdate::Machines(lithium_protocol::MachinesListed {
+        GroupUpdate::Machines(Box::new(lithium_protocol::MachinesListed {
             hub: "Desk".into(),
             members: vec![
                 member("Desk", true, if online { vec!["Build".into()] } else { vec![] }),
                 member("Build", false, if online { vec!["Desk".into()] } else { vec![] }),
             ],
             ..Default::default()
-        })
+        }))
     };
     let report = |update| {
         app.proxy().send(update).unwrap();

@@ -1,5 +1,4 @@
-//! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`]. Each machine's kind is kept
-//! by it alone, and is set on a member only by asking it.
+//! Codes are kept in memory alone. The roster changes only through [`Machines::rewrite`].
 
 mod catalogue;
 #[cfg(unix)]
@@ -19,6 +18,7 @@ mod projects;
 mod reachable;
 mod release;
 mod review;
+mod review_group;
 mod roster;
 mod stop;
 mod succession;
@@ -266,8 +266,10 @@ impl Machines {
             MachinesRequest::Pair { name, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Pair).await
             }
-            MachinesRequest::List => self.list().map(|MachinesListed { members, dialed_at, codes, .. }| {
-                MachinesAnswer::Machines { members, dialed_at, codes }
+            MachinesRequest::List => self.list().map(|listed| {
+                let review_members = if listed.can_review_group() { listed.member_names } else { Default::default() };
+                let MachinesListed { members, dialed_at, codes, trust, .. } = listed;
+                MachinesAnswer::Machines { members, dialed_at, codes, trust, review_members }
             }),
             MachinesRequest::Forget { name } => self.forget(&name).await,
             MachinesRequest::Link { name } => {
@@ -465,6 +467,7 @@ impl Machines {
             member_names: roster.member_names(own),
             hub: roster.hub_name(own),
             is_hub: own.is_some() && roster.hub() == own,
+            trust: self.group_trust(&roster, own),
             can_create_group: roster.hub().is_none(),
             presets: roster
                 .authority
