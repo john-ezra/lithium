@@ -450,7 +450,7 @@ pub fn build(
                     });
                 }
                 Layer::Dialog(kind) => {
-                    screen.drive(cx.app(), kind, |dialogs, _| dialogs.get_mut(kind).paste(cx.app(), text));
+                    screen.drive(cx.app(), kind, |dialogs, around| dialogs.get_mut(kind).paste(cx.app(), text, around));
                 }
                 _ => {}
             }

@@ -54,7 +54,7 @@ pub struct General<'a, A> {
     pub in_force: Values,
 }
 
-fn choice<A: From<Choice>>(act: Choice, name: &str, said: impl Into<String>, chosen: bool) -> Line<A> {
+pub(super) fn choice<A: From<Choice>>(act: Choice, name: &str, said: impl Into<String>, chosen: bool) -> Line<A> {
     Line::Choice { mark: Mark::Act(act.into()), name: name.to_owned(), said: said.into(), chosen }
 }
 

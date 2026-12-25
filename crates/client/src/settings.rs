@@ -12,6 +12,7 @@ pub mod configuration;
 pub mod environment;
 mod index;
 mod kept;
+pub mod logins;
 mod pages;
 pub mod projects;
 mod sign_ins;
@@ -36,6 +37,7 @@ pub enum Section {
     Updates,
     Keybindings,
     Providers,
+    Accounts,
     Configuration,
     Threads,
     ScheduledTasks,
@@ -48,7 +50,10 @@ pub enum Section {
 /// The sections in order, each group under its heading, where it has one.
 pub const GROUPS: [(&str, &[Section]); 4] = [
     ("Preferences", &[Section::General, Section::Keybindings]),
-    ("Agents", &[Section::Providers, Section::Threads, Section::Configuration, Section::ScheduledTasks]),
+    (
+        "Agents",
+        &[Section::Providers, Section::Accounts, Section::Threads, Section::Configuration, Section::ScheduledTasks],
+    ),
     ("Workspace", &[Section::Projects, Section::SourceControl, Section::Archive]),
     ("System", &[Section::Environments, Section::Updates]),
 ];
@@ -87,6 +92,7 @@ impl Section {
             Section::Updates => "Updates",
             Section::Keybindings => "Keybindings",
             Section::Providers => "Providers",
+            Section::Accounts => "Accounts",
             Section::Configuration => "Skills & Instructions",
             Section::Threads => "Threads",
             Section::ScheduledTasks => "Scheduled tasks",
@@ -104,6 +110,7 @@ impl Section {
             Section::Keybindings => "Search commands and their shortcuts",
             Section::Configuration => "Library, distribution and status across machines",
             Section::Providers => "Providers by machine, launch options and text generation",
+            Section::Accounts => "Sign in to Claude and Codex on your machines",
             Section::Threads => "Permissions and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Defaults, setup, private files, secrets and machines",
@@ -156,6 +163,9 @@ impl Section {
                 "CLAUDE.md",
                 "GEMINI.md",
             ],
+            Section::Accounts => {
+                &["connect", "reconnect", "sign in", "sign-in", "login", "add account", "claude", "codex"]
+            }
             Section::Providers => &[
                 "agent setup",
                 "choose an agent",
@@ -235,6 +245,7 @@ impl Section {
             | Section::Configuration
             | Section::Updates
             | Section::Providers
+            | Section::Accounts
             | Section::Threads
             | Section::Projects => None,
         }
@@ -251,6 +262,7 @@ impl Section {
         match self {
             Section::General | Section::Providers | Section::Threads | Section::Projects => true,
             Section::Updates
+            | Section::Accounts
             | Section::Keybindings
             | Section::Configuration
             | Section::ScheduledTasks
@@ -325,8 +337,9 @@ pub enum Choice {
     Provider(Machine, usize),
     ShowAccounts(Machine),
     RefreshProviders(Machine),
-    /// The machine whose accounts are being edited.
+    /// The launch options on this machine.
     Accounts(Machine),
+    Login(logins::Action),
     /// The model that writes titles and commit messages.
     Writer,
 }
@@ -373,6 +386,7 @@ impl Choice {
             Choice::Provider(..) | Choice::ShowAccounts(_) => "toggle",
             Choice::RefreshProviders(_) => "refresh",
             Choice::Accounts(_) | Choice::Writer => "open",
+            Choice::Login(action) => action.verb(),
         }
     }
 }
