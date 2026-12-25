@@ -185,6 +185,7 @@ pub(crate) fn earlier() -> Thread {
         pull_requests: Vec::new(),
         branch_pull_request: None,
         watch_wakes: Vec::new(),
+        question_wakes: Vec::new(),
         items: vec![
             Item {
                 switch: None,

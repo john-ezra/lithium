@@ -6,10 +6,14 @@ use crate::repository::{folder_beside, git, repository, text};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest};
 use lithium_protocol::tools::ToolsToken;
 use lithium_protocol::{
-    AccountChange, Attachment, CommandList, Delivery, ItemKind, LinearAnswer, LinearAsk, Model, ModelList, ModelOption,
-    OptionValue, Project, RemoteChild, RuntimeMode, Selection, SendId, TaskStatus, Thread, ThreadId, encode, request,
+    AccountChange, Attachment, Choice, CommandList, Delivery, ItemKind, LinearAnswer, LinearAsk, Model, ModelList,
+    ModelOption, OptionValue, Project, Question, RemoteChild, Reply, RuntimeMode, Selection, SendId, TaskStatus,
+    Thread, ThreadId, encode, request,
 };
-use lithiumd::{Agents, Antigravity, Bridge, Claude, Codex, Provider, ProviderParts, REPLY, TestAgent};
+use lithiumd::{
+    Agent, Agents, Antigravity, Bridge, Claude, Codex, FromUser, Provider, ProviderParts, REPLY, TestAgent, Turn,
+    TurnFuture, TurnStart,
+};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -18,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Notify;
 
 const BRIDGE: &str = env!("CARGO_BIN_EXE_lithiumd");
 
@@ -542,6 +547,78 @@ async fn a_delegated_tasks_result_reaches_the_parents_record_and_wakes_it() {
         child.items.first().map(|item| (item.kind, item.text.as_str())),
         Some((ItemKind::UserMessage, "Say hello."))
     );
+}
+
+/// Asks which library once told to, and ends its turn with the reply it was given.
+struct Asks(Arc<Notify>);
+
+impl Agent for Asks {
+    fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async move {
+            self.0.notified().await;
+            let choice = |label: &str| Choice { label: label.to_owned(), description: String::new() };
+            let (header, text) = ("Library".to_owned(), "Which library?".to_owned());
+            let question =
+                Question { header, text, choices: vec![choice("date-fns"), choice("Luxon")], several: false };
+            let asked = turn.ask_questions(vec![question]);
+            loop {
+                match turn.from_user().await {
+                    FromUser::Reply { questions, replies } if questions == asked.id() => {
+                        turn.say(ItemKind::AssistantText, &format!("{replies:?}"));
+                        return Ok(());
+                    }
+                    FromUser::Interrupt => return Ok(()),
+                    _ => {}
+                }
+            }
+        })
+    }
+}
+
+/// Without the wake the child would go on asking, its task open, with nothing in its parent to say so. The task is
+/// titled so that the stand-in holds the turn the wake opens, as an agent's turn lasts while it answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_a_delegated_child_asks_wakes_its_idle_parent_whose_answer_lets_the_task_finish() {
+    let (path, ask) = (SocketPath::new(), Arc::new(Notify::new()));
+    let told_to = ask.clone();
+    let agents = agents(&path, Duration::from_millis(5)).0;
+    crate::client::start_daemon(&path, agents.register("asks", move |_, _| Box::new(Asks(told_to.clone()))));
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let task = json!({"task": "Pick a library.", "title": HOLD, "target": {"agent": "asks"}});
+    let (_, child) = started(&bridge.delegate(task).await);
+    interrupt(&mut client, &mut thread).await;
+
+    ask.notify_one();
+    let woken = |thread: &Thread| thread.running_turn.filter(|turn| thread.asked_by(*turn).is_some());
+    client.follow_until(&mut thread, |thread| woken(thread).is_some()).await;
+    let wake = thread.items.iter().find(|item| Some(item.id) == woken(&thread)).unwrap().text.clone();
+    let request = wake.split("requestId ").nth(1).map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap());
+    let request: u64 = request.and_then(|id| id.parse().ok()).unwrap_or_else(|| panic!("no request id in: {wake}"));
+    let mut call = async |action: &str, answers: Value| {
+        let arguments = json!({"action": action, "threadId": child.0, "requestId": request, "answers": answers});
+        bridge.ask("tools/call", json!({"name": "pending_request", "arguments": arguments})).await["result"].clone()
+    };
+    let read = call("read", json!({})).await;
+    let answered = call("respond", json!({"0": "Luxon"})).await;
+    assert_eq!(answered["isError"], false, "{answered}");
+    client.follow_until(&mut thread, |thread| thread.task(1).is_some_and(|task| task.ended.is_some())).await;
+    // The question's wake left the task's end to be told by a wake of its own, once the turn that answered is over.
+    let delivered = thread.task(1).unwrap().delivered;
+    assert_eq!(delivered, None, "the question's wake took the place of the one that tells the task's end");
+    interrupt(&mut client, &mut thread).await;
+    let end_told = |thread: &Thread| matches!(thread.task(1).unwrap().delivered, Some(Delivery::Wake(by)) if thread.asked_by(by).is_none());
+    client.follow_until(&mut thread, end_told).await;
+
+    assert!(wake.starts_with(&format!("Delegated task 1 ({HOLD}) in child thread {} ", child.0)), "{wake}");
+    assert!(wake.contains(&format!("threadId {} ", child.0)), "{wake}");
+    assert_eq!(thread.question_wakes.len(), 1, "{:?}", thread.question_wakes);
+    assert_eq!(read["structuredContent"]["questions"][0]["question"], "Which library?", "{read}");
+    let ended = thread.task(1).unwrap().ended.clone().unwrap();
+    let text = format!("{:?}", [Reply::Chose(vec![1])]);
+    let chose = Attachment::Inline { media_type: "text/markdown".to_owned(), text };
+    assert_eq!((ended.status, ended.result), (TaskStatus::Completed, chose));
 }
 
 /// Of the two commands the stand-in leaves running, the child waits for the one that ends; the other is as a server

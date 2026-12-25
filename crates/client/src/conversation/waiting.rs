@@ -76,6 +76,7 @@ mod tests {
             text: update.to_owned(),
             tasks: Vec::new(),
             news: Some(update.to_owned()),
+            question: None,
             held: false,
         });
 

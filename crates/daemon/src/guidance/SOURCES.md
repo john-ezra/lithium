@@ -24,6 +24,7 @@ T3 Code's sentences are kept wherever they are true of Lithium, with "T3 Code" a
 - The same block directs agents to Lithium’s issue and Linear tools when they are listed, as it and T3 Code say of the pull request tools. Lithium lists them only for a project with a team in Linear, where T3 Code always lists its own. T3 Code asks agents to link issues regardless of how they worked on them and leaves the choice of tool open.
 - T3 Code's agent feedback line and its list of a thread's other folders are left out: Lithium has no feedback tool and no thread of several folders.
 - The first orchestration section says modes go in `runtimeMode` and `interactionMode`, beside `target`, after T3 Code's own sentence that settings go in `target.options`.
+- Its last point, for a subagent or child, adds that a question it asks goes to the agent that delegated to it, and to ask only when it cannot go on without the answer. T3 Code wakes the delegating agent for such a question and tells the child nothing of it.
 - The second section:
   - names `thread_launch` alone, since Lithium has no `create_threads`;
   - says a worktree thread starts from the commit the project's folder is at, in place of T3 Code's sentences on choosing its base, which Lithium's `thread_launch` cannot;

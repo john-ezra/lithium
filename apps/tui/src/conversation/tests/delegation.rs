@@ -34,6 +34,7 @@ fn a_delegated_task_shows_as_a_card_where_it_started_that_says_how_it_ended_and_
             text: wake.to_owned(),
             tasks: vec![1],
             news: None,
+            question: None,
             held: false,
         }),
     ] {

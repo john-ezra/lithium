@@ -14,7 +14,7 @@ use lithium_protocol::{
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// What the daemon knows of the agent's turns: the one it runs, the message handed to the agent, those withdrawn, and
 /// where the provider's conversation stood as each ended.
@@ -40,6 +40,28 @@ struct LiveTurn {
     interrupt: Option<oneshot::Sender<()>>,
     /// Until the agent takes it up, when the turn opens in the conversation.
     pending: Option<ItemId>,
+    /// Nothing is sent: it is dropped with the turn, which is how an [`Ending`] hears that the turn is over.
+    ending: watch::Sender<()>,
+}
+
+/// A turn that runs, for one who waits for it to be over.
+pub(crate) struct Ending(watch::Receiver<()>);
+
+impl Ending {
+    /// Returns once the turn is over, however it ended.
+    pub(crate) async fn ended(&mut self) {
+        let _ = self.0.changed().await;
+    }
+}
+
+/// What one of the daemon's own messages tells the agent of.
+pub(super) enum WakeOf {
+    /// The tasks that ended, which it delivers.
+    Ended(Vec<u32>),
+    /// A change on a watched pull request, in a line for the user.
+    News(String),
+    /// A question the child of this task asks.
+    Question(u32),
 }
 
 pub(super) type Begun = (ItemId, mpsc::UnboundedReceiver<FromUser>, oneshot::Receiver<()>, Option<Selection>);
@@ -53,6 +75,11 @@ impl TurnState {
     /// From when a message is to be handed to the agent, before the agent takes it up, until the turn ends.
     pub(super) fn running(&self) -> bool {
         self.live.is_some()
+    }
+
+    /// The turn that runs, as [`Self::running`] says, for one who waits for it to be over.
+    pub(super) fn ending(&self) -> Option<Ending> {
+        self.live.as_ref().map(|turn| Ending(turn.ending.subscribe()))
     }
 
     pub(super) fn mark_of(&self, turn: ItemId) -> Option<&String> {
@@ -92,7 +119,8 @@ impl TurnState {
             }
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
-        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, private: Default::default() });
+        let (private, ending) = (Default::default(), watch::channel(()).0);
+        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, private, ending });
         Some((item, from_user, interrupted, chosen))
     }
 
@@ -181,8 +209,19 @@ impl TurnState {
             return false;
         }
         let (text, tasks) = (delegation::wake_text(&ended), ended.iter().map(|task| task.id).collect());
+        self.queue_wake(log, text, WakeOf::Ended(tasks))
+    }
+
+    /// The daemon's own message, `text`, waits for a turn of its own, ahead of any message held unless it arrives
+    /// held itself. False where the store has closed.
+    pub(super) fn queue_wake(&self, log: &mut Log, text: String, of: WakeOf) -> bool {
         let (item, held) = (log.next_id(), self.arrives_held(log));
-        let woken = log.publish(ThreadEvent::WakeWaiting { item, text, tasks, news: None, held });
+        let (tasks, news, question) = match of {
+            WakeOf::Ended(tasks) => (tasks, None, None),
+            WakeOf::News(news) => (Vec::new(), Some(news), None),
+            WakeOf::Question(task) => (Vec::new(), None, Some(task)),
+        };
+        let woken = log.publish(ThreadEvent::WakeWaiting { item, text, tasks, news, question, held });
         if woken && !held {
             ahead_of_held(log, item);
         }

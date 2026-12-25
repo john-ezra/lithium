@@ -49,8 +49,8 @@ use setup::{Setup, SetupState};
 pub(crate) use tasks::{TaskStart, Tasks};
 use terminals::{Terminals, TerminalsState};
 use titling::{Titling, TitlingState};
-pub(crate) use turn::TurnRecord;
 use turn::TurnState;
+pub(crate) use turn::{Ending, TurnRecord};
 
 /// Where each change to the workspace goes, before the thread's own clients hear of it. It counts them, so that each
 /// has the same number on every connection's stream of the workspace, known as it is made. Its clones share it; a
