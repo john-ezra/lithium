@@ -604,13 +604,16 @@ async fn a_question_a_delegated_child_asks_wakes_its_idle_parent_whose_answer_le
     let answered = call("respond", json!({"0": "Luxon"})).await;
     assert_eq!(answered["isError"], false, "{answered}");
     client.follow_until(&mut thread, |thread| thread.task(1).is_some_and(|task| task.ended.is_some())).await;
-    // The question's wake left the task's end to be told, as it is once the turn that answered is over.
+    // The question's wake left the task's end to be told by a wake of its own, once the turn that answered is over.
+    let delivered = thread.task(1).unwrap().delivered;
+    assert_eq!(delivered, None, "the question's wake took the place of the one that tells the task's end");
     interrupt(&mut client, &mut thread).await;
-    let end_told = |thread: &Thread| matches!(thread.task(1).unwrap().delivered, Some(Delivery::Wake(_)));
+    let end_told = |thread: &Thread| matches!(thread.task(1).unwrap().delivered, Some(Delivery::Wake(by)) if thread.asked_by(by).is_none());
     client.follow_until(&mut thread, end_told).await;
 
     assert!(wake.starts_with(&format!("Delegated task 1 ({HOLD}) in child thread {} ", child.0)), "{wake}");
     assert!(wake.contains(&format!("threadId {} ", child.0)), "{wake}");
+    assert_eq!(thread.question_wakes.len(), 1, "{:?}", thread.question_wakes);
     assert_eq!(read["structuredContent"]["questions"][0]["question"], "Which library?", "{read}");
     let ended = thread.task(1).unwrap().ended.clone().unwrap();
     let text = format!("{:?}", [Reply::Chose(vec![1])]);
