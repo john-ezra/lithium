@@ -10,6 +10,7 @@
 pub mod question;
 pub mod secret;
 
+use crate::agents::thread_title;
 use crate::confirm::{self, bare};
 use crate::data::{Answer, Item, ItemId, ItemState, Question, Reply, SendId, Thread, ThreadId};
 use crate::keys::{Hint, KeyCode, Press};
@@ -60,12 +61,12 @@ pub fn delegated(children: impl IntoIterator<Item = Arc<Thread>>) -> (Vec<Delega
     let mut private = None;
     for child in children {
         if let Some(item) = asking(&child) {
-            let title = child.title().into_owned();
+            let title = thread_title(&child);
             delegated.push(DelegatedRequest { thread: child.id, title, item: item.clone(), turn: child.running_turn });
         } else if private.is_none()
             && let Some(request) = &child.private_request
         {
-            let title = format!("{} · {}", child.title(), request.prompt.title);
+            let title = format!("{} · {}", thread_title(&child), request.prompt.title);
             private = Some(DelegatedPrivate { thread: child.id, id: request.id, title });
         }
     }

@@ -3,12 +3,13 @@
 //! several. Where the bar is too narrow for all of it, [`Parts::fit`] drops parts in one order, so a narrower bar
 //! never shows what a wider one did not. Each app measures its own text, through [`Measure`].
 
+use crate::agents::agent_name;
 use crate::data::{IssueLink, Thread, ThreadId, ThreadState};
 use crate::family::{ActivityKind, Family};
 use crate::machine::{Machine, Roster, ThreadAt};
 use crate::measure::Measure;
 use crate::palette::Tone;
-use crate::standing::{ThreadStanding, agent_name, awaited_agents, running_badge, watch_holds_for};
+use crate::standing::{ThreadStanding, awaited_agents, running_badge, watch_holds_for};
 use crate::terminal_pane::label as terminal_label;
 use crate::thread_list::ThreadList;
 
@@ -31,14 +32,6 @@ pub fn badge(links: &[IssueLink]) -> String {
         [] => String::new(),
         [link] => link.display_key.clone(),
         links => format!("{} issues", links.len()),
-    }
-}
-
-/// A thread's title, with the title of the thread it does a task for, where it has one.
-pub fn titled(title: &str, parent: Option<&str>) -> String {
-    match parent.filter(|parent| !parent.is_empty()) {
-        Some(parent) => format!("{} · for {parent}", agent_name(title)),
-        None => title.to_owned(),
     }
 }
 
