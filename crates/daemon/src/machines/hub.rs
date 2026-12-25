@@ -6,7 +6,7 @@ use super::preferences::Preferences;
 use super::projects::Definitions;
 use super::roster::{MemberName, Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, files, lock, named, said};
-use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
+use lithium_protocol::configuration::{DistributionChange, Publication, SkillDistribution};
 use lithium_protocol::machines::{GroupPreview, HubAction, MachineKind, MachinesAnswer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,11 +21,20 @@ pub(super) struct Authority {
     pub group: [u8; 16],
     pub hub: PublicKey,
     pub revision: u64,
+    // The revision that chose this source. Existing groups keep their original history at zero.
+    #[serde(default)]
+    pub publication: u64,
     pub succession: super::succession::Succession,
     pub preferences: Preferences,
     pub projects: Definitions,
     #[serde(default, skip_serializing_if = "unselected")]
     pub distribution: SkillDistribution,
+}
+
+impl Authority {
+    pub(super) fn publication(&self) -> Publication {
+        Publication { group: self.group, number: self.publication }
+    }
 }
 
 fn unselected(distribution: &SkillDistribution) -> bool {
@@ -42,24 +51,53 @@ pub(super) struct Candidate {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct Published {
+    pub value: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) enum Change {
     Distribute(Box<DistributionChange>),
+    ProviderDefault {
+        provider: String,
+        key: lithium_protocol::ProviderSetting,
+        expected: Option<Published>,
+        value: Option<String>,
+    },
     Environment(Box<super::projects::environment::Change>),
-    Project { owner: PublicKey, project: lithium_protocol::ProjectId, change: lithium_protocol::request::ProjectChange },
-    Preferences { target: PublicKey, action: lithium_protocol::preferences::PreferenceAction },
+    Project {
+        owner: PublicKey,
+        project: lithium_protocol::ProjectId,
+        change: lithium_protocol::request::ProjectChange,
+    },
+    Preferences {
+        target: PublicKey,
+        action: lithium_protocol::preferences::PreferenceAction,
+    },
     Admit(Candidate),
     // A hub predating review must refuse the request instead of ignoring a condition on Admit.
-    Approve { candidate: Candidate, expected: GroupPreview },
-    Kind { key: PublicKey, kind: MachineKind },
-    Remove { key: PublicKey },
+    Approve {
+        candidate: Candidate,
+        expected: GroupPreview,
+    },
+    Kind {
+        key: PublicKey,
+        kind: MachineKind,
+    },
+    Remove {
+        key: PublicKey,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Operation {
     Change { group: [u8; 16], change: Change },
+    Locate { group: [u8; 16] },
     Prepare { roster: Box<Shared> },
     // Earlier hubs would accept the move but discard the unknown distribution field.
     PrepareWithSkills { roster: Box<Shared> },
+    PrepareWithProviderDefaults { roster: Box<Shared> },
+    StoreLibrary { packet: Box<super::library::Packet> },
     Transfer { roster: Box<Shared> },
 }
 
@@ -137,10 +175,22 @@ impl Roster {
         let authority = self.authority_mut(own)?;
         match change {
             Change::Distribute(change) => {
-                if authority.distribution != change.expected {
+                if authority.distribution != change.expected || !authority.publication().accepts(change.publication) {
                     return Err("Skill distribution changed. Refresh and review the machines again.".into());
                 }
                 authority.distribution = change.desired;
+            }
+            Change::ProviderDefault { provider, key, expected, value } => {
+                if !matches!(provider.as_str(), "claude" | "codex")
+                    || value.as_ref().is_some_and(|v| !key.accepts(&provider, v))
+                {
+                    return Err("Choose a supported provider preference.".into());
+                }
+                let defaults = authority.preferences.providers.entry(provider).or_default();
+                if defaults.get(&key) != expected.as_ref().map(|e| &e.value) {
+                    return Err("The group default changed. Review it and try again.".into());
+                }
+                defaults.insert(key, value);
             }
             Change::Environment(change) => authority.projects.change_environment(caller, *change)?,
             Change::Preferences { target, action } => {
@@ -223,6 +273,7 @@ impl Machines {
             succession: self.succession(&group)?,
             hub: own,
             revision: 1,
+            publication: 1,
             preferences: self.initial_preferences()?,
             projects: Definitions::default(),
             distribution: SkillDistribution::default(),
@@ -278,6 +329,7 @@ impl Machines {
                     authority.succession = self.succession(&authority.group)?;
                     authority.hub = own;
                     authority.revision = 1;
+                    authority.publication = 1;
                     // Joining the replacement group cannot grant access to the previous group's library.
                     authority.distribution = SkillDistribution::default();
                     roster.leave_for_replacement();
@@ -390,7 +442,15 @@ impl Machines {
                 let applied = self.commit_change(caller, group, change)?;
                 Ok(Outcome::Applied(Box::new(applied.told_to(&caller))))
             }
-            Operation::Prepare { roster: shared } | Operation::PrepareWithSkills { roster: shared } => {
+            Operation::Locate { group } => {
+                if roster.group_id() != Some(group) || roster.hub() != Some(own) {
+                    return Err("This machine is not the hub of that group.".into());
+                }
+                Ok(Outcome::Applied(Box::new(roster.told_to(&caller))))
+            }
+            Operation::Prepare { roster: shared }
+            | Operation::PrepareWithSkills { roster: shared }
+            | Operation::PrepareWithProviderDefaults { roster: shared } => {
                 self.require_listener()?;
                 if !roster.full(own)
                     || roster.hub() != Some(caller)
@@ -405,6 +465,10 @@ impl Machines {
                 }
                 received.require_transfer_members()?;
                 Ok(Outcome::Prepared(self.verifier(&received.group_id().ok_or("Missing group information.")?)?))
+            }
+            Operation::StoreLibrary { packet } => {
+                self.store_library(caller, *packet)?;
+                Ok(Outcome::Ready)
             }
             Operation::Transfer { roster: shared } => {
                 if shared.authority.as_ref().is_none_or(|a| a.hub != own || Some(a.group) != roster.group_id()) {
@@ -458,7 +522,9 @@ impl Machines {
         if frozen.hub() == Some(own) {
             let prepare = async {
                 let roster = Box::new(frozen.shared());
-                let request = if roster.authority.as_ref().is_some_and(|a| !unselected(&a.distribution)) {
+                let request = if roster.authority.as_ref().is_some_and(|a| !a.preferences.providers.is_empty()) {
+                    Operation::PrepareWithProviderDefaults { roster }
+                } else if roster.authority.as_ref().is_some_and(|a| !unselected(&a.distribution)) {
                     Operation::PrepareWithSkills { roster }
                 } else {
                     Operation::Prepare { roster }
@@ -467,6 +533,7 @@ impl Machines {
                     return Err("Could not verify the next hub.".to_owned());
                 };
                 self.sync_catalogue(next).await?;
+                self.transfer_library(next, &addresses).await?;
                 Ok(verifier)
             };
             let verifier = match prepare.await {

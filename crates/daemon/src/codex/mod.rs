@@ -135,6 +135,7 @@ impl Codex {
             move |thread, folder: PathBuf, issued, setup: Setup| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(environment.iter().cloned());
+                setup.apply_home(&mut command);
                 command.args(&setup.arguments).current_dir(folder);
                 Box::pin(
                     async move { Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await },
@@ -333,6 +334,7 @@ pub struct CodexAgent {
 struct Server {
     adapter: Adapter,
     provider: ProviderGeneration,
+    login: ProviderGeneration,
     conversation: String,
     /// From Codex's user agent.
     version: Option<String>,
@@ -408,6 +410,10 @@ enum TurnInput<'a> {
 const GOAL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Server {
+    fn background(&self) -> bool {
+        !self.commands.running.is_empty() || self.natives.run()
+    }
+
     fn next_id(&mut self) -> i64 {
         self.next += 1;
         self.next - 1
@@ -649,9 +655,6 @@ async fn call_hearing<T: DeserializeOwned>(
 
 const STARTING: &str = "as it started";
 
-const NOBODY_SIGNED_IN: &str =
-    "Nobody is signed in to Codex: sign in by running `codex`, then send this message again.";
-
 fn unsent(why: impl std::fmt::Display) -> TurnFailed {
     TurnFailed(format!("This message did not reach Codex. {why}"))
 }
@@ -676,6 +679,7 @@ impl Codex {
         let (bridged, held) = issued.map_err(|error| format!("Codex would not start: {error}"))?.unzip();
         let config = config(bridged.as_ref());
         let provider = self.launching.generation();
+        let login = self.launching.login_generation();
         let setup = self.launching.now();
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
@@ -715,7 +719,7 @@ impl Codex {
                 CallFailure::Stopped(why) => why,
             })?;
         if !account.signed_in() {
-            return Err(NOBODY_SIGNED_IN.to_owned());
+            return Err(crate::accounts::sign_in_again("Codex"));
         }
         let resumed = matches!(opening, ConversationStart::Resume(_));
         let (request, doing) = match opening {
@@ -753,6 +757,7 @@ impl Codex {
         let server = Server {
             adapter,
             provider,
+            login,
             conversation,
             version,
             model,
@@ -806,15 +811,24 @@ struct Delivered {
 }
 
 impl CodexAgent {
+    /// Only between turns. Dropping a server also ends the work it still runs.
+    async fn reusable(&mut self) -> Result<Option<Server>, &'static str> {
+        let Some(server) = &mut self.server else { return Ok(None) };
+        if server.adapter.written().await.is_none() {
+            self.server = None;
+        } else if !server.login.current() {
+            if server.background() {
+                return Err(crate::accounts::PREVIOUS_LOGIN_BUSY);
+            }
+            self.server = None;
+        }
+        Ok(self.server.take())
+    }
+
     /// `None` if the user interrupts first, letting go of the app-server, which has not read all of the message.
     /// Writing the message counts toward the time Codex has to answer it.
     async fn deliver(&mut self, turn: &mut Turn, begin: TurnInput<'_>) -> Result<Option<Delivered>, TurnFailed> {
-        let mut kept = self.server.take();
-        if let Some(server) = &mut kept
-            && server.adapter.written().await.is_none()
-        {
-            kept = None;
-        }
+        let mut kept = self.reusable().await.map_err(unsent)?;
         loop {
             let (mut server, reused) = match kept.take() {
                 Some(server) => (server, true),
@@ -879,9 +893,7 @@ impl CodexAgent {
     }
 
     async fn ready(&mut self, turn: &mut Turn) -> Result<Option<Server>, TurnFailed> {
-        if let Some(mut server) = self.server.take()
-            && server.adapter.written().await.is_some()
-        {
+        if let Some(server) = self.reusable().await.map_err(unsent)? {
             return Ok(Some(server));
         }
         self.connect(turn).await
@@ -973,13 +985,7 @@ impl CodexAgent {
             self.turns.truncate(at);
             return Ok(());
         };
-        let mut kept = self.server.take();
-        if let Some(server) = &mut kept
-            && server.adapter.written().await.is_none()
-        {
-            kept = None;
-        }
-        let mut server = match kept {
+        let mut server = match self.reusable().await.map_err(|why| NotRewound::Failed(why.to_owned()))? {
             Some(server) => server,
             None => {
                 self.codex
@@ -1645,7 +1651,7 @@ impl Agent for CodexAgent {
     }
 
     fn rest(&mut self) {
-        self.server = self.server.take().filter(|server| !server.commands.running.is_empty() || server.natives.run());
+        self.server = self.server.take().filter(Server::background);
     }
 
     /// Codex drops a conversation's history from any turn on.
@@ -1883,7 +1889,7 @@ mod tests {
             command
         };
         let codex = Codex::spawning(printing, environment.clone());
-        let setup = Setup { arguments: vec!["-c".to_owned(), "model=\"a b\"".to_owned()] };
+        let setup = Setup { arguments: vec!["-c".to_owned(), "model=\"a b\"".to_owned()], ..Setup::default() };
 
         let mut server = (codex.launch)(Some(ThreadId(1)), std::env::temp_dir(), None, setup).await.unwrap();
         let mut given = Vec::new();

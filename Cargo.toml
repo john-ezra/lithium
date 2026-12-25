@@ -9,7 +9,7 @@ exclude = ["apps/gui"]
 release-line = "0.28"
 
 [workspace.metadata.release-lines]
-# Advance each affected package once for a feature or breaking change. Fixes stay on its Stable line.
+# Use the current Stable minor for fixes or the next minor for features. Keep that line until Stable ships.
 lithiumd = "0.31"
 lithium = "0.30"
 lithium-gui = "0.30"

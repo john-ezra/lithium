@@ -2,7 +2,7 @@
 //! terminal than the master's, as a path into another mount of the terminals' filesystem could. macOS lacks it, and
 //! opens the terminal side by the name the master gives.
 
-use super::{Ready, Screen};
+use super::Ready;
 use crate::child::group::{Groups, RunningGroup};
 use lithium_protocol::{TerminalSize, ThreadId};
 pub(crate) use std::fs::File as Master;
@@ -46,20 +46,21 @@ pub(crate) fn open(size: TerminalSize) -> io::Result<Pty> {
 pub(crate) fn start(
     pty: Pty,
     groups: &Groups,
-    thread: ThreadId,
+    thread: Option<ThreadId>,
+    named: &'static str,
     mut command: Command,
 ) -> io::Result<(Master, RunningGroup)> {
     command
         .stdin(Stdio::from(pty.terminal.try_clone()?))
         .stdout(Stdio::from(pty.terminal.try_clone()?))
         .stderr(Stdio::from(pty.terminal.try_clone()?));
-    let shell = groups.start_terminal(thread, "a terminal's shell", &mut command)?;
+    let shell = groups.start_terminal(thread, named, &mut command)?;
     drop(pty.terminal);
     Ok((pty.master, shell))
 }
 
 /// A terminal asks nothing a pseudo-console does.
-pub(crate) fn answer(_: &Master, _: &mut Vec<u8>, _: &Screen, _: &mut Vec<u8>) {}
+pub(crate) fn answer(_: &Master, _: &mut Vec<u8>, _: (u16, u16), _: &mut Vec<u8>) {}
 
 pub(crate) fn set_size(master: &File, size: TerminalSize) -> io::Result<()> {
     let size = libc::winsize { ws_row: size.rows, ws_col: size.cols, ws_xpixel: 0, ws_ypixel: 0 };

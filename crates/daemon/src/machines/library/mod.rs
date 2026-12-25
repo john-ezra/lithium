@@ -1,21 +1,30 @@
-//! What members tell each other of their libraries, and how their hub routes between them. Nothing here touches the
-//! user's files, so every system builds it. Each machine's own library sits behind [`LocalLibrary`].
+//! The hub keeps the group's shared versions independently of its own working files.
+//! Only the local library reads or installs files in a user's chosen folder.
 
 #[cfg_attr(all(unix, not(test)), expect(dead_code, reason = "Unix machines keep a library of their own"))]
 pub(super) mod absent;
-mod routes;
+mod archive;
+pub(super) mod package;
+mod record;
+mod reports;
+
+use archive::Archive;
+pub(super) use record::Record;
+use reports::Listing;
+pub(super) use reports::Reports;
 
 use super::{Machines, files, lock, noise::PublicKey, roster::Roster};
 use crate::thread::ListChange;
+pub(super) use lithium_protocol::configuration::Publication;
 use lithium_protocol::configuration::{
-    Configuration as Status, Configure, LibraryMember, LibraryReport, PeerPlan, PersonalSkills, SkillDistribution,
+    Configuration as Status, Configure, LibraryReport, PeerPlan, PersonalSkills, SkillDistribution,
 };
 use lithium_protocol::{Bytes, ContentHash};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub(super) const INSTRUCTIONS: &str = "instructions";
 pub(super) const SKILL: &str = "skills/";
@@ -31,15 +40,15 @@ pub(super) trait LocalLibrary: Send + Sync {
     fn participating(&self) -> bool;
     fn forget_peer(&self, peer: PublicKey) -> io::Result<()>;
     fn attach_accounts(&self, accounts: &Arc<crate::accounts::Accounts>);
+    fn register_profiles(&self) {}
     fn follow_distribution(&self, roster: &Roster, machines: &Machines);
-    /// Once `peer` is known to be one this machine exchanges with. Answers the packet and whether the library changed.
+    /// Apply the local selection and report whether the working library changed.
     fn library_round(
         &self,
         machines: &Machines,
         roster: &Roster,
-        peer: PublicKey,
-        contact: bool,
-        remote: Option<Packet>,
+        report: Option<(PublicKey, Option<PeerPlan>)>,
+        partner: Partner<'_>,
     ) -> io::Result<(Packet, bool)>;
     fn is_library_merge(&self, folder: &str) -> bool;
     fn configure(&self, action: Configure, roster: &Roster, machines: &Machines) -> io::Result<(Status, bool)>;
@@ -53,8 +62,6 @@ pub(super) struct Profile {
     pub plan: PeerPlan,
     pub instructions: bool,
     pub available: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub stamps: BTreeMap<String, ContentHash>,
     pub pending: bool,
     pub conflict: bool,
     pub ready: bool,
@@ -101,25 +108,44 @@ pub(super) enum Item {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Package(pub BTreeMap<String, Item>);
 
-pub(super) type Selection = BTreeSet<String>;
+#[cfg_attr(windows, expect(dead_code, reason = "only native libraries install working files"))]
+pub(super) enum Partner<'a> {
+    Inspect,
+    Remote(&'a mut Packet),
+    Local(&'a mut Archive),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Offer {
+    Edits,
+    Accepted,
+    InventoryOnly,
+}
+
+pub(super) fn publication_directory(publication: Publication) -> String {
+    let group = format!("{:032x}", u128::from_le_bytes(publication.group));
+    if publication.number == 0 { group } else { format!("{group}-{}", publication.number) }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Packet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<Publication>,
     pub profile: Option<Profile>,
     pub inventory: Option<BTreeMap<String, Vec<Revision>>>,
     pub changes: Vec<Change>,
     pub blocked: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<BTreeMap<PublicKey, Listing>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub routes: BTreeMap<PublicKey, Selection>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub direct: Selection,
+    // On a hub the transfer profile accepts every shared unit, while this listing
+    // shows what the user actually chose to install there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hub: Option<Listing>,
 }
 
 impl Packet {
     pub(super) fn report_only(&self) -> bool {
-        self.changes.is_empty() && self.directory.is_none() && self.routes.is_empty()
+        self.changes.is_empty() && self.directory.is_none()
     }
 
     pub(super) fn complete(&self, other: &Self) -> bool {
@@ -136,77 +162,14 @@ impl Packet {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Reports(Mutex<BTreeMap<PublicKey, Report>>);
-
-// Discovery is visible before opting in. A listing carries no files, revisions or routing authority.
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(super) struct Listing {
-    plan: Option<PeerPlan>,
-    available: Vec<String>,
-    offline: bool,
-    pending: bool,
-    conflict: bool,
-}
-
-#[derive(Default)]
-struct Report {
-    profile: Option<Profile>,
-    listing: Listing,
-    connected: Option<u64>,
-}
-
-impl Reports {
-    pub(super) fn offline(&self, peer: PublicKey) {
-        lock(&self.0).entry(peer).or_default().listing.offline = true;
-    }
-
-    pub(super) fn disabled(&self, peer: PublicKey) {
-        lock(&self.0).insert(peer, Report::default());
-    }
-
-    pub(super) fn forget(&self, peer: PublicKey) {
-        lock(&self.0).remove(&peer);
-    }
-
-    #[cfg_attr(windows, expect(dead_code, reason = "only the library engine uses it, which Windows lacks yet"))]
-    pub(super) fn members(&self, roster: &Roster, peer_plans: &BTreeMap<PublicKey, PeerPlan>) -> Vec<LibraryMember> {
-        let reports = lock(&self.0);
-        roster
-            .members()
-            .map(|(entry, local)| {
-                let listing = reports.get(&entry.key).map(|r| &r.listing);
-                let status = match listing {
-                    _ if local.off => "Offline",
-                    Some(l) if l.offline => "Offline",
-                    None => "Pending",
-                    Some(l) if l.plan.is_none() => "Off",
-                    Some(l) if l.conflict => "Conflict",
-                    Some(l) if l.pending => "Pending",
-                    Some(_) => "Current",
-                };
-                LibraryMember {
-                    name: local.name.clone(),
-                    status: status.into(),
-                    plan: match listing {
-                        None | Some(Listing { offline: true, plan: None, .. }) => peer_plans.get(&entry.key).cloned(),
-                        Some(l) => l.plan.clone(),
-                    },
-                    available: listing.map(|l| l.available.clone()).unwrap_or_default(),
-                }
-            })
-            .collect()
-    }
-}
-
 impl Roster {
     pub(super) fn receives_library(&self, worker: PublicKey) -> bool {
         let id = worker.member_id();
         self.distribution().is_some_and(|plan| plan.enabled.contains(&id) && plan.source.as_ref() != Some(&id))
     }
 
-    fn shares_library(&self, from: PublicKey, to: PublicKey) -> bool {
-        self.full(from) && (self.full(to) || self.worker(to) && self.receives_library(to))
+    pub(super) fn publication(&self) -> Option<Publication> {
+        self.authority.as_ref().map(|a| a.publication())
     }
 
     pub(super) fn distribution(&self) -> Option<&SkillDistribution> {
@@ -219,11 +182,13 @@ impl Machines {
         Ok(LibraryReport {
             member: files::read_key(&self.directory)?.map(|key| key.public().member_id()),
             distribution: roster.authority.as_ref().map(|authority| authority.distribution.clone()),
+            publication: roster.publication(),
             ..LibraryReport::default()
         })
     }
 
     pub(super) async fn configure(self: &Arc<Self>, action: Configure) -> Result<Box<Status>, String> {
+        let choosing = matches!(action, Configure::Peers { plan: Some(_), .. } | Configure::Distribute(_));
         let action = match action {
             Configure::Distribute(change) => {
                 self.distribute(change).await?;
@@ -240,7 +205,13 @@ impl Machines {
             }
             let _guard = lock(&machines.writing);
             let roster = machines.roster()?;
-            machines.configuration.configure(action, &roster, &machines).map_err(|e| e.to_string())
+            let apply =
+                |action| machines.configuration.configure(action, &roster, &machines).map_err(|e| e.to_string());
+            let (mut status, exchange) = apply(action)?;
+            if choosing && machines.refresh_hub_library(&roster).map_err(|e| e.to_string())? {
+                status = apply(Configure::Inspect)?.0;
+            }
+            Ok::<_, String>((status, exchange))
         })
         .await
         .map_err(|_| "Agent configuration interrupted")??;
@@ -255,6 +226,10 @@ impl Machines {
 
     pub(crate) fn attach_accounts(&self, accounts: &Arc<crate::accounts::Accounts>) {
         self.configuration.attach_accounts(accounts);
+    }
+
+    pub(crate) fn register_profiles(&self) {
+        self.configuration.register_profiles();
     }
 
     pub(super) fn start_distribution(&self) {
@@ -296,44 +271,60 @@ impl Machines {
 
     // A roster exchange can change membership. Recheck it before every round
     // and hold it through the local read or install, never across network I/O.
-    fn library_round(&self, peer: PublicKey, mut remote: Option<Packet>) -> io::Result<(Packet, bool)> {
+    fn library_round(&self, peer: PublicKey, remote: Option<Packet>) -> io::Result<(Packet, bool)> {
         let _writing = lock(&self.writing);
         let roster = self.roster().map_err(io::Error::other)?;
-        let contact = self.hub_contact(&roster, peer);
-        if !contact
-            && (!roster.enabled(peer)
-                || !roster.hub().is_some_and(|hub| roster.enabled(hub))
-                || remote.as_ref().is_some_and(|packet| packet.profile.is_some() && packet.direct.is_empty()))
-        {
-            return Err(io::Error::other("Machine is unavailable."));
+        if !self.hub_contact(&roster, peer) {
+            return Err(io::Error::other("Only the hub exchanges shared library files."));
         }
-        let own =
-            files::read_key(&self.directory)?.ok_or_else(|| io::Error::other("Missing pairing identity."))?.public();
-        if !roster.shares_library(own, peer) && !roster.shares_library(peer, own) {
-            self.configuration.peer_status().disabled(peer);
-            return Ok(Default::default());
+        let publication = roster.publication().ok_or_else(|| io::Error::other("Missing group information."))?;
+        // A source may have changed while a previous batch was in flight, even on the same machine.
+        if remote.as_ref().is_some_and(|p| !publication.accepts(p.publication)) {
+            return Err(io::Error::other("The shared library changed. Refresh the group and try again."));
         }
-        if roster.worker(peer)
-            && let Some(report) = &mut remote
-        {
-            // This path also takes replies to transfers the full machine started.
-            if !report.report_only() {
-                return Err(io::Error::other("A Worker cannot publish library changes."));
+        let hub = roster.hub() != Some(peer);
+        let reports = self.configuration.peer_status();
+        if hub && roster.distribution().is_some_and(|d| !d.enabled.contains(&peer.member_id())) {
+            reports.disabled(peer);
+            return Ok((Packet { publication: Some(publication), ..Packet::default() }, false));
+        }
+        let mut remote = remote;
+        let initial = remote.as_ref().is_some_and(|p| p.inventory.is_none());
+        let listing = remote.as_mut().map(|p| {
+            if !hub {
+                if let Some(directory) = p.directory.take() {
+                    reports.take_directory(&roster, peer, directory);
+                }
+                if let Some(listing) = p.hub.take() {
+                    return listing;
+                }
             }
-            if let Some(profile) = &mut report.profile {
-                profile.plan.receive_only = true;
-                profile.available.clear();
+            Listing::from(p.profile.as_ref())
+        });
+        let report = listing.as_ref().map(|l| (peer, l.plan.clone()));
+        let mut remote = remote.unwrap_or_default();
+        let (mut packet, mut changed) = if hub {
+            if roster.moving.is_some() {
+                return Err(io::Error::other("The hub is moving. Retry the library exchange after the move."));
             }
-        }
-        let (mut packet, changed) = self.configuration.library_round(self, &roster, peer, contact, remote)?;
-        if roster.worker(peer) {
-            packet.directory = None;
-            packet.routes.retain(|key, _| roster.full(*key));
-        }
-        if roster.worker(own) {
-            packet.changes.clear();
-            packet.directory = None;
-            packet.routes.clear();
+            let mut group = Archive::open(self, &roster)?;
+            if remote.ready() {
+                if !remote.changes.is_empty()
+                    && roster.distribution().is_some_and(|d| d.source.as_ref() != Some(&peer.member_id()))
+                {
+                    return Err(io::Error::other("Only the selected source can publish library changes."));
+                }
+                group.receive(&mut remote)?;
+            }
+            let (local, changed) =
+                self.configuration.library_round(self, &roster, report, Partner::Local(&mut group))?;
+            (group.reply(local.profile.as_ref(), &remote), changed || group.changed)
+        } else {
+            self.configuration.library_round(self, &roster, report, Partner::Remote(&mut remote))?
+        };
+        packet.publication = Some(publication);
+        if let Some(listing) = listing {
+            changed |= reports.record(&roster, peer, listing, hub, initial, &mut packet);
         }
         Ok((packet, changed))
     }

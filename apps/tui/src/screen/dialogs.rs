@@ -180,26 +180,7 @@ impl Screen {
 
     fn settings_values(&self, app: &App) -> settings::SettingsValues {
         let offered = self.offered(self.on);
-        let mut machines = self.machines.all();
-        machines.sort_by_key(|machine| *machine != self.on);
-        let providers = machines
-            .into_iter()
-            .map(|machine| settings::Host {
-                machine,
-                name: if machine == Machine::HERE {
-                    "This machine".to_owned()
-                } else {
-                    one_line(app, &self.machines.name(machine))
-                },
-                controller: self.machines.is_controller(machine),
-                dormant: self.daemons.dormant(machine),
-                up: self.up(machine),
-                accounts: self
-                    .offered(machine)
-                    .filter(|_| self.up(machine) && (machine == Machine::HERE || self.list.has_listed(machine)))
-                    .map(|offer| offer.accounts),
-            })
-            .collect();
+        let providers = settings::hosts(app, &self.daemons, self.on);
         let group = self.daemons.machines_listed();
         settings::SettingsValues {
             on: self.on,
@@ -321,7 +302,10 @@ impl Screen {
                 self.list_changed(app);
             }
             Act::Chose(Choice::Connect(machine)) => self.daemons.connect(machine),
-            Act::Chose(Choice::Accounts) => self.cover(app, DialogKind::Accounts),
+            Act::Chose(Choice::Accounts(machine)) => {
+                self.dialogs.borrow_mut().accounts.on_machine(machine);
+                self.cover(app, DialogKind::Accounts);
+            }
             Act::Chose(Choice::Writer) => self.cover(app, DialogKind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
@@ -331,8 +315,9 @@ impl Screen {
             | Act::Chose(Choice::FollowPreset(_))
             | Act::Chose(Choice::ResetPreference(_))
             | Act::Chose(Choice::Provider(..))
-            | Act::Chose(Choice::ShowAccounts(_))
+            | Act::Chose(Choice::ShowAccounts(..))
             | Act::Chose(Choice::RefreshProviders(_))
+            | Act::Chose(Choice::Login(_))
             | Act::Remove(_)
             | Act::Environment(_)
             | Act::Adding(_)

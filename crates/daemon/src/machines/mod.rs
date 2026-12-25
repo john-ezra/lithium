@@ -566,14 +566,19 @@ impl Machines {
             {
                 let authority = roster.authority.as_mut().expect("the hub has an authority");
                 authority.revision = authority.revision.checked_add(1).ok_or("Group revision exhausted.")?;
+                if before.distribution().and_then(|d| d.source.as_ref()) != authority.distribution.source.as_ref() {
+                    authority.publication = authority.revision;
+                }
             }
             let changed = roster != before;
             if changed {
                 roster.check_stamps()?;
                 files::write_group(&self.directory, &roster).map_err(said)?;
-                if before.authority.as_ref().map(|a| &a.distribution)
-                    != roster.authority.as_ref().map(|a| &a.distribution)
-                {
+                let new_library = before.publication() != roster.publication();
+                if new_library {
+                    self.configuration.peer_status().clear();
+                }
+                if new_library || before.distribution() != roster.distribution() {
                     self.configuration.follow_distribution(&roster, self);
                     self.list.send(ListChange::ConfigurationChanged);
                 }

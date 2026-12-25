@@ -409,6 +409,7 @@ struct TurnHandles {
 /// What it wrote that is still to be read goes with it.
 struct Session {
     adapter: Adapter,
+    login: ProviderGeneration,
     /// What it was started on, or set to since.
     on: SessionSettings,
     /// If it has said since the adapter started.
@@ -457,7 +458,7 @@ impl StartPhase {
 }
 
 impl Session {
-    fn new(adapter: Adapter, on: SessionSettings, told: Option<TurnHandles>) -> Self {
+    fn new(adapter: Adapter, login: ProviderGeneration, on: SessionSettings, told: Option<TurnHandles>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
         let (subagents, account, commands, meter) = match told {
             Some(TurnHandles { subagents, account, commands, meter }) => {
@@ -468,6 +469,7 @@ impl Session {
         let natives = subagents::Natives::new(subagents, stops);
         Self {
             adapter,
+            login,
             on,
             said: None,
             calls: 0,
@@ -861,8 +863,11 @@ impl ClaudeAgent {
     /// Only initialization and tool registration can be retried. No user message has reached the process yet.
     async fn start(&mut self, on: SessionSettings, purpose: Purpose<'_>) -> Result<(Session, Value), TurnFailed> {
         let provider = self.claude.launching.generation();
+        let login = self.claude.launching.login_generation();
         let mut command = (self.claude.command)().map_err(|error| TurnFailed(error.to_string()))?;
-        let arguments = self.claude.launching.now().arguments;
+        let setup = self.claude.launching.now();
+        setup.apply_home(&mut command);
+        let arguments = setup.arguments;
         let _settings = launch::configure(&mut command, self, &on, &arguments, &purpose).map_err(TurnFailed)?;
         let mut turn = match purpose {
             Purpose::Conversation(turn) => Some(turn),
@@ -899,7 +904,7 @@ impl ClaudeAgent {
                 None => Adapter::spawn(&mut command, "Claude Code", thread, &self.claude.groups, token).await,
             }
             .map_err(would_not_start)?;
-            let mut kept = Session::new(adapter, on.clone(), told);
+            let mut kept = Session::new(adapter, login.clone(), on.clone(), told);
             if let Some(turn) = turn.as_mut() {
                 turn.starting(Some(LAUNCHING));
             }
@@ -947,10 +952,16 @@ impl ClaudeAgent {
             && kept.caught_up().await
         {
             // Replacing the program would end what it runs in the background.
-            let reuse = kept.runs(&on, turn.has_selection());
+            let same_login = kept.login.current();
+            let reuse = same_login && kept.runs(&on, turn.has_selection());
             if !reuse && kept.background {
                 self.kept = Some(kept);
-                return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));
+                let why = if same_login {
+                    BACKGROUND_BLOCKS.to_owned()
+                } else {
+                    format!("This message was not sent to Claude. {}", crate::accounts::PREVIOUS_LOGIN_BUSY)
+                };
+                return Err(TurnFailed(why));
             }
             // Letting go of this Claude would end what it runs in the background.
             let stoppable = (!kept.background).then_some(&mut *turn);

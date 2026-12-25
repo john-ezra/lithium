@@ -54,7 +54,7 @@ pub struct General<'a, A> {
     pub in_force: Values,
 }
 
-fn choice<A: From<Choice>>(act: Choice, name: &str, said: impl Into<String>, chosen: bool) -> Line<A> {
+pub(super) fn choice<A: From<Choice>>(act: Choice, name: &str, said: impl Into<String>, chosen: bool) -> Line<A> {
     Line::Choice { mark: Mark::Act(act.into()), name: name.to_owned(), said: said.into(), chosen }
 }
 
@@ -222,8 +222,6 @@ impl Host {
 pub struct Providers<'a, T> {
     pub hosts: &'a [Host],
     pub sign_ins: &'a SignIns<T>,
-    /// The machine whose launch options the editor changes.
-    pub launch_on: Machine,
     /// The conversation's machine, whose writer the picker changes.
     pub on: Machine,
     /// The model that writes titles and commit messages on `on`, once its daemon has said.
@@ -285,7 +283,7 @@ impl<T> Providers<'_, T> {
         }
         if accounts.iter().any(Account::active) {
             let name = if self.sign_ins.showing(host.machine) { "Hide accounts" } else { "Show accounts" };
-            lines.push(choice(Choice::ShowAccounts(host.machine), name, "", false));
+            lines.push(choice(Choice::ShowAccounts(host.machine, super::Reveal::All), name, "", false));
         }
         let refresh = Choice::RefreshProviders(host.machine);
         let result = self.refreshed.get(&host.machine);
@@ -308,9 +306,7 @@ impl<T> Providers<'_, T> {
             return lines;
         }
         let Some(accounts) = &host.accounts else { return lines };
-        if host.machine == self.launch_on {
-            lines.push(choice(Choice::Accounts, "Launch options", "Names and arguments", false));
-        }
+        lines.push(choice(Choice::Accounts(host.machine), "Launch options", "Accounts, presets and arguments", false));
         if host.machine == self.on {
             lines.push(choice(Choice::Writer, "Text generation model", writes(self, accounts, fit), false));
         }

@@ -2,7 +2,7 @@
 //! the same lock as a peer exchange before it can publish the user's choice.
 
 use super::{
-    Configuration, Machines, Packet, PublicKey, Record, Roster, SKILL, Settings,
+    Configuration, Machines, Partner, PublicKey, Record, Roster, SKILL, Settings,
     files::{self, Working},
     noise, source,
 };
@@ -60,7 +60,7 @@ impl Configuration {
                 (&key.unit, Some(key.revision))
             }
         };
-        let round = self.round(settings, machines, roster, Packet::default(), Some(unit));
+        let round = self.round(settings, machines, roster, Partner::Inspect, Some(unit));
         let Dispute { mut record, working, key: me, editor } = round.selected.ok_or_else(changed)?;
         if !record.conflict(editor) {
             return Err(changed());
@@ -120,7 +120,7 @@ impl Configuration {
                     if approved != &resolution {
                         return Err(changed());
                     }
-                    let archive = self.file.with_file_name("library-peers").join(library);
+                    let archive = self.history(library);
                     record.publish(me, package.clone(), root, working.as_ref(), &archive)?;
                     return Ok(None);
                 }

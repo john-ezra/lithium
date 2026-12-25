@@ -254,7 +254,7 @@ impl Dialog for Issues {
         Some(PointerAction::Marked)
     }
 
-    fn paste(&mut self, _: &App, text: &str) -> DialogOutcome {
+    fn paste(&mut self, _: &App, text: &str, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         self.state.paste(text);
         DialogOutcome::Took
     }

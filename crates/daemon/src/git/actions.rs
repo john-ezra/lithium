@@ -520,10 +520,10 @@ impl Git {
         folder: &Path,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         input: Option<std::fs::File>,
-        given: &[(&str, &OsStr)],
+        configure: impl FnOnce(&mut tokio::process::Command),
         limit: Duration,
     ) -> Result<CapturedOutput, String> {
-        self.program_keeping(program, folder, args, input, given, limit, PROGRAM_PRINTED).await
+        self.program_keeping(program, folder, args, input, configure, limit, PROGRAM_PRINTED).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -533,7 +533,7 @@ impl Git {
         folder: &Path,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         input: Option<std::fs::File>,
-        given: &[(&str, &OsStr)],
+        configure: impl FnOnce(&mut tokio::process::Command),
         limit: Duration,
         kept: usize,
     ) -> Result<CapturedOutput, String> {
@@ -541,7 +541,8 @@ impl Git {
         let mut command =
             self.own_program(lithium_protocol::program_named(program, own.map(|(_, path)| path.as_os_str())));
         command.current_dir(folder).args(args);
-        command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT).envs(given.iter().copied());
+        command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT);
+        configure(&mut command);
         let input = input.map_or_else(Stdio::null, Stdio::from);
         command.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
         let started = self.groups.start_session(program, &mut command).map_err(|error| match error.kind() {

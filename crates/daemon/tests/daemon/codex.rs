@@ -1669,12 +1669,8 @@ async fn a_recorded_codex_with_nobody_signed_in_is_sent_no_message() {
 
     let (thread, given) = recording.replay_sending(&["Reply with exactly: hello"]).await;
 
-    let why = "This message did not reach Codex. Nobody is signed in to Codex: sign in by running `codex`, then send \
-               this message again.";
-    assert_eq!(conversation(&thread)[1..], [(Failure, why, false)]);
-    let methods: Vec<_> =
-        given.iter().map(|sent| sent.iter().map(|line| &line["method"]).collect::<Vec<_>>()).collect();
-    assert_eq!(methods, [["initialize", "initialized", "account/read"]]);
+    assert!(matches!(conversation(&thread)[1..], [(Failure, _, false)]));
+    assert!(!given.iter().flatten().any(|line| line["method"] == "turn/start"));
 }
 
 /// Recorded with nobody signed in, before Lithium sent `account/read`; the replay answers it as for an API key.

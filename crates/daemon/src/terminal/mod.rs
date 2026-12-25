@@ -5,6 +5,7 @@
 //! history's bounds and the screen's size bound what it is sent however much was written.
 
 mod kept;
+mod private;
 #[cfg_attr(windows, path = "conpty.rs")]
 mod pty;
 mod screen;
@@ -13,7 +14,8 @@ mod status;
 mod threads;
 
 pub(crate) use kept::{Histories, HistoryFile};
-pub(crate) use shell::{Shell, login_shell, runs};
+pub(crate) use private::{PrivateInput, PrivateTerminal};
+pub(crate) use shell::{Shell, environment, login_shell, runs};
 pub(crate) use threads::{TerminalOpening, ThreadTerminals};
 
 use crate::child::group::Groups;
@@ -107,7 +109,8 @@ impl Terminals {
         let id = TerminalId(self.next.fetch_add(1, Ordering::Relaxed));
         let pty = pty::open(size)?;
         let wake = Arc::new(WakePipe::new()?);
-        let (master, shell) = pty::start(pty, &self.groups, thread, self.shell.command(folder))?;
+        let (master, shell) =
+            pty::start(pty, &self.groups, Some(thread), "a terminal's shell", self.shell.command(folder))?;
         let (ends, asked) = oneshot::channel::<()>();
         let live = Live {
             screen: Screen::new(size),
@@ -566,7 +569,7 @@ fn read(
         let mut state = shared.lock();
         let (Stage::Running(live) | Stage::Closing(live)) = &mut state.stage else { unreachable!() };
         let mut handed = live.screen.feed(&buffer[..filled]);
-        pty::answer(master, &mut handed, &live.screen, &mut live.typed);
+        pty::answer(master, &mut handed, live.screen.cursor(), &mut live.typed);
         live.reports.observe(&mut handed, &mut live.typed);
         // As followers are, so that what is appended follows on from the screen the file was last written afresh from.
         keeping.took(&handed);

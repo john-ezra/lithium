@@ -410,7 +410,7 @@ fn review<A: From<Action>, T>(
         } else if peers.worker || selection.receive_only {
             "Peer updates are receive-only. This import stays in the selected library."
         } else {
-            "Peer updates can share this skill with machines that include it."
+            "The hub keeps a copy and shares this skill with machines that include it."
         };
         say(lines, sharing);
     }

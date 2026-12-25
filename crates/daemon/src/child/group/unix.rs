@@ -48,7 +48,7 @@ impl Groups {
     /// `command`'s standard input must be a terminal, which becomes the controlling terminal of its session.
     pub(crate) fn start_terminal(
         &self,
-        thread: ThreadId,
+        thread: Option<ThreadId>,
         named: &'static str,
         command: &mut Command,
     ) -> io::Result<RunningGroup> {
@@ -69,7 +69,7 @@ impl Groups {
                 Ok(())
             });
         }
-        self.spawned(&mut state, command, Some(thread), named, Ends::Session)
+        self.spawned(&mut state, command, thread, named, Ends::Session)
     }
 
     /// Says whether the group could be asked, as a group on Unix always can.

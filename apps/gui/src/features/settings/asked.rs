@@ -55,9 +55,10 @@ impl Asked {
             }
             Choice::Mode(mode) => client.set_default_mode(Machine::HERE, mode),
             Choice::AgentsStartFast(allowed) => client.let_agents_start_fast(Machine::HERE, allowed),
-            Choice::ShowAccounts(machine) => {
+            Choice::ShowAccounts(machine, reveal) => {
                 let Some(offer) = snapshot.offer(machine) else { return Some("Cannot reach this machine.".into()) };
-                self.sign_ins.toggle(machine, &offer.accounts, |agent| Some(client.provider_sign_in(machine, agent)));
+                self.sign_ins
+                    .toggle(machine, reveal, &offer.accounts, |agent| Some(client.provider_sign_in(machine, agent)));
                 return None;
             }
             Choice::Provider(machine, index) if !self.waits_on(Act::Chose(choice)) => {

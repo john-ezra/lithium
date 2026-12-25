@@ -268,6 +268,30 @@ pub struct ProviderSignIn {
     pub agent: String,
 }
 
+/// The provider's sign-in and any approaching expiration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLoginStatus {
+    pub agent: String,
+}
+
+/// Opens the provider's private login terminal. Leaving the stream cancels it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLogin {
+    pub agent: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLoginInput {
+    pub session: SendId,
+    pub bytes: Bytes,
+}
+
+impl std::fmt::Debug for ProviderLoginInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderLoginInput").finish_non_exhaustive()
+    }
+}
+
 /// Providers can reuse their list until a launch change or an explicit refresh.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Models {

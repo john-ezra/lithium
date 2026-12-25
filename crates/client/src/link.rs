@@ -767,7 +767,26 @@ impl Link {
 
 /// An unknown request would close an older daemon's connection, including its running conversations.
 fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
+    let login = || hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_LOGIN);
+    let update = || Failure::refused("Update this machine's daemon to manage sign-ins.");
     match &line.message {
+        ClientMessage::ProviderLoginStatus(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
+        ClientMessage::ProviderLogin(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
+        ClientMessage::ProviderLoginInput(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
+        ClientMessage::ChangeAccount(ask)
+            if matches!(ask.change, lithium_protocol::AccountChange::SetPreference { .. })
+                && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_PREFERENCES) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to change provider preferences.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
+        ClientMessage::ChangeAccount(ask)
+            if matches!(ask.change, lithium_protocol::AccountChange::AddProfile { .. })
+                && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_PROFILES) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to add separate accounts.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
         ClientMessage::ProviderSignIn(ask) if !hello.capabilities.iter().any(|name| name == PROVIDER_SIGN_IN) => {
             let reason = Failure::refused("Update this machine's daemon to check accounts.");
             Some(ask.replier(line.id).reply(Err(reason)))

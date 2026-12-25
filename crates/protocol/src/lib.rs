@@ -35,6 +35,7 @@ mod input;
 mod linear;
 mod local;
 mod log;
+mod login;
 pub mod machines;
 pub mod matching;
 mod model_id;
@@ -52,7 +53,9 @@ mod terminal;
 pub mod tools;
 mod usage;
 
-pub use account::{Account, AccountChange, SignIn};
+pub use account::{
+    Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource, ProviderSetting, SignIn,
+};
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
 pub use attachment::{Attachment, ContentHash, Upload};
 pub use browse::{Folder, FolderListing};
@@ -70,6 +73,7 @@ pub use local::{
     refuse_unread_settings, started_as, temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
+pub use login::{LoginScreen, LoginStatus};
 use places::{HOME, private_home};
 pub use places::{
     canonical, check_program, home, make_private, os_string, private_file, private_folder, program_in, program_named,
@@ -115,7 +119,12 @@ pub fn package_info(name: &str) -> String {
 /// Raise on any change a peer of the previous version would misread.
 pub const PROTOCOL_VERSION: u32 = 123;
 
+pub const PROVIDER_PROFILES: &str = "provider_profiles";
+pub const PROVIDER_PREFERENCES: &str = "provider_preferences";
+
 pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
+
+pub const PROVIDER_LOGIN: &str = "provider_login";
 
 pub const ADD_CHECKOUT: &str = "add_checkout";
 pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
@@ -135,7 +144,10 @@ impl Hello {
         Self {
             protocol: PROTOCOL_VERSION,
             capabilities: vec![
+                PROVIDER_PROFILES.into(),
+                PROVIDER_PREFERENCES.into(),
                 PROVIDER_SIGN_IN.into(),
+                PROVIDER_LOGIN.into(),
                 ADD_CHECKOUT.into(),
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
@@ -280,6 +292,8 @@ requests! {
         Worktree => Option<RemovableWorktree>,
         Look => (),
         ProviderSignIn => SignIn,
+        ProviderLoginStatus => LoginStatus,
+        ProviderLoginInput => (),
         Models => ModelList,
         Commands => CommandList,
         Files => FileMatches,
@@ -310,6 +324,7 @@ requests! {
         Handoff => (ThreadUpdate, ()),
         Fork => (ThreadUpdate, ()),
         SideChat => (ThreadUpdate, ()),
+        ProviderLogin => (LoginScreen, LoginStatus),
         OpenTerminal => (TerminalEvent, ()),
         FollowTerminal => (TerminalEvent, ()),
         GitStatus => (GitStatus, ()),

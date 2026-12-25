@@ -1,5 +1,5 @@
 use super::{
-    Install, InstructionChange as Change, InstructionPlan, LinkId, Managed, OwnedLink, Profiles, replacement, source,
+    Install, InstructionChange as Change, InstructionPlan, LinkId, Links, OwnedLink, Profiles, replacement, source,
 };
 use lithium_protocol::configuration::Harness;
 use std::fs;
@@ -124,7 +124,7 @@ impl Profiles {
     }
 }
 
-impl Managed {
+impl Links {
     pub(super) fn install_instructions(
         &mut self,
         plan: &InstructionPlan,

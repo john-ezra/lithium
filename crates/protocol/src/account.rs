@@ -25,6 +25,11 @@ pub struct Account {
     pub provider: String,
     /// The machine's choice for the whole provider. A missing program never changes that choice.
     pub enabled: bool,
+    /// Uses its own local CLI folder. The path stays on the machine that runs it.
+    #[serde(default)]
+    pub isolated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferences: Vec<AccountPreference>,
     /// Names only, from the daemon's PATH. No sign-in is checked.
     pub missing_programs: Vec<String>,
     pub name: String,
@@ -57,12 +62,23 @@ pub enum AccountChange {
         provider: String,
         name: String,
     },
+    /// Create an account with a fresh CLI folder and a permanent id.
+    AddProfile {
+        provider: String,
+        name: String,
+    },
+    /// Edit shared defaults on the first account, or the named account's own override.
+    /// Clearing an override returns that key to inheritance.
+    SetPreference {
+        account: String,
+        before: AccountPreference,
+        edit: PreferenceEdit,
+    },
     Rename {
         account: String,
         name: String,
     },
-    /// Only for an account that is not its provider's first. Its threads stay on disk, and run again once an account of
-    /// the same id is added.
+    /// Only for an account that is not its provider's first. Its threads and CLI folder stay on disk.
     Remove {
         account: String,
     },
@@ -70,4 +86,87 @@ pub enum AccountChange {
         account: String,
         arguments: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderSetting {
+    Model,
+    Effort,
+    Theme,
+    Attribution,
+}
+
+impl ProviderSetting {
+    pub const ALL: [Self; 4] = [Self::Model, Self::Effort, Self::Theme, Self::Attribution];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Model => "Model",
+            Self::Effort => "Effort",
+            Self::Theme => "Theme",
+            Self::Attribution => "Attribution",
+        }
+    }
+
+    pub fn efforts(provider: &str) -> &'static [&'static str] {
+        if provider == "claude" {
+            &["low", "medium", "high", "xhigh", "max"]
+        } else {
+            &["none", "minimal", "low", "medium", "high", "xhigh"]
+        }
+    }
+
+    /// Only portable identifiers, never arbitrary attribution text, paths or environment substitutions.
+    pub fn accepts(self, provider: &str, value: &str) -> bool {
+        if value.is_empty() || value.len() > 100 {
+            return false;
+        }
+        match self {
+            Self::Model | Self::Theme => {
+                value.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-[]".contains(&b))
+            }
+            Self::Effort => Self::efforts(provider).contains(&value),
+            Self::Attribution => value == "off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferenceSource {
+    /// The default shared by accounts of this provider on this machine.
+    Shared,
+    /// Still using this machine's value. Editing publishes the first group default.
+    Unpublished,
+    /// The default published by the group's hub.
+    Group,
+    Inherited,
+    Override,
+    /// An unsupported or private value, which stays out of the listing.
+    LocalOnly,
+    Unavailable,
+}
+
+impl PreferenceSource {
+    pub fn shared(self) -> bool {
+        matches!(self, Self::Shared | Self::Group | Self::Unpublished)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferenceEdit {
+    Inherit,
+    /// None selects the CLI's built-in behavior, even if a different default was shared.
+    Set(Option<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountPreference {
+    pub key: ProviderSetting,
+    pub value: Option<String>,
+    pub source: PreferenceSource,
+    pub default: Option<String>,
 }

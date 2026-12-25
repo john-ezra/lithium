@@ -35,7 +35,13 @@ A built-in `test` agent is always available for local checks and needs no accoun
 
 ### Choosing providers
 
-All providers start disabled on a new machine. Enable them during first launch or in **Settings > Providers** on the machine that runs them. Sign in and change subscriptions through each provider's own CLI, then choose **Refresh providers** under that machine in **Settings > Providers** to recheck `PATH`, models, and usage limits.
+All providers start disabled on a new machine. Enable them during first launch or in **Settings > Providers** on the machine that runs them. Manage subscriptions through the provider. Sign in from **Settings > Accounts** for Claude or Codex, or use the provider's CLI. Choose **Refresh providers** under that machine in **Settings > Providers** to recheck `PATH`, models, and usage limits.
+
+**Settings > Accounts** groups Claude and Codex logins by provider and name. Each machine signs in independently. Matching names are labels you chose. **Show addresses** checks which identities are in use on one machine. Lithium shows a warning in Accounts during the last week before a sign-in deadline reported by Claude Code. Access can end sooner.
+
+Select the machine under a login to connect or reconnect. **Add and connect** creates a new folder on a machine where the named login is missing. This runs `claude auth login` or `codex login --device-auth` there. Enable device code login in your ChatGPT settings if Codex requires it. Open the provider's link on the device in front of you with `Ctrl+O` or click **Open sign-in link**. Follow the provider's prompts in the browser and the private terminal. Only the requesting app receives that terminal. Its contents stay out of chat, saved terminal history and logs. Closing it or losing the connection cancels an unfinished attempt.
+
+From a conversation, use `Leader a s` to sign in on its machine with its account. Escape returns to the conversation. Your draft stays put and nothing is sent again automatically. After sign-in your next message resumes the conversation in a fresh provider process. If a background command is still running under the old login, let it finish before trying again.
 
 **Show accounts** checks each enabled, installed provider on the selected machine. It shows the email address or, when the provider omits it, the sign-in method or status. **Account unavailable** means the check failed. While accounts are visible, **Refresh providers** checks them again. **Hide accounts** or leaving the page clears the results.
 
@@ -44,7 +50,14 @@ All providers start disabled on a new machine. Enable them during first launch o
 - **Text generation model.** In **Settings > Providers**, the default is **Same as conversation**. A lightweight model from the conversation’s current provider writes titles, branch names, commit messages and pull request text. If it cannot write a title, a new thread keeps the first line of your message. Lithium never retries with another provider.
   - Choose a provider and model to use them for every conversation on that machine. Select **Same as conversation** to clear the override.
   - If you’re upgrading, Lithium keeps saved choices. Earlier versions sometimes left Codex unsaved because it was the default. If you want Codex to write for every conversation, select it here.
-- **Launch options.** Under **Settings > Providers**, define named CLI argument presets for Claude or Codex. **Show accounts** checks each preset separately. Linked machines can see the arguments, so keep credentials out of them.
+- **Separate logins.** Choose a machine in **Settings > Providers**, enable Claude or Codex, then open **Launch options** and choose **Add Claude account** or **Add Codex account**. Select the account by name when starting a conversation. Each uses its own private CLI folder on that machine. Renaming the account keeps its folder and conversations. Removing it leaves the folder and sign-in on disk, and adding the same name again creates a fresh account.
+  - For example, adding Work on a machine with no folder of that name creates `~/.claude-work` or `~/.codex-work`. Run the CLI directly with `CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude` or `CODEX_HOME="$HOME/.codex-work" codex`. If a folder already exists, Lithium picks a fresh name. The machine keeps the path in its `userdata/accounts.json`. Your provider handles credentials in its own store. Other machines need their own sign-in.
+  - When delegating to a different machine, select its agent ID. The available agents list includes the provider and your account label for separate logins. Matching labels do not establish that the provider identity is the same.
+  - When you manage skills and instructions for that provider, the same selection applies to the added accounts. Existing files in their folders stay in place. Changes to shared skills reach the CLI even outside Lithium.
+- **Shared defaults.** Once you have a separate account, open **Launch options** on that machine. Expand **Shared defaults** under the provider’s first account to change the model, effort, theme or attribution. Other accounts automatically follow those settings. Lithium uses the first account’s native values until you publish a group default by editing it here. On a standalone machine, edits change the machine default.
+  - Open **Preferences** on an added account to override one setting. Press `r` on an override to follow the default again. For attribution, Enter switches between off and the provider’s built-in behavior. Custom attribution stays local.
+  - Lithium updates just these fields in Claude’s `settings.json` or Codex’s `config.toml`. Changes also apply when you launch the CLI directly. A different existing choice, or a change you make in the CLI to an inherited field, becomes a local override. The original account can also have an override after a group default is published. Lithium records the last inherited values and override markers in `userdata/provider-preferences.json` on that machine. Linked or unreadable files are left alone.
+- **Launch presets.** In **Launch options**, select a provider and press `a` for a named set of CLI arguments that shares the default login. **Show accounts** checks each preset separately. Linked machines can see the arguments, so keep credentials out of them.
 - **Fast mode for subagents.** Under **Settings > Threads**, this starts off by default. Delegated threads run at standard speed unless you enable it on that machine.
 
 ### The desktop download
@@ -176,7 +189,7 @@ Known gaps:
 - Updates can report a failed restart or remove the previous version early. Check the running version after updating.
 - Turning login startup on in Settings requires registering the task first with `lithium service install`.
 - ConPTY terminals block on writes and poll output. Windows paths and drive letters such as `C:` do not cross to Linux interfaces.
-- Local [agent configuration](#agent-configuration) libraries, private project file sync, and project secrets are unsupported. A Windows hub can still manage sharing and relay library updates between Linux and macOS peers.
+- Local [agent configuration](#agent-configuration) libraries, private project file sync, and project secrets are unsupported. A Windows hub can still keep the group’s shared library and distribute updates to Linux and macOS members.
 - `lithium uninstall` does not work on Windows. Run `lithium service uninstall`, or `schtasks /Delete /TN lithiumd` if installed from an administrator shell, then delete `~\.lithium\versions`.
 - Signed-in providers and pairing on Windows are untried. The service ignores PowerShell profile `PATH` additions.
 
@@ -348,6 +361,12 @@ lithium preferences reset <key>
 
 Management starts off. Turn it on in **Settings > Skills & Instructions** to link one shared library of global instructions and personal skills across harnesses and machines.
 
+The hub keeps a private copy of every shared skill, the shared global file and supporting documents. Its local selections control which files it uses. Members send and receive updates through the hub and keep working on local copies while it is offline. Moving the hub transfers the shared library.
+
+Use **Stop sharing** to end updates and keep existing files and links on each machine. Starting again creates a fresh shared library from the folder you approve, even on the same machine. To add or remove recipients while keeping the current library, change the selection of machines. If sharing restarts while a review is open, review the new library before saving. A deleted skill stays recoverable in its original folder for the rest of its 30 days. Choosing **Recover skill** shares it with the current recipients.
+
+When upgrading an existing group, update the hub first. Reconnect machines with shared files so the hub can collect their latest versions before you take them offline.
+
 Select a machine to inspect its setup or configure its library. When the hub forwards a conflict review between two other machines, the review lists the files that differ. Open the library on the machine you selected to compare the text of unpublished edits.
 
 A library folder defaults to `~/.lithium`, or you can point to an existing folder. It holds one global Markdown file (`GLOBAL-AGENTS.md`, `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md`), optional files in `docs/`, and one folder per skill under `skills/<name>/` containing `SKILL.md` and its supporting files. Lithium limits each shared document or skill package to 16 MiB and 4,096 entries.
@@ -467,6 +486,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Choose messages, steps, and images | `thread.calls` | `Leader m m` | None | Page, agent or side chat pane, list |
 | Choose links | `thread.links` | `Leader m l` | None | Page, agent or side chat pane, list |
 | Next or previous turn | `thread.nextTurn`, `thread.previousTurn` | `Leader m j`, `Leader m k` | None | Page, agent or side chat pane, list |
+| Sign in to this agent’s account | `agent.signIn` | `Leader a s` | None | Claude or Codex conversation or side chat |
 | Choose model | `modelPicker.toggle` | `Leader a m` | None | Page, side chat, and list |
 | Choose reasoning effort | `composer.effort` | `Leader a e` | None | Page, side chat, and list |
 | Choose permissions | `composer.mode` | `Leader a p` | None | Page, side chat, and list |
@@ -751,7 +771,7 @@ Open ordinary pull requests against `dev`. Keep `main` for promotions from `dev`
 
 Each release publishes a complete collection tagged `dev-YYYY-MM-DD.N` or `stable-YYYY-MM-DD.N` using the Pacific date and workflow run number. Unchanged archives carry forward byte for byte from the previous collection.
 
-- **Versioning.** Source builds report `0.0.0`. For a feature or breaking change, bump the affected package's minor line in `workspace.metadata.release-lines` in [Cargo.toml](../Cargo.toml); leave it unchanged for fixes. `bin/next-version` calculates each package's next Stable patch or Dev `-build.<number>` version.
+- **Versioning.** Source builds report `0.0.0`. For each package, compare its minor line in `workspace.metadata.release-lines` in [Cargo.toml](../Cargo.toml) with the latest Stable release. Keep the Stable line for fixes alone. Advance it once for the first feature or breaking change since Stable. Keep that line for all further Dev builds until the next Stable release. `bin/next-version` calculates each package's next Stable patch or Dev `-build.<number>` version.
 - **Dev schedule.** [Release](../.github/workflows/release.yml) runs from `main` at 6 AM and 6 PM Pacific on the latest passing `dev` push, or on demand from **Actions > Release > Run workflow**.
 - **Stable.** Merging `dev` into `main` triggers Release after Check passes whenever `AUTOMATIC_RELEASES` is `true`.
 
