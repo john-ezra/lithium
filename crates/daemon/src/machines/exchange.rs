@@ -73,8 +73,7 @@ pub(super) enum Request {
 impl Request {
     fn permitted(&self, roster: &Roster, own: PublicKey, caller: PublicKey) -> bool {
         if !roster.enabled(caller) {
-            // A removed machine may still need its own removal notice.
-            return matches!(self, Self::Roster(_)) && roster.of(&caller).is_some_and(|m| m.entry.removed);
+            return false;
         }
         if roster.full(caller) {
             return true;
@@ -501,7 +500,7 @@ impl Machines {
     pub(super) async fn exchange(self: Arc<Self>, key: PublicKey, addresses: Vec<SocketAddr>) {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
-                if !self.with_hub(key) && !self.roster().is_ok_and(|r| r.of(&key).is_some_and(|m| m.entry.removed)) {
+                if !self.with_hub(key) {
                     connection.close().await;
                     return;
                 }
@@ -578,7 +577,7 @@ impl Machines {
             .await
             .map_err(|_| ExchangeFailure::Unanswered)?
             .map_err(ExchangeFailure::Failed)?;
-        if !reviewed && !self.roster().is_ok_and(|r| r.of(key).is_some_and(|m| m.entry.removed)) {
+        if !reviewed {
             return Err(ExchangeFailure::NotTaken);
         }
         Ok(connection)
@@ -590,8 +589,7 @@ impl Machines {
         if let Answer::Roster(members) = connection.ask(&Request::Roster(Box::new(roster.told_to(key)))).await? {
             let remote = members.library;
             self.take(*key, *members).map_err(failed)?;
-            // Removed machines can still exchange removal notices. Only send credentials once
-            // both sides have exchanged membership, including any removal of this machine.
+            // Membership can change during the exchange. Check again before sharing credentials.
             if self.with_hub(*key)
                 && let Some(shared) = self.linear_for(key, None).map_err(failed)?
                 && let Answer::Linear(other) = connection.ask(&Request::Linear(shared)).await?
@@ -699,13 +697,13 @@ impl Machines {
     /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
     /// member or of a machine removed.
     pub(super) async fn grouped(&self, stream: TcpStream) -> io::Result<Option<GroupConnection>> {
-        let held = |roster: &Roster, caller: &PublicKey| {
-            roster.of(caller).is_some_and(|kept| kept.here.is_some() || kept.entry.removed)
-        };
+        let held = |roster: &Roster, caller: &PublicKey| roster.exchanges_with(*caller);
         let Some((mut stream, mut transport, caller)) = self.accept(GROUP, stream, held).await? else {
             return Ok(None);
         };
-        self.receive_permissions(caller, &mut stream, &mut transport).await?;
+        if !self.receive_permissions(caller, &mut stream, &mut transport).await? {
+            return Ok(None);
+        }
         Ok(Some(GroupConnection { stream, transport, caller }))
     }
 
@@ -784,7 +782,6 @@ impl Machines {
         }
     }
 
-    /// To a machine removed here, answers its own entry alone and takes nothing from it.
     fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
         let roster = self.take(caller, members)?;
         let mut answer = roster.told_to(&caller);

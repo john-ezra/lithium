@@ -23,9 +23,6 @@ pub(super) struct Entry {
     pub joining: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
-    /// Retained across pairings. A machine outside the group never receives its latest removal ID.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    removals: BTreeSet<[u8; 16]>,
     #[serde(default)]
     pub found: Addresses,
     #[serde(default)]
@@ -94,12 +91,6 @@ impl Entry {
     pub fn kind(&self) -> MachineKind {
         let listens_nowhere = self.listens.stamp > 0 && self.listens.at.is_empty();
         if self.kind.stamp == 0 && listens_nowhere { MachineKind::Controller } else { self.kind.is }
-    }
-
-    /// A former member can recognize a notice it has already superseded, but cannot pass
-    /// the notice off as proof that it has synchronized with the remaining group.
-    fn notice(&self) -> BTreeSet<[u8; 32]> {
-        self.removals.iter().map(|id| Sha256::digest(id).into()).collect()
     }
 }
 
@@ -188,8 +179,6 @@ pub(super) struct Shared {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub library: bool,
     members: Vec<Entry>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    notice: BTreeSet<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Favorites::is_empty")]
     pub favorites: Favorites,
 }
@@ -344,14 +333,8 @@ impl Roster {
         }
         let Some(authority) = &self.authority else { return Ok(()) };
         check_stamps(incoming.members.iter_mut(), &incoming.favorites)?;
-        if authority.hub == peer && incoming.members.iter().any(|entry| entry.key == own && entry.removed) {
-            // An old notice may arrive after this machine has joined again.
-            let superseded = !incoming.notice.is_empty()
-                && self.of(&own).is_some_and(|kept| incoming.notice.is_subset(&kept.entry.notice()));
-            if !superseded {
-                self.reset_members();
-            }
-            return Ok(());
+        if authority.hub == peer && incoming.authority.is_none() {
+            return self.apply_permissions(own, &incoming.permissions);
         }
         let Some(other) = &incoming.authority else { return Ok(()) };
         if other.group != authority.group {
@@ -371,8 +354,9 @@ impl Roster {
             if other.revision < authority.revision {
                 return Ok(());
             }
-            if let Some(record) = incoming.permissions.current.clone() {
-                self.apply_record(own, record)?;
+            self.apply_permissions(own, &incoming.permissions)?;
+            if !self.reviewed() {
+                return Ok(());
             }
             if incoming.permissions != self.permissions {
                 return Err("The membership changed. Synchronize with the hub and retry.".into());
@@ -492,7 +476,7 @@ impl Roster {
         }
     }
 
-    /// A machine held as removed is told only its own entry.
+    /// A former member only needs the signed evidence of removal.
     pub fn told_to(&self, key: &PublicKey) -> Shared {
         if self.is_member(key) {
             let mut shared = self.shared();
@@ -508,14 +492,7 @@ impl Roster {
             }
             return shared;
         }
-        let mut reply = Shared::default();
-        if let Some(kept) = self.of(key).filter(|kept| kept.entry.removed) {
-            let mut entry = kept.entry.clone();
-            reply.notice = entry.notice();
-            entry.removals.clear();
-            reply.members.push(entry);
-        }
-        reply
+        Shared { permissions: self.permissions_for(*key), ..Shared::default() }
     }
 
     /// The same members can have learned about one another by different routes.
@@ -579,17 +556,8 @@ impl Roster {
             Some(at) => at,
             None => {
                 let (found, listens, kind) = (Addresses::default(), Addresses::default(), Kind::default());
-                let entry = Entry {
-                    key,
-                    name: String::new(),
-                    joining: 0,
-                    removed: false,
-                    removals: BTreeSet::new(),
-                    found,
-                    listens,
-                    kind,
-                    device: None,
-                };
+                let entry =
+                    Entry { key, name: String::new(), joining: 0, removed: false, found, listens, kind, device: None };
                 self.members.push(StoredMember { entry, here: None });
                 self.members.len() - 1
             }
@@ -634,13 +602,6 @@ impl Roster {
             let previous = kept.entry.device.as_ref().map_or(0, |device| device.stamp);
             self.entry_mut(key).device = Some(TailnetId { stamp: stamp(previous), id: id.to_owned() });
         }
-    }
-
-    pub fn remove(&mut self, key: PublicKey) -> Result<(), String> {
-        let entry = self.entry_mut(key);
-        entry.removals.insert(super::noise::random_id().map_err(super::said)?);
-        self.withdraw(key);
-        Ok(())
     }
 
     pub(super) fn withdraw(&mut self, key: PublicKey) {

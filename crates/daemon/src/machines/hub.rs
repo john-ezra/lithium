@@ -191,7 +191,7 @@ impl Roster {
                 if !self.is_member(&key) {
                     return Err(NOT_A_MEMBER.into());
                 }
-                self.remove(key)?;
+                self.withdraw(key);
             }
         }
         Ok(())

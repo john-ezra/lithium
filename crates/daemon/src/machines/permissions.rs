@@ -8,9 +8,10 @@ use super::roster::{MemberName, Roster};
 use super::succession::Succession;
 use super::{Machines, NOT_A_MEMBER, lock};
 use lithium_protocol::machines::MachineKind;
-use lithium_protocol::{MemberId, encode};
+use lithium_protocol::{ContentHash, MemberId, encode};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use tokio::net::TcpStream;
@@ -32,17 +33,15 @@ struct Decision {
     hub: PublicKey,
     succession: Succession,
     revision: u64,
-    members: BTreeMap<PublicKey, Grant>,
+    // A backup can produce a different history with a larger revision number.
+    ancestors: Vec<ContentHash>,
+    grants: ContentHash,
+    removed: Vec<ContentHash>,
 }
 
 impl Decision {
     fn message(&self) -> Vec<u8> {
         [PURPOSE, &encode(self)].concat()
-    }
-
-    // A restored former hub may have advanced its own counter after handing over.
-    fn version(&self) -> (usize, u64) {
-        (self.succession.generation(), self.revision)
     }
 
     fn matches(&self, authority: &Authority) -> bool {
@@ -51,17 +50,26 @@ impl Decision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Signed {
+struct Signed {
     decision: Decision,
     signature: Vec<u8>,
+    // Former members receive the signed decision without the names, keys or roles.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    members: BTreeMap<PublicKey, Grant>,
 }
 
 impl Signed {
+    fn id(&self) -> ContentHash {
+        ContentHash(Sha256::digest(&self.signature).into())
+    }
+
     fn verify(&self, pinned: &Authority) -> Result<(), String> {
         let next = &self.decision;
         if !(next.matches(pinned) || next.group == pinned.group && next.succession.follows(pinned, next.hub))
-            || !next.members.get(&next.hub).is_some_and(|grant| grant.kind != MachineKind::Worker)
             || next.revision == 0
+            || (!self.members.is_empty()
+                && (!self.members.get(&next.hub).is_some_and(|grant| grant.kind != MachineKind::Worker)
+                    || next.grants != ContentHash(Sha256::digest(encode(&self.members)).into())))
         {
             return Err(INVALID.into());
         }
@@ -73,37 +81,99 @@ impl Signed {
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Permissions {
-    pub current: Option<Signed>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conflict: Option<Signed>,
+    // Only the latest decision on each independent history. One is enough in normal use.
+    records: Vec<Signed>,
 }
 
 impl Permissions {
     pub fn empty(&self) -> bool {
-        self.current.is_none()
+        self.records.is_empty()
+    }
+
+    fn current(&self) -> Option<&Signed> {
+        match self.records.as_slice() {
+            [record] => Some(record),
+            _ => None,
+        }
     }
 
     fn revision(&self) -> u64 {
-        self.current.as_ref().map_or(0, |record| record.decision.revision)
+        self.records.iter().map(|r| r.decision.revision).max().unwrap_or_default()
     }
 
     pub fn kind(&self, key: PublicKey) -> Option<MachineKind> {
-        self.current.as_ref()?.decision.members.get(&key).map(|grant| grant.kind)
+        self.current()?.members.get(&key).map(|grant| grant.kind)
+    }
+
+    // Only the explicit review can sign a decision descending from multiple branches.
+    // A verified transfer starts a new history so stale edits by a retired hub never win.
+    fn ancestors(&self, authority: &Authority) -> Vec<ContentHash> {
+        let mut history = Vec::new();
+        for held in &self.records {
+            if held.decision.matches(authority) {
+                history.extend_from_slice(&held.decision.ancestors);
+                history.push(held.id());
+            }
+        }
+        if self.records.len() > 1 {
+            history.sort_unstable_by_key(|id| id.0);
+            history.dedup();
+        }
+        history
+    }
+
+    fn merge(&mut self, authority: &Authority, offered: &Self) -> Result<bool, String> {
+        // A batch can contain disagreements from one signer, never a mix of hub terms.
+        let Some(first) = offered.records.first() else { return Ok(false) };
+        if offered.records.iter().any(|r| r.decision.succession != first.decision.succession) {
+            return Err(INVALID.into());
+        }
+        let mut changed = false;
+        for record in &offered.records {
+            let next = &record.decision;
+            let id = record.id();
+            if next.succession.generation() < authority.succession.generation()
+                || self.records.iter().any(|r| r.signature == record.signature || r.decision.ancestors.contains(&id))
+            {
+                continue;
+            }
+            record.verify(authority)?;
+            self.records.retain(|r| r.decision.succession == next.succession && !next.ancestors.contains(&r.id()));
+            self.records.push(record.clone());
+            changed = true;
+        }
+        if changed && self.records.len() > 1 {
+            self.records.sort_unstable_by(|a, b| a.signature.cmp(&b.signature));
+        }
+        Ok(changed)
     }
 }
 
 impl Roster {
     pub(super) fn full(&self, key: PublicKey) -> bool {
-        self.permissions.conflict.is_none()
-            && matches!(self.permissions.kind(key), Some(MachineKind::Controller | MachineKind::Both))
+        matches!(self.permissions.kind(key), Some(MachineKind::Controller | MachineKind::Both))
     }
 
     pub(super) fn worker(&self, key: PublicKey) -> bool {
-        self.permissions.conflict.is_none() && self.permissions.kind(key) == Some(MachineKind::Worker)
+        self.permissions.kind(key) == Some(MachineKind::Worker)
     }
 
     pub(super) fn reviewed(&self) -> bool {
-        !self.permissions.empty() && self.permissions.conflict.is_none()
+        self.permissions.current().is_some()
+    }
+
+    pub(super) fn exchanges_with(&self, key: PublicKey) -> bool {
+        self.enabled(key) || self.of(&key).is_some_and(|m| m.entry.removed)
+    }
+
+    pub(super) fn permissions_for(&self, key: PublicKey) -> Permissions {
+        let mut offer = self.permissions.clone();
+        for record in &mut offer.records {
+            if !self.enabled(key) || !record.members.contains_key(&key) {
+                record.members.clear();
+            }
+        }
+        offer
     }
 
     fn grants(&self) -> BTreeMap<PublicKey, Grant> {
@@ -112,31 +182,22 @@ impl Roster {
 
     pub(super) fn check_grants(&self) -> Result<(), String> {
         let authority = self.authority.as_ref().ok_or(INVALID)?;
-        let signed = self.permissions.current.as_ref().ok_or(UPGRADE)?;
+        let signed = self.permissions.current().ok_or(UPGRADE)?;
         signed.verify(authority)?;
-        if !signed.decision.matches(authority) || signed.decision.members != self.grants() {
+        if !signed.decision.matches(authority) || signed.members != self.grants() {
             return Err(INVALID.into());
         }
         Ok(())
     }
 
     // A relayed decision never supplies another member's addresses, preferences or project data.
-    pub(super) fn apply_record(&mut self, own: PublicKey, record: Signed) -> Result<(), String> {
-        let next = &record.decision;
-        let current = self.permissions.current.as_ref().map(|r| r.decision.version());
-        if Some(next.version()) < current || self.permissions.current.as_ref() == Some(&record) {
-            return Ok(());
-        }
+    pub(super) fn apply_permissions(&mut self, own: PublicKey, offered: &Permissions) -> Result<(), String> {
         let authority = self.authority.as_ref().ok_or(INVALID)?;
-        record.verify(authority)?;
-        if Some(next.version()) == current {
-            self.permissions.conflict = Some(record);
+        let mut permissions = self.permissions.clone();
+        if !permissions.merge(authority, offered)? {
             return Ok(());
         }
-        if !next.members.contains_key(&own) {
-            self.reset_members();
-            return Ok(());
-        }
+        let next = &permissions.records[0].decision;
         let authority = self.authority.as_mut().ok_or(INVALID)?;
         if !next.matches(authority) {
             authority.hub = next.hub;
@@ -144,19 +205,31 @@ impl Roster {
             // Settings revisions from the previous hub cannot order the successor's snapshots.
             authority.revision = 0;
         }
+        let Some(record) = permissions.current() else {
+            self.permissions = permissions;
+            return Ok(());
+        };
+        if next.removed.contains(&ContentHash(Sha256::digest(own.0).into())) {
+            self.reset_members();
+            return Ok(());
+        }
+        // Redacting an active member's grant must never count as proof of removal.
+        if !record.members.contains_key(&own) {
+            return Err(INVALID.into());
+        }
         for key in self.member_keys() {
-            if !next.members.contains_key(&key) {
+            if !record.members.contains_key(&key) {
                 self.withdraw(key);
             }
         }
-        for (&key, grant) in &next.members {
+        for (&key, grant) in &record.members {
             if key != own && !self.is_member(&key) {
                 self.join(key, MemberName::Found(grant.name.clone()), None)?;
             }
             self.entry_mut(key).name.clone_from(&grant.name);
             self.is_kind(key, grant.kind);
         }
-        self.permissions = Permissions { current: Some(record), conflict: None };
+        self.permissions = permissions;
         // A restored hub can recover its own newer decision from a peer. The backup
         // cannot tell us who saw that decision.
         self.awaiting =
@@ -176,12 +249,7 @@ impl Machines {
         if !members.get(&own).is_some_and(|grant| grant.kind != MachineKind::Worker) {
             return Err("Move the hub to a full machine before choosing Worker.".into());
         }
-        if roster.permissions.conflict.is_none()
-            && roster
-                .permissions
-                .current
-                .as_ref()
-                .is_some_and(|held| held.decision.matches(authority) && held.decision.members == members)
+        if roster.permissions.current().is_some_and(|held| held.decision.matches(authority) && held.members == members)
         {
             return Ok(());
         }
@@ -189,10 +257,21 @@ impl Machines {
             return Err(INVALID.into());
         }
         let revision = roster.permissions.revision().checked_add(1).ok_or("Group permissions revision exhausted.")?;
-        let decision =
-            Decision { group: authority.group, hub: own, succession: authority.succession.clone(), revision, members };
+        let decision = Decision {
+            group: authority.group,
+            hub: own,
+            succession: authority.succession.clone(),
+            revision,
+            ancestors: roster.permissions.ancestors(authority),
+            grants: ContentHash(Sha256::digest(encode(&members)).into()),
+            removed: roster
+                .entries()
+                .filter(|e| e.removed)
+                .map(|e| ContentHash(Sha256::digest(e.key.0).into()))
+                .collect(),
+        };
         let signature = self.signer(&decision.group)?.sign(&decision.message()).as_ref().to_vec();
-        roster.permissions = Permissions { current: Some(Signed { decision, signature }), conflict: None };
+        roster.permissions = Permissions { records: vec![Signed { decision, signature, members }] };
         roster.awaiting = roster.member_keys().into_iter().collect();
         Ok(())
     }
@@ -200,23 +279,17 @@ impl Machines {
     fn synchronize(&self, peer: PublicKey, offered: &Permissions) -> Result<Roster, String> {
         let own = self.key()?.public();
         let current = self.roster()?;
-        if !current.enabled(peer) {
+        if !current.exchanges_with(peer) {
             return Err(NOT_A_MEMBER.into());
         }
         if &current.permissions == offered {
             return Ok(current);
         }
         let saved = self.rewrite(|roster| {
-            if !roster.enabled(peer) {
+            if !roster.exchanges_with(peer) {
                 return Err(NOT_A_MEMBER.into());
             }
-            if let Some(record) = &offered.current {
-                roster.apply_record(own, record.clone())?;
-            }
-            if let Some(conflict) = &offered.conflict {
-                roster.apply_record(own, conflict.clone())?;
-            }
-            Ok(())
+            roster.apply_permissions(own, offered)
         })?;
         Ok(saved.roster)
     }
@@ -242,15 +315,14 @@ impl Machines {
         transport: &mut snow::TransportState,
     ) -> io::Result<bool> {
         let roster = self.roster().map_err(io::Error::other)?;
-        if !roster.enabled(peer) && !roster.of(&peer).is_some_and(|m| m.entry.removed) {
+        if !roster.exchanges_with(peer) {
             return Err(io::Error::other(NOT_A_MEMBER));
         }
-        let offered = if roster.enabled(peer) { roster.permissions.clone() } else { Permissions::default() };
+        let offered = roster.permissions_for(peer);
         send(stream, transport, &offered).await?;
         let reply = receive::<Permissions>(stream, transport).await?.ok_or_else(|| io::Error::other(UPGRADE))?;
         self.confirm_protocol(peer);
-        let saved =
-            if roster.enabled(peer) { self.synchronize(peer, &reply).map_err(io::Error::other)? } else { roster };
+        let saved = self.synchronize(peer, &reply).map_err(io::Error::other)?;
         let received = if saved.reviewed() && saved.permissions == reply { reply.revision() } else { 0 };
         send(stream, transport, &received).await?;
         if received != 0 {
@@ -267,9 +339,8 @@ impl Machines {
     ) -> io::Result<bool> {
         let offered = receive::<Permissions>(stream, transport).await?.ok_or_else(|| io::Error::other(UPGRADE))?;
         self.confirm_protocol(peer);
-        let here = self.roster().map_err(io::Error::other)?;
-        let saved = if here.enabled(peer) { self.synchronize(peer, &offered).map_err(io::Error::other)? } else { here };
-        let permissions = if saved.enabled(peer) { saved.permissions.clone() } else { Permissions::default() };
+        let saved = self.synchronize(peer, &offered).map_err(io::Error::other)?;
+        let permissions = saved.permissions_for(peer);
         send(stream, transport, &permissions).await?;
         let revision = receive::<u64>(stream, transport).await?.ok_or_else(|| io::Error::other(UPGRADE))?;
         if revision != 0 && revision == permissions.revision() {
@@ -305,7 +376,7 @@ impl Machines {
         if !r.reviewed() {
             status.review = r.group_id();
         }
-        status.conflict = r.permissions.conflict.is_some();
+        status.conflict = r.permissions.records.len() > 1;
         status.replace_linear_key = r.replace_key.is_some_and(|stamp| self.linear.key_generation() == Some(stamp));
         let known = lock(&self.compatibility);
         for (e, l) in r.members() {

@@ -297,12 +297,12 @@ impl Machines {
     }
 
     /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
-    /// member.
+    /// member or of a machine removed, which is told of its removal and given no link.
     pub(super) async fn linked(self: &Arc<Self>, stream: TcpStream) -> io::Result<Option<(Channel, PublicKey)>> {
         // The caller asks for the roster as soon as we answer. Watch for changes from before that request.
         let revision = self.exchanges.present();
         let Some((mut stream, mut transport, caller)) =
-            self.accept(LINK, stream, |roster, key| roster.enabled(*key)).await?
+            self.accept(LINK, stream, |roster, key| roster.exchanges_with(*key)).await?
         else {
             return Ok(None);
         };

@@ -365,7 +365,9 @@ async fn a_machine_paired_again_ignores_its_previous_removal_notice() {
     let hub_key = hub.machines.key().unwrap().public();
     assert_eq!(hub.ask(MachinesRequest::Forget { name: "Framework".into() }).await, MachinesAnswer::Done);
     let notice = hub.machines.roster().unwrap().told_to(&member_key);
+    assert_eq!(notice.permissions.kind(hub_key), None);
     laptop.machines.take(hub_key, notice.clone()).unwrap();
+    assert!(laptop.list().await.is_empty());
 
     let code = hub.allow("Framework").await;
     assert_eq!(laptop.pair("Mac mini", address, &code).await, MachinesAnswer::Done);
@@ -622,12 +624,33 @@ async fn a_verified_hub_move_supersedes_a_later_edit_on_a_restored_former_hub() 
         restored.is_kind(next, kind);
         hub.machines.publish_permissions(&mut restored, chief).unwrap();
     }
-    let old = restored.permissions.current.clone().unwrap();
-    restored.apply_record(chief, moved.permissions.current.unwrap()).unwrap();
+    let old = restored.permissions.clone();
+    restored.apply_permissions(chief, &moved.permissions).unwrap();
     assert_eq!(restored.hub(), Some(next));
     assert!(restored.worker(chief));
-    restored.apply_record(chief, old).unwrap();
+    restored.apply_permissions(chief, &old).unwrap();
     assert!(restored.worker(chief));
+}
+
+#[tokio::test]
+async fn a_machine_that_missed_a_hub_move_accepts_its_signed_removal_from_the_successor() {
+    let (hub, returning, address) = paired().await;
+    let successor = Daemon::serving();
+    let next = successor.machines.key().unwrap().public();
+    let chief = hub.machines.key().unwrap().public();
+    assert_eq!(successor.pair("Hub", address, &hub.allow("Server").await).await, MachinesAnswer::Done);
+    successor.machines.clone().exchange(chief, vec![address]).await;
+    returning.machines.clone().exchange(chief, vec![address]).await;
+    let (_, addresses) = hub.machines.settings_target("Server").unwrap();
+    let moved = hub
+        .ask(MachinesRequest::Hub { action: lithium_protocol::machines::HubAction::Move { name: "Server".into() } })
+        .await;
+    assert!(matches!(moved, MachinesAnswer::Hub { .. }), "{moved:?}");
+    drop(hub);
+    assert_eq!(successor.ask(MachinesRequest::Forget { name: "Framework".into() }).await, MachinesAnswer::Done);
+    assert_eq!(returning.machines.roster().unwrap().hub(), Some(chief));
+    returning.machines.clone().exchange(next, addresses).await;
+    assert!(returning.machines.roster().unwrap().hub().is_none());
 }
 
 #[tokio::test]
@@ -639,15 +662,24 @@ async fn only_an_authentic_disagreement_suspends_work_until_the_hub_resolves_it(
     alternate.is_kind(own, MachineKind::Worker);
     hub.machines.publish_permissions(&mut alternate, chief).unwrap();
     let mut data = serde_json::to_value(&alternate.permissions).unwrap();
-    data["current"]["decision"]["revision"] = 999.into();
+    data["records"][0]["decision"]["revision"] = 999.into();
     let fabricated: permissions::Permissions = serde_json::from_value(data).unwrap();
-    assert!(member.machines.change(|r| r.apply_record(own, fabricated.current.unwrap())).is_err());
+    assert!(member.machines.change(|r| r.apply_permissions(own, &fabricated)).is_err());
     assert!(member.machines.roster().unwrap().full(own));
 
-    let change = MachinesRequest::SetKind { machine: Some("Framework".into()), kind: MachineKind::Controller };
-    assert!(matches!(hub.ask(change).await, MachinesAnswer::Kind { .. }));
+    // The restored hub made two edits from its backup. The other history contains a demotion.
+    for kind in [MachineKind::Controller, MachineKind::Both] {
+        let change = MachinesRequest::SetKind { machine: Some("Framework".into()), kind };
+        assert!(matches!(hub.ask(change).await, MachinesAnswer::Kind { .. }));
+    }
+    let mut later = hub.machines.roster().unwrap();
+    later.is_kind(own, MachineKind::Controller);
+    hub.machines.publish_permissions(&mut later, chief).unwrap();
+    member.machines.change(|r| r.apply_permissions(own, &alternate.permissions)).unwrap();
     member.machines.clone().exchange(chief, vec![address]).await;
-    member.machines.change(|r| r.apply_record(own, alternate.permissions.current.unwrap())).unwrap();
+    assert!(hub.machines.list().unwrap().trust.conflict);
+    // An offline peer brings back a still higher revision, written before the disagreement.
+    member.machines.change(|r| r.apply_permissions(own, &later.permissions)).unwrap();
     let restarted = Arc::new(Machines::new(&member.store, ListSender::new(8), crate::linear::ENDPOINT));
     let conflicted = restarted.roster().unwrap();
     assert!(!conflicted.full(own) && !conflicted.reviewed());
@@ -659,6 +691,12 @@ async fn only_an_authentic_disagreement_suspends_work_until_the_hub_resolves_it(
     assert!(!pending.reviewed() && !pending.full(own));
     let roles = [(chief.member_id(), MachineKind::Both), (own.member_id(), MachineKind::Worker)];
     recovered.review_group(pending.group_id().unwrap(), roles.into()).unwrap();
+    // A machine that missed the review can check a later decision on its own.
+    let mut reviewed = recovered.roster().unwrap();
+    reviewed.is_kind(chief, MachineKind::Controller);
+    recovered.publish_permissions(&mut reviewed, chief).unwrap();
+    later.apply_permissions(chief, &reviewed.permissions).unwrap();
+    assert!(later.worker(own));
     restarted.clone().exchange(chief, vec![address]).await;
     assert!(restarted.roster().unwrap().worker(own));
 }
