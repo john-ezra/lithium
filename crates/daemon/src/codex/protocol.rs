@@ -824,8 +824,8 @@ pub struct QuestionsParams {
 }
 
 /// Definition `ToolRequestUserInputQuestion`. Codex's own interface offers an answer in the user's words where
-/// `isOther` says so, and hides what is typed where `isSecret` does; Lithium, as T3 Code, takes words for every question
-/// and shows them as typed.
+/// `isOther` says so, and hides what is typed where `isSecret` does; Lithium takes words for every question and shows
+/// them as typed.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct AskedQuestion {

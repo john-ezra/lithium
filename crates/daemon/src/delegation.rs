@@ -238,10 +238,10 @@ impl Progress {
     }
 }
 
-/// Tells the parent's agent of each question a task's child asks with its provider's question tool, once, as T3
-/// Code does, so that a child that asks is not left waiting for the user to notice, and takes back what it told once
-/// the question closes. What was told is remembered here, as [`Progress`] remembers its line, and for the same
-/// reason. A permission request stays the user's to answer.
+/// Tells the parent's agent of each question a task's child asks with its provider's question tool, once, so that
+/// a child that asks is not left waiting for the user to notice, and takes back what it told once the question closes.
+/// What was told is remembered here, as [`Progress`] remembers its line, and for the same reason. A permission request
+/// stays the user's to answer.
 #[derive(Default)]
 struct Questions {
     /// The newest question the parent was given. An item is numbered after every item that started before it, so

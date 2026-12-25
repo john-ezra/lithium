@@ -104,11 +104,8 @@ impl Git {
         remote: Option<&str>,
         default: Option<&str>,
     ) -> Option<String> {
-        let mut recorded = Vec::new();
-        for key in ["t3-merge-base", "gh-merge-base"] {
-            recorded.extend(self.setting(folder, &format!("branch.{branch}.{key}")).await);
-        }
-        let candidates = recorded.iter().map(String::as_str).chain(default).chain(DEFAULT_BRANCHES);
+        let recorded = self.setting(folder, &format!("branch.{branch}.gh-merge-base")).await;
+        let candidates = recorded.as_deref().into_iter().chain(default).chain(DEFAULT_BRANCHES);
         for candidate in candidates.filter(|candidate| *candidate != branch) {
             let tracking = remote.map(|remote| format!("refs/remotes/{remote}/{candidate}"));
             for reference in tracking.into_iter().chain([format!("refs/heads/{candidate}")]) {
