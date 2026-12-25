@@ -861,7 +861,7 @@ impl AntigravityAgent {
                             }
                         }
                         // One this `agy` would not take into the turn waits for a turn of its own. So does every
-                        // notice: the prompt that would carry it ends the one that runs, and its tools with it.
+                        // notice: the prompt that would carry it ends the one that runs, which is the user's to do.
                         FromUser::Steer(_) | FromUser::Notice(_) => {}
                     }
                     continue;
