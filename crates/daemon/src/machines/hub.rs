@@ -21,6 +21,9 @@ pub(super) struct Authority {
     pub group: [u8; 16],
     pub hub: PublicKey,
     pub revision: u64,
+    // The revision that chose this source. Existing groups keep their original history at zero.
+    #[serde(default)]
+    pub publication: u64,
     pub succession: super::succession::Succession,
     pub preferences: Preferences,
     pub projects: Definitions,
@@ -59,7 +62,7 @@ pub(super) enum Operation {
     Prepare { roster: Box<Shared> },
     // Earlier hubs would accept the move but discard the unknown distribution field.
     PrepareWithSkills { roster: Box<Shared> },
-    StoreLibrary { group: [u8; 16], packet: Box<super::library::Packet> },
+    StoreLibrary { packet: Box<super::library::Packet> },
     Transfer { roster: Box<Shared> },
 }
 
@@ -205,6 +208,7 @@ impl Machines {
             succession: self.succession(&group)?,
             hub: own,
             revision: 1,
+            publication: 1,
             preferences: self.initial_preferences()?,
             projects: Definitions::default(),
             distribution: SkillDistribution::default(),
@@ -247,6 +251,7 @@ impl Machines {
                     authority.succession = self.succession(&authority.group)?;
                     authority.hub = own;
                     authority.revision = 1;
+                    authority.publication = 1;
                     // Joining the replacement group cannot grant access to the previous group's library.
                     authority.distribution = SkillDistribution::default();
                     roster.leave_for_replacement();
@@ -373,8 +378,8 @@ impl Machines {
                 received.require_transfer_members()?;
                 Ok(Outcome::Prepared(self.verifier(&received.group_id().ok_or("Missing group information.")?)?))
             }
-            Operation::StoreLibrary { group, packet } => {
-                self.store_library(caller, group, *packet)?;
+            Operation::StoreLibrary { packet } => {
+                self.store_library(caller, *packet)?;
                 Ok(Outcome::Ready)
             }
             Operation::Transfer { roster: shared } => {

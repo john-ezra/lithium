@@ -113,8 +113,30 @@ pub(super) enum Partner<'a> {
     Local(&'a mut Archive),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Offer {
+    Edits,
+    Accepted,
+    InventoryOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Publication {
+    group: [u8; 16],
+    pub number: u64,
+}
+
+impl Publication {
+    pub(super) fn directory(self) -> String {
+        let group = format!("{:032x}", u128::from_le_bytes(self.group));
+        if self.number == 0 { group } else { format!("{group}-{}", self.number) }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Packet {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<Publication>,
     pub profile: Option<Profile>,
     pub inventory: Option<BTreeMap<String, Vec<Revision>>>,
     pub changes: Vec<Change>,
@@ -143,6 +165,11 @@ impl Packet {
 }
 
 impl Roster {
+    pub(super) fn publication(&self) -> Option<Publication> {
+        let authority = self.authority.as_ref()?;
+        Some(Publication { group: authority.group, number: authority.publication })
+    }
+
     pub(super) fn distribution(&self) -> Option<&SkillDistribution> {
         self.authority.as_ref().map(|a| &a.distribution).filter(|d| d.source.is_some())
     }
@@ -243,11 +270,16 @@ impl Machines {
         if !self.hub_contact(&roster, peer) {
             return Err(io::Error::other("Only the hub exchanges shared library files."));
         }
+        let publication = roster.publication().ok_or_else(|| io::Error::other("Missing group information."))?;
+        // A source may have changed while a previous batch was in flight, even on the same machine.
+        if remote.as_ref().is_some_and(|p| p.publication.map_or(publication.number != 0, |old| old != publication)) {
+            return Err(io::Error::other("The shared library changed. Refresh the group and try again."));
+        }
         let hub = roster.hub() != Some(peer);
         let reports = self.configuration.peer_status();
         if hub && roster.distribution().is_some_and(|d| !d.enabled.contains(&peer.member_id())) {
             reports.disabled(peer);
-            return Ok(Default::default());
+            return Ok((Packet { publication: Some(publication), ..Packet::default() }, false));
         }
         let mut remote = remote;
         let initial = remote.as_ref().is_some_and(|p| p.inventory.is_none());
@@ -270,6 +302,11 @@ impl Machines {
             }
             let mut group = Archive::open(self, &roster)?;
             if remote.ready() {
+                if !remote.changes.is_empty()
+                    && roster.distribution().is_some_and(|d| d.source.as_ref() != Some(&peer.member_id()))
+                {
+                    return Err(io::Error::other("Only the selected source can publish library changes."));
+                }
                 group.receive(&mut remote)?;
             }
             let (local, changed) =
@@ -278,6 +315,7 @@ impl Machines {
         } else {
             self.configuration.library_round(self, &roster, report, Partner::Remote(&mut remote))?
         };
+        packet.publication = Some(publication);
         if let Some(listing) = listing {
             changed |= reports.record(&roster, peer, listing, hub, initial, &mut packet);
         }

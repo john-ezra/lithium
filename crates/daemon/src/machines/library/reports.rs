@@ -18,6 +18,10 @@ pub(in crate::machines) struct Listing {
 }
 
 impl Reports {
+    pub(in crate::machines) fn clear(&self) {
+        lock(&self.0).clear();
+    }
+
     pub(in crate::machines) fn offline(&self, peer: PublicKey) {
         lock(&self.0).entry(peer).or_default().offline = true;
     }

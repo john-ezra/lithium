@@ -237,7 +237,9 @@ impl Configuration {
             }
             Configure::Peers { folder, instructions, plan } => {
                 settings.peers = plan
-                    .map(|plan| settings.approve_peers(&folder, &instructions, plan, self.home.path()))
+                    .map(|plan| {
+                        settings.approve_peers(&folder, &instructions, plan, self.home.path(), roster.publication())
+                    })
                     .transpose()?;
             }
             Configure::NativeSkills(request) => {
@@ -304,7 +306,7 @@ impl Configuration {
         }
         let changed = before.source != settings.source || before.instructions != settings.instructions;
         if selecting && let Some(plan) = participation {
-            settings.follow(self.home.path(), plan)?;
+            settings.follow(self.home.path(), plan, roster)?;
             refresh = true;
         } else if changed {
             settings.peers = None;

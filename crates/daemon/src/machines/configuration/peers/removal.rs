@@ -60,7 +60,7 @@ impl Configuration {
         let item = round.items.iter().find(|i| i.key == key).ok_or_else(changed)?;
         let Dispute { mut record, working, key: me, editor } = round.selected.ok_or_else(changed)?;
         let (root, library) = settings.approved_library()?;
-        let archive = self.file.with_file_name("library-peers").join(library);
+        let archive = self.history(library, roster);
         match (action, item.state) {
             (Removal::Restore(None), LibraryItemState::Missing) => {
                 record.restore(root, &archive)?;

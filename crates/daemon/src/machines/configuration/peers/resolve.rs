@@ -120,7 +120,7 @@ impl Configuration {
                     if approved != &resolution {
                         return Err(changed());
                     }
-                    let archive = self.file.with_file_name("library-peers").join(library);
+                    let archive = self.history(library, roster);
                     record.publish(me, package.clone(), root, working.as_ref(), &archive)?;
                     return Ok(None);
                 }
