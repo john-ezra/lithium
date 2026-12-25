@@ -2501,14 +2501,14 @@ async fn an_agent_lists_reads_files_and_comments_on_its_projects_linear_issues_w
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_project_numbers_overlap() {
-    let (home, worker) = (SocketPath::new(), SocketPath::new());
+async fn a_full_members_agent_uses_the_team_of_the_matching_repository_even_when_project_numbers_overlap() {
+    let (home, member) = (SocketPath::new(), SocketPath::new());
     let (url, _) = linear_stand_in().await;
     let loopback = "127.0.0.1:0".parse().unwrap();
     let (owner, _owner) = agents(&home, Duration::from_millis(5));
-    let (other, _other) = agents(&worker, Duration::from_millis(5));
+    let (other, _other) = agents(&member, Duration::from_millis(5));
     crate::client::start_daemon_listening(&home, owner.reaching_linear_at(url.clone()), loopback);
-    crate::client::start_daemon_listening(&worker, other.reaching_linear_at(url), loopback);
+    crate::client::start_daemon_listening(&member, other.reaching_linear_at(url), loopback);
     let mut client = Client::join(&home.0).await;
     let first = client.call(request::AddProject { folder: temp_folder() }).await.unwrap();
     let clone = |path: &SocketPath| {
@@ -2521,21 +2521,19 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
     for (project, team) in [(first, "OPS"), (atlas, "ENG")] {
         linear_ask(&mut client, LinearAsk::Bind { project, teams: vec![team.to_owned()] }).await;
     }
-    let (code, address) = code_from(&home, "worker").await;
+    let (code, address) = code_from(&home, "member").await;
     let pair = MachinesRequest::Pair { name: "home".to_owned(), address, alternates: vec![], code };
-    assert_eq!(Client::ask_machines(&worker.0, &pair).await, MachinesAnswer::Done);
-    let kind = MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker };
-    assert!(matches!(Client::ask_machines(&worker.0, &kind).await, MachinesAnswer::Kind { .. }));
-    wait_for_address(&home, "worker").await;
+    assert_eq!(Client::ask_machines(&member.0, &pair).await, MachinesAnswer::Done);
+    wait_for_address(&home, "member").await;
     let task = request::StartTask(request::Start {
         agent: Some("claude".into()),
-        folder: clone(&worker),
+        folder: clone(&member),
         worktree: None,
         first: None,
         send_id: SendId::new().unwrap(),
     });
-    let thread = Client::join_on(&home.0, "worker").await.opened(task).await.unwrap();
-    let mut there = Client::join(&worker.0).await;
+    let thread = Client::join_on(&home.0, "member").await.opened(task).await.unwrap();
+    let mut there = Client::join(&member.0).await;
     let thread = there.open(thread.id).await;
     assert_eq!(thread.project, first);
     until("shared the project's team", async || {
@@ -2551,11 +2549,46 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
     assert_eq!(teams.len(), 1);
     assert_eq!((&teams[0].team[..], teams[0].project), ("ENG", first));
     send(&mut there, &thread, HOLD).await;
-    let mut bridge = Bridged::start(&server(&worker).await);
+    let mut bridge = Bridged::start(&server(&member).await);
     bridge.initialize().await;
     let listed = issue_tool(&mut bridge, "list_issues", json!({})).await;
     assert_eq!(listed["issues"][0]["key"], "ENG-7");
     assert_eq!(listed["issues"][0]["projectId"], first.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demoted_member_stops_using_its_copy_of_the_linear_key() {
+    let (home, away) = (SocketPath::new(), SocketPath::new());
+    let (url, _) = linear_stand_in().await;
+    for path in [&home, &away] {
+        crate::client::start_daemon_listening(
+            path,
+            Agents::new().reaching_linear_at(url.clone()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+    }
+    let mut here = Client::join(&home.0).await;
+    let mut there = Client::join(&away.0).await;
+    linear_ask(&mut here, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    let (code, address) = code_from(&home, "away").await;
+    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&away.0, &pair).await, MachinesAnswer::Done);
+    let mut connected = async |expected| {
+        until("the member's Linear access changed", async || {
+            let (answer, _) = linear_ask(&mut there, LinearAsk::Status).await;
+            let LinearAnswer::Status { status } = answer else { unreachable!() };
+            (status.connected == expected).then_some(())
+        })
+        .await;
+    };
+    connected(true).await;
+    wait_for_address(&home, "away").await;
+    let demote = MachinesRequest::SetKind { machine: Some("away".into()), kind: MachineKind::Worker };
+    assert!(matches!(
+        Client::ask_machines(&home.0, &demote).await,
+        MachinesAnswer::Kind { kind: MachineKind::Worker, .. }
+    ));
+    connected(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

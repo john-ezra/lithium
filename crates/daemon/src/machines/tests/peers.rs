@@ -18,11 +18,15 @@ impl Daemon {
     }
 
     async fn share(&self, skills: SkillSelection) {
+        self.share_as(skills, false).await;
+    }
+
+    async fn share_as(&self, skills: SkillSelection, receive_only: bool) {
         let source = self.configure(Configure::Status).await.source.unwrap();
         self.configure(Configure::Peers {
             folder: source.path,
             instructions: source.instructions,
-            plan: Some(PeerPlan { skills, receive_only: false }),
+            plan: Some(PeerPlan { skills, receive_only }),
         })
         .await;
     }
@@ -296,14 +300,9 @@ async fn a_machine_without_a_library_refuses_to_start_one_here_or_for_another_me
 }
 
 #[tokio::test]
-async fn a_worker_forwards_accepted_versions_only_within_the_returning_members_selection() {
-    let (worker, editor, address) = paired().await;
-    let serving = tokio::spawn(worker.machines.keep_listening(
-        vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
-        tokio::sync::mpsc::unbounded_channel().0,
-    ));
-    worker.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker }).await;
-    let worker_root = worker.create_library().await;
+async fn a_read_only_hub_forwards_accepted_versions_only_within_the_returning_members_selection() {
+    let (relay, editor, address) = paired().await;
+    let relay_root = relay.create_library().await;
     let origin = editor.create_library().await;
     for name in ["private", "review"] {
         let skill = origin.join("skills").join(name);
@@ -311,18 +310,17 @@ async fn a_worker_forwards_accepted_versions_only_within_the_returning_members_s
         fs::write(skill.join("SKILL.md"), name).unwrap();
     }
     editor.share(SkillSelection::All).await;
-    worker.share(SkillSelection::All).await;
+    relay.share_as(SkillSelection::All, true).await;
     editor.sync("Mac mini").await;
     drop(editor);
-    fs::write(worker_root.join("skills/review/SKILL.md"), "worker edit").unwrap();
+    fs::write(relay_root.join("skills/review/SKILL.md"), "relay edit").unwrap();
     let joining = Daemon::new();
-    assert_eq!(joining.pair("worker", address, &worker.allow("laptop").await).await, MachinesAnswer::Done);
+    assert_eq!(joining.pair("relay", address, &relay.allow("laptop").await).await, MachinesAnswer::Done);
     let copy = joining.create_library().await;
     joining.share(SkillSelection::Selected(["review".into()].into())).await;
-    joining.sync("worker").await;
+    joining.sync("relay").await;
     assert_eq!(fs::read_to_string(copy.join("skills/review/SKILL.md")).unwrap(), "review");
     assert!(!copy.join("skills/private").exists());
-    serving.abort();
 }
 
 #[tokio::test]
@@ -499,12 +497,8 @@ async fn a_replacement_library_inherits_neither_permission_to_share_nor_history(
 }
 
 #[tokio::test]
-async fn promotion_shares_the_current_work_instead_of_reviving_superseded_drafts() {
+async fn resuming_publication_shares_the_current_work_instead_of_reviving_superseded_drafts() {
     let (first, second, _) = paired().await;
-    let serving = tokio::spawn(first.machines.keep_listening(
-        vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
-        tokio::sync::mpsc::unbounded_channel().0,
-    ));
     let left = first.create_library().await.join("skills");
     let right = second.create_library().await.join("skills");
     let same = "review/SKILL.md";
@@ -520,7 +514,7 @@ async fn promotion_shares_the_current_work_instead_of_reviving_superseded_drafts
         fs::write(left.join(file), "offline").unwrap();
     }
     first.configure(Configure::Status).await;
-    first.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker }).await;
+    first.share_as(SkillSelection::All, true).await;
     fs::write(left.join(revised), "latest").unwrap();
     fs::write(right.join(same), "offline").unwrap();
     fs::write(right.join(revised), "different").unwrap();
@@ -531,7 +525,7 @@ async fn promotion_shares_the_current_work_instead_of_reviving_superseded_drafts
     assert_eq!(fs::read_to_string(left.join(revised)).unwrap(), "latest");
     assert_eq!(fs::read_to_string(right.join(revised)).unwrap(), "different");
 
-    first.ask(MachinesRequest::SetKind { machine: None, kind: MachineKind::Both }).await;
+    first.share(SkillSelection::All).await;
     // Both machines independently reached the same content before reconnecting.
     fs::write(right.join(revised), "latest").unwrap();
     second.sync("Mac mini").await;
@@ -542,7 +536,6 @@ async fn promotion_shares_the_current_work_instead_of_reviving_superseded_drafts
     fs::write(left.join(revised), "following edit").unwrap();
     second.sync("Mac mini").await;
     assert_eq!(fs::read_to_string(right.join(revised)).unwrap(), "following edit");
-    serving.abort();
 }
 
 #[tokio::test]
@@ -639,7 +632,9 @@ async fn a_concurrent_edit_survives_group_deletion_and_is_available_for_resoluti
 async fn a_worker_catches_up_on_new_skills_until_the_group_switch_is_off() {
     use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
 
-    let (hub, worker, _) = paired().await;
+    use super::super::exchange::{Request, ask_direct};
+
+    let (hub, worker, address) = paired().await;
     let serving = tokio::spawn(worker.machines.keep_listening(
         vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
         tokio::sync::mpsc::unbounded_channel().0,
@@ -661,6 +656,18 @@ async fn a_worker_catches_up_on_new_skills_until_the_group_switch_is_off() {
     worker.sync("Mac mini").await;
     let copy = worker.store.home().path().join("skills/review/SKILL.md");
     assert_eq!(fs::read_to_string(&copy).unwrap(), "First version");
+
+    // A modified Worker can put a real, valid package into a request or a reply.
+    let hub_key = hub.machines.key().unwrap().public();
+    let caller = worker.machines.key().unwrap();
+    let mut empty = worker.machines.library_packet(hub_key, None).await.unwrap();
+    empty.inventory = Some(Default::default());
+    let offered = hub.machines.library_packet(caller.public(), Some(empty)).await.unwrap();
+    assert!(!offered.changes.is_empty());
+    let request = Request::Library { packet: Box::new(offered) };
+    assert!(ask_direct(&caller, &hub_key, vec![address], &request).await.is_err());
+    let Request::Library { packet } = request else { unreachable!() };
+    assert!(hub.machines.library_packet(caller.public(), Some(*packet)).await.is_err());
 
     hub.configure(set(both, alone)).await;
     fs::write(&file, "Next version").unwrap();

@@ -1,7 +1,7 @@
 use crate::client::{Client, SocketPath, code_from, start_daemon_listening_with, until};
 use crate::repository::{git, repository, text};
 use lithium_protocol::environment::EnvironmentAction;
-use lithium_protocol::machines::{MachinesAnswer, MachinesRequest};
+use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesRequest};
 use lithium_protocol::request;
 use lithiumd::{Agents, Git};
 
@@ -9,6 +9,12 @@ use lithiumd::{Agents, Git};
 /// other order, would look added and not work. Windows keeps no private project files yet.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_project_added_to_a_machine_gets_its_private_files_and_then_its_setup_after_the_client_that_asked_has_gone() {
+    for worker in [false, true] {
+        add_checkout(worker).await;
+    }
+}
+
+async fn add_checkout(worker: bool) {
     let (home, far) = (SocketPath::new(), SocketPath::new());
     let source = repository(&home, "source");
     let remote = "https://example.test/org/project.git";
@@ -23,9 +29,30 @@ async fn a_project_added_to_a_machine_gets_its_private_files_and_then_its_setup_
     for (path, git) in [(&home, crate::client::isolated_git()), (&far, Git::with_settings(settings))] {
         start_daemon_listening_with(path, Agents::new(), "127.0.0.1:0".parse().unwrap(), git);
     }
-    let (code, address) = code_from(&far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
-    assert_eq!(Client::ask_machines(&home.0, &pair).await, MachinesAnswer::Done);
+    let (code, address) = code_from(&home, "Mac mini").await;
+    let pair = MachinesRequest::Pair { name: "Framework".to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&far.0, &pair).await, MachinesAnswer::Done);
+    let assign_to = if worker {
+        until("learned the destination address", async || {
+            let MachinesAnswer::Machines { members, .. } = Client::ask_machines(&home.0, &MachinesRequest::List).await
+            else {
+                return None;
+            };
+            members.iter().any(|member| member.can_be_dialed()).then_some(())
+        })
+        .await;
+        let kind = MachinesRequest::SetKind { machine: Some("Mac mini".into()), kind: MachineKind::Worker };
+        assert!(matches!(
+            Client::ask_machines(&home.0, &kind).await,
+            MachinesAnswer::Kind { kind: MachineKind::Worker, .. }
+        ));
+        let inspect =
+            MachinesRequest::Configure { machine: None, action: lithium_protocol::configuration::Configure::Inspect };
+        let MachinesAnswer::Configuration { status } = Client::ask_machines(&far.0, &inspect).await else { panic!() };
+        Some(status.report.unwrap().member.unwrap())
+    } else {
+        None
+    };
     let mut here = Client::join(&home.0).await;
     let project = here.call(request::AddProject { folder: text(&source).to_owned() }).await.unwrap();
     let inspect = MachinesRequest::Environment { machine: None, project, action: Box::new(EnvironmentAction::Inspect) };
@@ -35,8 +62,9 @@ async fn a_project_added_to_a_machine_gets_its_private_files_and_then_its_setup_
     let given = status.source.expect("the project has a remote");
     let folder = far.folder().join("clone");
 
-    let mut there = Client::join(&far.0).await;
+    let mut initiator = if worker { here } else { Client::join(&far.0).await };
     let asked = request::AddCheckout {
+        assign_to,
         remote: given.remote,
         within: given.within,
         folder: text(&folder).to_owned(),
@@ -44,8 +72,8 @@ async fn a_project_added_to_a_machine_gets_its_private_files_and_then_its_setup_
         files: Some([".env".to_owned()].into()),
         setup: Some("cp .env set-up".to_owned()),
     };
-    there.subscribe(asked).await.unwrap();
-    drop(there);
+    initiator.subscribe(asked).await.unwrap();
+    drop(initiator);
 
     let set_up = until("the setup command ran", async || std::fs::read_to_string(folder.join("set-up")).ok()).await;
     assert_eq!(set_up, "KEY=value\n");

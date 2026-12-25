@@ -202,6 +202,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::ProjectCheckout { remote: "https://example.org/team/project.git".into(), folder: None }.into(),
         // Refused by its address before the folder is looked at.
         request::AddCheckout {
+            assign_to: None,
             remote: "elsewhere".to_owned(),
             within: None,
             folder: folder(),

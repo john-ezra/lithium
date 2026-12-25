@@ -118,6 +118,7 @@ pub const PROTOCOL_VERSION: u32 = 121;
 pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 
 pub const ADD_CHECKOUT: &str = "add_checkout";
+pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 
@@ -133,7 +134,12 @@ impl Hello {
     pub fn current() -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
-            capabilities: vec![PROVIDER_SIGN_IN.into(), ADD_CHECKOUT.into(), ARCHIVE_SUBAGENTS.into()],
+            capabilities: vec![
+                PROVIDER_SIGN_IN.into(),
+                ADD_CHECKOUT.into(),
+                ASSIGN_CHECKOUT.into(),
+                ARCHIVE_SUBAGENTS.into(),
+            ],
         }
     }
 

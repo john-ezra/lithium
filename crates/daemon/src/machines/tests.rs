@@ -10,8 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::Path;
 
-struct Daemon {
-    machines: Arc<Machines>,
+pub(super) struct Daemon {
+    pub(super) machines: Arc<Machines>,
     listening: Option<tokio::task::JoinHandle<()>>,
     store: Store,
     directory: TestDirectory,
@@ -23,6 +23,19 @@ impl Daemon {
         let store = Store::open(&directory.0).unwrap();
         let machines = Arc::new(Machines::new(&store, ListSender::new(8), crate::linear::ENDPOINT));
         Self { machines, listening: None, store, directory }
+    }
+
+    pub(super) fn demote(&self, member: PublicKey) {
+        let roster = self.machines.roster().unwrap();
+        self.machines
+            .rewrite(|r| {
+                r.accept_change(
+                    roster.hub().unwrap(),
+                    roster.hub().unwrap(),
+                    hub::Change::Kind { key: member, kind: MachineKind::Worker },
+                )
+            })
+            .unwrap();
     }
 
     #[cfg(unix)]
@@ -138,7 +151,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     }
 }
 
-async fn paired() -> (Daemon, Daemon, SocketAddr) {
+pub(super) async fn paired() -> (Daemon, Daemon, SocketAddr) {
     paired_to(Daemon::new()).await
 }
 
@@ -609,4 +622,41 @@ async fn only_an_authentic_disagreement_suspends_work_until_the_hub_resolves_it(
     let resolved = restarted.roster().unwrap();
     assert!(resolved.full(own));
     assert_eq!(resolved.permissions.kind(own), Some(MachineKind::Controller));
+}
+
+#[tokio::test]
+async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_role() {
+    use super::exchange::{Answer, Request, ask_direct};
+    use lithium_protocol::machines::{Channel, ReleaseAction};
+
+    let (hub, member, address) = paired().await;
+    let peer = member.machines.key().unwrap();
+    let hub_key = hub.machines.key().unwrap().public();
+    let earlier = member.machines.roster().unwrap().told_to(&hub_key);
+    hub.demote(peer.public());
+
+    // Send the old full member's requests directly over its authenticated connection.
+    let ask = async |request: Request| ask_direct(&peer, &hub_key, vec![address], &request).await;
+    assert!(matches!(ask(Request::Roster(Box::new(earlier))).await, Ok(Answer::Roster(_))));
+    for request in [
+        Request::Release { action: ReleaseAction::Choose(Channel::Dev) },
+        Request::PersonalSkills,
+        Request::Configure { action: lithium_protocol::configuration::Configure::Inspect },
+        Request::Environment {
+            project: lithium_protocol::ProjectId(1),
+            action: Box::new(lithium_protocol::environment::EnvironmentAction::Inspect),
+        },
+        Request::Library { packet: Box::default() },
+        Request::Linear(Default::default()),
+        Request::Hub {
+            operation: Box::new(hub::Operation::Change {
+                group: hub.machines.roster().unwrap().group_id().unwrap(),
+                change: hub::Change::Kind { key: peer.public(), kind: MachineKind::Both },
+            }),
+        },
+    ] {
+        assert!(ask(request).await.is_err());
+    }
+    let status = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
+    assert!(matches!(hub.ask(status).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
 }

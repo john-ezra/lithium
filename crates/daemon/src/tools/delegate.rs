@@ -28,8 +28,9 @@ pub(super) const DELEGATE: Tool = Tool {
     description: "Starts a child thread on an agent, given only `task` as its first message: none of this \
                   conversation reaches it. It works in this thread's folder, or with `isolation` 'worktree' in a \
                   checkout of its own, or with `target.environmentId` on another machine, in its project of this \
-                  repository or the one `target.projectId` names. Returns its `taskId` at once, unless `mode` is 'wait'; once the child settles, this thread is told what it came to. Put no secrets in \
-                  `task`.",
+                  repository or the one `target.projectId` names. Returns its `taskId` at once unless `mode` is 'wait'. \
+                  The result comes back to this thread. Workers have no Linear access. Include needed issue context \
+                  and handle updates here. Put no secrets in `task`.",
     input: delegate_input,
     access: Access::Acts,
     open_world: false,

@@ -377,15 +377,18 @@ impl Roster {
             }
             return self.install(incoming, own);
         }
+        let peer_full = self.full(peer);
         if let Some(report) = incoming.members.into_iter().find(|e| e.key == peer && !e.removed) {
             let entry = self.entry_mut(peer);
             entry.listens.take(report.listens);
-            if report.device > entry.device {
+            if peer_full && report.device > entry.device {
                 entry.device = report.device;
             }
         }
         if self.hub() == Some(own) {
-            self.favorites.merge(&incoming.favorites);
+            if peer_full {
+                self.favorites.merge(&incoming.favorites);
+            }
             if let Some(report) = incoming.report {
                 self.accept_preferences(own, peer, report);
             }
@@ -466,6 +469,14 @@ impl Roster {
         check_stamps(self.members.iter_mut().map(|member| &mut member.entry), &self.favorites)
     }
 
+    pub(super) fn restrict_data(&mut self, own: PublicKey) {
+        if self.worker(own)
+            && let Some(authority) = &mut self.authority
+        {
+            authority.for_worker(own);
+        }
+    }
+
     pub fn shared(&self) -> Shared {
         let members = self.members.iter().map(|kept| kept.entry.clone()).collect();
         Shared {
@@ -481,6 +492,12 @@ impl Roster {
     pub fn told_to(&self, key: &PublicKey) -> Shared {
         if self.is_member(key) {
             let mut shared = self.shared();
+            if !self.full(*key) {
+                shared.favorites = Favorites::default();
+                if let Some(authority) = &mut shared.authority {
+                    authority.for_worker(*key);
+                }
+            }
             if self.hub() == Some(*key) {
                 shared.report = self.local_preferences;
             }
@@ -655,6 +672,19 @@ impl Roster {
     fn set_local(&mut self, key: PublicKey, local: Option<Local>) {
         if let Some(kept) = self.members.iter_mut().find(|kept| kept.entry.key == key) {
             kept.here = local;
+        }
+    }
+}
+
+impl Authority {
+    fn for_worker(&mut self, worker: PublicKey) {
+        self.projects.for_worker(worker);
+        self.preferences.for_worker(worker);
+        let id = worker.member_id();
+        if self.distribution.enabled.contains(&id) && self.distribution.source.as_ref() != Some(&id) {
+            self.distribution.enabled.retain(|key| key == &id || Some(key) == self.distribution.source.as_ref());
+        } else {
+            self.distribution = Default::default();
         }
     }
 }
