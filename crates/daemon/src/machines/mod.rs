@@ -127,7 +127,7 @@ struct Rewritten<T> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodeUse {
-    Pair,
+    Pair(Option<MachineKind>),
     Replace,
     Inspect,
 }
@@ -242,6 +242,9 @@ impl Machines {
         request: MachinesRequest,
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
+        // Joining installs the approved role. Only a fresh service still needs its initial listener settings.
+        let setup = matches!(request, MachinesRequest::Pair { .. } | MachinesRequest::PairTailnet { .. })
+            && self.standing().needs_kind;
         let answer = match request {
             MachinesRequest::Environment { machine: None, project, action } => self
                 .environment(project, *action)
@@ -267,15 +270,15 @@ impl Machines {
             MachinesRequest::Startup { machine, enabled } => self.startup(machine, enabled).await,
             MachinesRequest::Release { machine, action } => self.release(machine, action).await,
             MachinesRequest::Stop { offer } => self.stop(offer).await,
-            MachinesRequest::Allow { name, kind } => self.allow(name, kind),
+            MachinesRequest::Allow { name, kind } => self.allow(name, kind).await,
             MachinesRequest::Approve { id, kind } => self.approve(id, kind),
             MachinesRequest::Discover => self.discover().await,
             MachinesRequest::InspectPairing { name, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Inspect).await
             }
             MachinesRequest::ConfirmPairing { plan } => self.confirm_pairing(&plan).await,
-            MachinesRequest::Pair { name, address, alternates, code } => {
-                self.pair_code(name, address, alternates, &code, CodeUse::Pair).await
+            MachinesRequest::Pair { name, kind, address, alternates, code } => {
+                self.pair_code(name, address, alternates, &code, CodeUse::Pair(kind)).await
             }
             MachinesRequest::List => self.list().map(|listed| {
                 let review_members = if listed.can_review_group() { listed.member_names } else { Default::default() };
@@ -295,8 +298,8 @@ impl Machines {
                 self.exchange_with_hub(true);
                 self.tailnet().await
             }
-            MachinesRequest::PairTailnet { device, name, port } => {
-                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT)).await
+            MachinesRequest::PairTailnet { device, name, kind, port } => {
+                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), kind).await
             }
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
@@ -321,6 +324,14 @@ impl Machines {
             }
             MachinesRequest::Revoke { code } => self.revoke(code),
         };
+        if setup
+            && answer.is_ok()
+            && let Err(why) = self.setup_pairing().await
+        {
+            return MachinesReply::Said(MachinesAnswer::Refused {
+                reason: format!("Joined the group, but could not set up listening. {why}"),
+            });
+        }
         MachinesReply::Said(answer.unwrap_or_else(|reason| MachinesAnswer::Refused { reason }))
     }
 
@@ -350,12 +361,15 @@ impl Machines {
         exchange::Answer::Startup { result, uses_linger: false, managed: crate::service::running_as_service() }
     }
 
-    fn allow(&self, name: String, kind: MachineKind) -> Result<MachinesAnswer, String> {
+    async fn allow(&self, name: String, kind: MachineKind) -> Result<MachinesAnswer, String> {
         named(&name)?;
         if self.roster()?.member(&name).is_some() {
             return Err(TAKEN.to_owned());
         }
         let invitation = approval::Invitation { group: self.inviting_group(kind)?, kind };
+        if self.standing().needs_kind {
+            self.setup_pairing().await?;
+        }
         let code = noise::new_code().map_err(said)?;
         let expires = SystemTime::now() + self.lifetime;
         let id = self.coded.fetch_add(1, Ordering::Relaxed) + 1;
@@ -426,7 +440,7 @@ impl Machines {
         if addresses.clone().any(|address| address.port() == 0) {
             return Err("a pairing needs an address, and each a port other than 0".to_owned());
         }
-        if purpose == CodeUse::Pair && self.roster()?.member(&name).is_some() {
+        if matches!(purpose, CodeUse::Pair(_)) && self.roster()?.member(&name).is_some() {
             return Err(TAKEN.to_owned());
         }
         let (first, own) = if purpose == CodeUse::Inspect {
@@ -448,11 +462,12 @@ impl Machines {
                     preview.local_group = self.roster()?.group_id();
                     return Ok(MachinesAnswer::Preview { preview: Box::new(preview) });
                 }
+                let kind = if let CodeUse::Pair(kind) = purpose { kind } else { None };
                 self.introduce(
                     &mut contact.stream,
                     &mut contact.transport,
                     contact.peer,
-                    pairing::Consent::calling(self.standing().kind),
+                    pairing::Consent::calling(kind),
                     purpose == CodeUse::Replace,
                 )
                 .await?;

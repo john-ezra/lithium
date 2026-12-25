@@ -596,7 +596,7 @@ One full machine is the hub. It approves membership and roles, and publishes sha
 
 ### Group permissions and upgrades
 
-**Adding a machine.** A one-use invitation grants Worker access by default. Choose another role on the inviting full machine if you trust the new device with the whole group. For example, `lithium pair --allow Laptop --as controller` allows a laptop to open work on other machines. Keep the link private. It lasts five minutes. Paste it in the app to keep the code out of your shell history. With Tailscale, approve the requesting device and role in **Settings > Machines**, then retry on that device.
+**Adding a machine.** A one-use invitation grants Worker access by default. Choose another role on the inviting full machine if you trust the new device with the whole group. For example, `lithium pair --allow Laptop --as controller` allows a laptop to open work on other machines. Keep the link private. It lasts five minutes. Paste it in the app to keep the code out of your shell history. With Tailscale, approve the requesting device and role in **Settings > Machines**, then retry on that device. When joining by code, link or Tailscale, append `--kind <kind>` to require that role. A different approval stops the join. Pairing never changes an existing member’s role.
 
 **A headless machine.** Sign in to the accepting machine over SSH. Run `lithiumd pair --requests`, check the device and request number, and run `lithiumd pair --approve <id>` for Worker or add `--as controller` or `--as both` for full access. You can also issue a link with `lithiumd pair --allow <name> [--as <kind>]`. The first hub must be a full machine that listens for connections.
 

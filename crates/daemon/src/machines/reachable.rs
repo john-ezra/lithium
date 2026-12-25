@@ -31,6 +31,7 @@ pub(crate) struct Standing {
 
 enum Change {
     Kind(MachineKind),
+    SetupPairing,
     By(ReachableBy),
     Lan(bool),
     Pair { kind: MachineKind, serve: bool, tailnet: Option<ReachableBy>, lan: bool, ready: Reserved },
@@ -300,6 +301,10 @@ impl Machines {
         self.change_own(Change::Kind(kind)).await
     }
 
+    pub(super) async fn setup_pairing(&self) -> Result<(), String> {
+        self.change_own(Change::SetupPairing).await
+    }
+
     fn request_change(&self, change: Change) -> Result<oneshot::Receiver<Result<(), String>>, String> {
         let (answer, answered) = oneshot::channel();
         self.reachable.asks.send((change, answer)).map_err(|_| NOT_SERVING)?;
@@ -391,6 +396,7 @@ impl Machines {
         let mut reserve = None;
         let kept = match change {
             Change::Kind(kind) => listeners.kept.choosing(kind, self.standing().needs_kind),
+            Change::SetupPairing => listeners.kept.choosing(listeners.kept.kind, true),
             Change::By(by) => Own { by: Some(by), closed: false, ..listeners.kept },
             Change::Pair { kind, serve, tailnet, lan, ready } => {
                 reserve = Some(ready);

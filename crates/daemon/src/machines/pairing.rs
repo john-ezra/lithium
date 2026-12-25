@@ -38,19 +38,19 @@ pub(super) fn no_reply(address: SocketAddr, check: &str) -> String {
 #[derive(Serialize, Deserialize)]
 struct Offer {
     group: Option<[u8; 16]>,
-    kind: MachineKind,
+    kind: Option<MachineKind>,
     invitee: MachineKind,
     name: String,
     address: Option<SocketAddr>,
 }
 
 pub(super) enum Consent {
-    Calling { kind: MachineKind, invitee: MachineKind },
+    Calling { kind: Option<MachineKind>, invitee: MachineKind },
     Accepting(Option<Invitation>),
 }
 
 impl Consent {
-    pub(super) fn calling(kind: MachineKind) -> Self {
+    pub(super) fn calling(kind: Option<MachineKind>) -> Self {
         Self::Calling { kind, invitee: MachineKind::Worker }
     }
 }
@@ -104,8 +104,15 @@ impl Machines {
         let name = prior.pairing_name(key, naming)?;
         let group = if replace { None } else { prior.group_id() };
         let (kind, invitee) = match consent {
+            Consent::Calling { kind, invitee } if group.is_some() => {
+                let current = prior.permissions.kind(own).ok_or("Review this group's roles before pairing.")?;
+                if kind.is_some_and(|requested| requested != current) {
+                    return Err("Pairing cannot change this machine's current group role.".into());
+                }
+                (Some(current), invitee)
+            }
             Consent::Calling { kind, invitee } => (kind, invitee),
-            Consent::Accepting(_) => (self.standing().kind, MachineKind::Worker),
+            Consent::Accepting(_) => (Some(self.standing().kind), MachineKind::Worker),
         };
         let offer = Offer { group, kind, invitee, name: name.clone(), address: at };
         send(stream, transport, &offer).await.map_err(said)?;
@@ -139,7 +146,7 @@ impl Machines {
                     here: group,
                     there: other.group,
                     joining_as: (!host).then_some(other.invitee),
-                    requested: (!host || !matches!(agreement, Agreement::Automatic { .. })).then_some(other.kind),
+                    requested: other.kind,
                 };
                 let decision = self.authorize(request, invitation);
                 send(stream, transport, &decision).await.map_err(said)?;
@@ -150,13 +157,15 @@ impl Machines {
                     .await
                     .map_err(said)?
                     .ok_or("Pairing interrupted.")??;
-                if host && approved != invitee || matches!(agreement, Agreement::Join(_)) && approved != kind {
+                let expected = if host { Some(invitee) } else { kind };
+                if expected.is_some_and(|expected| expected != approved) {
                     return Err(review::CHANGED.into());
                 }
                 approved
             }
         };
         if host {
+            let kind = kind.ok_or(review::CHANGED)?;
             if !prior.can_approve(own) || kind == MachineKind::Worker {
                 return Err("Only a Controller or Both can invite another machine.".into());
             }
@@ -221,7 +230,7 @@ impl Machines {
                     roster.install(shared, own)?;
                     if roster.of(&own).is_none_or(|m| m.entry.kind() != approved)
                         || !roster.full(key)
-                        || roster.of(&key).is_none_or(|m| m.entry.kind() != other.kind)
+                        || roster.of(&key).is_none_or(|m| Some(m.entry.kind()) != other.kind)
                     {
                         return Err(review::CHANGED.into());
                     }

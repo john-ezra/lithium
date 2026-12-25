@@ -28,6 +28,7 @@ Join a group:
 
 New members default to worker. Grant controller or both only to trusted machines.
 Both full roles can access group conversations, files and terminals.
+Append --kind <kind> when joining to require that role.
 
 Manage the group:
   --hub                        Show the current hub and pending permissions
@@ -87,21 +88,17 @@ pub enum PairCommand {
 }
 
 impl PairCommand {
-    fn pairs(&self) -> bool {
-        matches!(self, Self::Pair { .. } | Self::PairTailnet { .. } | Self::Allow(..))
-    }
-
-    async fn ask(self, link: &mut Link) -> Response {
+    async fn ask(self, link: &mut Link, kind: Option<MachineKind>) -> Response {
         match self {
             Self::Hub(action) => link.hub(action).await,
             Self::Allow(name, kind) => link.make_pairing_code(name, kind).await,
-            Self::Pair { name, link: invitation } => link.pair_machine(name, invitation).await,
+            Self::Pair { name, link: invitation } => link.pair_machine(name, invitation, kind).await,
             Self::List => link.list_machines().await,
             Self::Forget(name) => link.forget_machine(name).await,
             Self::Switch { name, on } => link.switch_machine(name, on).await,
             Self::Revoke(code) => link.revoke_pairing_code(code).await,
             Self::Tailnet => link.list_tailnet().await,
-            Self::PairTailnet { device, name, port } => link.pair_tailnet_device(device, name, port).await,
+            Self::PairTailnet { device, name, port } => link.pair_tailnet_device(device, name, port, kind).await,
             Self::SetLan(on) => link.set_lan(on).await,
             Self::SetReachability(by) => link.set_reachability(by).await,
             Self::Kinds => link.list_machines().await,
@@ -142,8 +139,8 @@ pub fn command(args: &[&str]) -> Result<(PairCommand, Option<MachineKind>), Stri
         _ => (args, None),
     };
     let command = parse(args)?;
-    if kind.is_some() && !command.pairs() {
-        return Err("Only a pairing takes a local --kind".to_owned());
+    if kind.is_some() && !matches!(command, PairCommand::Pair { .. } | PairCommand::PairTailnet { .. }) {
+        return Err("Append --kind only when joining. Use --as to choose the invited machine's role.".to_owned());
     }
     Ok((command, kind))
 }
@@ -255,29 +252,9 @@ fn tailnet_pairing(args: &[&str]) -> Result<PairCommand, String> {
     Ok(PairCommand::PairTailnet { device: device.to_owned(), name, port })
 }
 
-async fn prepare_pairing(link: &mut Link, requested: Option<MachineKind>) -> Result<(), String> {
-    let MachinesResponse::Reachability { needs_kind, kind, .. } = answered(link.read_reachability().await)? else {
-        return Err(NOT_ASKED.to_owned());
-    };
-    if requested.is_some() || needs_kind {
-        let chosen = requested.unwrap_or(kind);
-        let MachinesResponse::Kind { machine: None, kind: now } = answered(link.set_kind(None, chosen).await)? else {
-            return Err(NOT_ASKED.to_owned());
-        };
-        let set = kind_set(None, chosen, now)?;
-        if requested.is_some() {
-            eprintln!("{set}");
-        }
-    }
-    Ok(())
-}
-
 pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Path) -> Result<String, String> {
     let mut link = Link::connect_for_machines(path).await.map_err(|error| error.to_string())?;
-    if command.pairs() {
-        prepare_pairing(&mut link, kind).await?;
-    }
-    let answer = answered(command.clone().ask(&mut link).await)?;
+    let answer = answered(command.clone().ask(&mut link, kind).await)?;
     match (command, answer) {
         (PairCommand::Hub(_), MachinesResponse::Hub(summary)) => Ok(summary),
         (PairCommand::Allow(name, kind), MachinesResponse::Code { id, code, seconds, listening }) => {

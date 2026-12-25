@@ -207,7 +207,7 @@ impl Machines {
             return Err("Enable listening on this network before making this machine the hub.".into());
         }
         send(&mut stream, &mut transport, &Decision::Confirm { goal: plan.goal, caller, port }).await.map_err(said)?;
-        let consent = Consent::Calling { kind: plan.kind, invitee: plan.invitee };
+        let consent = Consent::Calling { kind: Some(plan.kind), invitee: plan.invitee };
         let name = self.admit(&mut stream, &mut transport, peer, consent, agreement).await?;
         Ok((MachinesAnswer::Paired { name, address }, settings))
     }

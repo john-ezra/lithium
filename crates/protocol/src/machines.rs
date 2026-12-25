@@ -324,6 +324,9 @@ pub enum MachinesRequest {
     /// Each address is dialed in turn until one pairs.
     Pair {
         name: String,
+        /// If set, join only with this role. Never changes an existing membership.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<MachineKind>,
         address: SocketAddr,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         alternates: Vec<SocketAddr>,
@@ -353,6 +356,8 @@ pub enum MachinesRequest {
     PairTailnet {
         device: String,
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<MachineKind>,
         port: Option<u16>,
     },
     /// Answered with [`MachinesAnswer::Reachability`].
@@ -589,7 +594,7 @@ pub struct PairingRequest {
     pub name: String,
     /// When present, the caller wants this machine to join its group in the given role.
     pub joining_as: Option<MachineKind>,
-    /// The role requested by a caller that reviewed the pairing. A direct CLI pairing leaves this open.
+    /// The requested role. A direct CLI join without `--kind` leaves the choice to the approver.
     pub requested: Option<MachineKind>,
     pub approved: Option<MachineKind>,
     pub expires: u64,

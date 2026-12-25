@@ -8,8 +8,8 @@ use super::roster::{MemberName, TAKEN};
 use super::{HANDSHAKE_WITHIN, Machines, PAIRED_WITHIN, lock, named};
 use crate::tailscale::{self, Device, Owner};
 use lithium_protocol::machines::{
-    HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, ONLY_BACK, PairingPreview, SHARED_PORT, TAILNET_PAIRING,
-    TailnetDevice,
+    HANDSHAKE_FRAME, JOIN, JOIN_AT, MachineKind, MachinesAnswer, ONLY_BACK, PairingPreview, SHARED_PORT,
+    TAILNET_PAIRING, TailnetDevice,
 };
 use std::collections::VecDeque;
 use std::io;
@@ -148,6 +148,7 @@ impl Machines {
         device: &str,
         name: Option<String>,
         port: u16,
+        kind: Option<MachineKind>,
     ) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
         let back = lock(&self.listening)
@@ -197,7 +198,7 @@ impl Machines {
         let peer = Partner { key: target, naming, at: Some(address), device: found.id };
         let name = tokio::time::timeout(
             PAIRED_WITHIN,
-            self.introduce(&mut stream, &mut transport, peer, Consent::calling(self.standing().kind), false),
+            self.introduce(&mut stream, &mut transport, peer, Consent::calling(kind), false),
         )
         .await
         .map_err(|_| "Pairing interrupted.")??;

@@ -30,7 +30,7 @@ async fn add_checkout(worker: bool) {
         start_daemon_listening_with(path, Agents::new(), "127.0.0.1:0".parse().unwrap(), git);
     }
     let (code, address) = code_from(&home, "Mac mini").await;
-    let pair = MachinesRequest::Pair { name: "Framework".to_owned(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair { kind: None, name: "Framework".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&far.0, &pair).await, MachinesAnswer::Done);
     let assign_to = if worker {
         until("learned the destination address", async || {
