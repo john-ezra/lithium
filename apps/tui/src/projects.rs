@@ -1,4 +1,4 @@
-//! A new thread's project picker, as T3 Code's headline drops one down from the project it names.
+//! A new thread's project picker, opened from the headline that names its project.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
@@ -170,7 +170,6 @@ impl Feature for ProjectPicker {
         !model.unsent().starting()
     }
 
-    /// With no project to choose, the headline adds one, as T3 Code's does.
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
         match cx.model().any_project() {
             true => cx.cover(DialogKind::Projects),

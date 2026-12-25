@@ -29,8 +29,7 @@ pub const TITLE_ROWS: usize = 2;
 /// The rows the model wraps to before it is cut.
 pub const MODEL_ROWS: usize = 2;
 
-/// Of the linked issues and pull requests. More than T3 Code's one, since T3 Code opens the rest by a button, which
-/// the column has no key for.
+/// Of the linked issues and pull requests. The column has no key that shows the rest.
 pub const LINKS_MOST: usize = 3;
 
 /// Of the commands the agent left running, and of the terminals.

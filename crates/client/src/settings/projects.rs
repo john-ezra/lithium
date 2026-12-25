@@ -339,12 +339,11 @@ pub fn setup_title(name: &str) -> String {
     format!("Setup command · {name}")
 }
 
-/// The name T3 Code gives the script it makes for this.
 const SETUP_NAMED: &str = "Setup";
 
 /// The project's actions as they are to be kept, `kept` as the project held them, with the setup command typed: it
-/// keeps its id and whatever else the project's record says of it, a new one is named as T3 Code names it, and an
-/// empty one goes.
+/// keeps its id and whatever else the project's record says of it, a new one is named "Setup", and an empty one
+/// goes.
 pub fn setup_actions(kept: &[ProjectAction], command: &str, waits: bool) -> Vec<ProjectAction> {
     let command = command.trim().to_owned();
     let mut actions = kept.to_vec();

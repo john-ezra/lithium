@@ -1,4 +1,4 @@
-//! The Git actions dialog, as T3 Code's Git menu: where the thread's folder stands, the action Enter takes, a commit to
+//! The Git actions dialog: where the thread's folder stands, the action Enter takes, a commit to
 //! review with the files it takes, and asking before an action on the default branch. What it shows, what each key does
 //! and which action runs are written here once; each app draws it, holds the commit message in a field of its own, asks
 //! the user to confirm in its own way, and keeps the tickets of what it asked.
@@ -255,7 +255,7 @@ impl GitActions {
         Outcome::Took
     }
 
-    /// An action on the default branch asks first, as T3 Code's does.
+    /// An action on the default branch asks first.
     fn run_checked(&mut self, status: &GitStatus, action: GitAction) -> Outcome {
         if status.default_branch
             && action != GitAction::Commit
@@ -548,7 +548,7 @@ enum QuickAct {
     Pull,
 }
 
-/// What Enter does, as T3 Code's Git button picks it.
+/// What Enter does.
 fn quick(status: Option<&GitStatus>, busy: bool) -> Quick {
     let hint = |label, hint| Quick { label, verb: "", act: None, hint };
     let run = |label, verb, action| Quick { label, verb, act: Some(QuickAct::Run(action)), hint: "" };
@@ -574,7 +574,7 @@ fn quick(status: Option<&GitStatus>, busy: bool) -> Quick {
     }
     if status.upstream.is_none() {
         return match () {
-            // T3 Code publishes from here through a dialog, which Lithium does not have.
+            // Lithium does not publish a repository itself.
             () if !status.primary_remote => {
                 hint("Publish repository", "Add an \"origin\" remote with Git before pushing.")
             }
@@ -642,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_runs_the_action_t3_code_picks() {
+    fn enter_runs_the_action_that_fits_how_the_folder_stands() {
         let file = lithium_protocol::ChangedFile { path: "a".to_owned(), insertions: 1, deletions: 0 };
         let changed = GitStatus { files: vec![file], ..status() };
         let act = |status: GitStatus| quick(Some(&status), false).act;

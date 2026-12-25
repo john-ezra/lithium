@@ -6,8 +6,7 @@
 //! shows comes out as [`Line`]s, which each app draws.
 //!
 //! A machine held as `Option<String>` is a member by the daemon's name for it, or this machine where `None`. Remove from
-//! the group removes the machine for every member, where T3 Code's "Remove from this device" removes it for one device
-//! alone, since here every member holds the one group.
+//! the group removes the machine for every member, not for one device alone, since every member holds the one group.
 //!
 //! A pairing code is a secret while it lives. The page holds the one it made only while it shows, and what is typed
 //! where a code may be is never kept where it would show again.

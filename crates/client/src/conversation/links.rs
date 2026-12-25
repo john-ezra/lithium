@@ -1,6 +1,6 @@
-//! The files and web addresses a reply names, found as T3 Code finds them: among the links its Markdown holds, and in
-//! its code spans that read as a path. A file's path is spelled whole, from the folder of the thread whose reply it is,
-//! so that nothing after pairs a path with a folder, which could be another thread's.
+//! The files and web addresses a reply names: among the links its Markdown holds, and in its code spans that read as a
+//! path. A file's path is spelled whole, from the folder of the thread whose reply it is, so that nothing after pairs a
+//! path with a folder, which could be another thread's.
 
 use crate::addresses;
 use crate::data::PullRequestAddress;
@@ -71,7 +71,7 @@ pub fn found(markdown: &str, folder: &str) -> Vec<Found> {
     found
 }
 
-/// A Markdown link's destination, as T3 Code's `parseMarkdownFileLink` reads one, a file's path as written.
+/// A Markdown link's destination, a file's path as written.
 pub fn destination(link: &str) -> Option<Target> {
     let link = link.trim();
     if let Some(address) = address(link) {
@@ -105,10 +105,9 @@ pub fn address(url: &str) -> Option<Target> {
 /// The kinds of image the interface draws, by the end of a file's name.
 const PICTURED: [&str; 6] = ["png", "jpg", "jpeg", "jfif", "webp", "gif"];
 
-/// The file a Markdown image's address names, absolute or from the thread's folder, as T3 Code's
-/// `classifyMarkdownImageSource` reads one. None for what is no file on the thread's machine, a web address above all;
-/// for one under `~/` or with a scheme of its own, which T3 Code refuses; and for a file whose name is of no kind the
-/// interface draws, which T3 Code shows as a link.
+/// The file a Markdown image's address names, absolute or from the thread's folder. None for what is no file on the
+/// thread's machine, a web address above all; for one under `~/` or with a scheme of its own; and for a file whose name
+/// is of no kind the interface draws.
 pub fn picture_path(address: &str) -> Option<String> {
     let address = address.trim_matches([' ', '\t', '\r', '\n']);
     if address.is_empty() || address.starts_with(['#', '?']) || address.starts_with("//") {
@@ -166,7 +165,7 @@ fn other_scheme(link: &str) -> bool {
     schemed(link) && link.split_once(':').is_some_and(|(_, rest)| rest.starts_with("//") || !position_only(rest))
 }
 
-/// A code span that reads as a path, as T3 Code's `inlineCodeFilePathCandidate` reads one, its path as written.
+/// A code span that reads as a path, its path as written.
 pub fn code_path(text: &str) -> Option<Target> {
     let text = text.trim();
     if text.is_empty() || text.contains(['`', '<', '>']) || (text.contains(char::is_whitespace) && !spaced(text)) {
@@ -200,9 +199,8 @@ pub fn code_path(text: &str) -> Option<Target> {
     looks_like_file(without, authored).then(|| Target::File { path: without.to_owned(), line })
 }
 
-/// From `/` or `~/`, with spaces in its names, as macOS's `Application Support` has, as T3 Code's
-/// `isSpacedAbsoluteFilePath` judges one: never a command run from a `bin` folder with its arguments, and from `/` only
-/// under a user's home where only the file's own name has a space.
+/// From `/` or `~/`, with spaces in its names, as macOS's `Application Support` has: never a command run from a
+/// `bin` folder with its arguments, and from `/` only under a user's home where only the file's own name has a space.
 fn spaced(text: &str) -> bool {
     let Some((root, rest)) = ["~/", "/"].into_iter().find_map(|root| Some((root, text.strip_prefix(root)?))) else {
         return false;
@@ -297,7 +295,7 @@ fn elided(path: &str) -> bool {
     path.split('/').any(|part| part == "…" || (part.len() >= 3 && part.bytes().all(|byte| byte == b'.')))
 }
 
-/// As T3 Code's `looksLikeFilePath`, where `authored` still has any position written after the path.
+/// `authored` still has any position written after the path.
 fn looks_like_file(path: &str, authored: &str) -> bool {
     if ["./", "../", "~/"].iter().any(|prefix| path.starts_with(prefix)) {
         return true;
@@ -359,7 +357,7 @@ fn version_suffix(name: &str) -> bool {
     })
 }
 
-/// As T3 Code's `looksLikeHostname`: `github.com/owner/repository` is an address, not a path.
+/// `github.com/owner/repository` is an address, not a path.
 fn hostname(part: &str, positioned: bool) -> bool {
     if part.starts_with('.') {
         return false;
@@ -485,10 +483,10 @@ const COUNTRY_DOMAINS: [&str; 32] = [
 mod tests {
     use super::{Target, code_path, destination};
 
-    /// T3 Code's own cases. A path missed is a link the user cannot follow, and a word taken for a path is one that
-    /// leads nowhere, and neither says so.
+    /// A path missed is a link the user cannot follow, and a word taken for a path is one that leads nowhere, and
+    /// neither says so.
     #[test]
-    fn files_and_addresses_are_told_from_code_as_t3_code_tells_them() {
+    fn code_spans_and_links_tell_the_files_and_addresses_they_name() {
         let file = |path: &str, line: Option<u32>| Some(Target::File { path: path.to_owned(), line });
         let in_code = [
             ("allocator.cc:217", file("allocator.cc", Some(217))),
@@ -534,7 +532,7 @@ mod tests {
         let wrong: Vec<String> = (in_code.into_iter().map(|(text, named)| (text, code_path(text), named)))
             .chain(linked.into_iter().map(|(link, named)| (link, destination(link), named)))
             .filter(|(_, told, named)| told != named)
-            .map(|(text, told, named)| format!("{text}: {told:?}, where T3 Code has {named:?}"))
+            .map(|(text, told, named)| format!("{text}: {told:?}, where {named:?} is expected"))
             .collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

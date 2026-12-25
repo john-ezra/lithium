@@ -8,7 +8,7 @@ use opentui::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// Wider than T3 Code's default sidebar of some 32 columns, so more of each thread's title shows.
+/// Wide, so that more of each thread's title shows.
 pub const THREADS: u16 = 36;
 
 pub const DETAILS: u16 = 40;
@@ -22,7 +22,6 @@ pub const THREAD_LEAST: u16 = 45;
 
 pub const COMPANION_LEAST: u16 = 45;
 
-/// As T3 Code keeps its terminal drawer 180 pixels high, in rows of 16 pixels.
 pub const COMPANION_ROWS: u16 = 11;
 
 pub const RULE: u16 = 1;

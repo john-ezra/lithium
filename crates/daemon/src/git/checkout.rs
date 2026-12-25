@@ -58,8 +58,8 @@ impl Remote {
     }
 
     /// The same repository over HTTPS where this is over SSH, and on GitHub the other way about, with the name of that
-    /// way, since a machine may have a sign-in for only one of them. T3 Code tries the same. None where a port or a
-    /// path from the host's root leaves the other address to guess at.
+    /// way, since a machine may have a sign-in for only one of them. None where a port or a path from the
+    /// host's root leaves the other address to guess at.
     fn other_way(&self) -> Option<(&'static str, String)> {
         let (host, path) = match self.url.split_once("://") {
             Some(("https", rest)) => {

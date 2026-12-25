@@ -117,8 +117,8 @@ impl CheckStatus {
     }
 }
 
-/// How the checks stand together, as T3 Code sums them up, each with how many checks stand so: failing if any failed,
-/// else awaiting action if any waits on someone, else running if any runs, else passing.
+/// How the checks stand together, each with how many checks stand so: failing if any failed, else awaiting action if
+/// any waits on someone, else running if any runs, else passing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChecksStanding {
     Failing(usize),
@@ -204,7 +204,7 @@ pub struct Remark {
     pub review: Option<String>,
 }
 
-/// What GitHub lets the user do to a pull request, as T3 Code reads it.
+/// What GitHub lets the user do to a pull request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestAccess {
     /// May push to its repository, and so merge it, re-run its checks, and resolve its review threads.
@@ -291,9 +291,8 @@ pub struct CheckRerun {
 }
 
 impl Thread {
-    /// The one to show of those [`Thread::shown_pull_requests`] holds, as T3 Code chooses the one its panel opens: the
-    /// open one, or of several the last linked, or with none open the one that ended last. One not yet read counts as
-    /// open.
+    /// The one to show of those [`Thread::shown_pull_requests`] holds: the open one, or of several the last linked, or
+    /// with none open the one that ended last. One not yet read counts as open.
     pub fn current_pull_request(&self) -> Option<&PullRequestLink> {
         let shown = self.shown_pull_requests();
         let open = |link: &&PullRequestLink| link.standing().is_none_or(PullRequestStanding::is_open);

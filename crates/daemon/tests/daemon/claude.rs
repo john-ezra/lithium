@@ -212,7 +212,7 @@ struct TranscriptLine<'a> {
 }
 
 impl Recording {
-    /// In T3 Code's transcript format.
+    /// In the transcript format that `borrowed/SOURCES.md` describes.
     fn read(path: &str) -> Self {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude").join(path);
         let transcript = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
@@ -226,7 +226,7 @@ impl Recording {
                 ("expect_outbound", "query.open") => recording.processes.push(Vec::new()),
                 ("expect_outbound", "prompt.offer") => {
                     let mut offer: Value = serde_json::from_str(frame.unwrap()).unwrap();
-                    // An identifier T3 Code's client chose for its message, where Lithium chooses its own.
+                    // The identifier recorded with the message, where Lithium chooses its own.
                     let uuid = offer["message"].as_object_mut().unwrap().remove("uuid");
                     message_uuid = uuid.and_then(|uuid| Some(uuid.as_str()?.to_owned()));
                     recording.sent.push(offer["message"].take());
@@ -253,7 +253,7 @@ impl Recording {
                     recording.sent.push(success(&format!("ask-{requests}"), result));
                     recording.processes.last_mut().unwrap().push(Vec::new());
                 }
-                // T3 Code forks the session by a call of its own, where Lithium starts Claude with --fork-session.
+                // Lithium forks a session by starting Claude with --fork-session, which gives no such answer.
                 ("emit_inbound", "session.forked") => {}
                 ("emit_inbound", _) => {
                     let mut frame = match &message_uuid {
@@ -261,7 +261,7 @@ impl Recording {
                         None => frame.unwrap().to_owned(),
                     };
                     // Each turn answers the message just sent, but for those Claude began by itself. A result names the
-                    // message only if it was sent with an identifier, which T3 Code did not always send. A Claude Code
+                    // message only if it was sent with an identifier, which not every recorded one was. A Claude Code
                     // too old to name its turns replays as the version Lithium's recording was made with, naming the
                     // message in the line that begins the turn.
                     let woke = line.label.starts_with("result:background-wake");
@@ -442,7 +442,7 @@ async fn write(output: &mut DuplexStream, lines: &[String], uuid: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_turns_replay_in_one_claude_session() {
-    let (thread, _, given) = Recording::read("t3code/multi_turn/claude_transcript.ndjson").replay().await;
+    let (thread, _, given) = Recording::read("borrowed/multi_turn/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread),
@@ -458,7 +458,7 @@ async fn recorded_turns_replay_in_one_claude_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_after_claude_exits_resumes_the_session() {
-    let (thread, _, given) = Recording::read("t3code/multi_turn_restart/claude_transcript.ndjson").replay().await;
+    let (thread, _, given) = Recording::read("borrowed/multi_turn_restart/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread),
@@ -478,7 +478,7 @@ async fn a_turn_after_claude_exits_resumes_the_session() {
 /// that conversation still, so Claude must carry on from it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fork_from_an_earlier_reply_carries_on_from_claudes_session_cut_at_that_reply_and_does_again_once_rewound() {
-    let recording = Recording::read("t3code/thread_fork_native_prior_turn/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/thread_fork_native_prior_turn/claude_transcript.ndjson");
     let prompts = recording.prompts();
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
@@ -524,7 +524,7 @@ async fn a_fork_from_an_earlier_reply_carries_on_from_claudes_session_cut_at_tha
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_tool_calls_show_what_ran_and_complete_with_their_results() {
-    let (thread, _, _) = Recording::read("t3code/tool_call_read_only/claude_transcript.ndjson").replay().await;
+    let (thread, _, _) = Recording::read("borrowed/tool_call_read_only/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread),
@@ -553,7 +553,7 @@ async fn recorded_tool_calls_show_what_ran_and_complete_with_their_results() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_streamed_turn_replays_as_pieces_shown_once() {
     let (thread, events, _) =
-        Recording::read("t3code/command_output_streaming/claude_transcript.ndjson").replay().await;
+        Recording::read("borrowed/command_output_streaming/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread)[1..],
@@ -582,7 +582,7 @@ async fn a_recorded_streamed_turn_replays_as_pieces_shown_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers() {
-    let (thread, _, given) = Recording::read("t3code/claude_result_is_error/claude_transcript.ndjson").replay().await;
+    let (thread, _, given) = Recording::read("borrowed/claude_result_is_error/claude_transcript.ndjson").replay().await;
 
     let lost = "Failed to authenticate. API Error: 401 Invalid authentication credentials";
     let sign_in =
@@ -606,7 +606,7 @@ fn user(text: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_resumes_the_session() {
-    let mut recording = Recording::read("t3code/turn_interrupt_mid_tool/claude_transcript.ndjson");
+    let mut recording = Recording::read("borrowed/turn_interrupt_mid_tool/claude_transcript.ndjson");
     let prompt = recording.prompts().remove(0);
     let expected = recording.sent.clone();
     recording.processes.push(vec![reply("After")]);
@@ -669,7 +669,7 @@ async fn replay_answered(path: &str, answer: Answer) -> (Thread, Item, Vec<Value
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_request_the_user_allows_lets_the_call_run() {
     let (thread, asked) =
-        replay_answering("t3code/tool_call_read_only_on_request/claude_transcript.ndjson", Answer::Allow).await;
+        replay_answering("borrowed/tool_call_read_only_on_request/claude_transcript.ndjson", Answer::Allow).await;
 
     let command = "Bash printf 'codex app-server approval fixture' > .codex-probe-write-action.txt";
     let conversation = conversation(&thread);
@@ -698,7 +698,7 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on() {
-    let (thread, _) = replay_answering("t3code/tool_call_denied_write/claude_transcript.ndjson", Answer::Deny).await;
+    let (thread, _) = replay_answering("borrowed/tool_call_denied_write/claude_transcript.ndjson", Answer::Deny).await;
 
     let write = "Write /tmp/claude-replay-tool_call_denied_write/.claude-denied-write.txt";
     assert_eq!(
@@ -714,7 +714,7 @@ async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_denied_with_words_tells_claude_the_words() {
-    let path = "t3code/tool_call_denied_write/claude_transcript.ndjson";
+    let path = "borrowed/tool_call_denied_write/claude_transcript.ndjson";
     let words = "  Write it to notes.md instead\n";
     let (thread, _, sent, _) = replay_answered(path, Answer::DenyWith(words.to_owned())).await;
 
@@ -2076,7 +2076,7 @@ async fn claudes_subagents_count_before_the_parent_finishes_and_only_once_afterw
         initialize(&mut lines, &mut output).await;
         let message = next(&mut lines).await;
         let uuid = message["uuid"].as_str().unwrap();
-        let recorded = Recording::read("t3code/claude_nested_subagent_model/claude_transcript.ndjson");
+        let recorded = Recording::read("borrowed/claude_nested_subagent_model/claude_transcript.ndjson");
         let (result, work) = recorded.processes[0][0].split_last().unwrap();
         write(&mut output, work, uuid).await;
 
@@ -3226,7 +3226,7 @@ async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
     let path = SocketPath::new();
-    let (thread, _, _) = Recording::read("t3code/subagent/claude_transcript.ndjson").replay_at(&path).await;
+    let (thread, _, _) = Recording::read("borrowed/subagent/claude_transcript.ndjson").replay_at(&path).await;
 
     let calls: Vec<_> = conversation(&thread).into_iter().filter(|(kind, _, _)| *kind == ToolCall).collect();
     assert_eq!(calls, [], "a subagent showed as a call");
@@ -3249,7 +3249,7 @@ async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
     let path = SocketPath::new();
-    let recording = Recording::read("t3code/claude_nested_subagent_model/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_nested_subagent_model/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
     let subagents = subagents(&path, thread.id, 2).await;
@@ -3276,7 +3276,7 @@ async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_in_the_background_ends_as_reported_and_runs_again_when_sent_a_message() {
     let path = SocketPath::new();
-    let recording = Recording::read("t3code/claude_background_subagent_lifecycle/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_background_subagent_lifecycle/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
     let subagents = subagents(&path, thread.id, 3).await;
@@ -3493,7 +3493,7 @@ fn named_work(thread: &Thread) -> Vec<(ItemKind, &str)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_background_subagent_that_outlives_its_parents_turn_shows_all_its_work_in_its_child() {
     let path = SocketPath::new();
-    let recording = Recording::read("t3code/claude_background_subagent_after_root/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_background_subagent_after_root/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
     let subagents = subagents(&path, thread.id, 1).await;
@@ -3513,7 +3513,7 @@ async fn a_background_subagent_that_outlives_its_parents_turn_shows_all_its_work
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_claude_runs_again_from_another_process_goes_on_in_the_child_it_had() {
     let path = SocketPath::new();
-    let recording = Recording::read("t3code/claude_subagent_resume_after_restart/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_subagent_resume_after_restart/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
     let subagents = subagents(&path, thread.id, 2).await;
@@ -3534,7 +3534,7 @@ fn restarted_under_subagent(
     settle: bool,
     answers: Vec<Vec<String>>,
 ) -> (Run, ThreadId, Arc<Mutex<Vec<Vec<Value>>>>) {
-    let recording = Recording::read("t3code/claude_background_subagent_after_root/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_background_subagent_after_root/claude_transcript.ndjson");
     let turn = &recording.processes[0][0];
     let cut = turn.iter().position(|line| line.contains("SUB_STEP_1")).unwrap() + 2;
     let begun = turn[..cut].to_vec();

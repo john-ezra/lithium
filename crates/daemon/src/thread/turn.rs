@@ -371,7 +371,7 @@ impl TurnState {
     pub(super) fn send_now(&self, log: &Log, message: ItemId, turn: ItemId) -> bool {
         let Some(running) = self.taking().filter(|_| log.thread().running_turn == Some(turn)) else { return false };
         let Some(waiting) = self.users_waiting(log, message) else { return false };
-        // One for another agent needs a turn of its own, as T3 Code has it wait for the one that runs.
+        // One for another agent needs a turn of its own.
         let here = waiting.agent.as_ref().is_none_or(|agent| *agent == log.thread().agent);
         let steers = here && !super::is_command(&waiting.text);
         steers && running.to_agent.send(FromUser::Steer(message)).is_ok()
