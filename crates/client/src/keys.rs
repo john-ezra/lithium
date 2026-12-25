@@ -37,7 +37,7 @@ struct Binding {
     key: Shortcut,
     command: Command,
     when: Option<(When, String)>,
-    /// An app-wide default must yield to a matching user rule even if a later layer handles that rule.
+    /// A direct shortcut from the table yields to a matching user rule even if a later layer handles it.
     fallback: bool,
 }
 
@@ -298,7 +298,7 @@ fn defaults(host: Host) -> Vec<Binding> {
             key: Shortcut::Key(Key::parse(key).expect("the table's keys are keys")),
             command: entry.command,
             when: None,
-            fallback: entry.place == CommandPlace::Anywhere,
+            fallback: true,
         });
         led.collect::<Vec<_>>().into_iter().chain(direct)
     });

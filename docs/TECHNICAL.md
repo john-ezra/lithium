@@ -367,7 +367,7 @@ Press `Leader a u`, type `/usage`, or click **Usage** to view live provider limi
 
 ## Keys
 
-Both apps use the same keys. You can reach every command in three steps. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release the leader, press the thing's letter, then the action's. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Keys pressed without a pause run at once and show nothing. Search and the command palette also have direct shortcuts. You can [bind your own](#custom-keybindings) for any command.
+Both apps use the same keys. You can reach every command in three steps. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release the leader, press the thing's letter, then the action's. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Keys pressed without a pause run at once and show nothing. Search, the command palette and switching threads and projects also have direct shortcuts. You can [bind your own](#custom-keybindings) for any command.
 
 An input method that claims `Ctrl+Space` for itself, as fcitx5 does unless told otherwise, takes the key before either app sees it. Free the key there, or [set another leader](#custom-keybindings).
 
@@ -392,7 +392,9 @@ The desktop app shows each list as a panel over its window. This is a thread's l
 
 Movement keys work directly. `Alt+Arrow` gives the keys to the pane or column on that side, `Ctrl+Alt+Arrow` moves the pane's edge, and `Shift+PageUp`, `Shift+PageDown`, `Ctrl+Shift+Home` and `Ctrl+Shift+End` scroll an embedded terminal's history. The first two are also in the pane's list. The bottom line names the keys for moving, editing or choosing in the current view, including the arrows, `PageUp`, `PageDown`, `Enter`, `Esc`, `Tab`, paste with `Ctrl+V`, and `/` to search in an empty pane. The desktop app's text fields also copy and cut with `Ctrl+C` and `Ctrl+X`.
 
-An embedded shell keeps every key except the leader and the keys for moving between panes and scrolling its history. The shell receives `Ctrl+P`, `Ctrl+K` and `Ctrl+C`. The leader reaches every command from inside the shell. `Leader v t` returns to the conversation. Press the leader twice to send it to the shell. Outside a shell `Ctrl+C` runs nothing in the terminal interface and says that `Leader s q` quits. In the desktop app it copies what is selected, and closing the window quits as `Leader s q` does, asking first where something typed would be lost.
+`Alt+PageUp` and `Alt+PageDown` move to the previous and next thread in the list, crossing project boundaries. `Ctrl+Alt+PageUp` and `Ctrl+Alt+PageDown` switch projects and resume the last thread you visited there.
+
+An embedded shell keeps every key except the leader and the keys for moving between panes, threads and projects and scrolling its history. The shell receives `Ctrl+P`, `Ctrl+K` and `Ctrl+C`. The leader reaches every command from inside the shell. `Leader v t` returns to the conversation. Press the leader twice to send it to the shell. Outside a shell `Ctrl+C` runs nothing in the terminal interface and says that `Leader s q` quits. In the desktop app it copies what is selected, and closing the window quits as `Leader s q` does, asking first where something typed would be lost.
 
 `Ctrl+P` or `Leader f f` searches commands, projects, threads and messages. `Ctrl+K` or `Leader f c` opens the command palette, the same as typing `>` in search. The terminal interface lists actions for the selected thread, project or pane first. `Leader p p` chooses a project. It moves an unstarted draft with its contents or resumes the last thread you visited in the project. Use `Leader t n` to start a new thread.
 
@@ -429,7 +431,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Add project to another machine | `project.addToMachine` | `Leader p a` | None | Active or highlighted project |
 | Open issues | `issues.open` | `Leader p i` | None | Page, side chat, and list |
 | Turn into project | `thread.turnIntoProject` | `Leader p t` | None | Active or highlighted thread without a project |
-| Next or previous project | `navigation.nextProject`, `navigation.previousProject` | `Leader p j`, `Leader p k` | None | Page, panes, and list |
+| Next or previous project | `navigation.nextProject`, `navigation.previousProject` | `Leader p j`, `Leader p k` | `Ctrl+Alt+PageDown`, `Ctrl+Alt+PageUp` | Page, panes, and list |
 | New thread | `chat.new` | `Leader t n` | None | The open conversation's project, or the highlighted row's while the projects list has the keys |
 | New thread without a project | `chat.newWithoutProject` | `Leader t w` | None | Anywhere but the terminal |
 | Rename thread | `thread.rename` | `Leader t r` | None | Open thread, side chat or highlighted thread |
@@ -443,7 +445,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Fork from a reply | `thread.fork` | `Leader t f` | None | Page, side chat, and list |
 | Stop thread | `thread.stop` | `Leader t x` | None | Page or running side chat |
 | Copy thread reference or PR link | `thread.copyReference` | `Leader t c` | None | Page, agent or side chat pane, list |
-| Next or previous thread | `navigation.nextThread`, `navigation.previousThread` | `Leader t j`, `Leader t k` | None | Page, panes, and list |
+| Next or previous thread | `navigation.nextThread`, `navigation.previousThread` | `Leader t j`, `Leader t k` | `Alt+PageDown`, `Alt+PageUp` | Page, panes, and list |
 | Jump to thread 1 to 9 | `thread.jump.1` to `thread.jump.9` | `Leader t 1` to `Leader t 9` | None | Page, list, panes except terminals |
 | Start a side chat | `thread.sideChat` | `Leader c n` | None | Thread page |
 | Add side chat to the thread's message | `sideChat.addToChat` | `Leader c a` | None | Side chat pane |
@@ -529,7 +531,7 @@ Put a JSON array in `userdata/keybindings.json`. The terminal interface and the 
 ```
 
 - `key` joins modifiers (`ctrl` or `control`, `alt` or `option`, `shift`, `cmd` or `meta`, and `mod` for `ctrl`) and a character or key name (`enter`, `esc`, `tab`, `space`, `up`, `f5`) with `+`. For a place under the leader, write `leader` and then the keys pressed after it, each apart by a space: a thing's letter and the action's key, as `leader p d`, or `leader w s left` for an action inside one of the pane's lists. Write `leader t shift+s` for uppercase S.
-- A rule with a direct key gives the command a shortcut pressed on its own, and leaves its place under the leader. The second rule above adds `Alt+D` for deleting a thread, which stays at `Leader t d`. If the command has a default direct shortcut, the rule replaces it. The fourth rule makes `F3` open search in place of `Ctrl+P`. If you assign `Ctrl+P` or `Ctrl+K` to another command, your rule takes priority wherever it applies.
+- A rule with a direct key gives the command a shortcut pressed on its own, and leaves its place under the leader. The second rule above adds `Alt+D` for deleting a thread, which stays at `Leader t d`. If the command has a default direct shortcut, the rule replaces it. The fourth rule makes `F3` open search in place of `Ctrl+P`. If you assign a default shortcut to another command, your rule takes priority wherever it applies.
 - A key bound to quitting stays an embedded shell's while the shell runs, so the last rule above quits with `Ctrl+C` everywhere else and still interrupts what runs in a terminal. In the desktop app that rule takes `Ctrl+C` from copying.
 - A rule with a `leader` key moves the command to that place and leaves its direct shortcuts. The third rule above moves choosing a project from `Leader p p` to `Leader p o`. The keys before the last must open one of the leader's lists.
 - A rule written as `leader` and one key, as files from before the three steps have them, still means the leader and then that key. The command shows in the first list after the things. On a thing's letter, the rule takes that letter and the thing's list can no longer be opened.

@@ -100,12 +100,13 @@ Run `lithium uninstall`. It previews what it removes, asks first, and keeps loca
 
 Run `lithium` or open the desktop app. The local daemon starts automatically. Press `Esc` at the project step if you want to start without a project.
 
-In both apps you can reach every command in three steps. Press and release the leader (`Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS), then press the letter for a thing and the letter for what to do to it. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. Inside an embedded terminal, the shell keeps `Ctrl+P` and `Ctrl+K`. Use the leader there. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
+In both apps you can reach every command in three steps. Press and release the leader (`Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS), then press the letter for a thing and the letter for what to do to it. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. Inside an embedded terminal, the shell keeps `Ctrl+P` and `Ctrl+K`. Use the leader there for search and commands. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
 
 - `Ctrl+P` or `Leader f f` searches commands, projects, threads, and messages.
 - `Ctrl+K` or `Leader f c` opens the command palette.
 - `Leader p p` chooses a project. It carries an unstarted draft with you or resumes work in the chosen project. `Leader p n` adds a folder.
-- `Leader t n` starts a new thread. `Leader v l` opens projects. `Leader t j` and `Leader t k` switch threads.
+- `Leader t n` starts a new thread. `Leader v l` opens projects.
+- `Alt+PageUp` and `Alt+PageDown` switch threads. Add `Ctrl` to switch projects. The leader equivalents are `Leader t k` and `Leader t j` for threads, `Leader p k` and `Leader p j` for projects.
 - `Leader a m` chooses the agent and model. `Leader a p` changes permissions.
 - `Leader v t` toggles terminals, from inside one too. `Alt+Arrow` moves between panes.
 - `Leader s s` opens Settings, `Leader s k` shows every key and `Leader s q` quits.
