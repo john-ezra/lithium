@@ -883,6 +883,37 @@ async fn a_machine_added_on_one_member_is_listed_by_every_member_and_each_links_
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_outage_preserves_work_between_peers_but_a_restart_requires_a_new_introduction() {
+    let [home, left, right] = [SocketPath::new(), SocketPath::new(), SocketPath::new()];
+    let [hub, parent, child] = [&home, &left, &right].map(|path| Daemon::start(path, "127.0.0.1:0"));
+    for (name, daemon) in [("Parent", &parent), ("Child", &child)] {
+        let (code, address) = code_for(&hub, name);
+        let join = MachinesRequest::Pair { name: "Hub".into(), address, alternates: vec![], code };
+        assert_eq!(daemon.ask(&join), MachinesAnswer::Done);
+    }
+    until("the members know each other", || {
+        parent.listed().iter().any(|m| m.name == "Child" && !m.addresses.is_empty())
+            && child.listed().iter().any(|m| m.name == "Parent" && !m.addresses.is_empty())
+    });
+    let hub_at = listening(&hub);
+    let child_at = listening(&child);
+    drop(Client::join_on(&left.0, "Child").await);
+    hub.stop();
+    until("the parent loses the hub", || !parent.member("Hub").connected);
+    drop(Client::join_on(&right.0, "Parent").await);
+    drop(Client::join_on(&left.0, "Child").await);
+    child.stop();
+    until("the work connection ends", || !parent.member("Child").connected);
+    let child = Daemon::start(&right, &child_at.to_string());
+    until("the child is listening again", || listening(&child) == child_at);
+    let (_, answer) = Client::link(&left.0, "Child").await;
+    assert!(matches!(answer, MachinesAnswer::Unreachable { .. }), "{answer:?}");
+    let hub = Daemon::start(&home, &hub_at.to_string());
+    until("both members are back with the hub", || hub.listed().iter().filter(|m| m.connected).count() == 2);
+    drop(Client::join_on(&left.0, "Child").await);
+}
+
 /// Windows keeps no private project files yet.
 #[cfg(unix)]
 #[tokio::test]

@@ -29,17 +29,6 @@ const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
-    EnvironmentStatus {
-        project: lithium_protocol::ProjectId,
-        expected: Box<super::projects::environment::Sharing>,
-    },
-    Environment {
-        project: lithium_protocol::ProjectId,
-        action: Box<lithium_protocol::environment::EnvironmentAction>,
-    },
-    PrivateFile {
-        request: Box<super::projects::environment::Transfer>,
-    },
     Hub {
         operation: Box<super::hub::Operation>,
     },
@@ -72,15 +61,6 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
-    EnvironmentStatus {
-        result: Result<std::collections::BTreeMap<String, String>, String>,
-    },
-    Environment {
-        result: Result<Box<lithium_protocol::environment::ProjectEnvironment>, String>,
-    },
-    PrivateFile {
-        bytes: Option<lithium_protocol::Bytes>,
-    },
     Hub {
         result: Result<super::hub::Outcome, String>,
     },
@@ -710,17 +690,6 @@ impl Machines {
                 Ok(Ok(None)) => None,
                 Ok(Err(_)) | Err(_) => return,
             };
-            if matches!(
-                request,
-                Some(Request::Environment { .. } | Request::EnvironmentStatus { .. } | Request::PrivateFile { .. })
-            ) {
-                let allowed = self.roster().is_ok_and(|roster| {
-                    roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
-                });
-                if !allowed {
-                    return;
-                }
-            }
             let answered = match request {
                 Some(Request::Hub { operation }) => Ok(Answer::Hub { result: self.hub_operation(caller, *operation) }),
                 Some(Request::Observe { since, confirmed, callbacks }) => {
@@ -738,15 +707,6 @@ impl Machines {
                 }
                 Some(Request::Manage { route, action }) => {
                     Ok(Answer::Managed { result: self.receive_management(caller, route, action).await })
-                }
-                Some(Request::EnvironmentStatus { project, expected }) => {
-                    Ok(Answer::EnvironmentStatus { result: self.shared_status(project, &expected).await })
-                }
-                Some(Request::Environment { project, action }) => {
-                    Ok(Answer::Environment { result: self.environment(project, *action).await.map(Box::new) })
-                }
-                Some(Request::PrivateFile { request }) => {
-                    Ok(Answer::PrivateFile { bytes: self.private_file(caller, *request).await.ok() })
                 }
                 Some(Request::Catalogue { packet }) => self
                     .catalogue_packet(caller, Some(*packet))
