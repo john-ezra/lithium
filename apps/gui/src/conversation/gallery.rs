@@ -3,7 +3,7 @@
 //! of every call it gathers, each once, under its line while it is closed and under its last step while it is open. A
 //! step gathered into a run shows none of its own.
 //!
-//! A reply's pictures show where it names them, each as large as one alone, and its other images as the words they were
+//! A reply's pictures show where it names them, each as large as a lone one, and its other images as the words they were
 //! written with: the Markdown view draws them through [`Images`], and loads nothing itself.
 
 use super::Conversation;

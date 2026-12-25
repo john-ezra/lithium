@@ -443,7 +443,7 @@ pub enum Ask {
     Organize(ThreadAt, OrganizeAction),
     /// What is kept for a thread deleted, named by the message that started it, goes: its saved panes.
     Forget(SendId),
-    /// The page goes to the project, one just added: a new thread with something typed in it moves there, and else the
+    /// The page goes to a project just added: a new thread with something typed in it moves there, and else the
     /// page shows the project's newest thread, or a new thread in it.
     Enter(ProjectAt),
     /// The chooser shows over what shows, choosing the project's defaults for its new threads.
