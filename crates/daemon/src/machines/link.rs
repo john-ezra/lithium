@@ -223,14 +223,15 @@ impl Machines {
     /// The link ends, wherever it has got to, once the member is switched off or removed.
     pub(crate) async fn link(self: &Arc<Self>, name: &str) -> Result<Channel, NoLink> {
         let unmade = |why| NoLink(Why::Unmade(why));
+        let unknown = || {
+            unmade(format!("this machine's group has no machine named {name}: pair with it first, with lithium pair"))
+        };
         let (key, addresses, cut, joining) = {
             // Held as the switch holds it, so that a link is either refused or among those the switch ends.
             let _writing = lock(&self.writing);
             let roster = self.roster().map_err(unmade)?;
             let Some((entry, local)) = roster.member(name) else {
-                return Err(unmade(format!(
-                    "this machine's group has no machine named {name}: pair with it first, with lithium pair"
-                )));
+                return Err(unknown());
             };
             if local.off {
                 return Err(unmade(format!(
@@ -288,8 +289,12 @@ impl Machines {
                 Err(fault) => tried.push((address, fault)),
             }
         }
-        if self.roster().is_ok_and(|r| r.is_member(&key) && !r.reviewed()) {
-            return Err(NoLink(Why::AwaitingReview));
+        // The dial, or a sync beside it, can be what tells this machine that it has left the group, and how the dial
+        // then failed depends on which came first.
+        match self.roster() {
+            Ok(roster) if !roster.is_member(&key) => return Err(unknown()),
+            Ok(roster) if !roster.reviewed() => return Err(NoLink(Why::AwaitingReview)),
+            _ => {}
         }
         let none = none(tried);
         self.dialed.failed(name, none.says(true));
