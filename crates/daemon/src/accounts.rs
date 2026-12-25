@@ -369,6 +369,8 @@ impl LoadedAccount {
 /// The first account of each provider that the file has no record of is first among its provider's.
 pub(crate) struct Accounts {
     path: PathBuf,
+    #[cfg(unix)]
+    pub(crate) preferences: crate::provider_preferences::Preferences,
     held: Mutex<Held>,
     /// By id, as the threads run on them.
     running: Mutex<HashMap<String, Account>>,
@@ -453,7 +455,19 @@ impl Accounts {
             }
         }
         let (running, asking) = (Mutex::default(), LimitsPoller::default());
-        Ok(Self { path, held: Mutex::new(held), running, asking, refreshing: Default::default(), list })
+        Ok(Self {
+            #[cfg(unix)]
+            preferences: crate::provider_preferences::Preferences::new(
+                path.with_file_name("provider-preferences.json"),
+                list.clone(),
+            ),
+            path,
+            held: Mutex::new(held),
+            running,
+            asking,
+            refreshing: Default::default(),
+            list,
+        })
     }
 
     /// The one a thread of the agent `name` runs on, started as `launching` says.
@@ -512,6 +526,10 @@ impl Accounts {
                     name: stored.name.clone(),
                     enabled: held.takes_work && held.enabled.contains(&stored.provider),
                     isolated: stored.home.is_some(),
+                    #[cfg(unix)]
+                    preferences: self.preferences.listed(&stored.id),
+                    #[cfg(windows)]
+                    preferences: Vec::new(),
                     missing_programs: held.missing.get(&stored.provider).cloned().unwrap_or_default(),
                     arguments: provider.takes_arguments.then(|| stored.arguments.clone()),
                     limits: self.limits(&stored.id).unwrap_or(unheard),
@@ -534,6 +552,10 @@ impl Accounts {
         let rename = matches!(change, AccountChange::Rename { .. });
         let provider = matches!(change, AccountChange::SetProviderEnabled { .. });
         let id = self.keep(agents, change)?;
+        #[cfg(unix)]
+        if profile || provider || !self.preferences.listed(&id).is_empty() {
+            self.preferences.refresh(daemon);
+        }
         if profile {
             daemon.machines.register_profiles();
         }
@@ -647,6 +669,7 @@ impl Accounts {
         let mut held = self.lock();
         let mut file = held.file();
         let (index, mut stored) = match &change {
+            AccountChange::SetPreference { .. } => return Err("This machine cannot edit provider preferences.".into()),
             AccountChange::SetProviderEnabled { provider, enabled } => {
                 let Some((kind, harness, setup)) = agents.providers().find(|(kind, ..)| kind == provider) else {
                     return Err(format!("unknown provider {provider}"));
@@ -709,7 +732,9 @@ impl Accounts {
         };
         let mut removed = false;
         match change {
-            AccountChange::SetProviderEnabled { .. } => unreachable!("provider choices apply to all accounts"),
+            AccountChange::SetPreference { .. } | AccountChange::SetProviderEnabled { .. } => {
+                unreachable!("handled before editing account records")
+            }
             AccountChange::Add { .. } | AccountChange::AddProfile { .. } => {}
             AccountChange::Rename { name, .. } => {
                 stored.name = held.named(&name, &stored.provider, stored.home.is_some(), Some(&stored.id))?;
@@ -787,6 +812,11 @@ pub(crate) async fn detect(daemon: Arc<crate::Daemon>) {
     loop {
         let takes_work = standing.borrow_and_update().takes_work();
         daemon.accounts().refresh(daemon.agents(), daemon.remembered(), takes_work);
+        #[cfg(unix)]
+        if takes_work {
+            let daemon = daemon.clone();
+            let _ = tokio::task::spawn_blocking(move || daemon.accounts().preferences.refresh(&daemon)).await;
+        }
         tokio::select! {
             _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if takes_work => {}
             _ = standing.changed() => {}

@@ -524,6 +524,7 @@ mod tests {
                 provider: "claude".into(),
                 enabled: true,
                 isolated: false,
+                preferences: vec![],
                 missing_programs: vec![],
                 name: "Claude".into(),
                 arguments: None,

@@ -544,6 +544,7 @@ mod tests {
             provider: "codex".into(),
             enabled: false,
             isolated: false,
+            preferences: Vec::new(),
             missing_programs: vec![],
             name: "Codex".into(),
             arguments: None,

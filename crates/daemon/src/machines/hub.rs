@@ -41,15 +41,38 @@ pub(super) struct Candidate {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct Published {
+    pub value: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) enum Change {
     Distribute(Box<DistributionChange>),
+    ProviderDefault {
+        provider: String,
+        key: lithium_protocol::ProviderSetting,
+        expected: Option<Published>,
+        value: Option<String>,
+    },
     Environment(Box<super::projects::environment::Change>),
-    Project { owner: PublicKey, project: lithium_protocol::ProjectId, change: lithium_protocol::request::ProjectChange },
-    Preferences { target: PublicKey, action: lithium_protocol::preferences::PreferenceAction },
+    Project {
+        owner: PublicKey,
+        project: lithium_protocol::ProjectId,
+        change: lithium_protocol::request::ProjectChange,
+    },
+    Preferences {
+        target: PublicKey,
+        action: lithium_protocol::preferences::PreferenceAction,
+    },
     Admit(Candidate),
     // A hub predating review must refuse the request instead of ignoring a condition on Admit.
-    Approve { candidate: Candidate, expected: GroupPreview },
-    Remove { key: PublicKey },
+    Approve {
+        candidate: Candidate,
+        expected: GroupPreview,
+    },
+    Remove {
+        key: PublicKey,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +82,7 @@ pub(super) enum Operation {
     Prepare { roster: Box<Shared> },
     // Earlier hubs would accept the move but discard the unknown distribution field.
     PrepareWithSkills { roster: Box<Shared> },
+    PrepareWithProviderDefaults { roster: Box<Shared> },
     Transfer { roster: Box<Shared> },
 }
 
@@ -140,6 +164,18 @@ impl Roster {
                     return Err("Skill distribution changed. Refresh and review the machines again.".into());
                 }
                 authority.distribution = change.desired;
+            }
+            Change::ProviderDefault { provider, key, expected, value } => {
+                if !matches!(provider.as_str(), "claude" | "codex")
+                    || value.as_ref().is_some_and(|v| !key.accepts(&provider, v))
+                {
+                    return Err("Choose a supported provider preference.".into());
+                }
+                let defaults = authority.preferences.providers.entry(provider).or_default();
+                if defaults.get(&key) != expected.as_ref().map(|e| &e.value) {
+                    return Err("The group default changed. Review it and try again.".into());
+                }
+                defaults.insert(key, value);
             }
             Change::Environment(change) => authority.projects.change_environment(caller, *change)?,
             Change::Preferences { target, action } => {
@@ -357,7 +393,9 @@ impl Machines {
                 }
                 Ok(Outcome::Applied(Box::new(roster.told_to(&caller))))
             }
-            Operation::Prepare { roster: shared } | Operation::PrepareWithSkills { roster: shared } => {
+            Operation::Prepare { roster: shared }
+            | Operation::PrepareWithSkills { roster: shared }
+            | Operation::PrepareWithProviderDefaults { roster: shared } => {
                 self.require_listener()?;
                 if roster.hub() != Some(caller)
                     || shared.authority.as_ref().is_none_or(|a| a.hub != caller || Some(a.group) != roster.group_id())
@@ -421,7 +459,9 @@ impl Machines {
         if frozen.hub() == Some(own) {
             let prepare = async {
                 let roster = Box::new(frozen.shared());
-                let request = if roster.authority.as_ref().is_some_and(|a| !unselected(&a.distribution)) {
+                let request = if roster.authority.as_ref().is_some_and(|a| !a.preferences.providers.is_empty()) {
+                    Operation::PrepareWithProviderDefaults { roster }
+                } else if roster.authority.as_ref().is_some_and(|a| !unselected(&a.distribution)) {
                     Operation::PrepareWithSkills { roster }
                 } else {
                     Operation::Prepare { roster }

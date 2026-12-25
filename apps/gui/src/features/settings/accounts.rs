@@ -18,18 +18,13 @@ use lithium_client::limits::{self, Form};
 use lithium_client::machine::Machine;
 use lithium_client::models::provider_name;
 use lithium_client::response::Response;
-use lithium_client::settings::{LaunchAsk, add_account, launch_label, removal_question};
+use lithium_client::settings::launch::{self, Action, LaunchAsk, removal_question};
 
-/// A row of the page: an account, or its launch arguments, by the account's place as listed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Row {
-    NewAccount(usize),
-    Account(usize),
-    Arguments(usize),
-}
+pub type Row = launch::Row<usize>;
 
 pub struct Accounts {
     pub(super) machine: Machine,
+    options: launch::Options,
     /// What is asked, and of which account by its id, or of which provider for a new preset.
     asking: Option<(LaunchAsk, String)>,
     /// The field the answer is typed in.
@@ -52,7 +47,16 @@ fn accounts(machine: Machine, cx: &App) -> Vec<Account> {
 impl Accounts {
     pub fn new(machine: Machine, window: &mut Window, cx: &mut App) -> Self {
         let field = cx.new(|cx| InputState::new(window, cx));
-        Self { machine, asking: None, field, changing: Vec::new(), said: None, removing: None, room: px(0.) }
+        Self {
+            machine,
+            options: launch::Options::default(),
+            asking: None,
+            field,
+            changing: Vec::new(),
+            said: None,
+            removing: None,
+            room: px(0.),
+        }
     }
 
     pub fn title(&self, cx: &App) -> String {
@@ -73,20 +77,9 @@ impl Accounts {
                 provider = Some(account.provider.clone());
                 lines.push(Line::Heading(provider_name(&account.provider).to_owned()));
             }
-            let row = |row, name: &str, said: String| Line::Choice {
-                mark: Mark::Act(Act::Account(row)),
-                name: name.to_owned(),
-                said,
-                chosen: false,
-            };
-            if let Some(label) = add_account(account) {
-                lines.push(row(Row::NewAccount(at), &label, String::new()));
-            }
-            lines.push(row(Row::Account(at), &launch_label(account), String::new()));
-            if let Some(arguments) = &account.arguments {
-                let said = if arguments.is_empty() { "none".to_owned() } else { arguments.clone() };
-                lines.push(row(Row::Arguments(at), "Launch arguments", said));
-            }
+            lines.extend(self.options.lines(account, at).into_iter().map(|launch::Line { row, name, said }| {
+                Line::Choice { mark: Mark::Act(Act::Account(row)), name, said, chosen: false }
+            }));
         }
         if lines.is_empty() {
             lines.push(Line::Said("No presets yet.".to_owned()));
@@ -175,18 +168,13 @@ impl Accounts {
         window.focus(&self.field.focus_handle(cx), cx);
     }
 
-    /// Enter on a row: its arguments are edited.
-    pub fn chose(&mut self, row: Row, window: &mut Window, cx: &mut App) {
-        if let Row::NewAccount(at) = row
-            && let Some(account) = accounts(self.machine, cx).get(at)
-        {
-            self.ask(LaunchAsk::NewAccount, account.provider.clone(), String::new(), window, cx);
-        }
-        if let Row::Arguments(at) = row
-            && let Some(account) = accounts(self.machine, cx).get(at).cloned()
-        {
-            let typed = account.arguments.unwrap_or_default();
-            self.ask(LaunchAsk::Arguments, account.id, typed, window, cx);
+    pub fn chose(&mut self, row: Row, inherit: bool, window: &mut Window, cx: &mut App) {
+        let accounts = accounts(self.machine, cx);
+        let Some(account) = accounts.get(*row.account()) else { return };
+        match self.options.choose(&row, account, inherit) {
+            Some(Action::Ask(ask, target, text)) => self.ask(ask, target, text, window, cx),
+            Some(Action::Change(change)) => self.change(change, cx),
+            None => {}
         }
     }
 
@@ -206,12 +194,23 @@ impl Accounts {
                 "escape" if plain => self.asking = None,
                 "enter" if plain => {
                     let (of, typed) = (of.clone(), self.field.read(cx).value().to_string());
-                    let change = asking.change(of, typed);
-                    self.asking = None;
-                    self.change(change, cx);
+                    match asking.change(of, typed) {
+                        Ok(change) => {
+                            self.asking = None;
+                            self.change(change, cx);
+                        }
+                        Err(why) => self.said = Some(why),
+                    }
                 }
                 _ => return (false, None),
             }
+            return (true, None);
+        }
+        if let Some(row @ Row::Preference(..)) = row
+            && keystroke.key == "r"
+            && !keystroke.modifiers.modified()
+        {
+            self.chose(row, true, window, cx);
             return (true, None);
         }
         let Some(Row::Account(at)) = row else { return (false, None) };
@@ -267,20 +266,12 @@ impl Accounts {
 
     /// The keys of the row marked, or of what is asked.
     pub fn hints(&self, row: Option<Row>, cx: &App) -> Vec<Hint> {
-        if self.asking.is_some() {
-            return vec![Hint::own("enter", "save"), Hint::own("esc", "cancel")];
+        if let Some((ask, _)) = &self.asking {
+            let action = ask.submit(&self.field.read(cx).value());
+            return vec![Hint::own("enter", action), Hint::own("esc", "cancel")];
         }
-        let Some(Row::Account(at)) = row else { return Vec::new() };
-        let Some(account) = accounts(self.machine, cx).get(at).cloned() else { return Vec::new() };
-        let mut keys = Vec::new();
-        if account.arguments.is_some() {
-            keys.push(Hint::own("a", "add preset"));
-        }
-        keys.push(Hint::own("r", "rename"));
-        if !account.is_first() {
-            keys.push(Hint::own("d", "remove"));
-        }
-        keys
+        let Some(row) = row else { return Vec::new() };
+        accounts(self.machine, cx).get(*row.account()).map(|account| row.hints(account)).unwrap_or_default()
     }
 }
 

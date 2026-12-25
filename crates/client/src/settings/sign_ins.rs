@@ -192,6 +192,7 @@ mod tests {
             name: "Codex".into(),
             enabled: true,
             isolated: false,
+            preferences: Vec::new(),
             missing_programs: vec![],
             arguments: None,
             limits: Limits::NotYetKnown,

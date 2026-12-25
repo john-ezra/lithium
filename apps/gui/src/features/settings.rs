@@ -93,9 +93,7 @@ impl Act {
     fn does(self) -> &'static str {
         match self {
             Act::Chose(choice) => choice.does(),
-            Act::Account(accounts::Row::NewAccount(_)) => "add",
-            Act::Account(accounts::Row::Arguments(_)) => "edit",
-            Act::Account(accounts::Row::Account(_)) => "",
+            Act::Account(_) => "",
             Act::Updates(act) => act.does(),
             Act::Notify(_) | Act::Configure(_) => "choose",
             Act::Project(row) => row.does(),
@@ -424,7 +422,8 @@ impl Settings {
             }
             Act::Account(row) => {
                 if let Some(accounts) = &mut self.accounts {
-                    accounts.chose(row, window, cx);
+                    accounts.chose(row, false, window, cx);
+                    self.said = accounts.take_said();
                 }
             }
             Act::Updates(updates::Act::Manage(Manage::Install(only))) => {
@@ -636,6 +635,7 @@ impl View for Settings {
                 _ => None,
             };
             let typing = accounts.typing();
+            self.said = None;
             let lines = accounts.lines(cx);
             let row = row.or_else(|| match Self::marks(&lines).first() {
                 Some(Mark::Act(Act::Account(row))) => Some(*row),

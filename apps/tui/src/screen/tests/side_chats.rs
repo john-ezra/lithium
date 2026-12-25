@@ -449,6 +449,7 @@ fn reconnect_uses_the_focused_side_chats_own_login() {
         provider: "claude".into(),
         enabled: true,
         isolated: id != "claude",
+        preferences: vec![],
         missing_programs: vec![],
         name: id.into(),
         arguments: Some(String::new()),
