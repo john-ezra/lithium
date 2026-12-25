@@ -63,6 +63,7 @@ impl Settings {
             _ => self.visible_detail(held).and_then(|item| item.title(held)),
         };
         let title = match () {
+            _ if self.logins.showing() => "Private sign-in".into(),
             _ if let Some(editor) = &self.environment => environment::title(editor, app, held),
             _ if let Some(page) = self.adding.page() => page.title(),
             _ if let Some(homing) = self.homing.and_then(|of| projects::homing(&held.projects, of)) => {
@@ -126,6 +127,7 @@ impl Settings {
         let footer = if self.page.is_none() && !navigation::wide(app) { self.navigation.footer() } else { &self.keys };
         footer.set_text(match &self.asking {
             Some(asking) => asking.choice.draw(app, &self.named, width, height),
+            None if let Some(hints) = self.logins.hints() => self.named.row(app, hints, width),
             None if let Some(editor) = &self.environment => {
                 self.named.row(app, environment::hints(editor, self.cursor), width)
             }
@@ -168,7 +170,8 @@ impl Settings {
         let at = self.page.map(Mark::Section).or(self.at);
         self.view.visible(wide || !preview);
         if wide || preview {
-            let clickable = self.asking.is_none()
+            let clickable = !self.logins.showing()
+                && self.asking.is_none()
                 && self.environment.is_none()
                 && self.adding.page().is_none()
                 && self.configuration.input.is_none()
@@ -304,7 +307,7 @@ impl Settings {
             }
         }
         // Read-only pages can have a Back row. It must not pin the window to the bottom.
-        if self.page == Some(Section::Configuration) && self.configuration.reading() {
+        if self.logins.showing() || self.page == Some(Section::Configuration) && self.configuration.reading() {
             selected = None;
         }
         let shown = self.window.show(drawn.len(), room, selected);

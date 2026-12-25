@@ -20,6 +20,7 @@ enum State<T> {
     AfterRefresh(T),
     Checking(T),
     Said(String),
+    Email(String),
 }
 
 impl<T> Default for SignIns<T> {
@@ -74,6 +75,14 @@ impl<T> SignIns<T> {
         }
     }
 
+    pub(super) fn address(&self, machine: Machine, agent: &str) -> Option<&str> {
+        let check = self.checks.iter().find(|check| check.agent == agent)?;
+        match &check.state {
+            State::Email(address) if self.showing(machine) => Some(address),
+            _ => None,
+        }
+    }
+
     pub fn label(&self, machine: Machine, agent: &str) -> Option<&str> {
         if !self.showing(machine) {
             return None;
@@ -81,7 +90,7 @@ impl<T> SignIns<T> {
         let check = self.checks.iter().find(|check| check.agent == agent)?;
         Some(match &check.state {
             State::AfterRefresh(_) | State::Checking(_) => "Checking…",
-            State::Said(label) => label,
+            State::Said(label) | State::Email(label) => label,
         })
     }
 }
@@ -103,11 +112,14 @@ impl<T: Copy + Eq> SignIns<T> {
                     check.state = checking(ask(machine, check.agent.clone()));
                 }
                 State::Checking(t) | State::AfterRefresh(t) if t == ticket => {
-                    check.state = State::Said(match reply {
-                        Some(Response::Agent(AgentResponse::SignIn(status))) => label(status).into(),
-                        Some(Response::Refused(reason)) => reason.clone(),
-                        _ => label(&SignIn::Unavailable).into(),
-                    });
+                    check.state = match reply {
+                        Some(Response::Agent(AgentResponse::SignIn(SignIn::Email(email)))) => {
+                            State::Email(email.clone())
+                        }
+                        Some(Response::Agent(AgentResponse::SignIn(status))) => State::Said(label(status).into()),
+                        Some(Response::Refused(reason)) => State::Said(reason.clone()),
+                        _ => State::Said(label(&SignIn::Unavailable).into()),
+                    };
                 }
                 _ => {}
             }
@@ -119,7 +131,7 @@ fn checking<T>(ticket: Option<T>) -> State<T> {
     ticket.map_or_else(|| State::Said(label(&SignIn::Unavailable).into()), State::Checking)
 }
 
-fn label(status: &SignIn) -> &str {
+pub(super) fn label(status: &SignIn) -> &str {
     match status {
         SignIn::Email(address) => address,
         SignIn::SignedIn => "Signed in",

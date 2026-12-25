@@ -100,7 +100,7 @@ pub trait Dialog: Feature {
 
     fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction>;
 
-    fn paste(&mut self, _app: &App, _text: &str) -> DialogOutcome {
+    fn paste(&mut self, _app: &App, _text: &str, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         DialogOutcome::Passed
     }
 
