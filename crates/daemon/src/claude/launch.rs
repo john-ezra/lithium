@@ -183,39 +183,49 @@ fn in_folder(value: &str, folder: &Path) -> PathBuf {
 
 /// JSON with comments and trailing commas passed over.
 fn object(text: &str) -> Option<Map<String, Value>> {
-    let uncommented = outside_strings(text, |rest| {
-        if let Some(comment) = rest.strip_prefix("//") {
-            return Some((" ", 2 + comment.find(['\n', '\r']).unwrap_or(comment.len())));
-        }
-        let end = rest.strip_prefix("/*")?.find("*/")?;
-        Some((" ", 2 + end + 2))
-    });
-    let plain = outside_strings(&uncommented, |rest| {
-        let after = rest.strip_prefix(',')?;
-        after.trim_start().starts_with(['}', ']']).then_some(("", 1))
-    });
-    serde_json::from_str(&plain).ok()
+    serde_json::from_str(&without_trailing_commas(&uncommented(text))).ok()
 }
 
-/// `replaced` is given the text from a point on, and returns what to put there and how many bytes it replaces, or
-/// `None` to keep the character.
-fn outside_strings(text: &str, replaced: impl Fn(&str) -> Option<(&'static str, usize)>) -> String {
+pub(crate) fn uncommented(text: &str) -> String {
+    masked(text, |rest| {
+        if let Some(comment) = rest.strip_prefix("//") {
+            return Some(2 + comment.find(['\n', '\r']).unwrap_or(comment.len()));
+        }
+        let end = rest.strip_prefix("/*")?.find("*/")?;
+        Some(2 + end + 2)
+    })
+}
+
+pub(crate) fn without_trailing_commas(text: &str) -> String {
+    masked(text, |rest| {
+        let after = rest.strip_prefix(',')?;
+        after.trim_start().starts_with(['}', ']']).then_some(1)
+    })
+}
+
+/// Mask outside strings byte for byte so a parsed value still locates the original text in settings.json.
+fn masked(text: &str, length: impl Fn(&str) -> Option<usize>) -> String {
     let (mut kept, mut rest) = (String::with_capacity(text.len()), text);
     while let Some(c) = rest.chars().next() {
-        let (by, taken) = match c {
-            '"' => {
-                let mut escaped = false;
-                let end = rest[1..].find(|c| {
-                    let closing = c == '"' && !escaped;
-                    escaped = c == '\\' && !escaped;
-                    closing
-                });
-                let end = end.map_or(rest.len(), |end| end + 2);
-                (&rest[..end], end)
-            }
-            _ => replaced(rest).unwrap_or((&rest[..c.len_utf8()], c.len_utf8())),
+        if c != '"'
+            && let Some(n) = length(rest)
+        {
+            kept.extend(std::iter::repeat_n(' ', n));
+            rest = &rest[n..];
+            continue;
+        }
+        let taken = if c == '"' {
+            let mut escaped = false;
+            let end = rest[1..].find(|c| {
+                let closing = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                closing
+            });
+            end.map_or(rest.len(), |end| end + 2)
+        } else {
+            c.len_utf8()
         };
-        kept.push_str(by);
+        kept.push_str(&rest[..taken]);
         rest = &rest[taken..];
     }
     kept
