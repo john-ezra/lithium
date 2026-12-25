@@ -1,5 +1,6 @@
 //! Every read goes through the user's own `gh`. What a watch has told is kept with the link, so each change is told
-//! once, across the daemon's restarts too.
+//! once, across the daemon's restarts too. News that comes during a turn waits for the turn's end, when the pull request
+//! is read again and told as it then stands, so that the agent hears nothing its own turn overtook.
 
 use crate::daemon::Daemon;
 use crate::github::Target;
@@ -532,17 +533,31 @@ struct ActiveWatch {
     watch: PullRequestWatch,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    All,
+    /// Those yet to be read, or whose news a turn kept from being told.
+    Owed,
+}
+
+fn key(host: &str, repository: &str, number: u64) -> String {
+    format!("{host}/{repository}#{number}")
+}
+
 pub(crate) async fn run(daemon: Arc<Daemon>) {
     let mut memory = Memory::default();
     let mut sweeps = tokio::time::interval(SWEEP);
     sweeps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        sweeps.tick().await;
-        look(&daemon, &mut memory, now()).await;
+        let scope = tokio::select! {
+            _ = sweeps.tick() => Scope::All,
+            () = daemon.syncing().watcher_free.notified() => Scope::Owed,
+        };
+        look(&daemon, &mut memory, scope, now()).await;
     }
 }
 
-pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
+pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now: u64) {
     let mut groups: Vec<(String, Target, Vec<ActiveWatch>)> = Vec::new();
     for thread in daemon.threads() {
         for link in thread.pull_requests().links() {
@@ -554,7 +569,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
                 continue;
             }
             let Some(target) = target_of(&link) else { continue };
-            let key = format!("{}/{}#{}", link.host, link.repository, link.number);
+            let key = key(&link.host, &link.repository, link.number);
             let watched = ActiveWatch { thread: thread.clone(), link, watch };
             match groups.iter_mut().find(|(held, ..)| *held == key) {
                 Some((.., members)) => members.push(watched),
@@ -582,6 +597,9 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
     };
     for (key, target, members) in groups {
         let kept = memory.0.entry(key).or_default();
+        if scope == Scope::Owed && kept.read_at.is_some() {
+            continue;
+        }
         let git = daemon.git();
         let folders: Vec<_> = members.iter().map(|member| PathBuf::from(member.thread.folder())).collect();
         let folder = target.folder_for_link(git, folders).await;
@@ -640,7 +658,11 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         }
     }
     for (thread, reads) in found {
-        thread.pull_requests().read_watches(reads);
+        for (host, repository, number) in thread.pull_requests().read_watches(reads) {
+            if let Some(kept) = memory.0.get_mut(&key(&host, &repository, number)) {
+                kept.read_at = None;
+            }
+        }
     }
 }
 

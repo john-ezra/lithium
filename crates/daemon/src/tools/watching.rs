@@ -14,9 +14,9 @@ pub(super) const WATCH: Tool = Tool {
     title: "Watch pull request",
     description: "Watches an open pull request for this thread, linking it if it is not. Lithium wakes you when \
                   checks fail, when required checks pass, on new comments or reviews, on conflicts, and once on merge \
-                  or close unless you did that with `gh`. Handle old comments first: only new ones wake you. After \
-                  this call, end your turn. The watch stays on, so do not call this again on a wake. A wake is no \
-                  decision to merge: check that the pull request is ready yourself.",
+                  or close, unless you merged it yourself or closed it with `gh`. Handle old comments first: only new \
+                  ones wake you. After this call, end your turn. The watch stays on, so do not call this again on a \
+                  wake. A wake is no decision to merge: check that the pull request is ready yourself.",
     input: || {
         let mut schema = target_input();
         schema["properties"]["until"] = json!({
@@ -118,12 +118,14 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use crate::thread::{SentMessage, Thread};
+    use crate::thread::{Changes, SentMessage, Thread};
     use crate::watch;
     use lithium_protocol::{ItemKind, SendId, ThreadEvent};
     use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
 
     const GH: &str = r#"#!/bin/sh
 echo "$*" >> "$0.log"
@@ -133,6 +135,9 @@ case "$1 $2" in
       *'If-None-Match: "v1"'*) printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1;;
     esac
     printf 'HTTP/2.0 200 OK\r\nEtag: "v1"\r\n\r\n{"head":{"sha":"abc1234"}}';;
+  'pr view') if [ -e "$0.merged" ]; then state=MERGED; else state=OPEN; fi
+    echo "{\"url\":\"https://github.com/owner/repo/pull/7\",\"state\":\"$state\",\"headRefOid\":\"abc1234\"}";;
+  'pr merge') touch "$0.merged";;
   *) exit 1;;
 esac
 "#;
@@ -171,6 +176,14 @@ esac
         let Value::Object(arguments) = json!({"url": URL}) else { unreachable!() };
         let said = (WATCH.call)(caller, arguments).await.map_err(|failure| failure.message).unwrap();
         (daemon, thread, said, bin)
+    }
+
+    async fn turn_ends(events: &mut Changes) {
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+    }
+
+    fn quick() -> Agents {
+        Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::ZERO)))
     }
 
     fn summaries(thread: &Thread) -> Vec<String> {
@@ -217,8 +230,8 @@ esac
         let directory = TestDirectory::new();
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
-            let (daemon, thread, said, bin) = watching(&directory, agents).await;
+            let (daemon, thread, said, bin) = watching(&directory, quick()).await;
+            let (_, mut events) = thread.subscribe().unwrap();
             let reads = || std::fs::read_to_string(bin.join("gh.log")).unwrap().matches("api graphql").count();
 
             let failed = json!({"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"});
@@ -228,8 +241,9 @@ esac
             });
             std::fs::write(bin.join("pull.json"), pull("OPEN", &[failed], json!([review]))).unwrap();
             let mut memory = watch::Memory::default();
-            watch::look(&daemon, &mut memory, watch::now()).await;
-            watch::look(&daemon, &mut memory, watch::now()).await;
+            watch::look(&daemon, &mut memory, watch::Scope::All, watch::now()).await;
+            turn_ends(&mut events).await;
+            watch::look(&daemon, &mut memory, watch::Scope::All, watch::now()).await;
 
             assert_eq!((&said["watching"], &said["checksState"]), (&json!(true), &json!("pending")), "{said}");
             assert_eq!(summaries(&thread), ["#7: checks failed, new comments"]);
@@ -248,8 +262,8 @@ esac
         let directory = TestDirectory::new();
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
-            let (daemon, thread, _, bin) = watching(&directory, agents).await;
+            let (daemon, thread, _, bin) = watching(&directory, quick()).await;
+            let (_, mut events) = thread.subscribe().unwrap();
             let done = |name: &str, conclusion: &str| {
                 let required = name == "check";
                 json!({"__typename": "CheckRun", "name": name, "status": "COMPLETED", "conclusion": conclusion, "isRequired": required})
@@ -263,7 +277,8 @@ esac
                 std::fs::write(bin.join("pull.json"), pull("OPEN", &checks, json!([]))).unwrap();
                 // The stand-in answers every probe with 304, so only the long refresh reads it again.
                 now += 60 * 60_000;
-                watch::look(&daemon, &mut memory, now).await;
+                watch::look(&daemon, &mut memory, watch::Scope::All, now).await;
+                turn_ends(&mut events).await;
             }
 
             // The optional check ran again before the last read.
@@ -296,15 +311,82 @@ esac
             let (daemon, thread, _, bin) = watching(&directory, agents).await;
             let (_, mut events) = thread.subscribe().unwrap();
             thread.send(SentMessage::typed("Merge it.")).unwrap();
-            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+            turn_ends(&mut events).await;
             let mut memory = watch::Memory::default();
-            watch::look(&daemon, &mut memory, watch::now()).await;
+            watch::look(&daemon, &mut memory, watch::Scope::All, watch::now()).await;
 
             std::fs::write(bin.join("pull.json"), pull("MERGED", &[running()], json!([]))).unwrap();
             // The stand-in answers every probe with 304, so only the long refresh reads it again.
-            watch::look(&daemon, &mut memory, watch::now() + 60 * 60_000).await;
+            watch::look(&daemon, &mut memory, watch::Scope::All, watch::now() + 60 * 60_000).await;
 
             assert_eq!(summaries(&thread), ["#7: merged, stopped watching"]);
+        });
+    }
+
+    #[test]
+    fn a_merge_the_agent_made_with_the_tool_wakes_nothing() {
+        let directory = TestDirectory::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::default()));
+            let (daemon, thread, _, bin) = watching(&directory, agents).await;
+            let caller = Caller { daemon: daemon.clone(), thread: thread.id() };
+            let asked = json!({"number": 7, "repository": "owner/repo", "expectedHeadSha": "abc1234"});
+            let merged = (super::super::pull_requests::MERGE.call)(caller, asked.as_object().unwrap().clone()).await;
+            assert_eq!(merged.map_err(|failure| failure.message).unwrap()["state"], "merged");
+
+            std::fs::write(bin.join("pull.json"), pull("MERGED", &[running()], json!([]))).unwrap();
+            watch::look(&daemon, &mut watch::Memory::default(), watch::Scope::All, watch::now()).await;
+
+            assert_eq!(summaries(&thread), [""; 0]);
+        });
+    }
+
+    /// Its turn lasts until it is told to end it.
+    struct Working(Arc<Notify>);
+
+    impl Agent for Working {
+        fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+            Box::pin(async move {
+                turn.handing_over()?;
+                let reply = turn.start_item(ItemKind::AssistantText, "Working.");
+                self.0.notified().await;
+                turn.complete(reply);
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn what_changes_during_a_turn_is_told_once_it_ends_as_it_then_stands() {
+        let directory = TestDirectory::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let ending = Arc::new(Notify::new());
+            let working = ending.clone();
+            let agents = Agents::new().register("working", move |_, _| Box::new(Working(working.clone())));
+            let (daemon, thread, _, bin) = watching(&directory, agents).await;
+            let mut memory = watch::Memory::default();
+            let began = watch::now();
+            watch::look(&daemon, &mut memory, watch::Scope::All, began).await;
+            let (_, mut events) = thread.subscribe().unwrap();
+            thread.send(SentMessage::typed("Carry on.")).unwrap();
+            while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnStarted { .. }) {}
+
+            let done = |conclusion: &str| {
+                json!({"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": conclusion})
+            };
+            for (hours, conclusion) in [(1, "FAILURE"), (2, "SUCCESS")] {
+                std::fs::write(bin.join("pull.json"), pull("OPEN", &[done(conclusion)], json!([]))).unwrap();
+                // The stand-in answers every probe with 304, so only the long refresh would read it again.
+                watch::look(&daemon, &mut memory, watch::Scope::All, began + hours * 60 * 60_000).await;
+            }
+            ending.notify_one();
+            turn_ends(&mut events).await;
+            // With neither a refresh due nor a change GitHub tells of, only the news owed asks for this read.
+            watch::look(&daemon, &mut memory, watch::Scope::Owed, began).await;
+
+            assert_eq!(summaries(&thread), ["#7: checks passed"]);
         });
     }
 }
