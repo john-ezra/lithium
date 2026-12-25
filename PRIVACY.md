@@ -36,7 +36,7 @@ A full `lithium uninstall` keeps local data by default. Its optional cleanup del
 
 ## What paired machines share
 
-Pair only your own machines. Members can run agents with the accounts signed in on each other. They use direct encrypted links to open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
+Pair only your own machines. Members can run agents with the accounts signed in on each other. The hub knows which machines ask to connect. Conversations, terminals and private project files travel directly between the machines using them over encrypted connections. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
 
 Your hub handles remote updates, startup at login, machine kind and library settings. It can read the requests and replies it forwards over encrypted links. These can include installed versions, skill names, file paths and configuration choices. When the hub forwards a library conflict review between other machines, the owner leaves out the file excerpts. Each machine downloads its own updates.
 

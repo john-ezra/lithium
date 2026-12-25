@@ -9,6 +9,7 @@ use lithium_protocol::machines::{MachineKind, Member, PairingGoal, PairingPlan};
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::path::Path;
+use tokio::sync::mpsc;
 
 struct Daemon {
     machines: Arc<Machines>,
@@ -48,11 +49,12 @@ impl Daemon {
         self.listen_for_links(mpsc::unbounded_channel().0).await
     }
 
-    async fn listen_for_links(&mut self, serve: mpsc::UnboundedSender<DuplexStream>) -> SocketAddr {
+    async fn listen_for_links(&mut self, serve: mpsc::UnboundedSender<Channel>) -> SocketAddr {
         let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
         let first = place.bind().await;
         let address = first.as_ref().unwrap().1;
-        self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first, serve)));
+        self.machines.work.listening(serve);
+        self.listening = Some(tokio::spawn(self.machines.clone().listen(place, first)));
         address
     }
 
@@ -412,16 +414,16 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     let address = target.listen_for_links(serve).await;
     let code = target.allow("Laptop").await;
     assert_eq!(caller.pair("Desk", address, &code).await, MachinesAnswer::Done);
-    let (mut stream, mut transport) =
+    let (mut stream, _transport) =
         link::dial(LINK, address, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
             .await
             .map_err(|_| "handshake failed")
             .unwrap();
 
-    // The original link permits the server to greet the caller before the caller proves it received the reply.
-    let mut server = links.recv().await.unwrap();
-    server.write_all(b"hello").await.unwrap();
-    assert_eq!(noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.unwrap(), b"hello");
+    // A handshake without an encrypted introduction must never be served or counted.
+    stream.shutdown().await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    assert!(links.try_recv().is_err());
     let member = &target.list().await[0];
     assert!(!member.connected && member.last_connected.is_none());
 }
