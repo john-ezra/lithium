@@ -112,7 +112,8 @@ pub enum Command {
     TurnIntoProject,
     Unarchive,
     Delete,
-    Defaults,
+    /// Settings at the project: what its new threads start on, its setup, its checkouts and removing it.
+    ProjectSettings,
     AddProject,
     AddToMachine,
 }
@@ -521,7 +522,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     in_a_window(&["s"], entry(Command::Settle, Owner::List, "thread.settle", &[], CommandPlace::List, "settle", "Settle thread", &["settle", "done"])),
     first(entry(Command::RenameProject, Owner::List, "project.rename", &[], CommandPlace::PageOrList, "rename project", "Rename project", &["rename", "name"])),
     first(entry(Command::RemoveProject, Owner::List, "project.remove", &[], CommandPlace::PageOrList, "remove project", "Remove project", &["delete", "remove"])),
-    in_a_window(&["s"], global(entry(Command::Defaults, Owner::Dialog(DialogKind::Settings), "project.defaults", &[], CommandPlace::List, "defaults", "Set new thread defaults", &["defaults", "project settings"]))),
+    in_a_window(&["s"], global(entry(Command::ProjectSettings, Owner::Dialog(DialogKind::Settings), "project.settings", &[], CommandPlace::List, "project settings", "Project settings", &["defaults", "setup", "environment", "manage"]))),
     in_a_window(&["e"], global(entry(Command::Archive, Owner::List, "thread.archive", &[], CommandPlace::List, "archive", "Archive thread", &["archive", "settled"]))),
     in_a_window(&["shift+e"], global(entry(Command::ArchiveSettled, Owner::List, "thread.archiveSettled", &[], CommandPlace::List, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"]))),
     in_a_window(&["u"], entry(Command::Unread, Owner::List, "thread.markUnread", &[], CommandPlace::List, "mark unread", "Mark unread", &["unread"])),

@@ -48,7 +48,7 @@ pub static THINGS: &[List] = &[
             Does("n", AddProject),
             Does("r", RenameProject),
             Does("d", RemoveProject),
-            Does("s", Defaults),
+            Does("s", ProjectSettings),
             Does("m", Host),
             Does("c", CycleHost),
             Does("a", AddToMachine),

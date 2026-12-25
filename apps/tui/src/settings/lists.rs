@@ -66,7 +66,7 @@ impl Settings {
         if !matches!(self.page, Some(Section::Projects | Section::Providers)) {
             return;
         }
-        // Search and the project defaults shortcut start at a row inside an item.
+        // Search and the project settings command start at a row inside an item.
         let found = match self.at {
             Some(Mark::Setting(_, act)) => Some(act),
             _ => None,

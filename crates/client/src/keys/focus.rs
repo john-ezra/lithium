@@ -230,7 +230,7 @@ fn keeps_the_list(entry: &CommandEntry) -> bool {
     let through_the_list = matches!(entry.command, Command::Threads | Command::Jump(_));
     through_the_list
         || entry.owner == Owner::List
-        || matches!(entry.command, Command::Defaults | Command::AddToMachine)
+        || matches!(entry.command, Command::ProjectSettings | Command::AddToMachine)
         || runs_over_the_list(entry)
 }
 

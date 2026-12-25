@@ -371,7 +371,7 @@ In the terminal, every command is three steps: the leader, then a thing, then wh
 
 | Key | Thing | Holds |
 | --- | --- | --- |
-| `p` | Project | Choosing, adding, renaming and removing projects, their machine, defaults and issues |
+| `p` | Project | Choosing, adding, renaming and removing projects, their settings, machine and issues |
 | `t` | Thread | Starting, renaming, pinning, settling, archiving, deleting, forking and stopping threads, and moving between them |
 | `c` | Side chat | Starting a side chat, adding it to the thread's message, deleting it |
 | `m` | Message | Queuing and sending, editing from an earlier message, images, and choosing messages, steps and links |
@@ -416,7 +416,7 @@ The table gives terminal defaults in the order of the leader's lists, and ends w
 | Add project | `project.add` | `Leader p n` | None (desktop `a`) | Workspace |
 | Rename project | `project.rename` | `Leader p r` | None | Active or highlighted project in the terminal interface |
 | Remove project | `project.remove` | `Leader p d` | None | Active or highlighted project in the terminal interface |
-| Set new thread defaults | `project.defaults` | `Leader p s` | None (desktop `s`) | Active or highlighted project |
+| Project settings | `project.settings` | `Leader p s` | None (desktop `s`) | Active or highlighted project. Opens **Settings > Projects** at the project, on the row that sets what its new threads start on |
 | Choose machine | `composer.host` | `Leader p m` | `Alt+H` | New thread page and list |
 | Switch to next machine | `composer.cycleHost` | `Leader p c` | None | New thread page and list |
 | Add project to another machine | `project.addToMachine` | `Leader p a` | None | Active or highlighted project |
@@ -535,7 +535,7 @@ Put a JSON array in `userdata/keybindings.json`. Lithium reloads changes within 
 - A rule written as `leader` and one key, as files from before the three steps have them, still means the leader and then that key. The command shows in the first list after the things. On a thing's letter, the rule takes that letter and the thing's list can no longer be opened.
 - Set `terminal.leader` to a modified key or function key on the machine running the terminal interface. Omit `when` for the leader. The first rule above changes the leader for every list. Assigning the default leader to another command disables the lists until you choose a free leader.
 - In the terminal, the row and page names for new thread, rename, settle and read status share bindings. Either name changes both. The desktop app ignores leader rules and keeps its own list keys.
-- `command` names an entry from the table above.
+- `command` names an entry from the table above. `project.defaults` is now `project.settings`, and a rule that still names `project.defaults` is skipped.
 - `when` is optional. Combine `composerFocus`, `editableFocus`, `composerEmpty`, `terminalFocus`, `terminalOpen`, `turnRunning`, `draftThreadRoute`, `true`, and `false` with `!`, `&&`, `||`, and parentheses. Set `"when": "false"` on a direct key to leave a command no direct shortcut, or on a `leader` key to take it out of the leader's lists.
 
 ## Running as a service
