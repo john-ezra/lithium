@@ -24,7 +24,7 @@ The machine running a thread saves messages, attachments and tool results so you
 
 Lithium reads files to show their contents and changes. Local Git snapshots for diffs and rewinds include untracked files unless Git ignores them.
 
-A variable you give an account in **Launch options** stays on the machine running that account. Its name and a plain value are saved with the settings. A sensitive value is saved in a file of its own that only your user can read, and Lithium gives it only to the provider programs it starts for that account. Removing the variable or the account deletes the saved value.
+A variable you give an account in **Launch options** stays on the machine running that account. Its name and a plain value are saved with the settings. A sensitive value is saved in a file of its own that only your user can read, and Lithium gives it only to the provider programs it starts for that account. Lithium itself never shows or sends the value. The provider’s program can pass it to the commands it runs, keep it in its own files or print it in an error, and Lithium shows what that program says like the rest of its output. Removing the variable or the account deletes the saved value.
 
 Lithium keeps conversations out of diagnostic logs. Terminal history can include secrets printed on screen. Lithium clears that history when you end the terminal, its shell exits or you archive or delete the thread.
 
