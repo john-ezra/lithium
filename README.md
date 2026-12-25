@@ -12,7 +12,7 @@ Switch computers in the middle of a task. Open the same conversation on another 
 
 The Linux desktop app is experimental. A macOS desktop app and a mobile app are planned.
 
-[Install Lithium](#installing) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy policy](PRIVACY.md)
+[Install Lithium](#installing) · [Getting started](docs/GETTING-STARTED.md) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy policy](PRIVACY.md)
 
 ## Put your machines to work together
 
@@ -110,7 +110,7 @@ In the terminal interface and the desktop app alike, every command is the leader
 - `Leader v t` toggles terminals, from inside one too. `Alt+Arrow` moves between panes.
 - `Leader s s` opens Settings, `Leader s k` shows every key and `Leader s q` quits.
 
-In the message box, type `/` for conversation commands (`/model`, `/side`, `/compact`, `/handoff`, `/usage`), `$` for skills, and `@` for files. Use `Shift+Enter` for a newline, or `Ctrl+J` in the terminal, and `Tab` to review an agent's approval or question. See [keys](docs/TECHNICAL.md#keys) for the full table and `keybindings.json`.
+In the message box, type `/` for conversation commands (`/model`, `/side`, `/compact`, `/handoff`, `/usage`), `$` for skills, and `@` for files. Use `Shift+Enter` for a newline, or `Ctrl+J` in the terminal, and `Tab` to review an agent's approval or question. Read the [getting started guide](docs/GETTING-STARTED.md) for a tour of the leader key, panes, and workflows, or see [keys](docs/TECHNICAL.md#keys) for the full table and `keybindings.json`.
 
 ## Connect your machines
 
@@ -136,7 +136,7 @@ Connect only your own machines: each can run agents with the accounts signed in 
 - Share favorite models and [display preferences](docs/TECHNICAL.md#shared-preferences) across machines.
 - Manage [updates](docs/TECHNICAL.md#upgrading) across the group and toggle [login startup](docs/TECHNICAL.md#running-as-a-service) remotely.
 
-See the [technical manual](docs/TECHNICAL.md) for CLI commands, files, environment variables, keybindings, and building from source.
+See the [getting started guide](docs/GETTING-STARTED.md) for a quick tour of everyday features, and the [technical manual](docs/TECHNICAL.md) for CLI commands, files, environment variables, keybindings, and building from source.
 
 ## License and contributions
 

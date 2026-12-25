@@ -1,0 +1,77 @@
+# Getting Started
+
+Lithium puts Claude Code, Codex, and Antigravity in one workspace across your machines, in the terminal or the experimental Linux desktop app. This guide covers everyday use. If you have not installed Lithium yet, start with the [README](../README.md#installing).
+
+## First launch and the screen
+
+Run `lithium` in a terminal or open the desktop app. The background server starts on its own, and closing the app leaves agents and terminals running.
+
+On a new machine, choose **Start working on this machine**, **Form a group with another machine**, or **Join an existing group**. Local setup detects installed agent CLIs, enables one to begin, and asks for a project folder. Press `Esc` there to start in a scratch folder without a project, and turn on more providers later in **Settings > Providers**. Before your first message sends, Lithium asks for a default permission mode: **Supervised**, **Auto-accept edits**, **Auto**, or **Full access**.
+
+Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings** and **Usage** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows panes, model, permissions, context size, live limits, loaded skills, and linked PRs or issues. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
+
+## The leader key and shortcuts
+
+Both apps share one shortcut system built around a leader key: `Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS.
+
+Every command takes three steps. Tap and release the leader, press a letter for the thing to act on, then press a letter for the action. On Linux, starting a new thread is `Ctrl+Space`, then `t`, then `n`, written here as `Leader t n`. `Leader t r` renames a thread, `Leader g c` opens changes, and `Leader s q` quits. Directional pane actions end with an arrow, such as `Leader w s →` to split right.
+
+Pause briefly after the leader to list all ten categories. Press a category letter and its actions appear under the project, thread, or pane they act on. Typing `Leader t` quickly and pausing there opens the Thread list straight away.
+
+![The first leader list in the desktop app, showing the ten shortcut categories](SHORTCUTS-DESKTOP.png)
+
+![The Thread action list after pressing the leader and t, with unavailable actions dimmed](SHORTCUTS-DESKTOP-THREAD.png)
+
+Unavailable actions are dimmed, and pressing one says why. No timer runs while a list is open. Press `Esc` to step back or cancel, `Tab` for more pages, or click any active row in either app. Once a sequence sticks, type it straight through and it runs without showing a list.
+
+| Key | Thing | Holds |
+| --- | --- | --- |
+| `p` | Project | Switch, add, settings, machines, issues |
+| `t` | Thread | Start, rename, pin, settle, archive, delete, fork, stop |
+| `c` | Side chat | Start, attach to the thread, delete |
+| `m` | Message | Queue, steer, rewind, images, links, turns |
+| `a` | Agent | Model, effort, permissions, review, subagents, usage, goal, compact, handoff |
+| `v` | View | Columns, terminals, back and forward |
+| `w` | Pane | Split, move, resize, swap, zoom, focus, hide terminals, close |
+| `g` | Git | Git actions, changes, pull request, branches, worktrees |
+| `f` | Find | Universal search, commands, find in thread or file |
+| `s` | Settings | Settings, key guide, updates, pairing, quit |
+
+Shared actions reuse the same letters: `n` new, `r` rename, `d` delete, `j` next, and `k` previous. No step after the leader uses Shift or symbols. Commands act on the open thread, its project, or the focused pane. Focus the Projects column with `Leader v l` or `Alt+Left` to act on the highlighted row instead.
+
+### Direct keys, terminals, and search
+
+Lithium ships no built-in direct shortcuts for commands, so nothing clashes with your shell or tmux. Only repeated or local controls stay direct: `Alt+Arrow` focuses panes and columns, `Ctrl+Alt+Arrow` resizes an edge, `Tab` reviews a waiting request, `/` fills an empty pane, `Ctrl+V` attaches a clipboard image, and `Shift+PageUp` or `Shift+PageDown` scroll a terminal.
+
+In a built-in terminal, your shell gets every other key, including `Ctrl+C`. The leader still works there: `Leader v t` hides open terminals while leaving their shells running, and `Leader s q` quits. Use `Alt+Arrow` to return to the conversation with the terminal visible, or press the leader twice to send it to the shell.
+
+Press `Leader f f` to search commands, projects, threads, and messages, `Leader f c` for commands alone, or `Leader s k` for the full key guide. If a Linux input method such as fcitx5 claims `Ctrl+Space`, free it there or change the leader in [custom keybindings](TECHNICAL.md#custom-keybindings), where you can also add direct shortcuts.
+
+## Working with threads and agents
+
+Add a project with `Leader p n`, switch with `Leader p p`, and start a thread with `Leader t n`. Start a scratch thread without a project under `Leader t`, and turn its folder into a project later under `Leader p`.
+
+Press `Leader a m` to pick any model across enabled providers, and press `f` to star favorites across your machines. Switch providers mid-thread and Lithium passes the new agent your recorded conversation history while keeping each provider's session if you switch back. Reasoning effort and permissions also live under `Leader a`, including **Plan** mode to review a plan before edits.
+
+Press `Enter` to send, and `Shift+Enter` for a newline, or `Ctrl+J` in the terminal. While an agent runs, `Enter` steers the current turn, `Leader m q` queues a message for the next turn, and `Leader t x` stops the turn. When an agent pauses for approval or asks a question, your draft stays put. Press `Tab` to review and answer, or `Esc` from the review to return to your draft.
+
+In the message box, `/` opens commands such as `/model`, `/compact`, `/handoff`, `/side`, and `/usage`, `$` inserts a skill, and `@` attaches a file. Start a side chat with `Leader c n` or `/side` beside a running thread, then press `Leader c a` from it to attach that side chat to the main thread. Under `Leader t`, `Leader m`, and `Leader a`, you can fork from a reply, rewind and edit an earlier message, compact an idle thread, or request a handoff briefing for a fresh thread. Use `Leader t` to pin threads, settle finished ones into the **Settled** shelf, or archive them.
+
+## Panes, changes, terminals, and pull requests
+
+- **Changes and comments.** Press `Leader g c` for one turn's diff or the whole thread, unified or side by side. Mark lines in the diff to attach a comment to your next message.
+- **Files and images.** Click a file path in chat or press `Leader m l` to pick links in the thread. Files open read-only beside the chat with Markdown preview and image viewing, or open in your external editor.
+- **Built-in terminals.** Press `Leader v t` for a terminal in the thread's checkout, and `Leader v n` inside one to open another. Terminals save history on disk and keep running when hidden with `Leader w h` or when Lithium closes. Closing one with `Leader w x` asks before ending the shell.
+- **GitHub pull requests.** Press `Leader g p` to inspect a linked pull request's diff, CI checks, and reviews, reply, rerun failed jobs, or merge.
+
+On a new thread, pick a branch or start in a Git worktree under `Leader g` to isolate parallel work. Press `Leader g g` to commit, push, or open a pull request. Use `Leader w` to split, move, resize, swap, zoom within the workspace, or undo pane layouts.
+
+## Delegation, machines, and settings
+
+Agents can delegate tasks across providers. Tell Codex to fix a bug and ask Claude Code to review it before opening a pull request. Press `Leader a a` to follow delegated agents side by side. One mark on the parent thread tracks ongoing work or an unread reply.
+
+Link your own computers into a group from **Settings > Machines** or `Leader s`, over Tailscale or a five-minute local network link. One machine is the hub sharing membership, preferences, and project listings, while conversations, files, and terminals stay on their owning machine. Set each machine's **kind** to **Both** to run threads, send work, and take delegated tasks, **Controller** for a laptop driving remote projects without local agents, or **Worker** for delegated tasks only. Under `Leader p`, pick a new thread's machine or add any project to another machine with its setup command and private files.
+
+Press `Leader s s` to open Settings and type to search: tool output visibility, themes, group updates, project setup and private file sync, shared **Skills & Instructions**, **Linear** issues, and **Scheduled tasks**. Press `Leader a u` or `/usage` for live provider limits plus group token and estimated API cost totals.
+
+For CLI commands, `keybindings.json`, login services, and pairing options, see the [technical manual](TECHNICAL.md). For what Lithium stores and sends, see the [privacy policy](../PRIVACY.md).
