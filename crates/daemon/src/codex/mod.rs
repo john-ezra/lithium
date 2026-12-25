@@ -135,6 +135,7 @@ impl Codex {
             move |thread, folder: PathBuf, issued, setup: Setup| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(environment.iter().cloned());
+                setup.apply_home(&mut command);
                 command.args(&setup.arguments).current_dir(folder);
                 Box::pin(
                     async move { Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await },
@@ -1883,7 +1884,7 @@ mod tests {
             command
         };
         let codex = Codex::spawning(printing, environment.clone());
-        let setup = Setup { arguments: vec!["-c".to_owned(), "model=\"a b\"".to_owned()] };
+        let setup = Setup { arguments: vec!["-c".to_owned(), "model=\"a b\"".to_owned()], ..Setup::default() };
 
         let mut server = (codex.launch)(Some(ThreadId(1)), std::env::temp_dir(), None, setup).await.unwrap();
         let mut given = Vec::new();
