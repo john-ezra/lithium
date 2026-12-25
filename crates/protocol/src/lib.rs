@@ -117,6 +117,8 @@ pub fn package_info(name: &str) -> String {
 /// Raise on any change a peer of the previous version would misread.
 pub const PROTOCOL_VERSION: u32 = 122;
 
+pub const PROVIDER_PROFILES: &str = "provider_profiles";
+
 pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 
 pub const PROVIDER_LOGIN: &str = "provider_login";
@@ -138,6 +140,7 @@ impl Hello {
         Self {
             protocol: PROTOCOL_VERSION,
             capabilities: vec![
+                PROVIDER_PROFILES.into(),
                 PROVIDER_SIGN_IN.into(),
                 PROVIDER_LOGIN.into(),
                 ADD_CHECKOUT.into(),

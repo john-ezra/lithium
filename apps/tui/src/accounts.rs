@@ -33,12 +33,13 @@ pub enum AccountsChoice {
 enum Row {
     Account(String),
     Arguments(String),
+    NewAccount(String),
 }
 
 impl Row {
     fn account(&self) -> &str {
         match self {
-            Self::Account(id) | Self::Arguments(id) => id,
+            Self::Account(id) | Self::Arguments(id) | Self::NewAccount(id) => id,
         }
     }
 }
@@ -46,20 +47,18 @@ impl Row {
 /// Each holds the account's id.
 #[derive(Clone, Debug)]
 enum AccountPrompt {
-    /// The id of the provider's first account.
-    NewName(String),
-    Rename(String),
-    Arguments(String),
+    Edit(LaunchAsk, String),
     /// The account's name, and its provider's.
     Remove {
         id: String,
         name: String,
         provider: String,
+        isolated: bool,
         choice: Confirm,
     },
 }
 
-use lithium_client::settings::{LaunchAsk, removal_question};
+use lithium_client::settings::{LaunchAsk, add_account, launch_label, removal_question};
 
 pub struct Accounts {
     pub view: View,
@@ -82,6 +81,7 @@ pub struct Accounts {
     room: Room,
     /// Whose daemon's accounts show.
     on: Machine,
+    opening: Option<Machine>,
     /// The tickets the changes asked are answered under.
     changing: Vec<Ticket>,
     /// The machine and the offers as it last drew them.
@@ -123,9 +123,14 @@ impl Accounts {
             now,
             room: room.clone(),
             on: Machine::HERE,
+            opening: None,
             changing: Vec::new(),
             drawn: (Machine::HERE, Revision::default()),
         }
+    }
+
+    pub fn on_machine(&mut self, machine: Machine) {
+        self.opening = Some(machine);
     }
 
     /// In the order shown, as the daemon last listed them.
@@ -192,9 +197,9 @@ impl Accounts {
             _ if key.matches("up") => self.cursor = Some(rows[at.saturating_sub(1)].clone()),
             _ if key.matches("down") => self.cursor = Some(rows[(at + 1).min(rows.len() - 1)].clone()),
             Row::Account(_) if key.matches("a") && account.arguments.is_some() => {
-                self.ask(AccountPrompt::NewName(account.provider.clone()), "")
+                self.ask(AccountPrompt::Edit(LaunchAsk::NewName, account.provider), "")
             }
-            Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Rename(id), &account.name),
+            Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Edit(LaunchAsk::Rename, id), &account.name),
             Row::Account(_) if key.matches("d") && !account.is_first() => {
                 let provider = provider_name(&account.provider).to_owned();
                 self.ask(
@@ -202,13 +207,20 @@ impl Accounts {
                         id,
                         name: account.name.clone(),
                         provider,
+                        isolated: account.isolated,
                         choice: Confirm::new("Keep", "Remove"),
                     },
                     "",
                 );
             }
+            Row::NewAccount(_) if key.matches("enter") => {
+                self.ask(AccountPrompt::Edit(LaunchAsk::NewAccount, account.provider), "");
+            }
             Row::Arguments(_) if key.matches("enter") => {
-                self.ask(AccountPrompt::Arguments(id), account.arguments.as_deref().unwrap_or_default());
+                self.ask(
+                    AccountPrompt::Edit(LaunchAsk::Arguments, id),
+                    account.arguments.as_deref().unwrap_or_default(),
+                );
             }
             _ => {}
         }
@@ -232,9 +244,7 @@ impl Accounts {
             KeyCode::Enter => {
                 let (asking, typed) = self.asking.take()?;
                 let change = match asking {
-                    AccountPrompt::NewName(provider) => AccountChange::Add { provider, name: typed },
-                    AccountPrompt::Rename(account) => AccountChange::Rename { account, name: typed },
-                    AccountPrompt::Arguments(account) => AccountChange::SetArguments { account, arguments: typed },
+                    AccountPrompt::Edit(ask, target) => ask.change(target, typed),
                     AccountPrompt::Remove { .. } => unreachable!("a removal is confirmed before"),
                 };
                 return Some(AccountsChoice::Change(change));
@@ -252,6 +262,9 @@ impl Accounts {
         let mut rows = Vec::new();
         for account in self.accounts() {
             let id = || account.id.clone();
+            if add_account(&account).is_some() {
+                rows.push(Row::NewAccount(id()));
+            }
             rows.push(Row::Account(id()));
             rows.extend(account.arguments.as_ref().map(|_| Row::Arguments(id())));
         }
@@ -276,6 +289,7 @@ impl Accounts {
                     keys.push(Hint::own("d", "remove"));
                 }
             }
+            Some(Row::NewAccount(_)) => keys.push(Hint::own("enter", "add")),
             Some(Row::Arguments(_)) => keys.push(Hint::own("enter", "edit")),
         }
         keys.extend([Hint::own("esc", "back"), Hint::own("↑↓", "move")]);
@@ -287,11 +301,12 @@ impl Accounts {
         let accounts = self.accounts();
         let name = |id: &str| accounts.iter().find(|account| account.id == id).map_or("", |a| a.name.as_str());
         let question = match asking {
-            AccountPrompt::NewName(provider) => LaunchAsk::NewName.question(provider_name(provider)),
-            AccountPrompt::Rename(id) => LaunchAsk::Rename.question(name(id)),
-            AccountPrompt::Arguments(id) => LaunchAsk::Arguments.question(name(id)),
-            AccountPrompt::Remove { name: account, provider, .. } => {
-                return Some(removal_question(provider, account));
+            AccountPrompt::Edit(ask @ (LaunchAsk::NewName | LaunchAsk::NewAccount), provider) => {
+                ask.question(provider_name(provider))
+            }
+            AccountPrompt::Edit(ask, id) => ask.question(name(id)),
+            AccountPrompt::Remove { name: account, provider, isolated, .. } => {
+                return Some(removal_question(provider, account, *isolated));
             }
         };
         let typed = one_line(app, typed);
@@ -336,6 +351,12 @@ impl Accounts {
                 let heading = cut_end(app, provider_name(&account.provider), inside);
                 lines.push((None, View::new(app).row().padding_x(1).child(&Text::new(app, heading).bold())));
             }
+            if let Some(label) = add_account(account) {
+                let row = Row::NewAccount(at());
+                let view = self.line(app, &row);
+                view.add(&Text::new(app, cut_end(app, &label, inside.saturating_sub(2))).wrap(WrapMode::None));
+                lines.push((Some(row), view));
+            }
             lines.push((Some(Row::Account(at())), self.account_line(app, account, &Row::Account(at()), inside)));
             if let Some(arguments) = &account.arguments {
                 let said = if arguments.is_empty() { "none".to_owned() } else { one_line(app, arguments) };
@@ -364,7 +385,7 @@ impl Accounts {
         let theme = app.theme();
         let view = self.line(app, row);
         let said = lithium_client::limits::text(&account.limits, (self.now)());
-        let name = one_line(app, &account.name);
+        let name = one_line(app, &launch_label(account));
         let room = inside.saturating_sub(4);
         let measure = Columns(app);
         let fits = said.beside(&name, room.saturating_sub(2), &measure);
@@ -417,7 +438,7 @@ impl Dialog for Accounts {
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
-        self.on = around.on();
+        self.on = self.opening.take().unwrap_or_else(|| around.on());
         let machine = around.machine_named(app, self.on);
         self.show(app, machine);
     }

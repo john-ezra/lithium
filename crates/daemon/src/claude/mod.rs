@@ -862,7 +862,9 @@ impl ClaudeAgent {
     async fn start(&mut self, on: SessionSettings, purpose: Purpose<'_>) -> Result<(Session, Value), TurnFailed> {
         let provider = self.claude.launching.generation();
         let mut command = (self.claude.command)().map_err(|error| TurnFailed(error.to_string()))?;
-        let arguments = self.claude.launching.now().arguments;
+        let setup = self.claude.launching.now();
+        setup.apply_home(&mut command);
+        let arguments = setup.arguments;
         let _settings = launch::configure(&mut command, self, &on, &arguments, &purpose).map_err(TurnFailed)?;
         let mut turn = match purpose {
             Purpose::Conversation(turn) => Some(turn),
