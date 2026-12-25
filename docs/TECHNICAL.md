@@ -1,6 +1,6 @@
 # Technical Documentation
 
-Reference for installing, running, configuring, pairing, building, and releasing Lithium. See the [README](../README.md) for an overview and quickstart, and the [privacy policy](../PRIVACY.md) for what Lithium stores and sends.
+Reference for installing, running, configuring, pairing, building, and releasing Lithium. See the [README](../README.md) for an overview and installation, the [getting started guide](GETTING-STARTED.md) for a tour of everyday use, and the [privacy policy](../PRIVACY.md) for what Lithium stores and sends.
 
 Lithium runs as a local daemon (`lithiumd`), a terminal interface (`lithium`), and an experimental Linux desktop app (`lithium-gui`). Each machine runs one `lithiumd` that owns its agents, state, worktrees, and terminals. Interfaces connect to that local daemon, which opens encrypted peer connections to other machines in the group.
 
