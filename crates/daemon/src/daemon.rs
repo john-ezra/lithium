@@ -22,6 +22,7 @@ use crate::terminal::{Histories, Terminals, ThreadTerminals};
 use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Seated, Seating, SentMessage, Thread};
 use crate::usage::Reporting;
 use crate::writer::Writer;
+use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project,
     ProjectAction, ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId,
@@ -1228,6 +1229,18 @@ impl Daemon {
         drop(threads);
         listed.sort_unstable_by_key(|thread| thread.id().0);
         listed
+    }
+
+    /// Each thread not archived, newest first, as an agent's `thread_list` tells of it: those of `project`, or of every
+    /// project where it names none. `None` where the daemon has no such project.
+    pub(crate) fn listed(&self, project: Option<ProjectId>) -> Option<Vec<ListedThread>> {
+        if let Some(id) = project {
+            self.project(id)?;
+        }
+        let mut threads = self.threads();
+        threads.retain(|thread| project.is_none_or(|project| thread.project() == project));
+        let listed = |thread: &lithium_protocol::Thread| thread.place.archived.is_none().then(|| thread.listed());
+        Some(threads.iter().rev().filter_map(|thread| thread.read(listed)?).collect())
     }
 
     pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {

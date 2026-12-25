@@ -4,6 +4,7 @@
 use super::hub::Authority;
 use super::noise::PublicKey;
 use super::{Machines, files, lock, since_epoch};
+use lithium_protocol::activity::ThreadActivity;
 use lithium_protocol::machines::{GroupPreview, MachineKind, RECOVERED_REMOVAL, latest_group_time};
 use lithium_protocol::{Favorites, MemberId, Task, ThreadSummary};
 use serde::{Deserialize, Serialize};
@@ -216,6 +217,23 @@ impl ChildOwners {
         *name = "another machine".into();
         MemberId(String::new())
     }
+
+    /// The machine each task is on, as the client's machine knows it.
+    fn name_tasks(&self, activity: &mut ThreadActivity) {
+        for (index, task) in activity.tasks.iter_mut().enumerate() {
+            let Some(name) = &mut task.environment_id else { continue };
+            let before = name.clone();
+            self.identify(name, None);
+            // The first running task can also name its machine in the wait reason.
+            if index == 0
+                && before != *name
+                && let Some(waiting) = &mut activity.waiting_on
+                && let Some(base) = waiting.strip_suffix(&format!(" on {before}"))
+            {
+                *waiting = format!("{base} on {name}");
+            }
+        }
+    }
 }
 
 impl Machines {
@@ -236,19 +254,13 @@ impl Machines {
         for child in &mut summary.remote_children {
             child.member = Some(owners.identify(&mut child.machine, child.member.as_ref()));
         }
-        let activity = &mut summary.activity;
-        for (index, task) in activity.tasks.iter_mut().enumerate() {
-            let Some(name) = &mut task.environment_id else { continue };
-            let before = name.clone();
-            owners.identify(name, None);
-            // The first running task can also name its machine in the wait reason.
-            if index == 0
-                && before != *name
-                && let Some(waiting) = &mut activity.waiting_on
-                && let Some(base) = waiting.strip_suffix(&format!(" on {before}"))
-            {
-                *waiting = format!("{base} on {name}");
-            }
+        owners.name_tasks(&mut summary.activity);
+    }
+
+    /// As [`Self::linked_summary`] does of a summary's.
+    pub(crate) fn linked_activity(&self, activity: &mut ThreadActivity) {
+        if let Some(owners) = lock(&self.child_owners).as_ref() {
+            owners.name_tasks(activity);
         }
     }
 }

@@ -56,9 +56,10 @@ impl Tasks<'_> {
             .collect()
     }
 
-    pub(crate) fn open_of(&self, child: ThreadId) -> Option<u32> {
+    /// The task yet to end that was delegated to that thread of `machine`, or of this machine where it names none.
+    pub(crate) fn open_of(&self, machine: Option<&str>, child: ThreadId) -> Option<u32> {
         let state = self.0.record.peek();
-        let open = |task: &&Task| task.machine.is_none() && task.child == child && task.ended.is_none();
+        let open = |task: &&Task| task.machine.as_deref() == machine && task.child == child && task.ended.is_none();
         state.log.thread().tasks.iter().find(open).map(|task| task.id)
     }
 

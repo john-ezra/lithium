@@ -88,7 +88,7 @@ fn task_of(
         return None;
     }
     let parent = daemon.thread(from.thread)?;
-    if let Some(open) = parent.tasks().open_of(thread.id()) {
+    if let Some(open) = parent.tasks().open_of(None, thread.id()) {
         return Some((open, At::default()));
     }
     let (agent, selection) = match another {

@@ -86,10 +86,13 @@ fn kind(asked: &ClientMessage) -> usize {
         M::StopCheckout(_) => 69,
         M::ArchiveSubagents(_) => 70,
         M::AgentSend(_) => 71,
+        M::MoveWaiting(_) => 72,
+        M::AgentInterrupt(_) => 73,
+        M::ListThreads(_) => 74,
     }
 }
 
-const KINDS: usize = 72;
+const KINDS: usize = 75;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -147,7 +150,10 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::SendNow { thread, item, turn: item }.into(),
         request::EditWaiting { thread, item, text: "Edited".to_owned() }.into(),
         request::RemoveWaiting { thread, item }.into(),
+        request::MoveWaiting { thread, item, before: None }.into(),
         request::Interrupt { thread, turn: item }.into(),
+        request::AgentInterrupt { thread, turn: item }.into(),
+        request::ListThreads { project: Some(project) }.into(),
         request::Stop { thread }.into(),
         request::StopSubagent { thread, task: 1 }.into(),
         request::Resume { thread }.into(),

@@ -11,10 +11,11 @@ use crate::daemon::Daemon;
 use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
+use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
-    AGENT_SEND, ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, Delivered, Ended, Failure,
+    ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, Delivered, Ended, Failure, FailureKind,
     Hello, ItemId, Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder, ProjectId, ProjectRepository,
-    Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task, TaskStatus,
+    Reads, Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task, TaskStatus,
     Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -326,6 +327,17 @@ impl Reached {
     /// Returns once the thread held here shows what the request changed. A link that drops first leaves unknown
     /// whether the machine took it.
     async fn commit<C: Call<Kind = Commits>>(&mut self, asked: C) -> Result<C::Reply, Refusal> {
+        let answered = self.far.commit(asked, &mut self.thread).await;
+        self.answered(answered)
+    }
+
+    /// Of a request that changes nothing the thread's stream carries.
+    async fn call<C: Call<Kind = Reads>>(&mut self, asked: C) -> Result<C::Reply, Refusal> {
+        let answered = self.far.call(asked, Some(&mut self.thread)).await;
+        self.answered(answered)
+    }
+
+    fn answered<T>(&self, answered: io::Result<Result<T, Failure>>) -> Result<T, Refusal> {
         let machine = &self.machine;
         let dropped = |_| {
             let message = format!(
@@ -334,14 +346,56 @@ impl Reached {
             );
             Refusal::new("orchestration_error", message)
         };
-        let answered = self.far.commit(asked, &mut self.thread).await.map_err(dropped)?;
         answered
+            .map_err(dropped)?
             .map_err(|refused| Refusal::new("orchestration_error", format!("{machine} refused: {}", refused.message)))
+    }
+
+    /// Returns once the thread's stream has said more, which the thread held here then shows.
+    pub(crate) async fn changed(&mut self) -> Result<(), Refusal> {
+        let (machine, id) = (&self.machine, self.thread.thread.id.0);
+        let dropped = || Refusal::new("orchestration_error", format!("The link to {machine} dropped. Ask again."));
+        let line = self.far.next().await.map_err(|_| dropped())?.ok_or_else(dropped)?;
+        match self.thread.take(&line) {
+            None => Ok(()),
+            Some(Ended::Deleted) => Err(Refusal::new("thread_not_found", format!("{machine} has no thread {id}."))),
+            Some(_) => Err(dropped()),
+        }
     }
 
     /// As [`request::Reply`] says.
     pub(crate) async fn reply(&mut self, item: ItemId, first: u32, replies: Vec<Reply>) -> Result<(), Refusal> {
         self.commit(request::Reply { thread: self.thread.thread.id, item, first, replies }).await
+    }
+
+    /// As [`request::EditWaiting`] says.
+    pub(crate) async fn edit_waiting(&mut self, item: ItemId, text: String) -> Result<(), Refusal> {
+        self.commit(request::EditWaiting { thread: self.thread.thread.id, item, text }).await
+    }
+
+    /// As [`request::RemoveWaiting`] says.
+    pub(crate) async fn remove_waiting(&mut self, item: ItemId) -> Result<(), Refusal> {
+        self.commit(request::RemoveWaiting { thread: self.thread.thread.id, item }).await
+    }
+
+    /// As [`request::MoveWaiting`] says.
+    pub(crate) async fn move_waiting(&mut self, item: ItemId, before: Option<ItemId>) -> Result<(), Refusal> {
+        self.commit(request::MoveWaiting { thread: self.thread.thread.id, item, before }).await
+    }
+
+    /// As [`request::SendNow`] says.
+    pub(crate) async fn send_now(&mut self, item: ItemId, turn: ItemId) -> Result<(), Refusal> {
+        self.call(request::SendNow { thread: self.thread.thread.id, item, turn }).await
+    }
+
+    /// As [`request::AgentInterrupt`] says.
+    pub(crate) async fn interrupt(&mut self, turn: ItemId) -> Result<(), Refusal> {
+        self.commit(request::AgentInterrupt { thread: self.thread.thread.id, turn }).await
+    }
+
+    /// As [`request::Stop`] says.
+    pub(crate) async fn stop(&mut self) -> Result<(), Refusal> {
+        self.commit(request::Stop { thread: self.thread.thread.id }).await
     }
 
     /// Sends the thread a message of `parent`'s agent, steering the turn `steer` opened where it still runs, or ending
@@ -368,14 +422,6 @@ impl Reached {
             attachments: Vec::new(),
             steer,
         };
-        if !self.far.hello.capabilities.iter().any(|name| name == AGENT_SEND) {
-            let message = format!(
-                "Nothing was sent: Lithium on {} is older than this machine's and takes no message from an agent \
-                 here. Once the user has updated it, send the message again.",
-                self.machine
-            );
-            return Err(Refusal::new("orchestration_error", message));
-        }
         let open = self.task_of(parent).filter(|task| task.ended.is_none()).map(|task| task.id);
         let Some(delivered) = self.commit(request::AgentSend { send, restart }).await? else { return Ok(None) };
         // One that found the thread at work is part of the work the task open then stood for, which may have ended, and
@@ -426,6 +472,21 @@ pub(crate) async fn read(
     owner: Option<&MemberId>,
 ) -> Result<Snapshot, Refusal> {
     Reached::open(machines, machine, thread, owner).await.map(Reached::into_thread)
+}
+
+/// The threads of `machine` as [`request::ListThreads`] gives them, and `None` where it has no such project.
+pub(crate) async fn listed(
+    machines: &Arc<Machines>,
+    machine: &str,
+    project: Option<ProjectId>,
+) -> Result<Option<Vec<ListedThread>>, Refusal> {
+    let mut far = reach(machines, machine).await.map_err(ReachFailure::refusal)?;
+    let dropped = |_| Refusal::new("orchestration_error", format!("The link to {machine} dropped. Ask again."));
+    match far.call(request::ListThreads { project }, None).await.map_err(dropped)? {
+        Ok(listed) => Ok(Some(listed)),
+        Err(Failure { kind: FailureKind::NotFound, .. }) => Ok(None),
+        Err(refused) => Err(Refusal::new("orchestration_error", format!("{machine} refused: {}", refused.message))),
+    }
 }
 
 pub(crate) async fn project_checkout(

@@ -1084,6 +1084,187 @@ async fn a_parent_steers_its_running_child_on_another_machine_and_a_message_afte
     assert_eq!(again.map(|item| vec![first, item.id]), Some(held.turns.clone()), "{:?}", held.items);
 }
 
+/// What a call of the tool `name` on thread `id` of the machine reached is answered with.
+async fn ask_there(bridge: &mut Bridged, name: &str, id: ThreadId, mut arguments: Value) -> Value {
+    arguments["environmentId"] = json!("Mac mini");
+    arguments["threadId"] = json!(id.0);
+    bridge.ask("tools/call", json!({"name": name, "arguments": arguments})).await["result"].take()
+}
+
+/// As [`ask_there`], of a call that is not refused.
+async fn done_there(bridge: &mut Bridged, name: &str, id: ThreadId, arguments: Value) -> Value {
+    let mut answer = ask_there(bridge, name, id, arguments).await;
+    assert_eq!(answer["isError"], false, "{answer}");
+    answer["structuredContent"].take()
+}
+
+/// The code a call was refused with.
+fn refused_with(answer: &Value) -> String {
+    assert_eq!(answer["isError"], true, "{answer}");
+    let said: Value = serde_json::from_str(answer["content"][0]["text"].as_str().unwrap()).unwrap();
+    said["code"].as_str().unwrap().to_owned()
+}
+
+/// An edit or a move that landed on another message than the one named would read as done, and send a child on
+/// another machine the wrong words or the right ones in the wrong order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_edits_reorders_cancels_and_steers_with_what_it_queued_for_its_child_on_another_machine() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let there = agents(&far, Duration::from_millis(5)).0.register("steered", |_, _| Box::new(TakesSteer(false)));
+    let (_claude, mut there, project) = reaching_with(&path, &far, there, "127.0.0.1:0".parse().unwrap()).await;
+    let (_client, _thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "steered"});
+    let task = bridge.delegate(json!({"task": "Say hello.", "target": target})).await;
+    let child = ThreadId(task["structuredContent"]["remoteChild"]["threadId"].as_u64().unwrap());
+    let mut held = there.open(child).await;
+    there.follow_until(&mut held, |child| child.running_turn.is_some()).await;
+    let first = held.running_turn.unwrap().0;
+    let mut queued = Vec::new();
+    for text in ["A", "B", "C"] {
+        let sent = done_there(&mut bridge, "thread_send", child, json!({"message": text, "mode": "queue"})).await;
+        queued.push(sent["runId"].as_u64().expect("the message was not queued"));
+    }
+
+    let (a, b, c) = (queued[0], queued[1], queued[2]);
+    for change in [
+        json!({"action": "edit", "queuedRunId": b, "text": "B, edited"}),
+        json!({"action": "reorder", "queuedRunId": c, "beforeRunId": a}),
+        json!({"action": "cancel", "queuedRunId": a}),
+    ] {
+        done_there(&mut bridge, "queue", child, change).await;
+    }
+    let listed = done_there(&mut bridge, "queue", child, json!({"action": "list"})).await;
+    let steer = json!({"action": "promote_to_steer", "queuedRunId": c, "targetRunId": first});
+    done_there(&mut bridge, "queue", child, steer).await;
+    there.follow_until(&mut held, |child| child.turns.len() == 2 && child.running_turn.is_none()).await;
+
+    let waiting = listed["items"].as_array().unwrap().iter();
+    let waiting: Vec<_> = waiting.map(|item| (item["queuedRunId"].as_u64(), item["text"].as_str())).collect();
+    assert_eq!(waiting, [(Some(c), Some("C")), (Some(b), Some("B, edited"))], "{listed}");
+    // "C" went into the turn that ran, "B, edited" opened the next, and "A" was never sent.
+    let sent = held.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
+    let sent: Vec<_> = sent.map(|item| (item.text.as_str(), held.turns.contains(&item.id))).collect();
+    assert_eq!(sent, [("Say hello.", true), ("C", false), ("B, edited", true)]);
+}
+
+/// An agent's interrupt that held what waits in a thread on another machine would leave it unanswered with no person
+/// there to release it, and a stop that held nothing would let the thread run on. A wait that came back before its
+/// run ended would have the caller act on work not yet done.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_waits_on_interrupts_and_stops_a_thread_on_another_machine_as_one_on_its_own() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (_claude, _there, project) = reaching(&path, &far).await;
+    let (mut watching, mut held) = Client::with_thread(&far.0, "claude", &project.folder).await;
+    watching.say(held.id, HOLD).await;
+    watching.follow_until(&mut held, |thread| thread.running_turn.is_some()).await;
+    let (id, first) = (held.id, held.running_turn.unwrap().0);
+    let (_client, _thread) = sent(&path.0, HOLD).await;
+    let server = server(&path).await;
+    let (mut bridge, mut waiting) = (Bridged::start(&server), Bridged::start(&server));
+    bridge.initialize().await;
+    waiting.initialize().await;
+    let queue = async |bridge: &mut Bridged, text: &str| {
+        let sent = done_there(bridge, "thread_send", id, json!({"message": text, "mode": "queue"})).await;
+        sent["runId"].as_u64().expect("the message was not queued")
+    };
+
+    let (later, never) = (queue(&mut bridge, "Later.").await, queue(&mut bridge, "Never.").await);
+    let running = done_there(&mut bridge, "thread_wait", id, json!({"runId": first, "timeoutMs": 100})).await;
+    done_there(&mut bridge, "thread_interrupt", id, json!({"runId": never})).await;
+    let (ended, interrupted) =
+        tokio::join!(done_there(&mut waiting, "thread_wait", id, json!({"runId": later})), async {
+            // Long enough for the wait to be the one already waiting when the turn is interrupted.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            done_there(&mut bridge, "thread_interrupt", id, json!({})).await
+        });
+    watching.follow_until(&mut held, |thread| thread.turns.len() == 2 && thread.running_turn.is_none()).await;
+    let answered: Vec<_> = held.items.iter().filter(|item| item.kind == ItemKind::UserMessage).cloned().collect();
+    let restarted = done_there(&mut bridge, "thread_send", id, json!({"message": HOLD})).await;
+    watching.follow_until(&mut held, |thread| thread.running_turn.is_some()).await;
+    let kept = queue(&mut bridge, "Kept.").await;
+    let stopped = done_there(&mut bridge, "thread_interrupt", id, json!({"stop": true})).await;
+    watching.follow_until(&mut held, |thread| thread.running_turn.is_none()).await;
+
+    assert_eq!((&running["status"], &running["timedOut"]), (&json!("running"), &json!(true)), "{running}");
+    assert_eq!(interrupted["runId"], first, "{interrupted}");
+    assert_eq!((&ended["status"], &ended["timedOut"]), (&json!("completed"), &json!(false)), "{ended}");
+    // The message behind the interrupted turn was answered next, and the one taken out of the queue never.
+    assert_eq!(answered.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(), [HOLD, "Later."]);
+    assert_eq!(stopped["runId"], restarted["runId"], "{stopped}");
+    let waiting: Vec<_> = held.waiting.iter().map(|message| (message.id.0, message.held)).collect();
+    assert_eq!(waiting, [(kept, true)], "the stop did not hold what waited");
+}
+
+/// Each machine numbers its own projects, so a list of another machine's threads that took this thread's project
+/// number there would be of whichever project has that number, and read as the right one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_lists_the_threads_of_another_machine_by_that_machines_projects() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (_claude, _there, project) = reaching(&path, &far).await;
+    let other = far.folder().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (mut one, mut first) = Client::with_thread(&far.0, "test", &project.folder).await;
+    one.exchange(&mut first, "Say hello.").await;
+    let (mut two, mut second) = Client::with_thread(&far.0, "test", other.to_str().unwrap()).await;
+    two.exchange(&mut second, "Say hello.").await;
+    let (_client, thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let mut list = async |arguments: Value| {
+        bridge.ask("tools/call", json!({"name": "thread_list", "arguments": arguments})).await["result"].take()
+    };
+
+    let unplaced = list(json!({"environmentId": "Mac mini"})).await;
+    let of_one = list(json!({"environmentId": "Mac mini", "projectId": second.project.0})).await;
+    let of_all = list(json!({"environmentId": "Mac mini", "allProjects": true})).await;
+
+    // This thread's project has the number of one there, which is not the project it is.
+    assert_eq!((thread.project, refused_with(&unplaced).as_str()), (first.project, "target_required"));
+    assert_eq!(of_one["structuredContent"]["threads"], json!([second.listed().said()]), "{of_one}");
+    let rows = json!([second.listed().said(), first.listed().said()]);
+    assert_eq!(of_all["structuredContent"]["threads"], rows, "{of_all}");
+}
+
+/// The thread's machine sees only a request from another daemon of the user's, so the rule that an agent changes no
+/// thread in a broader mode than its own has to be applied where the agent is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_changes_nothing_of_a_thread_in_a_broader_mode_on_another_machine() {
+    let (path, far) = (SocketPath::new(), SocketPath::new());
+    let (_claude, _there, project) = reaching(&path, &far).await;
+    let (mut watching, mut held) = Client::with_thread(&far.0, "claude", &project.folder).await;
+    watching.say(held.id, HOLD).await;
+    watching.follow_until(&mut held, |thread| thread.running_turn.is_some()).await;
+    watching.say(held.id, "Later.").await;
+    watching.follow_until(&mut held, |thread| thread.waiting.len() == 1).await;
+    let (id, turn, queued) = (held.id, held.running_turn.unwrap().0, held.waiting[0].id.0);
+    let (mut client, thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    send_on(&mut client, &thread, HOLD, crate::client::supervised()).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    for (name, arguments) in [
+        ("queue", json!({"action": "edit", "queuedRunId": queued, "text": "Now."})),
+        ("queue", json!({"action": "reorder", "queuedRunId": queued, "beforeRunId": null})),
+        ("queue", json!({"action": "promote_to_steer", "queuedRunId": queued, "targetRunId": turn})),
+        ("queue", json!({"action": "cancel", "queuedRunId": queued})),
+        ("thread_interrupt", json!({"runId": queued})),
+        ("thread_interrupt", json!({})),
+        ("thread_interrupt", json!({"stop": true})),
+    ] {
+        let answer = ask_there(&mut bridge, name, id, arguments.clone()).await;
+        assert_eq!(refused_with(&answer), "runtime_mode_escalation_denied", "{name} {arguments}");
+    }
+    // Reading is allowed, and what it reads is as it was.
+    let listed = done_there(&mut bridge, "queue", id, json!({"action": "list"})).await;
+
+    assert_eq!(listed["items"], json!([{"queuedRunId": queued, "text": "Later.", "truncated": false}]));
+    let still = Client::join(&far.0).await.open(id).await;
+    assert_eq!(still.running_turn.map(|turn| turn.0), Some(turn));
+    assert_eq!(still.waiting.iter().map(|message| (message.id.0, message.held)).collect::<Vec<_>>(), [(queued, false)]);
+}
+
 /// Without the wake a child on another machine would go on asking, its task open, with nothing in its parent to say
 /// so, and the parent's answer could not reach it. The task is titled so that the stand-in holds the turn the wake
 /// opens, as an agent's turn lasts while it answers.

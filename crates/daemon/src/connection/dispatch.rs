@@ -3,6 +3,7 @@ use super::threads::{Start, StartKind, Starting};
 use super::{Connection, Replying};
 use crate::daemon::{Daemon, no_such_thread};
 use crate::github::Target;
+use crate::projects::no_such_project;
 use crate::pull_requests;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::request;
@@ -209,10 +210,21 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let removed = self.with_thread(thread, |thread| thread.remove_waiting(item));
                 Replying::Now(reply.reply(done_at(removed.and_then(|removed| removed.map_err(Failure::refused)))))
             }
+            ClientMessage::MoveWaiting(asked) => {
+                let reply = asked.replier(request);
+                let request::MoveWaiting { thread, item, before } = asked;
+                let moved = self.with_thread(thread, |thread| thread.move_waiting(item, before));
+                Replying::Now(reply.reply(done_at(moved.and_then(|moved| moved.map_err(Failure::refused)))))
+            }
             ClientMessage::Interrupt(asked) => {
                 let reply = asked.replier(request);
                 let request::Interrupt { thread, turn } = asked;
                 Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.interrupt_holding(turn)))))
+            }
+            ClientMessage::AgentInterrupt(asked) => {
+                let reply = asked.replier(request);
+                let request::AgentInterrupt { thread, turn } = asked;
+                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.interrupt(turn)))))
             }
             ClientMessage::Stop(asked) => {
                 let reply = asked.replier(request);
@@ -325,6 +337,17 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Worktree(asked) => {
                 let (reply, removable) = (asked.replier(request), daemon.removable(asked.thread));
                 Replying::read(reply, async move { Ok(removable.await) })
+            }
+            ClientMessage::ListThreads(asked) => {
+                let (reply, daemon, linked) = (asked.replier(request), daemon.clone(), self.linked);
+                Replying::read(reply, async move {
+                    let no_project = || Failure::not_found(no_such_project(asked.project.unwrap_or_default()));
+                    let mut listed = daemon.listed(asked.project).ok_or_else(no_project)?;
+                    for thread in listed.iter_mut().filter(|_| linked) {
+                        daemon.machines.linked_activity(&mut thread.activity);
+                    }
+                    Ok(listed)
+                })
             }
             ClientMessage::Repositories(asked) => {
                 let machines = daemon.machines.clone();
