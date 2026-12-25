@@ -582,7 +582,7 @@ fn call(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyEl
     div().child(whole).child(unfolded).into_any_element()
 }
 
-/// As T3 Code's row for the list: how many are done and the one at hand, opening to every one.
+/// How many are done and the one at hand, opening to every one.
 fn todo_list(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let colors = Look::global(cx).colors;
     let list = &item.todos;
@@ -605,8 +605,8 @@ fn todo_list(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> 
     div().child(line).children(every).into_any_element()
 }
 
-/// Shown as T3 Code's setup card shows it: what is running, the last lines it printed while it runs, and why it failed
-/// where it did. Opened once it has ended, it shows the command and all it printed.
+/// What is running, the last lines it printed while it runs, and why it failed where it did. Opened once it has ended,
+/// it shows the command and all it printed.
 fn setup(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let look = Look::global(cx);
     let (colors, mono) = (look.colors, look.mono.clone());
@@ -627,8 +627,8 @@ fn setup(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyE
             let printed = drawing.thread.setup_printed.iter().filter(|printed| !printed.trim().is_empty());
             (printed.cloned().collect(), colors.muted)
         }
-        // As T3 Code's card shows the end of what a failed setup printed. Where that was kept apart, the daemon gives
-        // its end with why it failed.
+        // The end of what a failed setup printed. Where that was kept apart, the daemon gives its end with why it
+        // failed.
         ItemState::Failed => {
             // The last says why, in full.
             let why = item.attachments.len().saturating_sub(1);
@@ -654,7 +654,6 @@ fn setup(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyE
     div().child(line).children(under).into_any_element()
 }
 
-/// As many as T3 Code's setup card shows.
 const SETUP_LINES: usize = 4;
 
 pub(super) fn item(thread: &Thread, id: ItemId) -> Option<&Item> {

@@ -1,8 +1,7 @@
 //! A thread beside the one shown. One delegated from it is there to read, and takes no message, so that the thread shown
 //! keeps the one message box: to write to a child, it is opened as the thread shown. A side chat of the thread's lives
-//! inside it and is never the thread shown, so it shows here on a [`Page`] of its own, the one the thread shown is on,
-//! as T3 Code shows a side chat in the view its threads show in. Either keeps to a lane in its pane as the thread shown
-//! does in its own.
+//! inside it and is never the thread shown, so it shows here on a [`Page`] of its own, the same view the thread shown
+//! has. Either keeps to a lane in its pane as the thread shown does in its own.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
@@ -133,8 +132,7 @@ impl ChildPane {
         beside::titled(&list.read(), on, self.id, thread.as_deref())
     }
 
-    /// The side chat's title, once it has been sent a message, beside the thread shown, as T3 Code offers "Add to chat"
-    /// only then.
+    /// The side chat's title, once it has been sent a message, beside the thread shown: only then may it be added.
     fn added(&self, model: &Model) -> Option<String> {
         let thread = self.page()?.conversation()?.borrow().thread().clone();
         beside::added(self.id, &thread, model.shown())
@@ -317,15 +315,14 @@ impl Feature for ChildPane {
             Command::Model | Command::Effort | Command::Mode => {
                 cx.queue(Ask::OpenDialog(DialogOpen::Chooser(command, Some(self.id))));
             }
-            // As T3 Code's side chat pane asks before it deletes one, in its words. One never used has nothing to lose,
-            // and closing its pane deletes it.
+            // One never used has nothing to lose, and closing its pane deletes it.
             Command::DeleteSideChat if self.unused(&cx.model()) => cx.close(),
             Command::DeleteSideChat => {
                 let (question, says, [keep, delete]) = beside::DELETE;
                 cx.confirm(Confirmation { question: question.to_owned(), says, choice: Confirm::new(keep, delete) });
             }
-            // As T3 Code's "Add to chat": the side chat goes on the thread's message box as a reference to read, after
-            // what is typed, and once only.
+            // The side chat goes on the thread's message box as a reference to read, after what is typed, and once
+            // only.
             Command::AddToChat => {
                 if let Some(title) = self.added(&cx.model()) {
                     cx.queue(Ask::Refer { thread: self.id, title: one_line(app, &title) });

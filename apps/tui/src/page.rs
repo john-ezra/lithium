@@ -175,7 +175,7 @@ impl Left {
 /// The page: the thread shown with its conversation, or a new thread with the question that starts it, under a bar
 /// and the session row, over the message box and the rows around it. It holds what it shows and the box, draws all of
 /// it from the model and from the facts the shell works out once per draw, and shares out its own rows. A side chat
-/// shows on one of its own, in a pane beside the thread's, as T3 Code shows one in the view its threads show in.
+/// shows on one of its own, in a pane beside the thread's.
 pub struct Page {
     pub shown: Shown,
     pub message_box: MessageBox,
@@ -935,7 +935,7 @@ impl Page {
             Primary::Halt(_) => theme::Fill { ground: theme.error, ink: theme::painted(&theme).background },
             _ => theme::fill(),
         };
-        // A send that cannot go yet is the same button faded into the box, at the opacity T3 Code gives it.
+        // A send that cannot go yet is the same button faded into the box.
         let shown = |color| {
             if primary == Primary::Idle { theme::mixed(theme.input_bg, color, IDLE_BUTTON) } else { color }
         };

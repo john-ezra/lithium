@@ -146,7 +146,7 @@ impl Screen {
         self.new_with(app, self.on, folder, None);
     }
 
-    /// As T3 Code moves a draft with something in it to the project added, rather than leave it behind.
+    /// A new thread with something typed in it moves to the project added, rather than being left behind.
     pub(super) fn enter(&mut self, app: &App, id: ProjectAt) {
         let Some(folder) = self.list.on(id.machine).project(id.id).map(|project| project.folder.clone()) else {
             return;
@@ -387,7 +387,7 @@ impl Screen {
         self.list.read().project_in(self.on, &new.folder).map(|project| ProjectAt::new(self.on, project.id))
     }
 
-    /// What was typed stays in the box, as T3 Code moves a draft.
+    /// What was typed stays in the box.
     pub(super) fn move_new(&mut self, app: &App, machine: Machine, folder: String) {
         let Some(new) = self.new_shown() else { return };
         if (machine, &folder) == (self.on, &new.folder) || self.starting() {

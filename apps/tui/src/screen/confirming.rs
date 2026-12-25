@@ -1,6 +1,5 @@
-//! What the screen asks before something goes that cannot be brought back, in a dialog box over everything, as T3 Code
-//! asks in its confirm dialog. It takes every key and click until it is answered, and nothing under it is typed or
-//! pasted into meanwhile.
+//! What the screen asks before something goes that cannot be brought back, in a dialog box over everything. It takes
+//! every key and click until it is answered, and nothing under it is typed or pasted into meanwhile.
 
 use super::*;
 use crate::confirm::Confirm;
