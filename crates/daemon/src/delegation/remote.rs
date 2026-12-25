@@ -542,7 +542,10 @@ pub(crate) async fn delegate(
     let dropped = |_: io::Error| Refusal::new("orchestration_error", format!("The link to {machine} dropped."));
     let Workspace { agents, choosing, projects, accounts, .. } = far.workspace().await.map_err(dropped)?;
     if !agents.contains(&agent) {
-        let message = format!("{machine} has no agent named \"{agent}\"; it has {}.", agents.join(", "));
+        let message = format!(
+            "{machine} has no agent named {agent:?}. It has {}. Use orchestrator_capabilities for that machine and set target.agent to its agent ID. Separate accounts have machine-specific IDs.",
+            agents.join(", ")
+        );
         return Err(Refusal::new("invalid_request", message));
     }
     let folder = match project {

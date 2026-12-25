@@ -40,6 +40,7 @@ pub(super) trait LocalLibrary: Send + Sync {
     fn participating(&self) -> bool;
     fn forget_peer(&self, peer: PublicKey) -> io::Result<()>;
     fn attach_accounts(&self, accounts: &Arc<crate::accounts::Accounts>);
+    fn register_profiles(&self) {}
     fn follow_distribution(&self, roster: &Roster, machines: &Machines);
     /// Apply the local selection and report whether the working library changed.
     fn library_round(
@@ -216,6 +217,10 @@ impl Machines {
 
     pub(crate) fn attach_accounts(&self, accounts: &Arc<crate::accounts::Accounts>) {
         self.configuration.attach_accounts(accounts);
+    }
+
+    pub(crate) fn register_profiles(&self) {
+        self.configuration.register_profiles();
     }
 
     pub(super) fn start_distribution(&self) {

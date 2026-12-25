@@ -91,6 +91,7 @@ impl Act {
     fn does(self) -> &'static str {
         match self {
             Act::Chose(choice) => choice.does(),
+            Act::Account(accounts::Row::NewAccount(_)) => "add",
             Act::Account(accounts::Row::Arguments(_)) => "edit",
             Act::Account(accounts::Row::Account(_)) => "",
             Act::Updates(act) => act.does(),
@@ -201,7 +202,6 @@ impl Settings {
                 let page = Providers {
                     hosts: &hosts,
                     sign_ins: &self.asked.sign_ins,
-                    launch_on: Machine::HERE,
                     on,
                     writer,
                     refreshed: &self.refreshed,
@@ -225,7 +225,7 @@ impl Settings {
     fn title(&self, cx: &App) -> String {
         match self.page {
             None => "Settings".to_owned(),
-            Some(Section::Providers) if self.accounts.is_some() => "Launch options".to_owned(),
+            Some(Section::Providers) if let Some(accounts) = &self.accounts => accounts.title(cx),
             Some(Section::Configuration) => self.configuration.title(),
             Some(Section::Updates) if let Some(name) = self.updates.detail_title() => format!("Updates / {name}"),
             Some(Section::Projects) if let Some(title) = self.projects.title(cx) => title,
@@ -349,8 +349,8 @@ impl Settings {
             }
             return;
         }
-        if self.accounts.take().is_some() {
-            self.cursor = Some(Act::Chose(Choice::Accounts));
+        if let Some(accounts) = self.accounts.take() {
+            self.cursor = Some(Act::Chose(Choice::Accounts(accounts.machine)));
             return;
         }
         (self.page, self.cursor, self.group_defaults) = (None, None, false);
@@ -385,9 +385,9 @@ impl Settings {
         match act {
             Act::Chose(Choice::EditGroup(group)) => self.group_defaults = group,
             Act::Chose(Choice::Theme(choice)) => look::choose(choice, cx),
-            Act::Chose(Choice::Accounts) => {
+            Act::Chose(Choice::Accounts(machine)) => {
                 self.asked.sign_ins.hide();
-                self.accounts = Some(accounts::Accounts::new(window, cx));
+                self.accounts = Some(accounts::Accounts::new(machine, window, cx));
                 self.cursor = None;
             }
             Act::Chose(Choice::Writer) => {

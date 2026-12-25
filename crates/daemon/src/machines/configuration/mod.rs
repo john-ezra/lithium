@@ -98,6 +98,11 @@ impl LocalLibrary for Configuration {
         let _ = self.accounts.set(accounts.clone());
     }
 
+    fn register_profiles(&self) {
+        // A temporarily unavailable library must not prevent sign-in. Its watcher retries registration.
+        let _ = self.register_additions(&mut None);
+    }
+
     // Called under the roster write lock, or before the first connection at startup.
     fn follow_distribution(&self, roster: &Roster, machines: &Machines) {
         let _guard = lock(&self.writing);
@@ -243,7 +248,8 @@ impl Configuration {
                     .transpose()?;
             }
             Configure::NativeSkills(request) => {
-                skill_preview = settings.native_action(*request, self.home.path(), &mut notices)?;
+                skill_preview =
+                    settings.native_action(*request, self.home.path(), &self.profile_homes(), &mut notices)?;
             }
             Configure::CreateAt(input) => {
                 let path = source::resolve(&input, self.home.path())?;

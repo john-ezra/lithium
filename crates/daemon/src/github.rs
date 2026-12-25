@@ -11,7 +11,6 @@ use crate::git::actions::Scratch;
 use lithium_protocol::{PullRequestAddress, PullRequestSnapshot};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,6 +24,10 @@ const QUIET: [(&str, &str); 4] = [
     ("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1"),
     ("GH_TELEMETRY", "0"),
 ];
+
+fn quiet(command: &mut tokio::process::Command) {
+    command.envs(QUIET);
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,7 +69,6 @@ async fn gh_ran(
     input: Option<&[u8]>,
     kept: usize,
 ) -> Result<CapturedOutput, String> {
-    let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
     // The input goes through a file of the daemon's own, as `gh` reads it whole before it asks GitHub anything.
     let scratch = match input {
         Some(_) => Some(Scratch::new().map_err(|_| "Lithium could not write what it was to send GitHub.".to_owned())?),
@@ -80,7 +82,7 @@ async fn gh_ran(
         }
         _ => None,
     };
-    git.program_keeping("gh", folder, args, file, &quiet, LIMIT, kept).await
+    git.program_keeping("gh", folder, args, file, quiet, LIMIT, kept).await
 }
 
 fn failed(ran: &CapturedOutput) -> String {
@@ -172,13 +174,12 @@ pub(crate) async fn revalidate(
     path: &str,
     etag: Option<&str>,
 ) -> Result<Revalidation, String> {
-    let quiet: Vec<(&str, &OsStr)> = QUIET.iter().map(|(name, value)| (*name, OsStr::new(value))).collect();
     let validator = etag.map(|etag| format!("If-None-Match: {etag}"));
     let mut args = vec!["api", "--hostname", host, "--include", path];
     if let Some(validator) = &validator {
         args.extend(["--header", validator]);
     }
-    let ran = git.program_keeping("gh", folder, &args, None, &quiet, LIMIT, PRINTED).await?;
+    let ran = git.program_keeping("gh", folder, &args, None, quiet, LIMIT, PRINTED).await?;
     let printed = String::from_utf8_lossy(&ran.stdout);
     // `gh` fails on any answer but a success, a 304 included, which it still prints the head of.
     let (head, body) = printed.split_once("\r\n\r\n").unwrap_or((&printed, ""));

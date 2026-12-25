@@ -25,7 +25,7 @@ pub use updates::{
     Manage, Releases, STARTUP_CHECK_AFTER, UpdateReview, Updates, availability, found, package_versions,
 };
 
-use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
+use crate::data::{Account, AccountChange, Preference, PreferenceAction, RuntimeMode, ToolCalls};
 use crate::machine::Machine;
 use crate::search::SettingsPage;
 use crate::theme::ThemeChoice;
@@ -325,8 +325,8 @@ pub enum Choice {
     Provider(Machine, usize),
     ShowAccounts(Machine),
     RefreshProviders(Machine),
-    /// The launch options of the machine Settings is on.
-    Accounts,
+    /// The machine whose accounts are being edited.
+    Accounts(Machine),
     /// The model that writes titles and commit messages.
     Writer,
 }
@@ -372,7 +372,7 @@ impl Choice {
             Choice::Connect(_) => "connect",
             Choice::Provider(..) | Choice::ShowAccounts(_) => "toggle",
             Choice::RefreshProviders(_) => "refresh",
-            Choice::Accounts | Choice::Writer => "open",
+            Choice::Accounts(_) | Choice::Writer => "open",
         }
     }
 }
@@ -380,6 +380,7 @@ impl Choice {
 /// What launch options ask to be typed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchAsk {
+    NewAccount,
     /// The name of a new preset of the provider.
     NewName,
     Rename,
@@ -387,9 +388,18 @@ pub enum LaunchAsk {
 }
 
 impl LaunchAsk {
-    /// The question, of the provider named for a new preset, and else of the account named.
+    pub fn change(self, target: String, typed: String) -> AccountChange {
+        match self {
+            Self::NewAccount => AccountChange::AddProfile { provider: target, name: typed },
+            Self::NewName => AccountChange::Add { provider: target, name: typed },
+            Self::Rename => AccountChange::Rename { account: target, name: typed },
+            Self::Arguments => AccountChange::SetArguments { account: target, arguments: typed },
+        }
+    }
+
     pub fn question(self, of: &str) -> String {
         match self {
+            LaunchAsk::NewAccount => format!("Name for a separate {of} login: "),
             LaunchAsk::NewName => format!("Name of the new {of} preset: "),
             LaunchAsk::Rename => format!("New name for {of}: "),
             LaunchAsk::Arguments => format!("Launch arguments for {of}: "),
@@ -397,8 +407,27 @@ impl LaunchAsk {
     }
 }
 
-/// What is asked before a preset goes, of the provider and the account named.
-pub fn removal_question(provider: &str, account: &str) -> String {
+pub fn add_account(account: &Account) -> Option<String> {
+    (account.is_first() && matches!(account.provider.as_str(), "claude" | "codex"))
+        .then(|| format!("Add {} account", crate::models::provider_name(&account.provider)))
+}
+
+pub fn launch_label(account: &Account) -> String {
+    if account.isolated {
+        format!("{} · Separate login", account.name)
+    } else if !account.is_first() {
+        format!("{} · Shares default login", account.name)
+    } else {
+        account.name.clone()
+    }
+}
+
+pub fn removal_question(provider: &str, account: &str, isolated: bool) -> String {
+    if isolated {
+        return format!(
+            "Remove {account} from {provider}? Its threads will be unavailable after restart. Its folder and sign-in stay on this machine."
+        );
+    }
     format!("Remove the {provider} preset {account}? Its threads will be unavailable after restart.")
 }
 

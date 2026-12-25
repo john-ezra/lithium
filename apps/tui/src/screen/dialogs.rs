@@ -321,7 +321,10 @@ impl Screen {
                 self.list_changed(app);
             }
             Act::Chose(Choice::Connect(machine)) => self.daemons.connect(machine),
-            Act::Chose(Choice::Accounts) => self.cover(app, DialogKind::Accounts),
+            Act::Chose(Choice::Accounts(machine)) => {
+                self.dialogs.borrow_mut().accounts.on_machine(machine);
+                self.cover(app, DialogKind::Accounts);
+            }
             Act::Chose(Choice::Writer) => self.cover(app, DialogKind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),

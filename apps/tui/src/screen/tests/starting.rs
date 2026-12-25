@@ -367,6 +367,7 @@ fn a_new_installation_keeps_the_first_draft_unsent_until_permissions_are_confirm
                 id: "codex".into(),
                 provider: "codex".into(),
                 enabled,
+                isolated: false,
                 missing_programs: Vec::new(),
                 name: "Codex".into(),
                 arguments: None,
