@@ -735,8 +735,9 @@ impl Session {
                             continue;
                         }
                         // Claude is in no turn to take the message into, so it waits for a turn of its own.
-                        FromUser::Steer(_) if reading.over => continue,
-                        FromUser::Steer(message) => return Next::Steer(message),
+                        FromUser::Steer(_) | FromUser::Notice(_) if reading.over => continue,
+                        // Claude reads either at its next chance, between tool calls, so a notice goes as a steer.
+                        FromUser::Steer(message) | FromUser::Notice(message) => return Next::Steer(message),
                         FromUser::Answer { request, answer } => {
                             let Some(OpenRequest { request: id, input, for_session, .. }) = reading.asked.remove(&request)
                             else {
