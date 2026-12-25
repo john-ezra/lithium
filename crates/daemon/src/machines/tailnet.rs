@@ -1,15 +1,15 @@
-//! A pairing another machine makes is taken on this machine's own Tailscale's word about the connection in hand and
-//! nothing else. Once paired, only the keys prove a link. Tailscale IDs let discovery recognize a member
+//! Tailscale verifies who owns the requesting device. The accepting user approves its role.
+//! Once paired, only the keys prove a link. Tailscale IDs let discovery recognize a member
 //! even when it never accepts connections.
 
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
-use super::pairing::{Contact, Partner};
+use super::pairing::{Consent, Contact, Partner};
 use super::roster::{MemberName, TAKEN};
 use super::{HANDSHAKE_WITHIN, Machines, PAIRED_WITHIN, lock, named};
 use crate::tailscale::{self, Device, Owner};
 use lithium_protocol::machines::{
-    HANDSHAKE_FRAME, JOIN, JOIN_AT, MachinesAnswer, ONLY_BACK, PairingPreview, SHARED_PORT, TAILNET_PAIRING,
-    TailnetDevice,
+    HANDSHAKE_FRAME, JOIN, JOIN_AT, MachineKind, MachinesAnswer, ONLY_BACK, PairingPreview, SHARED_PORT,
+    TAILNET_PAIRING, TailnetDevice,
 };
 use std::collections::VecDeque;
 use std::io;
@@ -20,7 +20,7 @@ use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-pub(super) const REVIEW: u8 = 0x25;
+pub(super) const REVIEW: u8 = 0x35;
 const DISCOVERING_AT_ONCE: usize = 24;
 
 // Every check ends with its handshake. Limiting starts over that whole interval bounds both
@@ -148,6 +148,7 @@ impl Machines {
         device: &str,
         name: Option<String>,
         port: u16,
+        kind: Option<MachineKind>,
     ) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
         let back = lock(&self.listening)
@@ -195,9 +196,12 @@ impl Machines {
         };
         noise::write_transport(&mut stream, &mut transport, &asked).await.map_err(super::said)?;
         let peer = Partner { key: target, naming, at: Some(address), device: found.id };
-        let name = tokio::time::timeout(PAIRED_WITHIN, self.introduce(&mut stream, &mut transport, peer, true, false))
-            .await
-            .map_err(|_| "Pairing interrupted.")??;
+        let name = tokio::time::timeout(
+            PAIRED_WITHIN,
+            self.introduce(&mut stream, &mut transport, peer, Consent::calling(kind), false),
+        )
+        .await
+        .map_err(|_| "Pairing interrupted.")??;
         Ok(MachinesAnswer::Paired { name, address })
     }
 
@@ -213,7 +217,9 @@ impl Machines {
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "its request is not a pairing's")),
         };
-        self.introduce(&mut stream, &mut transport, peer, false, false).await.map_err(io::Error::other)?;
+        self.introduce(&mut stream, &mut transport, peer, Consent::Accepting(None), false)
+            .await
+            .map_err(io::Error::other)?;
         stream.shutdown().await
     }
 
@@ -308,7 +314,7 @@ async fn call(
     let second = noise::first_reply(&mut stream, protocol, &mut handshake).await.map_err(failed)?.ok_or_else(|| {
         super::pairing::no_reply(
             address,
-            "Check that both machines use the same Tailscale account and the other accepts pairing without a code.",
+            "Check that both machines use the same Tailscale account and the other accepts pairing requests.",
         )
     })?;
     read_handshake(&mut handshake, &second).map_err(failed)?;

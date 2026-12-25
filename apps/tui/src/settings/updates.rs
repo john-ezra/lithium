@@ -209,7 +209,17 @@ mod tests {
     fn in_updates(app: &TestApp) {
         in_settings(app, &["Updates"]);
         let members = vec![other()];
-        reply(app, MachinesRequest::List, MachinesAnswer::Machines { members, dialed_at: vec![], codes: vec![] });
+        reply(
+            app,
+            MachinesRequest::List,
+            MachinesAnswer::Machines {
+                members,
+                dialed_at: vec![],
+                codes: vec![],
+                pairing_requests: vec![],
+                trust: Default::default(),
+            },
+        );
         release(app, None, ReleaseAction::Status, running("1.0.0"));
         release(app, Some("Other"), ReleaseAction::Status, running("1.0.0"));
     }
@@ -224,12 +234,22 @@ mod tests {
         let (app, machines, _) = among(80, 36, thread_page(earlier()), &["Other"], |_| Machine::HERE);
         let members = vec![Member { other_links: Some(vec![]), ..other() }];
         app.proxy()
-            .send(GroupUpdate::Machines(MachinesListed { members: members.clone(), ..Default::default() }))
+            .send(GroupUpdate::Machines(Box::new(MachinesListed { members: members.clone(), ..Default::default() })))
             .unwrap();
         settled(&app);
         crate::testing::shortcut(&app, "s u");
         settled(&app);
-        reply(&app, MachinesRequest::List, MachinesAnswer::Machines { members, dialed_at: vec![], codes: vec![] });
+        reply(
+            &app,
+            MachinesRequest::List,
+            MachinesAnswer::Machines {
+                members,
+                dialed_at: vec![],
+                codes: vec![],
+                pairing_requests: vec![],
+                trust: Default::default(),
+            },
+        );
         let disconnected = |outage| {
             app.proxy()
                 .send(FromMachine {

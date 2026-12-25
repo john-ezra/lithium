@@ -3,7 +3,8 @@
 
 use super::Response;
 use lithium_protocol::machines::{
-    MachineKind, MachinesAnswer, Member, PairingCode, PairingPreview, ReachableBy, TailnetDevice, UnusedCode,
+    GroupTrust, MachineKind, MachinesAnswer, Member, PairingCode, PairingPreview, ReachableBy, TailnetDevice,
+    UnusedCode,
 };
 use std::net::SocketAddr;
 
@@ -41,6 +42,7 @@ pub enum MachinesResponse {
         members: Vec<Member>,
         dialed_at: Vec<SocketAddr>,
         codes: Vec<UnusedCode>,
+        trust: GroupTrust,
     },
     /// In the order of their names.
     Tailnet(Vec<TailnetDevice>),
@@ -57,7 +59,7 @@ pub enum MachinesResponse {
         lan: Option<bool>,
         listening: Vec<SocketAddr>,
     },
-    /// Of the machine asked to set its own, as it then stands; `None` is this machine.
+    /// The approved role. `None` names this machine.
     Kind {
         machine: Option<String>,
         kind: MachineKind,
@@ -87,8 +89,8 @@ pub(crate) fn read(answer: Result<MachinesAnswer, String>) -> Response {
             MachinesResponse::Code { id, code, seconds, listening }
         }
         Ok(MachinesAnswer::Switched { told, not_told }) => MachinesResponse::Switched { told, not_told },
-        Ok(MachinesAnswer::Machines { members, dialed_at, codes }) => {
-            MachinesResponse::Machines { members, dialed_at, codes }
+        Ok(MachinesAnswer::Machines { members, dialed_at, codes, trust, .. }) => {
+            MachinesResponse::Machines { members, dialed_at, codes, trust }
         }
         Ok(MachinesAnswer::Tailnet { devices }) => MachinesResponse::Tailnet(devices),
         Ok(MachinesAnswer::Paired { name, address }) => MachinesResponse::Paired { name, address },

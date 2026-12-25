@@ -1,6 +1,6 @@
 //! Adding a project to another machine, as every app shows it: which machine, the folder there, and what comes with the
-//! repository, then how it goes and what came of it. The machine that gets the project does all the work, so the page
-//! can close before it ends; an app sends what [`Adding::step`] asks, draws the rows, and takes the keys.
+//! repository, then how it goes and what came of it. The daemons carry on when the page closes. An app sends what
+//! [`Adding::step`] asks, draws the rows, and takes the keys.
 //!
 //! `T` is the app's ticket, under which a daemon's answer comes back.
 
@@ -88,7 +88,7 @@ pub fn targets<'a>(
     if !matches!(group.key, GroupKey::Repository(_)) {
         return None;
     }
-    let from = group.members().find(|(at, _)| up(at.machine))?;
+    let from = group.members().find(|(at, _)| !roster.is_worker(at.machine) && up(at.machine))?;
     let has = |machine| group.members().any(|(at, _)| at.machine == machine);
     let takes = |machine: &Machine| !roster.is_controller(*machine) && up(*machine) && !has(*machine);
     let machines: Vec<_> = roster.all().into_iter().filter(takes).collect();
@@ -335,6 +335,7 @@ impl<T: Copy + Eq> Adding<T> {
         let (from, source) = self.source.clone().expect("only a project with a source is added");
         let files: BTreeSet<_> = self.files.iter().filter(|(_, comes)| *comes).map(|(path, _)| path.clone()).collect();
         AddCheckout {
+            assign_to: None,
             remote: source.remote,
             within: source.within,
             folder: self.folder.clone(),

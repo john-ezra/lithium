@@ -163,7 +163,7 @@ pub(crate) struct MachinesChange {
 impl Machines {
     pub fn new(linked: Vec<Linked>) -> Self {
         let here = Named { machine: Machine::HERE, name: THIS_MACHINE.to_owned(), kind: MachineKind::Both };
-        let roster = Roster { member_names: BTreeMap::new(), named: vec![here] };
+        let roster = Roster { named: vec![here], ..Roster::default() };
         let machines = Self(Rc::new(RefCell::new(Registry { roster, next: 1, revision: Revision::default() })));
         machines.pair_with(linked);
         machines
@@ -214,6 +214,10 @@ impl Machines {
         let mut registry = self.0.borrow_mut();
         registry.roster.named[0].kind = kind;
         registry.revision.bump();
+    }
+
+    pub(crate) fn permits(&self, machine: Machine) -> bool {
+        machine == Machine::HERE || self.read().remote_work()
     }
 
     /// Of a machine that went, once nothing more is to be done for it.
@@ -358,7 +362,13 @@ impl Roster {
 
     /// Machines that cannot host a new conversation.
     pub fn avoided(&self) -> Vec<Machine> {
-        self.named.iter().filter(|held| !held.kind.is_both()).map(|held| held.machine).collect()
+        let remote = self.remote_work();
+        let avoided = |held: &&Named| !held.kind.is_both() || (held.machine != Machine::HERE && !remote);
+        self.named.iter().filter(avoided).map(|held| held.machine).collect()
+    }
+
+    pub(crate) fn remote_work(&self) -> bool {
+        !self.is_worker(Machine::HERE)
     }
 
     /// Whether it is a worker, which is not offered where the machines a thread could run on are listed, nor named as
@@ -368,7 +378,7 @@ impl Roster {
     }
 
     pub fn hosts_projects(&self, machine: Machine) -> bool {
-        self.is_of(machine, MachineKind::Both)
+        (machine == Machine::HERE || self.remote_work()) && self.is_of(machine, MachineKind::Both)
     }
 
     pub fn is_controller(&self, machine: Machine) -> bool {

@@ -61,6 +61,9 @@ impl StandingLink {
 
     pub(super) fn snapshot(&self) -> Option<Snapshot> {
         let roster = self.machines.roster().ok()?;
+        if !roster.full(self.key) {
+            return Some(Snapshot::default());
+        }
         Some(lock(&self.machines.seen).snapshot(&roster))
     }
 

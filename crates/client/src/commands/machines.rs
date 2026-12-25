@@ -66,14 +66,18 @@ impl Daemons {
 
     /// A code good once and for five minutes, for the machine to be known by `name`. Refused where a member has that
     /// name.
-    pub fn make_pairing_code(&self, name: String) -> Ticket {
-        self.ask_group(MachinesRequest::Allow { name })
+    pub fn make_pairing_code(&self, name: String, kind: MachineKind) -> Ticket {
+        self.ask_group(MachinesRequest::Allow { name, kind })
+    }
+
+    pub fn approve_pairing(&self, id: u32, kind: MachineKind) -> Ticket {
+        self.ask_group(MachinesRequest::Approve { id, kind })
     }
 
     /// Answered once both sides keep the machine at `address`, known by `name`.
     pub fn pair_machine(&self, name: String, link: PairingLink) -> Ticket {
         let PairingLink { address, alternates, code } = link;
-        self.ask_group(MachinesRequest::Pair { name, address, alternates, code })
+        self.ask_group(MachinesRequest::Pair { name, kind: None, address, alternates, code })
     }
 
     /// The members, where this machine is dialed, and the codes still good and unused.
@@ -102,7 +106,7 @@ impl Daemons {
     /// Tailscale's name for the device. A member already kept keeps its name, at the new address. Answered once both
     /// sides keep it.
     pub fn pair_tailnet_device(&self, device: String, name: Option<String>, port: Option<u16>) -> Ticket {
-        self.ask_group(MachinesRequest::PairTailnet { device, name, port })
+        self.ask_group(MachinesRequest::PairTailnet { device, name, kind: None, port })
     }
 
     /// This machine's kind, how a machine pairs with it, and where it listens.
@@ -120,8 +124,7 @@ impl Daemons {
         self.ask_group(MachinesRequest::SetReachability { by })
     }
 
-    /// `None` is this machine. Kept by `machine`, which a member is asked once to set, starting or stopping its
-    /// listening at once. Answered with its kind as it then stands, or refused where it is not asked.
+    /// The group hub can approve a role change while the affected member is offline. `None` names this machine.
     pub fn set_kind(&self, machine: Option<String>, kind: MachineKind) -> Ticket {
         self.ask_group(MachinesRequest::SetKind { machine, kind })
     }
@@ -156,13 +159,13 @@ impl Link {
         }
     }
 
-    pub async fn make_pairing_code(&mut self, name: String) -> Response {
-        self.ask_group(MachinesRequest::Allow { name }).await
+    pub async fn make_pairing_code(&mut self, name: String, kind: MachineKind) -> Response {
+        self.ask_group(MachinesRequest::Allow { name, kind }).await
     }
 
-    pub async fn pair_machine(&mut self, name: String, link: PairingLink) -> Response {
+    pub async fn pair_machine(&mut self, name: String, link: PairingLink, kind: Option<MachineKind>) -> Response {
         let PairingLink { address, alternates, code } = link;
-        self.ask_group(MachinesRequest::Pair { name, address, alternates, code }).await
+        self.ask_group(MachinesRequest::Pair { name, kind, address, alternates, code }).await
     }
 
     pub async fn list_machines(&mut self) -> Response {
@@ -199,8 +202,14 @@ impl Link {
         self.ask_group(MachinesRequest::Refresh).await
     }
 
-    pub async fn pair_tailnet_device(&mut self, device: String, name: Option<String>, port: Option<u16>) -> Response {
-        self.ask_group(MachinesRequest::PairTailnet { device, name, port }).await
+    pub async fn pair_tailnet_device(
+        &mut self,
+        device: String,
+        name: Option<String>,
+        port: Option<u16>,
+        kind: Option<MachineKind>,
+    ) -> Response {
+        self.ask_group(MachinesRequest::PairTailnet { device, name, kind, port }).await
     }
 
     pub async fn read_reachability(&mut self) -> Response {

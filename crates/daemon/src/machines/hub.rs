@@ -44,6 +44,7 @@ fn unselected(distribution: &SkillDistribution) -> bool {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Candidate {
     pub key: PublicKey,
+    pub kind: MachineKind,
     pub name: String,
     pub address: Option<SocketAddr>,
     pub device: Option<String>,
@@ -78,6 +79,10 @@ pub(super) enum Change {
     Approve {
         candidate: Candidate,
         expected: GroupPreview,
+    },
+    Kind {
+        key: PublicKey,
+        kind: MachineKind,
     },
     Remove {
         key: PublicKey,
@@ -193,15 +198,33 @@ impl Roster {
             }
             Change::Project { owner, project, change } => authority.projects.edit(owner, project, change)?,
             Change::Admit(candidate) | Change::Approve { candidate, .. } => {
-                let Candidate { key, name, address, device } = candidate;
+                let Candidate { key, kind, name, address, device } = candidate;
                 named(&name)?;
                 if key == own {
                     return Err("The hub is already in this group.".into());
                 }
+                let existing = self.is_member(&key);
                 self.join(key, MemberName::Found(name), address)?;
+                if !existing {
+                    self.is_kind(key, kind);
+                }
                 if let Some(id) = device {
                     self.identify(key, &id);
                 }
+            }
+            Change::Kind { key, kind } => {
+                if key != own && !members.contains(&key) {
+                    return Err(NOT_A_MEMBER.into());
+                }
+                if kind == MachineKind::Worker {
+                    if key == own {
+                        return Err("Move the hub before making it a Worker.".into());
+                    }
+                    if authority.distribution.source.as_ref() == Some(&key.member_id()) {
+                        authority.distribution = SkillDistribution::default();
+                    }
+                }
+                self.is_kind(key, kind);
             }
             Change::Remove { key } => {
                 if key == own {
@@ -266,16 +289,24 @@ impl Machines {
         let summary = match action {
             HubAction::Status => {
                 let own = files::read_key(&self.directory).map_err(said)?.map(|k| k.public());
-                format!("Hub · {}", self.roster()?.hub_name(own))
+                let roster = self.roster()?;
+                let mut lines = vec![format!("Hub · {}", roster.hub_name(own))];
+                lines.extend(self.group_trust(&roster, own).notices());
+                lines.join("\n")
             }
             HubAction::Create => {
                 self.require_listener()?;
+                if self.standing().kind == MachineKind::Worker {
+                    return Err("A Worker cannot be the hub. Set this machine to Both or Controller first.".into());
+                }
                 let own = self.key()?.public();
                 self.change(|roster| {
                     if roster.hub().is_some() {
                         return Err("This machine already belongs to a group.".into());
                     }
                     roster.authority = Some(self.new_group(own)?);
+                    roster.identify_self(own, "");
+                    roster.is_kind(own, self.standing().kind);
                     Ok(())
                 })?;
                 "Created a group with this machine as hub.".into()
@@ -285,6 +316,9 @@ impl Machines {
                 self.require_listener()?;
                 let own = self.key()?.public();
                 self.change(|roster| {
+                    if !roster.full(own) {
+                        return Err(super::kind::DENIED.into());
+                    }
                     let mut authority = roster.authority.clone().ok_or("No synchronized group to recover.")?;
                     if authority.hub == own {
                         return Err("This machine is already the hub.".into());
@@ -298,6 +332,8 @@ impl Machines {
                     authority.distribution = SkillDistribution::default();
                     roster.leave_for_replacement();
                     roster.authority = Some(authority);
+                    roster.identify_self(own, "");
+                    roster.is_kind(own, self.standing().kind);
                     Ok(())
                 })?;
                 lock(&self.codes).clear();
@@ -355,6 +391,11 @@ impl Machines {
             if roster.group_id() != Some(group) || !(caller == own || roster.enabled(caller)) {
                 return Err(NOT_A_MEMBER.into());
             }
+            // A Worker changes nothing in the group but its own membership, which it may end.
+            let leaving = matches!(change, Change::Remove { key } if key == caller);
+            if !roster.full(caller) && !leaving {
+                return Err(super::kind::DENIED.into());
+            }
             if let Change::Distribute(change) = &change {
                 roster.check_distribution(own, self.standing().kind, &change.desired)?;
             }
@@ -409,7 +450,8 @@ impl Machines {
             | Operation::PrepareWithSkills { roster: shared }
             | Operation::PrepareWithProviderDefaults { roster: shared } => {
                 self.require_listener()?;
-                if roster.hub() != Some(caller)
+                if !roster.full(own)
+                    || roster.hub() != Some(caller)
                     || shared.authority.as_ref().is_none_or(|a| a.hub != caller || Some(a.group) != roster.group_id())
                 {
                     return Err("The current hub changed.".into());
@@ -460,6 +502,9 @@ impl Machines {
         let own = self.key()?.public();
         let frozen = self
             .rewrite(|roster| {
+                if !roster.full(next) || !roster.full(own) {
+                    return Err("Only a full machine can become the hub.".into());
+                }
                 if let Some(target) = roster.moving {
                     if target != next {
                         return Err("Resume the move to the chosen machine first.".into());

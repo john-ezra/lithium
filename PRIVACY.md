@@ -36,9 +36,11 @@ A full `lithium uninstall` keeps local data by default. Its optional cleanup del
 
 ## What paired machines share
 
-Pair only your own machines. Members can run agents with the accounts signed in on each other. The hub knows which machines ask to connect. Conversations, terminals and private project files travel directly between the machines using them over encrypted connections. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
+Pair only your own machines. A full member (Controller or Both) can manage the group, open conversations, files and terminals on other machines, and run agents with the accounts signed in there. The hub knows which machines ask to connect. Conversations, terminals and private project files travel directly between the machines using them over encrypted connections. Full members keep project paths, thread titles, linked work and usage totals across the group. Titles can include your first line. A compromised full member can expose the whole group.
 
-Your hub handles remote updates, startup at login, machine kind and library settings. It can read the requests and replies it forwards over encrypted links. These can include installed versions, skill names, file paths and configuration choices. When the hub forwards a library conflict review between other machines, the owner leaves out the file excerpts. Each machine downloads its own updates.
+A Worker can receive delegated tasks. It sees the task, its context and the files and tools available where it runs. A full machine can follow and stop the task. Workers cannot open work on other machines, read the group’s catalogue, publish skills or instructions, change membership or manage other machines. Treat the contents of a task and any files, instructions or credentials you give a Worker as visible to that machine.
+
+Your hub decides each machine’s kind and passes along a full member’s requests for remote updates, startup at login and library settings. It can read the requests and replies it forwards over encrypted links. These can include installed versions, skill names, file paths and configuration choices. When the hub forwards a library conflict review between other machines, the owner leaves out the file excerpts. Each machine downloads its own updates.
 
 In **Settings > Accounts**, each reachable machine checks the status of its enabled Claude and Codex logins. **Show addresses** there and **Show accounts** in **Settings > Providers** ask for identities on the selected machine. Only the requesting interface receives the results. Lithium does not save them. Labels you give separate accounts are visible to linked interfaces and agents choosing where to run work.
 
@@ -48,7 +50,7 @@ In versions with group discovery, choosing Tailscale checks your own online devi
 
 When you add a separate account, Lithium reads that provider’s native settings on the machine running it and updates shared preferences there. Linked interfaces can see the model, effort, theme and whether attribution is off. Editing a group default shares that preference with the hub and other members. Each machine keeps a local record of inherited values and overrides. Custom attribution text, commands, environment variables, permissions and credentials stay out of this exchange.
 
-Members exchange addresses, public keys and available Tailscale device IDs. If you allow your Tailscale devices, devices signed in to the same Tailscale account can pair without a code. You can require a code instead.
+Members exchange addresses, public keys and available Tailscale device IDs. If you enable Tailscale pairing requests, a device signed in to the same Tailscale account can ask to pair without a code. It joins only after you approve it on the accepting machine. You can require a code instead.
 
 Lithium never broadcasts its presence or scans for devices on a local network. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can inspect the invitation and pair within five minutes, so share it privately. Copying a link places it on your clipboard. You can revoke unused links on the machine that issued them.
 
@@ -64,7 +66,7 @@ Git uses your settings to fetch changes and push commits to your remotes. Lithiu
 
 Update checks can tell [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) your installed version. Startup checks are off by default. Downloads identify the release and platform.
 
-Connecting Linear gives every group member a copy of your API key. Each sends queries and changes directly to Linear. Disconnecting clears the key as members reconnect. To invalidate copies on removed machines, revoke the key in Linear.
+Connecting Linear shares your API key with full members. Workers do not receive the key. A full member can include issue details in a task it sends to a Worker. Earlier versions shared the key with every member. Disconnecting clears the key on participating machines as they reconnect. When upgrading an older group, removing a member or changing a full member to Worker, revoke the old key in Linear and connect a new one. An offline or former member may still have a copy.
 
 ## When you visit lithium.space
 

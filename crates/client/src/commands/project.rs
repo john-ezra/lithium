@@ -43,8 +43,18 @@ impl Daemons {
 
     /// Adds a project of another machine's to `machine`. Answered with where that stands each time it moves, and then
     /// with how it ended. It runs on if the link drops, and asked again with the same folder, it is followed again.
-    pub fn add_checkout(&self, machine: Machine, asked: request::AddCheckout) -> Result<Ticket, NotSent> {
-        self.subscribe(machine, asked, |_, _, read| {
+    pub fn add_checkout(&self, machine: Machine, mut asked: request::AddCheckout) -> Result<Ticket, NotSent> {
+        let route = if self.machines().is_worker(machine) && asked.files.is_some() {
+            let name = self.machines().paired_name(machine).ok_or(NotSent::Down)?;
+            let group = self.machines_listed().ok_or(NotSent::Down)?;
+            let (destination, _) =
+                group.member_names.iter().find(|(_, alias)| alias.as_ref() == Some(&name)).ok_or(NotSent::Down)?;
+            asked.assign_to = Some(destination.clone());
+            Machine::HERE
+        } else {
+            machine
+        };
+        self.subscribe(route, asked, |_, _, read| {
             let read = match read {
                 Streamed::Item(step) => ProjectResponse::Adding(step),
                 Streamed::End(Ended::Completed(added)) => ProjectResponse::Added(Ok(added)),

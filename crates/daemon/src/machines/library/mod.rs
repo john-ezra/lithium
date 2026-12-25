@@ -144,6 +144,11 @@ pub(super) struct Packet {
 }
 
 impl Packet {
+    /// It says what its sender holds, and offers nothing to keep.
+    pub(super) fn report_only(&self) -> bool {
+        self.changes.is_empty() && self.directory.is_none()
+    }
+
     pub(super) fn complete(&self, other: &Self) -> bool {
         !self.ready()
             || !other.ready()
@@ -159,6 +164,12 @@ impl Packet {
 }
 
 impl Roster {
+    /// A Worker takes the library only where a full member chose it as a recipient.
+    pub(super) fn receives_library(&self, worker: PublicKey) -> bool {
+        let id = worker.member_id();
+        self.distribution().is_some_and(|plan| plan.enabled.contains(&id) && plan.source.as_ref() != Some(&id))
+    }
+
     pub(super) fn publication(&self) -> Option<Publication> {
         self.authority.as_ref().map(|a| a.publication())
     }
@@ -274,12 +285,29 @@ impl Machines {
             return Err(io::Error::other("The shared library changed. Refresh the group and try again."));
         }
         let hub = roster.hub() != Some(peer);
+        // What a Worker sends is held to its kind here too, since it also answers the exchanges this hub starts.
+        let worker = hub && roster.worker(peer);
         let reports = self.configuration.peer_status();
-        if hub && roster.distribution().is_some_and(|d| !d.enabled.contains(&peer.member_id())) {
+        let withheld = if worker {
+            !roster.receives_library(peer)
+        } else {
+            roster.distribution().is_some_and(|d| !d.enabled.contains(&peer.member_id()))
+        };
+        if hub && withheld {
             reports.disabled(peer);
             return Ok((Packet { publication: Some(publication), ..Packet::default() }, false));
         }
         let mut remote = remote;
+        if worker && let Some(report) = &mut remote {
+            if !report.report_only() {
+                return Err(io::Error::other("A Worker cannot publish library changes."));
+            }
+            // It can say what it holds of the library chosen for it. It offers and chooses nothing.
+            if let Some(profile) = &mut report.profile {
+                profile.plan.receive_only = true;
+                profile.available.clear();
+            }
+        }
         let initial = remote.as_ref().is_some_and(|p| p.inventory.is_none());
         let listing = remote.as_mut().map(|p| {
             if !hub {
@@ -316,6 +344,10 @@ impl Machines {
         packet.publication = Some(publication);
         if let Some(listing) = listing {
             changed |= reports.record(&roster, peer, listing, hub, initial, &mut packet);
+        }
+        if worker {
+            // What the other members hold and choose is theirs to know.
+            packet.directory = None;
         }
         Ok((packet, changed))
     }

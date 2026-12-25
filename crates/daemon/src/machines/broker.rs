@@ -1,6 +1,9 @@
 //! The hub introduces two members once. The machines then authenticate each other
 //! directly and share the connection, including across a restart of the hub.
+//! Either end opens streams on it, so what a machine may do is decided for each
+//! stream, by the kind the hub last gave its opener, and never by who made the connection.
 
+use super::kind::DENIED;
 use super::link::{self, Channel, Fault, LINKED_WITHIN, NoLink, StandingLink, Why};
 use super::management::{Managed, Management};
 use super::noise::{self, PrivateKey, PublicKey};
@@ -16,10 +19,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-const THREADS: u8 = 1;
+pub(super) const THREADS: u8 = 1;
 pub(super) const PROJECT: u8 = 2;
 
-const READY: u8 = 1;
+pub(super) const READY: u8 = 1;
 const CROSSING: u8 = 2;
 const BETWEEN: usize = 64 * 1024;
 
@@ -90,24 +93,25 @@ impl Machines {
     }
 
     pub(crate) async fn link(self: &Arc<Self>, name: &str) -> Result<Channel, NoLink> {
-        let unmade = |why| NoLink(Why::Unmade(why));
-        let key = self
-            .roster()
-            .map_err(unmade)?
-            .member(name)
-            .ok_or_else(|| {
-                unmade(format!(
-                    "this machine's group has no machine named {name}: pair with it first, with lithium pair"
-                ))
-            })?
-            .0
-            .key;
-        let stream = self.work_stream(key, THREADS).await?;
-        Ok(Channel { stream, key })
+        let unknown = || {
+            let why =
+                format!("this machine's group has no machine named {name}: pair with it first, with lithium pair");
+            NoLink(Why::Unmade(why))
+        };
+        let roster = self.roster().map_err(|why| NoLink(Why::Unmade(why)))?;
+        let key = roster.member(name).ok_or_else(unknown)?.0.key;
+        match self.work_stream(key, THREADS).await {
+            Ok(stream) => Ok(Channel { stream, key }),
+            // The dial, or a sync beside it, can be what tells this machine that it has left the group, and how the
+            // dial then failed depends on which came first.
+            Err(_) if !self.roster().is_ok_and(|roster| roster.is_member(&key)) => Err(unknown()),
+            Err(none) => Err(none),
+        }
     }
 
     pub(super) async fn work_stream(self: &Arc<Self>, key: PublicKey, purpose: u8) -> Result<DuplexStream, NoLink> {
         let unmade = |why| NoLink(Why::Unmade(why));
+        let own = self.key().map_err(unmade)?;
         let (peer, name, addresses, joining, hub) = {
             let _writing = lock(&self.writing);
             let roster = self.roster().map_err(unmade)?;
@@ -123,6 +127,9 @@ impl Machines {
             }
             let joining = local.last_connected.is_none_or(|last| last < entry.joining);
             let hub = roster.hub().ok_or_else(|| unmade("Choose a group hub before connecting.".into()))?;
+            if purpose == THREADS && !roster.full(own.public()) {
+                return Err(unmade(DENIED.into()));
+            }
             (self.work.peer(key), name.clone(), entry.dialed_at(), joining, hub)
         };
         let interrupted = || NoLink(Why::Waiting(format!("The connection to {name} closed. Try again.")));
@@ -135,7 +142,6 @@ impl Machines {
             if addresses.is_empty() {
                 return Err(unmade(format!("{name} cannot be dialed. The group knows no listening address for it.")));
             }
-            let own = self.key().map_err(unmade)?;
             let introduction = if own.public() == hub || key == hub {
                 // An endpoint is already the broker. Its authenticated handshake suffices.
                 None
@@ -309,16 +315,21 @@ async fn dial(
 }
 
 impl Channel {
+    /// What its opener asks for, where this machine serves that to it.
+    pub(super) async fn admitted(&mut self, machines: &Machines) -> io::Result<Option<u8>> {
+        let purpose = tokio::time::timeout(super::HANDSHAKE_WITHIN, self.stream.read_u8()).await??;
+        let Ok(roster) = machines.roster() else { return Ok(None) };
+        // Reusing a link in reverse does not make an outgoing-only controller a server.
+        let serves = roster.enabled(self.key) && machines.standing().by.is_some();
+        // Conversations, files and terminals. A Worker opens none, on whoever's connection it asks.
+        Ok((serves && (purpose != THREADS || roster.full(self.key))).then_some(purpose))
+    }
+
     pub(crate) async fn serve(mut self, daemon: &Arc<crate::daemon::Daemon>) -> io::Result<()> {
         let machines = &daemon.machines;
-        let purpose = tokio::time::timeout(super::HANDSHAKE_WITHIN, self.stream.read_u8()).await??;
-        // Reusing a link in reverse does not make an outgoing-only controller a server.
-        if !machines.roster().is_ok_and(|r| r.enabled(self.key)) || machines.standing().by.is_none() {
-            return Ok(());
-        }
-        match purpose {
-            THREADS => crate::connection::serve_linked(self.stream, daemon).await,
-            PROJECT => machines.serve_project(self.key, self.stream).await,
+        match self.admitted(machines).await? {
+            Some(THREADS) => crate::connection::serve_linked(self.stream, daemon).await,
+            Some(PROJECT) => machines.serve_project(self.key, self.stream).await,
             _ => Ok(()),
         }
     }

@@ -355,7 +355,7 @@ lithium preferences reset <key>
 - **Private file sharing.** Under **Settings > Projects**, select a project and open **Environment** to sync untracked, Git-ignored regular files up to 1 MiB between participating checkouts over encrypted links. Lithium copies selected files into new worktrees before running setup.
 - **Project secrets.** When you enter a secret in the masked dialog, Lithium writes it to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without putting it in chat history or logs. Any command or agent with file access can still read that file.
 - **Scheduled tasks.** Minimum interval under **Settings > Scheduled tasks** is 1 minute, or `60000` ms.
-- **Linear.** Connect once for the group with a personal API key under **Settings > Linear**, then open Issues with `Leader p i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
+- **Linear.** Connect once for the full members of a group with a personal API key under **Settings > Linear**, then open Issues with `Leader p i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
 
 ### Agent configuration
 
@@ -583,18 +583,20 @@ lithium service uninstall
 
 - The service starts `lithiumd --login` so it takes your login shell's `PATH`, and restarts 5 seconds after an unexpected exit.
 - `install` records `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from the shell where you run it, dropping any that are unset. Run `install` again with every variable you want to keep, or pass `--keep-settings` to take over an existing service file without changing its settings or login startup state.
-- On a fresh machine with Tailscale installed, `install --kind <kind>` enables Tailscale pairing.
+- On a fresh machine with Tailscale installed, `install --kind <kind>` enables Tailscale pairing requests. A group member keeps the role assigned by the hub.
 - `restart` ends running turns and thread terminal processes.
 - On macOS, run `lithium service install` from your own terminal, not through an agent. launchd unloads the running daemon before loading the updated plist.
 
 ## Pairing machines
 
-Connect only your own machines. Members can open each other's conversations, files, and terminals, and run agents with the accounts signed in there. Letting someone else use your account can break its provider's terms.
+Connect only your own machines. A full member (Controller or Both) can open conversations, files, and terminals on other members and run agents with the accounts signed in there. Treat a full member as trusted with the entire group. Letting someone else use your account can break its provider's terms.
 
 Manage machines in **Settings > Machines** or with `lithium pair`:
 
 ```
-lithium pair --allow <name> [--kind <kind>]
+lithium pair --allow <name> [--as <kind>]
+lithiumd pair --requests
+lithiumd pair --approve <id> [--as <kind>]
 lithium pair <name> <ip:port> <code> [--kind <kind>]
 lithium pair <name> <pairing-link> [--kind <kind>]
 lithium pair --tailscale [<device> [<name>] [--port <port>] [--kind <kind>]]
@@ -613,9 +615,30 @@ lithium pair (--switch-off | --switch-on) <name>
 lithium pair --forget <name>
 ```
 
-One machine in each group is the hub, publishing membership, shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay only on the owning machine. The hub arranges a direct connection when one machine first needs another. Threads, terminals, delegated tasks and private file transfers share that connection. If the hub goes offline, existing connections remain available, including for follow-ups after a task ends. New connections and reconnections need the hub. When upgrading from a version that opens a separate connection for each task, update all machines in the group. Earlier versions cannot use shared work connections. No machine takes over automatically. Pairing links work once for five minutes. Paste links in the app rather than passing them on the command line so codes stay out of shell history.
+One full machine is the hub. It alone decides who is a member and what kind each machine is, and publishes shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay on the owning machine. The hub arranges a direct connection when one machine first needs another. Threads, terminals, delegated tasks and private file transfers share that connection. A full member uses it to delegate, follow, and stop tasks on a Worker. The hub arranges no connection for a Worker. A Worker reaches the hub alone, and on a connection a full member opened to it, it can only fetch the private files a full member chose for its checkout. If the hub goes offline, existing connections remain available, including for follow-ups after a task ends. New connections and reconnections need the hub. When upgrading from a version that opens a separate connection for each task, update all machines in the group. Earlier versions cannot use shared work connections. No machine takes over automatically.
 
-Remote updates, startup at login, machine kind, and **Skills & Instructions** go through the hub. You can manage a machine that connects out to the hub even if it has no listening address. Each machine along the way checks membership and its own switches. With the hub offline, you can still check for updates and change local settings on each machine.
+### Group permissions and upgrades
+
+**Adding a machine.** A one-use invitation grants Worker access by default. Choose another role on the inviting full machine if you trust the new device with the whole group. For example, `lithium pair --allow Laptop --as controller` allows a laptop to open work on other machines. Keep the link private. It lasts five minutes. Paste it in the app to keep the code out of your shell history. With Tailscale, approve the requesting device and role in **Settings > Machines**, then retry on that device. When joining by code, link or Tailscale, append `--kind <kind>` to require that role. A different approval stops the join. Pairing never changes an existing member’s role.
+
+**A headless machine.** Sign in to the accepting machine over SSH. Run `lithiumd pair --requests`, check the device and request number, and run `lithiumd pair --approve <id>`. A device asking to join gets Worker access unless you add `--as controller` or `--as both`. When a full machine invites this one into its group, the request names the role offered here, and approving it accepts that role. You can also issue a link with `lithiumd pair --allow <name> [--as <kind>]`. The first hub must be a full machine that listens for connections. To approve an existing Worker as a full member, run `lithiumd pair --kind both --of <name>` from a full machine. Use `controller` for a machine that only sends work.
+
+**Upgrading an existing group.** This version changes how machines recognize each other, so a machine that has it and one that does not exchange nothing. Pairings, kinds and local work carry over, and nothing waits for a review.
+
+1. Let delegated tasks finish and collect their results. An older parent can lose contact when its child upgrades. Finish any hub transfer.
+2. From the existing app, use **Settings > Updates > Update all** while the machines still run compatible versions. It updates reachable members before the local machine. If you already upgraded, update any remaining older machines locally or over SSH. An upgraded daemon cannot manage an earlier one. Until a machine is updated, the others send it nothing. **Settings > Machines** and `lithiumd pair --hub` name it on the hub, or on each member when the hub is the one still to update.
+3. Check each machine's kind in **Settings > Machines**. Earlier versions let each machine choose its own kind and trusted every member alike. The hub now holds the kind each machine last gave, and changes one only when a full member asks. A hub that was a Worker becomes Both, because the machine that decides every kind is a full member. To keep that machine a Worker, transfer the hub to another full machine first.
+4. Earlier versions gave every member the Linear key. If the group has a Worker, revoke the key in Linear and connect a new one on a full member.
+
+**How a kind is enforced.** Each machine holds every other member to the kind the hub last gave it, whatever that member says of itself. A machine refuses a Worker every group request but the few a Worker needs, checks the kind of whoever opens each stream on a work connection, and takes its own kind from the hub. The hub introduces and passes on requests for full members only.
+
+**While the hub is offline.** Only the hub can change membership or kinds, and no machine takes over automatically. A machine acts on what the hub last told it. One that cannot reach the hub keeps serving a machine the hub has since demoted or removed on a connection already open between them, until it reaches the hub again. New connections need the hub.
+
+**After a demotion.** The hub ends its work connections with the demoted machine at once. Each other machine ends its own, and the demoted machine ends all of its own, as soon as the hub tells it. A full member that delegates to it afterwards opens a new one. A demotion cannot erase copies of data a full member already received. Where the group shares a Linear key, **Settings > Machines** asks you to replace it: revoke the old key in Linear and connect a new one in Lithium.
+
+**After restoring a backup.** A hub restored from a backup brings back the members and kinds of that backup, and the group follows it. A demotion or removal made since then is undone. When a full member reconnects with a newer copy of the group than the hub holds, the hub says so in **Settings > Machines** and `lithiumd pair --hub` until its daemon restarts. Check each machine's kind and remove any machine that no longer belongs.
+
+Remote updates, startup at login, machine kind, and **Skills & Instructions** go through the hub. You can manage a machine that connects out to the hub even if it has no listening address. Each machine along the way checks membership, its own switches, and that the request came from a full member. With the hub offline, you can still check for updates and change local settings on each machine.
 
 ### What a machine is for
 
@@ -627,14 +650,14 @@ A machine's kind governs where projects live and where work runs:
 | `controller` | No; opens remote projects | No | Yes |
 | `worker` | No; delegated tasks only | Yes | No |
 
-Change kind in **Settings > Machines** or with `lithium pair --kind <kind> [--of <name>]`. Existing connections, pairings, and the hub role stay intact.
+A full member can request a change in **Settings > Machines** or with `lithium pair --kind <kind> [--of <name>]`. Transfer the hub to another full machine before making it a Worker. Workers cannot promote themselves, change group settings, publish instructions or skills, or receive the Linear key. They receive their own work, assigned materials, and the list of the group's machines with their kinds and addresses. They do not receive other members' thread listings. Include any required issue context in the delegated task and make Linear updates from a full member.
 
 ### How a machine can be reached
 
 Set how another machine proves itself when pairing with `lithium pair --reachable-by`:
 
 - `code` requires a one-time pairing code or link.
-- `tailscale` also lets devices signed in to your own Tailscale account pair without a code, excluding tagged and shared devices. Anyone who can add a device to that Tailscale account can pair unless you require `code`.
+- `tailscale` also accepts requests from devices signed in to your own Tailscale account, excluding tagged and shared devices. Each request needs approval on the accepting machine.
 
 Listening addresses:
 
@@ -646,8 +669,8 @@ If pairing fails, check four things: `lithiumd` is running on both machines, fir
 
 ### Moving or replacing the hub
 
-- **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Machines** or run `lithium pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
-- **Permanent loss.** On one surviving machine that accepts connections, run `lithium pair --recover-hub --confirm` to create a replacement group from its last confirmed state. For each other machine, including a returning former hub, run `lithium pair --allow <name>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine.
+- **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Machines** or run `lithiumd pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
+- **Permanent loss.** On one surviving full member that accepts connections, run `lithium pair --recover-hub --confirm` to create a replacement group from its last confirmed state. For each other machine, including a returning former hub, run `lithium pair --allow <name>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine. On a headless machine, use `lithiumd pair` with the same options for all three steps.
 
 ## Working on Lithium
 
