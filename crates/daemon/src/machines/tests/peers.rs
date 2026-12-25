@@ -1,5 +1,7 @@
 use super::{Daemon, MachineKind, MachinesAnswer, MachinesRequest, paired, paired_to};
-use lithium_protocol::configuration::{Configuration, Configure, PeerPlan, ResolutionChoice, Resolve, SkillSelection};
+use lithium_protocol::configuration::{
+    Configuration, Configure, PeerPlan, ResolutionChoice, Resolve, SkillDistribution, SkillSelection,
+};
 use std::fs;
 use std::path::PathBuf;
 
@@ -27,6 +29,17 @@ impl Daemon {
         .await;
     }
 
+    async fn review_distribution(&self, desired: SkillDistribution) -> Configure {
+        let report = self.configure(Configure::Inspect).await.report.unwrap();
+        let mut change = report.review_distribution().unwrap();
+        change.desired = desired;
+        Configure::Distribute(Box::new(change))
+    }
+
+    async fn distribute(&self, desired: SkillDistribution) {
+        self.configure(self.review_distribution(desired).await).await;
+    }
+
     async fn sync(&self, name: &str) {
         let (key, addresses) = self.machines.settings_target(name).unwrap();
         self.machines.clone().exchange(key, addresses).await;
@@ -34,19 +47,25 @@ impl Daemon {
 }
 
 #[tokio::test]
-async fn a_stale_skill_distribution_cannot_enable_a_machine_after_sharing_was_withdrawn() {
-    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
-
+async fn a_stale_review_cannot_enable_a_machine_for_a_replacement_library() {
     let (hub, member, _) = paired().await;
+    hub.create_library().await;
     let source = hub.machines.key().unwrap().public().member_id();
     let enabled = [source.clone(), member.machines.key().unwrap().public().member_id()].into();
     let both = SkillDistribution { source: Some(source.clone()), enabled };
     let alone = SkillDistribution { source: Some(source.clone()), enabled: [source].into() };
-    let edit = |expected, desired| Box::new(DistributionChange { expected, desired });
-    member.machines.distribute(edit(SkillDistribution::default(), alone.clone())).await.unwrap();
-    hub.machines.distribute(edit(alone.clone(), SkillDistribution::default())).await.unwrap();
+    member.distribute(alone.clone()).await;
+    let old_review = member.review_distribution(both).await;
+    hub.distribute(Default::default()).await;
+    let replacement = hub.directory.beside("replacement");
+    hub.configure(Configure::CreateAt(replacement.display().to_string())).await;
+    fs::write(replacement.join("AGENTS.md"), "private").unwrap();
+    hub.distribute(alone).await;
 
-    assert!(member.machines.distribute(edit(alone, both)).await.is_err());
+    let result = member.ask(MachinesRequest::Configure { machine: None, action: old_review }).await;
+    member.sync("Mac mini").await;
+    assert!(!member.store.home().path().join("AGENTS.md").exists());
+    assert!(matches!(result, MachinesAnswer::Refused { .. }));
 }
 
 #[tokio::test]
@@ -226,8 +245,6 @@ async fn the_hub_keeps_excluded_skills_for_members_that_select_them_later() {
 
 #[tokio::test]
 async fn a_machine_without_a_library_can_manage_sharing_between_other_members() {
-    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
-
     let (hub, receiver, address) = paired().await;
     let manager = Daemon::without_library();
     assert_eq!(manager.pair("hub", address, &hub.allow("manager").await).await, MachinesAnswer::Done);
@@ -235,9 +252,7 @@ async fn a_machine_without_a_library_can_manage_sharing_between_other_members() 
     let source = hub.configure(Configure::Inspect).await.report.unwrap().member.unwrap();
     let other = receiver.configure(Configure::Inspect).await.report.unwrap().member.unwrap();
     let desired = SkillDistribution { source: Some(source.clone()), enabled: [source, other].into() };
-    let expected = manager.configure(Configure::Inspect).await.report.unwrap().distribution.unwrap();
-    let change = DistributionChange { expected, desired: desired.clone() };
-    manager.configure(Configure::Distribute(Box::new(change))).await;
+    manager.distribute(desired.clone()).await;
     fs::write(library.join("AGENTS.md"), "shared").unwrap();
     receiver.sync("Mac mini").await;
     assert_eq!(manager.configure(Configure::Status).await.report.unwrap().distribution, Some(desired));
@@ -641,8 +656,6 @@ async fn a_concurrent_edit_survives_group_deletion_and_is_available_for_resoluti
 
 #[tokio::test]
 async fn a_worker_catches_up_on_new_skills_until_the_group_switch_is_off() {
-    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
-
     let (hub, worker, _) = paired().await;
     let serving = tokio::spawn(worker.machines.keep_listening(
         vec![super::ListenAddress::At("127.0.0.1:0".parse().unwrap())],
@@ -654,8 +667,7 @@ async fn a_worker_catches_up_on_new_skills_until_the_group_switch_is_off() {
     let enabled = [source.clone(), worker.machines.key().unwrap().public().member_id()].into();
     let both = SkillDistribution { source: Some(source.clone()), enabled };
     let alone = SkillDistribution { source: Some(source.clone()), enabled: [source].into() };
-    let set = |expected, desired| Configure::Distribute(Box::new(DistributionChange { expected, desired }));
-    hub.configure(set(SkillDistribution::default(), both.clone())).await;
+    hub.distribute(both).await;
     worker.sync("Mac mini").await;
 
     let package = library.join("skills/review");
@@ -666,7 +678,7 @@ async fn a_worker_catches_up_on_new_skills_until_the_group_switch_is_off() {
     let copy = worker.store.home().path().join("skills/review/SKILL.md");
     assert_eq!(fs::read_to_string(&copy).unwrap(), "First version");
 
-    hub.configure(set(both, alone)).await;
+    hub.distribute(alone).await;
     fs::write(&file, "Next version").unwrap();
     worker.sync("Mac mini").await;
     assert_eq!(fs::read_to_string(copy).unwrap(), "First version");
@@ -675,14 +687,13 @@ async fn a_worker_catches_up_on_new_skills_until_the_group_switch_is_off() {
 
 #[tokio::test]
 async fn an_old_peer_approval_cannot_share_with_a_member_left_out_of_the_group_library() {
-    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
     let (hub, member, _) = paired().await;
     let root = hub.create_library().await;
     let other = member.create_library().await;
     member.share(SkillSelection::All).await;
     let id = hub.machines.key().unwrap().public().member_id();
     let desired = SkillDistribution { source: Some(id.clone()), enabled: [id].into() };
-    hub.configure(Configure::Distribute(Box::new(DistributionChange { expected: Default::default(), desired }))).await;
+    hub.distribute(desired).await;
     fs::write(root.join("AGENTS.md"), "Private").unwrap();
     member.sync("Mac mini").await;
     assert_eq!(fs::read_to_string(other.join("AGENTS.md")).unwrap(), "");
@@ -690,7 +701,6 @@ async fn an_old_peer_approval_cannot_share_with_a_member_left_out_of_the_group_l
 
 #[tokio::test]
 async fn enabling_a_personal_library_does_not_publish_its_private_skills_to_the_group() {
-    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
     let (hub, member, _) = paired().await;
     let shared = hub.create_library().await;
     let local = member.create_library().await;
@@ -700,7 +710,7 @@ async fn enabling_a_personal_library_does_not_publish_its_private_skills_to_the_
     let source = hub.machines.key().unwrap().public().member_id();
     let enabled = [source.clone(), member.machines.key().unwrap().public().member_id()].into();
     let desired = SkillDistribution { source: Some(source), enabled };
-    hub.configure(Configure::Distribute(Box::new(DistributionChange { expected: Default::default(), desired }))).await;
+    hub.distribute(desired).await;
     member.sync("Mac mini").await;
     assert!(!shared.join("skills/private").exists());
     assert_eq!(fs::read_to_string(private.join("SKILL.md")).unwrap(), "local only");
@@ -735,33 +745,31 @@ async fn hub_can_enable_a_shared_skill_while_the_source_is_offline() {
 
 #[tokio::test]
 async fn a_new_library_does_not_redistribute_the_previous_sources_files() {
-    use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
     let (hub, receiver, address) = paired().await;
     let other = Daemon::new();
     assert_eq!(other.pair("hub", address, &hub.allow("other").await).await, MachinesAnswer::Done);
     let id = |daemon: &Daemon| daemon.machines.key().unwrap().public().member_id();
     let old = SkillDistribution { source: Some(id(&hub)), enabled: [id(&hub), id(&receiver)].into() };
     let new = SkillDistribution { source: Some(id(&hub)), enabled: [id(&hub), id(&receiver), id(&other)].into() };
-    let set = |expected, desired| Configure::Distribute(Box::new(DistributionChange { expected, desired }));
     let file = hub.create_library().await.join("skills/retired/SKILL.md");
     fs::create_dir(file.parent().unwrap()).unwrap();
     fs::write(&file, "private after withdrawal").unwrap();
-    hub.configure(set(Default::default(), old.clone())).await;
+    hub.distribute(old.clone()).await;
     receiver.sync("Mac mini").await;
     let kept = receiver.store.home().path().join("skills/retired/SKILL.md");
     assert!(kept.exists());
-    hub.configure(set(old.clone(), Default::default())).await;
+    hub.distribute(Default::default()).await;
     let replacement = hub.directory.beside("replacement");
     hub.configure(Configure::CreateAt(replacement.display().to_string())).await;
     fs::create_dir(replacement.join("skills/new")).unwrap();
     fs::write(replacement.join("skills/new/SKILL.md"), "fresh").unwrap();
     // The returning member missed both changes and sees the same source and recipients.
-    hub.configure(set(Default::default(), old.clone())).await;
+    hub.distribute(old).await;
     receiver.sync("Mac mini").await;
     assert_eq!(fs::read_to_string(kept).unwrap(), "private after withdrawal");
     assert_eq!(fs::read_to_string(receiver.store.home().path().join("skills/new/SKILL.md")).unwrap(), "fresh");
 
-    hub.configure(set(old, new)).await;
+    hub.distribute(new).await;
     other.sync("hub").await;
     assert_eq!(fs::read_to_string(other.store.home().path().join("skills/new/SKILL.md")).unwrap(), "fresh");
     assert!(!other.store.home().path().join("skills/retired").exists());

@@ -6,7 +6,7 @@ use super::preferences::Preferences;
 use super::projects::Definitions;
 use super::roster::{MemberName, Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, files, lock, named, said};
-use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
+use lithium_protocol::configuration::{DistributionChange, Publication, SkillDistribution};
 use lithium_protocol::machines::{GroupPreview, HubAction, MachineKind, MachinesAnswer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -29,6 +29,12 @@ pub(super) struct Authority {
     pub projects: Definitions,
     #[serde(default, skip_serializing_if = "unselected")]
     pub distribution: SkillDistribution,
+}
+
+impl Authority {
+    pub(super) fn publication(&self) -> Publication {
+        Publication { group: self.group, number: self.publication }
+    }
 }
 
 fn unselected(distribution: &SkillDistribution) -> bool {
@@ -140,7 +146,7 @@ impl Roster {
         let authority = self.authority_mut(own)?;
         match change {
             Change::Distribute(change) => {
-                if authority.distribution != change.expected {
+                if authority.distribution != change.expected || !authority.publication().accepts(change.publication) {
                     return Err("Skill distribution changed. Refresh and review the machines again.".into());
                 }
                 authority.distribution = change.desired;

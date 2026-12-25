@@ -15,6 +15,7 @@ pub(super) use reports::Reports;
 
 use super::{Machines, files, lock, noise::PublicKey, roster::Roster};
 use crate::thread::ListChange;
+pub(super) use lithium_protocol::configuration::Publication;
 use lithium_protocol::configuration::{
     Configuration as Status, Configure, LibraryReport, PeerPlan, PersonalSkills, SkillDistribution,
 };
@@ -120,17 +121,9 @@ pub(super) enum Offer {
     InventoryOnly,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Publication {
-    group: [u8; 16],
-    pub number: u64,
-}
-
-impl Publication {
-    pub(super) fn directory(self) -> String {
-        let group = format!("{:032x}", u128::from_le_bytes(self.group));
-        if self.number == 0 { group } else { format!("{group}-{}", self.number) }
-    }
+pub(super) fn publication_directory(publication: Publication) -> String {
+    let group = format!("{:032x}", u128::from_le_bytes(publication.group));
+    if publication.number == 0 { group } else { format!("{group}-{}", publication.number) }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -166,8 +159,7 @@ impl Packet {
 
 impl Roster {
     pub(super) fn publication(&self) -> Option<Publication> {
-        let authority = self.authority.as_ref()?;
-        Some(Publication { group: authority.group, number: authority.publication })
+        self.authority.as_ref().map(|a| a.publication())
     }
 
     pub(super) fn distribution(&self) -> Option<&SkillDistribution> {
@@ -180,6 +172,7 @@ impl Machines {
         Ok(LibraryReport {
             member: files::read_key(&self.directory)?.map(|key| key.public().member_id()),
             distribution: roster.authority.as_ref().map(|authority| authority.distribution.clone()),
+            publication: roster.publication(),
             ..LibraryReport::default()
         })
     }
@@ -272,7 +265,7 @@ impl Machines {
         }
         let publication = roster.publication().ok_or_else(|| io::Error::other("Missing group information."))?;
         // A source may have changed while a previous batch was in flight, even on the same machine.
-        if remote.as_ref().is_some_and(|p| p.publication.map_or(publication.number != 0, |old| old != publication)) {
+        if remote.as_ref().is_some_and(|p| !publication.accepts(p.publication)) {
             return Err(io::Error::other("The shared library changed. Refresh the group and try again."));
         }
         let hub = roster.hub() != Some(peer);

@@ -9,7 +9,9 @@ pub(super) use removal::Removal;
 mod watch;
 
 use super::{Configuration, Machines, PublicKey, Roster, Settings, lock, source};
-use crate::machines::library::{INSTRUCTIONS, Offer, Packet, Partner, Profile, Publication, Record, SKILL};
+use crate::machines::library::{
+    INSTRUCTIONS, Offer, Packet, Partner, Profile, Publication, Record, SKILL, publication_directory,
+};
 use crate::machines::{files::read_key, noise};
 use crate::thread::ListChange;
 use lithium_protocol::configuration::{AgentFolder, LibraryItem, PeerPlan, PeerUpdates};
@@ -113,7 +115,7 @@ impl Configuration {
     fn history(&self, library: &str, roster: &Roster) -> PathBuf {
         let folder = self.file.with_file_name("library-peers").join(library);
         match roster.publication() {
-            Some(publication) if publication.number != 0 => folder.join(publication.directory()),
+            Some(publication) if publication.number != 0 => folder.join(publication_directory(publication)),
             _ => folder,
         }
     }

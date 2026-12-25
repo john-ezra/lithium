@@ -3,7 +3,7 @@
 
 use super::{
     Change, Listing, Machines, Offer, Packet, Partner, Profile, PublicKey, Publication, Record, Revision, Roster,
-    SKILL, Version, lock, package,
+    SKILL, Version, lock, package, publication_directory,
 };
 use crate::machines::{
     files,
@@ -86,7 +86,7 @@ impl Packet {
 impl Archive {
     fn path(machines: &Machines, roster: &Roster) -> io::Result<PathBuf> {
         let publication = roster.publication().ok_or_else(|| io::Error::other("Missing group information."))?;
-        Ok(machines.directory.join("library").join(publication.directory()))
+        Ok(machines.directory.join("library").join(publication_directory(publication)))
     }
 
     pub(super) fn open(machines: &Machines, roster: &Roster) -> io::Result<Self> {
