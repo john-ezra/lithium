@@ -110,6 +110,14 @@ impl ProviderSetting {
         }
     }
 
+    pub fn efforts(provider: &str) -> &'static [&'static str] {
+        if provider == "claude" {
+            &["low", "medium", "high", "xhigh", "max"]
+        } else {
+            &["none", "minimal", "low", "medium", "high", "xhigh"]
+        }
+    }
+
     /// Only portable identifiers, never arbitrary attribution text, paths or environment substitutions.
     pub fn accepts(self, provider: &str, value: &str) -> bool {
         if value.is_empty() || value.len() > 100 {
@@ -120,8 +128,7 @@ impl ProviderSetting {
                 value.starts_with(|c: char| c.is_ascii_alphanumeric())
                     && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-[]".contains(&b))
             }
-            Self::Effort if provider == "claude" => matches!(value, "low" | "medium" | "high" | "xhigh" | "max"),
-            Self::Effort => matches!(value, "none" | "minimal" | "low" | "medium" | "high" | "xhigh"),
+            Self::Effort => Self::efforts(provider).contains(&value),
             Self::Attribution => value == "off",
         }
     }
