@@ -749,7 +749,7 @@ Open ordinary pull requests against `dev`. Keep `main` for promotions from `dev`
 
 Each release publishes a complete collection tagged `dev-YYYY-MM-DD.N` or `stable-YYYY-MM-DD.N` using the Pacific date and workflow run number. Unchanged archives carry forward byte for byte from the previous collection.
 
-- **Versioning.** Source builds report `0.0.0`. For a feature or breaking change, bump the affected package's minor line in `workspace.metadata.release-lines` in [Cargo.toml](../Cargo.toml); leave it unchanged for fixes. `bin/next-version` calculates each package's next Stable patch or Dev `-build.<number>` version.
+- **Versioning.** Source builds report `0.0.0`. For each package, compare its minor line in `workspace.metadata.release-lines` in [Cargo.toml](../Cargo.toml) with the latest Stable release. Keep the Stable line for fixes alone. Advance it once for the first feature or breaking change since Stable. Keep that line for all further Dev builds until the next Stable release. `bin/next-version` calculates each package's next Stable patch or Dev `-build.<number>` version.
 - **Dev schedule.** [Release](../.github/workflows/release.yml) runs from `main` at 6 AM and 6 PM Pacific on the latest passing `dev` push, or on demand from **Actions > Release > Run workflow**.
 - **Stable.** Merging `dev` into `main` triggers Release after Check passes whenever `AUTOMATIC_RELEASES` is `true`.
 
