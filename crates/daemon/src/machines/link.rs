@@ -134,10 +134,14 @@ impl Failures {
 pub(crate) struct NoLink(Why);
 
 enum Why {
+    AwaitingReview,
     /// Its words say nothing of where a machine is.
     Unmade(String),
     /// One address that refused this machine, alone, or each that did not answer.
-    Tried { name: String, tried: Vec<(SocketAddr, Fault)> },
+    Tried {
+        name: String,
+        tried: Vec<(SocketAddr, Fault)>,
+    },
 }
 
 pub(super) enum Fault {
@@ -157,6 +161,7 @@ impl NoLink {
     /// answer later.
     pub(crate) fn lasting(&self) -> bool {
         match &self.0 {
+            Why::AwaitingReview => false,
             Why::Unmade(_) => true,
             Why::Tried { tried, .. } => {
                 tried.iter().any(|(_, fault)| matches!(fault, Fault::NotAllowed | Fault::Denied))
@@ -176,6 +181,7 @@ impl NoLink {
 
     fn says(&self, placed: bool) -> String {
         match &self.0 {
+            Why::AwaitingReview => "Waiting for the hub to confirm group permissions.".into(),
             Why::Unmade(why) => why.clone(),
             Why::Tried { name, tried } => {
                 let mut said: Vec<String> =
@@ -234,6 +240,11 @@ impl Machines {
                      there: the user switches it on from the machines page, or with lithium pair --switch-on"
                 )));
             }
+            // A daemon reconnects to delegated tasks on startup. Keep those tasks pending
+            // while an upgrade or a conflict suspends work. Group sync still runs.
+            if !roster.reviewed() {
+                return Err(NoLink(Why::AwaitingReview));
+            }
             let addresses = entry.dialed_at();
             if addresses.is_empty() {
                 return Err(unmade(format!(
@@ -278,6 +289,9 @@ impl Machines {
                 }
                 Err(fault) => tried.push((address, fault)),
             }
+        }
+        if self.roster().is_ok_and(|r| r.is_member(&key) && !r.reviewed()) {
+            return Err(NoLink(Why::AwaitingReview));
         }
         let none = none(tried);
         self.dialed.failed(name, none.says(true));

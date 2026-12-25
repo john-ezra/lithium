@@ -660,7 +660,7 @@ mod tests {
             packet
         };
         assert!(!ask().await.empty());
-        hub.demote(peer.public());
+        hub.demote(peer.public()).await;
         let reply = ask().await;
         assert!(reply.empty() && reply.requests.is_empty());
         assert_eq!(reply.known, [(peer.public(), 0)].into());

@@ -323,6 +323,9 @@ impl Linear {
 
     /// Asks Linear who the key is.
     pub(crate) fn status(&self, projects: &[ProjectRepository]) -> LinearStatus {
+        if let Err(detail) = self.require_access() {
+            return LinearStatus { detail: Some(detail), ..LinearStatus::default() };
+        }
         let connected = match self.connected(projects) {
             Ok(connected) => connected,
             Err(refusal) if refusal.reason == Reason::Unauthenticated => return LinearStatus::default(),

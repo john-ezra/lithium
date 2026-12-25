@@ -25,17 +25,8 @@ impl Daemon {
         Self { machines, listening: None, store, directory }
     }
 
-    pub(super) fn demote(&self, member: PublicKey) {
-        let roster = self.machines.roster().unwrap();
-        self.machines
-            .rewrite(|r| {
-                r.accept_change(
-                    roster.hub().unwrap(),
-                    roster.hub().unwrap(),
-                    hub::Change::Kind { key: member, kind: MachineKind::Worker },
-                )
-            })
-            .unwrap();
+    pub(super) async fn demote(&self, key: PublicKey) {
+        self.machines.administer(hub::Change::Kind { key, kind: MachineKind::Worker }).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -633,7 +624,7 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     let peer = member.machines.key().unwrap();
     let hub_key = hub.machines.key().unwrap().public();
     let earlier = member.machines.roster().unwrap().told_to(&hub_key);
-    hub.demote(peer.public());
+    hub.demote(peer.public()).await;
 
     // Send the old full member's requests directly over its authenticated connection.
     let ask = async |request: Request| ask_direct(&peer, &hub_key, vec![address], &request).await;
@@ -659,4 +650,30 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     }
     let status = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
     assert!(matches!(hub.ask(status).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
+}
+
+#[tokio::test]
+async fn upgrading_preserves_pairings_and_pauses_remote_work_until_the_hub_reviews_every_role() {
+    let (hub, member, address) = paired().await;
+    let chief = hub.machines.key().unwrap().public();
+    let peer = member.machines.key().unwrap().public();
+    let group = hub.machines.roster().unwrap().group_id().unwrap();
+    // Earlier group files have a pinned hub and no signed roles.
+    for daemon in [&hub, &member] {
+        let mut roster = daemon.machines.roster().unwrap();
+        roster.permissions = Default::default();
+        roster.awaiting.clear();
+        files::write_group(&daemon.machines.directory, &roster).unwrap();
+    }
+    assert!(member.machines.link("Mac mini").await.is_err_and(|why| !why.lasting()));
+    let roles = [(chief.member_id(), MachineKind::Both), (peer.member_id(), MachineKind::Worker)];
+    assert!(hub.machines.review_group(group, roles.clone().into()).is_err());
+    member.machines.clone().exchange(chief, vec![address]).await;
+    assert!(hub.machines.review_group(group, [roles[0].clone()].into()).is_err());
+    hub.machines.review_group(group, roles.into()).unwrap();
+    assert_eq!(hub.machines.list().unwrap().trust.pending, ["Framework"]);
+    member.machines.clone().exchange(chief, vec![address]).await;
+    assert!(hub.machines.list().unwrap().trust.pending.is_empty());
+    assert!(member.machines.roster().unwrap().worker(peer));
+    assert!(member.machines.link("Mac mini").await.is_err_and(|why| why.lasting()));
 }

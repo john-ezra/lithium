@@ -913,14 +913,22 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refuses_another_until_it_is_on() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
-    let (_claude, _there, project) = reaching(&path, &far).await;
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let (agents_here, _claude) = agents(&path, Duration::from_millis(5));
+    crate::client::start_daemon_listening(&path, agents_here, loopback);
+    crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
+    let project = Client::join(&far.0).await.call(request::AddProject { folder: temp_folder() }).await.unwrap();
+    let (code, address) = crate::client::invitation(&path, "Mac mini", MachineKind::Worker).await;
+    let pair = MachinesRequest::Pair { name: "Framework".to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&far.0, &pair).await, MachinesAnswer::Done);
+    wait_for_address(&path, "Mac mini").await;
     let switch = |on| MachinesRequest::Switch { name: "Mac mini".to_owned(), on };
     let switched = |told| MachinesAnswer::Switched { told, not_told: 0 };
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
     // Its agent there holds the turn until it is interrupted.
-    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "claude"});
+    let target = json!({"environmentId": "Mac mini", "projectId": project.0, "agent": "claude"});
     let task = json!({"task": HOLD, "target": target});
     let running = bridge.delegate(task.clone()).await;
     let child = ThreadId(running["structuredContent"]["remoteChild"]["threadId"].as_u64().unwrap());

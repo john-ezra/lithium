@@ -34,7 +34,11 @@ pub async fn until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> 
 }
 
 pub async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
-    let allow = MachinesRequest::Allow { name: name.to_owned(), kind: MachineKind::Both };
+    invitation(path, name, MachineKind::Both).await
+}
+
+pub async fn invitation(path: &SocketPath, name: &str, kind: MachineKind) -> (PairingCode, SocketAddr) {
+    let allow = MachinesRequest::Allow { name: name.to_owned(), kind };
     until("listened for other machines", async || match Client::ask_machines(&path.0, &allow).await {
         MachinesAnswer::Code { code, listening, .. } => listening.first().map(|address| (code, *address)),
         other => panic!("no code: {other:?}"),

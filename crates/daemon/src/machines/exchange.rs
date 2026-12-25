@@ -261,20 +261,31 @@ impl Machines {
 
     pub(super) fn exchange_with(&self, key: &PublicKey, force: bool) {
         self.queue_exchange(|hub| force && hub == key);
+        // A peer may have a newer signed decision even when neither end can reach the hub.
+        if force
+            && let Ok(roster) = self.roster()
+            && roster.hub() != Some(*key)
+            && roster.enabled(*key)
+            && let Some(member) = roster.of(key)
+        {
+            self.queue_member(*key, member.entry.dialed_at());
+        }
     }
 
     fn hub_address(&self) -> Option<(PublicKey, Vec<SocketAddr>)> {
         let roster = self.roster().ok()?;
         let hub = roster.hub()?;
         let member = roster.of(&hub)?;
-        let addresses = member.entry.dialed_at();
-        (member.here.as_ref().is_some_and(|local| !local.off) && !addresses.is_empty()).then_some((hub, addresses))
+        // An unreachable or locally disabled hub still calls for the normal peer refresh.
+        // A hub never follows itself.
+        let local = member.here.as_ref()?;
+        Some((hub, if local.off { Vec::new() } else { member.entry.dialed_at() }))
     }
 
     fn queue_exchange(&self, force: impl FnOnce(&PublicKey) -> bool) {
         let Some((key, addresses)) = self.hub_address() else { return };
         if force(&key) || !self.exchanges.has_present(&key) {
-            let _ = self.exchanges.asks.send(Due { key, addresses, direct: None });
+            self.queue_member(key, addresses);
         }
     }
 
@@ -336,7 +347,7 @@ impl Machines {
     /// A failed connection alone can never confer authority.
     async fn refresh_permissions(&self, previous: PublicKey, attempt: usize) {
         let Ok(roster) = self.roster() else { return };
-        if roster.hub() != Some(previous) || !roster.enabled(previous) {
+        if roster.hub() != Some(previous) {
             return;
         }
         let peers: Vec<_> = roster
