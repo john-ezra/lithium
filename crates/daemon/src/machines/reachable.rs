@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::DuplexStream;
+
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
@@ -80,7 +80,6 @@ impl ReachableSetting {
 struct Listeners {
     named: Vec<ListenAddress>,
     kept: Own,
-    serve: mpsc::UnboundedSender<DuplexStream>,
     running: JoinSet<()>,
 }
 
@@ -199,8 +198,9 @@ impl Machines {
     pub(crate) fn keep_listening(
         self: &Arc<Self>,
         named: Vec<ListenAddress>,
-        serve: mpsc::UnboundedSender<DuplexStream>,
+        serve: mpsc::UnboundedSender<super::Channel>,
     ) -> impl Future<Output = ()> + Send + 'static {
+        self.work.listening(serve);
         let kept = self.reachable.initial;
         // Older services and explicit addresses already opted into listening.
         let needs_kind = match kept {
@@ -208,7 +208,7 @@ impl Machines {
             None => configurable(&named),
         };
         let kept = kept.unwrap_or_default();
-        let mut listeners = Listeners { named, kept, serve, running: JoinSet::new() };
+        let mut listeners = Listeners { named, kept, running: JoinSet::new() };
         let standing = listeners.standing(kept, needs_kind);
         self.reachable.standing.send_replace(standing);
         self.reachable.in_force.store(true, Ordering::Relaxed);
@@ -464,12 +464,11 @@ impl Machines {
             return;
         }
         let machines = self.clone();
-        let serve = listeners.serve.clone();
         listeners.running.spawn(async move {
             let place = ListenAddress::Tailscale { port: SHARED_PORT };
             loop {
                 if let Ok(bound) = place.bind().await {
-                    machines.listen(place, Ok(bound), serve).await;
+                    machines.listen(place, Ok(bound)).await;
                     return;
                 }
                 tokio::time::sleep(ADDRESSES_CHECKED_EVERY).await;
@@ -488,7 +487,7 @@ impl Machines {
         if let Ok((_, bound)) = &first {
             self.listening_at(*bound);
         }
-        listeners.running.spawn(self.clone().listen(place, first, listeners.serve.clone()));
+        listeners.running.spawn(self.clone().listen(place, first));
     }
 }
 

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Management {
+    Introduce,
     Release(ReleaseAction),
     Startup(Option<bool>),
     PersonalSkills,
@@ -22,6 +23,9 @@ pub(super) enum Management {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Managed {
+    Ready {
+        id: [u8; 16],
+    },
     Release(ReleaseStatus),
     Startup {
         enabled: bool,
@@ -45,7 +49,7 @@ impl Managed {
             Managed::PersonalSkills(inventory) => MachinesAnswer::PersonalSkills { inventory },
             Managed::Configuration(status) => MachinesAnswer::Configuration { status },
             Managed::Kind(kind) => MachinesAnswer::Kind { machine, kind: kind.is },
-            Managed::Unreachable => MachinesAnswer::Unreachable {
+            Managed::Ready { .. } | Managed::Unreachable => MachinesAnswer::Unreachable {
                 reason: "No reply through the hub. Refresh to check this machine before trying again.".into(),
             },
         }
@@ -219,8 +223,9 @@ impl Machines {
         result
     }
 
-    async fn administer_here(self: &Arc<Self>, _origin: PublicKey, action: Management) -> Result<Managed, String> {
+    async fn administer_here(self: &Arc<Self>, origin: PublicKey, action: Management) -> Result<Managed, String> {
         match action {
+            Management::Introduce => self.prepare_work_link(origin),
             Management::Release(action) => self.handle_release(action).await.map(Managed::Release),
             Management::Startup(enabled) => self.own_startup(enabled).await,
             Management::PersonalSkills => self.configuration.personal_skills().await.map(Managed::PersonalSkills),

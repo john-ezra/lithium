@@ -3,10 +3,8 @@
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::presence::Snapshot;
 use super::roster::Roster;
-use super::{HANDSHAKE_WITHIN, Machines, files, lock, since_epoch};
-use lithium_protocol::machines::{
-    HANDSHAKE_FRAME, LINK, LINK_PAYLOAD, LINK_WITH_REPORTS, MachinesAnswer, QUIET_FOR, SILENT_FOR,
-};
+use super::{Machines, files, lock, since_epoch};
+use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -15,35 +13,19 @@ use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
 
 /// For each address, from dialing to the end of the handshake.
 pub(super) const LINKED_WITHIN: Duration = Duration::from_secs(10);
 
-const CLOSED_AGAIN_AFTER: Duration = Duration::from_secs(1);
-
-/// Bytes of a link's connection that may wait between the link and the daemon serving it.
-const BETWEEN: usize = 64 * 1024;
-
 pub(crate) struct Channel {
-    stream: TcpStream,
-    transport: snow::TransportState,
-    /// For a link this daemon made: ends it, whoever carries it, as the machine it is to is switched off.
-    cut: Option<oneshot::Receiver<()>>,
-    standing: StandingLink,
-    format: LinkFormat,
+    pub(crate) stream: DuplexStream,
+    pub(super) key: PublicKey,
 }
 
 impl Channel {
     pub(crate) fn member_id(&self) -> lithium_protocol::MemberId {
-        self.standing.key.member_id()
+        self.key.member_id()
     }
-}
-
-enum LinkFormat {
-    Original,
-    Calling(PublicKey),
-    Answering { revision: u64 },
 }
 
 /// Each authenticated link owns its observations for exactly as long as it is carried.
@@ -80,13 +62,6 @@ impl StandingLink {
     pub(super) fn snapshot(&self) -> Option<Snapshot> {
         let roster = self.machines.roster().ok()?;
         Some(lock(&self.machines.seen).snapshot(&roster))
-    }
-
-    fn heard(&self, id: u64, report: &[u8]) -> io::Result<()> {
-        let snapshot = serde_json::from_slice(report)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid group availability report"))?;
-        self.report(id, snapshot);
-        Ok(())
     }
 
     pub(super) fn report(&self, id: u64, snapshot: Snapshot) {
@@ -131,13 +106,18 @@ impl Failures {
 /// Keeps what went wrong apart from where it was tried: the user, who gave Lithium the machine's addresses, is told
 /// both, and an agent, whose every word goes on to its provider, only what went wrong by the machine's name. Nothing
 /// else reads the addresses out of it.
-pub(crate) struct NoLink(Why);
+pub(crate) struct NoLink(pub(super) Why);
 
-enum Why {
+pub(super) enum Why {
+    Waiting(String),
+    Declined(String),
     /// Its words say nothing of where a machine is.
     Unmade(String),
     /// One address that refused this machine, alone, or each that did not answer.
-    Tried { name: String, tried: Vec<(SocketAddr, Fault)> },
+    Tried {
+        name: String,
+        tried: Vec<(SocketAddr, Fault)>,
+    },
 }
 
 pub(super) enum Fault {
@@ -152,18 +132,20 @@ pub(super) enum Fault {
 }
 
 impl NoLink {
-    /// Whether asking again gives none either until the user changes something. A machine that only did not answer may
-    /// answer later.
+    /// A refusal before the handshake is also what a peer running an older
+    /// link format sends. Do not abandon a saved delegation during an upgrade.
     pub(crate) fn lasting(&self) -> bool {
-        match &self.0 {
-            Why::Unmade(_) => true,
-            Why::Tried { tried, .. } => tried.iter().any(|(_, fault)| matches!(fault, Fault::NotAllowed)),
-        }
+        matches!(self.0, Why::Unmade(_))
     }
 
     pub(super) fn for_user(&self) -> MachinesAnswer {
         let reason = self.says(true);
-        if self.lasting() { MachinesAnswer::Refused { reason } } else { MachinesAnswer::Unreachable { reason } }
+        let refused = match &self.0 {
+            Why::Unmade(_) | Why::Declined(_) => true,
+            Why::Waiting(_) => false,
+            Why::Tried { tried, .. } => tried.iter().any(|(_, fault)| matches!(fault, Fault::NotAllowed)),
+        };
+        if refused { MachinesAnswer::Refused { reason } } else { MachinesAnswer::Unreachable { reason } }
     }
 
     /// With nothing of where the machine is.
@@ -171,9 +153,9 @@ impl NoLink {
         self.says(false)
     }
 
-    fn says(&self, placed: bool) -> String {
+    pub(super) fn says(&self, placed: bool) -> String {
         match &self.0 {
-            Why::Unmade(why) => why.clone(),
+            Why::Unmade(why) | Why::Waiting(why) | Why::Declined(why) => why.clone(),
             Why::Tried { name, tried } => {
                 let mut said: Vec<String> =
                     tried.iter().map(|(address, fault)| fault.says(name, placed.then_some(*address))).collect();
@@ -200,8 +182,8 @@ impl Fault {
             Self::NotAllowed => {
                 let at = place.as_deref().unwrap_or(" in its place");
                 format!(
-                    "{name} does not hold this machine as a member of its group, or another machine answers{at}: pair \
-                     again, with lithium pair"
+                    "{name} refused the connection{at}. Check that both machines are in the same group, enabled and \
+                     running compatible versions of Lithium."
                 )
             }
             Self::Silent => format!("{name} did not answer{at} within ten seconds"),
@@ -210,90 +192,6 @@ impl Fault {
 }
 
 impl Machines {
-    /// The link ends, wherever it has got to, once the member is switched off or removed.
-    pub(crate) async fn link(self: &Arc<Self>, name: &str) -> Result<Channel, NoLink> {
-        let unmade = |why| NoLink(Why::Unmade(why));
-        let (key, addresses, cut, joining) = {
-            // Held as the switch holds it, so that a link is either refused or among those the switch ends.
-            let _writing = lock(&self.writing);
-            let roster = self.roster().map_err(unmade)?;
-            let Some((entry, local)) = roster.member(name) else {
-                return Err(unmade(format!(
-                    "this machine's group has no machine named {name}: pair with it first, with lithium pair"
-                )));
-            };
-            if local.off {
-                return Err(unmade(format!(
-                    "{name} is switched off on this machine, so nothing here links to it and no agent here works \
-                     there: the user switches it on from the machines page, or with lithium pair --switch-on"
-                )));
-            }
-            let addresses = entry.dialed_at();
-            if addresses.is_empty() {
-                return Err(unmade(format!(
-                    "{name} cannot be dialed: the group knows nowhere it listens for other machines. It can still \
-                     link to this machine, and can be dialed once it listens somewhere"
-                )));
-            }
-            let (ends, cut) = oneshot::channel();
-            let mut held = lock(&self.held);
-            held.retain(|(_, ends)| !ends.is_closed());
-            held.push((entry.key, ends));
-            let joining = local.last_connected.is_none_or(|last| last < entry.joining);
-            (entry.key, addresses, cut, joining)
-        };
-        let own = self.key().map_err(unmade)?;
-        let none = |tried| NoLink(Why::Tried { name: name.to_owned(), tried });
-        let mut tried = Vec::new();
-        for address in addresses {
-            let attempt = || async {
-                tokio::time::timeout(LINKED_WITHIN, dial_link(address, &own, &key)).await.unwrap_or(Err(Fault::Silent))
-            };
-            let mut dialed = attempt().await;
-            if !joining && matches!(dialed, Err(Fault::NotAllowed)) {
-                // A daemon ending as it is dialed closes the handshake as one that does not hold this machine does;
-                // a moment later it has stopped listening, or is back.
-                tokio::time::sleep(CLOSED_AGAIN_AFTER).await;
-                dialed = attempt().await;
-            }
-            match dialed {
-                Ok((stream, transport, format)) => {
-                    self.dialed.through(name, || format!("linked to {name} again"));
-                    let standing = StandingLink::new(self.clone(), key);
-                    standing.confirm();
-                    return Ok(Channel { stream, transport, cut: Some(cut), standing, format });
-                }
-                Err(Fault::NotAllowed) => {
-                    // The next address is the same machine.
-                    tried = vec![(address, if joining { Fault::Joining } else { Fault::NotAllowed })];
-                    break;
-                }
-                Err(fault) => tried.push((address, fault)),
-            }
-        }
-        let none = none(tried);
-        self.dialed.failed(name, none.says(true));
-        Err(none)
-    }
-
-    /// `stream`'s first byte has been read. `None`, having sent nothing, unless the handshake proves the key of a
-    /// member.
-    pub(super) async fn linked(
-        self: &Arc<Self>,
-        first: u8,
-        stream: TcpStream,
-    ) -> io::Result<Option<(Channel, PublicKey)>> {
-        // The caller asks for the roster as soon as we answer. Watch for changes from before that request.
-        let revision = self.exchanges.present();
-        let accepted = self.accept(first, stream, |roster, caller| roster.is_member(caller)).await?;
-        Ok(accepted.map(|(stream, transport, caller)| {
-            let standing = StandingLink::new(self.clone(), caller);
-            let format =
-                if first == LINK_WITH_REPORTS { LinkFormat::Answering { revision } } else { LinkFormat::Original };
-            (Channel { stream, transport, cut: None, standing, format }, caller)
-        }))
-    }
-
     /// `None`, having sent nothing, unless `takes`, given the roster, takes the caller's key.
     pub(super) async fn accept(
         &self,
@@ -334,68 +232,6 @@ impl Machines {
         })
         .map(|_| ())
     }
-
-    pub(super) fn serve_link(
-        self: &Arc<Self>,
-        channel: Channel,
-        caller: PublicKey,
-        serve: &mpsc::UnboundedSender<DuplexStream>,
-    ) {
-        // Forget may have run during the handshake. Register under the same lock so either
-        // this check refuses the link or the removal finds it among the links to end.
-        let _writing = lock(&self.writing);
-        if !self.roster().is_ok_and(|roster| roster.is_member(&caller)) {
-            return;
-        }
-        let (here, served) = tokio::io::duplex(BETWEEN);
-        if serve.send(served).is_err() {
-            return;
-        }
-        let (reader, writer) = tokio::io::split(here);
-        let carrying = tokio::spawn(async move {
-            match carry(channel, reader, writer).await {
-                Err(error) if !matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {
-                    eprintln!("lithiumd: a link from another machine failed: {error}");
-                }
-                _ => {}
-            }
-        });
-        let mut links = lock(&self.links);
-        links.retain(|(_, link)| !link.is_finished());
-        links.push((caller, carrying));
-    }
-
-    /// Ends also each link it is still making.
-    pub(super) fn cut_links(&self, key: PublicKey) {
-        // Dropped, each ends the link that holds its other half.
-        lock(&self.held).retain(|(to, _)| *to != key);
-    }
-
-    pub(super) fn end_links(&self, key: PublicKey) {
-        lock(&self.links).retain(|(caller, link)| {
-            let kept = *caller != key;
-            if !kept {
-                link.abort();
-            }
-            kept
-        });
-    }
-}
-
-/// An earlier daemon closes a handshake of an unknown version without replying. Both formats still require the
-/// paired key. Never fall back on an invalid reply.
-async fn dial_link(
-    address: SocketAddr,
-    own: &PrivateKey,
-    key: &PublicKey,
-) -> Result<(TcpStream, snow::TransportState, LinkFormat), Fault> {
-    match dial(LINK_WITH_REPORTS, address, own, key).await {
-        Ok((stream, transport)) => Ok((stream, transport, LinkFormat::Calling(*key))),
-        Err(Fault::NotAllowed) => {
-            dial(LINK, address, own, key).await.map(|(stream, transport)| (stream, transport, LinkFormat::Original))
-        }
-        Err(other) => Err(other),
-    }
 }
 
 /// A machine that closes the handshake has not taken this one, as one of whose group this is not a member does, and as
@@ -417,109 +253,55 @@ pub(super) async fn dial(
     Ok((stream, transport))
 }
 
-/// Carries until both ways have ended, either fails, the other machine falls silent, or, for a link this daemon made,
-/// that machine is switched off or removed.
+/// A local client owns only its stream. Closing the client leaves the work connection open.
 pub(crate) async fn carry(
     channel: Channel,
     mut reader: impl AsyncRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let Channel { stream, transport, cut, standing, format } = channel;
-    let reports = !matches!(format, LinkFormat::Original);
-    let mut announced = match format {
-        LinkFormat::Answering { revision } => Some(revision),
-        _ => None,
+    let (mut from, mut to) = tokio::io::split(channel.stream);
+    let sending = async {
+        tokio::io::copy(&mut reader, &mut to).await?;
+        to.shutdown().await
     };
-    // Each way takes it only to seal or open a message, never across a wait.
+    let receiving = async {
+        tokio::io::copy(&mut from, &mut writer).await?;
+        writer.shutdown().await
+    };
+    tokio::try_join!(sending, receiving).map(|_| ())
+}
+
+/// Once either direction fails, every user of the connection must reconnect. A quiet
+/// connection still needs to notice a sleeping peer before the next request.
+pub(super) async fn transport(
+    stream: TcpStream,
+    transport: snow::TransportState,
+    wire: DuplexStream,
+) -> io::Result<()> {
     let transport = Mutex::new(transport);
     let (mut from, mut to) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(wire);
     let sending = async {
-        let mut changes = standing.machines.follow();
-        // A reporting caller sends its first snapshot immediately. Only legacy callers may
-        // need the daemon's greeting before they send anything.
-        while reports && standing.id.get().is_none() {
-            changes.changed().await.expect("the link holds the sender");
-        }
-        changes.mark_changed();
-        let mut sent = None;
         let mut plain = vec![0; LINK_PAYLOAD];
-        let prefix = usize::from(reports);
-        let mut idle = tokio::time::Instant::now() + QUIET_FOR;
         loop {
-            let length = tokio::select! {
-                read = reader.read(&mut plain[prefix..]) => {
-                    let read = read?;
-                    if read == 0 {
-                        let _ = to.shutdown().await;
-                        return Ok(());
-                    }
-                    if reports { plain[0] = 0; }
-                    read + prefix
-                }
-                _ = changes.changed(), if reports => {
-                    let Some(snapshot) = standing.snapshot() else { continue };
-                    // A caller may have no listening address. Let the caller fetch changes through the
-                    // authenticated roster exchange, even when the set of live links stays the same.
-                    let current = standing.machines.exchanges.present();
-                    let refresh = announced.is_some_and(|revision| revision != current);
-                    if refresh {
-                        announced = Some(current);
-                    } else if sent.as_ref() == Some(&snapshot) {
-                        continue;
-                    }
-                    let message = snapshot.message();
-                    sent = Some(snapshot);
-                    plain[0] = if refresh { 2 } else { 1 };
-                    plain[1..=message.len()].copy_from_slice(&message);
-                    message.len() + 1
-                }
-                _ = tokio::time::sleep_until(idle) => 0,
+            let length = match tokio::time::timeout(QUIET_FOR, reader.read(&mut plain)).await {
+                Ok(Ok(0)) => return Ok(()),
+                Ok(n) => n?,
+                Err(_) => 0,
             };
             let sealed = noise::seal(&mut lock(&transport), &plain[..length])?;
-            noise::write_frame(&mut to, &sealed).await?;
-            idle = tokio::time::Instant::now() + QUIET_FOR;
+            tokio::time::timeout(SILENT_FOR, noise::write_frame(&mut to, &sealed)).await??;
         }
     };
     let receiving = async {
         loop {
-            let within = if standing.id.get().is_some() { SILENT_FOR } else { HANDSHAKE_WITHIN };
-            let frame = match tokio::time::timeout(within, read_frame(&mut from, usize::from(u16::MAX))).await {
-                Ok(Err(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
-                    if standing.id.get().is_none() {
-                        return Err(io::ErrorKind::ConnectionReset.into());
-                    }
-                    let _ = writer.shutdown().await;
-                    return Ok::<_, io::Error>(());
-                }
-                Ok(frame) => frame?,
-                Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the other machine fell silent")),
-            };
+            let frame = tokio::time::timeout(SILENT_FOR, read_frame(&mut from, usize::from(u16::MAX))).await??;
             let plain = noise::open(&mut lock(&transport), &frame)?;
-            let id = standing.confirm();
-            let data = match (reports, plain.as_slice()) {
-                (_, []) => continue,
-                (false, data) | (true, [0, data @ ..]) => data,
-                (true, [kind @ (1 | 2), report @ ..]) => {
-                    standing.heard(id, report)?;
-                    if *kind == 2
-                        && let LinkFormat::Calling(peer) = format
-                    {
-                        standing.machines.exchange_with(&peer, true);
-                    }
-                    continue;
-                }
-                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown link message")),
-            };
-            writer.write_all(data).await?;
-            writer.flush().await?;
+            writer.write_all(&plain).await?;
         }
     };
-    let carried = async { tokio::try_join!(sending, receiving).map(|_| ()) };
-    match cut {
-        Some(cut) => tokio::select! {
-            carried = carried => carried,
-            _ = cut => Ok(()),
-        },
-        None => carried.await,
+    tokio::select! {
+        result = sending => result,
+        result = receiving => result,
     }
 }

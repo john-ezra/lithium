@@ -1,8 +1,6 @@
+use super::peer::{Answer, Request};
 use super::{CHANGED, Change, Checkout, Machines, PublicKey, Revision, View, files, hub, private_files, said};
-use crate::machines::{
-    exchange::{Answer, Request},
-    noise::random_id,
-};
+use crate::machines::noise::random_id;
 use lithium_protocol::{Bytes, ProjectId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -85,7 +83,7 @@ impl Machines {
     }
 
     async fn fetch_private(
-        &self,
+        self: &Arc<Self>,
         view: &View,
         file: &str,
         revision: &Revision,
@@ -104,9 +102,11 @@ impl Machines {
             let bytes = if at.owner == view.here.owner {
                 self.private_file(at.owner, request).await.ok()
             } else {
-                let Some(entry) = roster.of(&at.owner).filter(|_| roster.enabled(at.owner)) else { continue };
+                if !roster.enabled(at.owner) {
+                    continue;
+                }
                 let ask = Request::PrivateFile { request: Box::new(request) };
-                match self.ask(&at.owner, entry.entry.dialed_at(), &ask).await {
+                match self.ask_project(at.owner, &ask).await {
                     Ok(Answer::PrivateFile { bytes }) => bytes,
                     _ => {
                         offline.insert(at.owner);
@@ -150,7 +150,7 @@ impl Machines {
     }
 
     pub(super) async fn reconcile_file(
-        &self,
+        self: &Arc<Self>,
         view: &mut View,
         file: &str,
         offline: &mut BTreeSet<PublicKey>,
@@ -200,7 +200,11 @@ impl Machines {
         Ok((CURRENT, written))
     }
 
-    pub(super) async fn reconcile(&self, view: &mut View, paths: BTreeSet<String>) -> BTreeMap<String, String> {
+    pub(super) async fn reconcile(
+        self: &Arc<Self>,
+        view: &mut View,
+        paths: BTreeSet<String>,
+    ) -> BTreeMap<String, String> {
         let mut offline = BTreeSet::new();
         let mut status = BTreeMap::new();
         for file in paths {
@@ -266,7 +270,7 @@ impl Machines {
 
     // The idle pass checks metadata only. Recheck the current sharing choices under the project lock before I/O.
     async fn sync_changes(
-        &self,
+        self: &Arc<Self>,
         id: ProjectId,
         watch: Arc<Watch>,
         before: &mut BTreeMap<String, Observed>,
