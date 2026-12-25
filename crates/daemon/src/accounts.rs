@@ -24,6 +24,16 @@ const PROFILES: u32 = 3;
 
 const LONGEST_ID: usize = 64;
 
+pub(crate) fn sign_in_again(provider: &str) -> String {
+    format!(
+        "{provider} needs you to sign in. Choose Agent > Sign in, or select this conversation's machine and account \
+         in Settings > Accounts. Then send your message again."
+    )
+}
+
+pub(crate) const PREVIOUS_LOGIN_BUSY: &str = "Background agents or commands are still running under the previous \
+                                             sign-in. Wait for them to finish, then try again.";
+
 /// The option that sets how fast a provider's models answer, and its value at which they use up an account's limits no
 /// sooner than usual.
 pub type StandardSpeed = (String, OptionValue);
@@ -81,6 +91,7 @@ pub struct LaunchSetup {
     /// Claimed on the home that actually signs in. Presets use the first account's claim.
     signing_in: Arc<tokio::sync::Mutex<()>>,
     refreshed: watch::Sender<()>,
+    login_changed: watch::Sender<()>,
     /// Shared by all accounts of this provider, including threads already open.
     enabled: watch::Sender<bool>,
 }
@@ -101,6 +112,7 @@ impl Default for LaunchSetup {
             setup: Arc::default(),
             signing_in: Arc::default(),
             refreshed: watch::Sender::new(()),
+            login_changed: watch::Sender::new(()),
             enabled: watch::Sender::new(true),
         }
     }
@@ -130,6 +142,11 @@ impl LaunchSetup {
     /// Independent of availability so a refresh leaves threads waiting on the provider switch alone.
     pub(crate) fn generation(&self) -> ProviderGeneration {
         ProviderGeneration(self.refreshed.subscribe())
+    }
+
+    /// Checking models or usage alone leaves an open conversation's process usable.
+    pub(crate) fn login_generation(&self) -> ProviderGeneration {
+        ProviderGeneration(self.login_changed.subscribe())
     }
 
     pub(crate) fn invalidate(&self) {
@@ -559,6 +576,7 @@ impl Accounts {
             if stored.provider != provider || stored.home.as_deref() != home || !account.launching.enabled() {
                 continue;
             }
+            account.launching.login_changed.send_replace(());
             tokio::spawn(self.refresh_models(agents, stored.id.clone()));
             self.asking.afresh(&stored.id, || self.forget_limits(&stored.id));
         }

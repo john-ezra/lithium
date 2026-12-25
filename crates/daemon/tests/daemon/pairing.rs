@@ -1031,3 +1031,56 @@ esac
     let default = client.call(request::ProviderLoginStatus { agent: "claude".into() }).await.unwrap();
     assert_eq!((signed_in, default.sign_in), (SignIn::SignedIn, SignIn::SignedOut));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_message_in_a_running_thread_uses_the_new_login() {
+    use lithium_protocol::{AccountChange, Ended, Streamed};
+
+    let (target, caller) = (SocketPath::new(), SocketPath::new());
+    target.without_providers();
+    lithium_testing::program(
+        &target.folder().join("providers"),
+        "claude",
+        r#"#!/bin/sh
+case "$*" in
+    "auth login") : > "$HOME/signed-in"; exit 0 ;;
+    "auth status") echo '{"loggedIn":true}'; exit 0 ;;
+esac
+login=old
+if [ -f "$HOME/signed-in" ]; then login=new; fi
+while read -r line; do
+    case "$line" in
+        *'"type":"control_request"'*)
+            id=${line##*'"request_id":"'}
+            printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{"errors":{}}}}\n' "${id%%'"'*}" ;;
+        *'"type":"user"'*)
+            uuid=${line##*'"uuid":"'}
+            uuid=${uuid%%'"'*}
+            printf '{"type":"system","subtype":"init","session_id":"session","user_message_uuids":["%s"]}\n' "$uuid"
+            printf '{"type":"assistant","message":{"id":"%s","content":[{"type":"text","text":"%s"}]}}\n' "$uuid" "$login"
+            printf '{"type":"result","subtype":"success","is_error":false,"user_message_uuids":["%s"]}\n' "$uuid" ;;
+    esac
+done
+"#,
+    );
+    let (_target, _caller) = paired(&target, &caller);
+    let mut client = Client::join_on(&caller.0, "Mac mini").await;
+    let change = AccountChange::SetProviderEnabled { provider: "claude".into(), enabled: true };
+    client.call(request::ChangeAccount { change }).await.unwrap();
+    let mut thread = client.start("claude", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+
+    let stream = client.subscribe(request::ProviderLogin { agent: "claude".into() }).await.unwrap();
+    loop {
+        if let Streamed::End(end) = client.streamed::<request::ProviderLogin>(stream).await {
+            assert!(matches!(end, Ended::Completed(_)));
+            break;
+        }
+    }
+    client.exchange(&mut thread, "Second").await;
+
+    let replies: Vec<_> =
+        thread.items.iter().filter(|i| i.kind == ItemKind::AssistantText).map(|i| i.text.as_str()).collect();
+    assert_eq!(replies, ["old", "new"]);
+}
