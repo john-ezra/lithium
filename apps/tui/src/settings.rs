@@ -504,7 +504,7 @@ impl Settings {
                         self.reset_page();
                         None
                     }
-                    // As T3 Code's settings search does, escape first clears what is typed.
+                    // Escape first clears what is typed.
                     None if !self.navigation.input.value().is_empty() => {
                         self.navigation.input.set_value("");
                         self.typed();

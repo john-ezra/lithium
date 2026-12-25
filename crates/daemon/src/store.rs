@@ -289,8 +289,7 @@ impl Activity {
     }
 
     /// When the thread started or the user last sent it a message, whichever is later. A thread whose file does not
-    /// keep when the user last sent counts from whoever last did, as T3 Code counts a thread of an older server from
-    /// its latest run.
+    /// keep when the user last sent counts from whoever last did.
     pub(crate) fn sent_or_made(self) -> Option<u64> {
         self.made.max(self.sent.or(self.resumed))
     }

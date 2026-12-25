@@ -372,7 +372,6 @@ fn item_text(item: &Item) -> String {
         return serde_json::to_string_pretty(&questions_of(&questions.asked)).unwrap_or_default();
     }
     if item.kind == ItemKind::Todos {
-        // In T3 Code's words for each state.
         let state = |todo: &Todo| match todo.state {
             TodoState::Pending => "pending",
             TodoState::InProgress => "running",

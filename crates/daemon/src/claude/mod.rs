@@ -519,8 +519,8 @@ impl Session {
         self.adapter.send(&control(self.calls, json!({"subtype": "stop_task", "task_id": task})));
     }
 
-    /// The subagents Claude waits for go on in the background, so that it can take up a message sent to it, as T3 Code
-    /// has them do. Nothing waits on the answers, since Claude Code reads its input in order.
+    /// The subagents Claude waits for go on in the background, so that it can take up a message sent to it. Nothing
+    /// waits on the answers, since Claude Code reads its input in order.
     fn stop_awaiting(&mut self) {
         for call in self.natives.awaited() {
             self.calls += 1;
@@ -1093,8 +1093,7 @@ impl ClaudeAgent {
             for line in lines {
                 match self.read(&mut reading, &mut kept, turn, &line).await {
                     Read::On => {}
-                    // What Claude's background work asked stays open for the user, as T3 Code leaves it, and the turn
-                    // with it.
+                    // What Claude's background work asked stays open for the user, and the turn with it.
                     Read::Ended(Ok(())) if !reading.asked.is_empty() && !reading.translator.interrupted() => {
                         reading.over = true;
                         reading.translator.outlast();

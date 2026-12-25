@@ -1,34 +1,33 @@
-//! What an agent is given of a conversation it did not hold itself, as T3 Code's portable handoff does: of a thread that
-//! went on with it from another agent, or of the one a fork was made from, where it cannot carry that on natively. It is
-//! a budgeted selection of the conversation from Lithium's own record, never the provider's transcript. Short
-//! conversations go whole. Longer ones keep the latest request and reply, the first request, and then as many of the
-//! latest messages as fit; each goes whole or not at all, and those left out are named so that the agent can read them.
-//! A side chat is also given a note, T3 Code's too, that says what it is and what the thread beside it has done since.
+//! What an agent is given of a conversation it did not hold itself: of a thread that went on with it from another
+//! agent, or of the one a fork was made from, where it cannot carry that on natively. It is a budgeted selection of the
+//! conversation from Lithium's own record, never the provider's transcript. Short conversations go whole. Longer ones
+//! keep the latest request and reply, the first request, and then as many of the latest messages as fit; each goes
+//! whole or not at all, and those left out are named so that the agent can read them. A side chat is also given a note
+//! that says what it is and what the thread beside it has done since. `SOURCES.md` beside this file records where the
+//! selection and the wording come from.
 
 use crate::thread::ForkPoint;
 use lithium_protocol::{Item, ItemId, ItemKind, Thread, ThreadId, since_cleared};
 use std::collections::HashSet;
 
-/// T3 Code's default allowance, 16,000 tokens at four bytes each, which is also its ceiling for history it imports.
+/// 16,000 tokens at four bytes each.
 const BUDGET: usize = 64_000;
 
 /// Room kept for the lines that say what was selected, however many items they name.
 const COVERAGE: usize = 1_000;
 
-/// As T3 Code names them.
 const LISTED_OMITTED: usize = 20;
 
-/// The conversation through the turn the fork was made at, from where it last started afresh, as T3 Code hands off
-/// only what follows its latest context boundary.
+/// The conversation through the turn the fork was made at, from where it last started afresh.
 pub(crate) fn history(point: &ForkPoint) -> String {
     let thread = point.from.thread;
     let what = format!("Context handoff from thread {}, through the turn this thread was forked at.", thread.0);
     selected(thread, &what, since_cleared(&point.items))
 }
 
-/// What the thread has said on other agents since the one it is on last answered a message in it, as T3 Code hands a
-/// provider a thread comes back to only what it missed, and one new to the thread all of it. A turn that came to nothing
-/// may never have reached the agent, so what went ahead of its message is given again. `None` where nothing was missed.
+/// What the thread has said on other agents since the one it is on last answered a message in it, or all that was
+/// said where it has answered none. A turn that came to nothing may never have reached the agent, so what went ahead of
+/// its message is given again. `None` where nothing was missed.
 pub(crate) fn owed(thread: &Thread) -> Option<String> {
     let turns: HashSet<ItemId> = thread.turns.iter().copied().collect();
     let cleared = thread.items.len() - since_cleared(&thread.items).len();
@@ -135,10 +134,9 @@ pub(crate) fn with_history(history: &str, message: &str) -> String {
     format!("{history}\n\nUser message:\n{message}")
 }
 
-/// T3 Code's cap on a side chat's note, framing included.
+/// In characters, framing included.
 const SIDE_CHAT_CAP: usize = 8_000;
 
-/// T3 Code's cap on each line of what the thread did.
 const LINE_CAP: usize = 240;
 
 /// A side chat's note: `since` is what `thread` has shown since the side chat's starting point, oldest first, of which
@@ -173,7 +171,7 @@ pub(crate) fn side_chat(thread: ThreadId, since: &[Item]) -> String {
     lines.join("\n")
 }
 
-/// An item of the main thread's as the note lists it, as T3 Code's `summarizeDeltaItem` does.
+/// An item of the main thread's as the note lists it.
 fn activity(item: &Item) -> Option<String> {
     let said = match item.kind {
         ItemKind::UserMessage if !item.requests_compaction() => "User",

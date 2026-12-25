@@ -16,10 +16,9 @@ pub fn ended_turns(thread: &Thread) -> Vec<ItemId> {
     thread.turns.iter().copied().filter(|turn| Some(*turn) != thread.running_turn).collect()
 }
 
-/// What may have changed the thread's files, as T3 Code's workspace mutation id tells it: the calls that have ended,
-/// since any call may change files without saying which, and the turns ended, since each end makes a checkpoint and a
-/// rewind takes turns away. The calls are counted, where T3 Code names the latest begun of those ended, which stays the
-/// same as, of two at once, the one begun first ends last.
+/// What may have changed the thread's files: the calls that have ended, since any call may change files without saying
+/// which, and the turns ended, since each end makes a checkpoint and a rewind takes turns away. The calls are counted,
+/// since the latest begun of those ended stays the same when, of two at once, the one begun first ends last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mutation {
     calls: usize,
@@ -37,8 +36,8 @@ impl Mutation {
     }
 
     /// Of the thread, then of each thread at work under it in its folder, a subagent's among them, whose calls change
-    /// the same files. T3 Code waits for a subagent to end, which leaves a long one's edits unseen until then. `held`
-    /// gives the threads the app holds, and `delegated` those at work under `at`.
+    /// the same files. Waiting for a subagent to end would leave a long one's edits unseen until then. `held` gives the
+    /// threads the app holds, and `delegated` those at work under `at`.
     pub fn under(
         at: ThreadAt,
         held: impl Fn(ThreadAt) -> Option<Arc<Thread>>,
@@ -153,9 +152,9 @@ impl ChangesState {
     }
 
     /// Whether what shows is to be read again, quietly, the thread and those under it standing as `now`: they have
-    /// moved since it was last read, as T3 Code reads the changes again once something that may have changed the
-    /// thread's files has ended. A turn's own changes lie between its checkpoints, and so stay as read; while lines
-    /// are marked or a comment is written the change holds still, so that both stay on their lines.
+    /// moved since it was last read, as something that may have changed the thread's files has ended. A turn's own
+    /// changes lie between its checkpoints, and so stay as read; while lines are marked or a comment is written the
+    /// change holds still, so that both stay on their lines.
     pub fn stale(&self, now: &Option<Mutations>) -> bool {
         self.turn.is_none() && !self.holds_still() && now.is_some() && *now != self.read_at
     }

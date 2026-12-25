@@ -21,7 +21,7 @@ pub(crate) const LARGEST: TerminalSize = TerminalSize { cols: 512, rows: 256 };
 /// goes on drawing the rest as text.
 const HELD_BACK: usize = 64 * 1024;
 
-/// The history T3 Code keeps of each terminal: the newest 5,000 rows, and of those no more than 8 MiB.
+/// The history kept of each terminal: the newest 5,000 rows, and of those no more than 8 MiB.
 const HISTORY_ROWS: usize = 5_000;
 pub(super) const HISTORY_BYTES: usize = 8 << 20;
 
@@ -45,11 +45,11 @@ impl Screen {
         }
     }
 
-    /// Drawn at `at` as `written` drew it, then at `size`, which keeps in its history whatever no longer fits. It goes on
-    /// as T3 Code's terminal goes on from the history it takes up: on the main screen whatever program left it on the
-    /// alternate one, and with how keys and the mouse are sent as they are in a terminal new, so that the shell started
-    /// after is sent none in a form a program before it asked for. The alternate screen keeps its own cursor, so leaving
-    /// it puts the main screen's back where it stood, however the program came to it.
+    /// Drawn at `at` as `written` drew it, then at `size`, which keeps in its history whatever no longer fits. It goes
+    /// on from there on the main screen, whatever program left it on the alternate one, and with how keys and the mouse
+    /// are sent as they are in a terminal new, so that the shell started after is sent none in a form a program before
+    /// it asked for. The alternate screen keeps its own cursor, so leaving it puts the main screen's back where it
+    /// stood, however the program came to it.
     pub(crate) fn taken_up(written: &[u8], at: TerminalSize, size: TerminalSize) -> Self {
         let mut screen = Self::new(at);
         let _ = screen.feed(written);

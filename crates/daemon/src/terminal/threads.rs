@@ -35,8 +35,7 @@ impl ThreadTerminals {
     }
 
     /// One started where none of the number is kept takes up the history of the last, as after the daemon restarts;
-    /// one started in place of one that ended starts with none, as T3 Code clears an exited terminal's history. `None`
-    /// once the thread is deleted.
+    /// one started in place of one that ended starts with none. `None` once the thread is deleted.
     pub(crate) fn open(
         &self,
         thread: &Arc<Thread>,
@@ -102,8 +101,7 @@ impl ThreadTerminals {
         }
     }
 
-    /// As T3 Code tears down the terminals of a thread archived or deleted: each ends, and every history the thread kept
-    /// goes.
+    /// For a thread archived or deleted: each of its terminals ends, and every history it kept goes.
     pub(crate) fn forget_thread(&self, thread: ThreadId) {
         let ended = self.lock().remove(&thread);
         ended.iter().flat_map(BTreeMap::values).for_each(Terminal::forget);

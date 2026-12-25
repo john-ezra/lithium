@@ -76,7 +76,6 @@ impl View for Projects {
         project_picker::available(shows_thread, Daemons::global(cx).snapshot().new_thread().starting)
     }
 
-    /// With no project to choose, a project is added, as T3 Code's headline does.
     fn run(&mut self, _command: Command, _window: &mut Window, cx: &mut Context<Self>) {
         match Daemons::global(cx).snapshot().any_project() {
             true => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Projects))),

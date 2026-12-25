@@ -57,7 +57,7 @@ impl Fork {
         cx.notify();
     }
 
-    /// As T3 Code goes to a fork only from the thread it was forked from, or the one its side chat is beside; else the
+    /// The page goes to a fork only from the thread it was forked from, or the one its side chat is beside; else the
     /// library holds it no longer.
     fn answered(&mut self, at: usize, outcome: &Outcome, cx: &mut Context<Self>) {
         let Forking { of, leaves, .. } = self.asked.remove(at);

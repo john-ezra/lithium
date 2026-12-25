@@ -138,7 +138,7 @@ pub fn side<'a>(hunked: &[HunkLine<'a>], old: bool) -> impl Iterator<Item = (usi
     })
 }
 
-/// Where a line is among `lines`, by its number on its side, or else on the other side, as T3 Code finds one.
+/// Where a line is among `lines`, by its number on its side, or else on the other side.
 pub fn place(lines: &[NumberedLine], point: Point) -> Option<usize> {
     let on = |side: Side| {
         lines.iter().position(|line| match side {
