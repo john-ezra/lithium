@@ -207,10 +207,8 @@ impl Fault {
                 format!("{name}{at} has not accepted the first connection yet. The group may still be syncing.")
             }
             Self::NotAllowed => {
-                let at = place.as_deref().unwrap_or(" in its place");
                 format!(
-                    "{name} does not hold this machine as a member of its group, or another machine answers{at}: pair \
-                     again, with lithium pair"
+                    "{name}{at} declined the connection. Check group membership and update Lithium on both machines."
                 )
             }
             Self::Denied => {

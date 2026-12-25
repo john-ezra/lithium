@@ -150,7 +150,10 @@ impl Roster {
             self.is_kind(key, grant.kind);
         }
         self.permissions = Permissions { current: Some(record), conflict: None };
-        self.awaiting.clear();
+        // A restored hub can recover its own newer decision from a peer. The backup
+        // cannot tell us who saw that decision.
+        self.awaiting =
+            if self.hub() == Some(own) { self.member_keys().into_iter().collect() } else { BTreeSet::new() };
         Ok(())
     }
 }

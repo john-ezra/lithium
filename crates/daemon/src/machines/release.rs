@@ -70,7 +70,9 @@ impl Machines {
         match self.ask(&key, addresses, &Request::Release { action }).await {
             Ok(Answer::Release { result }) => result.map(|status| MachinesAnswer::Release { status }),
             Ok(_) => Err("Update Lithium on that machine first".into()),
-            Err(ExchangeFailure::NotTaken) => Err("Connection refused".into()),
+            Err(ExchangeFailure::NotTaken) => Err(format!(
+                "Check that {name} is still paired. Update Lithium on that machine and review permissions on the hub."
+            )),
             // A restart drops the exchange. Let the client verify the running version.
             Err(_) => Ok(MachinesAnswer::Unreachable { reason: "No reply. Refresh to check this machine.".into() }),
         }

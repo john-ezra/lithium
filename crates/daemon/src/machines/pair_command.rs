@@ -18,6 +18,7 @@ Usage: lithiumd pair <action>
   --lan on|off                   Listen on a trusted local network
   --hub                          Show the current hub
   --review-group                 Review an existing group after upgrading
+  --forget <name>                Remove a machine from the group
 
 New members default to worker. Only grant controller or both to machines
 you trust with the group's conversations, files and terminals.";
@@ -60,6 +61,7 @@ async fn run(args: &[&str]) -> Result<String, String> {
         ["--hub"] => MachinesRequest::Hub { action: HubAction::Status },
         ["--review-group"] => return super::review_group::review(&mut daemon).await,
         ["--requests"] => MachinesRequest::List,
+        ["--forget", name] => MachinesRequest::Forget { name: (*name).into() },
         ["--approve", id] => {
             MachinesRequest::Approve { id: id.parse().map_err(|_| "Expected a request number.")?, kind }
         }
@@ -74,6 +76,16 @@ async fn run(args: &[&str]) -> Result<String, String> {
         MachinesAnswer::Refused { reason } => Err(reason),
         MachinesAnswer::Hub { summary } => Ok(summary),
         MachinesAnswer::Machines { pairing_requests, .. } => Ok(requests(pairing_requests)),
+        MachinesAnswer::Done if args[0] == "--forget" => {
+            let mut notice = "Removed the machine from the group.".to_owned();
+            if let Ok(MachinesAnswer::Hub { summary }) =
+                daemon.ask(MachinesRequest::Hub { action: HubAction::Status }).await
+            {
+                notice.push('\n');
+                notice.push_str(&summary);
+            }
+            Ok(notice)
+        }
         MachinesAnswer::Done if args[0] == "--revoke" => Ok("Link revoked.".into()),
         MachinesAnswer::Done => Ok(format!("Approved as {kind:?}. Retry from that device before the request expires.")),
         MachinesAnswer::Code { id, code, listening, .. } => {

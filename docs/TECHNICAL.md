@@ -600,7 +600,12 @@ One full machine is the hub. It approves membership and roles, and publishes sha
 
 **A headless machine.** Sign in to the accepting machine over SSH. Run `lithiumd pair --requests`, check the device and request number, and run `lithiumd pair --approve <id>` for Worker or add `--as controller` or `--as both` for full access. You can also issue a link with `lithiumd pair --allow <name> [--as <kind>]`. The first hub must be a full machine that listens for connections.
 
-**Upgrading an existing group.** Finish any hub transfer first. Update Lithium locally on each machine and let each daemon reconnect to the existing hub. Keep older daemons off untrusted networks until updated. Earlier versions can still grant one another access. On the hub, open **Settings > Machines** or run `lithiumd pair --review-group`. Review every identity and role together. Remove any machine you no longer trust. Upgraded daemons keep existing pairings and local work, and wait for review before opening remote work. Replace any Linear key shared by earlier versions.
+**Upgrading an existing group.** Earlier daemons still trust one another. Upgraded daemons preserve pairings and local work, and pause connections for work and management until the group is reviewed.
+
+1. Let delegated tasks finish and collect their results. An older parent can lose contact when its child upgrades. Finish any hub transfer. If the current hub is a Worker you want to keep as a Worker, transfer the hub to a trusted listening machine before upgrading.
+2. From the existing app, use **Settings > Updates > Update all** while the machines still run compatible versions. It updates reachable members before the local machine. If you already upgraded, update any remaining older machines locally or over SSH. An upgraded daemon cannot manage an earlier one.
+3. Let each daemon reconnect to the existing hub. Remove any retired machine on the hub with `lithiumd pair --forget <name>`. Open **Settings > Machines** or run `lithiumd pair --review-group` on the hub. Check every identity and choose every role, including Controller or Both for the hub. Review cannot keep a Worker as hub.
+4. Revoke any Linear key shared by earlier versions and connect a new key on a full member.
 
 **While the hub is offline.** Only the hub can change membership or roles. Each machine keeps the last signed list it verified. Members exchange lists on connection and pass on changes. The newest valid revision wins regardless of which member supplied it. Access has no time limit. If two valid lists disagree at the same revision, work between machines pauses until the hub resolves it. No machine takes over automatically.
 
