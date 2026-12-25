@@ -5,7 +5,7 @@ use crate::git_actions::branch_fragment;
 use crate::head::Heads;
 use crate::store::Store;
 use crate::thread::{FirstMessage, Thread};
-use crate::writer::{Kind, WriteRequest, Writer, limited};
+use crate::writer::{Kind, WriteRequest, Writer, Writers, limited};
 use lithium_protocol::{At, Attachment, Failure, Retitled, SendId};
 use std::path::Path;
 use std::sync::Arc;
@@ -52,8 +52,8 @@ pub(crate) struct ConversationMessage {
 }
 
 /// Returns where the thread showed it begun, if it was; the title comes later.
-pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId) -> At {
-    let writer = daemon.writer();
+pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId, agent: &str) -> At {
+    let writer = daemon.writers().for_agent(agent);
     if !writer.can_write() {
         return At::default();
     }
@@ -79,10 +79,10 @@ pub(crate) enum TitleOutcome {
 /// With where the title, or that none came, took effect; nothing where it was overtaken, and the change that overtook it
 /// says so.
 pub(crate) async fn title_again(daemon: Arc<Daemon>, thread: Arc<Thread>) -> (Result<Retitled, Failure>, At) {
-    let writer = daemon.writer();
-    let Some(titling) = thread.titling().begin_again() else {
+    let Some((agent, titling)) = thread.titling().begin_again() else {
         return (Err(Failure::not_found(crate::daemon::no_such_thread(thread.id()))), At::default());
     };
+    let writer = daemon.writers().for_agent(&agent);
     match title(&daemon, &thread, &writer, titling).await {
         Some((TitleOutcome::Renamed { .. }, at)) => (Ok(Retitled::Renamed), at),
         Some((TitleOutcome::Kept, at)) => (Ok(Retitled::Kept), at),
@@ -384,13 +384,13 @@ fn failure(error: &str) -> String {
 }
 
 pub(crate) struct BranchNaming {
-    pub(crate) writer: Writer,
     pub(crate) git: Git,
     pub(crate) store: Store,
     pub(crate) project: String,
     pub(crate) worktree: String,
     pub(crate) branch: String,
     pub(crate) heads: Heads,
+    pub(crate) writers: Writers,
 }
 
 /// The agent is given the first message only once the renaming has ended, whether or not it took.
@@ -400,23 +400,32 @@ pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
     let thread = Arc::downgrade(thread);
     tokio::spawn(async move {
         let Ok(first) = sent.await else { return };
-        let renamed = renamed(&naming, first).await;
-        naming.heads.read();
-        let notice = renamed
-            .err()
-            .map(|error| format!("Could not rename the worktree branch, so it stays {}. {error}", naming.branch));
+        let writer = naming.writers.for_agent(&first.agent);
+        let notice = if writer.can_write() {
+            let renamed = renamed(&naming, &writer, first).await;
+            naming.heads.read();
+            renamed
+                .err()
+                .map(|error| format!("Could not rename the worktree branch, so it stays {}. {error}", naming.branch))
+        } else {
+            None
+        };
         if let Some(thread) = thread.upgrade() {
             thread.branch().named(notice);
         }
     });
 }
 
-async fn renamed(naming: &BranchNaming, (text, attachments): FirstMessage) -> Result<String, String> {
-    let attached = attachments.iter().filter_map(|attachment| Attached::of(&naming.store, attachment));
+async fn renamed(naming: &BranchNaming, writer: &Writer, first: FirstMessage) -> Result<String, String> {
+    let attached = first.attachments.iter().filter_map(|attachment| Attached::of(&naming.store, attachment));
     let attached: Vec<Attached> = attached.collect();
-    let asked =
-        WriteRequest { prompt: branch_prompt(&text, &attached), keys: BRANCH_KEYS, images: attached, apart: false };
-    let writing = naming.writer.write(Path::new(&naming.project), &asked);
+    let asked = WriteRequest {
+        prompt: branch_prompt(&first.text, &attached),
+        keys: BRANCH_KEYS,
+        images: attached,
+        apart: false,
+    };
+    let writing = writer.write(Path::new(&naming.project), &asked);
     let written = tokio::time::timeout(BRANCH_LIMIT, writing)
         .await
         .map_err(|_| format!("Timed out after {} seconds.", BRANCH_LIMIT.as_secs()))??;

@@ -1,7 +1,8 @@
 //! Both transports send a description over an authenticated connection. A preview ends
 //! there. Confirmation opens a fresh connection and checks the description before admission.
+use super::approval::Invitation;
 use super::exchange::{receive, send};
-use super::pairing::{Agreement, Contact};
+use super::pairing::{Agreement, Consent, Contact};
 use super::reachable::PreparedPairing;
 use super::roster::MemberName;
 use super::{Machines, PAIRED_WITHIN, lock, named, pre_shared_key, said};
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::SocketAddr;
 
-pub(super) const CODE: u8 = 0x24;
+pub(super) const CODE: u8 = 0x34;
 pub(super) const CHANGED: &str = "The machine or group changed. Review the invitation again.";
 const BUSY: &str = "A group change is already in progress.";
 
@@ -20,6 +21,7 @@ const BUSY: &str = "A group change is already in progress.";
 struct Description {
     name: Option<String>,
     kind: MachineKind,
+    invited_as: Option<MachineKind>,
     group: Option<GroupPreview>,
     can_pair: bool,
 }
@@ -49,7 +51,7 @@ fn agreement(
 
 impl Contact {
     async fn description(&mut self, by_code: bool) -> Result<PairingPreview, String> {
-        let Description { name, kind, mut group, can_pair } =
+        let Description { name, kind, invited_as, mut group, can_pair } =
             receive::<Description>(&mut self.stream, &mut self.transport)
                 .await
                 .map_err(said)?
@@ -63,6 +65,7 @@ impl Contact {
             && group.hub.is_empty()
         {
             group.hub = name.clone();
+            group.members.retain(|member| !member.is_empty());
             group.members.push(name.clone());
         }
         let address = self.peer.at.ok_or("Missing pairing address.")?;
@@ -74,6 +77,7 @@ impl Contact {
             peer: self.peer.key.0,
             name,
             kind,
+            invited_as,
             group,
             address,
             can_pair,
@@ -92,19 +96,34 @@ impl Contact {
 }
 
 impl Machines {
-    fn describe(&self, by_code: bool) -> Result<Description, String> {
+    fn describe(&self, invitation: Option<Invitation>) -> Result<Description, String> {
         let own = self.key()?.public();
         let roster = self.roster()?;
         let name =
             roster.of(&own).filter(|m| !m.entry.removed && !m.entry.name.is_empty()).map(|m| m.entry.name.clone());
         let standing = self.standing();
-        let can_pair = if by_code { !self.discovery_only() } else { standing.by == Some(ReachableBy::Tailscale) };
-        Ok(Description { name, kind: standing.kind, group: roster.group_preview(), can_pair })
+        let can_pair = roster.can_approve(own)
+            && match invitation {
+                Some(invitation) => !self.discovery_only() && invitation.group == roster.group_id(),
+                None => standing.by == Some(ReachableBy::Tailscale),
+            };
+        Ok(Description {
+            name,
+            kind: standing.kind,
+            invited_as: invitation.map(|i| i.kind),
+            group: roster.group_preview(),
+            can_pair,
+        })
     }
 
-    pub(super) async fn accept_reviewed(&self, contact: Contact, code: Option<[u8; 32]>) -> io::Result<()> {
+    pub(super) async fn accept_reviewed(
+        &self,
+        contact: Contact,
+        code: Option<([u8; 32], Invitation)>,
+    ) -> io::Result<()> {
         let Contact { mut stream, mut transport, mut peer } = contact;
-        let shown = self.describe(code.is_some()).map_err(io::Error::other)?;
+        let invitation = code.map(|(_, invitation)| invitation);
+        let shown = self.describe(invitation).map_err(io::Error::other)?;
         send(&mut stream, &mut transport, &shown).await?;
         if !shown.can_pair {
             return Ok(());
@@ -113,7 +132,7 @@ impl Machines {
             return Ok(());
         };
         let _changing = self.lifecycle.try_lock().map_err(|_| io::Error::other(BUSY))?;
-        if shown != self.describe(code.is_some()).map_err(io::Error::other)? {
+        if shown != self.describe(invitation).map_err(io::Error::other)? {
             return Err(io::Error::other(CHANGED));
         }
         let agreement = agreement(goal, shown.group, caller, false).map_err(io::Error::other)?;
@@ -122,12 +141,14 @@ impl Machines {
         }
         let source = stream.peer_addr()?.ip().to_canonical();
         peer.at = port.map(|port| SocketAddr::new(source, port));
-        if let Some(psk) = code
-            && self.consume_code(&psk).is_none()
+        if let Some((psk, _)) = code
+            && !self.consume_code(&psk)
         {
             return Ok(());
         }
-        self.admit(&mut stream, &mut transport, peer, agreement).await.map_err(io::Error::other)?;
+        self.admit(&mut stream, &mut transport, peer, Consent::Accepting(invitation), agreement)
+            .await
+            .map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -186,7 +207,8 @@ impl Machines {
             return Err("Enable listening on this network before making this machine the hub.".into());
         }
         send(&mut stream, &mut transport, &Decision::Confirm { goal: plan.goal, caller, port }).await.map_err(said)?;
-        let name = self.admit(&mut stream, &mut transport, peer, agreement).await?;
+        let consent = Consent::Calling { kind: plan.kind, invitee: plan.invitee };
+        let name = self.admit(&mut stream, &mut transport, peer, consent, agreement).await?;
         Ok((MachinesAnswer::Paired { name, address }, settings))
     }
 }

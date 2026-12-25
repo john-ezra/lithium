@@ -207,7 +207,8 @@ impl Machines {
             Some(own) => own.closed,
             None => configurable(&named),
         };
-        let kept = kept.unwrap_or_default();
+        let mut kept = kept.unwrap_or_default();
+        kept.kind = self.standing().kind;
         let mut listeners = Listeners { named, kept, serve, running: JoinSet::new() };
         let standing = listeners.standing(kept, needs_kind);
         self.reachable.standing.send_replace(standing);
@@ -232,6 +233,19 @@ impl Machines {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) fn apply_kind(&self, roster: &Roster, own: super::PublicKey) {
+        if let Some(kind) = roster.permissions.kind(own) {
+            self.reachable.standing.send_if_modified(|current| {
+                if current.kind == kind && !current.needs_kind {
+                    return false;
+                }
+                current.kind = kind;
+                current.needs_kind = false;
+                true
+            });
         }
     }
 
@@ -358,7 +372,10 @@ impl Machines {
             return Ok(());
         }
         let (standing, listening) = self.reachability();
-        roster.is_kind(own, standing.kind);
+        if roster.permissions.empty() && roster.hub() == Some(own) && roster.of(&own).is_none() {
+            roster.identify_self(own, "");
+            roster.is_kind(own, standing.kind);
+        }
         roster.listens_at(own, listening);
         Ok(())
     }
@@ -369,6 +386,7 @@ impl Machines {
     }
 
     async fn put_in_force(self: &Arc<Self>, listeners: &mut Listeners, change: Change) -> Result<(), String> {
+        listeners.kept.kind = self.standing().kind;
         let requires_listener = matches!(change, Change::By(_) | Change::Pair { serve: true, .. });
         let mut reserve = None;
         let kept = match change {

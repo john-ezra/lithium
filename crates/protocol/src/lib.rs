@@ -113,11 +113,12 @@ pub fn package_info(name: &str) -> String {
 }
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 121;
+pub const PROTOCOL_VERSION: u32 = 122;
 
 pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 
 pub const ADD_CHECKOUT: &str = "add_checkout";
+pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 
@@ -133,7 +134,12 @@ impl Hello {
     pub fn current() -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
-            capabilities: vec![PROVIDER_SIGN_IN.into(), ADD_CHECKOUT.into(), ARCHIVE_SUBAGENTS.into()],
+            capabilities: vec![
+                PROVIDER_SIGN_IN.into(),
+                ADD_CHECKOUT.into(),
+                ASSIGN_CHECKOUT.into(),
+                ARCHIVE_SUBAGENTS.into(),
+            ],
         }
     }
 
@@ -466,7 +472,8 @@ pub struct Workspace {
     /// The agent the user last sent a message on, if the daemon remembers one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_agent: Option<String>,
-    pub writer: Writer,
+    /// An explicit choice for this machine. With none, each conversation uses its own provider.
+    pub writer: Option<Writer>,
     /// The agents that can write.
     pub writers: Vec<String>,
     /// A project with this folder holds the threads without a project, whatever its title, and a start in it starts
@@ -523,7 +530,7 @@ pub enum WorkspaceUpdate {
         allowed: bool,
     },
     Writer {
-        writer: Writer,
+        writer: Option<Writer>,
         writers: Vec<String>,
     },
     /// Replaces any summary of the thread the client's list holds.
@@ -590,6 +597,8 @@ pub struct MachinesListed {
     pub dialed_at: Vec<std::net::SocketAddr>,
     /// Still good and unused, oldest first.
     pub codes: Vec<machines::UnusedCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairing_requests: Vec<machines::PairingRequest>,
 }
 
 /// A member's last listing. It can identify an open request but carries no request text or authority to act.

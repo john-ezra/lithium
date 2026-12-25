@@ -219,7 +219,7 @@ impl Screen {
             startup_checks: self.interface.checks_updates_on_startup(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             agents_start_fast: offered.as_ref().is_some_and(|offered| offered.agents_start_fast),
-            writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
+            writer: offered.and_then(|offered| offered.writer),
             providers,
             projects: self.list.in_settings(app, &|machine| self.up(machine)),
         }

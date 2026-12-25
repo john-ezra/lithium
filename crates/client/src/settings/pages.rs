@@ -3,10 +3,12 @@
 
 use super::{Choice, Line, Mark, SignIns};
 use crate::chooser::{mode_description, mode_name};
-use crate::data::{Account, Preference, Profile, RuntimeMode, ToolCalls, Values, Writer};
+use crate::daemons::WriterOffer;
+use crate::data::{Account, Preference, Profile, RuntimeMode, ToolCalls, Values};
 use crate::machine::Machine;
 use crate::models::provider_name;
 use crate::theme::ThemeChoice;
+use crate::writer::{SAME_AS_CONVERSATION, writer_name};
 use std::collections::HashMap;
 
 /// How the app sets text it did not write in a row: a name, on one line, or a reason, over as many as it takes.
@@ -220,10 +222,12 @@ impl Host {
 pub struct Providers<'a, T> {
     pub hosts: &'a [Host],
     pub sign_ins: &'a SignIns<T>,
-    /// The machine Settings is on, whose launch options and writer show.
+    /// The machine whose launch options the editor changes.
+    pub launch_on: Machine,
+    /// The conversation's machine, whose writer the picker changes.
     pub on: Machine,
     /// The model that writes titles and commit messages on `on`, once its daemon has said.
-    pub writer: Option<&'a Writer>,
+    pub writer: Option<&'a WriterOffer>,
     /// What the last refresh of each machine's providers came to: done, or why not all of it.
     pub refreshed: &'a HashMap<Machine, Result<(), String>>,
     /// Whether the daemon is yet to answer the choice.
@@ -237,9 +241,7 @@ pub fn providers<A: From<Choice>, T>(page: &Providers<'_, T>, fit: &dyn Fit) -> 
     for host in page.hosts {
         lines.push(Line::Heading(host.name.clone()));
         lines.extend(page.switches(host, fit));
-        if let Some(options) = page.options(host, fit) {
-            lines.extend(options);
-        }
+        lines.extend(page.options(host, fit));
     }
     lines
 }
@@ -300,26 +302,29 @@ impl<T> Providers<'_, T> {
         lines
     }
 
-    /// Launch options and text generation belong to the machine Settings is on.
-    pub fn options<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Option<[Line<A>; 2]> {
-        if host.machine != self.on || host.controller {
-            return None;
+    pub fn options<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Vec<Line<A>> {
+        let mut lines = Vec::new();
+        if host.controller {
+            return lines;
         }
-        let accounts = host.accounts.as_ref()?;
-        Some([
-            choice(Choice::Accounts, "Launch options", "Names and arguments", false),
-            choice(Choice::Writer, "Text generation model", writes(self, accounts, fit), false),
-        ])
+        let Some(accounts) = &host.accounts else { return lines };
+        if host.machine == self.launch_on {
+            lines.push(choice(Choice::Accounts, "Launch options", "Names and arguments", false));
+        }
+        if host.machine == self.on {
+            lines.push(choice(Choice::Writer, "Text generation model", writes(self, accounts, fit), false));
+        }
+        lines
     }
 }
 
 fn writes<T>(page: &Providers<'_, T>, accounts: &[Account], fit: &dyn Fit) -> String {
-    let Some(writer) = page.writer else { return "Asking the daemon".to_owned() };
-    let account = accounts.iter().find(|account| account.id == writer.agent);
-    if account.is_some_and(|account| !account.active()) {
-        return "Choose an enabled provider".to_owned();
+    let Some(offer) = page.writer else { return "Asking the daemon".to_owned() };
+    let Some(writer) = &offer.writer else { return SAME_AS_CONVERSATION.to_owned() };
+    let name = fit.one_line(&writer_name(accounts, &writer.agent));
+    if offer.agent().is_none() {
+        return format!("{name} · Unavailable");
     }
-    let name = account.map_or_else(|| provider_name(&writer.agent).to_owned(), |account| fit.one_line(&account.name));
     match &writer.model {
         Some(model) => format!("{name} · {}", fit.one_line(&(page.model_name)(&writer.agent, model))),
         None => name,

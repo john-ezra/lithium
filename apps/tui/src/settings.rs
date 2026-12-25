@@ -27,8 +27,8 @@ use crate::notify;
 use crate::theme;
 use crate::window::Window;
 pub use configuration::Configuring;
-use lithium_client::daemons::Ticket;
-use lithium_client::data::{Account, AccountChange, RuntimeMode, Writer};
+use lithium_client::daemons::{Ticket, WriterOffer};
+use lithium_client::data::{Account, AccountChange, RuntimeMode};
 use lithium_client::data::{PreferenceAction, Profile, Values};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::{Machine, ProjectAt};
@@ -172,7 +172,7 @@ pub struct SettingsValues {
     pub in_force: Values,
     pub startup_checks: bool,
     pub providers: Vec<Host>,
-    pub writer: Option<Writer>,
+    pub writer: Option<WriterOffer>,
     pub mode: RuntimeMode,
     pub agents_start_fast: bool,
     pub projects: Vec<ProjectHeld>,
@@ -930,8 +930,10 @@ impl Feature for Settings {
         }
         if self.detail == Some(Detail::Host(cx.model().on())) {
             let on = cx.model().on();
-            if let Some(writer) = cx.model().offered(on).and_then(|offered| offered.writer) {
-                cx.daemons().ask_models(on, writer.writer.agent);
+            if let Some(offer) = cx.model().offered(on).and_then(|offered| offered.writer)
+                && let Some(agent) = offer.agent()
+            {
+                cx.daemons().ask_models(on, agent.to_owned());
             }
         } else if let Some(Detail::Project(target)) = self.detail
             && self.environment.is_none()

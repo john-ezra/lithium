@@ -492,6 +492,10 @@ pub struct ProjectCheckout {
 /// Only of a daemon that offers [`crate::ADD_CHECKOUT`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddCheckout {
+    /// When a Worker needs private files, the initiating full daemon approves the assignment after cloning.
+    /// Only of a daemon that offers [`crate::ASSIGN_CHECKOUT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_to: Option<crate::MemberId>,
     /// As [`crate::environment::ProjectSource`] gives it.
     pub remote: String,
     pub within: Option<String>,
@@ -621,11 +625,11 @@ pub struct MergeFavorites {
     pub favorites: crate::Favorites,
 }
 
-/// Kept on the daemon's machine and told on the workspace's stream with [`WorkspaceUpdate::Writer`]. A writer whose agent
-/// cannot write is refused.
+/// Kept on the daemon's machine and told on the workspace's stream with [`WorkspaceUpdate::Writer`].
+/// `None` restores the conversation's provider. A writer whose agent cannot write is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetWriter {
-    pub writer: Writer,
+    pub writer: Option<Writer>,
 }
 
 /// Replaces any title, the user's own included, unless the user titles the thread or asks again meanwhile, as

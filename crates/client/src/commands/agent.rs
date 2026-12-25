@@ -55,9 +55,10 @@ impl Daemons {
         })
     }
 
-    /// Kept on the machine and held, as the daemon tells it, in [`Daemons::offers`]. A writer whose agent cannot write
-    /// changes nothing.
-    pub fn set_writer(&self, machine: Machine, writer: Writer) -> Result<(), NotSent> {
-        self.tell(machine, request::SetWriter { writer })
+    /// Only the daemon's confirmed choice in [`Daemons::offers`] should be shown as saved.
+    pub fn set_writer(&self, machine: Machine, writer: Option<Writer>) -> Result<Ticket, NotSent> {
+        self.call(machine, request::SetWriter { writer }, |_, _, changed| {
+            Some(response::read(changed, |_| Response::Agent(AgentResponse::WriterSet)))
+        })
     }
 }

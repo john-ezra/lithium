@@ -16,7 +16,7 @@ use lithium_protocol::{
     AcceptedAnswers, Account, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, Ended, Failure,
     GroupUpdate, Item, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, RememberedChoice, Replied,
     RequestId, ScheduleList, SendId, Sourced, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, ThreadUpdate,
-    Workspace, WorkspaceUpdate, Writer, decode,
+    Workspace, WorkspaceUpdate, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
@@ -317,7 +317,7 @@ impl From<WholeList> for WorkspaceUpdate {
             default_mode: Default::default(),
             agents_start_fast: false,
             last_agent: None,
-            writer: Writer::default(),
+            writer: None,
             writers: Vec::new(),
             scratch: None,
             not_loaded: Vec::new(),

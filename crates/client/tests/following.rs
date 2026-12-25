@@ -10,7 +10,7 @@ use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_protocol::{
     At, ClientMessage, DaemonLine, ItemId, ItemKind, OrganizeAction, Project, ProjectId, RequestId, Source, Thread,
-    ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, Writer,
+    ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate,
 };
 use mock::Client;
 
@@ -157,7 +157,7 @@ fn holding(project: ProjectId) -> Workspace {
         default_mode: Default::default(),
         agents_start_fast: false,
         last_agent: None,
-        writer: Writer::default(),
+        writer: None,
         writers: Vec::new(),
         scratch: None,
         not_loaded: Vec::new(),

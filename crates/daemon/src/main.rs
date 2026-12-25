@@ -36,6 +36,7 @@ Run 'lithium --help' for the commands that manage Lithium. On a machine
 without the terminal app, lithiumd takes these itself:
 
   lithiumd doctor     Check this installation and suggest repairs
+  lithiumd pair       Manage pairing requests and invitations
   lithiumd serve      Run the daemon in this terminal
   lithiumd service    Start the daemon at login
   lithiumd uninstall  Remove Lithium or one interface";
@@ -59,6 +60,9 @@ fn main() -> ExitCode {
     let first = args.next();
     if first.as_deref().is_some_and(|word| word == TOOLS_MODE) {
         return bridge();
+    }
+    if first.as_deref().is_some_and(|word| word == "pair") {
+        return lithiumd::pair(args);
     }
     if first.as_deref().is_some_and(|word| word == DOCTOR_COMMAND) {
         return doctor(args);

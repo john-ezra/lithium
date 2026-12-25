@@ -110,9 +110,13 @@ impl Drop for Daemon<'_> {
 }
 
 fn code_for(target: &Daemon, name: &str) -> (PairingCode, SocketAddr) {
+    invite(target, name, MachineKind::Both)
+}
+
+fn invite(target: &Daemon, name: &str, kind: MachineKind) -> (PairingCode, SocketAddr) {
     let began = Instant::now();
     loop {
-        match target.ask(&MachinesRequest::Allow { name: name.to_owned() }) {
+        match target.ask(&MachinesRequest::Allow { name: name.to_owned(), kind }) {
             MachinesAnswer::Code { code, listening, .. } if !listening.is_empty() => return (code, listening[0]),
             MachinesAnswer::Code { .. } if began.elapsed() < Duration::from_secs(10) => {
                 std::thread::sleep(Duration::from_millis(5));
@@ -123,11 +127,18 @@ fn code_for(target: &Daemon, name: &str) -> (PairingCode, SocketAddr) {
 }
 
 fn reviewed_controller(laptop: &Daemon, through: &Daemon, goal: PairingGoal) -> MachinesRequest {
-    let (code, address) = code_for(through, "Laptop");
+    let (code, address) = invite(through, "Laptop", MachineKind::Controller);
     let inspect =
         MachinesRequest::InspectPairing { name: "Desk".into(), address, alternates: vec![], code: code.clone() };
     let MachinesAnswer::Preview { preview } = laptop.ask(&inspect) else { panic!("no preview") };
-    let plan = PairingPlan { preview: *preview, kind: MachineKind::Controller, goal, code: Some(code), lan: false };
+    let plan = PairingPlan {
+        preview: *preview,
+        kind: MachineKind::Controller,
+        invitee: MachineKind::Worker,
+        goal,
+        code: Some(code),
+        lan: false,
+    };
     MachinesRequest::ConfirmPairing { plan: Box::new(plan) }
 }
 
@@ -224,11 +235,10 @@ fn disabling_startup_remotely_preserves_the_service_and_never_stops_work() {
     let file = target.home().join(file);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "existing settings").unwrap();
-    let (managed, worker) = paired(&target, &caller);
+    let (managed, managing) = paired(&target, &caller);
     managed.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
-    worker.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker });
     let off = MachinesRequest::Startup { machine: Some("Mac mini".into()), enabled: Some(false) };
-    assert!(matches!(worker.ask(&off), MachinesAnswer::Startup { enabled: false, .. }));
+    assert!(matches!(managing.ask(&off), MachinesAnswer::Startup { enabled: false, .. }));
     let requests = std::fs::read_to_string(target.home().join("requests")).unwrap();
     assert!(requests.split_whitespace().any(|word| word == "disable"));
     assert!(
@@ -379,10 +389,11 @@ fn a_code_revoked_pairs_no_machine_and_another_code_still_does() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let (target, caller) = (Daemon::start(&target_path, "127.0.0.1:0"), Daemon::start(&caller_path, ""));
     let address = listening(&target);
-    let code_for = |name: &str| match target.ask(&MachinesRequest::Allow { name: name.to_owned() }) {
-        MachinesAnswer::Code { id, code, .. } => (id, code),
-        other => panic!("no code: {other:?}"),
-    };
+    let code_for =
+        |name: &str| match target.ask(&MachinesRequest::Allow { name: name.to_owned(), kind: MachineKind::Both }) {
+            MachinesAnswer::Code { id, code, .. } => (id, code),
+            other => panic!("no code: {other:?}"),
+        };
     let ((revoked, taken_back), (_, good)) = (code_for("Framework"), code_for("Elsewhere"));
     let pair =
         |code| caller.ask(&MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code });
@@ -442,8 +453,18 @@ fn listening(daemon: &Daemon) -> SocketAddr {
     code_for(daemon, "nobody").1
 }
 
+fn approve(target: &Daemon, name: &str, kind: MachineKind) {
+    let MachinesAnswer::Machines { pairing_requests, .. } = target.ask(&MachinesRequest::List) else {
+        panic!("no list")
+    };
+    assert_eq!(pairing_requests.len(), 1);
+    let request = &pairing_requests[0];
+    assert_eq!(request.name, name);
+    assert_eq!(target.ask(&MachinesRequest::Approve { id: request.id, kind }), MachinesAnswer::Done);
+}
+
 #[tokio::test]
-async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_ones_own_makes_one_group() {
+async fn tailscale_requires_the_same_user_and_approval_for_the_requesting_machine() {
     let (target_path, caller_path) = (SocketPath::new(), SocketPath::new());
     let target_tailscale = tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
     let caller_tailscale = tailscale(&caller_path, "mac-mini", Some(1), &[("framework", 1, false)]);
@@ -466,6 +487,9 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
 
     tailscale(&target_path, "framework", Some(1), &[("mac-mini", 1, false)]);
     whois(&target_tailscale, "mac-mini", Some(1));
+    assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
+    assert!(target.members().is_empty() && caller.members().is_empty());
+    approve(&target, "mac-mini", MachineKind::Both);
     assert_eq!(caller.ask(&pair), MachinesAnswer::Paired { name: "framework".to_owned(), address: target_at });
 
     assert_eq!(caller.members(), [member("framework", &[target_at])]);
@@ -479,6 +503,36 @@ async fn a_pairing_over_tailscale_from_another_users_device_is_refused_and_from_
         let (_, linked) = Client::link(&from.0, to).await;
         assert_eq!(linked, MachinesAnswer::Done, "no link to {to}");
     }
+}
+
+#[test]
+fn headless_approval_defaults_to_worker_and_only_the_original_caller_can_redeem_it() {
+    let (desk, first, second) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
+    let devices = tailscale(&desk, "desk", Some(1), &[("laptop", 1, false)]);
+    let target = Daemon::start_asking(&desk, "127.0.0.1:0", Some(&devices));
+    whois(&devices, "laptop", Some(1));
+    let peers = tailscale(&first, "laptop", Some(1), &[("desk", 1, false)]);
+    let caller = Daemon::start_asking(&first, "127.0.0.1:0", Some(&peers));
+    let other = Daemon::start_asking(&second, "127.0.0.1:0", Some(&peers));
+    let pair =
+        MachinesRequest::PairTailnet { device: "desk".into(), name: None, port: Some(listening(&target).port()) };
+    assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
+    let MachinesAnswer::Machines { pairing_requests, .. } = target.ask(&MachinesRequest::List) else {
+        panic!("no list")
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lithiumd"));
+    desk.set_daemon_paths(&mut command);
+    let approved = command
+        .env("HOME", desk.home())
+        .env("PATH", desk.without_providers())
+        .args(["pair", "--approve", &pairing_requests[0].id.to_string()])
+        .output()
+        .unwrap();
+    assert!(approved.status.success(), "{}", String::from_utf8_lossy(&approved.stderr));
+    assert!(matches!(other.ask(&pair), MachinesAnswer::Refused { .. }));
+    assert!(target.members().is_empty());
+    assert!(matches!(caller.ask(&pair), MachinesAnswer::Paired { .. }));
+    assert_eq!(target.member("laptop").kind, MachineKind::Worker);
 }
 
 #[test]
@@ -513,6 +567,8 @@ fn an_offline_controller_is_still_recognized_after_a_restart_and_tailnet_rename(
     caller.ask(&MachinesRequest::SetKind { machine: None, kind: MachineKind::Controller });
     let pair =
         MachinesRequest::PairTailnet { device: "desk".to_owned(), name: None, port: Some(listening(&target).port()) };
+    assert!(matches!(caller.ask(&pair), MachinesAnswer::Refused { .. }));
+    approve(&target, "laptop", MachineKind::Controller);
     assert!(matches!(caller.ask(&pair), MachinesAnswer::Paired { .. }));
     until("controller in group", || target.member("laptop").kind == MachineKind::Controller);
     caller.stop();
@@ -580,6 +636,7 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
         members: Vec::new(),
         dialed_at: Vec::new(),
         codes: Vec::new(),
+        pairing_requests: Vec::new(),
         trust: Default::default(),
         review_members: Default::default(),
     };
@@ -608,9 +665,8 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     });
     let mut linked = Client::join_on(&caller_path.0, "Mac mini").await;
     assert!(linked.opened(start()).await.is_err());
-    // Even an already connected client must respect a role change it hasn't learned about.
-    let worker = MachineKind::Worker;
-    assert_eq!(made(&target, worker), MachinesAnswer::Kind { machine: None, kind: worker });
+    // The hub must remain a full member until it transfers the group.
+    assert!(matches!(made(&target, MachineKind::Worker), MachinesAnswer::Refused { .. }));
     assert!(linked.opened(start()).await.is_err());
     let machine = Some("Mac mini".to_owned());
     let made = caller.ask(&MachinesRequest::SetKind { machine: machine.clone(), kind: both });

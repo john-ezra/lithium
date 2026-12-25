@@ -44,7 +44,7 @@ impl Client {
         self.ask(move |daemons| daemons.change_account(machine, change))
     }
 
-    pub fn set_writer(&self, machine: Machine, writer: Writer) -> Ticket {
+    pub fn set_writer(&self, machine: Machine, writer: Option<Writer>) -> Ticket {
         self.ask(move |daemons| daemons.set_writer(machine, writer))
     }
 

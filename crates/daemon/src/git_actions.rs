@@ -6,7 +6,7 @@ use crate::github::{self, pulls};
 use crate::head::Heads;
 use crate::sync::SyncQueue;
 use crate::thread::Thread;
-use crate::writer::{WriteRequest, Writer};
+use crate::writer::{WriteRequest, Writers};
 use lithium_protocol::{
     Ended, Failure, GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, PullRequestLink, PullRequestState,
     Streamed, Thread as Snapshot,
@@ -20,7 +20,7 @@ pub(crate) struct ActionContext {
     pub(crate) git: Git,
     pub(crate) thread: Arc<Thread>,
     pub(crate) heads: Heads,
-    pub(crate) writer: Writer,
+    pub(crate) writers: Writers,
 }
 
 const SHOWN: usize = 72;
@@ -30,9 +30,9 @@ const THREAD_GIVEN: usize = 16_000;
 
 /// Fails with why, in words for the user.
 pub(crate) async fn act(acting: ActionContext, act: GitAct, progress: impl Fn(&str)) -> Result<GitDone, String> {
-    let ActionContext { git, thread, heads, writer } = acting;
+    let ActionContext { git, thread, heads, writers } = acting;
     let folder = PathBuf::from(thread.folder());
-    let mut action = Action { git: &git, folder: &folder, thread: &thread, writer: &writer, style: None };
+    let mut action = Action { git: &git, folder: &folder, thread: &thread, writers: &writers, style: None };
     let done = match act {
         GitAct::Pull => action.pull().await,
         GitAct::Run { action: run, message, feature_branch, files } => {
@@ -127,8 +127,8 @@ pub(crate) async fn open_given(
     folder: &Path,
     given: NewPullRequest<'_>,
 ) -> Result<CreatedPullRequest, String> {
-    let ActionContext { git, thread, heads, writer } = acting;
-    let mut action = Action { git: &git, folder, thread: &thread, writer: &writer, style: None };
+    let ActionContext { git, thread, heads, writers } = acting;
+    let mut action = Action { git: &git, folder, thread: &thread, writers: &writers, style: None };
     let opened = action.push_and_open(given).await;
     heads.read();
     opened
@@ -144,7 +144,7 @@ struct Action<'a> {
     git: &'a Git,
     folder: &'a Path,
     thread: &'a Thread,
-    writer: &'a Writer,
+    writers: &'a Writers,
     style: Option<Style>,
 }
 
@@ -257,7 +257,8 @@ impl Action<'_> {
         self.read_style().await;
         let style = self.style.as_ref().expect("the style was just read");
         let asked = CommitAsked { branch, summary: &staged.summary, patch: &staged.patch, with_branch, style };
-        let written = self.writer.write(self.folder, &prompts::commit_message(&asked)).await?;
+        let writer = self.writers.for_agent(&self.thread.runs_on().0);
+        let written = writer.write(self.folder, &prompts::commit_message(&asked)).await?;
         let said = |key: &str| written.get(key).and_then(|value| value.as_str()).unwrap_or_default().to_owned();
         let subject = said("subject");
         let subject = subject.trim().lines().next().unwrap_or_default().trim().trim_end_matches('.').trim();
@@ -355,23 +356,25 @@ impl Action<'_> {
         }
         progress("Generating PR content...");
         let range = self.git.range(self.folder, &self.range_base(&base).await).await?;
-        let thread = self.thread.snapshot().map(|snapshot| conversation(&snapshot)).filter(|text| !text.is_empty());
-        let (agent, settings) = self.thread.runs_on();
-        let made_by = settings.model.as_deref().map(str::to_owned).map(|model| (model, harness(&agent)));
         self.read_style().await;
         let style = self.style.as_ref().expect("the style was just read");
+        let snapshot = self.thread.snapshot().ok_or_else(|| "The conversation has been deleted.".to_owned())?;
+        let writer = self.writers.for_agent(&snapshot.agent);
+        let thread = conversation(&snapshot);
+        let made_by = snapshot.settings.model.as_deref().map(|model| (model, harness(&snapshot.agent)));
         let asked = PrAsked {
             base: &base,
             head: &branch,
             commits: &range.commits,
             stat: &range.stat,
             patch: &range.patch,
-            thread: thread.as_deref(),
-            made_by: made_by.as_ref().map(|(model, harness)| (model.as_str(), *harness)),
+            thread: (!thread.is_empty()).then_some(thread.as_str()),
+            made_by,
             style,
         };
         let asked: WriteRequest = prompts::pull_request(&asked);
-        let written = self.writer.write(self.folder, &asked).await?;
+        drop(snapshot);
+        let written = writer.write(self.folder, &asked).await?;
         let said = |key: &str| written.get(key).and_then(|value| value.as_str()).unwrap_or_default().trim().to_owned();
         let (title, body) = (said("title"), said("body"));
         let title = if title.is_empty() { branch.clone() } else { title };
@@ -660,20 +663,18 @@ mod tests {
         let git_runs = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
         let store = Store::open(&directory.0).unwrap();
         let list = crate::thread::ListSender::new(16);
-        let stored = store.create("test", clone.to_str().unwrap(), &Origin::default(), SendId::new().unwrap()).unwrap();
+        let stored =
+            store.create("codex", clone.to_str().unwrap(), &Origin::default(), SendId::new().unwrap()).unwrap();
         let agent = Box::new(TestAgent::new(Duration::ZERO));
-        let thread = Arc::new(Thread::start(stored, store.clone(), agent, list, Account::new(false)));
+        let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), Account::new(false)));
         let heads = Heads::follow(&thread, git_runs.clone(), Default::default());
-        let unlisted = Arc::new(|| -> crate::agent::ListFuture {
-            Box::pin(async { lithium_protocol::ModelList::Unavailable { reason: String::new() } })
-        });
-        let writer = Writer::new(
-            lithium_protocol::Writer::default(),
-            "Codex".to_owned(),
-            Some(crate::writer::codex(&git_runs, crate::accounts::LaunchSetup::default())),
-            unlisted,
-        );
-        let acting = ActionContext { git: git_runs, thread, heads, writer };
+        let write = crate::writer::codex(&git_runs, crate::accounts::LaunchSetup::default());
+        let writers = Writers {
+            agents: Arc::new(crate::Agents::new().writing("codex", write)),
+            remembered: Arc::new(crate::remembered::Remembered::open(&store, list)),
+            standing: tokio::sync::watch::channel(Default::default()).1,
+        };
+        let acting = ActionContext { git: git_runs, thread, heads, writers };
 
         let run = GitAct::Run {
             action: GitAction::CommitPushPr,

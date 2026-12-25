@@ -24,7 +24,8 @@ pub(crate) fn after_pairing(plan: &PairingPlan, name: String) -> Option<Setup> {
     match plan.goal {
         PairingGoal::Add => None,
         PairingGoal::Join => Some(Setup::Later),
-        PairingGoal::FormHere | PairingGoal::FormThere => Some(if plan.preview.kind == MachineKind::Both {
+        PairingGoal::FormHere | PairingGoal::FormThere if plan.kind == MachineKind::Worker => Some(Setup::Later),
+        PairingGoal::FormHere | PairingGoal::FormThere => Some(if plan.peer_kind() == MachineKind::Both {
             Setup::Workspace(Some(name))
         } else if plan.kind == MachineKind::Both {
             Setup::Workspace(None)
@@ -41,8 +42,7 @@ pub const ADDRESS_FAULT: &str = "the address is not an IP address and a port, as
 /// `lithium://`, the addresses between commas, `#`, and the code as shown, as
 /// `lithium://100.64.0.7:7300,192.168.1.7:7300#ABCDE-FGHJK-...`. It carries no name.
 pub fn pairing_link(addresses: &[SocketAddr], code: &PairingCode) -> String {
-    let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
-    format!("{LINK_SCHEME}{}#{}", addresses.join(","), code.written())
+    code.link(addresses)
 }
 
 pub fn is_pairing_link(typed: &str) -> bool {

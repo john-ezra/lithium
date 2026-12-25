@@ -1,6 +1,6 @@
 # Lithium Privacy Policy
 
-Pre-release draft · December 23, 2026
+Pre-release draft · December 25, 2026
 
 Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
 
@@ -12,9 +12,9 @@ You choose which providers to enable on each machine. Lithium runs Claude Code f
 
 Providers can receive messages, images, instructions, code and command output. Agents can read threads in other projects. Switching providers, forking a thread or delegating work can pass earlier messages or results to another provider. Scheduled tasks can run while the interface is closed.
 
-**A second provider can receive your first message.** Lithium defaults to Codex for automatic titles. If you enable Codex and start a conversation with Claude, Lithium can send Codex your first message, attached images and project name to write the title. Asking for a new title can send later messages and images too.
+**Titles and Git text.** By default, a lightweight model from the conversation’s current provider writes this text. If you choose a model in **Settings > Providers > Text generation model**, its provider receives this work for every conversation on that machine, even when you chat with another provider. Select **Same as conversation** to restore the default. If writing fails, Lithium never tries another provider.
 
-Choose the model in **Settings > Providers > Text generation model**. It can also receive your first message and images to name a branch. Generating commit messages and pull requests can send code changes, commit history and conversation excerpts.
+The provider writing a title can receive your first message, attached images and project name. Asking for a new title can send later messages and images too. Naming a branch can send your first message and images. Generating commit messages and pull request text can send code changes, commit history and repository instructions. Pull request text can also draw on recent messages and replies.
 
 Turning off a provider stops new work and usage checks. A running turn can finish. Check the terms and settings of each provider for what it keeps and whether it uses your data for training.
 
@@ -36,13 +36,17 @@ A full `lithium uninstall` keeps local data by default. Its optional cleanup del
 
 ## What paired machines share
 
-Pair only your own machines. Members can run agents with the accounts signed in on each other. They connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
+Pair only your own machines. A full member (Controller or Both) can manage the group, open conversations, files and terminals on other machines, and run agents with the accounts signed in there. Full members keep project paths, thread titles, linked work and usage totals across the group. Titles can include your first line. A compromised full member can expose the whole group.
+
+A Worker can receive delegated tasks. It sees the task, its context and the files and tools available where it runs. A full machine can follow and stop the task. Workers cannot open work on other machines, read the group's catalogue, publish skills or instructions, change membership or manage other machines. Treat the contents of a task and any files, instructions or credentials you give a Worker as visible to that machine.
 
 When you choose **Show accounts** in **Settings > Providers**, the selected machine asks its enabled providers which accounts they use. Only the requesting interface receives the reported email addresses or sign-in status. Lithium does not save the answers or send provider credentials between machines.
 
 In versions with group discovery, choosing Tailscale checks your own online devices for a running copy of Lithium. A daemon on Tailscale can answer these requests before you enable pairing. Both devices must be signed in as the same Tailscale user. Shared and tagged devices are excluded. The encrypted preview includes the machine’s name, public key, kind and pairing availability. For a group it also includes the group ID, hub and member names. It grants no access to projects or conversations.
 
-Members exchange addresses, public keys and available Tailscale device IDs. If you allow your Tailscale devices, devices signed in to the same Tailscale account can pair without a code. You can require a code instead.
+Members connect directly over encrypted links. They exchange names, addresses, public keys, available Tailscale device IDs and a list of members and roles signed by the hub. Tailscale pairing requires approval for the requesting machine. A one-use invitation grants the access chosen by the issuer. New members default to Worker.
+
+A full member can request a change of role while the hub is online. Each receiver enforces the latest signed decision it has seen and closes unauthorized connections when it learns of a change. Machines can pass that decision to one another. Disconnected machines can keep using an earlier decision until they reach a machine with the update. Check pending confirmations on the hub. Changing a role cannot recall data already shared.
 
 Lithium never broadcasts its presence or scans for devices on a local network. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can inspect the invitation and pair within five minutes, so share it privately. Copying a link places it on your clipboard. You can revoke unused links on the machine that issued them.
 
@@ -56,7 +60,7 @@ Git uses your settings to fetch changes and push commits to your remotes. Lithiu
 
 Update checks can tell [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) your installed version. Startup checks are off by default. Downloads identify the release and platform.
 
-Connecting Linear gives every group member a copy of your API key. Each sends queries and changes directly to Linear. Disconnecting clears the key as members reconnect. To invalidate copies on removed machines, revoke the key in Linear.
+Connecting Linear shares your API key with full members. Workers do not receive the key. A full member can include issue details in a task it sends to a Worker. Earlier versions shared the key with every member. Disconnecting clears the key on participating machines as they reconnect. When upgrading an older group, removing a member or changing a full member to Worker, revoke the old key in Linear and connect a new one. An offline or former member may still have a copy.
 
 ## When you visit lithium.space
 

@@ -17,8 +17,8 @@ mod trust;
 use self::group::{Flow, Stage};
 use crate::daemons::{MachinesListed, Reachability};
 use crate::data::{
-    Availability, HubAction, MachineKind, Member, MemberId, PairingCode, PairingGoal, PairingPlan, ReachableBy,
-    ReleaseStatus, UnusedCode,
+    Availability, HubAction, MachineKind, Member, MemberId, PairingCode, PairingGoal, PairingPlan, PairingRequest,
+    ReachableBy, ReleaseStatus, UnusedCode,
 };
 use crate::down;
 use crate::home::{joining, pairing_title};
@@ -57,7 +57,8 @@ pub trait Asking {
 pub enum Asked {
     Refresh,
     Devices,
-    Allow(String),
+    Allow(String, MachineKind),
+    Approve(u32, MachineKind),
     InspectPairing { name: String, link: PairingLink },
     Discover,
     ConfirmPairing(Box<PairingPlan>),
@@ -75,6 +76,7 @@ impl Asked {
     fn done(&self, fit: &dyn Fit) -> Option<String> {
         match self {
             Asked::Forget(name) => Some(pairing::forgot(&fit.one_line(name))),
+            Asked::Approve(_, kind) => Some(format!("Approved as {kind:?}. Retry pairing on that device.")),
             Asked::Revoke(code) => Some(pairing::revoked(*code)),
             _ => None,
         }
@@ -114,6 +116,7 @@ pub enum Row {
     Reachable,
     Startup,
     Code(u64),
+    Request(u32),
     Switch(Switch),
     Tailnet,
     Lan,
@@ -148,6 +151,7 @@ pub enum Mark {
 pub enum Choosing {
     Reach(ReachableBy),
     Kind(Option<String>, MachineKind),
+    Grant { name: String, request: Option<u32>, kind: MachineKind },
     Permission(MemberId, MachineKind),
 }
 
@@ -157,13 +161,16 @@ impl Choosing {
             Choosing::Permission(id, _) => group.member_names.get(id) == Some(&None),
             Choosing::Kind(None, _) => group.is_hub,
             Choosing::Kind(Some(name), _) => !group.is_hub && group.hub == *name,
-            Choosing::Reach(_) => false,
+            Choosing::Reach(_) | Choosing::Grant { .. } => false,
         });
         let kinds = KINDS.into_iter().filter(|kind| !hub || *kind != MachineKind::Worker);
         match self {
             Choosing::Reach(_) => REACHES.into_iter().map(Choosing::Reach).collect(),
             Choosing::Kind(machine, _) => kinds.map(|kind| Choosing::Kind(machine.clone(), kind)).collect(),
             Choosing::Permission(id, _) => kinds.map(|kind| Choosing::Permission(id.clone(), kind)).collect(),
+            Choosing::Grant { name, request, .. } => {
+                KINDS.into_iter().map(|kind| Choosing::Grant { name: name.clone(), request: *request, kind }).collect()
+            }
         }
     }
 }
@@ -197,6 +204,7 @@ enum Prompt {
     Kind(Option<String>, MachineKind),
     Startup(bool),
     Revoke(u64, String),
+    Approve(PairingRequest, MachineKind),
 }
 
 impl Prompt {
@@ -213,6 +221,7 @@ impl Prompt {
                 | Self::TurnOff(..)
                 | Self::Kind(..)
                 | Self::Startup(_)
+                | Self::Approve(..)
                 | Self::Revoke(..)
         )
     }
@@ -426,7 +435,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         match command {
             Some(Command::CreatePairingLink) => {
                 self.cursor = Some(Row::MakeLink);
-                self.make_link(self.other_name(2), asking);
+                self.make_link(self.other_name(2));
             }
             Some(command) => self.begin(command, asking),
             None => self.send(Asked::Refresh, asking),
@@ -455,7 +464,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         (self.asking, self.apart, self.choosing, self.refused, self.invite_after_access) =
             (None, None, None, None, None);
         self.cancel_read();
-        self.waiting.take_if(|(_, asked)| matches!(asked, Asked::Allow(_)));
+        self.waiting.take_if(|(_, asked)| matches!(asked, Asked::Allow(..)));
     }
 
     /// A question about a member goes once anything of it the view switches changes, so what is confirmed is always
@@ -466,6 +475,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let listed = |name: &str| group.members.iter().find(|member| member.name == name);
         let asked = self.asking.as_ref().map(|(prompt, _)| prompt).or(self.apart.as_ref());
         let changed = match asked {
+            Some(Prompt::Approve(request, _)) => !group.pairing_requests.contains(request),
             Some(Prompt::CreateGroup) => !group.can_create_group,
             Some(Prompt::Kind(machine, _)) => self.group.as_ref().is_some_and(|before| {
                 before.member_names != group.member_names
@@ -620,7 +630,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     if listening.is_empty() && !matches!(asked, Asked::SetLan(false)) {
                         self.said = Some(("No listening address yet. Check your network and that port 7300 is available, then refresh.".into(), true));
                     } else if let Some(name) = invite {
-                        self.ask(Asked::Allow(name), asking);
+                        self.grant(name, None);
                     } else {
                         self.settling = !self.reached_since_asked;
                         self.said = match asked {
@@ -678,13 +688,14 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Asked::Hub(HubAction::Create) => "create a group",
             Asked::Hub(HubAction::Move { .. }) => "transfer the hub",
             Asked::Hub(_) => "approve permissions",
-            Asked::Allow(_) => "create a link",
+            Asked::Allow(..) => "create a link",
+            Asked::Approve(..) => "approve the request",
             Asked::Switch { on: true, .. } => "switch it on",
             Asked::Switch { on: false, .. } => "switch it off",
             Asked::Revoke(_) => "revoke the code",
             _ => "remove it from the group",
         };
-        let changed = !matches!(asked, Asked::Allow(_));
+        let changed = !matches!(asked, Asked::Allow(..));
         self.said = match (asked, answer) {
             (_, Err(reason)) => Some(failed(doing, &reason)),
             (Asked::Hub(_), Ok(MachinesResponse::Hub(summary))) => {
@@ -694,7 +705,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 }
                 Some((fit.one_line(&summary), false))
             }
-            (Asked::Allow(_), Ok(MachinesResponse::Code { id, code, .. })) => {
+            (Asked::Allow(..), Ok(MachinesResponse::Code { id, code, .. })) => {
                 self.code = Some(Code { id, code });
                 self.flow = Flow::default();
                 self.opened = Some(Destination::Here);
@@ -718,7 +729,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// The time moves on, `now` in seconds since the Unix epoch: codes run out.
     pub fn at(&mut self, now: u64) {
         // A code can arrive before its listing. Keep the cursor on it until the listing catches up.
-        if self.unused().any(|code| code.expires <= now) {
+        if self.unused().any(|code| code.expires <= now) || self.requests().any(|r| r.expires <= now) {
             self.keeping_cursor(|page| page.now = now);
         } else {
             self.now = now;
@@ -735,7 +746,19 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     /// Whether a code made here is still good, which the page counts down.
     pub fn counts_down(&self) -> bool {
-        self.unused().next().is_some()
+        self.unused().next().is_some() || self.requests().next().is_some()
+    }
+
+    fn requests(&self) -> impl Iterator<Item = &PairingRequest> {
+        self.group
+            .iter()
+            .flat_map(|group| &group.pairing_requests)
+            .filter(|r| !self.lost && r.expires > self.now && r.approved.is_none())
+    }
+
+    fn grant(&mut self, name: String, request: Option<u32>) {
+        self.choosing = Some(Choosing::Grant { name, request, kind: MachineKind::Worker });
+        self.refused = None;
     }
 
     fn unused(&self) -> impl Iterator<Item = &UnusedCode> {
@@ -869,6 +892,14 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 let on = reachable.by.unwrap_or(ReachableBy::Tailscale);
                 (self.choosing, self.refused) = (Some(Choosing::Reach(on)), None);
             }
+            Some(Row::Request(id)) => {
+                let request = self.requests().find(|r| r.id == id)?.clone();
+                if let Some(kind) = request.requested {
+                    self.confirm(Prompt::Approve(request, kind));
+                } else {
+                    self.grant(request.name, Some(id));
+                }
+            }
             Some(Row::Code(id)) => {
                 let name = self.unused().find(|code| code.id == id).map(|code| code.name.clone());
                 if let Some(name) = name {
@@ -899,7 +930,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 false => self.confirm(Prompt::Lan(None)),
             },
             Some(Row::CopyLink) => return Some(Leave::CopyLink),
-            Some(Row::MakeLink) => self.make_link(self.other_name(2), asking),
+            Some(Row::MakeLink) => self.make_link(self.other_name(2)),
             _ => {}
         }
         None
@@ -985,6 +1016,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     fn chosen_now(&self, choosing: &Choosing) -> Option<Choosing> {
         match choosing {
             Choosing::Reach(_) => self.reachable.as_ref()?.by.map(Choosing::Reach),
+            Choosing::Grant { .. } => None,
             Choosing::Kind(None, _) => {
                 let here = self.reachable.as_ref()?;
                 (!here.needs_kind).then_some(Choosing::Kind(None, here.kind))
@@ -1002,6 +1034,19 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         match on {
             Choosing::Reach(by) => self.ask(Asked::SetReachability(by), asking),
+            Choosing::Grant { name, request, kind } => {
+                self.choosing = None;
+                if let Some(id) = request {
+                    let current = self.requests().find(|r| r.id == id && r.name == name).cloned();
+                    if let Some(request) = current {
+                        self.confirm(Prompt::Approve(request, kind));
+                    } else {
+                        self.said = Some(("This pairing request has expired.".into(), true));
+                    }
+                } else {
+                    self.ask(Asked::Allow(name, kind), asking);
+                }
+            }
             Choosing::Kind(..) if !self.can_set_kind() => self.explain_kind(),
             Choosing::Kind(machine, kind) if self.group.as_ref().is_some_and(|group| !joining(group)) => {
                 self.confirm(Prompt::Kind(machine, kind));
@@ -1075,6 +1120,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Prompt::Kind(machine, kind) if self.can_set_kind() => Asked::SetKind { machine, kind },
             Prompt::Kind(..) => return,
             Prompt::Revoke(id, _) => Asked::Revoke(id),
+            Prompt::Approve(request, kind) => Asked::Approve(request.id, kind),
             Prompt::Link | Prompt::Address | Prompt::Code(_) | Prompt::InviteName | Prompt::PeerName => return,
         };
         self.ask(confirmed, asking);
@@ -1084,14 +1130,27 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let (question, says, go) = match prompt {
             Prompt::Lan(next) => (
                 "Enable local network access?".to_owned(),
-                "Lithium will keep listening on local networks after restart. Only share a pairing link with your own machines. Each can use the others' files, terminals and signed-in agents.".into(),
-                if next.is_some() { "Enable and create link" } else { "Enable local network" },
+                "Lithium will keep listening on local networks after restart. Only share a pairing link with a machine you trust with the access you choose.".into(),
+                if next.is_some() { "Enable and choose access" } else { "Enable local network" },
             ),
             Prompt::Tailnet => (
-                "Allow your Tailscale devices?".to_owned(),
-                "Lithium will keep listening on Tailscale. Devices signed in as you can pair without a code and access files and terminals.".into(),
-                "Allow",
+                "Accept pairing requests on Tailscale?".to_owned(),
+                "Devices signed in as you can request pairing. You approve each device and its access here.".into(),
+                "Enable requests",
             ),
+            Prompt::Approve(request, kind) => {
+                let name = fit.one_line(&request.name);
+                let action = match request.joining_as {
+                    Some(role) => format!("Join the group offered by {name} as {role:?}?"),
+                    None => format!("Add {name} as {kind:?}?"),
+                };
+                let access = if *kind == MachineKind::Worker {
+                    "A Worker can receive delegated work and cannot open other machines' conversations, files or terminals."
+                } else {
+                    "Full machines can access group conversations, files, terminals and signed-in agents."
+                };
+                (action, format!("Check that request {} is the one you made. {access}", request.id), "Approve")
+            }
             Prompt::Review => return self.review_confirmation(fit),
             Prompt::CreateGroup => (
                 "Create a group with this machine as its hub?".to_owned(),
@@ -1193,7 +1252,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             Prompt::InviteName => {
                 let name = if typed.is_empty() { self.other_name(2) } else { typed.to_owned() };
-                return self.make_link(name, asking);
+                return self.make_link(name);
             }
             Prompt::Link => read_pairing_link(typed),
             Prompt::Address => match typed.parse() {
@@ -1283,6 +1342,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     .chain(members)
                     .chain([Destination::Add])
                     .map(Row::Open)
+                    .chain(self.requests().map(|r| Row::Request(r.id)))
                     .chain([Row::MakeLink])
                     .chain(self.offer_tailnet().then_some(Row::Tailnet))
                     .chain((group.can_create_group && !self.lost).then_some(Row::CreateGroup))
@@ -1343,7 +1403,8 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     Some(Startup::Failed(_)) => Some("retry"),
                     _ => None,
                 },
-                Some(Row::Tailnet) => Some("allow"),
+                Some(Row::Tailnet) => Some("enable"),
+                Some(Row::Request(_)) => Some("review"),
                 Some(Row::Lan) => {
                     self.reachable.as_ref().and_then(|here| here.lan).map(|on| if on { "turn off" } else { "enable" })
                 }
@@ -1456,9 +1517,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
         lines.drawn.push(Line::Gap);
         let action = pairing_title(group);
         lines.action(Row::Open(Destination::Add), action);
+        for request in self.requests() {
+            let name = fit.one_line(&request.name);
+            let left = lasting(request.expires - self.now);
+            lines.action(Row::Request(request.id), &format!("Review Tailscale request from {name}"));
+            lines.said(&format!("Request {} · expires in {left}", request.id), 4);
+        }
         lines.action(Row::MakeLink, "Create pairing link");
         if self.offer_tailnet() {
-            lines.action(Row::Tailnet, "Allow my Tailscale devices");
+            lines.action(Row::Tailnet, "Enable Tailscale pairing requests");
         }
         if group.can_create_group && !self.lost {
             lines.action(Row::CreateGroup, "Make this machine a hub");
@@ -1505,7 +1572,10 @@ impl<T: Copy + Eq> MachinesPage<T> {
         for listed in self.unused() {
             let name = fit.one_line(&listed.name);
             let left = lasting(listed.expires - self.now);
-            lines.action(Row::Code(listed.id), &format!("Revoke link for {name} · expires in {left}"));
+            lines.action(
+                Row::Code(listed.id),
+                &format!("Revoke link for {name} · {:?} · expires in {left}", listed.kind),
+            );
         }
         if self.unused().next().is_some() {
             lines.drawn.push(Line::Gap);
@@ -1574,6 +1644,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 };
                 vec![Cell::new("Can be reached by", Tone::Foreground), Cell::new(listens, Tone::Muted)]
             }
+            Choosing::Grant { name, .. } => {
+                vec![Cell::new(format!("Access for {}", lines.fit.one_line(name)), Tone::Foreground)]
+            }
             Choosing::Kind(None, _) => vec![Cell::new("Kind of this machine", Tone::Foreground)],
             Choosing::Kind(Some(name), _) => vec![
                 Cell::new(format!("Kind of {}", lines.fit.one_line(name)), Tone::Foreground),
@@ -1585,10 +1658,13 @@ impl<T: Copy + Eq> MachinesPage<T> {
             ],
         };
         lines.drawn.push(Line::Heading { cells: heading, right: None });
+        if matches!(on, Choosing::Grant { .. }) {
+            lines.said("Worker accepts delegated work. Controller and Both grant full access to the group's conversations, files and terminals.", 0);
+        }
         if matches!(on, Choosing::Kind(None, _))
             && self.reachable.as_ref().is_some_and(|here| here.needs_kind && here.by.is_none())
         {
-            lines.said("Setup enables listening on Tailscale if installed. Your other devices signed in as you can then pair without a code.", 0);
+            lines.said("Setup enables listening on Tailscale if installed. You approve each request from your other devices here.", 0);
         }
         lines.drawn.push(Line::Gap);
         let now = self.chosen_now(on);
@@ -1596,6 +1672,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             let (title, means) = match &choice {
                 Choosing::Reach(by) => (reachable_by(*by), lets_in(*by)),
                 Choosing::Kind(_, kind) | Choosing::Permission(_, kind) => (kind_title(*kind), kind_means(*kind)),
+                Choosing::Grant { kind, .. } => (kind_title(*kind), grant_means(*kind)),
             };
             lines.drawn.push(Line::Value {
                 chosen: *on == choice,
@@ -1835,6 +1912,14 @@ fn kind_shortly(kind: MachineKind) -> &'static str {
     }
 }
 
+fn grant_means(kind: MachineKind) -> &'static str {
+    match kind {
+        MachineKind::Worker => "Receive delegated work only.",
+        MachineKind::Controller => "Full access. Send work without hosting projects or agents.",
+        MachineKind::Both => "Full access. Send and receive work.",
+    }
+}
+
 fn kind_means(kind: MachineKind) -> &'static str {
     match kind {
         MachineKind::Controller => "Full group access. Send work to other machines. No projects or agents run here.",
@@ -1848,13 +1933,13 @@ fn kind_means(kind: MachineKind) -> &'static str {
 fn reachable_by(by: ReachableBy) -> &'static str {
     match by {
         ReachableBy::Code => "Machines paired by code",
-        ReachableBy::Tailscale => "Your Tailscale devices, and machines paired by code",
+        ReachableBy::Tailscale => "Approved Tailscale devices and machines paired by code",
     }
 }
 
 fn reachable_by_shortly(by: ReachableBy) -> &'static str {
     match by {
-        ReachableBy::Tailscale => "Your Tailscale devices, and by code",
+        ReachableBy::Tailscale => "Tailscale with approval, or by code",
         by => reachable_by(by),
     }
 }
@@ -1862,7 +1947,7 @@ fn reachable_by_shortly(by: ReachableBy) -> &'static str {
 fn lets_in(by: ReachableBy) -> &'static str {
     match by {
         ReachableBy::Code => "A machine that pairs with a code made here, and the other members of its group.",
-        ReachableBy::Tailscale => "As by code, and also your devices on Tailscale, which pair with no code.",
+        ReachableBy::Tailscale => "Use a code or approve individual requests from devices on your Tailscale account.",
     }
 }
 

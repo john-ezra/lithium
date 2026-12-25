@@ -2,6 +2,7 @@
 //! of work links.
 
 use super::catalogue;
+use super::hub::{Change, Operation};
 use super::library::{Packet, Selection};
 use super::link::{Fault, LINKED_WITHIN, StandingLink, dial};
 use super::noise::{self, PrivateKey, PublicKey, read_frame};
@@ -10,7 +11,7 @@ use super::roster::{Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, lock};
 use crate::linear;
 use lithium_protocol::configuration::{Configuration, Configure, PersonalSkills};
-use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -67,11 +68,35 @@ pub(super) enum Request {
     /// The target takes it, answering with its own.
     Roster(Box<Shared>),
     Linear(linear::Shared),
-    /// The target's own, where the caller is a member. Answered with the target's roster once set or refused, which
-    /// says its kind as it then stands.
-    SetKind {
-        kind: MachineKind,
-    },
+}
+
+impl Request {
+    fn permitted(&self, roster: &Roster, own: PublicKey, caller: PublicKey) -> bool {
+        if !roster.enabled(caller) {
+            // A removed machine may still need its own removal notice.
+            return matches!(self, Self::Roster(_)) && roster.of(&caller).is_some_and(|m| m.entry.removed);
+        }
+        if roster.full(caller) {
+            return true;
+        }
+        if !roster.worker(caller) {
+            return false;
+        }
+        let hub = roster.hub() == Some(own);
+        match self {
+            Self::Roster(_) | Self::Observe { .. } | Self::Catalogue { .. } => hub,
+            Self::Hub { operation } => {
+                hub && matches!(
+                    &**operation,
+                    Operation::Change { change: Change::Remove { key }, .. } if *key == caller
+                )
+            }
+            Self::Library { packet } => roster.full(own) && roster.receives_library(caller) && packet.report_only(),
+            // The source checks the caller, checkout, file and revision again before handing over any bytes.
+            Self::PrivateFile { .. } => roster.full(own),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -180,7 +205,7 @@ impl Machines {
     /// Each exchange runs on its own, so that a member away holds up none. Every exchange under way ends with the
     /// future.
     pub(crate) fn keep_exchanging(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
-        self.exchange_with_hub(true);
+        self.notify_members();
         let asked = lock(&self.exchanges.asked).take();
         let machines = self.clone();
         async move {
@@ -260,6 +285,18 @@ impl Machines {
         self.exchange_with_hub(true);
     }
 
+    pub(super) fn apply_data_permissions(&self, roster: &Roster, own: PublicKey) {
+        let full = roster.hub().is_none() || roster.full(own);
+        if self.linear.set_allowed(full) {
+            self.list.send(crate::thread::ListChange::LinearChanged);
+        }
+        if roster.worker(own) {
+            for key in roster.member_keys() {
+                self.catalogue.forget(&self.directory, key);
+            }
+        }
+    }
+
     // Membership must still hold when taking or copying the key, even for an exchange
     // started before a removal. No network operation holds the roster lock.
     fn linear_for(
@@ -268,7 +305,9 @@ impl Machines {
         incoming: Option<linear::Shared>,
     ) -> Result<Option<linear::Shared>, String> {
         let _writing = lock(&self.writing);
-        if !self.hub_contact(&self.roster()?, *member) {
+        let roster = self.roster()?;
+        let own = super::files::read_key(&self.directory).map_err(super::said)?.ok_or(NOT_A_MEMBER)?.public();
+        if !roster.full(*member) || !roster.full(own) || !self.hub_contact(&roster, *member) {
             return Ok(None);
         }
         if let Some(shared) = incoming
@@ -279,18 +318,47 @@ impl Machines {
         self.linear.shared().map(Some)
     }
 
-    /// So that it learns of its removal.
-    pub(super) fn tell_removed(&self, key: PublicKey, addresses: Vec<SocketAddr>) {
+    pub(super) fn queue_member(&self, key: PublicKey, addresses: Vec<SocketAddr>) {
         if !addresses.is_empty() {
             let _ = self.exchanges.asks.send(Due { key, addresses, direct: None });
         }
     }
 
-    pub(super) fn notify_successor(&self) {
+    pub(super) fn notify_members(&self) {
         if let Ok(roster) = self.roster() {
             for (entry, _) in roster.members().filter(|(_, l)| !l.off) {
-                self.tell_removed(entry.key, entry.dialed_at());
+                self.queue_member(entry.key, entry.dialed_at());
             }
+        }
+    }
+
+    /// While the designated hub is unreachable, ask other members for the latest signed decision.
+    /// A failed connection alone can never confer authority.
+    async fn refresh_permissions(&self, previous: PublicKey, attempt: usize) {
+        let Ok(roster) = self.roster() else { return };
+        if roster.hub() != Some(previous) || !roster.enabled(previous) {
+            return;
+        }
+        let peers: Vec<_> = roster
+            .members()
+            .filter(|(entry, local)| entry.key != previous && !local.off && !entry.dialed_at().is_empty())
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        // After the first pass, spread discovery across normal retries.
+        let round = if attempt < peers.len() {
+            attempt
+        } else {
+            let extra = attempt - peers.len();
+            if !extra.is_multiple_of(15) {
+                return;
+            }
+            extra / 15
+        };
+        let (peer, _) = peers[round % peers.len()];
+        if let Ok(connection) = self.connect(&peer.key, peer.dialed_at()).await {
+            connection.close().await;
         }
     }
 
@@ -309,8 +377,11 @@ impl Machines {
             };
             let following = async {
                 let Ok(mut connection) = self.connect(&hub, addresses.clone()).await else {
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), self.find_successor(hub, failures))
-                        .await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        self.refresh_permissions(hub, failures),
+                    )
+                    .await;
                     failures = failures.saturating_add(1);
                     return;
                 };
@@ -409,13 +480,20 @@ impl Machines {
         let presence = standing.snapshot().unwrap_or_default();
         *sent = Some(presence.clone());
         let catalogue = *published.borrow();
-        let (confirm, current) = self.catalogue.confirmed(link, ready.then_some(own));
+        let (confirm, mut current) = self.catalogue.confirmed(link, ready.then_some(own));
+        if !self.roster()?.full(caller) {
+            current.retain(|owner, _| *owner == caller);
+        }
         Ok(Answer::Changed { revision: self.exchanges.present(), catalogue, presence, current, confirm })
     }
 
     pub(super) async fn exchange(self: Arc<Self>, key: PublicKey, addresses: Vec<SocketAddr>) {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
+                if !self.with_hub(key) && !self.roster().is_ok_and(|r| r.of(&key).is_some_and(|m| m.entry.removed)) {
+                    connection.close().await;
+                    return;
+                }
                 let given = self.give_roster(&key, &mut connection).await;
                 if let Ok(library) = given
                     && self.with_hub(key)
@@ -479,7 +557,20 @@ impl Machines {
 
     async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, ExchangeFailure> {
         let own = self.key().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
-        Connection::open(&own, key, addresses).await
+        let mut connection = Connection::open(&own, key, addresses).await.inspect_err(|error| {
+            if matches!(error, ExchangeFailure::NotTaken) {
+                self.unconfirmed_protocol(*key)
+            }
+        })?;
+        let exchange = self.send_permissions(*key, &mut connection.stream, &mut connection.transport);
+        let reviewed = tokio::time::timeout(LINKED_WITHIN, exchange)
+            .await
+            .map_err(|_| ExchangeFailure::Unanswered)?
+            .map_err(ExchangeFailure::Failed)?;
+        if !reviewed && !self.roster().is_ok_and(|r| r.of(key).is_some_and(|m| m.entry.removed)) {
+            return Err(ExchangeFailure::NotTaken);
+        }
+        Ok(connection)
     }
 
     async fn give_roster(&self, key: &PublicKey, connection: &mut Connection) -> Result<bool, ExchangeFailure> {
@@ -600,12 +691,16 @@ impl Machines {
         let held = |roster: &Roster, caller: &PublicKey| {
             roster.of(caller).is_some_and(|kept| kept.here.is_some() || kept.entry.removed)
         };
-        let accepted = self.accept(GROUP, stream, held).await?;
-        Ok(accepted.map(|(stream, transport, caller)| GroupConnection { stream, transport, caller }))
+        let Some((mut stream, mut transport, caller)) = self.accept(GROUP, stream, held).await? else {
+            return Ok(None);
+        };
+        self.receive_permissions(caller, &mut stream, &mut transport).await?;
+        Ok(Some(GroupConnection { stream, transport, caller }))
     }
 
     pub(super) async fn serve_group(self: &Arc<Self>, grouped: GroupConnection) {
         let GroupConnection { mut stream, mut transport, caller } = grouped;
+        let Ok(own) = self.key() else { return };
         let subscription = StandingLink::new(self.clone(), caller);
         let mut reported = None;
         let mut within = ANSWERED_WITHIN;
@@ -615,25 +710,11 @@ impl Machines {
                 Ok(Ok(None)) => None,
                 Ok(Err(_)) | Err(_) => return,
             };
-            if matches!(
-                request,
-                Some(
-                    Request::Release { .. }
-                        | Request::Startup { .. }
-                        | Request::SetKind { .. }
-                        | Request::Environment { .. }
-                        | Request::EnvironmentStatus { .. }
-                        | Request::PrivateFile { .. }
-                        | Request::Configure { .. }
-                        | Request::PersonalSkills
-                )
-            ) {
-                let allowed = self.roster().is_ok_and(|roster| {
-                    roster.of(&caller).and_then(|kept| kept.here.as_ref()).is_some_and(|local| !local.off)
-                });
-                if !allowed {
-                    return;
-                }
+            if !self.roster().is_ok_and(|roster| match &request {
+                Some(request) => request.permitted(&roster, own.public(), caller),
+                None => roster.enabled(caller) && roster.full(caller),
+            }) {
+                return;
             }
             let answered = match request {
                 Some(Request::Hub { operation }) => Ok(Answer::Hub { result: self.hub_operation(caller, *operation) }),
@@ -672,12 +753,6 @@ impl Machines {
                 }
                 Some(Request::Release { action }) => Ok(Answer::Release { result: self.handle_release(action).await }),
                 Some(Request::Startup { enabled }) => Ok(self.own_startup(enabled).await),
-                Some(Request::SetKind { kind }) => {
-                    if let Err(error) = self.set_own_kind(kind).await {
-                        eprintln!("lithiumd: cannot take the kind another member requested: {error}");
-                    }
-                    self.roster().map(|roster| Answer::Roster(Box::new(roster.told_to(&caller))))
-                }
                 Some(Request::Roster(members)) => self.answer_roster(caller, *members).map(|roster| {
                     self.identify_link(caller, &stream);
                     Answer::Roster(Box::new(roster))
@@ -702,7 +777,9 @@ impl Machines {
     fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
         let roster = self.take(caller, members)?;
         let mut answer = roster.told_to(&caller);
-        if roster.of(&caller).and_then(|m| m.here.as_ref()).is_some_and(|l| !l.off) {
+        if roster.worker(caller) {
+            answer.library = roster.receives_library(caller);
+        } else if roster.enabled(caller) && roster.full(caller) {
             answer.library = self.configuration.participating()
                 || self.configuration.peer_status().participating(caller)
                 || roster.members().any(|(entry, _)| entry.key != caller);
@@ -724,6 +801,18 @@ pub(super) async fn ask_direct(
     request: &Request,
 ) -> Result<Answer, ExchangeFailure> {
     let mut connection = Connection::open(own, key, addresses).await?;
+    let handshake = async {
+        use super::permissions::Permissions;
+        send(&mut connection.stream, &mut connection.transport, &Permissions::default()).await?;
+        receive::<Permissions>(&mut connection.stream, &mut connection.transport)
+            .await?
+            .ok_or(io::ErrorKind::InvalidData)?;
+        send(&mut connection.stream, &mut connection.transport, &0u64).await
+    };
+    tokio::time::timeout(LINKED_WITHIN, handshake)
+        .await
+        .map_err(|_| ExchangeFailure::Unanswered)?
+        .map_err(ExchangeFailure::Failed)?;
     let answer = connection.ask(request).await;
     connection.close().await;
     answer
