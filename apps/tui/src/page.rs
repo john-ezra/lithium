@@ -286,15 +286,8 @@ impl From<String> for Note {
 }
 
 /// The commands whose keys every page names.
-const NAMED: [Command; 7] = [
-    Command::Project,
-    Command::Model,
-    Command::Mode,
-    Command::Settings,
-    Command::Updates,
-    Command::Queue,
-    Command::Palette,
-];
+const NAMED: [Command; 6] =
+    [Command::Project, Command::Model, Command::Mode, Command::Settings, Command::Updates, Command::Queue];
 
 /// Those a new thread's page names besides, for where and how the thread starts.
 const NAMED_NEW: [Command; 4] = [Command::NewWithoutProject, Command::Host, Command::Worktree, Command::Branch];
@@ -921,9 +914,6 @@ impl Page {
                 Some(Click::Key(crate::keys::event(leader))),
                 4,
             ));
-        }
-        if let Some(search) = facts.key(Command::Palette) {
-            left.extend(label(&format!("{search} search"), theme.muted, STRIP_LEAD, key(Command::Palette), 5));
         }
         let pressed = match primary {
             Primary::Halt(command) => key(command),

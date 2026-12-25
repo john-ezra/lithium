@@ -1039,10 +1039,8 @@ impl View for MessageBox {
             hints.extend([Hint::own("esc", "cancel"), Hint::own(keys::DISCARD, "remove")]);
         }
         hints.push(Hint::own("shift+enter", "new line"));
-        // As the terminal's message box names them: the key that reaches every command, and search.
-        let bindings = keys::bindings(cx);
-        hints.extend(bindings.hint(Command::Leader, "shortcuts", |command| command == Command::Leader));
-        hints.extend(bindings.hint(Command::Palette, "search", |command| command == Command::Palette));
+        // As the terminal's message box names it: the key that reaches every command.
+        hints.extend(keys::bindings(cx).hint(Command::Leader, "shortcuts", |command| command == Command::Leader));
         hints
     }
 
