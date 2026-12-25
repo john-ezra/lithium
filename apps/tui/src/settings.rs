@@ -641,10 +641,7 @@ impl Settings {
                 lines = settings::general(page, &fit);
             }
             Section::Configuration => {
-                let can_run = held.providers.iter().any(|host| {
-                    host.machine == self.configuration.machine() && !host.controller && host.accounts.is_some()
-                });
-                lines = self.configuration.lines(&fit, can_run);
+                lines = self.configuration.lines(&fit, &held.providers);
                 if let Some(input) = &self.configuration.input {
                     lines.extend(wrapped(app, &format!("{}▏", input.path), inside).into_iter().map(Line::Said));
                 }
@@ -952,7 +949,6 @@ impl Feature for Settings {
         }
         if self.page == Some(Section::Configuration) {
             self.configuration.follow_group(&mut Configuring { app, cx });
-            cx.daemons().connect(self.configuration.machine());
         }
         if let Some((pending, machine)) = self.pending_project.take() {
             let listed = cx.daemons().thread_list().read().listed.contains(&machine);

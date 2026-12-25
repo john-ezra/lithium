@@ -115,7 +115,7 @@ pub fn package_info(name: &str) -> String {
 }
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 122;
+pub const PROTOCOL_VERSION: u32 = 123;
 
 pub const PROVIDER_PROFILES: &str = "provider_profiles";
 

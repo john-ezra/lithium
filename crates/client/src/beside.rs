@@ -3,6 +3,7 @@
 //! rules: when closing it deletes it, when it can be added to the thread's message, and how deleting it is asked. Both
 //! apps' panes say these from here.
 
+use crate::agents::{listed_title, thread_title};
 use crate::data::{ItemKind, Thread, ThreadId, ThreadState};
 use crate::keys::{Command, Hint, entry_of};
 use crate::machine::{Machine, ThreadAt};
@@ -31,9 +32,16 @@ pub const NOT_DELETED: &str = "Not deleted, as the daemon could not be reached."
 
 impl ThreadList {
     /// The thread's title, and the title of the thread it was delegated from where it has one: "Review · for Plan".
-    pub fn titled(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
-        let parent = parent.and_then(|parent| self.threads.get(&ThreadAt::new(on, parent)));
-        page_bar::titled(title, parent.map(|parent| parent.title.as_str()))
+    pub fn titled(&self, on: Machine, thread: &Thread) -> String {
+        self.for_parent(on, thread_title(thread), thread.delegated_from.as_ref().map(|from| from.thread))
+    }
+
+    fn for_parent(&self, on: Machine, title: String, parent: Option<ThreadId>) -> String {
+        let parent = parent.and_then(|parent| self.threads.get(&ThreadAt::new(on, parent))).map(listed_title);
+        match parent.filter(|parent| !parent.is_empty()) {
+            Some(parent) => format!("{title} · for {parent}"),
+            None => title,
+        }
     }
 }
 
@@ -42,11 +50,11 @@ impl ThreadList {
 /// on `on`, the machine of the page.
 pub fn titled(list: &ThreadList, on: Machine, at: ThreadAt, thread: Option<&Thread>) -> (String, String) {
     match (thread, list.threads.get(&at)) {
-        (Some(thread), _) => {
-            let parent = thread.delegated_from.as_ref().map(|from| from.thread);
-            (list.titled(on, &thread.title(), parent), thread.agent.clone())
+        (Some(thread), _) => (list.titled(on, thread), thread.agent.clone()),
+        (None, Some(summary)) => {
+            let title = list.for_parent(on, listed_title(summary).to_owned(), summary.parent);
+            (title, summary.agent.clone())
         }
-        (None, Some(summary)) => (list.titled(on, &summary.title, summary.parent), summary.agent.clone()),
         (None, None) => (String::new(), String::new()),
     }
 }

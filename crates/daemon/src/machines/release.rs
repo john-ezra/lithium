@@ -1,7 +1,6 @@
 use super::Machines;
-use super::exchange::{Answer, ExchangeFailure, Request};
 use lithium_protocol::edit_interface;
-use lithium_protocol::machines::{Channel, MachinesAnswer, PackageVersion, ReleaseAction, ReleaseStatus, UpdateOffer};
+use lithium_protocol::machines::{Channel, PackageVersion, ReleaseAction, ReleaseStatus, UpdateOffer};
 use lithium_protocol::{ItemId, RESTART_PENDING, ThreadId};
 use lithium_update::{Components, Installer, channel, next_release};
 use serde::{Deserialize, Serialize};
@@ -58,24 +57,6 @@ struct Settings {
 }
 
 impl Machines {
-    pub(super) async fn release(
-        self: &Arc<Self>,
-        machine: Option<String>,
-        action: ReleaseAction,
-    ) -> Result<MachinesAnswer, String> {
-        let Some(name) = machine else {
-            return self.handle_release(action).await.map(|status| MachinesAnswer::Release { status });
-        };
-        let (key, addresses) = self.settings_target(&name)?;
-        match self.ask(&key, addresses, &Request::Release { action }).await {
-            Ok(Answer::Release { result }) => result.map(|status| MachinesAnswer::Release { status }),
-            Ok(_) => Err("Update Lithium on that machine first".into()),
-            Err(ExchangeFailure::NotTaken) => Err("Connection refused".into()),
-            // A restart drops the exchange. Let the client verify the running version.
-            Err(_) => Ok(MachinesAnswer::Unreachable { reason: "No reply. Refresh to check this machine.".into() }),
-        }
-    }
-
     pub(super) async fn handle_release(self: &Arc<Self>, action: ReleaseAction) -> Result<ReleaseStatus, String> {
         let machines = self.clone();
         let (status, restarting) = tokio::task::spawn_blocking(move || machines.own_release(action))

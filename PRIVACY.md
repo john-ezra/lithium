@@ -36,7 +36,9 @@ A full `lithium uninstall` keeps local data by default. Its optional cleanup del
 
 ## What paired machines share
 
-Pair only your own machines. Members can run agents with the accounts signed in on each other. They connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
+Pair only your own machines. Members can run agents with the accounts signed in on each other. The hub knows which machines ask to connect. Conversations, terminals and private project files travel directly between the machines using them over encrypted connections. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
+
+Your hub handles remote updates, startup at login, machine kind and library settings. It can read the requests and replies it forwards over encrypted links. These can include installed versions, skill names, file paths and configuration choices. When the hub forwards a library conflict review between other machines, the owner leaves out the file excerpts. Each machine downloads its own updates.
 
 In **Settings > Accounts**, each reachable machine checks the status of its enabled Claude and Codex logins. **Show addresses** there and **Show accounts** in **Settings > Providers** ask for identities on the selected machine. Only the requesting interface receives the results. Lithium does not save them. Labels you give separate accounts are visible to linked interfaces and agents choosing where to run work.
 

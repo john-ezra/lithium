@@ -48,6 +48,7 @@ use crate::theme::{self, Look, Switched};
 use crate::viewer;
 use crate::waker::Wake;
 use chats::Chat;
+use lithium_client::agents::thread_title;
 use lithium_client::daemons::{
     self, DaemonOffer, Daemons, DroppedConnection, NotChanged, NotReopened, Notice, Shown, ThreadCopy, Ticket,
 };
@@ -2147,7 +2148,7 @@ impl Screen {
     fn agents_of(&self) -> Option<(String, Lineage)> {
         let thread = self.page_conversation()?.borrow().thread();
         let lineage = Lineage::for_thread(&thread, self.on, &self.list.read(), &self.children(), (self.now)());
-        Some((thread.title().into_owned(), lineage))
+        Some((thread_title(&thread), lineage))
     }
 
     fn children(&self) -> ChildLocator {

@@ -208,6 +208,8 @@ Open **Settings > Updates** (`Leader s u`) to check package versions and switch 
 lithium update [--yes]
 ```
 
+For remote updates, keep the hub online. Each machine checks its own channel and downloads its own packages. **Update all** waits for other remote installations to finish before restarting the hub and updates the machine running your interface last. If a restart interrupts the reply, Lithium checks the running version and installed packages before reporting success.
+
 Lithium checks only the packages installed on each machine and verifies protocol compatibility before installing. An interface update leaves the daemon, running turns, and thread terminals alone. Open copies of the updated interface replace themselves through a private handoff file, `userdata/left-<pid>.json`, so unsent drafts carry over. If reopening fails, recover drafts with `lithium --resume <file>` or `lithium-gui --resume <file>`. A daemon update asks before restarting because restarting ends running turns and thread terminal processes.
 
 Lithium removes unused version sets, or unused mise versions of Lithium's tools, when `lithiumd` starts or an interface opens, once no running process still uses them.
@@ -355,6 +357,8 @@ lithium preferences reset <key>
 ### Agent configuration
 
 Management starts off. Turn it on in **Settings > Skills & Instructions** to link one shared library of global instructions and personal skills across harnesses and machines.
+
+Select a machine to inspect its setup or configure its library. When the hub forwards a conflict review between two other machines, the review lists the files that differ. Open the library on the machine you selected to compare the text of unpublished edits.
 
 A library folder defaults to `~/.lithium`, or you can point to an existing folder. It holds one global Markdown file (`GLOBAL-AGENTS.md`, `AGENTS.md`, `CLAUDE.md`, or `GEMINI.md`), optional files in `docs/`, and one folder per skill under `skills/<name>/` containing `SKILL.md` and its supporting files. Lithium limits each shared document or skill package to 16 MiB and 4,096 entries.
 
@@ -600,7 +604,9 @@ lithium pair (--switch-off | --switch-on) <name>
 lithium pair --forget <name>
 ```
 
-One machine in each group is the hub, publishing membership, shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay only on the owning machine. Members connect peer to peer for thread work and keep working with reachable peers if the hub goes offline; no machine takes over automatically. Pairing links work once for five minutes. Paste links in the app rather than passing them on the command line so codes stay out of shell history.
+One machine in each group is the hub, publishing membership, shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay only on the owning machine. The hub arranges a direct connection when one machine first needs another. Threads, terminals, delegated tasks and private file transfers share that connection. If the hub goes offline, existing connections remain available, including for follow-ups after a task ends. New connections and reconnections need the hub. When upgrading from a version that opens a separate connection for each task, update all machines in the group. Earlier versions cannot use shared work connections. No machine takes over automatically. Pairing links work once for five minutes. Paste links in the app rather than passing them on the command line so codes stay out of shell history.
+
+Remote updates, startup at login, machine kind, and **Skills & Instructions** go through the hub. You can manage a machine that connects out to the hub even if it has no listening address. Each machine along the way checks membership and its own switches. With the hub offline, you can still check for updates and change local settings on each machine.
 
 ### What a machine is for
 

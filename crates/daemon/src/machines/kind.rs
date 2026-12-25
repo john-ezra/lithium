@@ -1,9 +1,9 @@
 //! A machine's kind is its own to keep. A member's is set only by asking that member, and what the group says of it is
 //! what that machine last told. The kinds of two machines alone decide whether the agents of one may work on the other.
 
-use super::exchange::{Answer, ExchangeFailure, Request};
-use super::{Machines, NOT_A_MEMBER, Standing};
+use super::{Machines, Management, Standing};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer};
+use std::sync::Arc;
 
 /// Why the agents of one machine may not work on another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,26 +44,15 @@ impl Standing {
 
 impl Machines {
     /// `machine` is a member by its name, or this machine where `None`.
-    pub(super) async fn set_kind(&self, machine: Option<&str>, kind: MachineKind) -> Result<MachinesAnswer, String> {
+    pub(super) async fn set_kind(
+        self: &Arc<Self>,
+        machine: Option<&str>,
+        kind: MachineKind,
+    ) -> Result<MachinesAnswer, String> {
         let Some(name) = machine else {
             self.set_own_kind(kind).await?;
             return Ok(MachinesAnswer::Kind { machine: None, kind: self.reachability().0.kind });
         };
-        let (key, addresses) = self.settings_target(name)?;
-        match self.ask(&key, addresses, &Request::SetKind { kind }).await {
-            Ok(Answer::Roster(members)) => {
-                self.take(key, *members)?;
-                // Told even where nothing changed, so that whoever asked hears how it stands.
-                self.changed.send_replace(());
-                let kind = self.roster()?.of(&key).ok_or(NOT_A_MEMBER)?.entry.kind();
-                Ok(MachinesAnswer::Kind { machine: Some(name.to_owned()), kind })
-            }
-            Ok(_) | Err(ExchangeFailure::NotTaken) => {
-                Err(format!("{name} runs an earlier Lithium, which has no kinds"))
-            }
-            Err(ExchangeFailure::Unanswered | ExchangeFailure::Failed(_)) => Ok(MachinesAnswer::Unreachable {
-                reason: format!("{name} did not answer, so whether it took the kind is not known: ask it again"),
-            }),
-        }
+        self.manage_member(name.to_owned(), Management::SetKind(kind)).await
     }
 }

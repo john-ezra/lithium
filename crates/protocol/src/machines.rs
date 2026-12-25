@@ -2,7 +2,7 @@
 //! version as it is. A local client chooses it with its first line, a [`ConnectionHello`]. A connection that came over
 //! a link speaks only the thread protocol, so that no link is made from the far end of another.
 //!
-//! The hub admits each member. Members can then connect directly to one another.
+//! The hub admits each member and introduces pairs for direct work on demand.
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
 //! daemons only keys cross. Whether a member is switched off is kept by this daemon alone and copied to no other
 //! machine. A machine's [`MachineKind`] is its own to write, and every member is told it with the group.
@@ -24,11 +24,8 @@
 //!   where its own Tailscale says the connection's source is a device of its own user. The caller then sends
 //!   [`JOIN_AT`] and a port, or [`JOIN`], and the target answers [`GRANTED`] or [`REFUSED`] and closes.
 //! - [`LINK`]: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, so that the target learns which member calls before it answers.
-//!   Each transport message then carries up to [`LINK_PAYLOAD`] bytes of the linked connection, or none to keep it
-//!   alive.
-//! - [`LINK_WITH_REPORTS`]: the same handshake and keepalive. A nonempty message begins with zero for connection
-//!   bytes or one for a JSON snapshot of live links. Two carries the same snapshot and asks the caller to fetch a
-//!   changed roster. Earlier daemons close this handshake and are dialed with [`LINK`].
+//!   The caller proves its introduction in the first encrypted frame. Once accepted, both ends can open
+//!   independent work streams until the link breaks. Empty frames keep the connection alive.
 //! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. A request of a
 //!   `type` the target does not know is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later
 //!   request with nothing changed.
@@ -477,8 +474,8 @@ pub struct Member {
     pub off: bool,
     /// Whether a direct link to this machine stands now, in either direction.
     pub connected: bool,
-    /// Known peers of this member other than this machine, by their names here. With no direct link,
-    /// an empty list means offline and an absent list means unknown. Earlier daemons omit this field.
+    /// The hub’s local name when it sees this member. An empty list means unseen by the hub.
+    /// An absent list means there is no current report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_links: Option<Vec<String>>,
     /// Seconds since the Unix epoch. Kept on this machine alone.
@@ -494,7 +491,7 @@ pub enum Availability {
 }
 
 impl Member {
-    /// A link anywhere in the group establishes availability, regardless of the local switch.
+    /// A local connection remains visible even when the hub cannot see this member.
     pub fn availability(&self) -> Availability {
         match self.other_links.as_deref() {
             _ if self.connected => Availability::Online,
@@ -598,9 +595,7 @@ pub const PROLOGUE: &str = "lithium link";
 
 pub const PAIRING: u8 = 0x21;
 
-pub const LINK: u8 = 0x12;
-
-pub const LINK_WITH_REPORTS: u8 = 0x22;
+pub const LINK: u8 = 0x42;
 
 pub const TAILNET_PAIRING: u8 = 0x23;
 

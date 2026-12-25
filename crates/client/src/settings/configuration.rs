@@ -18,7 +18,7 @@ pub use native::Page as NativePage;
 pub use peers::Edit as PeersEdit;
 pub use preview::Page as PreviewPage;
 
-use super::pages::Fit;
+use super::pages::{Fit, Host};
 use super::{Line, Mark};
 use crate::daemons::MachinesListed;
 use crate::data::{Configuration, Configure};
@@ -372,7 +372,11 @@ impl<T: Copy + Eq> AgentSettings<T> {
         }
     }
 
-    pub fn lines<A: From<Action>>(&self, fit: &dyn Fit, can_run: bool) -> Vec<Line<A>> {
+    pub fn lines<A: From<Action>>(&self, fit: &dyn Fit, hosts: &[Host]) -> Vec<Line<A>> {
+        // Inspecting a library needs no work link. Open one only if the user asks an agent to merge.
+        let can_run = hosts.iter().any(|host| {
+            host.machine == self.machine() && !host.controller && (host.dormant || host.accounts.is_some())
+        });
         let mut lines = Vec::new();
         self.write(fit, &mut lines, can_run);
         lines
