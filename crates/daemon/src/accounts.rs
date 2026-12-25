@@ -298,6 +298,24 @@ impl Held {
         File { version: PRESETS, enabled_providers: self.enabled.clone(), accounts }
     }
 
+    fn named(&self, name: &str, provider: &str, isolated: bool, except: Option<&str>) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("An account name cannot be empty.".into());
+        }
+        let lower = name.to_lowercase();
+        if self.accounts.iter().any(|account| {
+            let other = &account.stored;
+            other.provider == provider
+                && (isolated || other.home.is_some())
+                && except != Some(other.id.as_str())
+                && other.name.to_lowercase() == lower
+        }) {
+            return Err("This provider already has an account with that name.".into());
+        }
+        Ok(name.to_owned())
+    }
+
     fn apply(&self, kind: &str, setup: &LaunchSetup) {
         let active = self.takes_work && self.enabled.contains(kind) && !self.missing.contains_key(kind);
         if setup.enabled() != active {
@@ -482,15 +500,15 @@ impl Accounts {
 
     /// The file keeps `change` before it is carried out, and the list is told of it. The account's id, and the list's
     /// number that holds the change; the error says, for the user, why nothing changed.
-    pub(crate) fn change(
-        &self,
-        agents: &Agents,
-        remembered: &Remembered,
-        change: AccountChange,
-    ) -> Result<(String, u64), String> {
+    pub(crate) fn change(&self, daemon: &crate::Daemon, change: AccountChange) -> Result<(String, u64), String> {
+        let (agents, remembered) = (daemon.agents(), daemon.remembered());
+        let profile = matches!(change, AccountChange::AddProfile { .. });
         let rename = matches!(change, AccountChange::Rename { .. });
         let provider = matches!(change, AccountChange::SetProviderEnabled { .. });
         let id = self.keep(agents, change)?;
+        if profile {
+            daemon.machines.register_profiles();
+        }
         if provider {
             self.forget_provider(agents, &id);
         } else if !rename {
@@ -604,8 +622,9 @@ impl Accounts {
                 if !harness.takes_arguments {
                     return Err(format!("{} has no launch arguments to save.", harness.name));
                 }
-                let name = named(name)?;
-                let (id, home) = if matches!(change, AccountChange::AddProfile { .. }) {
+                let isolated = matches!(change, AccountChange::AddProfile { .. });
+                let name = held.named(name, kind, isolated, None)?;
+                let (id, home) = if isolated {
                     if !matches!(kind, "claude" | "codex") || !held.takes_work || !held.enabled.contains(kind) {
                         return Err("Enable Claude Code or Codex on this machine before adding an account.".into());
                     }
@@ -636,7 +655,9 @@ impl Accounts {
         match change {
             AccountChange::SetProviderEnabled { .. } => unreachable!("provider choices apply to all accounts"),
             AccountChange::Add { .. } | AccountChange::AddProfile { .. } => {}
-            AccountChange::Rename { name, .. } => stored.name = named(&name)?,
+            AccountChange::Rename { name, .. } => {
+                stored.name = held.named(&name, &stored.provider, stored.home.is_some(), Some(&stored.id))?;
+            }
             AccountChange::Remove { .. } if stored.id == stored.provider => {
                 return Err(format!("the first {} preset cannot be removed", provider.name));
             }
@@ -715,14 +736,6 @@ pub(crate) async fn detect(daemon: Arc<crate::Daemon>) {
             _ = standing.changed() => {}
         }
     }
-}
-
-fn named(name: &str) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err("a preset's name cannot be empty".to_owned());
-    }
-    Ok(name.to_owned())
 }
 
 fn create_profile(held: &Held, provider: &str, name: &str) -> Result<PathBuf, String> {
