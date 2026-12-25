@@ -1,5 +1,6 @@
 use super::hub::Change;
 use super::{Machines, MachinesAnswer, NOT_A_MEMBER, PublicKey, Roster};
+use lithium_protocol::ProviderSetting;
 use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile, Values};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,10 +9,14 @@ use std::io;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Preferences {
     defaults: Values,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) providers: ProviderDefaults,
     pub(super) presets: BTreeMap<String, Values>,
     assigned: BTreeMap<PublicKey, String>,
     reported: BTreeMap<PublicKey, Report>,
 }
+
+pub(crate) type ProviderDefaults = BTreeMap<String, BTreeMap<ProviderSetting, Option<String>>>;
 
 /// A machine alone writes its overrides. Old connections can finish after newer ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +139,21 @@ impl Roster {
 }
 
 impl Machines {
+    #[cfg(unix)]
+    pub(crate) fn provider_defaults(&self) -> Result<Option<ProviderDefaults>, String> {
+        Ok(self.roster()?.authority.map(|group| group.preferences.providers))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn set_provider_default(
+        &self,
+        provider: String,
+        key: ProviderSetting,
+        value: Option<String>,
+    ) -> Result<(), String> {
+        self.administer(Change::ProviderDefault { provider, key, value }).await.map(|_| ())
+    }
+
     pub(super) fn initial_preferences(&self) -> Result<Preferences, String> {
         // Deserialize only the three display flags. Pane contents and recent paths stay here.
         let state = self.directory.parent().expect("machines is inside userdata");
