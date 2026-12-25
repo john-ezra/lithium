@@ -1,7 +1,6 @@
-//! A project's setup command, run as T3 Code runs a project's setup script: in the worktree just made for a thread,
-//! with the project's folder and the worktree's in its environment, before the agent is given a message where the
-//! action says the agent waits, and beside the agent otherwise. T3 Code types it into a terminal; the daemon runs it in
-//! the user's login shell and shows what it prints in the conversation.
+//! A project's setup command, run in the worktree just made for a thread, with the project's folder and the worktree's
+//! in its environment, before the agent is given a message where the action says the agent waits, and beside the agent
+//! otherwise. The daemon runs it in the user's login shell and shows what it prints in the conversation.
 
 use crate::child::watched::{OutputTail, failure, watched};
 use crate::git::Git;
@@ -15,18 +14,17 @@ use std::sync::Arc;
 use tokio::process::Command;
 use tokio::sync::oneshot;
 
-/// T3 Code's `T3CODE_PROJECT_ROOT` and `T3CODE_WORKTREE_PATH`, under Lithium's name.
 const PROJECT_ROOT: &str = "LITHIUM_PROJECT_ROOT";
 const WORKTREE_PATH: &str = "LITHIUM_WORKTREE_PATH";
 
-/// What it prints is shown as text, not drawn in a terminal, as T3 Code asks of its setup terminal.
+/// What it prints is shown as text, not drawn in a terminal.
 const PLAIN: [(&str, &str); 2] = [("NO_COLOR", "1"), ("FORCE_COLOR", "0")];
 
 pub(crate) const NAMED: &str = "a project's setup command";
 
-/// Who asked for a thread, which decides by T3 Code's rule whether the project's setup command runs in the worktree
-/// made for it: an agent's asking runs it only where that agent works in full access and does not plan, since below
-/// that its own commands wait for the user.
+/// Who asked for a thread, which decides whether the project's setup command runs in the worktree made for it: an
+/// agent's asking runs it only where that agent works in full access and does not plan, since below that its own
+/// commands wait for the user.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AskedBy {
     User,

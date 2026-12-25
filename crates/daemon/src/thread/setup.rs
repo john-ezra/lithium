@@ -37,7 +37,7 @@ impl SetupState {
     }
 
     /// A setup the daemon stopped during ends failed. Where no turn has opened since and a message waits, the agent
-    /// was waiting for it, so it is left to run again first, as T3 Code prepares a run again that a restart cut short.
+    /// was waiting for it, so it is left to run again first.
     pub(super) fn cut_short(&mut self, log: &mut Log, setting_up: bool) {
         let thread = log.thread();
         let open = thread.items.iter().position(|item| item.kind == ItemKind::Setup && item.state == ItemState::Open);
@@ -96,9 +96,8 @@ impl Setup<'_> {
     }
 
     /// `failed` says why in words for the user, as "exited with 1". Where the agent waited for a command that failed
-    /// and the user did not stop it, the next message's turn fails without the agent, as T3 Code fails the run that
-    /// waited, whether that message waits now or comes after, as a new thread's first does once the client hears the
-    /// thread has started.
+    /// and the user did not stop it, the next message's turn fails without the agent, whether that message waits
+    /// now or comes after, as a new thread's first does once the client hears the thread has started.
     pub(crate) fn end(&self, item: ItemId, attachments: Vec<Attachment>, failed: Option<&str>, stopped: bool) {
         {
             let state = &mut *self.0.record.lock();

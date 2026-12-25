@@ -5,7 +5,7 @@
 use crate::data::{Action, ItemId, Thread};
 use crate::keys::Hint;
 
-/// T3 Code's question, but for the files a message attached, which do not return with its prompt here.
+/// What is asked. The files a message attached do not return with its prompt.
 pub const TITLE: &str = "Edit from here?";
 pub const SAID: &str = "Rewind chat to before this message. Your prompt returns to the composer. “Revert files too” \
                         also undoes your own edits.";

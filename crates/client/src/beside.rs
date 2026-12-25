@@ -22,8 +22,7 @@ pub fn not_opened(reason: &str) -> String {
 /// Why a thread could not be opened, where its daemon could not be asked.
 pub const UNREACHED: &str = "the daemon cannot be reached";
 
-/// As T3 Code's side chat pane asks before it deletes one, in its words: the question, what deleting costs, and the
-/// buttons, the safe one first.
+/// What is asked before a side chat is deleted: the question, what deleting costs, and the buttons, the safe one first.
 pub const DELETE: (&str, &str, [&str; 2]) =
     ("Delete this side chat?", "This permanently clears its conversation history.", ["Keep", "Delete"]);
 
@@ -58,8 +57,8 @@ pub fn named(title: &str, agent: &str, name: impl Fn(&str) -> String) -> String 
 }
 
 /// How the thread stands, on the right of the bar: why its daemon is out of reach, `down`; that it is being read again
-/// while the library does not follow it; that it is settled, as T3 Code's status line says of a settled thread, since a
-/// thread beside the page has no row on the Settled shelf to show it; what it waits on; and else its standing.
+/// while the library does not follow it; that it is settled, since a thread beside the page has no row on the
+/// Settled shelf to show it; what it waits on; and else its standing.
 pub fn status(down: Option<&str>, thread: Option<&Thread>, follows: bool) -> String {
     match (down, thread) {
         (Some(down), _) => down.to_owned(),
@@ -90,7 +89,7 @@ pub fn unused(thread: &Thread, unsettled: bool, typed: &str, draft: &Draft) -> b
 }
 
 /// The side chat's title, where it can go on the thread's message as a reference to read: once it has been sent a
-/// message, and while the thread it is beside shows, as T3 Code offers "Add to chat" only then.
+/// message, and while the thread it is beside shows.
 pub fn added(at: ThreadAt, thread: &Thread, shown: Option<ThreadAt>) -> Option<String> {
     let parent = thread.side_chat_of().map(|parent| ThreadAt::new(at.machine, parent));
     (parent.is_some() && said(thread) && parent == shown).then(|| thread.title().into_owned())

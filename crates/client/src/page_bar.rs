@@ -121,6 +121,7 @@ pub fn activity(
     match own {
         ThreadStanding::Running | ThreadStanding::TerminalOpen | ThreadStanding::TerminalBlocked => {}
         In(ThreadState::Idle) if child.is_some() || terminal.is_some() => {}
+        // Said here, as a side chat has no row on the Settled shelf to show it.
         In(ThreadState::Idle) if thread.side_chat_of().is_some() && thread.place.settled.is_some() => {
             parts.push("settled".to_owned());
         }

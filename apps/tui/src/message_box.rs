@@ -494,7 +494,7 @@ impl Feature for MessageBox {
         }
     }
 
-    /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
+    /// A side chat opens beside the thread it was asked from, where that thread still shows.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
             if let Answer::Response(Response::Files(FilesResponse::Files { entries, .. })) = answer {

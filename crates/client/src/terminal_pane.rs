@@ -24,7 +24,7 @@ pub const CLOSE_SAYS: &str = "This stops what runs in it and clears its history.
 pub const CLOSE_KEEP: &str = "Keep";
 pub const CLOSE_END: &str = "End";
 
-/// As T3 Code labels them, though the first is named as it was while a thread had one.
+/// The first is named as it was while a thread had one.
 pub fn name(number: TerminalNumber) -> String {
     match number {
         TerminalNumber(1) => "terminal".to_owned(),
@@ -141,8 +141,7 @@ enum Stage<K> {
 /// What closing the pane does, as the session stands and whether its daemon can be reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closing {
-    /// One that has ended closes at once, as T3 Code closes it once its shell exits, the daemon told where it can be
-    /// so that its history goes with it.
+    /// One that has ended closes at once, the daemon told where it can be so that its history goes with it.
     Now { tell: bool },
     /// One that may run asks first, with [`close_question`], and is closed once the daemon is told.
     Ask,

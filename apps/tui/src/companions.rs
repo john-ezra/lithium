@@ -217,7 +217,7 @@ pub struct Companions {
     /// One for each pull request's pane open.
     pull_requests: HashMap<PullRequestId, PullRequestPane>,
     /// Those closed, which open again as they were, so that what was being written and the answer to an act outlive
-    /// closing them, as T3 Code keeps its forms mounted.
+    /// closing them.
     pull_requests_closed: HashMap<PullRequestId, PullRequestPane>,
     files: HashMap<FileId, FilePane>,
     keys: Rc<RefCell<Keys>>,
@@ -491,7 +491,7 @@ impl Companions {
         self.files.get_mut(&id)
     }
 
-    /// Those whose pull request is due to be read again, as T3 Code reads by itself.
+    /// Those whose pull request is due to be read again.
     pub fn pull_requests_due(&self, now: u64) -> Vec<PullRequestId> {
         self.pull_requests.iter().filter(|(_, pane)| pane.due(now)).map(|(id, _)| *id).collect()
     }

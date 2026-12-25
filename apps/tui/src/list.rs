@@ -67,9 +67,9 @@ enum Awaiting {
     Organize {
         thread: ThreadAt,
         change: OrganizeAction,
-        /// As T3 Code's does, the page leaves a thread settled or archived while it shows: for a thread settled, for
-        /// the first open thread of those listed after it as they stood when it was asked, since it then leaves its
-        /// row, and for a thread archived, for none.
+        /// The page leaves a thread settled or archived while it shows: for a thread settled, for the first open thread
+        /// of those listed after it as they stood when it was asked, since it then leaves its row, and for a thread
+        /// archived, for none.
         leaving: Option<Vec<ThreadAt>>,
     },
     Prompt(prompts::Request),

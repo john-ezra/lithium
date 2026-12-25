@@ -1,6 +1,6 @@
 //! The thread's own page: its bar, which names the thread and how it stands, what is said on the page under it, and
 //! its conversation. With no thread there is a new one, which has said nothing yet. A side chat shows on a page of its
-//! own in its pane, made by [`Page::of`], as T3 Code shows one in the view its threads show in.
+//! own in its pane, made by [`Page::of`].
 
 use crate::conversation::Conversation;
 use crate::daemons::Daemons;

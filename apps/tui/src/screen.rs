@@ -528,7 +528,7 @@ struct Screen {
     details: Details,
     /// The details then say all the session row would, so the row is not drawn.
     detailed: Cell<bool>,
-    /// The thread whose ended agents list in the details, as T3 Code keeps them open for one thread at a time.
+    /// The thread whose ended agents list in the details, open for one thread at a time.
     previous_agents: Option<ThreadAt>,
     /// Seconds since the Unix epoch.
     now: Rc<dyn Fn() -> u64>,
@@ -911,10 +911,10 @@ impl Screen {
         None
     }
 
-    /// The link a left click without a modifier lands on in a pane, which follows it as T3 Code's click does. A
-    /// click with one is the terminal's, which opens the link itself, and a terminal's program has its own clicks. An
-    /// address is read from the link the terminal has for the cell. A file is the reply's own to name, in the thread's
-    /// pane and in that of a thread beside it, where the keys choose one too.
+    /// The link a left click without a modifier lands on in a pane, which follows it. A click with one is the
+    /// terminal's, which opens the link itself, and a terminal's program has its own clicks. An address is read from
+    /// the link the terminal has for the cell. A file is the reply's own to name, in the thread's pane and in that of a
+    /// thread beside it, where the keys choose one too.
     fn link_under(&self, app: &App, event: &MouseEvent) -> Option<Click> {
         let left =
             matches!(event.kind, MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left));
@@ -1569,9 +1569,9 @@ impl Screen {
     }
 
     /// Before anything is drawn: the library follows what the screen shows, and each view draws again what moved of
-    /// what it draws from, as T3 Code's components render again when what they read of its store changes. Nothing
-    /// here decides for a view whether it moved: a view's own comparison is the only one, as what moved may be the
-    /// screen's own (the page, a pane, the dialog on top, what has the keys) with nothing moved in the library.
+    /// what it draws from. Nothing here decides for a view whether it moved: a view's own comparison is the only one,
+    /// as what moved may be the screen's own (the page, a pane, the dialog on top, what has the keys) with nothing
+    /// moved in the library.
     fn refresh(&mut self, app: &App) {
         self.finish_handoffs(app);
         self.reopen_due(app);
@@ -1679,7 +1679,7 @@ impl Screen {
             .collect();
         // Under a dialog, the key reaches no page.
         let reached = |command| bindings.key_of(command, works).filter(|_| self.stack().dialog().is_none());
-        // As T3 Code's thread says its side chat waits: one whose pane is not on screen asks nowhere to be seen.
+        // A side chat whose pane is not on screen asks nowhere to be seen, so its thread says that it waits.
         let listed = self.list.read();
         let family = self.list.family();
         let side_chats = shown.map(|shown| listed.side_chats(shown)).unwrap_or_default();
@@ -2149,7 +2149,7 @@ impl Screen {
         ChildLocator::new(machine, self.machines.clone(), self.daemons.models().clone())
     }
 
-    /// As T3 Code reads by itself only while its window shows and the user has not been away.
+    /// They are read by themselves only while the terminal has the focus and the user has not been away.
     fn read_pull_requests_due(&mut self, app: &App) {
         let now = (self.now)();
         if !self.focused || self.away() {
@@ -2164,7 +2164,7 @@ impl Screen {
         (self.now)().saturating_sub(self.touched) >= pull_request::IDLE_AFTER
     }
 
-    /// As T3 Code, on the user's return what was read a while before is read again.
+    /// On the user's return, what was read a while before is read again.
     fn returned(&mut self, app: &App) {
         let now = (self.now)();
         for id in self.companions.pull_requests_stale(now) {
@@ -2182,8 +2182,7 @@ impl Screen {
 
     /// A link chosen in the thread shown, or in `beside`, a thread beside it: a file to show beside the thread shown
     /// or to edit, a pull request to show beside it or to browse, or another address for the browser, which opens only
-    /// as the user chooses it, as T3 Code opens one. T3 Code opens what a side chat or a subagent beside a thread names
-    /// in that thread's panel too.
+    /// as the user chooses it. What a side chat or a subagent beside a thread names shows beside that thread too.
     fn follow(&mut self, app: &App, target: Target, elsewhere: bool, beside: Option<ThreadAt>) {
         if !matches!(*self.page.shown, PageContents::Thread(_)) {
             return;

@@ -1,7 +1,6 @@
-//! Adds a project of another machine's to this one, as T3 Code's "Add to another machine" does: its repository cloned,
-//! its private files brought and its setup command run. All of it is done here, on the machine that gets the project, so
-//! that it comes to its end whoever is left to watch. T3 Code copies the files once, through the app that asked; here
-//! the checkout joins the files its project shares.
+//! Adds a project of another machine's to this one: its repository cloned, its private files brought and its setup
+//! command run. All of it is done here, on the machine that gets the project, so that it comes to its end whoever is
+//! left to watch. The private files are not copied once: the checkout joins those its project shares.
 
 use crate::child::watched::{Stopping, failure, watched};
 use crate::daemon::Daemon;

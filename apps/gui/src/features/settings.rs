@@ -655,7 +655,7 @@ impl View for Settings {
                 if self.page.is_some() {
                     self.back(window, cx);
                 } else if !self.search.read(cx).value().is_empty() {
-                    // As T3 Code's settings search does, escape first clears what is typed.
+                    // Escape first clears what is typed.
                     self.search.update(cx, |search, cx| search.set_value("", window, cx));
                     self.at = None;
                 } else {

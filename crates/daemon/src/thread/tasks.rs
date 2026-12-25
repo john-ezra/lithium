@@ -139,9 +139,8 @@ impl Tasks<'_> {
     }
 
     /// Tells the agent of `question`, which the child of `task` asks, in a message that waits for a turn of its own
-    /// and is offered to the turn that runs, as T3 Code queues its notice and steers it where the provider reads one
-    /// without ending its tools. Returns that message, for [`Self::asks_no_more`]. A task that has ended, that the
-    /// agent is not to be told of, or that its provider runs tells nothing.
+    /// and is offered to the turn that runs. Returns that message, for [`Self::asks_no_more`]. A task that has ended,
+    /// that the agent is not to be told of, or that its provider runs tells nothing.
     pub(crate) fn asks(&self, task: u32, question: ItemId) -> Option<ItemId> {
         let wake = {
             let state = &mut *self.0.record.peek();
@@ -156,8 +155,8 @@ impl Tasks<'_> {
         Some(wake)
     }
 
-    /// The question `wake` tells of has closed while its task goes on, so the agent is to spend no turn on it, as T3
-    /// Code cancels a queued notice once its question is answered. A task that ends takes its own with it.
+    /// The question `wake` tells of has closed while its task goes on, so the agent is to spend no turn on it. A
+    /// task that ends takes its own with it.
     pub(crate) fn asks_no_more(&self, wake: ItemId) {
         let state = &mut *self.0.record.peek();
         state.turn.lapse(&mut state.log, wake);

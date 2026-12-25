@@ -1,6 +1,5 @@
 //! Fork from a reply: a new thread that carries on the conversation through a reply's turn, the thread forked from
-//! staying as it is. Where T3 Code offers "Fork from this response" on each reply, the keyboard chooses the reply here.
-//! Which replies, what is said and what follows are written here once; each app lists them.
+//! staying as it is. Which replies, what is said and what follows are written here once; each app lists them.
 
 use crate::data::{Action, ItemId, Thread, ThreadId};
 use crate::keys::Hint;

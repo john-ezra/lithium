@@ -8,8 +8,8 @@
 //! it, with the line down its left that shows it has the keys, the menu above it and what it carries, are Lithium's own. It copies,
 //! cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image attaches.
 //!
-//! A side chat's pane has a box of its own, made by [`MessageBox::of`] for its thread, as T3 Code's side chat has its
-//! own composer: it writes to the side chat as the page's writes to the page's thread.
+//! A side chat's pane has a box of its own, made by [`MessageBox::of`] for its thread: it writes to the side chat as
+//! the page's writes to the page's thread.
 
 mod handoff;
 mod placement;
@@ -59,7 +59,7 @@ const REMOVE: Pixels = px(16.);
 /// The count of a draft's images before those its strip shows, which keeps room for four figures.
 const COUNT: Pixels = px(32.);
 
-/// A send that cannot go yet is the button faded into the box, at the opacity T3 Code gives it.
+/// A send that cannot go yet is the button faded into the box.
 const IDLE: f32 = 0.64;
 
 pub struct MessageBox {
@@ -497,7 +497,7 @@ impl MessageBox {
         }
     }
 
-    /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
+    /// A side chat opens beside the thread it was asked from, where that thread still shows.
     fn answered(&mut self, ticket: Ticket, outcome: &Outcome, window: &mut Window, cx: &mut Context<Self>) {
         if handoff::answered(ticket, outcome, cx) {
             return;
@@ -1039,10 +1039,8 @@ impl View for MessageBox {
             hints.extend([Hint::own("esc", "cancel"), Hint::own(keys::DISCARD, "remove")]);
         }
         hints.push(Hint::own("shift+enter", "new line"));
-        // As the terminal's message box names them: the key that reaches every command, and search.
-        let bindings = keys::bindings(cx);
-        hints.extend(bindings.hint(Command::Leader, "shortcuts", |command| command == Command::Leader));
-        hints.extend(bindings.hint(Command::Palette, "search", |command| command == Command::Palette));
+        // As the terminal's message box names it: the key that reaches every command.
+        hints.extend(keys::bindings(cx).hint(Command::Leader, "shortcuts", |command| command == Command::Leader));
         hints
     }
 

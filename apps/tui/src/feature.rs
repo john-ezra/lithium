@@ -443,8 +443,8 @@ pub enum Ask {
     Organize(ThreadAt, OrganizeAction),
     /// What is kept for a thread deleted, named by the message that started it, goes: its saved panes.
     Forget(SendId),
-    /// The page goes to the project, as T3 Code's does to one just added: a new thread with something typed in it moves
-    /// there, and else the page shows the project's newest thread, or a new thread in it.
+    /// The page goes to a project just added: a new thread with something typed in it moves there, and else the
+    /// page shows the project's newest thread, or a new thread in it.
     Enter(ProjectAt),
     /// The chooser shows over what shows, choosing the project's defaults for its new threads.
     ChooseDefaults(ProjectAt),
@@ -470,16 +470,16 @@ pub enum Ask {
     NewHere,
     ConfirmDiscardDraft,
     DiscardDraft,
-    /// Asked in a dialog box over everything, as T3 Code asks in its confirm dialog. [`Feature::confirmed`] hears of it
-    /// where the user goes on, and nothing does where they back out.
+    /// Asked in a dialog box over everything. [`Feature::confirmed`] hears of it where the user goes on, and nothing
+    /// does where they back out.
     Confirm(Confirmation),
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
     /// message box takes the keyboard.
     ShowWorktree(bool),
     /// The interface an update installed takes this one's place.
     Reopen,
-    /// The new thread the page shows moves to the folder on the machine, keeping what was typed, as T3 Code moves a draft,
-    /// and the page follows it there. Not where it is already, nor while it starts.
+    /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows
+    /// it there. Not where it is already, nor while it starts.
     MoveNew {
         machine: Machine,
         folder: String,

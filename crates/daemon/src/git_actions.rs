@@ -403,10 +403,8 @@ impl Action<'_> {
     }
 
     async fn base(&self, branch: &str, upstream: Option<&str>) -> String {
-        for key in ["t3-merge-base", "gh-merge-base"] {
-            if let Some(base) = self.git.setting(self.folder, &format!("branch.{branch}.{key}")).await {
-                return base;
-            }
+        if let Some(base) = self.git.setting(self.folder, &format!("branch.{branch}.gh-merge-base")).await {
+            return base;
         }
         let remote = self.git.setting(self.folder, &format!("branch.{branch}.remote")).await;
         if let (Some(upstream), Some(remote)) = (upstream, remote.filter(|remote| remote != "."))

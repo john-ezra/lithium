@@ -159,7 +159,7 @@ fn restorable(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> bool {
         }
         false
     };
-    // As T3 Code leaves out an idle side chat that ran no tool: one that only answered changed nothing in the folder.
+    // An idle side chat that ran no tool does not count: one that only answered changed nothing in the folder.
     let only_answered = |thread: &Thread| {
         let ran_none = thread.read(|thread| {
             thread.side_chat_of().is_some() && thread.items.iter().all(|item| item.kind != ItemKind::ToolCall)
@@ -173,8 +173,8 @@ fn restorable(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> bool {
     })
 }
 
-/// The threads inside `id`, as T3 Code finds them by lineage: its side chats and the threads of its subagents, a
-/// provider's own included, and theirs in turn. Parents come before their children.
+/// The threads inside `id`: its side chats and the threads of its subagents, a provider's own included, and theirs in
+/// turn. Parents come before their children.
 fn within(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> Vec<ThreadId> {
     let parent = |thread: &lithium_protocol::Thread| {
         thread.delegated_from.as_ref().map(|from| from.thread).or(thread.side_chat_of())
@@ -227,7 +227,7 @@ impl ServedThread {
         stored.thread.rewinds = seated.agent.rewinds();
         let origin = std::mem::take(&mut stored.origin);
         let checkpoints = Checkpoints::of(git.clone(), stored.thread.id, stored.thread.started_by);
-        // As T3 Code makes none for a side chat, which only answers beside its thread in the thread's folder.
+        // None for a side chat, which only answers beside its thread in the thread's folder.
         let captures = stored.thread.side_chat_of().is_none().then(|| checkpoints.clone());
         let thread = Arc::new(Thread::start_with(
             stored,
@@ -544,7 +544,7 @@ impl Daemon {
     }
 
     /// The fork stops being under way in the moment it joins the table. It works in the folder of the thread it was
-    /// forked from, as T3 Code's fork works in its source's worktree, and made no worktree, so deleting it removes none.
+    /// forked from and made no worktree, so deleting it removes none.
     async fn make_fork(
         &self,
         send_id: SendId,
@@ -1018,8 +1018,8 @@ impl Daemon {
         at
     }
 
-    /// As T3 Code archives a thread, its side chats go with it, and an unarchive brings back those its archive took,
-    /// not one archived before it.
+    /// Archiving a thread takes its side chats with it, and an unarchive brings back those its archive took, not one
+    /// archived before it.
     pub(crate) fn organize(&self, id: ThreadId, change: OrganizeAction) -> Result<At, String> {
         let thread = self.thread(id).ok_or_else(|| no_such_thread(id))?;
         self.organize_with_chats(&thread, self.side_chats_of(id), change)
@@ -1048,7 +1048,7 @@ impl Daemon {
         Ok(at)
     }
 
-    /// As T3 Code tears down an archived thread's terminals: each ends, and every history the thread kept goes.
+    /// Archiving a thread ends each of its terminals, and every history the thread kept goes.
     fn organize_one(&self, thread: &Thread, change: OrganizeAction) -> Result<At, String> {
         let archiving = change == OrganizeAction::Archive;
         let at = thread.organize(change)?;
@@ -1083,7 +1083,6 @@ impl Daemon {
         (!shared).then_some(worktree)
     }
 
-    /// Its side chats, which live inside it, as T3 Code's do.
     fn side_chats_of(&self, id: ThreadId) -> Vec<Arc<Thread>> {
         let threads = self.lock();
         let beside =
@@ -1092,9 +1091,9 @@ impl Daemon {
     }
 
     /// Returns once the thread is gone from disk or, with `remove_worktree`, once its worktree is removed, which Git
-    /// does only once nothing of the thread runs. `Some` says why the worktree was not removed. Those within it go
-    /// with it, as T3 Code's do: a child deleted after its parent ends a task of a thread already gone, and wakes
-    /// nothing. Also returns where those deleted left the list.
+    /// does only once nothing of the thread runs. `Some` says why the worktree was not removed. Those within it go with
+    /// it: a child deleted after its parent ends a task of a thread already gone, and wakes nothing. Also returns where
+    /// those deleted left the list.
     pub(crate) async fn delete(&self, id: ThreadId, remove_worktree: bool) -> Result<(Option<String>, At), String> {
         let mut archives = Archives::default();
         let deleted = self.delete_tree(id, remove_worktree, &mut archives).await?;

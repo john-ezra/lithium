@@ -5,8 +5,7 @@ use crate::palette::Tone;
 
 pub const HEADING: &str = "Tasks";
 
-/// The list the agent last said, in the last turn it said one in; `None` where that list is empty, as T3 Code shows
-/// none then.
+/// The list the agent last said, in the last turn it said one in; `None` where that list is empty.
 pub fn latest(thread: &Thread) -> Option<&[Todo]> {
     let last = thread.items.iter().rfind(|item| item.kind == ItemKind::Todos)?;
     Some(&last.todos[..]).filter(|todos| !todos.is_empty())

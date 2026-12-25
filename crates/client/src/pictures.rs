@@ -72,7 +72,7 @@ pub enum Shape {
     Square(u16),
 }
 
-/// How much wider than high a [`Shape::Filling`] picture is, as T3 Code crops several of a sent message's to 4:3.
+/// How much wider than high a [`Shape::Filling`] picture is.
 pub const FILLING: f64 = 4.0 / 3.0;
 
 /// How a set of pictures shown together is laid out.
@@ -88,26 +88,18 @@ pub enum Hung {
     Said,
 }
 
-/// As T3 Code keeps a lone image of a sent message within 12rem.
 const SENT_ROWS: u16 = 12;
-
-/// As T3 Code keeps an image a tool call returned within 10rem.
 const RETURNED_ROWS: u16 = 10;
-
-/// As T3 Code shows a waiting message's images 2rem square.
 const WAITING_ROWS: u16 = 2;
-
-/// As T3 Code keeps an image in a reply within 30rem.
 const SAID_ROWS: u16 = 30;
 
-/// A draft's images, as T3 Code shows each 4rem square, which is three lines of text.
+/// Each of a draft's images is a square this many lines high.
 pub const THUMBNAIL_ROWS: u16 = 3;
 
 impl Hung {
-    /// The shape of each of `pictures` shown together. Several are each half as high as a lone one: a sent message's
-    /// as T3 Code's grid of them is, and those tool calls returned so that a run of calls that returned many stays
-    /// short. A waiting message's are small squares, and a reply's each as large as a lone one, as T3 Code keeps them,
-    /// whatever their number.
+    /// The shape of each of `pictures` shown together. Several of a sent message's are each half as high as a lone
+    /// one, and so are those tool calls returned, so that a run of calls that returned many stays short. A waiting
+    /// message's are small squares, and a reply's each as large as a lone one, whatever their number.
     pub fn shape(self, pictures: usize) -> Shape {
         match (self, pictures < 2) {
             (Hung::Sent, true) => Shape::Within(SENT_ROWS),
@@ -234,8 +226,8 @@ pub const NEXT: &str = "›";
 /// What the keys line says the keys do over a picture shown large, under its heading in the keys view.
 pub const LARGE_KEYS: &str = "Here, over the image";
 
-/// A set of pictures looked through large, one at a time, as T3 Code's expanded image dialog shows them: the arrows go
-/// round the set, and a draft's image can be taken off the draft from here.
+/// A set of pictures looked through large, one at a time: the arrows go round the set, and a draft's image can be
+/// taken off the draft from here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Large {
     at: usize,

@@ -472,22 +472,22 @@ pub struct Gallery {
 }
 
 impl Gallery {
-    /// As T3 Code lays out a sent message's images: a lone one in its own shape, and several each cropped to 4:3.
+    /// A sent message's: a lone one in its own shape, and several each cropped to 4:3.
     pub fn sent(app: &App) -> Self {
         Self::new(app, Hung::Sent)
     }
 
-    /// As T3 Code lays out the images an agent's tool calls returned: each in its own shape.
+    /// Those an agent's tool calls returned: each in its own shape.
     pub fn returned(app: &App) -> Self {
         Self::new(app, Hung::Returned)
     }
 
-    /// As T3 Code lays out the images of a message that waits to be sent: small squares.
+    /// Those of a message that waits to be sent: small squares.
     pub fn waiting(app: &App) -> Self {
         Self::new(app, Hung::Waiting)
     }
 
-    /// As T3 Code lays out the images a reply holds: each in its own shape.
+    /// Those a reply holds: each in its own shape.
     pub fn said(app: &App) -> Self {
         Self::new(app, Hung::Said)
     }

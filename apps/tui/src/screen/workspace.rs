@@ -257,7 +257,6 @@ impl Screen {
         }
     }
 
-    /// As T3 Code opens a subagent in its panel unless asked for its main view.
     pub(super) fn open_beside(&mut self, app: &App, id: ThreadAt) {
         let companion = Companion::Child(id);
         if self.panes.shows(companion) {
@@ -296,7 +295,7 @@ impl Screen {
         }
     }
 
-    /// As T3 Code's drawer shows every terminal the thread has, or else starts its first.
+    /// Shows every terminal the thread has, or else starts its first.
     fn show_terminals(&mut self, app: &App) {
         let PageContents::Thread(conversation) = &*self.page.shown else { return };
         let running = conversation.borrow().thread().terminals.clone();
@@ -311,7 +310,7 @@ impl Screen {
         self.open_companions(app, shown);
     }
 
-    /// They run on, as they do behind T3 Code's drawer hidden.
+    /// They run on while hidden.
     fn hide_terminals(&mut self, app: &App) {
         let terminals = self.companions.terminals().keys();
         let shown: Vec<Companion> = terminals.map(|number| Companion::Terminal(*number)).collect();
@@ -339,7 +338,7 @@ impl Screen {
         panes::new_terminal(running.into_iter().chain(open))
     }
 
-    /// As T3 Code opens the one its panel is asked for: beside the thread, or given the keys where it shows.
+    /// It opens beside the thread, or is given the keys where it shows.
     pub(super) fn open_pull_request(&mut self, app: &App, id: PullRequestId) {
         let companion = Companion::PullRequest(id);
         if self.panes.shows(companion) {
@@ -356,8 +355,7 @@ impl Screen {
         conversation.borrow().thread().current_pull_request().map(PullRequestId::of)
     }
 
-    /// As T3 Code opens a file its panel is asked for: in a pane of its own beside the thread, or given the keys where
-    /// it shows, at the line asked for.
+    /// It opens in a pane of its own beside the thread, or is given the keys where it shows, at the line asked for.
     pub(super) fn open_file(&mut self, app: &App, id: FileId, line: Option<u32>) {
         let companion = Companion::File(id);
         let shows = self.panes.shows(companion);
@@ -403,8 +401,8 @@ impl Screen {
         }
     }
 
-    /// A pane closing itself gives the keys as T3 Code does: a terminal to the terminal after it among those open, or
-    /// else to the one before, and any other to the pane beside it.
+    /// A pane closing itself hands its keys on: a terminal to the terminal after it among those open, or else to the
+    /// one before, and any other to the pane beside it.
     pub(super) fn close_itself(&mut self, app: &App, companion: Companion) {
         let Companion::Terminal(number) = companion else { return self.close_companion(app, companion) };
         let terminal = |companion| match companion {

@@ -293,8 +293,8 @@ impl Antigravity {
         Ok(said)
     }
 
-    /// Its skills are the prompts a session offers as commands. T3 Code lists none, finding skills only by reading
-    /// Antigravity's own files, which Lithium does not.
+    /// Its skills are the prompts a session offers as commands. Lithium does not read Antigravity's own files to
+    /// find any.
     pub fn commander(&self) -> Commander {
         let offered = Arc::clone(&self.offered);
         Arc::new(move |folder| {
@@ -565,9 +565,8 @@ fn mcp_server(tools: &Server) -> McpServer {
 
 const TOOL_SERVER: &str = "lithium";
 
-/// All of Lithium's guidance goes in the session's prompt, where it stays through a compaction; T3 Code adds only how
-/// to link pull requests there and sends the rest with the user's message. It names no model: the prompt is set as the
-/// session opens, and the user may change the model after.
+/// All of Lithium's guidance goes in the session's prompt, where it stays through a compaction. It names no model: the
+/// prompt is set as the session opens, and the user may change the model after.
 fn appending(tools: Tools) -> Meta {
     let guidance = Guidance { harness: "Antigravity", model: None, effort: None, tools }.text();
     Meta::from_iter([("antigravity".to_owned(), serde_json::json!({"systemPrompt": {"append": guidance}}))])

@@ -96,7 +96,7 @@ fn task_of(
         Some(agent) => (agent, selection),
         None => (thread.runs_on().0, thread.selection().map(|held| selection.unwrap_or(held))),
     };
-    // Titled as the thread is by now, as T3 Code titles a follow-up task: as it was delegated, unless renamed since.
+    // Titled as the thread is by now: as it was delegated, unless renamed since.
     let title = thread.title();
     let begun = parent.tasks().start(None, |id, after| Task {
         id,

@@ -144,8 +144,8 @@ impl Detail {
         }
     }
 
-    /// As T3 Code gathers them: those asked first, then each other whose latest approval or request for changes stands,
-    /// a dismissal taking back the verdict before it.
+    /// Those asked first, then each other whose latest approval or request for changes stands, a dismissal taking back
+    /// the verdict before it.
     fn reviewers(&self) -> Vec<Reviewer> {
         let mut latest: Vec<(&str, &Comment)> = Vec::new();
         for review in self.comments.iter().filter(|comment| comment.kind == "review") {
@@ -402,7 +402,7 @@ pub(crate) async fn detail(git: &Git, folder: &Path, target: &Target) -> Result<
         .filter(|(allowed, _)| repository[*allowed] == true)
         .map(|(_, method)| method)
         .collect(),
-        // As T3 Code, a permission GitHub does not say is taken as given, and GitHub refuses what it must.
+        // A permission GitHub does not say is taken as given, and GitHub refuses what it must.
         access: PullRequestAccess {
             writes: repository["viewerPermission"].as_str().is_none_or(|permission| {
                 matches!(permission.trim().to_ascii_uppercase().as_str(), "ADMIN" | "MAINTAIN" | "WRITE")
@@ -570,7 +570,7 @@ pub(crate) async fn diff(git: &Git, folder: &Path, target: &Target) -> Result<(S
     Ok((text, cut))
 }
 
-/// As T3 Code asks for them: the more files GitHub lists in one answer, the more of them it leaves the lines out of.
+/// The more files GitHub lists in one answer, the more of them it leaves the lines out of.
 const FILES_A_PAGE: usize = 30;
 
 /// For the user to read, bounded as a thread's own changes are, with the page that holds the files after these. GitHub

@@ -1,5 +1,5 @@
-//! A new pane, which offers what it can show, as T3 Code's empty panel offers its surfaces: what is offered, in what
-//! order, and what each key does are the client library's ([`offers`]), as the terminal's new pane has them.
+//! A new pane, which offers what it can show: what is offered, in what order, and what each key does are the client
+//! library's ([`offers`]), as the terminal's new pane has them.
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
