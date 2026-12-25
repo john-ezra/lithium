@@ -38,5 +38,6 @@ T3 Code's sentences are kept wherever they are true of Lithium, with "T3 Code" a
   - the paragraph on deferred tools reached through `tool_search` and `tool_call`, since Lithium attaches its tool server to the session directly and holds no tool back;
   - the fallback that calls the tools through the terminal, since Lithium has no such command;
   - the browser and device sections, since Lithium has none of their tools.
+- Lithium also says a delegate that still runs is redirected with `thread_send`, which T3 Code leaves to the tool's own description: Claude Code holds Lithium's tools back until an agent loads them, so an agent that has not loaded this one would not know.
 - Lithium also asks agents to finish required commands or register a wait before handing back. Claude checks that the wait matched. Agents can explain outstanding work from the live activity reported by the tools.
 - Of the two sections T3 Code adds for Claude alone, the one on `t3_background_wait` is kept, naming a background command and not a Monitor, which Lithium's `background_wait` has not been run against. The one on `send_to_user` is left out: Lithium has no such tool.

@@ -93,7 +93,8 @@ const ORCHESTRATION: [&str; 2] = [
      delegate, or to run fewer, `task_cancel` the extras. Start no replacement.\n\
      - Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). \
      Stop a delegate run you replace or no longer need with `task_cancel`, never `thread_interrupt` on a \
-     `childThreadId`.\n\
+     `childThreadId`. Redirect one that still runs with `thread_send` to its `childThreadId`, which steers its \
+     turn.\n\
      - Before handing back, finish any command whose result the task needs or explicitly register the wait if \
      supported. Servers left running independently do not hold a task open. If asked what is still happening, use \
      the current activity in thread_read or task_status. Distinguish awaited work from other commands.\n\

@@ -189,17 +189,19 @@ fn reply(question: &Question, answer: &Value) -> Result<Reply, Failure> {
     Ok(chose.filter(|chose| chose.fits(question)).unwrap_or_else(|| Reply::Wrote(labels.join(", "))))
 }
 
+/// The questions the thread's agent waits on, by the ids `pending_request` takes.
+pub(super) fn open_requests(thread: &Snapshot) -> Vec<u64> {
+    let open = |item: &&lithium_protocol::Item| item.kind == ItemKind::Question && item.state == ItemState::Open;
+    thread.items.iter().filter(open).map(|item| item.id.0).collect()
+}
+
 fn pending_request(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let action = needed(one_of(&arguments, "action", REQUEST_ACTIONS)?, "action")?;
         let target = target(&caller, &arguments, action == "respond")?;
         let asking = |item: &&lithium_protocol::Item| item.kind == ItemKind::Question;
         if action == "list" {
-            let open = |thread: &Snapshot| {
-                let open = thread.items.iter().filter(asking).filter(|item| item.state == ItemState::Open);
-                open.map(|item| item.id.0).collect::<Vec<_>>()
-            };
-            return Ok(json!({"requestIds": target.read(open).ok_or_else(|| gone(&target))?}));
+            return Ok(json!({"requestIds": target.read(open_requests).ok_or_else(|| gone(&target))?}));
         }
         let request = needed(item(&arguments, "requestId")?, "requestId")?;
         let found = |thread: &Snapshot| {

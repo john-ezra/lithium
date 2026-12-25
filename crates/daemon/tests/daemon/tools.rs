@@ -1062,6 +1062,51 @@ async fn a_message_to_a_finished_child_from_the_user_or_its_parent_is_a_new_task
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_message_an_agent_sends_steers_the_running_turn_waits_for_its_own_or_restarts_it_as_its_mode_says() {
+    let path = SocketPath::new();
+    // Slow enough that the child's turn still runs as each message comes.
+    crate::client::start_daemon(&path, agents(&path, Duration::from_millis(250)).0);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+    let (_, child) = started(&bridge.delegate(json!({"task": "Say hello.", "target": {"agent": "test"}})).await);
+    let mut watching = Client::join(&path.0).await;
+    let mut child = watching.open(child).await;
+    watching.follow_until(&mut child, |child| child.running_turn.is_some()).await;
+    let first = child.running_turn.unwrap();
+    let mut send = async |arguments: Value| {
+        let answer = bridge.ask("tools/call", json!({"name": "thread_send", "arguments": arguments})).await;
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+        answer["result"]["structuredContent"].clone()
+    };
+    let said = |child: &Thread, text: &str| {
+        child.items.iter().find(|item| item.kind == ItemKind::UserMessage && item.text == text).map(|item| item.id)
+    };
+
+    let steered = send(json!({"threadId": child.id.0, "message": "Change course."})).await;
+    watching.follow_until(&mut child, |child| said(child, "Change course.").is_some()).await;
+    let joined = (child.turns.clone(), child.waiting.len());
+    let queued = send(json!({"threadId": child.id.0, "message": "After that.", "mode": "queue"})).await;
+    let restarted = send(json!({"threadId": child.id.0, "message": "Start over.", "mode": "restart"})).await;
+    watching.follow_until(&mut child, |child| child.turns.len() == 2).await;
+    interrupt(&mut client, &mut thread).await;
+
+    assert_eq!(
+        (&steered["delivery"], &steered["runId"], &steered["taskId"]),
+        (&json!("steered"), &json!(first.0), &json!(1))
+    );
+    assert_eq!(joined, (vec![first], 0), "the steered message did not join the turn that ran");
+    assert_eq!(queued["delivery"], "queued", "{queued}");
+    assert_eq!(restarted["delivery"], "restarted", "{restarted}");
+    let interrupted = child.items.iter().position(|item| item.kind == ItemKind::Interruption);
+    let restart = child.items.iter().position(|item| item.text == "Start over.");
+    assert!(interrupted.is_some() && interrupted < restart, "the first turn was not interrupted: {:?}", child.items);
+    assert_eq!(said(&child, "Start over."), Some(child.turns[1]), "the restarting message did not open the next turn");
+    let waiting: Vec<&str> = child.waiting.iter().map(|message| message.text.as_str()).collect();
+    assert_eq!(waiting, ["After that."]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_child_asked_for_in_a_broader_mode_than_its_parents_is_refused() {
     let path = SocketPath::new();
     let _claude = start_daemon(&path);
