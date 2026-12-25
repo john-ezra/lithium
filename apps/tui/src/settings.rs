@@ -1099,7 +1099,7 @@ mod tests {
     #[test]
     fn a_setting_found_by_search_opens_at_its_own_rows() {
         let (app, sent) = listing(100, 30, threads());
-        app.press("alt+,");
+        crate::testing::shortcut(&app, "s s");
         app.type_text("fast mode");
         settled(&app);
         app.press("enter");

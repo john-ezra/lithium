@@ -68,7 +68,7 @@ fn a_new_thread_starts_with_its_first_message_which_the_daemon_is_sent_once_the_
     let started_asked = settled(&app);
     app.type_text("And then");
     app.press("enter");
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let held = settled(&app);
     let sent_starting = unnamed(&sent.borrow());
     app.proxy().send(thread_given(Thread::new(ThreadId(7), "test", PROJECT))).unwrap();
@@ -110,8 +110,8 @@ fn what_is_typed_and_attached_while_a_new_thread_starts_is_that_threads_and_no_l
     settled(&app);
     app.press("enter");
     let sent_then = unnamed(&sent.borrow()).last().cloned();
-    app.press("alt+l");
-    app.press("ctrl+n");
+    crate::testing::shortcut(&app, "v l");
+    crate::testing::shortcut(&app, "t n");
     let new = settled(&app);
 
     let Some(ClientMessage::Send(request::Send { thread, text, attachments, .. })) = sent_then else {
@@ -125,9 +125,9 @@ fn what_is_typed_and_attached_while_a_new_thread_starts_is_that_threads_and_no_l
 #[test]
 fn a_new_thread_started_while_a_fork_is_answered_is_sent_its_first_message() {
     let (app, sent) = screen();
-    app.press("ctrl+alt+e");
+    crate::testing::shortcut(&app, "t f");
     app.press("enter");
-    app.press("alt+n");
+    crate::testing::shortcut(&app, "t n");
     app.type_text("Hello");
     app.press("enter");
     app.proxy().send(thread_given(Thread::new(ThreadId(8), "test", PROJECT))).unwrap();
@@ -185,7 +185,7 @@ fn a_new_thread_the_daemon_will_not_start_says_why_and_keeps_its_first_message()
     app.press("enter");
     app.proxy().send(Disconnected { outage: Outage::Refused, ..dropped() }).unwrap();
     settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let gone = settled(&app);
     app.press("escape");
     let back = settled(&app);
@@ -200,7 +200,7 @@ fn alt_w_starts_the_new_thread_in_a_new_worktree_on_the_branch_typed() {
     let (app, sent) = new_thread(Some("test"), PROJECT);
     in_repository(&app);
     let folder_itself = settled(&app);
-    app.press("alt+w");
+    crate::testing::shortcut(&app, "g w");
     let chosen = settled(&app);
     app.type_text("feat/login");
     let named = settled(&app);
@@ -223,15 +223,15 @@ fn alt_w_starts_the_new_thread_in_a_new_worktree_on_the_branch_typed() {
 fn a_worktree_branch_left_empty_is_the_daemons_to_name_and_alt_w_again_takes_the_worktree_away() {
     let (app, sent) = new_thread(Some("test"), PROJECT);
     in_repository(&app);
-    app.press("alt+w");
+    crate::testing::shortcut(&app, "g w");
     app.type_text("  ");
     app.press("tab");
     app.type_text("Hello");
     app.press("enter");
     let (folder_itself, sent_without) = new_thread(Some("test"), PROJECT);
-    folder_itself.press("alt+w");
+    crate::testing::shortcut(&folder_itself, "g w");
     folder_itself.type_text("feat/login");
-    folder_itself.press("alt+w");
+    crate::testing::shortcut(&folder_itself, "g w");
     folder_itself.type_text("Hello");
     let typing = settled(&folder_itself);
     folder_itself.press("enter");
@@ -247,7 +247,7 @@ fn a_worktree_branch_left_empty_is_the_daemons_to_name_and_alt_w_again_takes_the
 fn a_new_worktree_chosen_before_git_answers_goes_with_the_first_message_whatever_git_says() {
     for standing in [GitStanding::Unsaid, GitStanding::Outside] {
         let (app, sent) = new_thread(Some("test"), PROJECT);
-        app.press("alt+w");
+        crate::testing::shortcut(&app, "g w");
         app.press("tab");
         app.type_text("Hello");
         head_read(&app, standing.clone());
@@ -262,7 +262,7 @@ fn a_new_worktree_chosen_before_git_answers_goes_with_the_first_message_whatever
 fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_starts_without_one() {
     let (app, sent) = new_thread(Some("test"), PROJECT);
     in_repository(&app);
-    app.press("alt+w");
+    crate::testing::shortcut(&app, "g w");
     app.type_text("main");
     app.press("tab");
     app.type_text("Hello");
@@ -270,8 +270,8 @@ fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_st
     let reason = "the repository has a branch named main already".to_owned();
     app.proxy().send(refusing(reason)).unwrap();
     let refused = settled(&app);
-    app.press("alt+l");
-    app.press("ctrl+n");
+    crate::testing::shortcut(&app, "v l");
+    crate::testing::shortcut(&app, "t n");
     let new = settled(&app);
 
     assert_eq!(choice(&refused), "in a new worktree on branch main", "{refused}");
@@ -284,10 +284,10 @@ fn a_start_in_a_worktree_the_daemon_refuses_keeps_its_choice_and_a_new_thread_st
 #[test]
 fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_message_to_reach_it() {
     let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
-    app.press("alt+l");
-    app.press("ctrl+n");
+    crate::testing::shortcut(&app, "v l");
+    crate::testing::shortcut(&app, "t n");
     in_repository(&app);
-    app.press("alt+w");
+    crate::testing::shortcut(&app, "g w");
     app.type_text("feat/login");
     app.press("tab");
     let pasted = "x".repeat(32 * 1024);
@@ -310,17 +310,17 @@ fn a_thread_chosen_in_the_search_while_a_new_thread_starts_leaves_its_first_mess
 #[test]
 fn a_new_worktree_starts_on_the_branch_its_box_shows_after_its_page_comes_back_from_a_thread_let_go() {
     let (app, sent) = listing(100, 24, vec![summary(1, PROJECT, "Earlier question", ThreadState::Idle)]);
-    app.press("alt+l");
-    app.press("ctrl+n");
+    crate::testing::shortcut(&app, "v l");
+    crate::testing::shortcut(&app, "t n");
     in_repository(&app);
-    app.press("alt+w");
+    crate::testing::shortcut(&app, "g w");
     app.type_text("feat/login");
     palette_open(&app, "Earlier question", 1);
     app.proxy().send(thread_given(Thread::new(ThreadId(1), "test", PROJECT))).unwrap();
     settled(&app);
     app.proxy().send(ThreadSaid::Gone(ThreadId(1))).unwrap();
     settled(&app);
-    app.press("alt+w");
+    crate::testing::shortcut(&app, "g w");
     let shown = choice(&settled(&app));
     app.press("tab");
     app.type_text("Hello");
@@ -336,7 +336,7 @@ fn a_new_worktree_starts_on_the_branch_its_box_shows_after_its_page_comes_back_f
 fn a_thread_started_in_a_worktree_and_let_go_becomes_a_new_thread_without_the_worktree_choice() {
     let (app, sent) = new_thread(Some("test"), PROJECT);
     in_repository(&app);
-    app.press("alt+w");
+    crate::testing::shortcut(&app, "g w");
     app.type_text("feat/login");
     app.press("tab");
     app.type_text("Hello");

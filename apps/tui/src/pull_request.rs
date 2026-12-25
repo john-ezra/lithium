@@ -1061,7 +1061,7 @@ mod tests {
             let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
             give(said_of_thread(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot })))
         };
-        app.press("alt+p");
+        crate::testing::shortcut(&app, "g p");
         read(1000);
         app.press("c");
         settled(&app);
@@ -1111,7 +1111,7 @@ mod tests {
     fn opened(read: PullRequestDetail) -> TestApp {
         // Wide enough that the pane is beside the page, as it is in use.
         let (app, _) = showing(170, 30, linked());
-        app.press("alt+p");
+        crate::testing::shortcut(&app, "g p");
         let request = *asked(false).last().expect("the pull request was asked for");
         app.proxy().send(self::read(request, read)).unwrap();
         settled(&app);
@@ -1183,8 +1183,8 @@ mod tests {
         let (request, reply) = act();
         let reason = "HTTP 403".to_owned();
         app.proxy().send(lithium_testing::reply::<()>(request, Err(Failure::failed(reason)))).unwrap();
-        app.press("alt+p");
-        app.press("alt+p");
+        crate::testing::shortcut(&app, "g p");
+        crate::testing::shortcut(&app, "g p");
         let again = *asked(false).last().unwrap();
         app.proxy().send(self::read(again, read)).unwrap();
         let frame = settled(&app);

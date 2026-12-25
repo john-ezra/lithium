@@ -7,8 +7,8 @@ fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unre
     for message in [waiting(2, "Ping"), event(ThreadEvent::TurnStarted { message: ItemId(2), at: None })] {
         app.proxy().send(message).unwrap();
     }
-    app.press("alt+l");
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "v l");
+    crate::testing::shortcut(&app, "f f");
     app.proxy().send(event(ThreadEvent::TurnCompleted { at: None })).unwrap();
     let unseen = summary(1, PROJECT, "Earlier question", ThreadState::Idle);
     let unseen = lithium_protocol::ThreadSummary { unseen: true, ..unseen };
@@ -20,7 +20,7 @@ fn a_turn_that_ends_unseen_shows_done_until_its_thread_shows_and_one_marked_unre
     app.press("escape");
     let on_showing = unnamed(&sent.borrow());
     app.proxy().send(event(ThreadEvent::Seen { turn: Some(ItemId(2)) })).unwrap();
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     crate::testing::shortcut(&app, "t u");
     app.proxy().send(event(ThreadEvent::Seen { turn: None })).unwrap();
     app.press("escape");
@@ -135,7 +135,7 @@ fn an_approval_reported_through_the_hub_survives_losing_the_direct_view() {
 #[test]
 fn the_user_is_told_of_each_thread_that_comes_to_want_them_as_they_chose() {
     let (app, _) = listing(80, 24, threads());
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let unseen = |summary| lithium_protocol::ThreadSummary { unseen: true, ..summary };
     app.proxy().send(listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)))).unwrap();
     settled(&app);

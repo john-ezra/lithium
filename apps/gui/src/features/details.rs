@@ -159,7 +159,11 @@ impl Details {
                 .map(|(agent, offered)| offered.provider_accounts(&agent))
                 .unwrap_or_default(),
         };
-        let workspace = showing.views(cx).then(|| Workspace { panes: showing.panes(), changes: showing.changes(cx) });
+        let workspace = showing.views(cx).then(|| Workspace {
+            panes: showing.panes(),
+            changes: showing.changes(cx),
+            host: lithium_client::keys::Host::Window,
+        });
         Facts { thread, current, runs_on, accounts, now: now(), skills, workspace }
     }
 }

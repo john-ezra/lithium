@@ -89,7 +89,6 @@ impl Screen {
             Command::NextPane | Command::PreviousPane => self.step_pane(app, command == Command::PreviousPane),
             Command::ZoomPane => self.zoom_pane(app),
             Command::ChoosePane => self.choose_contents(app),
-            Command::PaneMenu => self.pane_menu(app),
             Command::SplitLeft => self.split(app, PaneDirection::Left),
             Command::SplitUp => self.split(app, PaneDirection::Up),
             Command::SplitRight => self.split(app, PaneDirection::Right),

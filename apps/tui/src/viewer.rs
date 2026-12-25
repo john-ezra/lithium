@@ -862,14 +862,14 @@ mod tests {
         let mut thread = earlier();
         thread.items[1].text = "Read [Notes](./notes.md).".to_owned();
         let (app, _) = showing(160, 24, thread);
-        app.press("ctrl+alt+f");
+        crate::testing::shortcut(&app, "m l");
         app.press("enter");
         let passage = format!("**Start**\n\n{}\n{}End!", "long paragraph ".repeat(12), "another line\n".repeat(32));
         let file = format!("# Notes\nBefore {passage} after");
         app.proxy().send(replying(|asked| matches!(asked, ClientMessage::File(_)), Ok(file))).unwrap();
         settled(&app);
         app.press("p");
-        app.press("alt+o");
+        crate::testing::shortcut(&app, "w j");
         let frame = settled(&app);
         let at = |frame: &str, word: &str| {
             frame
@@ -908,7 +908,7 @@ mod tests {
         thread.items[1].text = "Changed `src/main.rs:3`.".to_owned();
         let start = thread_page(thread);
         let (app, machines, sent) = among(160, 24, start, &["mini"], |machines| machines.named("mini").unwrap());
-        app.press("ctrl+alt+f");
+        crate::testing::shortcut(&app, "m l");
         app.press("enter");
 
         let asked: Vec<_> = sent

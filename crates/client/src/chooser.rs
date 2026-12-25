@@ -142,7 +142,6 @@ pub fn available(facts: &impl Facts, command: Command) -> bool {
         Command::Model | Command::Effort | Command::Mode => can_choose(facts, command),
         Command::Worktree => !facts.starting() && facts.offers_worktree(),
         Command::Host => !facts.starting() && can_choose_host(facts),
-        Command::CycleHost => !facts.starting() && can_change_host(facts),
         _ => false,
     }
 }
@@ -174,13 +173,6 @@ pub(crate) fn can_choose_host(facts: &impl Facts) -> bool {
 /// Whether the new thread the page shows is to start in a new worktree.
 pub fn wants_worktree(facts: &impl Facts) -> bool {
     facts.shown().is_none() && facts.new_thread().worktree
-}
-
-/// The machine after the page's among those the new thread could run on, with its folder there.
-pub fn next_host(facts: &impl Facts) -> Option<FolderAt> {
-    let machines = facts.run_on();
-    let next = machines.iter().position(|at| at.machine == facts.on()).map_or(0, |at| at + 1);
-    machines.into_iter().cycle().nth(next)
 }
 
 /// What the page's thread, or its new thread, runs on, and its agent, while it can be chosen.

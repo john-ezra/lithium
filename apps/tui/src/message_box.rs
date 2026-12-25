@@ -572,7 +572,7 @@ mod tests {
             replying(asked, Ok(CommandList::Listed { commands: Vec::new(), skills }))
         };
         let move_to = |project: &str| {
-            app.press("ctrl+alt+k");
+            crate::testing::shortcut(&app, "p p");
             app.type_text(project);
             app.press("enter");
         };

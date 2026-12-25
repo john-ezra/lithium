@@ -227,7 +227,7 @@ mod tests {
             .send(GroupUpdate::Machines(MachinesListed { members: members.clone(), ..Default::default() }))
             .unwrap();
         settled(&app);
-        app.press("ctrl+alt+u");
+        crate::testing::shortcut(&app, "s u");
         settled(&app);
         reply(&app, MachinesRequest::List, MachinesAnswer::Machines { members, dialed_at: vec![], codes: vec![] });
         let disconnected = |outage| {

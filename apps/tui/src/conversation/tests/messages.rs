@@ -19,19 +19,19 @@ fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_remov
         app.proxy().send(message).unwrap();
     }
     app.type_text("draft");
-    app.press("alt+q");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(", changed");
     let editing = settled(&app);
     app.press("enter");
     let saved = settled(&app);
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
     app.feed(&[crate::testing::LEADER]);
     assert!(!sent.borrow().iter().any(|message| matches!(message, ClientMessage::RemoveWaiting(_))));
     app.press("esc");
     app.press("ctrl+g");
-    app.press("alt+shift+enter");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m s");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(" again");
     app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5), at: None })).unwrap();
     let gone = settled(&app);
@@ -151,7 +151,7 @@ fn a_turn_the_agent_starts_by_itself_shows_why_above_what_it_says_and_the_stop_k
     }
 
     let frame = settled(&app);
-    app.press("ctrl+alt+x");
+    crate::testing::shortcut(&app, "t x");
 
     assert!(in_order(&frame, &["Earlier answer", why, "The command printed marker-done."]), "{frame}");
     assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");

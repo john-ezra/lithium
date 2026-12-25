@@ -17,7 +17,7 @@ fn ctrl_t_chooses_the_thread_that_asks_and_enter_opens_it_once_the_daemon_has() 
         .unwrap();
     app.press("tab");
     settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("enter");
     let asked = settled(&app);
     let sent_asking = unnamed(&sent.borrow());
@@ -46,7 +46,7 @@ fn a_request_that_arrives_behind_the_list_requires_review_after_it_closes() {
         app.proxy().send(message).unwrap();
     }
     settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     for message in [started(3, ItemKind::ToolCall, WRITE), asks(4, WRITE, Some(ItemId(3)))] {
         app.proxy().send(message).unwrap();
     }
@@ -70,7 +70,7 @@ fn a_request_that_arrives_behind_the_list_requires_review_after_it_closes() {
 
 #[test]
 fn leaving_for_the_list_ends_review_whichever_way_the_user_returns() {
-    for back in ["escape", "alt+l", "enter"] {
+    for back in ["escape", "v l", "enter"] {
         let (app, sent) = asked();
         app.proxy().send(WorkspaceUpdate::ProjectListed { project: project(PROJECT) }).unwrap();
         app.proxy().send(listed(summary(1, PROJECT, "Earlier question", ThreadState::Asking))).unwrap();
@@ -83,8 +83,11 @@ fn leaving_for_the_list_ends_review_whichever_way_the_user_returns() {
                 .cloned()
                 .collect()
         };
-        app.press("alt+l");
-        app.press(back);
+        crate::testing::shortcut(&app, "v l");
+        match back {
+            "v l" => crate::testing::shortcut(&app, back),
+            key => app.press(key),
+        }
         app.press("right");
         app.press("enter");
         let sent_early = answers();

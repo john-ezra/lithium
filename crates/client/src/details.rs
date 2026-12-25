@@ -13,7 +13,7 @@ use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
 use crate::data::{Account, BackgroundCommand, ContextUsage, IssueLink, Limits, PullRequestLink, PullRequestStanding};
 use crate::data::{TerminalHint, Thread, Todo};
-use crate::keys::Command;
+use crate::keys::{Command, Host, entry_of};
 use crate::limits::{Fill, Gauge, LimitGauges, NOT_YET_KNOWN, fill, gauges};
 use crate::machine::ThreadAt;
 use crate::palette::Tone;
@@ -67,6 +67,8 @@ pub struct Workspace<'a> {
     pub panes: &'a Panes,
     /// The thread's changes can show, which takes a project.
     pub changes: bool,
+    /// The app, which has a row for each of the commands it has.
+    pub host: Host,
 }
 
 /// A command that opens something beside the thread, lit where what it opens shows. Choosing it runs the command.
@@ -284,7 +286,7 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Vec<Section<'a>> {
     .collect()
 }
 
-fn panes(Workspace { panes, changes }: &Workspace, thread: Option<&Thread>) -> Section<'static> {
+fn panes(Workspace { panes, changes, host }: &Workspace, thread: Option<&Thread>) -> Section<'static> {
     let terminals = thread.map_or(&[][..], |thread| &thread.terminals[..]);
     let hidden = terminals.iter().filter(|number| !panes.shows(Companion::Terminal(**number))).count();
     let terminal_open = panes.companions().into_iter().any(|pane| matches!(pane, Companion::Terminal(_)));
@@ -302,7 +304,7 @@ fn panes(Workspace { panes, changes }: &Workspace, thread: Option<&Thread>) -> S
         command,
         open,
     };
-    Section::Panes(rows.into_iter().filter(|row| row.3).map(row).collect())
+    Section::Panes(rows.into_iter().filter(|row| row.3 && entry_of(row.0).supported(*host)).map(row).collect())
 }
 
 fn title(thread: Option<&Thread>) -> String {
