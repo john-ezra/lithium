@@ -6,10 +6,10 @@ use ItemKind::{
 };
 use lithium_protocol::request;
 use lithium_protocol::{
-    AcceptedAnswers, AccountChange, Answer, Attachment, Bytes, CommandList, DaemonLine, Item, ItemId, ItemKind,
-    ItemState, Limit, LimitReading, Limits, ModelList, OrganizeAction, Reply, Request, RuntimeMode, Selection, SendId,
-    Setting, Settings, Streamed, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadUpdate, Todo, TodoState, Upload,
-    UsedPercent, Window,
+    AcceptedAnswers, AccountChange, AccountVariable, Answer, Attachment, Bytes, CommandList, DaemonLine, Item, ItemId,
+    ItemKind, ItemState, Limit, LimitReading, Limits, ModelList, OrganizeAction, Reply, Request, RuntimeMode,
+    SecretValue, Selection, SendId, Setting, Settings, Streamed, TaskStatus, Thread, ThreadEvent, ThreadId,
+    ThreadUpdate, Todo, TodoState, Upload, UsedPercent, Window, Workspace,
 };
 use lithiumd::{Adapter, Agents, Claude, Commander, Lister, Provider, ProviderParts};
 use serde::Deserialize;
@@ -2565,6 +2565,11 @@ fn a_line_from_claude_that_is_passed_over_is_logged_by_where_and_how_never_by_wh
 }
 
 fn stand_in(launches: &Path, first: &str) -> Claude {
+    stand_in_after(launches, first, "")
+}
+
+/// A stand-in whose shell runs `before` as it starts, with the launches' file as its first argument.
+fn stand_in_after(launches: &Path, first: &str, before: &'static str) -> Claude {
     let (launches, first, sent) = (launches.to_owned(), first.to_owned(), sent_beside(launches));
     let command = move || {
         // `tool("sh")` runs Git's shell directly on Windows, without the `bin\sh.exe` wrapper that otherwise keeps
@@ -2573,7 +2578,7 @@ fn stand_in(launches: &Path, first: &str) -> Claude {
         command
             .env("PATH", lithium_testing::tools_path())
             .arg("-c")
-            .arg(format!("{}{STAND_IN}", lithium_testing::NAMING))
+            .arg(format!("{}{before}{STAND_IN}", lithium_testing::NAMING))
             .arg("stand-in")
             .arg(&launches)
             .arg(&first)
@@ -2583,19 +2588,9 @@ fn stand_in(launches: &Path, first: &str) -> Claude {
     Claude::spawning(command)
 }
 
-fn stand_in_agents(launches: &Path) -> Agents {
-    let claude = stand_in(launches, "lasts");
-    Agents::new().register("claude", move |folder, kept| Box::new(claude.agent(folder, kept)))
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claude_with_lithiums_guidance() {
-    let path = SocketPath::new();
-    let launches = path.folder().join("launches");
-    let file = path.folder().join("append.md");
-    std::fs::write(&file, "From the file.\n").unwrap();
-    let claude = stand_in(&launches, "lasts");
-    let provider = Provider {
+/// Claude as the daemon provides it, with accounts that have launch options, and nothing but conversations started.
+fn with_launch_options(claude: Claude) -> Provider {
+    Provider {
         name: "Claude".to_owned(),
         programs: &[],
         hears_limits: false,
@@ -2619,7 +2614,132 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
                 writer: None,
             }
         }),
+    }
+}
+
+async fn change_account(client: &mut Client, change: AccountChange) {
+    let changed = client.call(request::ChangeAccount { change }).await;
+    changed.unwrap_or_else(|failure| panic!("the change was refused: {}", failure.message));
+}
+
+fn variable(name: &str, sensitive: bool, value: &str) -> AccountChange {
+    let (account, name, value) = ("claude_proxy".to_owned(), name.to_owned(), SecretValue(value.to_owned()));
+    AccountChange::SetVariable { account, name, sensitive, value }
+}
+
+/// Claude enabled, with a preset named Proxy.
+async fn with_a_preset(path: &SocketPath, claude: Claude) -> Client {
+    crate::client::start_daemon(path, Agents::new().provide("claude", with_launch_options(claude)));
+    let mut client = Client::join(&path.0).await;
+    change_account(&mut client, AccountChange::SetProviderEnabled { provider: "claude".to_owned(), enabled: true })
+        .await;
+    change_account(&mut client, AccountChange::Add { provider: "claude".to_owned(), name: "Proxy".to_owned() }).await;
+    client
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accounts_variables_are_what_its_claude_starts_with_on_the_turn_after_each_change() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    let started_with =
+        r#"printf '%s,%s,%s\n' "${ENDPOINT-unset}" "${TOKEN-unset}" "${EMPTY-unset}" >> "$1.variables"; "#;
+    let mut client = with_a_preset(&path, stand_in_after(&launches, "lasts", started_with)).await;
+    change_account(&mut client, variable("ENDPOINT", false, "http://proxy.example")).await;
+    change_account(&mut client, variable("TOKEN", true, "first-token")).await;
+    change_account(&mut client, variable("EMPTY", false, "")).await;
+    let mut thread = client.start("claude_proxy", &temp_folder()).await;
+
+    client.exchange(&mut thread, "First").await;
+    change_account(&mut client, variable("TOKEN", true, "second-token")).await;
+    client.exchange(&mut thread, "Second").await;
+
+    let started = std::fs::read_to_string(launches.with_extension("variables")).unwrap();
+    let started: Vec<&str> = started.lines().collect();
+    assert_eq!(started, ["http://proxy.example,first-token,", "http://proxy.example,second-token,"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_removed_starts_nothing_more_by_its_variables_and_one_made_again_gives_its_threads_its_own() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    let started_with = r#"printf '%s\n' "${TOKEN-unset}" >> "$1.variables"; "#;
+    let mut client = with_a_preset(&path, stand_in_after(&launches, "lasts", started_with)).await;
+    change_account(&mut client, variable("TOKEN", true, "first-token")).await;
+    let mut thread = client.start("claude_proxy", &temp_folder()).await;
+    client.exchange(&mut thread, "First").await;
+
+    change_account(&mut client, AccountChange::Remove { account: "claude_proxy".to_owned() }).await;
+    client.exchange(&mut thread, "Second").await;
+    change_account(&mut client, AccountChange::Add { provider: "claude".to_owned(), name: "Proxy".to_owned() }).await;
+    change_account(&mut client, variable("TOKEN", true, "second-token")).await;
+    client.exchange(&mut thread, "Third").await;
+
+    let started = std::fs::read_to_string(launches.with_extension("variables")).unwrap();
+    let started: Vec<&str> = started.lines().collect();
+    let sent = std::fs::read_to_string(sent_beside(&launches)).unwrap();
+    let sent: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let sent: Vec<&str> = sent.iter().map(|message| message["message"]["content"].as_str().unwrap()).collect();
+    assert_eq!(
+        (started, sent),
+        (vec!["first-token", "second-token"], vec!["First", "Third"]),
+        "a program went on with a removed account's variables, or the thread did not take up the account made again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sensitive_value_is_kept_in_a_private_file_of_its_own_and_told_to_no_one() {
+    let path = SocketPath::new();
+    let mut client = with_a_preset(&path, stand_in(&path.folder().join("launches"), "lasts")).await;
+    change_account(&mut client, variable("ENDPOINT", false, "http://proxy.example")).await;
+    change_account(&mut client, variable("TOKEN", true, "the-sensitive-value")).await;
+
+    let shown = Client::join(&path.0).await.workspace_asked(request::Workspace { variables: true }).await;
+    let read = Client::join(&path.0).await.workspace().await;
+
+    let preset = |workspace: &Workspace| workspace.accounts.iter().find(|a| a.id == "claude_proxy").unwrap().clone();
+    let plain = AccountVariable {
+        name: "ENDPOINT".to_owned(),
+        sensitive: false,
+        value: Some("http://proxy.example".to_owned()),
     };
+    let sensitive = AccountVariable { name: "TOKEN".to_owned(), sensitive: true, value: None };
+    assert_eq!(preset(&shown).variables, [plain, sensitive]);
+    assert_eq!(preset(&read).variables, [], "a reader that shows no launch options was told the variables");
+    assert!(!serde_json::to_string(&shown).unwrap().contains("the-sensitive-value"));
+    let accounts = std::fs::read_to_string(path.state().join("accounts.json")).unwrap();
+    assert!(!accounts.contains("the-sensitive-value"), "{accounts}");
+    let secrets = path.state().join("secrets");
+    let kept = |folder: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()).collect()
+    };
+    let files = kept(&secrets);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "the-sensitive-value");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&secrets), mode(&files[0])), (0o700, 0o600));
+    }
+
+    let (account, name) = ("claude_proxy".to_owned(), "TOKEN".to_owned());
+    change_account(&mut client, AccountChange::RemoveVariable { account, name }).await;
+
+    assert_eq!(kept(&secrets), Vec::<PathBuf>::new(), "the value outlived its variable");
+}
+
+fn stand_in_agents(launches: &Path) -> Agents {
+    let claude = stand_in(launches, "lasts");
+    Agents::new().register("claude", move |folder, kept| Box::new(claude.agent(folder, kept)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claude_with_lithiums_guidance() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    let file = path.folder().join("append.md");
+    std::fs::write(&file, "From the file.\n").unwrap();
+    let provider = with_launch_options(stand_in(&launches, "lasts"));
     crate::client::start_daemon(&path, Agents::new().provide("claude", provider));
     let mut client = Client::join(&path.0).await;
     let change = AccountChange::SetProviderEnabled { provider: "claude".to_owned(), enabled: true };

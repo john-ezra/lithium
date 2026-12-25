@@ -24,6 +24,8 @@ The machine running a thread saves messages, attachments and tool results so you
 
 Lithium reads files to show their contents and changes. Local Git snapshots for diffs and rewinds include untracked files unless Git ignores them.
 
+A variable you give an account in **Launch options** stays on the machine running that account. Its name and a plain value are saved with the settings. A sensitive value is saved in a file of its own that only your user can read, and Lithium gives it only to the provider programs it starts for that account. Lithium itself never shows or sends the value. The provider’s program can pass it to the commands it runs, keep it in its own files or print it in an error, and Lithium shows what that program says like the rest of its output. Removing the variable or the account deletes the saved value.
+
 Lithium keeps conversations out of diagnostic logs. Terminal history can include secrets printed on screen. Lithium clears that history when you end the terminal, its shell exits or you archive or delete the thread.
 
 ## What deletion removes
@@ -42,13 +44,13 @@ A Worker can receive delegated tasks. It sees the task, its context and the file
 
 Your hub decides each machine’s kind and passes along a full member’s requests for remote updates, startup at login and library settings. It can read the requests and replies it forwards over encrypted links. These can include installed versions, skill names, file paths and configuration choices. When the hub forwards a library conflict review between other machines, the owner leaves out the file excerpts. Each machine downloads its own updates.
 
-In **Settings > Accounts**, each reachable machine checks the status of its enabled Claude and Codex logins. **Show addresses** there and **Show accounts** in **Settings > Providers** ask for identities on the selected machine. Only the requesting interface receives the results. Lithium does not save them. Labels you give separate accounts are visible to linked interfaces and agents choosing where to run work.
+In **Settings > Accounts**, each reachable machine checks the status of its enabled Claude and Codex logins. **Show addresses** there and **Show accounts** in **Settings > Providers** ask for identities on the selected machine. Only the requesting interface receives the results. Lithium does not save them. Labels you give separate accounts are visible to linked interfaces and agents choosing where to run work. An interface managing a machine also sees the names of its accounts’ variables and the values you left plain. Sensitive values are never sent to an interface, another machine or an agent.
 
 Connecting an account starts the provider’s own sign-in program on the machine you choose. Its private terminal sends the screen directly to your interface and returns your input over the same connection. A sign-in link you open goes to your local browser. Lithium keeps this interaction out of conversations, terminal history and diagnostic logs. Each provider stores its credentials on the machine running its program. Removing an account from Lithium leaves that sign-in and its folder in place.
 
 In versions with group discovery, choosing Tailscale checks your own online devices for a running copy of Lithium. A daemon on Tailscale can answer these requests before you enable pairing. Both devices must be signed in as the same Tailscale user. Shared and tagged devices are excluded. The encrypted preview includes the machine’s name, public key, kind and pairing availability. For a group it also includes the group ID, hub and member names. It grants no access to projects or conversations.
 
-When you add a separate account, Lithium reads that provider’s native settings on the machine running it and updates shared preferences there. Linked interfaces can see the model, effort, theme and whether attribution is off. Editing a group default shares that preference with the hub and other members. Each machine keeps a local record of inherited values and overrides. Custom attribution text, commands, environment variables, permissions and credentials stay out of this exchange.
+When you add a separate account, Lithium reads that provider’s native settings on the machine running it and updates shared preferences there. Linked interfaces can see the model, effort, theme and whether attribution is off. Editing a group default shares that preference with the hub and other members. Each machine keeps a local record of inherited values and overrides. Custom attribution text, commands, permissions, credentials and the environment variables in the provider’s own settings stay out of this exchange.
 
 Members exchange addresses, public keys and available Tailscale device IDs. If you enable Tailscale pairing requests, a device signed in to the same Tailscale account can ask to pair without a code. It joins only after you approve it on the accepting machine. You can require a code instead.
 

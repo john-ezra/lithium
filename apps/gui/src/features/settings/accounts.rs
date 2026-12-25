@@ -1,10 +1,14 @@
 //! Launch options stay on the selected machine as conversations and connections change.
+//!
+//! What is asked is typed in a text field, but for a variable's sensitive value, which is typed or pasted into
+//! [`SecretInput`], as the request view's masked field is: only a dot for each character is drawn, and no field's
+//! undo, selection or clipboard ever holds the value.
 
 use super::{Act, Line, Mark, Settings};
 use crate::conversation::now_ms;
 use crate::daemons::Daemons;
 use crate::feature::Confirmation;
-use crate::keys::Hint;
+use crate::keys::{self, Hint};
 use crate::look::{self, UNIT};
 use crate::measure::Shaped;
 use gpui::{
@@ -18,7 +22,8 @@ use lithium_client::limits::{self, Form};
 use lithium_client::machine::Machine;
 use lithium_client::models::provider_name;
 use lithium_client::response::Response;
-use lithium_client::settings::launch::{self, Action, LaunchAsk, removal_question};
+use lithium_client::review::secret::SecretInput;
+use lithium_client::settings::launch::{self, Action, LaunchAsk};
 
 pub type Row = launch::Row<usize>;
 
@@ -29,13 +34,22 @@ pub struct Accounts {
     asking: Option<(LaunchAsk, String)>,
     /// The field the answer is typed in.
     field: Entity<InputState>,
+    /// What is typed of a variable's sensitive value, in place of the field.
+    secret: SecretInput,
     /// The changes asked, by ticket.
     changing: Vec<Ticket>,
     said: Option<String>,
-    /// The account a removal was asked to confirm, by id.
-    removing: Option<String>,
+    /// The removal asked to be confirmed.
+    removing: Option<AccountChange>,
     /// How wide an account's row has for its name and its limits, as last laid out.
     room: Pixels,
+}
+
+/// What is typed in answer to what is asked.
+pub enum Typed<'a> {
+    Field(&'a Entity<InputState>),
+    /// A dot for each character of a sensitive value.
+    Masked(String),
 }
 
 /// This machine's accounts, in the order shown.
@@ -52,6 +66,7 @@ impl Accounts {
             options: launch::Options::default(),
             asking: None,
             field,
+            secret: SecretInput::default(),
             changing: Vec::new(),
             said: None,
             removing: None,
@@ -135,15 +150,15 @@ impl Accounts {
 
     /// Whether something is typed where a launch option is asked.
     pub fn has_input(&self, cx: &App) -> bool {
-        self.asking.is_some() && !self.field.read(cx).value().is_empty()
+        self.asking.is_some() && !(self.field.read(cx).value().is_empty() && self.secret.is_empty())
     }
 
     pub fn take_said(&mut self) -> Option<String> {
         self.said.take()
     }
 
-    /// What is asked, and the field its answer is typed in, which has the keys while it is asked.
-    pub fn prompt(&self, cx: &App) -> Option<(String, &Entity<InputState>)> {
+    /// What is asked, and what is typed in answer: in the field, which has the keys while it is asked, or masked.
+    pub fn prompt(&self, cx: &App) -> Option<(String, Typed<'_>)> {
         let (asking, id) = self.asking.as_ref()?;
         let accounts = accounts(self.machine, cx);
         let account = accounts.iter().find(|account| account.id == *id);
@@ -153,19 +168,26 @@ impl Accounts {
             }
             _ => account.map_or_else(String::new, |account| account.name.clone()),
         };
-        Some((asking.question(&of), &self.field))
+        let typed = if asking.masked() { Typed::Masked(self.secret.masked(64)) } else { Typed::Field(&self.field) };
+        Some((asking.question(&of), typed))
     }
 
-    /// The field's focus, while something is asked.
+    /// The field's focus, while something is asked that is typed in it. Settings has the keys of a sensitive value.
     pub fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
-        self.asking.as_ref().map(|_| self.field.read(cx).focus_handle(cx))
+        let (asking, _) = self.asking.as_ref()?;
+        (!asking.masked()).then(|| self.field.read(cx).focus_handle(cx))
     }
 
-    /// Asks it, with the answer as it stands typed in the field, which takes the keys.
+    /// Asks it, with the answer as it stands typed in the field.
     fn ask(&mut self, asking: LaunchAsk, of: String, typed: String, window: &mut Window, cx: &mut App) {
+        self.secret.clear();
         self.asking = Some((asking, of));
         self.field.update(cx, |field, cx| field.set_value(typed, window, cx));
-        window.focus(&self.field.focus_handle(cx), cx);
+    }
+
+    /// Whether nothing but spaces is typed in answer to `asking`.
+    fn blank(&self, asking: &LaunchAsk, cx: &App) -> bool {
+        if asking.masked() { self.secret.is_blank() } else { self.field.read(cx).value().trim().is_empty() }
     }
 
     pub fn chose(&mut self, row: Row, inherit: bool, window: &mut Window, cx: &mut App) {
@@ -178,9 +200,10 @@ impl Accounts {
         }
     }
 
-    /// A letter on the row marked: `a` adds a preset of its provider, `r` renames it, `d` removes it, as confirmed.
-    /// While something is asked, Enter answers it and Escape lets it go, and the field types every other key. Says
-    /// whether it took the key, and what to confirm.
+    /// A letter on the row marked: `a` adds a preset of its provider, `r` renames it, `d` removes it or the variable,
+    /// as confirmed. While something is asked, Enter answers it, Escape lets it go, and Tab turns a variable's value
+    /// sensitive or plain; the field types every other key, but for a sensitive value, typed here. Says whether it
+    /// took the key, and what to confirm.
     pub fn key(
         &mut self,
         keystroke: &Keystroke,
@@ -188,21 +211,44 @@ impl Accounts {
         window: &mut Window,
         cx: &mut App,
     ) -> (bool, Option<Confirmation>) {
-        if let Some((asking, of)) = &self.asking {
+        if let Some((mut asking, of)) = self.asking.take() {
             let plain = !keystroke.modifiers.modified();
+            let masked = asking.masked();
             match keystroke.key.as_str() {
-                "escape" if plain => self.asking = None,
+                "escape" if plain => self.secret.clear(),
                 "enter" if plain => {
-                    let (of, typed) = (of.clone(), self.field.read(cx).value().to_string());
-                    match asking.change(of, typed) {
-                        Ok(change) => {
-                            self.asking = None;
-                            self.change(change, cx);
-                        }
-                        Err(why) => self.said = Some(why),
+                    let typed = if masked { self.secret.take().0 } else { self.field.read(cx).value().to_string() };
+                    match asking.answer(of.clone(), typed) {
+                        Ok(Some(Action::Change(change))) => self.change(change, cx),
+                        Ok(Some(Action::Ask(next, of, typed))) => self.ask(next, of, typed, window, cx),
+                        Ok(None) => {}
+                        Err(why) => (self.said, self.asking) = (Some(why), Some((asking, of))),
                     }
                 }
-                _ => return (false, None),
+                "tab" if plain && asking.turns().is_some() => {
+                    // What stands typed turns sensitive with it. Nothing typed masked ever turns plain.
+                    self.secret.clear();
+                    if asking.turn() == Some(true) {
+                        self.secret.paste(&self.field.read(cx).value());
+                    }
+                    self.field.update(cx, |field, cx| field.set_value("", window, cx));
+                    self.asking = Some((asking, of));
+                }
+                _ if masked => {
+                    if keys::typed(keystroke, false).is_some_and(|press| press.matches("ctrl+v")) {
+                        if let Some(text) = cx.read_from_clipboard().and_then(|clipboard| clipboard.text()) {
+                            self.secret.paste(&text);
+                        }
+                    } else if let Some(press) = keys::typed(keystroke, false) {
+                        self.secret.key(&press);
+                    }
+                    self.said = self.secret.issue().map(str::to_owned);
+                    self.asking = Some((asking, of));
+                }
+                _ => {
+                    self.asking = Some((asking, of));
+                    return (false, None);
+                }
             }
             return (true, None);
         }
@@ -213,19 +259,17 @@ impl Accounts {
             self.chose(row, true, window, cx);
             return (true, None);
         }
-        let Some(Row::Account(at)) = row else { return (false, None) };
-        let Some(account) = accounts(self.machine, cx).get(at).cloned() else { return (false, None) };
-        match keystroke.key.as_str() {
-            "a" if account.arguments.is_some() => {
+        let Some(row) = row else { return (false, None) };
+        let Some(account) = accounts(self.machine, cx).get(*row.account()).cloned() else { return (false, None) };
+        match (row, keystroke.key.as_str()) {
+            (Row::Account(_), "a") if account.arguments.is_some() => {
                 self.ask(LaunchAsk::NewName, account.provider, String::new(), window, cx);
             }
-            "r" => self.ask(LaunchAsk::Rename, account.id, account.name, window, cx),
-            "d" if !account.is_first() => {
-                self.removing = Some(account.id.clone());
-                let provider = provider_name(&account.provider);
-                let question = removal_question(provider, &account.name, account.isolated);
-                let confirmation = Confirmation::new(question, "", ["Keep", "Remove"]);
-                return (true, Some(confirmation));
+            (Row::Account(_), "r") => self.ask(LaunchAsk::Rename, account.id, account.name, window, cx),
+            (_, "d") => {
+                let Some((change, question)) = row.removal(&account) else { return (false, None) };
+                self.removing = Some(change);
+                return (true, Some(Confirmation::new(question, "", ["Keep", "Remove"])));
             }
             _ => return (false, None),
         }
@@ -238,8 +282,8 @@ impl Accounts {
     }
 
     pub fn confirmed(&mut self, cx: &App) {
-        if let Some(account) = self.removing.take() {
-            self.change(AccountChange::Remove { account }, cx);
+        if let Some(change) = self.removing.take() {
+            self.change(change, cx);
         }
     }
 
@@ -267,8 +311,9 @@ impl Accounts {
     /// The keys of the row marked, or of what is asked.
     pub fn hints(&self, row: Option<Row>, cx: &App) -> Vec<Hint> {
         if let Some((ask, _)) = &self.asking {
-            let action = ask.submit(&self.field.read(cx).value());
-            return vec![Hint::own("enter", action), Hint::own("esc", "cancel")];
+            let mut hints = vec![Hint::own("enter", ask.submit(self.blank(ask, cx))), Hint::own("esc", "cancel")];
+            hints.extend(ask.turns().map(|turn| Hint::own("tab", turn)));
+            return hints;
         }
         let Some(row) = row else { return Vec::new() };
         accounts(self.machine, cx).get(*row.account()).map(|account| row.hints(account)).unwrap_or_default()

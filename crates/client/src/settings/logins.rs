@@ -528,6 +528,7 @@ mod tests {
                 missing_programs: vec![],
                 name: "Claude".into(),
                 arguments: None,
+                variables: Vec::new(),
                 limits: crate::data::Limits::NotYetKnown,
             }]),
         };

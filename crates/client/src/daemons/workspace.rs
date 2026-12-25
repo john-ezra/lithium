@@ -16,12 +16,13 @@ impl Daemons {
     /// Of a connection just up: its workspace's stream, and on this machine's own, the group's. Nothing where the link
     /// is down.
     pub(super) fn follow_workspace(&self, machine: Machine) {
-        let followed = self.subscribing(machine, request::Workspace {}, QUIET, move |daemons, _, said| {
-            if let Streamed::Item(update) = said {
-                daemons.workspace_changed(machine, update);
-            }
-            None
-        });
+        let followed =
+            self.subscribing(machine, request::Workspace { variables: true }, QUIET, move |daemons, _, said| {
+                if let Streamed::Item(update) = said {
+                    daemons.workspace_changed(machine, update);
+                }
+                None
+            });
         self.each[&machine].workspace.set(followed.ok().map(|ticket| RequestId(ticket.request)));
         // Another machine's daemon's group is that machine's own, which this one has no say in.
         if machine == Machine::HERE {

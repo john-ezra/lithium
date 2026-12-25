@@ -547,6 +547,7 @@ mod tests {
             missing_programs: vec![],
             name: "Codex".into(),
             arguments: None,
+            variables: Vec::new(),
             limits: Limits::NoSource,
         };
         let offer = WholeList { accounts: vec![account], ..Default::default() };

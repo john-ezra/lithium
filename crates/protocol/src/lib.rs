@@ -54,7 +54,8 @@ pub mod tools;
 mod usage;
 
 pub use account::{
-    Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource, ProviderSetting, SignIn,
+    Account, AccountChange, AccountPreference, AccountVariable, PreferenceEdit, PreferenceSource, ProviderSetting,
+    SignIn,
 };
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
 pub use attachment::{Attachment, ContentHash, Upload};
@@ -131,6 +132,8 @@ pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 
+pub const ACCOUNT_VARIABLES: &str = "account_variables";
+
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -151,6 +154,7 @@ impl Hello {
                 ADD_CHECKOUT.into(),
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
+                ACCOUNT_VARIABLES.into(),
             ],
         }
     }

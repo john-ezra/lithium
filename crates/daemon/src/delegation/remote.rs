@@ -284,7 +284,7 @@ impl RemoteDaemon {
 
     /// As it stands, read from its stream, which is left at once.
     pub(crate) async fn workspace(&mut self) -> io::Result<Workspace> {
-        let stream = self.send(request::Workspace {}).await?;
+        let stream = self.send(request::Workspace::default()).await?;
         let read = self.until(None, |line| match line {
             DaemonLine::Stream { stream: of, line } if of == stream => Some(line.read::<WorkspaceUpdate, ()>()),
             _ => None,

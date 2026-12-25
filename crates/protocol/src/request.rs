@@ -77,8 +77,13 @@ pub struct SideChat {
 }
 
 /// Opens the workspace's stream: what the daemon lists and offers, whole, then each change to it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Workspace {}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    /// Whether the accounts come with their variables. Only an interface asks, to show the machine's launch options:
+    /// a daemon or an agent that reads the workspace is told none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub variables: bool,
+}
 
 /// Opens the group's stream: the machines of this machine's group, then how the daemon may be reached, then each change
 /// to either. Refused over a link from another machine, whose clients have no say in this machine's group.

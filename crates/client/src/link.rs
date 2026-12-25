@@ -627,7 +627,7 @@ impl Link {
     /// What the daemon lists, read whole from the workspace's stream, which is left at once: the app opens its own once
     /// the link is carried. Every other line before it is held for the app.
     pub async fn list(&mut self) -> io::Result<(Vec<Project>, Vec<ThreadSummary>)> {
-        let asked = asking(request::Workspace {});
+        let asked = asking(request::Workspace::default());
         self.writer.write_all(&encode(&asked)).await?;
         let first = loop {
             match self.read().await? {
@@ -785,6 +785,16 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
                 && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_PROFILES) =>
         {
             let reason = Failure::refused("Update Lithium on that machine to add separate accounts.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
+        ClientMessage::ChangeAccount(ask)
+            if matches!(
+                ask.change,
+                lithium_protocol::AccountChange::SetVariable { .. }
+                    | lithium_protocol::AccountChange::RemoveVariable { .. }
+            ) && !hello.capabilities.iter().any(|name| name == lithium_protocol::ACCOUNT_VARIABLES) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to give accounts variables.");
             Some(ask.replier(line.id).reply((Err(reason), Default::default())))
         }
         ClientMessage::ProviderSignIn(ask) if !hello.capabilities.iter().any(|name| name == PROVIDER_SIGN_IN) => {

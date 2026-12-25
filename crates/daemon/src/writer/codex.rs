@@ -22,7 +22,7 @@ pub fn codex(git: &Git, launching: LaunchSetup) -> WriteFn {
     Arc::new(move |writing| {
         let setup = launching.now();
         let git = git.clone();
-        Box::pin(async move { write(&git, &setup, writing).await })
+        Box::pin(async move { write(&git, &setup?, writing).await })
     })
 }
 
@@ -76,7 +76,7 @@ async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value,
     args.push("-".into());
     let input = std::fs::File::open(&prompt_file).map_err(cannot)?;
     let ran =
-        git.program("codex", &folder, &args, Some(input), |command| account.apply_home(command), WRITING_LIMIT).await?;
+        git.program("codex", &folder, &args, Some(input), |command| account.apply(command), WRITING_LIMIT).await?;
     if !ran.status.success() {
         let said = printed_text(&ran.stderr, &ran.stdout);
         return Err(match said.is_empty() {
@@ -91,8 +91,7 @@ async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value,
 async fn enabled_servers(git: &Git, account: &Setup, folder: &Path) -> Vec<String> {
     let mut args = shared(&account.arguments, &LISTING);
     args.extend(NO_PLUGINS.iter().copied().chain(["mcp", "list", "--json"]).map(String::from));
-    let Ok(listed) =
-        git.program("codex", folder, &args, None, |command| account.apply_home(command), LISTING_LIMIT).await
+    let Ok(listed) = git.program("codex", folder, &args, None, |command| account.apply(command), LISTING_LIMIT).await
     else {
         return Vec::new();
     };

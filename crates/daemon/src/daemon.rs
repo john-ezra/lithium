@@ -277,6 +277,7 @@ impl Daemon {
         })?;
         let accounts = Accounts::open(
             store.accounts().to_owned(),
+            crate::secrets::Secrets::open(store.secrets())?,
             &agents,
             list.clone(),
             machines.standing().takes_work(),
@@ -1588,7 +1589,7 @@ mod tests {
         with_providers(&directory, |_, daemon| {
             let agents = daemon.agents();
             assert_eq!(agents.offered(), ["claude", "claude_work"]);
-            assert_eq!(agents.launching("claude_work").now().arguments, ["--verbose"]);
+            assert_eq!(agents.launching("claude_work").now().unwrap().arguments, ["--verbose"]);
             let settings = std::fs::read_to_string(&path).unwrap();
             assert!(!settings.contains("old-variable") && !settings.contains("old-key"));
             #[cfg(unix)]

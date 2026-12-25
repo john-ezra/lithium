@@ -453,6 +453,7 @@ fn reconnect_uses_the_focused_side_chats_own_login() {
         missing_programs: vec![],
         name: id.into(),
         arguments: Some(String::new()),
+        variables: Vec::new(),
         limits: Limits::NoSource,
     };
     let agents = vec!["claude".into(), "work".into()];

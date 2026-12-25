@@ -409,6 +409,7 @@ mod tests {
             preferences: Vec::new(),
             missing_programs: Vec::new(),
             arguments: None,
+            variables: Vec::new(),
             limits: Limits::NoSource,
         }];
         let mut setup = Welcome::open(Machine::HERE, true, true);

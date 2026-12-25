@@ -171,9 +171,10 @@ impl OpenRequest {
     }
 }
 
-pub(crate) static CLIENT_APP: std::sync::LazyLock<(&str, String)> = std::sync::LazyLock::new(|| {
-    ("CLAUDE_AGENT_SDK_CLIENT_APP", format!("lithium/{}", lithium_protocol::PACKAGE_VERSION))
-});
+const CLIENT_APP_VARIABLE: &str = "CLAUDE_AGENT_SDK_CLIENT_APP";
+
+pub(crate) static CLIENT_APP: std::sync::LazyLock<(&str, String)> =
+    std::sync::LazyLock::new(|| (CLIENT_APP_VARIABLE, format!("lithium/{}", lithium_protocol::PACKAGE_VERSION)));
 
 type Pipes = dyn Fn(&Command) -> io::Result<Adapter> + Send + Sync;
 
@@ -865,8 +866,8 @@ impl ClaudeAgent {
         let provider = self.claude.launching.generation();
         let login = self.claude.launching.login_generation();
         let mut command = (self.claude.command)().map_err(|error| TurnFailed(error.to_string()))?;
-        let setup = self.claude.launching.now();
-        setup.apply_home(&mut command);
+        let setup = self.claude.launching.now().map_err(TurnFailed)?;
+        setup.apply(&mut command);
         let arguments = setup.arguments;
         let _settings = launch::configure(&mut command, self, &on, &arguments, &purpose).map_err(TurnFailed)?;
         let mut turn = match purpose {

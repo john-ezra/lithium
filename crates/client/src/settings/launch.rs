@@ -1,10 +1,16 @@
 //! Launch options and the scope of a native provider preference. Only the machine that owns the account
 //! knows whether a value is shared or overridden, and whether it can be changed.
+//!
+//! A variable's sensitive value is typed in a [`crate::review::secret::SecretInput`], which [`LaunchAsk::masked`] asks
+//! for, and is told to the account's machine once, as it is saved. That machine never tells it back, so nothing here
+//! or in an interface can show one.
 
 use crate::data::{
-    Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource as Source, ProviderSetting as Key,
+    Account, AccountChange, AccountPreference, AccountVariable, PreferenceEdit, PreferenceSource as Source,
+    ProviderSetting as Key, SecretValue,
 };
 use crate::keys::Hint;
+use crate::models::provider_name;
 
 /// What launch options ask to be typed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,6 +20,17 @@ pub enum LaunchAsk {
     NewName,
     Rename,
     Arguments,
+    /// The name of a new variable of the account, which has those of `taken`.
+    NewVariable {
+        taken: Vec<String>,
+    },
+    /// The value of the account's variable. `saved` while the account keeps a sensitive value of it, which typing
+    /// nothing leaves as it is.
+    Variable {
+        name: String,
+        sensitive: bool,
+        saved: bool,
+    },
     Preference {
         before: AccountPreference,
         provider: String,
@@ -21,12 +38,33 @@ pub enum LaunchAsk {
 }
 
 impl LaunchAsk {
-    pub fn change(&self, target: String, typed: String) -> Result<AccountChange, String> {
-        Ok(match self {
+    /// What Enter does with what is typed: a change to ask of the daemon, the next thing to ask, or nothing. The
+    /// error says why it will not do.
+    pub fn answer(&self, target: String, typed: String) -> Result<Option<Action>, String> {
+        let change = match self {
             Self::NewAccount => AccountChange::AddProfile { provider: target, name: typed },
             Self::NewName => AccountChange::Add { provider: target, name: typed },
             Self::Rename => AccountChange::Rename { account: target, name: typed },
             Self::Arguments => AccountChange::SetArguments { account: target, arguments: typed },
+            Self::NewVariable { taken } => {
+                let name = typed.trim();
+                if !AccountVariable::named(name) {
+                    return Err(AccountVariable::NAMED.to_owned());
+                }
+                if taken.iter().any(|held| held == name) {
+                    return Err(format!("There is already a variable named {name}. Choose it to change its value."));
+                }
+                // A new variable starts sensitive, so that a key is hidden unless the user says it need not be.
+                let value = Self::Variable { name: name.to_owned(), sensitive: true, saved: false };
+                return Ok(Some(Action::Ask(value, target, String::new())));
+            }
+            Self::Variable { sensitive: true, saved: true, .. } if typed.trim().is_empty() => return Ok(None),
+            Self::Variable { name, sensitive, .. } => AccountChange::SetVariable {
+                account: target,
+                name: name.clone(),
+                sensitive: *sensitive,
+                value: SecretValue(typed),
+            },
             Self::Preference { before, provider } => {
                 let key = before.key;
                 let trimmed = typed.trim();
@@ -44,15 +82,42 @@ impl LaunchAsk {
                 };
                 set(target, before, edit)
             }
-        })
+        };
+        Ok(Some(Action::Change(change)))
     }
 
-    pub fn submit(&self, typed: &str) -> &'static str {
+    /// What Enter does, for the keys line. `blank` while nothing but spaces is typed.
+    pub fn submit(&self, blank: bool) -> &'static str {
         match self {
-            Self::Preference { before, .. } if before.source.shared() && typed.trim().is_empty() => "reset",
-            Self::Preference { .. } if typed.trim().is_empty() => "inherit",
+            Self::Preference { before, .. } if before.source.shared() && blank => "reset",
+            Self::Preference { .. } if blank => "inherit",
+            Self::NewVariable { .. } => "next",
+            Self::Variable { sensitive: true, saved: true, .. } if blank => "keep",
             _ => "save",
         }
+    }
+
+    /// Whether what is typed shows only as a mask, and so is typed in a [`crate::review::secret::SecretInput`] in
+    /// place of a field.
+    pub fn masked(&self) -> bool {
+        matches!(self, Self::Variable { sensitive: true, .. })
+    }
+
+    /// What Tab does while a variable's value is typed, for the keys line.
+    pub fn turns(&self) -> Option<&'static str> {
+        match self {
+            Self::Variable { sensitive: true, .. } => Some("make plain"),
+            Self::Variable { sensitive: false, .. } => Some("make sensitive"),
+            _ => None,
+        }
+    }
+
+    /// Tab: the value typed turns sensitive as it stands, or plain. One turned plain starts empty, so that nothing
+    /// typed masked ever shows, and a saved one has to be typed again. Says whether it is now sensitive.
+    pub fn turn(&mut self) -> Option<bool> {
+        let Self::Variable { sensitive, .. } = self else { return None };
+        *sensitive = !*sensitive;
+        Some(*sensitive)
     }
 
     pub fn question(&self, of: &str) -> String {
@@ -61,6 +126,12 @@ impl LaunchAsk {
             LaunchAsk::NewName => format!("Name of the new {of} preset: "),
             LaunchAsk::Rename => format!("New name for {of}: "),
             LaunchAsk::Arguments => format!("Launch arguments for {of}: "),
+            LaunchAsk::NewVariable { .. } => format!("Name of the new variable for {of}: "),
+            LaunchAsk::Variable { name, sensitive: true, saved: true } => {
+                format!("New sensitive value of {name} for {of}: ")
+            }
+            LaunchAsk::Variable { name, sensitive: true, .. } => format!("Sensitive value of {name} for {of}: "),
+            LaunchAsk::Variable { name, .. } => format!("Value of {name} for {of}: "),
             LaunchAsk::Preference { before, .. } => {
                 let key = before.key;
                 let scope = match before.source {
@@ -89,13 +160,19 @@ fn launch_label(account: &Account) -> String {
     }
 }
 
-pub fn removal_question(provider: &str, account: &str, isolated: bool) -> String {
-    if isolated {
-        return format!(
-            "Remove {account} from {provider}? Its threads will be unavailable after restart. Its folder and sign-in stay on this machine."
-        );
+fn removal_question(account: &Account) -> String {
+    let (provider, name) = (provider_name(&account.provider), &account.name);
+    // Its threads go on by what is left of it until the daemon restarts, which is nothing they may start by once its
+    // variables are gone.
+    let threads = if account.variables.is_empty() {
+        "Its threads will be unavailable after restart."
+    } else {
+        "Its variables are deleted, and its threads will be unavailable until it is added again."
+    };
+    if account.isolated {
+        return format!("Remove {name} from {provider}? {threads} Its folder and sign-in stay on this machine.");
     }
-    format!("Remove the {provider} preset {account}? Its threads will be unavailable after restart.")
+    format!("Remove the {provider} preset {name}? {threads}")
 }
 
 /// The terminal keeps a row by account id, the desktop by the account's place in the list.
@@ -104,6 +181,10 @@ pub enum Row<I> {
     NewAccount(I),
     Account(I),
     Arguments(I),
+    /// Under it, the account's variables. Enter adds one.
+    Variables(I),
+    /// The variable at this place among the account's.
+    Variable(I, usize),
     Preferences(I),
     Preference(I, Key),
 }
@@ -113,9 +194,37 @@ impl<I> Row<I> {
         match self {
             Self::Account(id)
             | Self::Arguments(id)
+            | Self::Variables(id)
+            | Self::Variable(id, _)
             | Self::NewAccount(id)
             | Self::Preferences(id)
             | Self::Preference(id, _) => id,
+        }
+    }
+
+    /// How many steps the row is set in under its account's own row.
+    pub fn depth(&self) -> u8 {
+        match self {
+            Self::Account(_) | Self::NewAccount(_) => 0,
+            Self::Arguments(_) | Self::Variables(_) | Self::Preferences(_) => 1,
+            Self::Variable(..) | Self::Preference(..) => 2,
+        }
+    }
+
+    /// What `d` on the row asks the daemon to remove, and the question that confirms it first.
+    pub fn removal(&self, account: &Account) -> Option<(AccountChange, String)> {
+        let id = account.id.clone();
+        match self {
+            Self::Account(_) if !account.is_first() => {
+                Some((AccountChange::Remove { account: id }, removal_question(account)))
+            }
+            Self::Variable(_, at) => {
+                let variable = account.variables.get(*at)?;
+                let saved = if variable.sensitive { " Its saved value is deleted." } else { "" };
+                let question = format!("Remove the variable {} from {}?{saved}", variable.name, account.name);
+                Some((AccountChange::RemoveVariable { account: id, name: variable.name.clone() }, question))
+            }
+            _ => None,
         }
     }
 
@@ -133,6 +242,8 @@ impl<I> Row<I> {
             }
             Self::NewAccount(_) => keys.push(Hint::own("enter", "add")),
             Self::Arguments(_) => keys.push(Hint::own("enter", "edit")),
+            Self::Variables(_) => keys.push(Hint::own("enter", "add")),
+            Self::Variable(..) => keys.extend([Hint::own("enter", "edit"), Hint::own("d", "remove")]),
             Self::Preferences(_) => keys.push(Hint::own("enter", "toggle")),
             Self::Preference(_, key) => {
                 if let Some(pref) = editable(account, *key) {
@@ -178,6 +289,20 @@ impl Options {
         if let Some(arguments) = &account.arguments {
             let said = if arguments.is_empty() { "none".to_owned() } else { arguments.clone() };
             lines.push(Line { row: Row::Arguments(id.clone()), name: "Launch arguments".into(), said });
+            let said = match account.variables.len() {
+                0 => "none".to_owned(),
+                count => count.to_string(),
+            };
+            lines.push(Line { row: Row::Variables(id.clone()), name: "Variables".into(), said });
+            lines.extend(account.variables.iter().enumerate().map(|(at, variable)| Line {
+                row: Row::Variable(id.clone(), at),
+                name: variable.name.clone(),
+                said: match &variable.value {
+                    _ if variable.sensitive => "Sensitive · saved".to_owned(),
+                    Some(value) if !value.is_empty() => value.clone(),
+                    _ => "(empty)".to_owned(),
+                },
+            }));
         }
         if (account.is_first() || account.isolated) && !account.preferences.is_empty() {
             let open = self.expanded.as_ref() == Some(&account.id);
@@ -203,6 +328,15 @@ impl Options {
             Row::Account(_) => None,
             Row::NewAccount(_) => Some(Action::Ask(LaunchAsk::NewAccount, account.provider.clone(), String::new())),
             Row::Arguments(_) => Some(Action::Ask(LaunchAsk::Arguments, id, account.arguments.clone()?)),
+            Row::Variables(_) => {
+                let taken = account.variables.iter().map(|variable| variable.name.clone()).collect();
+                Some(Action::Ask(LaunchAsk::NewVariable { taken }, id, String::new()))
+            }
+            Row::Variable(_, at) => {
+                let AccountVariable { name, sensitive, value } = account.variables.get(*at)?.clone();
+                let ask = LaunchAsk::Variable { name, sensitive, saved: sensitive };
+                Some(Action::Ask(ask, id, value.unwrap_or_default()))
+            }
             Row::Preferences(_) => {
                 self.expanded = (self.expanded.as_ref() != Some(&id)).then_some(id);
                 None
@@ -278,6 +412,7 @@ mod tests {
             }],
             missing_programs: vec![],
             arguments: None,
+            variables: Vec::new(),
             limits: crate::data::Limits::NotYetKnown,
         };
         let mut options = Options::default();
@@ -288,8 +423,11 @@ mod tests {
             else {
                 panic!("the model must be editable")
             };
+            let Ok(Some(Action::Change(change))) = ask.answer(target, "haiku".into()) else {
+                panic!("the model typed must be a change")
+            };
             assert_eq!(
-                ask.change(target, "haiku".into()).unwrap(),
+                change,
                 AccountChange::SetPreference {
                     account: "claude".into(),
                     before: account.preferences[0].clone(),

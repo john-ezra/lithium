@@ -1,4 +1,4 @@
-use crate::Limits;
+use crate::{Limits, SecretValue};
 use serde::{Deserialize, Serialize};
 
 /// Returned only to the interface that asked. A launch preset and the workspace listing never hold a login.
@@ -36,6 +36,10 @@ pub struct Account {
     /// Words split as a shell splits them; `None` for a provider whose program takes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
+    /// Told only on a workspace stream opened with [`crate::request::Workspace::variables`], which an interface that
+    /// shows the machine's launch options does; every other reader is told none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<AccountVariable>,
     pub limits: Limits,
 }
 
@@ -47,6 +51,31 @@ impl Account {
     /// The first account cannot be removed.
     pub fn is_first(&self) -> bool {
         self.id == self.provider
+    }
+}
+
+/// An environment variable of every program Lithium starts for the account's provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountVariable {
+    pub name: String,
+    pub sensitive: bool,
+    /// `None` for a sensitive one, whose value stays on the machine that runs the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+impl AccountVariable {
+    pub const LONGEST_NAME: usize = 128;
+
+    pub const NAMED: &str = "A variable's name starts with a letter or an underscore and holds only letters, digits \
+                             and underscores, 128 at most.";
+
+    /// A name every shell and program takes: a letter or an underscore, then letters, digits and underscores.
+    pub fn named(name: &str) -> bool {
+        let mut bytes = name.bytes();
+        name.len() <= Self::LONGEST_NAME
+            && bytes.next().is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     }
 }
 
@@ -85,6 +114,19 @@ pub enum AccountChange {
     SetArguments {
         account: String,
         arguments: String,
+    },
+    /// Adds the variable, or replaces the one of that name. Only of a daemon that offers
+    /// [`crate::ACCOUNT_VARIABLES`]. A sensitive value is kept apart from the accounts and never told again.
+    SetVariable {
+        account: String,
+        name: String,
+        sensitive: bool,
+        value: SecretValue,
+    },
+    /// Deletes the variable with its value. Only of a daemon that offers [`crate::ACCOUNT_VARIABLES`].
+    RemoveVariable {
+        account: String,
+        name: String,
     },
 }
 

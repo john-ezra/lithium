@@ -1,4 +1,4 @@
-use super::{BYPASS, CLIENT_APP, ClaudeAgent, Purpose, SessionSettings};
+use super::{BYPASS, CLIENT_APP, CLIENT_APP_VARIABLE, ClaudeAgent, Purpose, SessionSettings};
 use crate::accounts::from_home;
 use crate::git::actions::Scratch;
 use lithium_protocol::private_file;
@@ -53,6 +53,10 @@ pub(super) fn appended(arguments: &[String], folder: &Path) -> Result<Option<Str
     let texts: Vec<String> = [file, inline].into_iter().flatten().filter(|text| !text.is_empty()).collect();
     Ok((!texts.is_empty()).then(|| texts.join("\n\n")))
 }
+
+/// What [`private_environment`] and [`configure`] decide for every Claude that Lithium starts, after its account's
+/// variables: an account is refused a variable of one of these names, which could never take effect.
+pub(crate) const OWN: [&str; 4] = ["DEBUG", "BUN_ENABLE_CRASH_REPORTING", "PWD", CLIENT_APP_VARIABLE];
 
 pub(crate) fn private_environment(command: &mut Command) {
     // `DEBUG=1` in a shell has `claude` write a debug log of every session.

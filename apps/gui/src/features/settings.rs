@@ -424,6 +424,9 @@ impl Settings {
                 if let Some(accounts) = &mut self.accounts {
                     accounts.chose(row, false, window, cx);
                     self.said = accounts.take_said();
+                    // The field it is typed in has the keys, and Settings those of a sensitive value.
+                    let to = accounts.field_focus(cx).unwrap_or_else(|| self.focus.clone());
+                    window.focus(&to, cx);
                 }
             }
             Act::Updates(updates::Act::Manage(Manage::Install(only))) => {
@@ -501,6 +504,9 @@ impl Settings {
                 let name = match (mark, &self.accounts) {
                     (Mark::Act(Act::Account(accounts::Row::Account(of))), Some(accounts)) => {
                         accounts.account(of, name, window, cx)
+                    }
+                    (Mark::Act(Act::Account(row)), _) => {
+                        dialog::valued(*chosen, name.clone(), said.clone(), cx).pl(UNIT * 5. * f32::from(row.depth()))
                     }
                     _ => dialog::valued(*chosen, name.clone(), said.clone(), cx),
                 };
@@ -634,7 +640,7 @@ impl View for Settings {
                 Some(Act::Account(row)) => Some(row),
                 _ => None,
             };
-            let typing = accounts.typing();
+            let field = accounts.field_focus(cx).is_some();
             self.said = None;
             let lines = accounts.lines(cx);
             let row = row.or_else(|| match Self::marks(&lines).first() {
@@ -642,22 +648,23 @@ impl View for Settings {
                 _ => None,
             });
             let (taken, confirm) = accounts.key(keystroke, row, window, cx);
-            let asked = accounts.typing();
             if let Some(said) = accounts.take_said() {
                 self.said = Some(said);
             }
             if let Some(confirmation) = confirm {
                 cx.emit(Ask::Confirm(confirmation));
             }
-            if typing && !asked {
-                window.focus(&self.focus, cx);
+            // The field has the keys while something is typed in it, and Settings otherwise.
+            let to = accounts.field_focus(cx);
+            if field != to.is_some() {
+                window.focus(&to.unwrap_or_else(|| self.focus.clone()), cx);
             }
             if taken {
                 cx.notify();
                 return true;
             }
             // What is asked is typed in its field, which the key goes on to.
-            if typing {
+            if field {
                 return false;
             }
         }
@@ -914,7 +921,7 @@ impl Render for Settings {
         let rows: Vec<AnyElement> =
             lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, window, cx)).collect();
         // A field over the rows, as the palette sets its own.
-        let field = |question: Option<String>, input: &Entity<InputState>| {
+        let asked = |question: Option<String>, typed: AnyElement| {
             div()
                 .px(MARGIN)
                 .pb(UNIT * 2.)
@@ -924,11 +931,22 @@ impl Render for Settings {
                 .border_b_1()
                 .border_color(colors.border)
                 .children(question.map(|question| div().flex_none().line_height(LINE).child(question)))
-                .child(div().flex_1().min_w_0().child(Input::new(input).appearance(false)))
+                .child(div().flex_1().min_w_0().child(typed))
+        };
+        let field = |question: Option<String>, input: &Entity<InputState>| {
+            asked(question, Input::new(input).appearance(false).into_any_element())
         };
         let search = self.page.is_none().then(|| field(None, &self.search));
         let prompt = self.accounts.as_ref().and_then(|accounts| accounts.prompt(cx));
-        let prompt = prompt.map(|(question, input)| field(Some(question), input));
+        let prompt = prompt.map(|(question, typed)| match typed {
+            accounts::Typed::Field(input) => field(Some(question), input),
+            accounts::Typed::Masked(mask) => {
+                // As tall and as far in as the field it stands in for, so the rows under it stay put from a
+                // variable's name to its value.
+                let shown = div().h(UNIT * 8.).px(UNIT * 2.5).flex().items_center().truncate();
+                asked(Some(question), shown.child(format!("{mask}▏")).into_any_element())
+            }
+        });
         let body = match self.page {
             Some(Section::Projects) => self.projects.body(cx),
             _ => None,
