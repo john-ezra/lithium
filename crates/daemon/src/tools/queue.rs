@@ -3,12 +3,11 @@
 use super::Caller;
 use super::arguments::{count, invalid, item, needed, number, object, one_of, text, thread};
 use super::mcp::{Access, CallFuture, Failure, Tool};
+use super::target::{ENVIRONMENT, Target};
 use super::threads::questions_of;
-use crate::thread::Thread;
 use lithium_protocol::runs::RunStatus;
 use lithium_protocol::{ItemId, ItemKind, ItemState, Question, Reply, Thread as Snapshot};
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
 
 const LISTED_CHARS: usize = 1_000;
 const READ_CHARS: usize = 16_000;
@@ -22,16 +21,18 @@ const REQUEST_ACTIONS: &[&str] = &["list", "read", "respond"];
 pub(super) const QUEUE: Tool = Tool {
     name: "queue",
     title: "Manage a thread's queue",
-    description: "Manage a thread's queued messages. Omit `threadId` for this thread. list: send order, paged by \
-                  `cursor` and `limit`. read: up to 16,000 chars of one. edit: replace its `text`; attachments stay. \
-                  cancel. reorder: before `beforeRunId`, or to the end with null. promote_to_steer: send it now as \
-                  steering to active `targetRunId`. Writes fail once the run is no longer queued.",
+    description: "Manage a thread's queued messages. Omit `threadId` for this thread; with `environmentId`, the \
+                  thread is that machine's. list: send order, paged by `cursor` and `limit`. read: up to 16,000 chars \
+                  of one. edit: replace its `text`; attachments stay. cancel. reorder: before `beforeRunId`, or to \
+                  the end with null. promote_to_steer: send it now as steering to active `targetRunId`. Writes fail \
+                  once the run is no longer queued.",
     input: || {
         json!({
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": QUEUE_ACTIONS},
                 "threadId": {"type": "integer", "minimum": 0},
+                "environmentId": {"type": "string", "description": ENVIRONMENT},
                 "queuedRunId": {"type": "integer", "minimum": 0},
                 "text": {"type": "string", "maxLength": TEXT_LIMIT},
                 "beforeRunId": {"type": ["integer", "null"], "minimum": 0},
@@ -63,8 +64,7 @@ pub(super) const PENDING_REQUEST: Tool = Tool {
             "properties": {
                 "action": {"type": "string", "enum": REQUEST_ACTIONS},
                 "threadId": {"type": "integer", "minimum": 0},
-                "environmentId": {"type": "string", "description": "A machine `environment_links` lists, whose \
-                    thread `threadId` names, as `remoteChild` names a task delegated there."},
+                "environmentId": {"type": "string", "description": ENVIRONMENT},
                 "requestId": {"type": "integer", "minimum": 0},
                 "answers": {"type": "object", "additionalProperties": {"anyOf": [
                     {"type": "string"},
@@ -82,13 +82,19 @@ pub(super) const PENDING_REQUEST: Tool = Tool {
     call: pending_request,
 };
 
-fn target(caller: &Caller, arguments: &Map<String, Value>, acts: bool) -> Result<Arc<Thread>, Failure> {
-    let id = thread(arguments, "threadId")?.unwrap_or(caller.thread);
-    if acts { caller.acting_on(id) } else { caller.thread(id) }
-}
-
-fn gone(thread: &Thread) -> Failure {
-    Failure { code: "thread_not_found", message: format!("Thread {} is no longer available.", thread.id().0) }
+/// The thread a call names, which is the caller's own where it names none, for a call that changes it or one that
+/// only reads it.
+async fn target(caller: &Caller, arguments: &Map<String, Value>, acts: bool) -> Result<Target, Failure> {
+    let machine = text(arguments, "environmentId", usize::MAX)?;
+    // A thread of another machine is named by that machine's number for it, never by this thread's.
+    let id = match (thread(arguments, "threadId")?, &machine) {
+        (None, Some(_)) => return Err(invalid("`environmentId` needs the `threadId` of a thread there.".to_owned())),
+        (id, _) => id.unwrap_or(caller.thread),
+    };
+    match acts {
+        true => caller.acting_at(id, machine.as_deref()).await,
+        false => caller.target(id, machine.as_deref()).await,
+    }
 }
 
 /// The user's messages only; the daemon's own, which tell the agent of ended tasks, are left out.
@@ -105,8 +111,8 @@ fn entry(id: ItemId, text: &str, chars: usize) -> Value {
 fn queue(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let action = needed(one_of(&arguments, "action", QUEUE_ACTIONS)?, "action")?;
-        let target = target(&caller, &arguments, !matches!(action, "list" | "read"))?;
-        let waiting = target.read(queued).ok_or_else(|| gone(&target))?;
+        let mut target = target(&caller, &arguments, !matches!(action, "list" | "read")).await?;
+        let waiting = target.read(queued)?;
         if action == "list" {
             let cursor = number(&arguments, "cursor", 0)?.unwrap_or(0) as usize;
             let end = cursor.saturating_add(count(&arguments, "limit", LIST_LIMIT.0, LIST_LIMIT.1)?);
@@ -122,16 +128,14 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         }
         let refused = |message| Failure { code: "orchestration_error", message };
         found.ok_or_else(|| refused(format!("Queued run {} is not queued.", run.0)))?;
-        // The agent may have been handed it since the check above, and then the change does nothing.
-        let unchanged = |reason| refused(format!("Queued run {} was not changed: {reason}.", run.0));
         match action {
             "edit" => {
                 let text = needed(text(&arguments, "text", TEXT_LIMIT)?, "text")?;
-                target.edit_waiting(run, text.clone()).map_err(unchanged)?;
+                target.edit_waiting(run, text.clone()).await?;
                 Ok(entry(run, &text, READ_CHARS))
             }
             "cancel" => {
-                target.remove_waiting(run).map_err(unchanged)?;
+                target.remove_waiting(run).await?;
                 Ok(json!({"queuedRunId": run.0, "status": "cancelled"}))
             }
             "reorder" => {
@@ -141,7 +145,7 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                     let wake = |thread: &Snapshot| {
                         thread.waiting.iter().any(|waiting| waiting.id == before) && thread.is_wake(before)
                     };
-                    if target.read(wake).ok_or_else(|| gone(&target))? {
+                    if target.read(wake)? {
                         let message = "Queued messages cannot be reordered ahead of automatic completion delivery.";
                         return Err(refused(message.to_owned()));
                     }
@@ -149,18 +153,18 @@ fn queue(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
                         return Err(refused(format!("Queue target {} is not queued.", before.0)));
                     }
                 }
-                target.move_waiting(run, before).map_err(unchanged)?;
+                target.move_waiting(run, before).await?;
                 Ok(json!({"queuedRunId": run.0, "beforeRunId": before.map(|before| before.0)}))
             }
             _ => {
                 let turn = needed(item(&arguments, "targetRunId")?, "targetRunId")?;
-                let runs = target.read(Snapshot::runs).ok_or_else(|| gone(&target))?;
+                let runs = target.read(Snapshot::runs)?;
                 let active = |status| matches!(status, RunStatus::Running | RunStatus::Waiting);
                 if !runs.iter().any(|found| found.id == turn && active(found.status)) {
                     let message = format!("Run {} is not active, so nothing can steer it.", turn.0);
                     return Err(refused(message));
                 }
-                target.send_now(run, turn);
+                target.send_now(run, turn).await?;
                 Ok(json!({"queuedRunId": run.0, "targetRunId": turn.0}))
             }
         }
@@ -200,18 +204,7 @@ pub(super) fn open_requests(thread: &Snapshot) -> Vec<u64> {
 fn pending_request(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let action = needed(one_of(&arguments, "action", REQUEST_ACTIONS)?, "action")?;
-        let machine = text(&arguments, "environmentId", usize::MAX)?;
-        // A thread of another machine is named by that machine's number for it, never by this thread's.
-        let id = match (thread(&arguments, "threadId")?, &machine) {
-            (None, Some(_)) => {
-                return Err(invalid("`environmentId` needs the `threadId` of a thread there.".to_owned()));
-            }
-            (id, _) => id.unwrap_or(caller.thread),
-        };
-        let mut target = match action {
-            "respond" => caller.acting_at(id, machine.as_deref()).await?,
-            _ => caller.target(id, machine.as_deref()).await?,
-        };
+        let mut target = target(&caller, &arguments, action == "respond").await?;
         let asking = |item: &&lithium_protocol::Item| item.kind == ItemKind::Question;
         if action == "list" {
             return Ok(json!({"requestIds": target.read(open_requests)?}));

@@ -1,11 +1,14 @@
 //! What the daemon's tools and `lithium thread` say of a thread is read from here, so that both say the same. A message
 //! steered into a running turn joins that turn's run, so runs begin only at [`Thread::turns`].
 
-use crate::{Head, Item, ItemId, ItemKind, ItemState, Task, Thread, ThreadState};
+use crate::activity::ThreadActivity;
+use crate::{Head, Item, ItemId, ItemKind, ItemState, ProjectId, RuntimeMode, Task, Thread, ThreadId, ThreadState};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     Queued,
     Running,
@@ -42,6 +45,57 @@ pub struct Run {
     pub status: RunStatus,
     /// Empty for a queued run.
     pub items: std::ops::Range<usize>,
+}
+
+/// A thread as `thread_list` tells of it, kept as the thread's daemon read it so that another machine's daemon says
+/// the same of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedThread {
+    pub id: ThreadId,
+    pub project: ProjectId,
+    pub title: String,
+    /// As [`Thread::status`] gives it.
+    pub status: Option<RunStatus>,
+    pub activity: ThreadActivity,
+    pub blocked_on_thread_wait: bool,
+    pub agent: String,
+    pub model: Option<String>,
+    pub mode: Option<RuntimeMode>,
+    pub plan: Option<bool>,
+    pub settled: bool,
+    pub pinned: bool,
+    /// The thread that delegated a task to it.
+    pub parent: Option<ThreadId>,
+    pub items: usize,
+    pub latest_run: Option<ItemId>,
+}
+
+impl ListedThread {
+    pub fn status(&self) -> &'static str {
+        self.status.map_or("idle", RunStatus::name)
+    }
+
+    pub fn said(&self) -> Value {
+        json!({
+            "threadId": self.id.0,
+            "projectId": self.project.0,
+            "title": self.title,
+            "status": self.status(),
+            "activity": self.activity,
+            "activityCurrent": true,
+            "blockedOnThreadWait": self.blocked_on_thread_wait,
+            "providerInstanceId": self.agent,
+            "model": self.model,
+            "runtimeMode": self.mode,
+            "interactionMode": self.plan.map(|plan| if plan { "plan" } else { "default" }),
+            "settled": self.settled,
+            "pinned": self.pinned,
+            "parentThreadId": self.parent.map(|parent| parent.0),
+            "relationshipToParent": self.parent.map(|_| "subagent"),
+            "itemCount": self.items,
+            "latestRunId": self.latest_run.map(|run| run.0),
+        })
+    }
 }
 
 impl Thread {
@@ -112,34 +166,32 @@ impl Thread {
             && !self.awaits_a_command()
     }
 
-    pub fn listed(&self) -> Value {
+    pub fn listed(&self) -> ListedThread {
         let selection = self.selection.as_ref();
         let model = selection.and_then(|selection| selection.model.as_deref());
-        json!({
-            "threadId": self.id.0,
-            "projectId": self.project.0,
-            "title": self.title(),
-            "status": self.status().map_or("idle", RunStatus::name),
-            "activity": self.activity(),
-            "activityCurrent": true,
-            "blockedOnThreadWait": self.running_turn.is_some() && self.state() == ThreadState::Waiting,
-            "providerInstanceId": self.agent,
-            "model": model.or(self.settings.model.as_deref()),
-            "runtimeMode": selection.map(|selection| selection.mode),
-            "interactionMode": selection.map(|selection| if selection.plan { "plan" } else { "default" }),
-            "settled": self.place.settled.is_some(),
-            "pinned": self.place.pinned.is_some(),
-            "parentThreadId": self.delegated_from.as_ref().map(|from| from.thread.0),
-            "relationshipToParent": self.delegated_from.as_ref().map(|_| "subagent"),
-            "itemCount": self.items.len(),
-            "latestRunId": self.runs().last().map(|run| run.id.0),
-        })
+        ListedThread {
+            id: self.id,
+            project: self.project,
+            title: self.title().into_owned(),
+            status: self.status(),
+            activity: self.activity(),
+            blocked_on_thread_wait: self.running_turn.is_some() && self.state() == ThreadState::Waiting,
+            agent: self.agent.clone(),
+            model: model.or(self.settings.model.as_deref()).map(str::to_owned),
+            mode: selection.map(|selection| selection.mode),
+            plan: selection.map(|selection| selection.plan),
+            settled: self.place.settled.is_some(),
+            pinned: self.place.pinned.is_some(),
+            parent: self.delegated_from.as_ref().map(|from| from.thread),
+            items: self.items.len(),
+            latest_run: self.runs().last().map(|run| run.id),
+        }
     }
 
     pub fn detail(&self) -> Value {
         let runs = self.runs();
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
-        let mut detail = self.listed();
+        let mut detail = self.listed().said();
         detail["activeRunId"] = json!(active.map(|run| run.id.0));
         detail["branch"] = json!(match &self.head {
             Some(Head::Branch(branch)) => Some(branch),

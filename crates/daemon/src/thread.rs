@@ -686,9 +686,10 @@ impl Thread {
         Ok(state.log.at())
     }
 
-    pub(crate) fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> Result<(), String> {
+    pub(crate) fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> Result<At, String> {
         let state = &mut *self.record.peek();
-        state.turn.move_waiting(&mut state.log, message, before)
+        state.turn.move_waiting(&mut state.log, message, before)?;
+        Ok(state.log.at())
     }
 }
 

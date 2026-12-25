@@ -4,7 +4,8 @@ use super::Caller;
 use super::arguments::{count, flag, invalid, item, needed, number, one_of, text, thread, timeout};
 use super::delegate::NEXT;
 use super::mcp::{Access, CallFuture, Failure, Tool};
-use crate::delegation;
+use super::target::{ENVIRONMENT, Target};
+use crate::delegation::remote;
 use crate::thread::Thread;
 use lithium_protocol::runs::{Run, RunStatus, is_message, item_status, item_type};
 use lithium_protocol::{
@@ -12,7 +13,6 @@ use lithium_protocol::{
 };
 use serde_json::{Map, Value, json};
 use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
 
 /// Lithium's threads take only some of these.
 const STATUSES: &[&str] = &[
@@ -46,12 +46,15 @@ const REQUEST_LIMIT: usize = 256;
 pub(super) const LIST: Tool = Tool {
     name: "thread_list",
     title: "List threads",
-    description: "Lists threads with live activity, excluding archived threads, newest first, in one project, this thread's unless `projectId` names \
-                  another, or with `allProjects`. Page with `cursor`.",
+    description: "Lists threads with live activity, excluding archived threads, newest first, in one project, this \
+                  thread's unless `projectId` names another, or with `allProjects`. With `environmentId`, the \
+                  threads and projects are that machine's, and one of the two is needed. Page with `cursor`.",
     input: || {
         json!({
             "type": "object",
             "properties": {
+                "environmentId": {"type": "string", "description": "A machine `environment_links` lists, whose \
+                    threads these are."},
                 "projectId": {"type": "integer", "minimum": 0, "description": "Default: this thread's project."},
                 "allProjects": {"type": "boolean"},
                 "statuses": {"type": "array", "items": {"type": "string", "enum": STATUSES}, "maxItems": 10},
@@ -83,8 +86,7 @@ pub(super) const READ: Tool = Tool {
             "type": "object",
             "properties": {
                 "threadId": {"type": "integer", "minimum": 0},
-                "environmentId": {"type": "string", "description": "A machine `environment_links` lists, whose \
-                    thread this is, as a task delegated there names it."},
+                "environmentId": {"type": "string", "description": ENVIRONMENT},
                 "itemId": {"type": "integer", "minimum": 0},
                 "textOffset": {"type": "integer", "minimum": 0},
                 "view": {"type": "string", "enum": ["messages", "activity"]},
@@ -106,13 +108,14 @@ pub(super) const READ: Tool = Tool {
 pub(super) const WAIT_TOOL: Tool = Tool {
     name: "thread_wait",
     title: "Wait for a thread",
-    description: "Waits for a thread's run to finish. No `runId`: latest. Idle: at once. On timeout, with `next` end \
-                  your turn; without, call again.",
+    description: "Waits for a thread's run to finish, of this machine or of the one `environmentId` names. No \
+                  `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again.",
     input: || {
         json!({
             "type": "object",
             "properties": {
                 "threadId": {"type": "integer", "minimum": 0},
+                "environmentId": {"type": "string", "description": ENVIRONMENT},
                 "runId": {"type": "integer", "minimum": 0},
                 "timeoutMs": {"type": "number", "description": "At most 45000, 30000 unless given."},
                 "untilDelegatedWorkSettled": {"type": "boolean", "description": "Also wait for its delegated tasks \
@@ -130,15 +133,17 @@ pub(super) const WAIT_TOOL: Tool = Tool {
 pub(super) const INTERRUPT: Tool = Tool {
     name: "thread_interrupt",
     title: "Interrupt a thread",
-    description: "Interrupts a top-level thread's running turn. No `runId`: newest running turn. A queued `runId` is \
-                  taken out of the queue. No effect when idle. `stop`: stop the thread as the user's stop does: hold \
-                  its queue until the user resumes it, end its pull request watches, and stop its turn and every \
-                  task it delegated. For a delegate, use `task_cancel`.",
+    description: "Interrupts a top-level thread's running turn, of this machine or of the one `environmentId` names. \
+                  No `runId`: newest running turn. A queued `runId` is taken out of the queue. No effect when idle. \
+                  `stop`: stop the thread as the user's stop does: hold its queue until the user resumes it, end its \
+                  pull request watches, and stop its turn and every task it delegated. For a delegate, use \
+                  `task_cancel`.",
     input: || {
         json!({
             "type": "object",
             "properties": {
                 "threadId": {"type": "integer", "minimum": 0},
+                "environmentId": {"type": "string", "description": ENVIRONMENT},
                 "runId": {"type": "integer", "minimum": 0},
                 "reason": {"type": "string", "maxLength": REASON_LIMIT},
                 "stop": {"type": "boolean"},
@@ -156,15 +161,28 @@ pub(super) const INTERRUPT: Tool = Tool {
 fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
     Box::pin(async move {
         let everywhere = flag(&arguments, "allProjects")?;
-        let project = match number(&arguments, "projectId", 0)? {
-            Some(id) => {
-                let id = ProjectId(id as u64);
-                caller.daemon.project(id).ok_or_else(|| invalid(format!("Project {} was not found.", id.0)))?;
-                Some(id)
+        let machine = text(&arguments, "environmentId", usize::MAX)?;
+        let project = match (number(&arguments, "projectId", 0)?, &machine) {
+            _ if everywhere => None,
+            (Some(id), _) => Some(ProjectId(id as u64)),
+            (None, None) => caller.daemon.thread(caller.thread).map(|thread| thread.project()),
+            // A project there is numbered by that machine alone, so this thread's names none of them.
+            (None, Some(machine)) => {
+                let message = format!(
+                    "Pass `projectId`, a project of {machine}, or `allProjects`: this thread's project is numbered \
+                     by this machine alone."
+                );
+                return Err(Failure { code: "target_required", message });
             }
-            None => caller.daemon.thread(caller.thread).map(|thread| thread.project()),
         };
-        let project = project.filter(|_| !everywhere);
+        let threads = match &machine {
+            None => caller.daemon.listed(project),
+            Some(machine) => remote::listed(&caller.daemon.machines, machine, project).await?,
+        };
+        let threads = threads.ok_or_else(|| {
+            let on = machine.as_ref().map(|machine| format!(" on {machine}")).unwrap_or_default();
+            invalid(format!("Project {} was not found{on}.", project.unwrap_or_default().0))
+        })?;
         let statuses = match arguments.get("statuses") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(listed)) if listed.len() <= 10 => listed
@@ -182,31 +200,27 @@ fn list(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         };
         let cursor = number(&arguments, "cursor", 0)?.unwrap_or(0) as usize;
         let limit = count(&arguments, "limit", LIST_LIMIT.0, LIST_LIMIT.1)?;
-        let listed: Vec<Value> = caller
-            .daemon
-            .threads()
+        let listed: Vec<_> = threads
             .iter()
-            .rev()
-            .filter_map(|thread| thread.read(|thread| thread.place.archived.is_none().then(|| thread.listed()))?)
-            .filter(|listed| project.is_none_or(|project| listed["projectId"] == project.0))
-            .filter(|listed| subagents || listed["parentThreadId"].is_null())
-            .filter(|listed| settled.is_none_or(|settled| listed["settled"] == settled))
-            .filter(|listed| statuses.is_empty() || statuses.iter().any(|status| listed["status"] == *status))
-            .filter(|listed| {
-                title.as_ref().is_none_or(|title| {
-                    listed["title"].as_str().is_some_and(|listed| listed.to_lowercase().contains(title.as_str()))
-                })
-            })
+            .filter(|listed| subagents || listed.parent.is_none())
+            .filter(|listed| settled.is_none_or(|settled| listed.settled == settled))
+            .filter(|listed| statuses.is_empty() || statuses.contains(&listed.status()))
+            .filter(|listed| title.as_ref().is_none_or(|title| listed.title.to_lowercase().contains(title.as_str())))
             .collect();
         let total = listed.len();
         let end = cursor.saturating_add(limit);
-        Ok(json!({
+        let mut said = json!({
             "projectId": project.map(|project| project.0),
-            "currentThreadId": caller.thread.0,
-            "threads": listed.into_iter().skip(cursor).take(limit).collect::<Vec<_>>(),
+            // The caller's own, which is among those listed only where they are this machine's.
+            "currentThreadId": machine.is_none().then_some(caller.thread.0),
+            "threads": listed.into_iter().skip(cursor).take(limit).map(|listed| listed.said()).collect::<Vec<_>>(),
             "nextCursor": (end < total).then_some(end),
             "total": total,
-        }))
+        });
+        if let Some(machine) = machine {
+            said["environmentId"] = json!(machine);
+        }
+        Ok(said)
     })
 }
 
@@ -399,9 +413,20 @@ pub(super) fn questions_of(asked: &[Question]) -> Value {
     Value::Array(asked.iter().enumerate().map(question).collect())
 }
 
-/// A run gone from the thread was cancelled: a message taken out of the queue leaves no trace.
+/// A message given to the running turn is listed as no run, and has one of its own all the same if that turn ends
+/// before the agent takes it in.
+fn waits(thread: &Snapshot, run: ItemId) -> bool {
+    thread.waiting.iter().any(|message| message.id == run)
+}
+
+/// A run gone from the thread was cancelled: a message taken out of the queue, or into the running turn, leaves no
+/// run behind.
 fn standing(thread: &Snapshot, run: ItemId) -> &'static str {
-    thread.runs().iter().find(|found| found.id == run).map_or("cancelled", |run| run.status.name())
+    match thread.runs().iter().find(|found| found.id == run) {
+        Some(run) => run.status.name(),
+        None if waits(thread, run) => RunStatus::Queued.name(),
+        None => "cancelled",
+    }
 }
 
 fn ended(status: &str) -> bool {
@@ -413,44 +438,41 @@ fn wait(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         let id = needed(thread(&arguments, "threadId")?, "threadId")?;
         let asked = item(&arguments, "runId")?;
         let settling = flag(&arguments, "untilDelegatedWorkSettled")?;
-        let timeout = timeout(&arguments, WAIT, LONGEST_WAIT);
-        let target = caller.thread(id)?;
-        let gone = || Failure { code: "thread_not_found", message: format!("Thread {} was not found.", id.0) };
-        let mut events = target.events().ok_or_else(gone)?;
-        let runs = target.read(Snapshot::runs).ok_or_else(gone)?;
+        let deadline = tokio::time::Instant::now() + timeout(&arguments, WAIT, LONGEST_WAIT);
+        let machine = text(&arguments, "environmentId", usize::MAX)?;
+        let mut target = caller.target(id, machine.as_deref()).await?;
+        let mut said = json!({"threadId": id.0});
+        target.tell(&mut said);
+        let (runs, waiting) = target.read(|thread| (thread.runs(), asked.is_some_and(|run| waits(thread, run))))?;
         let run = match asked {
-            Some(asked) => runs.iter().find(|run| run.id == asked).map(|run| run.id).ok_or_else(|| Failure {
-                code: "run_not_found",
-                message: format!("Thread {} has no run {}.", id.0, asked.0),
-            })?,
+            Some(asked) if waiting || runs.iter().any(|run| run.id == asked) => asked,
+            Some(asked) => return Err(no_run(&target, asked)),
             None => match runs.last() {
                 Some(run) => run.id,
-                None => return Ok(json!({"threadId": id.0, "runId": null, "status": "idle", "timedOut": false})),
+                None => {
+                    said["runId"] = Value::Null;
+                    said["status"] = json!("idle");
+                    said["timedOut"] = json!(false);
+                    return Ok(said);
+                }
             },
         };
-        let deadline = tokio::time::Instant::now() + timeout;
         let evaluate = |thread: &Snapshot| {
             let status = standing(thread, run);
             let done = ended(status) && (!settling || thread.settled());
             let result = (settling && done).then(|| thread.runs().into_iter().rfind(|run| run.status.ended()));
             (status, done, result.flatten(), thread.pending_requests())
         };
-        let (status, done, result, pending) = loop {
-            let now = target.read(evaluate).ok_or_else(gone)?;
-            if now.1 {
-                break now;
-            }
-            tokio::select! {
-                received = events.recv() => if let Err(RecvError::Closed) = received { return Err(gone()) },
-                () = tokio::time::sleep_until(deadline) => break target.read(evaluate).ok_or_else(gone)?,
-            }
-        };
-        let mut said = json!({"threadId": id.0, "runId": run.0, "status": status, "timedOut": !done});
+        let (status, done, result, pending) = target.until(deadline, evaluate, |now| now.1).await?;
+        said["runId"] = json!(run.0);
+        said["status"] = json!(status);
+        said["timedOut"] = json!(!done);
         if let Some(Run { id: result, status, .. }) = result {
             said["resultRun"] = json!({"runId": result.0, "status": status.name()});
         }
         // A child waited on that has yet to settle wakes its parent once it does, unless it waits on the user.
-        let owned = caller.daemon.thread(caller.thread).and_then(|parent| parent.tasks().open_of(id));
+        let parent = caller.daemon.thread(caller.thread);
+        let owned = parent.and_then(|parent| parent.tasks().open_of(machine.as_deref(), id));
         if !done && status != "waiting" && pending == 0 && owned.is_some() {
             said["next"] = json!(NEXT);
         }
@@ -466,45 +488,44 @@ fn interrupt(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         // Read only to refuse one too long: an interruption is described in Lithium's own words.
         text(&arguments, "reason", REASON_LIMIT)?;
         text(&arguments, "clientRequestId", REQUEST_LIMIT)?;
-        let target = caller.acting_on(id)?;
-        let gone = || Failure { code: "thread_not_found", message: format!("Thread {} was not found.", id.0) };
-        let runs = target.read(Snapshot::runs).ok_or_else(gone)?;
+        let machine = text(&arguments, "environmentId", usize::MAX)?;
+        let mut target = caller.acting_at(id, machine.as_deref()).await?;
+        let runs = target.read(Snapshot::runs)?;
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
-        let requested = |run: ItemId| json!({"threadId": id.0, "runId": run.0, "status": "interrupt_requested"});
-        let no_active = json!({"threadId": id.0, "runId": null, "status": "no_active_run"});
         // A message being handed to its agent still waits, first in the queue, while its turn already runs.
-        let next = target.glance(|thread| thread.next_waiting().map(|message| message.id)).flatten();
+        let next = target.glance(|thread| thread.next_waiting().map(|message| message.id))?;
         let handed = || target.turn_running().then(|| runs.iter().find(|run| Some(run.id) == next)).flatten();
-        if stop {
-            let running = active.or_else(handed).map(|run| run.id);
-            delegation::stop(&caller.daemon, &target);
-            return Ok(running.map_or(no_active, requested));
-        }
-        let Some(asked) = asked else {
-            return Ok(match active.or_else(handed) {
-                Some(run) => {
-                    target.interrupt(run.id);
-                    requested(run.id)
+        let running = active.or_else(handed).map(|run| run.id);
+        let requested =
+            |run: Option<ItemId>| (run, if run.is_some() { "interrupt_requested" } else { "no_active_run" });
+        let (run, status) = match asked.filter(|_| !stop) {
+            None => {
+                if stop {
+                    target.stop(&caller).await?;
+                } else if let Some(run) = running {
+                    target.interrupt(run).await?;
                 }
-                None => no_active,
-            });
-        };
-        let Some(run) = runs.iter().find(|run| run.id == asked) else {
-            return Err(Failure { code: "run_not_found", message: format!("Thread {} has no run {}.", id.0, asked.0) });
-        };
-        match run.status {
-            status if status.ended() => Ok(json!({"threadId": id.0, "runId": asked.0, "status": status.name()})),
-            RunStatus::Queued => {
-                // The agent may have been handed it since this was asked, so it runs and is interrupted instead.
-                if target.remove_waiting(asked).is_err() {
-                    target.interrupt(asked);
+                requested(running)
+            }
+            Some(asked) => match runs.iter().find(|run| run.id == asked).map(|run| run.status) {
+                None => return Err(no_run(&target, asked)),
+                Some(status) if status.ended() => (Some(asked), status.name()),
+                Some(status) => {
+                    // The agent may have been handed a queued one since this was asked, so it runs and is
+                    // interrupted instead.
+                    if status != RunStatus::Queued || target.remove_waiting(asked).await.is_err() {
+                        target.interrupt(asked).await?;
+                    }
+                    requested(Some(asked))
                 }
-                Ok(requested(asked))
-            }
-            _ => {
-                target.interrupt(asked);
-                Ok(requested(asked))
-            }
-        }
+            },
+        };
+        let mut said = json!({"threadId": id.0, "runId": run.map(|run| run.0), "status": status});
+        target.tell(&mut said);
+        Ok(said)
     })
+}
+
+fn no_run(target: &Target, run: ItemId) -> Failure {
+    Failure { code: "run_not_found", message: format!("There is no run {} in {}.", run.0, target.named()) }
 }

@@ -233,10 +233,19 @@ impl Caller {
         Target::of(self, id, machine).await
     }
 
-    /// As [`Self::target`], for a call that changes the thread, which the same rule holds for on either machine.
+    /// As [`Self::target`], for a call that changes the thread, which the same rule holds for on either machine. A
+    /// message waiting there with modes of its own is what the thread runs in next, so the rule holds for it too.
     async fn acting_at(&self, id: ThreadId, machine: Option<&str>) -> Result<Target, Failure> {
         let target = self.target(id, machine).await?;
-        self.within(&target.named(), target.glance(|thread| thread.selection.clone())?)?;
+        let named = target.named();
+        let (runs_in, next) = target.glance(|thread| {
+            let next: Vec<Selection> = thread.waiting.iter().filter_map(|message| message.selection.clone()).collect();
+            (thread.selection.clone(), next)
+        })?;
+        self.within(&named, runs_in)?;
+        for waiting in next {
+            self.within(&format!("a message waiting in {named}"), Some(waiting))?;
+        }
         Ok(target)
     }
 

@@ -9,6 +9,12 @@ use crate::thread::{SentMessage, Thread};
 use lithium_protocol::{Delivered, ItemId, Joined, Reply, SendId, Thread as Snapshot, ThreadId};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::time::Instant;
+
+/// What each tool that takes one says of its `environmentId`.
+pub(super) const ENVIRONMENT: &str = "A machine `environment_links` lists, whose thread `threadId` names, as \
+                                     `remoteChild` names a task delegated there.";
 
 pub(super) enum Target {
     Here(Arc<Thread>),
@@ -77,7 +83,7 @@ impl Target {
     }
 
     fn gone(&self) -> Failure {
-        Failure { code: "thread_not_found", message: format!("Thread {} is no longer available.", self.id().0) }
+        gone(self.id())
     }
 
     /// The whole thread, as [`Thread::read`] gives it.
@@ -105,12 +111,104 @@ impl Target {
         Ok(())
     }
 
-    /// Whether it runs a turn a restart could end.
-    fn turn_running(&self) -> bool {
+    /// What `read` makes of the thread once `done` says so of it, or else as `deadline` passes: it is read again at
+    /// each change until then.
+    pub(super) async fn until<R>(
+        &mut self,
+        deadline: Instant,
+        read: impl Fn(&Snapshot) -> R,
+        done: impl Fn(&R) -> bool,
+    ) -> Result<R, Failure> {
+        let id = self.id();
+        match self {
+            Self::Here(thread) => {
+                // Followed from before it is first read, so that no change between the two is missed.
+                let mut events = thread.events().ok_or_else(|| gone(id))?;
+                loop {
+                    let now = thread.read(&read).ok_or_else(|| gone(id))?;
+                    if done(&now) {
+                        return Ok(now);
+                    }
+                    tokio::select! {
+                        received = events.recv() => if let Err(RecvError::Closed) = received { return Err(gone(id)) },
+                        () = tokio::time::sleep_until(deadline) => return thread.read(&read).ok_or_else(|| gone(id)),
+                    }
+                }
+            }
+            Self::There(far) => loop {
+                let now = read(far.thread());
+                if done(&now) {
+                    return Ok(now);
+                }
+                tokio::select! {
+                    changed = far.changed() => changed?,
+                    () = tokio::time::sleep_until(deadline) => return Ok(now),
+                }
+            },
+        }
+    }
+
+    /// From when a message is to be handed to its agent until the turn that answers it ends: a turn an interrupt or a
+    /// restart could end.
+    pub(super) fn turn_running(&self) -> bool {
         match self {
             Self::Here(thread) => thread.turn_running(),
-            Self::There(far) => far.thread().running_turn.is_some(),
+            // Its machine alone knows when it hands a message over, which is at once where no turn runs.
+            Self::There(far) => far.thread().interrupting().is_some(),
         }
+    }
+
+    /// As [`Thread::edit_waiting`] says.
+    pub(super) async fn edit_waiting(&mut self, message: ItemId, text: String) -> Result<(), Failure> {
+        match self {
+            Self::Here(thread) => thread.edit_waiting(message, text).map(drop).map_err(|why| unchanged(message, &why)),
+            Self::There(far) => Ok(far.edit_waiting(message, text).await?),
+        }
+    }
+
+    /// As [`Thread::remove_waiting`] says.
+    pub(super) async fn remove_waiting(&mut self, message: ItemId) -> Result<(), Failure> {
+        match self {
+            Self::Here(thread) => thread.remove_waiting(message).map(drop).map_err(|why| unchanged(message, &why)),
+            Self::There(far) => Ok(far.remove_waiting(message).await?),
+        }
+    }
+
+    /// As [`Thread::move_waiting`] says.
+    pub(super) async fn move_waiting(&mut self, message: ItemId, before: Option<ItemId>) -> Result<(), Failure> {
+        match self {
+            Self::Here(thread) => {
+                thread.move_waiting(message, before).map(drop).map_err(|why| unchanged(message, &why))
+            }
+            Self::There(far) => Ok(far.move_waiting(message, before).await?),
+        }
+    }
+
+    /// As [`Thread::send_now`] says.
+    pub(super) async fn send_now(&mut self, message: ItemId, turn: ItemId) -> Result<(), Failure> {
+        match self {
+            Self::Here(thread) => drop(thread.send_now(message, turn)),
+            Self::There(far) => far.send_now(message, turn).await?,
+        }
+        Ok(())
+    }
+
+    /// As [`Thread::interrupt`] says: the messages that wait are not held, as a person's interrupt holds them.
+    pub(super) async fn interrupt(&mut self, turn: ItemId) -> Result<(), Failure> {
+        match self {
+            Self::Here(thread) => drop(thread.interrupt(turn)),
+            Self::There(far) => far.interrupt(turn).await?,
+        }
+        Ok(())
+    }
+
+    /// As [`delegation::stop`] says, which is the user's stop.
+    pub(super) async fn stop(&mut self, caller: &Caller) -> Result<(), Failure> {
+        match self {
+            Self::Here(thread) => drop(delegation::stop(&caller.daemon, thread)),
+            Self::There(far) => far.stop().await?,
+        }
+        Ok(())
     }
 
     /// Sends the caller's message, which no person wrote, and says how it joined the thread.
@@ -164,4 +262,13 @@ impl Target {
         let run = steer.filter(|_| delivered.joined == Joined::Steered).unwrap_or(delivered.item);
         Ok(Sent { task, delivery, run })
     }
+}
+
+fn gone(id: ThreadId) -> Failure {
+    Failure { code: "thread_not_found", message: format!("Thread {} is no longer available.", id.0) }
+}
+
+/// The agent may have been handed the message since the queue was read, and then the change does nothing.
+fn unchanged(message: ItemId, why: &str) -> Failure {
+    Failure { code: "orchestration_error", message: format!("Queued run {} was not changed: {why}.", message.0) }
 }

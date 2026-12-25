@@ -121,7 +121,6 @@ pub struct SendNow {
 /// passes on. Taken as [`Send`] takes one, except that no person wrote it, as [`crate::WaitingMessage::unattended`]
 /// says, and that it is answered with how it joined the thread: with nothing where the thread held it already, or was
 /// deleted meanwhile.
-/// Only of a daemon that offers [`crate::AGENT_SEND`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSend {
     pub send: Send,
@@ -145,12 +144,30 @@ pub struct RemoveWaiting {
     pub item: ItemId,
 }
 
+/// Moves the message to wait just ahead of `before`, or last where that names none. Only while both wait and the agent
+/// has yet to be given either; otherwise it fails, and the messages wait in the order they did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveWaiting {
+    pub thread: ThreadId,
+    pub item: ItemId,
+    pub before: Option<ItemId>,
+}
+
 /// `turn` is the item that opened the turn: the user's message or the agent's [`ItemKind::Wake`]. Changes nothing,
 /// then or later, unless that turn runs when the interrupt arrives, which includes while its message is still being
 /// given to the agent. Open permission requests end unanswered, the turn ends with an [`ItemKind::Interruption`], and
 /// waiting messages are held.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interrupt {
+    pub thread: ThreadId,
+    pub turn: ItemId,
+}
+
+/// An interrupt the agent of a thread on another machine asks with its `thread_interrupt` tool, which that machine's
+/// daemon passes on. As [`Interrupt`], except that waiting messages are not held: no person is there to release them,
+/// so the next is answered once the turn has ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInterrupt {
     pub thread: ThreadId,
     pub turn: ItemId,
 }
@@ -634,3 +651,11 @@ pub struct Schedule {
 /// projects across machines as one. Asks no remote.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repositories {}
+
+/// Asked by another machine's daemon for an agent's `thread_list` tool: each thread the daemon lists and has not
+/// archived, newest first, as that tool tells of one of its own. Those of `project` alone where it names one, which
+/// fails where the daemon has no such project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListThreads {
+    pub project: Option<ProjectId>,
+}

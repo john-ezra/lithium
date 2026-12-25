@@ -3,7 +3,7 @@ use super::arguments::{one_of, text};
 use super::delegate::NEXT;
 use super::mcp::{Access, CallFuture, Failure, Tool};
 use super::queue::open_requests;
-use super::target::{Sending, Target};
+use super::target::{ENVIRONMENT, Sending, Target};
 use lithium_protocol::ThreadId;
 use serde_json::{Map, Value, json};
 
@@ -30,8 +30,7 @@ pub(super) const TOOL: Tool = Tool {
             "properties": {
                 "threadId": {"type": "integer", "minimum": 0,
                     "description": "The thread, as `childThreadId` names a delegated task's."},
-                "environmentId": {"type": "string", "description": "A machine `environment_links` lists, whose \
-                    thread this is, as `remoteChild` names a task delegated there."},
+                "environmentId": {"type": "string", "description": ENVIRONMENT},
                 "message": {"type": "string", "minLength": 1, "maxLength": MESSAGE_LIMIT},
                 "mode": {"type": "string", "enum": MODES},
             },
