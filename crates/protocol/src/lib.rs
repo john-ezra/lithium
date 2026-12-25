@@ -695,8 +695,8 @@ pub struct Project {
     pub checkout: bool,
 }
 
-/// A command the user keeps with a project, run in a thread's folder. As T3 Code's project scripts, of which Lithium so
-/// far runs only the first set to run on a worktree's creation.
+/// A command the user keeps with a project, run in a thread's folder. Lithium so far runs only the first set to run
+/// on a worktree's creation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectAction {
     /// Unique within the project, and kept as the action changes.

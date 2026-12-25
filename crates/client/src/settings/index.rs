@@ -1,6 +1,6 @@
-//! What a search of Settings finds. T3 Code keeps a list of its settings by hand, each with the words that find it. A
-//! page here is rows of text, so the search reads the pages: a setting is found by what its page says of it, and can
-//! neither be missing from the search nor found where its page does not show it.
+//! What a search of Settings finds. A page is rows of text, so the search reads the pages, not a list of settings kept
+//! by hand: a setting is found by what its page says of it, and can neither be missing from the search nor found where
+//! its page does not show it.
 
 use super::{Line, Mark, Section};
 use crate::data::score_search_terms;

@@ -13,7 +13,6 @@ const HOUR: i64 = 60 * 60;
 pub enum Past {
     Day,
     Week,
-    /// T3 Code's default.
     #[default]
     Month,
     Quarter,

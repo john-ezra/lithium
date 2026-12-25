@@ -158,8 +158,7 @@ impl NewPage<'_> {
         }
     }
 
-    /// What is offered beside the headline, as T3 Code offers its project picker below the headline of a thread
-    /// without one.
+    /// What is offered beside the headline.
     pub fn aside(&self) -> Option<Aside> {
         match () {
             () if self.unplaced && self.pairing.is_some() => Some(Aside::Pair),

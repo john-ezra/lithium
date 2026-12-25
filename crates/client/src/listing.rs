@@ -17,7 +17,7 @@ use std::collections::HashMap;
 pub const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 pub const NO_THREADS: &str = "No threads yet";
 
-/// The buttons at the foot of the list, in the order T3 Code's sidebar has them, each with the command a click runs.
+/// The buttons at the foot of the list, in order, each with the command a click runs.
 pub const BUTTONS: [(&str, Command); 2] = [("Settings", Command::Settings), ("Usage", Command::Usage)];
 
 /// An empty list can mean the hub has not been able to send its catalogue yet.

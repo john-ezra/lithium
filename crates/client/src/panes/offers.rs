@@ -1,5 +1,4 @@
-//! What a new pane offers to show, as T3 Code's empty panel offers its surfaces, in the order every app lists it, and
-//! how the keys choose among it.
+//! What a new pane offers to show, in the order every app lists it, and how the keys choose among it.
 
 use super::{Companion, FileId, Panes, PullRequestId};
 use crate::conversation::links;
@@ -55,8 +54,8 @@ pub struct Offering<'a> {
 }
 
 /// After the views, the terminals that run hidden, the thread's pull requests in the order linked, then its children
-/// newest first, as the agents dialog lists them, then its side chats. The pull request T3 Code's panel would open takes
-/// its letter. What already shows is not offered.
+/// newest first, as the agents dialog lists them, then its side chats. The thread's current pull request takes its
+/// letter. What already shows is not offered.
 pub fn offers(offering: &Offering) -> Vec<Offer> {
     let Offering { thread, panes, changes, terminals, next_terminal, machine, child_of, line, .. } = *offering;
     let mut offers = Vec::new();

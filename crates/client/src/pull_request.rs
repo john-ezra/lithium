@@ -1,7 +1,6 @@
 //! One of the thread's pull requests in a pane, as every app shows it: read through the user's own `gh` by the thread's
-//! daemon, and read again as often as T3 Code reads it. The pane has two faces, as T3 Code's pull request panel has its
-//! summary and its code tabs: the pull request summarized, and its changes as GitHub gives them. On its summary the user
-//! acts on it as T3 Code's panel offers, through the daemon's own steps for the agent's tools.
+//! daemon, and read again by itself. The pane has two faces: the pull request summarized, and its changes as GitHub
+//! gives them. On its summary the user acts on it, through the daemon's own steps for the agent's tools.
 //!
 //! [`PullRequestState`] is what the pane knows: what was read, what it asks and what it is doing, what each of its keys
 //! does, what it offers when, and when it reads again, and of its changes, what was read, which page comes next and
@@ -24,19 +23,19 @@ use crate::panes::PullRequestId;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-/// As T3 Code reads an open pull request's checks again: sooner while any runs, or before any has shown.
+/// In seconds, how often an open pull request is read again: sooner while any check runs, or before any has shown.
 const RUNNING_EVERY: u64 = 45;
 const SETTLED_EVERY: u64 = 60;
-/// As T3 Code reads the rest of a pull request again by itself, and all of one no longer open.
+/// And one no longer open.
 const ENDED_EVERY: u64 = 5 * 60;
 
-/// As T3 Code, nothing is read by itself while the user has been away this long, and on return what was read longer
-/// ago than [`AGAIN_AFTER`] is read again.
+/// Nothing is read by itself while the user has been away this long, and on return what was read longer ago than
+/// [`AGAIN_AFTER`] is read again.
 pub const IDLE_AFTER: u64 = 6 * 60;
 const AGAIN_AFTER: u64 = 10;
 
 thread_local! {
-    /// As T3 Code, the way of merging last chosen is chosen first again, wherever the repository allows it.
+    /// The way of merging last chosen is chosen first again, wherever the repository allows it.
     static LAST_METHOD: Cell<Option<MergeMethod>> = const { Cell::new(None) };
     /// What was written and not yet posted, by the pull request and the review thread it replies on, or none for a
     /// comment.
@@ -52,10 +51,10 @@ pub enum Face {
 /// What the pane asks of the user, over its keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prompt {
-    /// Which way to merge it, pinned to the head shown when it was asked, as T3 Code pins a merge to the head its reader
-    /// was shown; `confirming` once the user has chosen and is asked to confirm.
+    /// Which way to merge it, pinned to the head shown when it was asked; `confirming` once the user has
+    /// chosen and is asked to confirm.
     Merge { head: String, methods: Vec<MergeMethod>, at: usize, confirming: bool },
-    /// As T3 Code asks again before closing.
+    /// Whether to close it.
     Close,
     /// On the review thread it names, or the pull request itself.
     Write(Option<String>),
@@ -137,7 +136,7 @@ impl Said {
     }
 }
 
-/// What its keys may do now, as T3 Code offers each only where it applies.
+/// What its keys may do now, each only where it applies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Offered {
     pub write: bool,
@@ -151,7 +150,7 @@ pub struct Offered {
     pub watch: Option<bool>,
     /// Whether the marked review thread would be resolved, or opened again.
     pub resolve: Option<bool>,
-    /// Whether what T3 Code's filter leaves out shows now.
+    /// Whether the discussions not [`kept`] show now.
     pub hidden: Option<bool>,
 }
 
@@ -184,15 +183,14 @@ pub fn watch(thread: &Thread, id: PullRequestId) -> Option<bool> {
     (watching || thread.allows(Action::Watch)).then_some(watching)
 }
 
-/// As T3 Code's filter keeps a discussion by default: any remark in it that is a person's or gives a verdict, while the
-/// discussion is not finished.
+/// Whether a discussion shows by default: one not finished, with a remark that is a person's or gives a verdict.
 pub fn kept(discussion: &Discussion) -> bool {
     let verdict = |remark: &Remark| matches!(remark.review.as_deref(), Some("APPROVED" | "CHANGES_REQUESTED"));
     !discussion.finished && discussion.remarks.iter().any(|remark| !remark.bot || verdict(remark))
 }
 
-/// The discussions shown, newest first, leaving out what T3 Code's filter leaves out until asked for `all`: bots'
-/// remarks that give no verdict, and resolved threads and dismissed reviews.
+/// The discussions shown, newest first, leaving out those not [`kept`] until asked for `all`: bots' remarks that
+/// give no verdict, and resolved threads and dismissed reviews.
 pub fn shown(read: &PullRequestDetail, all: bool) -> impl Iterator<Item = &Discussion> {
     read.discussions.iter().filter(move |discussion| all || kept(discussion)).rev()
 }
@@ -219,7 +217,7 @@ pub struct PullRequestState {
     said: Option<Said>,
     /// The review thread marked, by its id, which a reply or a resolve acts on.
     marked: Option<String>,
-    /// Whether the discussions T3 Code's filter leaves out show.
+    /// Whether the discussions not [`kept`] show.
     all: bool,
     /// Once its changes have first shown.
     reads_changes: bool,
@@ -328,8 +326,8 @@ impl PullRequestState {
     }
 
     /// The answer to the latest read, which then says whether to read the changes again: they have been read, and the
-    /// pull request has changed since it was last read, as T3 Code reads its code tab again when the pull request's
-    /// time of change moves. One that failed leaves an earlier read in place. `line` puts outside text on one line.
+    /// pull request has changed since it was last read, by its time of change. One that failed leaves an earlier read
+    /// in place. `line` puts outside text on one line.
     pub fn answered(&mut self, said: Result<&PullRequestDetail, &str>, line: &dyn Fn(&str) -> String) -> bool {
         match said {
             Ok(read) => {
@@ -376,7 +374,7 @@ impl PullRequestState {
         self.diff.read(true);
     }
 
-    /// The page to ask for now, as T3 Code reads the files that follow once those read are scrolled near their end.
+    /// The page to ask for now, once the files read are scrolled near their end.
     pub fn wants_more(&self) -> Option<u32> {
         match self.more {
             Some((page, false)) if self.face == Face::Changes && self.diff.nears_last() => Some(page),
@@ -416,7 +414,7 @@ impl PullRequestState {
     }
 
     /// What was asked of its changes last got no answer, whether their first page or the files after those read. A page
-    /// that fails is not asked for again, as T3 Code asks again only when told to.
+    /// that fails is not asked for again until the user says to.
     pub fn changes_unanswered(&mut self, why: &str, clean: impl Fn(&str) -> String) {
         if self.more.is_some() {
             self.more = None;
@@ -584,7 +582,7 @@ impl PullRequestState {
                 };
                 Pressed::took(Some(Request::Act(act)))
             }
-            // The rest are the box's to take, but while it posts, as T3 Code locks its box while posting.
+            // The rest are the box's to take, but while it posts.
             Prompt::Write(_) => Pressed { took: !idle && !press.matches("ctrl+c"), ..Pressed::default() },
             _ => Pressed { took: !press.matches("ctrl+c"), ..Pressed::default() },
         }
@@ -701,7 +699,7 @@ impl PullRequestState {
         true
     }
 
-    /// What its keys may do now, as T3 Code offers each only where it applies.
+    /// What its keys may do now, each only where it applies.
     pub fn offered(&self, watch: Option<bool>) -> Offered {
         let idle = self.acting.is_none();
         let Some(read) = &self.read else { return Offered { write: idle, ..Offered::default() } };
@@ -739,7 +737,7 @@ impl PullRequestState {
     }
 
     /// The daemon answered the act sent. Returns whether what was written was posted, and so goes from the box; then
-    /// the pull request is read again, as T3 Code reads it after an action.
+    /// the pull request is read again.
     pub fn acted(&mut self, said: Result<&PullRequestActOutcome, &str>, line: &dyn Fn(&str) -> String) -> bool {
         let Some(act) = self.acting.take() else { return false };
         let (_, done, not) = words::act(&act);
