@@ -384,7 +384,7 @@ In the terminal, every command is three steps: the leader, then a thing, then wh
 
 Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. Actions shared by several things have the same letter under each: `n` new, `r` rename, `d` delete, `j` next and `k` previous. `Leader w r` starts resizing: the arrows move the pane's edge, `Enter` keeps the size and `Esc` puts it back.
 
-An embedded shell keeps `Ctrl+P`, `Ctrl+L`, `Ctrl+N`, `Ctrl+T` and `Ctrl+C`. The leader reaches every command from inside it: `Leader v t` returns to the conversation, and the leader twice sends the leader to the shell.
+An embedded shell keeps `Ctrl+P`, `Ctrl+L`, `Ctrl+N`, `Ctrl+T` and `Ctrl+C`. The leader reaches every command from inside it: `Leader v t` returns to the conversation, and the leader twice sends the leader to the shell, as the first list says beside `Esc`.
 
 `Ctrl+P` in the terminal or `Alt+K` in the desktop app searches commands, projects, threads and messages. Prefix a query with `>` to search commands. In the terminal, `Leader f c` opens that mode directly, with actions for the selected thread, project or pane first. `Leader p p` chooses a project. It moves an unstarted draft with its contents or resumes the last thread you visited in the project. Use `Leader t n` to start a new thread.
 

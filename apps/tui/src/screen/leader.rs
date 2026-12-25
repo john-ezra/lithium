@@ -31,8 +31,6 @@ enum Does {
     Runs(Shortcut, Command),
     /// An action of the view's own, which its own key runs.
     Own(Key),
-    /// The leader pressed again in a terminal, which sends it to the shell.
-    Shell,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +47,9 @@ struct Pending {
     /// The keys pressed since the leader.
     after: Vec<Key>,
     from_commands: bool,
+    /// The leader pressed again goes to the shell, as it does from a terminal's first list. No row of the list, which
+    /// holds the things alone: the list says so beside Esc.
+    to_shell: bool,
     target: palette::SearchTarget,
     heading: String,
     choices: Vec<Choice>,
@@ -127,7 +128,8 @@ impl Guide {
         let theme = app.theme();
         let more = if pages > 1 { format!("tab {}/{}   ", pending.page + 1, pages) } else { String::new() };
         let back = if pending.after.is_empty() { "cancel" } else { "back" };
-        let controls = format!("{more}esc {back}");
+        let shell = if pending.to_shell { format!("{} to shell   ", pending.leader) } else { String::new() };
+        let controls = format!("{more}{shell}esc {back}");
         let pressed = pending.after.iter().fold(pending.leader.to_string(), |keys, key| format!("{keys} {key}"));
         let listed: usize = widths.iter().map(|(_, wide)| wide + BETWEEN).sum::<usize>().saturating_sub(BETWEEN);
         let least = columns(app, &pressed) + 3 + columns(app, &pending.heading) + 3 + controls.len();
@@ -266,6 +268,7 @@ impl Screen {
             leader,
             heading: self.heading(app, &after),
             choices: self.choices(app, &after, from_commands),
+            to_shell: self.to_shell(&after),
             after,
             from_commands,
             target: self.search_target(app),
@@ -292,17 +295,25 @@ impl Screen {
         let Some(pending) = &self.guide.pending else { return };
         let mut choices = self.choices(app, &pending.after, pending.from_commands);
         let heading = self.heading(app, &pending.after);
+        let to_shell = self.to_shell(&pending.after);
         let Some(pending) = &mut self.guide.pending else { return };
         for choice in &mut choices {
             if let Does::Runs(_, command) = choice.does {
                 choice.works &= pending.target.still_applies(command, &current);
             }
         }
-        if choices != pending.choices || heading != pending.heading {
+        if choices != pending.choices || heading != pending.heading || to_shell != pending.to_shell {
             pending.choices = choices;
             pending.heading = heading;
+            pending.to_shell = to_shell;
             self.guide.draw(app);
         }
+    }
+
+    /// Whether the leader pressed after those keys is the shell's: straight after itself, where a terminal has the
+    /// keys.
+    fn to_shell(&self, after: &[Key]) -> bool {
+        after.is_empty() && self.stack().in_terminal()
     }
 
     /// What the list those keys have opened is called, with what its actions act on.
@@ -384,12 +395,6 @@ impl Screen {
                 None => choices.push(choice),
             }
         }
-        if after.is_empty()
-            && self.stack().in_terminal()
-            && let Some(key) = bindings.leader()
-        {
-            choices.push(Choice { key, title: format!("Send {key} to shell"), does: Does::Shell, works: true });
-        }
         choices
     }
 
@@ -428,6 +433,10 @@ impl Screen {
             return true;
         }
         let pressed = press(key);
+        if pressed.is(leader) && self.to_shell(&after) {
+            self.guide.dismiss(app);
+            return self.route_key(app, key);
+        }
         let current = self.search_target(app);
         let Some(pending) = &self.guide.pending else { return false };
         let chosen = pending.choices.iter().find(|choice| pressed.is(choice.key)).cloned();
@@ -446,7 +455,6 @@ impl Screen {
                 after.push(chosen.key);
                 self.await_key(app, leader, after, from_commands, shows);
             }
-            Does::Shell => return self.route_key(app, key),
             Does::Own(direct) => {
                 self.route_key(app, &event(direct));
             }
