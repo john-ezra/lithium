@@ -115,7 +115,6 @@ impl Screen {
         }
     }
 
-    /// As T3 Code's does, for a thread settled or archived while it shows.
     pub(super) fn go_on(&mut self, app: &App, left: ThreadAt, next: Option<ThreadAt>) {
         if self.shown_id() != Some(left) {
             return;
@@ -150,7 +149,7 @@ impl Screen {
     /// A thread the connection does not follow yet is not asked to look, as the daemon may no longer have it; opening
     /// it looks for itself.
     fn open_page(&mut self, app: &App, id: ThreadAt) {
-        // A side chat lives inside its thread, as T3 Code opens one: its thread shows, with it beside.
+        // A side chat lives inside its thread: its thread shows, with it beside.
         if let Some(parent) = self.side_chat_parent(id) {
             if self.shown_id() == Some(parent) {
                 return self.open_beside(app, id);

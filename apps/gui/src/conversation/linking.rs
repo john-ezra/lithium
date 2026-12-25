@@ -1,8 +1,8 @@
 //! Choosing among the files and web addresses the replies shown name, as the terminal's Links command does: a mark
 //! starts at the last in sight and moves through them, and enter follows the one marked. A web address opens in the
-//! browser, a pull request in its pane, and a file in the file pane at the line it names, as T3 Code opens them; `e`
-//! opens the file in the user's editor instead, and `b` the pull request in the browser. A click on what a reply names
-//! follows it as enter does.
+//! browser, a pull request in its pane, and a file in the file pane at the line it names; `e` opens the file in the
+//! user's editor instead, and `b` the pull request in the browser. A click on what a reply names follows it as enter
+//! does.
 
 use super::Conversation;
 use crate::feature::{Ask, Word};
@@ -154,8 +154,8 @@ impl Conversation {
         Some(RangeHighlight::new(shown, colors.highlight).with_foreground(colors.foreground))
     }
 
-    /// As T3 Code opens what a reply names: a web address in the browser, a pull request in its pane or, `elsewhere`,
-    /// the browser, and a file in its pane at the line it names or, `elsewhere`, in the user's editor.
+    /// Opens what a reply names: a web address in the browser, a pull request in its pane or, `elsewhere`, the browser,
+    /// and a file in its pane at the line it names or, `elsewhere`, in the user's editor.
     fn follow(&mut self, target: Target, elsewhere: bool, cx: &mut Context<Self>) {
         match target {
             Target::PullRequest { at, .. } if !elsewhere => {

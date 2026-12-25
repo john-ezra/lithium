@@ -1,8 +1,8 @@
 //! A picture as large as the window allows, in its own shape and never larger than it is, with the others of its set a
-//! key away, as the terminal's large view and T3 Code's expanded image dialog show one. It covers the whole window, its
-//! title the picture's line of words, and closes on Escape, on the key that opened it, or on a click beside the picture.
-//! A draft's image is taken off the draft from here. What it shows and how its keys move through the set are the client
-//! library's, in [`lithium_client::pictures::Large`]; it shows the pictures it is handed, as they were handed.
+//! key away, as the terminal's large view shows one. It covers the whole window, its title the picture's line of words,
+//! and closes on Escape, on the key that opened it, or on a click beside the picture. A draft's image is taken off the
+//! draft from here. What it shows and how its keys move through the set are the client library's, in
+//! [`lithium_client::pictures::Large`]; it shows the pictures it is handed, as they were handed.
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
@@ -20,8 +20,7 @@ pub struct Large {
     focus: FocusHandle,
     shown: Enlarged,
     large: pictures::Large,
-    /// The page it was opened over, which it closes on leaving, as T3 Code drops the image a thread has open when the
-    /// thread is left.
+    /// The page it was opened over: once that page is left, the picture closes too.
     over: Option<Page>,
 }
 
@@ -146,7 +145,7 @@ impl Render for Large {
                 .into_any_element(),
             None => div().text_color(colors.muted).child(one_line(&label)).into_any_element(),
         };
-        // As T3 Code closes the image on a click beside it.
+        // A click beside the picture closes it.
         let stage = div()
             .id("stage")
             .flex_1()

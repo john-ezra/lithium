@@ -250,10 +250,10 @@ pub enum SaidIn {
     Settings,
 }
 
-/// What a view asks the user before it does what cannot be taken back, in a dialog over everything, as T3 Code asks in
-/// its confirm dialog and the terminal interface in its own: a button for each named choice, the first of them the safe
-/// one, which backs out and is chosen as the dialog opens. The arrow keys or a click move the choice, Enter or a click
-/// on the chosen button makes it, and Escape backs out, as [`lithium_client::confirm`] has every app choose.
+/// What a view asks the user before it does what cannot be taken back, in a dialog over everything, as the terminal
+/// interface asks in its own: a button for each named choice, the first of them the safe one, which backs out and is
+/// chosen as the dialog opens. The arrow keys or a click move the choice, Enter or a click on the chosen button makes
+/// it, and Escape backs out, as [`lithium_client::confirm`] has every app choose.
 ///
 /// A choice beside going on, as deleting a thread with its worktree beside deleting it alone, is one more name:
 ///

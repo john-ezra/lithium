@@ -1,4 +1,4 @@
-//! Where T3 Code offers "Fork from this response" on each reply, the keyboard chooses the reply here.
+//! Choosing the reply a new thread is forked from.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
@@ -206,7 +206,7 @@ impl Feature for Fork {
         cx.cover(DialogKind::Fork);
     }
 
-    /// As T3 Code goes to a fork only from the thread it was forked from.
+    /// The page goes to the fork only where it still shows the thread the fork takes the place of.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(at) = self.asked.iter().position(|asked| asked.ticket == ticket) else { return };
         let Asked { of, leaves, .. } = self.asked.remove(at);

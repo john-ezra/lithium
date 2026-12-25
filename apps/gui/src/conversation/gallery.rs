@@ -1,10 +1,10 @@
 //! The pictures shown together under an item, as the terminal hangs them: a message's own under its words, in a row of
 //! their own; and under a step, those its call gave back of what the agent looked at or made. A run of steps shows those
-//! of every call it gathers, each once, under its line while it is closed and under its last step while it is open, as
-//! T3 Code shows a group's in a row under the group. A step gathered into a run shows none of its own.
+//! of every call it gathers, each once, under its line while it is closed and under its last step while it is open. A
+//! step gathered into a run shows none of its own.
 //!
-//! A reply's pictures show where it names them, each as large as T3 Code keeps one, and its other images as the words
-//! they were written with: the Markdown view draws them through [`Images`], and loads nothing itself.
+//! A reply's pictures show where it names them, each as large as one alone, and its other images as the words they were
+//! written with: the Markdown view draws them through [`Images`], and loads nothing itself.
 
 use super::Conversation;
 use super::choosing::Mark;

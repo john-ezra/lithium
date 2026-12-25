@@ -448,7 +448,7 @@ impl Pen<'_> {
         Section { presses, ..Section::listed(head, entries, most) }
     }
 
-    /// The ended agents list under their row only while it is open, as T3 Code's "Previous agents" group does.
+    /// The ended agents list under their row only while it is open.
     fn agents(&self, lineage: &Lineage, previous_open: bool, turn: usize) -> Vec<Section> {
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
@@ -494,8 +494,7 @@ impl Pen<'_> {
         sections
     }
 
-    /// Every task, where T3 Code shows only the one at hand until a button opens the rest, which the column has no key
-    /// for.
+    /// Every task rather than only the one at hand, since the column has no key to open the rest.
     fn todos(&self, heading: &'static str, todos: &[Todo]) -> Section {
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);

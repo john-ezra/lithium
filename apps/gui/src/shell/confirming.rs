@@ -124,7 +124,7 @@ impl Shell {
         self.give_keys(window, cx);
     }
 
-    /// The question, what going on costs, and a button for each choice, as T3 Code's confirm dialog asks.
+    /// The question, what going on costs, and a button for each choice.
     pub(super) fn confirmation(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let Confirming { confirmation, choosing, scroll, .. } = self.confirming.as_ref()?;
         let colors = Look::global(cx).colors;

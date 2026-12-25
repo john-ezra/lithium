@@ -1,7 +1,7 @@
 //! A thread in a pane beside the page's, as the terminal interface shows one. A subagent's conversation is there to
 //! read as it streams, and Enter opens it as the page's thread to write to it; its bar names the thread, whose it is and
-//! the agent it runs on, and says how it stands. A side chat lives inside its thread and is never the page's, so, as T3
-//! Code shows one in the view its threads show in, it shows here on a page of its own.
+//! the agent it runs on, and says how it stands. A side chat lives inside its thread and is never the page's, so it
+//! shows here on a page of its own.
 //!
 //! That page is the window's own, each of its views made for the side chat: [`Page`], [`Activity`], [`Request`] and
 //! [`MessageBox`], held as the shell holds the window's, in a [`Features`] that draws them and says which hears a key.
@@ -203,8 +203,7 @@ impl ChildPane {
         }
     }
 
-    /// The side chat's title, once it has been sent a message, beside the thread shown, as T3 Code offers "Add to chat"
-    /// only then.
+    /// The side chat's title, once it has been sent a message, beside the thread shown: only then may it be added.
     fn added(&self, cx: &App) -> Option<String> {
         self.side_chat()?;
         beside::added(self.at, &self.of(cx)?.thread(), Showing::global(cx).page().thread())
@@ -277,8 +276,8 @@ impl View for ChildPane {
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match (command, entry_of(command).owner) {
-            // As T3 Code's "Add to chat": the side chat goes on the thread's message box as a reference to read, after
-            // what is typed, and once only.
+            // The side chat goes on the thread's message box as a reference to read, after what is typed, and once
+            // only.
             (Command::AddToChat, _) => {
                 if let Some(title) = self.added(cx) {
                     cx.emit(Ask::Say(Word::Refer { thread: self.at, title: look::one_line(&title) }));
@@ -286,7 +285,6 @@ impl View for ChildPane {
             }
             // One never used has nothing to lose, and closing its pane deletes it.
             (Command::DeleteSideChat, _) if self.unused(cx) => cx.emit(Ask::Close),
-            // As T3 Code's side chat pane asks before it deletes one, in its words.
             (Command::DeleteSideChat, _) => {
                 self.deleting = true;
                 let (question, says, choices) = beside::DELETE;
