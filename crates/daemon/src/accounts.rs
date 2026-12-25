@@ -9,7 +9,7 @@ use crate::remembered::Remembered;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use crate::writer::WriteFn;
-use lithium_protocol::{AccountChange, Limits, OptionValue};
+use lithium_protocol::{AccountChange, Limits, OptionValue, SendId, home, private_folder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
 
 /// A daemon refuses a file of another version, which it would misread.
-const VERSION: u32 = 2;
+const PRESETS: u32 = 2;
+const PROFILES: u32 = 3;
 
 const LONGEST_ID: usize = 64;
 
@@ -147,6 +148,42 @@ impl LaunchSetup {
 pub struct Setup {
     /// Added to the program's command line.
     pub arguments: Vec<String>,
+    pub(crate) profile: Option<(String, PathBuf)>,
+}
+
+impl Setup {
+    pub fn home(&self) -> Option<&Path> {
+        self.profile.as_ref().map(|(_, home)| home.as_path())
+    }
+
+    /// Apply after the daemon's environment. An inherited login or endpoint can take precedence over the CLI folder.
+    pub fn apply_home(&self, command: &mut tokio::process::Command) {
+        let Some((provider, home)) = &self.profile else { return };
+        let remove: &[&str] = match provider.as_str() {
+            "codex" => {
+                command.env("CODEX_HOME", home);
+                &["CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_ACCESS_TOKEN", "CODEX_SQLITE_HOME"]
+            }
+            "claude" => {
+                command.env("CLAUDE_CONFIG_DIR", home).env("CLAUDE_SECURESTORAGE_CONFIG_DIR", home);
+                &[
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "ANTHROPIC_BASE_URL",
+                    "ANTHROPIC_API_KEY_HELPER",
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+                    "CLAUDE_CODE_USE_BEDROCK",
+                    "CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_FOUNDRY",
+                ]
+            }
+            _ => unreachable!("only Claude and Codex support isolated accounts"),
+        };
+        for key in remove {
+            command.env_remove(key);
+        }
+    }
 }
 
 pub(crate) fn from_home(value: &str, home: &Path) -> OsString {
@@ -200,6 +237,8 @@ struct StoredAccount {
     name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     arguments: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    home: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,16 +259,28 @@ impl File {
                     io::Error::new(io::ErrorKind::InvalidData, format!("accounts.json cannot be read: {why}"))
                 };
                 let file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-                if !matches!(file.version, 1 | VERSION) {
+                if !matches!(file.version, 1 | PRESETS | PROFILES) {
                     return Err(unreadable(format!("unsupported version {}", file.version)));
+                }
+                for account in &file.accounts {
+                    if let Some(home) = &account.home
+                        && (file.version != PROFILES
+                            || !home.is_absolute()
+                            || account.id == account.provider
+                            || !matches!(account.provider.as_str(), "claude" | "codex"))
+                    {
+                        return Err(unreadable("invalid account folder".into()));
+                    }
                 }
                 Ok(Some(file))
             }
         }
     }
 
-    fn save(&self, path: &Path) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(self).expect("the accounts can be written as JSON");
+    fn save(&mut self, path: &Path) -> io::Result<()> {
+        // An older daemon would otherwise run these threads on the provider's default account.
+        self.version = if self.accounts.iter().any(|account| account.home.is_some()) { PROFILES } else { PRESETS };
+        let bytes = serde_json::to_vec_pretty(self)?;
         replace(path, &bytes)
     }
 }
@@ -244,7 +295,7 @@ struct Held {
 impl Held {
     fn file(&self) -> File {
         let accounts = self.accounts.iter().map(|account| account.stored.clone()).collect();
-        File { version: VERSION, enabled_providers: self.enabled.clone(), accounts }
+        File { version: PRESETS, enabled_providers: self.enabled.clone(), accounts }
     }
 
     fn apply(&self, kind: &str, setup: &LaunchSetup) {
@@ -262,7 +313,10 @@ struct LoadedAccount {
 
 impl LoadedAccount {
     fn launch(&self) {
-        self.launching.set(Setup { arguments: words(&self.stored.arguments) });
+        self.launching.set(Setup {
+            arguments: words(&self.stored.arguments),
+            profile: self.stored.home.clone().map(|home| (self.stored.provider.clone(), home)),
+        });
     }
 }
 
@@ -291,7 +345,7 @@ impl Accounts {
         let upgrade = previous.as_ref().is_some_and(|file| file.version == 1);
         let migrate = previous.is_none() || upgrade;
         let mut file = previous.unwrap_or_else(|| File {
-            version: VERSION,
+            version: PRESETS,
             accounts: Vec::new(),
             enabled_providers: BTreeSet::new(),
         });
@@ -303,6 +357,7 @@ impl Accounts {
                     provider: kind.to_owned(),
                     name: provider.name.clone(),
                     arguments: String::new(),
+                    home: None,
                 };
                 let at = stored.iter().position(|account| account.provider == kind).unwrap_or(stored.len());
                 stored.insert(at, first);
@@ -321,7 +376,6 @@ impl Accounts {
                 std::fs::hard_link(&path, path.with_extension("v1.json"))?;
             }
             // Even an empty choice is final. Never infer consent again on a later restart.
-            file.version = VERSION;
             file.save(&path)?;
         }
         let accounts: Vec<LoadedAccount> = file
@@ -386,6 +440,17 @@ impl Accounts {
         Harness::ALL.into_iter().filter(|h| held.takes_work && held.enabled.contains(h.id())).collect()
     }
 
+    pub(crate) fn profile_homes(&self) -> Vec<(String, String, PathBuf)> {
+        self.lock()
+            .accounts
+            .iter()
+            .filter_map(|account| {
+                let stored = &account.stored;
+                Some((stored.id.clone(), stored.provider.clone(), stored.home.clone()?))
+            })
+            .collect()
+    }
+
     /// Those whose provider the daemon has.
     pub(crate) fn listed(&self, agents: &Agents) -> Vec<lithium_protocol::Account> {
         let held = self.lock();
@@ -400,6 +465,7 @@ impl Accounts {
                     provider: stored.provider.clone(),
                     name: stored.name.clone(),
                     enabled: held.takes_work && held.enabled.contains(&stored.provider),
+                    isolated: stored.home.is_some(),
                     missing_programs: held.missing.get(&stored.provider).cloned().unwrap_or_default(),
                     arguments: provider.takes_arguments.then(|| stored.arguments.clone()),
                     limits: self.limits(&stored.id).unwrap_or(unheard),
@@ -531,7 +597,7 @@ impl Accounts {
                 held.apply(kind, setup);
                 return Ok(provider.clone());
             }
-            AccountChange::Add { provider, name } => {
+            AccountChange::Add { provider, name } | AccountChange::AddProfile { provider, name } => {
                 let Some((kind, harness, _)) = agents.providers().find(|(kind, ..)| kind == provider) else {
                     return Err(format!("this daemon has no provider named \"{provider}\""));
                 };
@@ -539,9 +605,19 @@ impl Accounts {
                     return Err(format!("{} has no launch arguments to save.", harness.name));
                 }
                 let name = named(name)?;
-                let taken = |id: &str| held.accounts.iter().any(|account| account.stored.id == id);
-                let id = available_id(kind, &name, taken).ok_or("a preset's name needs a letter or a digit")?;
-                let stored = StoredAccount { id, provider: kind.to_owned(), name, arguments: String::new() };
+                let (id, home) = if matches!(change, AccountChange::AddProfile { .. }) {
+                    if !matches!(kind, "claude" | "codex") || !held.takes_work || !held.enabled.contains(kind) {
+                        return Err("Enable Claude Code or Codex on this machine before adding an account.".into());
+                    }
+                    // No later account or preset may take over a removed account's threads, even if its folder is gone.
+                    let unique = SendId::new().map_err(|error| format!("Cannot name the account: {error}"))?;
+                    (format!("{kind}-{unique}"), Some(create_profile(&held, kind, &name)?))
+                } else {
+                    let taken = |id: &str| held.accounts.iter().any(|account| account.stored.id == id);
+                    let id = available_ids(kind, &name)?.find(|id| !taken(id)).ok_or("No preset id is available.")?;
+                    (id, None)
+                };
+                let stored = StoredAccount { id, provider: kind.to_owned(), name, arguments: String::new(), home };
                 (None, stored)
             }
             AccountChange::Rename { account, .. }
@@ -559,7 +635,7 @@ impl Accounts {
         let mut removed = false;
         match change {
             AccountChange::SetProviderEnabled { .. } => unreachable!("provider choices apply to all accounts"),
-            AccountChange::Add { .. } => {}
+            AccountChange::Add { .. } | AccountChange::AddProfile { .. } => {}
             AccountChange::Rename { name, .. } => stored.name = named(&name)?,
             AccountChange::Remove { .. } if stored.id == stored.provider => {
                 return Err(format!("the first {} preset cannot be removed", provider.name));
@@ -577,7 +653,14 @@ impl Accounts {
             (Some(index), false) => accounts[index] = stored.clone(),
             (None, _) => accounts.push(stored.clone()),
         }
-        file.save(&self.path).map_err(|error| format!("the daemon cannot keep the change: {error}"))?;
+        if let Err(error) = file.save(&self.path) {
+            if index.is_none()
+                && let Some(home) = &stored.home
+            {
+                let _ = std::fs::remove_dir(home);
+            }
+            return Err(format!("the daemon cannot keep the change: {error}"));
+        }
         match (index, removed) {
             (Some(index), true) => {
                 held.accounts.remove(index);
@@ -642,7 +725,25 @@ fn named(name: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
-fn available_id(provider: &str, name: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+fn create_profile(held: &Held, provider: &str, name: &str) -> Result<PathBuf, String> {
+    let root = home().filter(|path| path.is_absolute()).ok_or("The daemon needs an absolute home folder.")?;
+    let default =
+        std::env::var_os(if provider == "codex" { "CODEX_HOME" } else { "CLAUDE_CONFIG_DIR" }).map(PathBuf::from);
+    for candidate in available_ids(provider, name)? {
+        let path = root.join(format!(".{}", candidate.replace('_', "-")));
+        if default.as_ref() == Some(&path) || held.accounts.iter().any(|a| a.stored.home.as_ref() == Some(&path)) {
+            continue;
+        }
+        match private_folder().create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Cannot create the account folder: {error}")),
+        }
+    }
+    Err("No account folder is available.".into())
+}
+
+fn available_ids(provider: &str, name: &str) -> Result<impl Iterator<Item = String> + use<>, String> {
     let lower = name.to_lowercase();
     let mut slug = String::new();
     for char in lower.chars() {
@@ -654,18 +755,13 @@ fn available_id(provider: &str, name: &str, taken: impl Fn(&str) -> bool) -> Opt
     }
     let slug: String = slug.trim_matches('_').chars().take(48).collect();
     if slug.is_empty() {
-        return None;
+        return Err("An account name needs a letter or a digit.".into());
     }
     let base = format!("{provider}_{slug}");
-    if !taken(&base) {
-        return Some(base);
-    }
-    (2..)
-        .map(|suffix| {
-            let suffix = format!("_{suffix}");
-            format!("{}{suffix}", &base[..base.len().min(LONGEST_ID - suffix.len())])
-        })
-        .find(|id| !taken(id))
+    Ok(std::iter::once(base.clone()).chain((2..).map(move |suffix| {
+        let suffix = format!("_{suffix}");
+        format!("{}{suffix}", &base[..base.len().min(LONGEST_ID - suffix.len())])
+    })))
 }
 
 #[cfg(test)]
