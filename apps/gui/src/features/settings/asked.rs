@@ -13,7 +13,7 @@ use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::machines::MachinesResponse;
-use lithium_client::settings::{Choice, Revealed, SignIns};
+use lithium_client::settings::{Choice, Host, Revealed, SignIns};
 use std::collections::HashMap;
 
 const UNREACHED: &str = "Not changed, as the daemon could not be reached.";
@@ -25,6 +25,12 @@ pub(super) struct Asked {
 }
 
 impl Asked {
+    /// The reveal follows the machines as they are now listed, and asks again where a proxy has been read since.
+    pub(super) fn follow(&mut self, hosts: &[Host], cx: &App) {
+        let ask = |machine, asked| Some(reveal_asked(Daemons::global(cx).client()?, machine, asked));
+        self.sign_ins.follow(hosts, ask);
+    }
+
     pub(super) fn waits_on(&self, act: Act) -> bool {
         self.waiting.iter().any(|(_, choice)| Act::Chose(*choice) == act)
     }

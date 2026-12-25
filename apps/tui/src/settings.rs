@@ -944,9 +944,11 @@ impl Feature for Settings {
         if !cx.model().has_keys() {
             return false;
         }
+        let on = cx.model().on();
+        let hosts = hosts(app, cx.daemons(), on);
+        self.sign_ins.follow(&hosts, |machine, asked| reveal_asked(cx, machine, asked));
         if self.page == Some(Section::Accounts) {
-            let on = cx.model().on();
-            self.logins.follow(&hosts(app, cx.daemons(), on), &mut SigningIn(cx));
+            self.logins.follow(&hosts, &mut SigningIn(cx));
         }
         if self.page == Some(Section::Configuration) {
             self.configuration.follow_group(&mut Configuring { app, cx });

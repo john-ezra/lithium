@@ -841,7 +841,7 @@ impl View for Settings {
                 self.updates.followed(self.page == Some(Section::Updates), cx);
                 self.follow_logins(cx);
                 if matches!(self.page, Some(Section::Providers | Section::Accounts)) {
-                    self.asked.sign_ins.follow(&hosts(cx));
+                    self.asked.follow(&hosts(cx), cx);
                 }
                 if self.page == Some(Section::Configuration) {
                     self.configuration.followed(cx);

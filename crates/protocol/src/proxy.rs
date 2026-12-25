@@ -3,8 +3,9 @@
 //! So far that is reading the usage limits of each account the proxy pools, which a thread that runs through it has
 //! none of its own to show.
 
-use crate::{Limits, SecretValue};
+use crate::{Limits, SecretValue, SendId};
 use serde::{Deserialize, Serialize};
+use std::net::Ipv6Addr;
 
 /// As a machine lists it. Its management key is told to nobody.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +39,10 @@ pub enum ProxyReading {
 /// names its owner: [`crate::request::PooledAccounts`] asks for that.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PooledAccount {
+    /// Made by the machine as it first lists the account, and never another account's: not one of another proxy the
+    /// connection comes to point at, and not one listed after the daemon starts again. So what is known of an account
+    /// by its id is never shown of another, as its number could be.
+    pub id: SendId,
     /// By the name of the provider's first account, as [`crate::Account::provider`].
     pub provider: String,
     /// Among the proxy's accounts of the provider, from 1.
@@ -83,15 +88,15 @@ pub enum PooledFailure {
 /// What a pooled account is called by the proxy that pools it, as [`crate::request::PooledAccounts`] is answered.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PooledName {
-    pub provider: String,
-    pub number: u32,
+    /// The account's [`PooledAccount::id`].
+    pub id: SendId,
     /// `None` where the proxy gave no address for it.
     pub email: Option<String>,
 }
 
 impl std::fmt::Debug for PooledName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PooledName").field("provider", &self.provider).field("number", &self.number).finish()
+        f.debug_struct("PooledName").finish_non_exhaustive()
     }
 }
 
@@ -129,9 +134,12 @@ pub enum ProxyChange {
     },
 }
 
-/// The address of a proxy as it is kept: `http` or `https`, a host, and any path before the proxy's own.
+/// The address of a proxy as it is kept: `http` or `https`, a host, any port, and any path before the proxy's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyAddress(String);
+
+const FORM: &str =
+    "Enter the proxy's address as http:// or https://, a host and any port, such as http://127.0.0.1:8317.";
 
 impl ProxyAddress {
     pub const LONGEST: usize = 2048;
@@ -142,8 +150,6 @@ impl ProxyAddress {
     /// A user often pastes the address of the proxy's management page, so that page's name and a closing slash are
     /// dropped. The error says, for the user, why the address will not do.
     pub fn parse(typed: &str) -> Result<Self, &'static str> {
-        const FORM: &str = "Enter the proxy's address as http:// or https://, a host and any port, such as \
-                            http://127.0.0.1:8317.";
         let typed = typed.trim();
         if typed.len() > Self::LONGEST {
             return Err("That address is too long.");
@@ -156,13 +162,11 @@ impl ProxyAddress {
         if rest.contains(['?', '#']) || rest.chars().any(|char| char.is_whitespace() || char.is_control()) {
             return Err("Enter the proxy's address without a query, a fragment or spaces.");
         }
-        let (host, path) = rest.split_once('/').map_or((rest, ""), |(host, path)| (host, path));
-        if host.contains('@') {
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if authority.contains('@') {
             return Err("Enter the proxy's address without a user name or password. Its management key is asked next.");
         }
-        if host.is_empty() || host.starts_with(':') {
-            return Err(FORM);
-        }
+        let host = host_and_port(authority)?;
         let mut path = path.trim_end_matches('/');
         const PAGE: &str = "management.html";
         if path.len() >= PAGE.len()
@@ -172,7 +176,6 @@ impl ProxyAddress {
         {
             path = path[..path.len() - PAGE.len()].trim_end_matches('/');
         }
-        let host = host.to_ascii_lowercase();
         Ok(Self(if path.is_empty() { format!("{scheme}://{host}") } else { format!("{scheme}://{host}/{path}") }))
     }
 
@@ -183,6 +186,36 @@ impl ProxyAddress {
     /// Where the proxy answers `path` of its own.
     pub fn at(&self, path: &str) -> String {
         format!("{}/{path}", self.0)
+    }
+}
+
+/// The host and any port, as they are kept. Only what every reader of an address takes alike is let through: a
+/// library that reads the port otherwise than it was typed sends the request, and the management key with it, to the
+/// scheme's own port. So a host is a name or an IPv4 address of letters, digits, dots, hyphens and underscores, or an
+/// IPv6 address in brackets, and a port is a number from 1 to 65535.
+fn host_and_port(typed: &str) -> Result<String, &'static str> {
+    let (host, port) = match typed.strip_prefix('[') {
+        Some(rest) => {
+            let (address, after) = rest.split_once(']').ok_or(FORM)?;
+            let address: Ipv6Addr = address.parse().map_err(|_| FORM)?;
+            let port = if after.is_empty() { None } else { Some(after.strip_prefix(':').ok_or(FORM)?) };
+            (format!("[{address}]"), port)
+        }
+        None => {
+            let (host, port) = typed.rsplit_once(':').map_or((typed, None), |(host, port)| (host, Some(port)));
+            let named = |char: char| char.is_ascii_alphanumeric() || matches!(char, '.' | '-' | '_');
+            if host.is_empty() || !host.chars().all(named) {
+                return Err(FORM);
+            }
+            (host.to_ascii_lowercase(), port)
+        }
+    };
+    let Some(port) = port else { return Ok(host) };
+    let number =
+        port.parse::<u16>().ok().filter(|number| *number != 0 && port.bytes().all(|byte| byte.is_ascii_digit()));
+    match number {
+        Some(number) => Ok(format!("{host}:{number}")),
+        None => Err("Enter the proxy's port as a number from 1 to 65535, such as http://127.0.0.1:8317."),
     }
 }
 

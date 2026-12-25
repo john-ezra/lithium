@@ -740,8 +740,14 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let other =
         Account { enabled: false, missing_programs: vec!["claude".to_owned()], arguments: None, ..account.clone() };
     let accounts = vec![account, other];
-    let pooled =
-        |limits, failed| lithium_protocol::PooledAccount { provider: "claude".to_owned(), number: 2, limits, failed };
+    let id = SendId::new().unwrap();
+    let pooled = |limits, failed| lithium_protocol::PooledAccount {
+        id,
+        provider: "claude".to_owned(),
+        number: 2,
+        limits,
+        failed,
+    };
     let status = lithium_protocol::ProxyFailure::Status { status: 401 };
     let proxy = |address: Option<&str>, reading| lithium_protocol::ProxyConnection {
         id: "connection".to_owned(),

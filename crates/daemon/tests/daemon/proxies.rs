@@ -314,8 +314,12 @@ async fn a_management_key_is_kept_in_a_private_file_sent_only_to_its_own_proxy_a
     let path = SocketPath::new();
     let (first, second) = (StandIn::start("the-first-key").await, StandIn::start("the-second-key").await);
     let mut watching = Watching::start(&path, &["claude", "codex"]).await;
+    // A request to an address whose port is no number goes to the scheme's own port, on whatever answers there.
+    let (address, management_key) = (format!("{}abc", first.address), SecretValue("the-first-key".to_owned()));
+    let mistyped = watching.client.call(request::ChangeProxy { change: ProxyChange::Add { address, management_key } });
+    assert!(mistyped.await.is_err(), "a key was kept for an address whose port is not a number");
     watching.connect(&first, "the-first-key").await;
-    let (connection, _) = watching.read().await;
+    let (connection, before) = watching.read().await;
 
     let shown = Client::join(&path.0).await.workspace_asked(request::Workspace { variables: true }).await;
     let read = Client::join(&path.0).await.workspace().await;
@@ -347,7 +351,7 @@ async fn a_management_key_is_kept_in_a_private_file_sent_only_to_its_own_proxy_a
     let asked_again = |connection: &ProxyConnection| {
         connection.address.as_deref() == Some(second.address.as_str()) && connection.reading != ProxyReading::NotYetRead
     };
-    watching.until(asked_again).await;
+    let moved = watching.until(asked_again).await;
 
     let sent = |proxy: &StandIn| {
         let mut keys = proxy.keys();
@@ -359,6 +363,10 @@ async fn a_management_key_is_kept_in_a_private_file_sent_only_to_its_own_proxy_a
     let files = kept(&secrets);
     assert_eq!(files.len(), 1, "the key of the address before was kept: {files:?}");
     assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "the-second-key");
+    // What an interface knows of the first proxy's accounts by their ids, as their addresses, it shows of no other's.
+    let ProxyReading::Read { accounts: after } = moved.reading else { panic!("the second proxy was not read") };
+    let told_alike = after.iter().any(|account| before.iter().any(|other| other.id == account.id));
+    assert!(!told_alike, "an account of the second proxy is told by the id of one of the first's");
 
     watching.change(ProxyChange::Remove { connection: connection.id }).await;
 
@@ -376,7 +384,9 @@ async fn each_pooled_account_is_told_by_number_with_its_limits_and_named_only_wh
     let names = watching.client.call(request::PooledAccounts { connection: connection.id }).await.unwrap();
 
     assert_eq!(said(&accounts), expected());
-    let names: Vec<_> = names.iter().map(|name| (name.provider.as_str(), name.number, name.email.as_deref())).collect();
+    let email = |account: &PooledAccount| names.iter().find(|name| name.id == account.id)?.email.as_deref();
+    let names: Vec<_> =
+        accounts.iter().map(|account| (account.provider.as_str(), account.number, email(account))).collect();
     assert_eq!(
         names,
         [

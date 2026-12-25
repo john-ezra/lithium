@@ -10,8 +10,9 @@
 //! A proxy is read on the rhythm the accounts' limits are asked for, only while a client follows the daemon's list,
 //! and at once when its connection is added or changed or the providers are refreshed. Each reading runs apart from
 //! every other and from the accounts' own, so a proxy that is slow or gone holds nothing up. What is read is held in
-//! memory alone. The list is told each pooled account's provider, a number, and its limits; what the proxy calls the
-//! account names its owner, and is told only to an interface that asks for it.
+//! memory alone. The list is told each pooled account's provider, a number, and its limits, under an id that is never
+//! another account's; what the proxy calls the account names its owner, and is told only to an interface that asks
+//! for it.
 
 mod api;
 
@@ -69,7 +70,14 @@ struct Held {
     read: Read,
     /// Every account the proxy has listed since the daemon started or the address changed, in the order first seen.
     /// An account's number is its place among those of its provider, so it keeps it while others come and go.
-    seen: Vec<(Provider, String)>,
+    seen: Vec<Seen>,
+}
+
+struct Seen {
+    provider: Provider,
+    file: String,
+    /// Random, so no account of another proxy, and none listed after the daemon starts again, ever has it.
+    id: SendId,
 }
 
 enum Read {
@@ -81,6 +89,7 @@ enum Read {
 struct Pooled {
     file: String,
     provider: Provider,
+    id: SendId,
     number: u32,
     email: Option<String>,
     /// As last read whole. `None` where no reading has succeeded.
@@ -96,13 +105,19 @@ impl Held {
         Self { stored, read: Read::NotYet, seen: Vec::new() }
     }
 
-    fn number(&mut self, provider: Provider, file: &str) -> u32 {
-        if !self.seen.iter().any(|(of, seen)| *of == provider && seen == file) {
-            self.seen.push((provider, file.to_owned()));
-        }
-        let among = self.seen.iter().filter(|(of, _)| *of == provider);
-        let place = among.take_while(|(_, seen)| seen != file).count();
-        u32::try_from(place + 1).unwrap_or(u32::MAX)
+    /// The account's id and number, which it is given as it is first seen.
+    fn known(&mut self, provider: Provider, file: &str) -> io::Result<(SendId, u32)> {
+        let id = match self.seen.iter().find(|seen| seen.provider == provider && seen.file == file) {
+            Some(seen) => seen.id,
+            None => {
+                let id = SendId::new()?;
+                self.seen.push(Seen { provider, file: file.to_owned(), id });
+                id
+            }
+        };
+        let among = self.seen.iter().filter(|seen| seen.provider == provider);
+        let before = among.take_while(|seen| seen.id != id).count();
+        Ok((id, u32::try_from(before + 1).unwrap_or(u32::MAX)))
     }
 
     /// A failed proxy leaves only its failure. An account that failed alone keeps what was last read of it.
@@ -118,7 +133,7 @@ impl Held {
         let heard = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         let mut accounts: Vec<Pooled> = said
             .into_iter()
-            .map(|(listed, said)| {
+            .filter_map(|(listed, said)| {
                 let same = |pooled: &Pooled| pooled.provider == listed.provider && pooled.file == listed.file;
                 let earlier = before.iter().position(same);
                 let earlier = earlier.and_then(|at| before.swap_remove(at).windows);
@@ -126,8 +141,10 @@ impl Held {
                     Ok(limits) => (Some(limits.into_iter().map(|limit| LimitReading { limit, heard }).collect()), None),
                     Err(why) => (earlier, Some(why)),
                 };
-                let number = self.number(listed.provider, &listed.file);
-                Pooled { file: listed.file, provider: listed.provider, number, email: listed.email, windows, failed }
+                // An account that cannot be given an id is left out, and is seen again at the next reading.
+                let (id, number) = self.known(listed.provider, &listed.file).ok()?;
+                let (file, provider, email) = (listed.file, listed.provider, listed.email);
+                Some(Pooled { file, provider, id, number, email, windows, failed })
             })
             .collect();
         accounts.sort_by_key(|pooled| (pooled.provider, pooled.number));
@@ -143,6 +160,7 @@ impl Held {
                 accounts: accounts
                     .iter()
                     .map(|pooled| PooledAccount {
+                        id: pooled.id,
                         provider: pooled.provider.name().to_owned(),
                         number: pooled.number,
                         limits: match &pooled.windows {
@@ -218,12 +236,7 @@ impl Proxies {
         let held = self.lock();
         let held = held.iter().find(|held| held.stored.id == connection).ok_or(NO_SUCH)?;
         let Read::Accounts(accounts) = &held.read else { return Ok(Vec::new()) };
-        let named = accounts.iter().map(|pooled| PooledName {
-            provider: pooled.provider.name().to_owned(),
-            number: pooled.number,
-            email: pooled.email.clone(),
-        });
-        Ok(named.collect())
+        Ok(accounts.iter().map(|pooled| PooledName { id: pooled.id, email: pooled.email.clone() }).collect())
     }
 
     /// The file keeps `change` before it takes effect, and the list is told of it. A change to what the proxy is asked
@@ -350,7 +363,7 @@ impl Proxies {
                 None => Held::new(stored),
             })
             .collect();
-        // Another address is another proxy, whose accounts are numbered from the first.
+        // Another address is another proxy, whose accounts are other accounts, numbered from the first.
         if new_address && let Some(held) = held.iter_mut().find(|held| held.stored.id == id) {
             held.seen.clear();
         }
