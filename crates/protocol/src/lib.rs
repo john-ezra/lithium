@@ -113,13 +113,15 @@ pub fn package_info(name: &str) -> String {
 }
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 121;
+pub const PROTOCOL_VERSION: u32 = 120;
 
 pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 
 pub const ADD_CHECKOUT: &str = "add_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
+
+pub const AGENT_SEND: &str = "agent_send";
 
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,7 +135,12 @@ impl Hello {
     pub fn current() -> Self {
         Self {
             protocol: PROTOCOL_VERSION,
-            capabilities: vec![PROVIDER_SIGN_IN.into(), ADD_CHECKOUT.into(), ARCHIVE_SUBAGENTS.into()],
+            capabilities: vec![
+                PROVIDER_SIGN_IN.into(),
+                ADD_CHECKOUT.into(),
+                ARCHIVE_SUBAGENTS.into(),
+                AGENT_SEND.into(),
+            ],
         }
     }
 

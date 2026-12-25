@@ -3,8 +3,8 @@
 
 use super::Caller;
 use super::mcp::{Failure, NOT_ACTIVE};
-use crate::delegation;
 use crate::delegation::remote::Reached;
+use crate::delegation::{self, Author};
 use crate::thread::{SentMessage, Thread};
 use lithium_protocol::{Delivered, ItemId, Joined, Reply, SendId, Thread as Snapshot, ThreadId};
 use serde_json::{Value, json};
@@ -142,7 +142,8 @@ impl Target {
                     unattended: true,
                 };
                 // A message new to the thread is refused only by one deleted meanwhile, or as the daemon stops.
-                let taken = delegation::send(&caller.daemon, &thread, sent, Some(caller.thread)).map_err(not_kept)?;
+                let taken =
+                    delegation::send(&caller.daemon, &thread, sent, Author::Thread(caller.thread)).map_err(not_kept)?;
                 let taken = taken.ok_or(gone)?;
                 let taken = if restart { taken.restarting(&thread) } else { taken };
                 (Delivered { item: taken.message, joined: taken.joined }, taken.task)

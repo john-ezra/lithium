@@ -579,7 +579,11 @@ async fn take_message(
         attachments: kept,
         unattended: from != Sender::Person,
     };
-    let sent = crate::delegation::send(daemon, &thread, message, None).map_err(Failure::failed)?;
+    let author = match from {
+        Sender::Person => crate::delegation::Author::User,
+        Sender::Agent { .. } => crate::delegation::Author::AgentElsewhere,
+    };
+    let sent = crate::delegation::send(daemon, &thread, message, author).map_err(Failure::failed)?;
     let Some(taken) = sent else { return Ok((None, thread.at())) };
     let taken = if from == (Sender::Agent { restart: true }) { taken.restarting(&thread) } else { taken };
     let listed = |count: Option<u64>| count.map_or_else(At::default, |count| At::of(Source::Workspace, count));

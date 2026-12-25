@@ -7,7 +7,7 @@ mod followup;
 pub(crate) mod remote;
 
 pub(crate) use choice::{FAST_MODE_OFF, ModelRequest, held_speed, option_ids};
-pub(crate) use followup::send;
+pub(crate) use followup::{Author, send};
 
 use crate::agent::ListFuture;
 use crate::child;

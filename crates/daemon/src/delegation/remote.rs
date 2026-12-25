@@ -12,10 +12,10 @@ use crate::machines::{Machines, NoAgentWork, NoLink, carry};
 use crate::store::Store;
 use crate::thread::{TaskStart, Thread};
 use lithium_protocol::{
-    ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, Delivered, Ended, Failure, Hello, ItemId,
-    Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder, ProjectId, ProjectRepository, Reply,
-    RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task, TaskStatus, Thread as Snapshot,
-    ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
+    AGENT_SEND, ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, Delivered, Ended, Failure,
+    Hello, ItemId, Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder, ProjectId, ProjectRepository,
+    Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task, TaskStatus,
+    Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -368,6 +368,14 @@ impl Reached {
             attachments: Vec::new(),
             steer,
         };
+        if !self.far.hello.capabilities.iter().any(|name| name == AGENT_SEND) {
+            let message = format!(
+                "Nothing was sent: Lithium on {} is older than this machine's and takes no message from an agent \
+                 here. Once the user has updated it, send the message again.",
+                self.machine
+            );
+            return Err(Refusal::new("orchestration_error", message));
+        }
         let open = self.task_of(parent).filter(|task| task.ended.is_none()).map(|task| task.id);
         let Some(delivered) = self.commit(request::AgentSend { send, restart }).await? else { return Ok(None) };
         // One that found the thread at work is part of the work the task open then stood for, which may have ended, and

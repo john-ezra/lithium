@@ -1,11 +1,21 @@
 //! A message to a child whose every task has ended, from the user or from its parent, starts a new task of the
-//! parent's. A message from any other thread is the child's alone.
+//! parent's. A message from any other agent, of this machine or another, is the child's alone.
 
 use super::follow;
 use crate::daemon::Daemon;
 use crate::thread::{Sent, SentMessage, TaskStart, Thread};
 use lithium_protocol::{Action, At, ItemId, Joined, Selection, Task, ThreadId};
 use std::sync::Arc;
+
+/// Who wrote a message a thread is sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Author {
+    User,
+    /// The agent of a thread of this machine.
+    Thread(ThreadId),
+    /// An agent of another machine, which no thread here has for its parent.
+    AgentElsewhere,
+}
 
 /// A message the thread took.
 pub(crate) struct Taken {
@@ -34,7 +44,7 @@ pub(crate) fn send(
     daemon: &Daemon,
     thread: &Arc<Thread>,
     sent: SentMessage,
-    sender: Option<ThreadId>,
+    author: Author,
 ) -> Result<Option<Taken>, String> {
     // One the thread holds already was taken, whatever it allows now, and is answered as before.
     let judged = thread.read(|held| match held.holds(sent.send_id) {
@@ -52,7 +62,7 @@ pub(crate) fn send(
     let Some(Sent { at, message, joined }) = thread.send(sent)? else {
         return Ok(None);
     };
-    let (task, at) = match task_of(daemon, thread, another, selection, sender) {
+    let (task, at) = match task_of(daemon, thread, another, selection, author) {
         Some((task, begun)) => (Some(task), at.and(begun)),
         None => (None, at),
     };
@@ -66,10 +76,15 @@ fn task_of(
     thread: &Arc<Thread>,
     another: Option<String>,
     selection: Option<Selection>,
-    sender: Option<ThreadId>,
+    author: Author,
 ) -> Option<(u32, At)> {
     let from = thread.delegated_from()?;
-    if sender.is_some_and(|sender| sender != from.thread) {
+    let begins = match author {
+        Author::User => true,
+        Author::Thread(sender) => sender == from.thread,
+        Author::AgentElsewhere => false,
+    };
+    if !begins {
         return None;
     }
     let parent = daemon.thread(from.thread)?;
