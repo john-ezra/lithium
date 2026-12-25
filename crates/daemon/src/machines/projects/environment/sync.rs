@@ -55,7 +55,8 @@ impl Machines {
         }
         let view = self.environment_view(request.from, &roster)?;
         let to = Checkout { owner: caller, project: request.to };
-        if (view.here.owner != caller && !roster.enabled(caller))
+        if !roster.full(view.here.owner)
+            || (view.here.owner != caller && !roster.enabled(caller))
             || !view.shares(&request.file)
             || !view.sharing.plan.participants.contains(&to.id())
             || view.sharing.versions.get(&request.file).map(|r| r.token) != Some(request.token)
@@ -94,7 +95,11 @@ impl Machines {
         let mut sources = view.folders.clone();
         sources.sort_by_key(|at| at.id() != revision.writer);
         for at in sources {
-            if at == view.here || offline.contains(&at.owner) || !view.sharing.plan.participants.contains(&at.id()) {
+            if at == view.here
+                || !roster.full(at.owner)
+                || offline.contains(&at.owner)
+                || !view.sharing.plan.participants.contains(&at.id())
+            {
                 continue;
             }
             let request =
@@ -117,7 +122,8 @@ impl Machines {
             if let Some(Bytes(bytes)) = bytes {
                 let roster = self.roster()?;
                 let now = self.environment_view(view.here.project, &roster)?;
-                if (at.owner != view.here.owner && !roster.enabled(at.owner))
+                if !roster.full(at.owner)
+                    || (at.owner != view.here.owner && !roster.enabled(at.owner))
                     || !now.shares(file)
                     || !now.sharing.plan.participants.contains(&at.id())
                     || now.sharing.versions.get(file) != Some(revision)
@@ -178,7 +184,7 @@ impl Machines {
             if known.is_some_and(|mark| mark.digest == hash) {
                 return Ok((CURRENT, None));
             }
-            if revision.is_none() || known.is_some() {
+            if (revision.is_none() || known.is_some()) && self.roster()?.full(view.here.owner) {
                 self.publish_file(view, file, hash, token).await?;
                 return Ok((PUBLISHED, None));
             }

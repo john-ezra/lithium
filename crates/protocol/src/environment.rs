@@ -86,6 +86,9 @@ pub struct ProjectSource {
 /// Where adding a checkout stands: what is being done, and the last line it printed, which is empty before the first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckoutStep {
+    /// The local checkout awaiting private files. Its member identity comes from the authenticated link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_files: Option<ProjectId>,
     pub doing: String,
     pub said: String,
 }

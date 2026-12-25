@@ -1,11 +1,10 @@
-//! A new checkout joins the private files the project shares, as adding a project to a machine asks. The checkout joins
-//! by itself, through the hub, so that it does not matter who asked or whether they are still there. It joins last: the
-//! folder may be an older checkout with copies of its own, and the first copy published is the one the others take.
+//! A full machine can join its own checkout to a project's shared files. Workers wait for a full machine to assign
+//! their checkout, and never publish a copy they already have.
 
-use super::{CHANGED, EnvironmentAction, Machines, View};
+use super::{CHANGED, Change, EnvironmentAction, Machines, View, hub};
 use crate::private_files;
-use lithium_protocol::ProjectId;
 use lithium_protocol::environment::{CheckoutId, SharedFiles};
+use lithium_protocol::{MemberId, ProjectId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -21,6 +20,70 @@ const LOOKED_AGAIN: Duration = Duration::from_millis(500);
 const TRIES: usize = 5;
 
 impl Machines {
+    pub(crate) fn worker_name(&self, worker: &MemberId) -> Result<String, String> {
+        let roster = self.roster()?;
+        roster
+            .members()
+            .find(|(entry, local)| !local.off && entry.key.member_id() == *worker && roster.worker(entry.key))
+            .map(|(_, local)| local.name.clone())
+            .ok_or(CHANGED.into())
+    }
+
+    /// The full daemon waits for both checkouts to be registered under the same repository before asking the hub.
+    pub(crate) async fn assign_files(
+        &self,
+        from: &CheckoutId,
+        to: &CheckoutId,
+        files: BTreeSet<String>,
+    ) -> Result<(), String> {
+        let own = self.key()?.public();
+        let waited = Instant::now() + WITHIN;
+        loop {
+            let roster = self.roster()?;
+            let group = roster.authority.as_ref().ok_or(CHANGED)?;
+            let source = std::iter::once(own)
+                .chain(roster.member_keys())
+                .find(|key| key.member_id() == from.member)
+                .ok_or(CHANGED)?;
+            if !roster.full(own) || !roster.full(source) || (own != source && !roster.enabled(source)) {
+                return Err(CHANGED.into());
+            }
+            self.worker_name(&to.member)?;
+            if let Some(definition) = group.projects.0.iter().find(|definition| {
+                definition.repository.is_some()
+                    && [from, to].iter().all(|id| definition.folders.iter().any(|at| at.id() == **id))
+            }) {
+                let expected = definition.environment.plan.clone();
+                let mut plan = expected.clone();
+                if !files.is_empty() {
+                    plan.files.extend(files);
+                    plan.participants.insert(from.clone());
+                }
+                if plan.files.is_empty() {
+                    return Err(CHANGED.into());
+                }
+                plan.participants.insert(to.clone());
+                if plan != expected {
+                    let change = Change::Select {
+                        source: from.clone(),
+                        repository: definition.repository.clone(),
+                        expected,
+                        plan,
+                    };
+                    self.administer(hub::Change::Environment(Box::new(change))).await?;
+                }
+                return Ok(());
+            }
+            if Instant::now() >= waited {
+                return Err(
+                    "The hub has not registered both checkouts. Check the project's environment before running setup."
+                        .into(),
+                );
+            }
+            tokio::time::sleep(LOOKED_AGAIN).await;
+        }
+    }
+
     /// Takes part in the files the checkout `from` shares, with `files` of its own shared too. Returns once they are
     /// here, or with what kept each of the rest.
     pub(crate) async fn join_environment(
@@ -29,6 +92,15 @@ impl Machines {
         from: &CheckoutId,
         files: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, String>, String> {
+        if self.roster()?.worker(self.key()?.public()) {
+            self.until(project, |view| {
+                let plan = &view.sharing.plan;
+                let assigned = plan.participants.contains(&view.here.id()) && files.is_subset(&plan.files);
+                (!assigned).then(|| "A full machine must assign these files to the Worker.".to_owned())
+            })
+            .await?;
+            return self.wait_for_files(project, BTreeMap::new()).await;
+        }
         self.until(project, |view| {
             let grouped = view.folders.iter().any(|at| at.id() == *from);
             (!grouped).then(|| "The hub has not connected this checkout with the one it was added from.".to_owned())
@@ -69,6 +141,14 @@ impl Machines {
             }
         })
         .await?;
+        self.wait_for_files(project, kept).await
+    }
+
+    async fn wait_for_files(
+        self: &Arc<Self>,
+        project: ProjectId,
+        mut kept: BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
         let waited = Instant::now() + WITHIN;
         loop {
             let missing = self.missing(project).await?;

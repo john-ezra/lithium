@@ -76,6 +76,11 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::AddCheckout(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
+                if self.linked && asked.assign_to.is_some() {
+                    return Ok(Replying::Now(
+                        reply.reply(Err(Failure::refused("Add a Worker checkout through your local daemon."))),
+                    ));
+                }
                 Replying::Now(self.open_stream(reply, streamer, Ok(crate::adding::begin(daemon, asked))))
             }
             ClientMessage::StopCheckout(asked) => {

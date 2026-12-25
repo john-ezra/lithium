@@ -31,6 +31,7 @@ pub(crate) struct Standing {
 
 enum Change {
     Kind(MachineKind),
+    SetupPairing,
     By(ReachableBy),
     Lan(bool),
     Pair { kind: MachineKind, serve: bool, tailnet: Option<ReachableBy>, lan: bool, ready: Reserved },
@@ -207,7 +208,8 @@ impl Machines {
             Some(own) => own.closed,
             None => configurable(&named),
         };
-        let kept = kept.unwrap_or_default();
+        let mut kept = kept.unwrap_or_default();
+        kept.kind = self.standing().kind;
         let mut listeners = Listeners { named, kept, running: JoinSet::new() };
         let standing = listeners.standing(kept, needs_kind);
         self.reachable.standing.send_replace(standing);
@@ -232,6 +234,19 @@ impl Machines {
                     }
                 }
             }
+        }
+    }
+
+    pub(super) fn apply_kind(&self, roster: &Roster, own: super::PublicKey) {
+        if let Some(kind) = roster.kind_of(own) {
+            self.reachable.standing.send_if_modified(|current| {
+                if current.kind == kind && !current.needs_kind {
+                    return false;
+                }
+                current.kind = kind;
+                current.needs_kind = false;
+                true
+            });
         }
     }
 
@@ -284,6 +299,10 @@ impl Machines {
 
     pub(super) async fn set_own_kind(&self, kind: MachineKind) -> Result<(), String> {
         self.change_own(Change::Kind(kind)).await
+    }
+
+    pub(super) async fn setup_pairing(&self) -> Result<(), String> {
+        self.change_own(Change::SetupPairing).await
     }
 
     fn request_change(&self, change: Change) -> Result<oneshot::Receiver<Result<(), String>>, String> {
@@ -358,7 +377,11 @@ impl Machines {
             return Ok(());
         }
         let (standing, listening) = self.reachability();
-        roster.is_kind(own, standing.kind);
+        // A hub that has admitted nobody yet may hold no entry of its own, and nobody else can give it a kind.
+        if roster.hub() == Some(own) && roster.of(&own).is_none() {
+            roster.identify_self(own, "");
+            roster.is_kind(own, standing.kind);
+        }
         roster.listens_at(own, listening);
         Ok(())
     }
@@ -369,10 +392,12 @@ impl Machines {
     }
 
     async fn put_in_force(self: &Arc<Self>, listeners: &mut Listeners, change: Change) -> Result<(), String> {
+        listeners.kept.kind = self.standing().kind;
         let requires_listener = matches!(change, Change::By(_) | Change::Pair { serve: true, .. });
         let mut reserve = None;
         let kept = match change {
             Change::Kind(kind) => listeners.kept.choosing(kind, self.standing().needs_kind),
+            Change::SetupPairing => listeners.kept.choosing(listeners.kept.kind, true),
             Change::By(by) => Own { by: Some(by), closed: false, ..listeners.kept },
             Change::Pair { kind, serve, tailnet, lan, ready } => {
                 reserve = Some(ready);

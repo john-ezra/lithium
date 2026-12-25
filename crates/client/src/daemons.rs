@@ -725,6 +725,9 @@ impl Daemons {
 
     /// The id its reply or every answer to it carries, once handed to the link.
     fn sent(&self, machine: Machine, message: ClientMessage) -> Option<RequestId> {
+        if !self.machines.permits(machine) {
+            return None;
+        }
         self.connect(machine);
         let id = next_request();
         self.transport.borrow_mut().send(machine, ClientLine { id, message }).then_some(id)
@@ -766,7 +769,7 @@ impl Daemons {
             let (machine, heard) = self.inbox.take()?;
             self.revision.bump();
             // Heard of a link that ended as its machine was forgotten.
-            if !self.machines.has(machine) {
+            if !self.machines.has(machine) || !self.machines.permits(machine) {
                 continue;
             }
             return Some(match heard {
@@ -780,10 +783,6 @@ impl Daemons {
                 }
                 Heard::Reconnected => {
                     self.reconnected(machine);
-                    let first = self.shown.page.thread().filter(|shown| shown.machine == machine).map(|shown| shown.id);
-                    self.follow_again(machine, first);
-                    self.ask_start(machine);
-                    self.follow_schedules_again(machine);
                     Notice::Reconnected(machine)
                 }
                 Heard::Machines(MachinesReply { request, answer }) => {
@@ -1167,13 +1166,17 @@ impl Daemons {
         }
     }
 
-    /// The new connection follows the workspace.
+    /// The new connection follows the workspace and whatever the app was following before.
     fn reconnected(&mut self, machine: Machine) {
         self.transport.get_mut().reconnected(machine);
         if let Some(daemon) = self.each.get_mut(&machine) {
             daemon.down = None;
         }
         self.follow_workspace(machine);
+        let first = self.shown.page.thread().filter(|shown| shown.machine == machine).map(|shown| shown.id);
+        self.follow_again(machine, first);
+        self.ask_start(machine);
+        self.follow_schedules_again(machine);
     }
 
     /// As [`ThreadCopy::read`].
@@ -1914,18 +1917,22 @@ impl Daemons {
     /// again.
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
-        self.grouping.forget(machine);
         self.each.remove(&machine);
+        self.forget_workspace(machine);
+        self.machines.forget(machine);
+    }
+
+    fn forget_workspace(&mut self, machine: Machine) {
+        self.grouping.forget(machine);
         self.git_revision.bump();
         self.offers.forget(machine);
         self.models.forget(machine);
         self.commands.forget(machine);
         self.schedules.forget(machine);
-        self.machines.forget(machine);
     }
 
     pub fn up(&self, machine: Machine) -> bool {
-        self.each.get(&machine).is_none_or(|daemon| daemon.down.is_none())
+        self.machines.permits(machine) && self.each.get(&machine).is_none_or(|daemon| daemon.down.is_none())
     }
 
     /// Whether no attempt to reach the machine has ended yet: it may be reachable, and has had no chance to say so.
@@ -1955,6 +1962,12 @@ impl Daemons {
     }
 
     pub fn down(&self, machine: Machine) -> Option<Disconnected> {
+        if !self.machines.permits(machine) {
+            return Some(Disconnected {
+                reason: "This machine cannot open work on other members.".into(),
+                outage: Outage::Refused,
+            });
+        }
         self.each.get(&machine)?.down.clone()
     }
 

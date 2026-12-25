@@ -128,6 +128,7 @@ pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
 pub const PROVIDER_LOGIN: &str = "provider_login";
 
 pub const ADD_CHECKOUT: &str = "add_checkout";
+pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 
@@ -151,6 +152,7 @@ impl Hello {
                 PROVIDER_SIGN_IN.into(),
                 PROVIDER_LOGIN.into(),
                 ADD_CHECKOUT.into(),
+                ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
                 ACCOUNT_VARIABLES.into(),
             ],
@@ -601,6 +603,8 @@ pub struct MachinesListed {
     #[serde(default)]
     pub is_hub: bool,
     #[serde(default)]
+    pub trust: machines::GroupTrust,
+    #[serde(default)]
     pub can_create_group: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<String>,
@@ -612,6 +616,8 @@ pub struct MachinesListed {
     pub dialed_at: Vec<std::net::SocketAddr>,
     /// Still good and unused, oldest first.
     pub codes: Vec<machines::UnusedCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairing_requests: Vec<machines::PairingRequest>,
 }
 
 /// A member's last listing. It can identify an open request but carries no request text or authority to act.
@@ -636,7 +642,7 @@ pub enum GroupUpdate {
     /// Whenever a member comes, goes, or changes, a known link in the group starts or ends, or a code is made, used, or
     /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
     /// not sent, and the next change sends it.
-    Machines(MachinesListed),
+    Machines(Box<MachinesListed>),
     Catalogue {
         listings: Vec<CachedListing>,
     },

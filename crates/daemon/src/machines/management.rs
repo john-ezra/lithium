@@ -1,12 +1,12 @@
 //! Only the hub can pass a management request between members. The origin and destination
 //! are keys, never names chosen on a different machine. Project files and account credentials
-//! have no representation here.
+//! have no representation here, and neither has a machine's kind, which the hub alone decides.
 
 use super::exchange::{Answer, ExchangeFailure};
-use super::roster::Kind;
+use super::kind::DENIED;
 use super::{Machines, NOT_A_MEMBER, PublicKey, Roster};
 use lithium_protocol::configuration::{Configuration, Configure, PersonalSkills};
-use lithium_protocol::machines::{ANSWERED_WITHIN, MachineKind, MachinesAnswer, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{ANSWERED_WITHIN, MachinesAnswer, ReleaseAction, ReleaseStatus};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,7 +18,6 @@ pub(super) enum Management {
     Startup(Option<bool>),
     PersonalSkills,
     Configure(Configure),
-    SetKind(MachineKind),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,13 +33,12 @@ pub(super) enum Managed {
     },
     PersonalSkills(PersonalSkills),
     Configuration(Box<Configuration>),
-    Kind(Kind),
     /// A restart may have cut the reply. The caller must check the result without repeating the instruction.
     Unreachable,
 }
 
 impl Managed {
-    pub(super) fn for_client(self, machine: Option<String>) -> MachinesAnswer {
+    pub(super) fn for_client(self) -> MachinesAnswer {
         match self {
             Managed::Release(status) => MachinesAnswer::Release { status },
             Managed::Startup { enabled, uses_linger, managed } => {
@@ -48,7 +46,6 @@ impl Managed {
             }
             Managed::PersonalSkills(inventory) => MachinesAnswer::PersonalSkills { inventory },
             Managed::Configuration(status) => MachinesAnswer::Configuration { status },
-            Managed::Kind(kind) => MachinesAnswer::Kind { machine, kind: kind.is },
             Managed::Ready { .. } | Managed::Unreachable => MachinesAnswer::Unreachable {
                 reason: "No reply through the hub. Refresh to check this machine before trying again.".into(),
             },
@@ -101,6 +98,11 @@ impl Route {
         {
             return Err(DISABLED);
         }
+        // A hop the receiving gate never sees, as when the target called the hub back, still holds the origin to
+        // the role the hub gave it.
+        if !roster.full(self.origin) {
+            return Err(DENIED);
+        }
         Ok(())
     }
 }
@@ -116,7 +118,7 @@ impl Machines {
         if local.off {
             return Err("Switched off here".into());
         }
-        self.manage(entry.key, action).await.map(|answer| answer.for_client(Some(name)))
+        self.manage(entry.key, action).await.map(Managed::for_client)
     }
 
     /// Resolve the hub locally. Even a directly reachable destination needs its hub's authorization.
@@ -209,16 +211,6 @@ impl Machines {
                 Err(_) => Ok(Managed::Unreachable),
             }
         };
-        if let Ok(Managed::Kind(kind)) = result
-            && own != route.target
-        {
-            // Agents consult the roster immediately after the user changes a machine's kind.
-            let fresh = self.rewrite(|roster| {
-                route.check(roster, own)?;
-                Ok(roster.reported_kind(route.target, kind))
-            })?;
-            return Ok(Managed::Kind(fresh.value));
-        }
         route.check(&self.roster()?, own)?;
         result
     }
@@ -230,11 +222,6 @@ impl Machines {
             Management::Startup(enabled) => self.own_startup(enabled).await,
             Management::PersonalSkills => self.configuration.personal_skills().await.map(Managed::PersonalSkills),
             Management::Configure(action) => self.configure(action).await.map(Managed::Configuration),
-            Management::SetKind(kind) => {
-                self.set_own_kind(kind).await?;
-                let own = self.key()?.public();
-                Ok(Managed::Kind(self.roster()?.of(&own).ok_or(CHANGED)?.entry.kind))
-            }
         }
     }
 }

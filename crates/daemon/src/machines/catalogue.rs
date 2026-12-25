@@ -2,7 +2,7 @@
 //! the ones it lacks. Replacing a listing retires deleted threads and their counts together. Hourly totals
 //! already include anonymous usage and never have to be added to an earlier copy of the same owner's.
 
-use super::{Machines, PublicKey, files, lock, said};
+use super::{Machines, PublicKey, Roster, files, lock, said};
 use crate::{daemon::Daemon, projects::now, usage::Reporting};
 use lithium_protocol::{
     CachedListing, CachedUsage, ItemId, Project, ProjectRepository, RemoteChild, ThreadId, ThreadSummary, UsageReport,
@@ -65,6 +65,19 @@ struct Snapshot {
     repositories: Vec<ProjectRepository>,
     scratch: Option<String>,
     hourly: UsageReport,
+}
+
+impl Snapshot {
+    // A Worker can describe its folders, but cannot supply group actions or agent defaults.
+    fn restrict_projects(&mut self, roster: &Roster, owner: PublicKey) {
+        if !roster.full(owner) {
+            for project in &mut self.projects {
+                project.checkout = true;
+                project.actions.clear();
+                project.defaults = Default::default();
+            }
+        }
+    }
 }
 
 /// One owner per round keeps the size of a message independent of the number of machines.
@@ -233,6 +246,9 @@ impl Machines {
         let Some(group) = roster.group_id() else { return Ok(Vec::new()) };
         let own = self.key()?.public();
         let Some(hub) = roster.hub() else { return Ok(Vec::new()) };
+        if !roster.full(own) {
+            return Ok(Vec::new());
+        }
         let current = if own == hub {
             self.catalogue.confirmed(0, None).1
         } else {
@@ -302,6 +318,9 @@ impl Machines {
     pub(crate) fn cached_usage(&self, starts: &[u64]) -> Result<Vec<CachedUsage>, String> {
         let roster = self.roster()?;
         let Some(group) = roster.group_id() else { return Ok(Vec::new()) };
+        if !roster.full(self.key()?.public()) {
+            return Ok(Vec::new());
+        }
         let owners = lock(&self.catalogue.owners);
         Ok(roster
             .members()
@@ -415,9 +434,12 @@ impl Machines {
             let _accepting = lock(&self.catalogue.accepting);
             // A handover can accept a listing while project registration on the previous hub is frozen.
             let projects: Vec<_> = lock(&self.catalogue.owners)
-                .iter()
+                .iter_mut()
                 .filter(|(key, record)| (**key == own || roster.enabled(**key)) && record.group == group)
-                .map(|(key, record)| (*key, record.snapshot.projects.clone(), record.snapshot.repositories.clone()))
+                .map(|(key, record)| {
+                    record.snapshot.restrict_projects(&roster, *key);
+                    (*key, record.snapshot.projects.clone(), record.snapshot.repositories.clone())
+                })
                 .collect();
             for (owner, projects, repositories) in projects {
                 self.register_projects(owner, &projects, &repositories)?;
@@ -486,17 +508,26 @@ impl Machines {
         self.keep_listing(own, own, own, record)
     }
 
-    fn keep_listing(&self, own: PublicKey, peer: PublicKey, owner: PublicKey, record: Record) -> Result<(), String> {
+    fn keep_listing(
+        &self,
+        own: PublicKey,
+        peer: PublicKey,
+        owner: PublicKey,
+        mut record: Record,
+    ) -> Result<(), String> {
         let _accepting = lock(&self.catalogue.accepting);
         let roster = self.roster()?;
         let hub = roster.hub().ok_or("The group has no hub.")?;
         if Some(record.group) != roster.group_id()
             || (peer != own && !roster.enabled(peer))
-            || (owner != own && !roster.enabled(owner))
+            || (owner != own && (!roster.enabled(owner) || !roster.full(own)))
             || (owner == own && peer != own)
             || (peer != own && peer != hub && (hub != own || peer != owner))
         {
             return Err("The listing does not belong to this member.".into());
+        }
+        if owner != own {
+            record.snapshot.restrict_projects(&roster, owner);
         }
         let current = |held: &Record| held.group == record.group && held.revision >= record.revision;
         let project_change = {
@@ -519,7 +550,7 @@ impl Machines {
             let roster = self.roster()?;
             if roster.group_id() != Some(record.group)
                 || roster.hub() != Some(hub)
-                || (owner != own && !roster.enabled(owner))
+                || (owner != own && (!roster.enabled(owner) || !roster.full(own)))
                 || (peer != own && !roster.enabled(peer))
             {
                 return Err("Group changed during catalogue update.".into());
@@ -571,6 +602,9 @@ impl Machines {
         for owner in
             std::iter::once(own).chain(roster.members().filter(|(_, local)| !local.off).map(|(entry, _)| entry.key))
         {
+            if !roster.full(peer) && owner != peer || !roster.full(own) && owner != own {
+                continue;
+            }
             let record = owners.get_mut(&owner).filter(|record| record.group == group);
             let Some(record) = record else {
                 known.insert(owner, 0);
@@ -601,5 +635,47 @@ impl Machines {
             }
         }
         Ok(Packet { group, known, requests, next })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machines::exchange::{Answer, Request, ask_direct};
+    use crate::machines::tests::paired;
+
+    fn listing(group: [u8; 16], projects: Vec<Project>) -> Record {
+        let snapshot = Snapshot {
+            threads: vec![],
+            children: vec![],
+            projects,
+            repositories: vec![],
+            scratch: Some("private folder".into()),
+            hourly: UsageReport::default(),
+        };
+        Record { format: FORMAT.into(), version: 1, group, revision: 1, confirmed: 1, snapshot, requests: vec![] }
+    }
+
+    #[tokio::test]
+    async fn a_worker_claiming_to_need_the_whole_catalogue_gets_only_its_own_revision() {
+        let (hub, worker, address) = paired().await;
+        let peer = worker.machines.key().unwrap();
+        let own = hub.machines.key().unwrap().public();
+        let group = hub.machines.roster().unwrap().group_id().unwrap();
+        hub.machines.keep_listing(own, own, own, listing(group, vec![])).unwrap();
+        let known = [(own, 0), (peer.public(), 0)].into();
+        let packet = Packet { group, known, requests: Default::default(), next: None };
+        let request = Request::Catalogue { packet: Box::new(packet) };
+        let ask = async || {
+            let Ok(Answer::Catalogue { packet }) = ask_direct(&peer, &own, vec![address], &request).await else {
+                panic!("the hub did not answer the catalogue request")
+            };
+            packet
+        };
+        assert!(!ask().await.empty());
+        hub.demote(peer.public()).await;
+        let reply = ask().await;
+        assert!(reply.empty() && reply.requests.is_empty());
+        assert_eq!(reply.known, [(peer.public(), 0)].into());
     }
 }

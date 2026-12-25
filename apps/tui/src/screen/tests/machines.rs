@@ -296,7 +296,7 @@ fn a_machine_removed_leaves_each_other_machine_acted_on_at_its_own_daemon() {
             other_links: Some(Vec::new()),
             last_connected: None,
         };
-        GroupUpdate::Machines(lithium_protocol::MachinesListed { members: vec![b], ..Default::default() })
+        GroupUpdate::Machines(Box::new(lithium_protocol::MachinesListed { members: vec![b], ..Default::default() }))
     };
     app.proxy().send(reached("192.0.2.8:7300")).unwrap();
     crate::testing::shortcut(&app, "v l");

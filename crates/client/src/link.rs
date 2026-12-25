@@ -8,9 +8,9 @@ use lithium_protocol::machines::{
     HubAction, MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, PAIRING_LINKS, ReleaseAction,
 };
 use lithium_protocol::{
-    ADD_CHECKOUT, Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello, PROTOCOL_VERSION,
-    PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId, StreamNumbers, Streamed, Thread,
-    ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
+    ADD_CHECKOUT, ASSIGN_CHECKOUT, Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello,
+    PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId, StreamNumbers,
+    Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -801,7 +801,12 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
             let reason = Failure::refused("Update this machine's daemon to check accounts.");
             Some(ask.replier(line.id).reply(Err(reason)))
         }
-        ClientMessage::AddCheckout(ask) if !hello.capabilities.iter().any(|name| name == ADD_CHECKOUT) => {
+        ClientMessage::AddCheckout(ask)
+            if !hello
+                .capabilities
+                .iter()
+                .any(|name| name == if ask.assign_to.is_some() { ASSIGN_CHECKOUT } else { ADD_CHECKOUT }) =>
+        {
             let reason = Failure::refused("Update Lithium on that machine to add a project to it from here.");
             Some(ask.replier(line.id).reply(Err(reason)))
         }

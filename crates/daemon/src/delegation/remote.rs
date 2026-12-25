@@ -121,6 +121,45 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
     Ok(RemoteDaemon { member, lines, writer, hello, asked: 0, numbers: StreamNumbers::default() })
 }
 
+/// A Worker identifies its new checkout, but only the initiating daemon knows which project and files were selected.
+pub(crate) async fn assign_checkout(
+    machines: &Arc<Machines>,
+    worker: MemberId,
+    asked: request::AddCheckout,
+    tell: &tokio::sync::watch::Sender<crate::adding::Told>,
+) -> Result<lithium_protocol::environment::CheckoutAdded, String> {
+    let name = machines.worker_name(&worker)?;
+    let mut far = reach(machines, &name).await.map_err(|error| error.reason)?;
+    far.check_owner(Some(&worker)).map_err(|error| error.reason)?;
+    let mut files = asked.files.clone();
+    let from = asked.from.clone();
+    let lost = || format!("The link to {name} dropped. Check the project's environment before running setup.");
+    let stream = far.send(asked).await.map_err(|_| lost())?;
+    far.reply_to(stream).await.map_err(|_| lost())?.map_err(|failure| failure.message)?;
+    loop {
+        let Some(line) = far.next().await.map_err(|_| lost())? else { return Err(lost()) };
+        let DaemonLine::Stream { stream: of, line } = line else { continue };
+        if of != stream {
+            continue;
+        }
+        match line.read::<lithium_protocol::environment::CheckoutStep, _>() {
+            Ok(Streamed::Item(step)) => {
+                let project = step.awaiting_files;
+                tell.send_replace(Streamed::Item(step));
+                if let Some(project) = project
+                    && let Some(files) = files.take()
+                {
+                    let to = lithium_protocol::environment::CheckoutId { member: worker.clone(), project };
+                    machines.assign_files(&from, &to, files).await?;
+                }
+            }
+            Ok(Streamed::End(Ended::Completed(added))) => return Ok(added),
+            Ok(Streamed::End(Ended::Failed(failure))) | Err(failure) => return Err(failure.message),
+            Ok(Streamed::End(_)) => return Err(lost()),
+        }
+    }
+}
+
 impl RemoteDaemon {
     // Thread numbers are local. Reusing a machine's name must never retarget a saved task.
     fn check_owner(&self, owner: Option<&MemberId>) -> Result<(), ReachFailure> {

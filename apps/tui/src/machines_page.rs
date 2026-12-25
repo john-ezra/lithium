@@ -50,13 +50,12 @@ impl Asking for Asks<'_> {
         let ticket = match asked {
             Asked::Refresh => daemons.refresh_machines(),
             Asked::Devices => daemons.list_tailnet(),
-            Asked::Allow(name) => daemons.make_pairing_code(name),
+            Asked::Allow(name, kind) => daemons.make_pairing_code(name, kind),
+            Asked::Approve(request, kind) => daemons.approve_pairing(request.id, kind),
             Asked::InspectPairing { name, link } => daemons.inspect_pairing(name, link),
             Asked::Discover => daemons.discover(),
             Asked::ConfirmPairing(plan) => daemons.confirm_pairing(plan),
-            asked @ (Asked::CreateGroup | Asked::TransferHub(_)) => {
-                daemons.hub(asked.hub().expect("a command of the hub"))
-            }
+            Asked::Hub(action) => daemons.hub(action),
             Asked::Forget(name) => daemons.forget_machine(name),
             Asked::Switch { name, on } => daemons.switch_machine(name, on),
             Asked::SetLan(on) => daemons.set_lan(on),
@@ -528,7 +527,7 @@ mod tests {
     }
 
     fn listed(members: Vec<Member>) -> GroupUpdate {
-        GroupUpdate::Machines(lithium_protocol::MachinesListed { members, ..Default::default() })
+        GroupUpdate::Machines(Box::new(lithium_protocol::MachinesListed { members, ..Default::default() }))
     }
 
     #[test]

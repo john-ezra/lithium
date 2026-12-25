@@ -38,7 +38,7 @@ Usage: {lithium} service <command>
 
 Kinds: controller (send), worker (receive), both
 Your Tailscale devices can discover a fresh service. Giving --kind on a
-new machine lets them pair without a code when Tailscale is installed.
+new machine lets them request pairing. Approve requests with lithiumd pair.
 After a reboot, you may need to sign in before connecting remotely.
 
 install sets the service's LITHIUM_LISTEN, LITHIUM_HOME and LITHIUM_SOCKET

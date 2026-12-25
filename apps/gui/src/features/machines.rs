@@ -63,13 +63,12 @@ impl Asking for Asks<'_> {
         match asked {
             Asked::Refresh => client.refresh_machines(),
             Asked::Devices => client.list_tailnet(),
-            Asked::Allow(name) => client.make_pairing_code(name),
+            Asked::Allow(name, kind) => client.make_pairing_code(name, kind),
+            Asked::Approve(request, kind) => client.approve_pairing(request.id, kind),
             Asked::InspectPairing { name, link } => client.inspect_pairing(name, link),
             Asked::Discover => client.discover(),
             Asked::ConfirmPairing(plan) => client.confirm_pairing(plan),
-            asked @ (Asked::CreateGroup | Asked::TransferHub(_)) => {
-                client.hub(asked.hub().expect("a command of the hub"))
-            }
+            Asked::Hub(action) => client.hub(action),
             Asked::Forget(name) => client.forget_machine(name),
             Asked::Switch { name, on } => client.switch_machine(name, on),
             Asked::SetLan(on) => client.set_lan(on),

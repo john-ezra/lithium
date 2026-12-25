@@ -791,7 +791,7 @@ async fn reaching_with(
 /// Pairs the daemon at `path` with the one listening at `far`, which is given a project.
 async fn paired(path: &SocketPath, far: &SocketPath) -> (Client, Project) {
     let (code, address) = code_from(far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair { kind: None, name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
     let mut there = Client::join(&far.0).await;
     let project = there.call(request::AddProject { folder: temp_folder() }).await.expect("no project there");
@@ -827,7 +827,7 @@ async fn a_linked_checkout_keeps_the_source_machines_sign_in_out_of_the_clone() 
     let listening = "127.0.0.1:0".parse().unwrap();
     crate::client::start_daemon_listening_with(&far, worker, listening, lithiumd::Git::with_settings(settings));
     let (code, address) = code_from(&far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair { kind: None, name: "Mac mini".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&home.0, &pair).await, MachinesAnswer::Done);
     let folder = far.folder().join("clone");
 
@@ -861,9 +861,10 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
     let (agents_here, _claude) = agents(&here, Duration::from_millis(5));
     crate::client::start_daemon_listening(&here, agents_here, loopback);
     crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
-    let (code, far_at) = code_from(&far, "Framework").await;
-    let pair = MachinesRequest::Pair { name: "Mac mini".to_owned(), address: far_at, alternates: vec![], code };
-    assert_eq!(Client::ask_machines(&here.0, &pair).await, MachinesAnswer::Done);
+    let (code, address) = code_from(&here, "Mac mini").await;
+    let pair = MachinesRequest::Pair { kind: None, name: "Framework".to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&far.0, &pair).await, MachinesAnswer::Done);
+    wait_for_address(&here, "Mac mini").await;
     let added = async |path: &SocketPath| {
         let project = Client::join(&path.0).await.call(request::AddProject { folder: temp_folder() }).await;
         project.expect("no project").0
@@ -894,6 +895,12 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
     .await;
     let into_both = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
     let worker = made(MachineKind::Worker).await;
+    // The hub decides the kind. The far machine hears of it a moment later, and then drops the connections it had.
+    until("the far machine heard that it is a worker", async || {
+        let standing = Client::ask_machines(&far.0, &MachinesRequest::Reachability).await;
+        matches!(standing, MachinesAnswer::Reachability { kind: MachineKind::Worker, .. }).then_some(())
+    })
+    .await;
     let into_worker = (offered(&mut bridge).await, bridge.delegate(task("Mac mini", project_there)).await);
     let out_of_worker = (offered(&mut from_far).await, from_far.delegate(task("Framework", project_here)).await);
     let controller = made(MachineKind::Controller).await;
@@ -912,14 +919,28 @@ async fn an_agent_works_on_a_member_that_is_both_or_a_worker_and_is_refused_out_
 #[tokio::test(flavor = "multi_thread")]
 async fn switching_a_machine_off_tells_the_task_delegated_there_to_stop_and_refuses_another_until_it_is_on() {
     let (path, far) = (SocketPath::new(), SocketPath::new());
-    let (_claude, _there, project) = reaching(&path, &far).await;
+    let loopback = "127.0.0.1:0".parse().unwrap();
+    let (agents_here, _claude) = agents(&path, Duration::from_millis(5));
+    crate::client::start_daemon_listening(&path, agents_here, loopback);
+    crate::client::start_daemon_listening(&far, agents(&far, Duration::from_millis(5)).0, loopback);
+    let project = Client::join(&far.0).await.call(request::AddProject { folder: temp_folder() }).await.unwrap();
+    let (code, address) = crate::client::invitation(&path, "Mac mini", MachineKind::Worker).await;
+    let pair = MachinesRequest::Pair {
+        kind: Some(MachineKind::Worker),
+        name: "Framework".to_owned(),
+        address,
+        alternates: vec![],
+        code,
+    };
+    assert_eq!(Client::ask_machines(&far.0, &pair).await, MachinesAnswer::Done);
+    wait_for_address(&path, "Mac mini").await;
     let switch = |on| MachinesRequest::Switch { name: "Mac mini".to_owned(), on };
     let switched = |told| MachinesAnswer::Switched { told, not_told: 0 };
     let (mut client, mut thread) = sent(&path.0, HOLD).await;
     let mut bridge = Bridged::start(&server(&path).await);
     bridge.initialize().await;
     // Its agent there holds the turn until it is interrupted.
-    let target = json!({"environmentId": "Mac mini", "projectId": project.id.0, "agent": "claude"});
+    let target = json!({"environmentId": "Mac mini", "projectId": project.0, "agent": "claude"});
     let task = json!({"task": HOLD, "target": target});
     let running = bridge.delegate(task.clone()).await;
     let child = ThreadId(running["structuredContent"]["remoteChild"]["threadId"].as_u64().unwrap());
@@ -963,7 +984,7 @@ async fn introduced(path: &SocketPath, far: &SocketPath, child: Agents) -> (Sock
     let claude = start_daemon(path);
     for (member, name) in [(far, "Mac mini"), (path, "Framework")] {
         let (code, address) = code_from(&hub, name).await;
-        let pair = MachinesRequest::Pair { name: "Hub".to_owned(), address, alternates: vec![], code };
+        let pair = MachinesRequest::Pair { kind: None, name: "Hub".to_owned(), address, alternates: vec![], code };
         assert_eq!(Client::ask_machines(&member.0, &pair).await, MachinesAnswer::Done);
     }
     until("worker knows the controller", async || {
@@ -2513,14 +2534,14 @@ async fn an_agent_lists_reads_files_and_comments_on_its_projects_linear_issues_w
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_project_numbers_overlap() {
-    let (home, worker) = (SocketPath::new(), SocketPath::new());
+async fn a_full_members_agent_uses_the_team_of_the_matching_repository_even_when_project_numbers_overlap() {
+    let (home, member) = (SocketPath::new(), SocketPath::new());
     let (url, _) = linear_stand_in().await;
     let loopback = "127.0.0.1:0".parse().unwrap();
     let (owner, _owner) = agents(&home, Duration::from_millis(5));
-    let (other, _other) = agents(&worker, Duration::from_millis(5));
+    let (other, _other) = agents(&member, Duration::from_millis(5));
     crate::client::start_daemon_listening(&home, owner.reaching_linear_at(url.clone()), loopback);
-    crate::client::start_daemon_listening(&worker, other.reaching_linear_at(url), loopback);
+    crate::client::start_daemon_listening(&member, other.reaching_linear_at(url), loopback);
     let mut client = Client::join(&home.0).await;
     let first = client.call(request::AddProject { folder: temp_folder() }).await.unwrap();
     let clone = |path: &SocketPath| {
@@ -2533,21 +2554,19 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
     for (project, team) in [(first, "OPS"), (atlas, "ENG")] {
         linear_ask(&mut client, LinearAsk::Bind { project, teams: vec![team.to_owned()] }).await;
     }
-    let (code, address) = code_from(&home, "worker").await;
-    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, alternates: vec![], code };
-    assert_eq!(Client::ask_machines(&worker.0, &pair).await, MachinesAnswer::Done);
-    let kind = MachinesRequest::SetKind { machine: None, kind: MachineKind::Worker };
-    assert!(matches!(Client::ask_machines(&worker.0, &kind).await, MachinesAnswer::Kind { .. }));
-    wait_for_address(&home, "worker").await;
+    let (code, address) = code_from(&home, "member").await;
+    let pair = MachinesRequest::Pair { kind: None, name: "home".to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&member.0, &pair).await, MachinesAnswer::Done);
+    wait_for_address(&home, "member").await;
     let task = request::StartTask(request::Start {
         agent: Some("claude".into()),
-        folder: clone(&worker),
+        folder: clone(&member),
         worktree: None,
         first: None,
         send_id: SendId::new().unwrap(),
     });
-    let thread = Client::join_on(&home.0, "worker").await.opened(task).await.unwrap();
-    let mut there = Client::join(&worker.0).await;
+    let thread = Client::join_on(&home.0, "member").await.opened(task).await.unwrap();
+    let mut there = Client::join(&member.0).await;
     let thread = there.open(thread.id).await;
     assert_eq!(thread.project, first);
     until("shared the project's team", async || {
@@ -2563,11 +2582,61 @@ async fn a_workers_agent_uses_the_team_of_the_matching_repository_even_when_proj
     assert_eq!(teams.len(), 1);
     assert_eq!((&teams[0].team[..], teams[0].project), ("ENG", first));
     send(&mut there, &thread, HOLD).await;
-    let mut bridge = Bridged::start(&server(&worker).await);
+    let mut bridge = Bridged::start(&server(&member).await);
     bridge.initialize().await;
     let listed = issue_tool(&mut bridge, "list_issues", json!({})).await;
     assert_eq!(listed["issues"][0]["key"], "ENG-7");
     assert_eq!(listed["issues"][0]["projectId"], first.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demoted_member_stops_using_its_copy_of_the_linear_key() {
+    let (home, away, desk) = (SocketPath::new(), SocketPath::new(), SocketPath::new());
+    let (url, _) = linear_stand_in().await;
+    for path in [&home, &away, &desk] {
+        crate::client::start_daemon_listening(
+            path,
+            Agents::new().reaching_linear_at(url.clone()),
+            "127.0.0.1:0".parse().unwrap(),
+        );
+    }
+    let mut here = Client::join(&home.0).await;
+    let mut there = Client::join(&away.0).await;
+    linear_ask(&mut here, LinearAsk::Connect { key: LINEAR_KEY.to_owned() }).await;
+    let (code, address) = code_from(&home, "away").await;
+    let pair = MachinesRequest::Pair { kind: None, name: "home".to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&away.0, &pair).await, MachinesAnswer::Done);
+    let mut connected = async |expected| {
+        until("the member's Linear access changed", async || {
+            let (answer, _) = linear_ask(&mut there, LinearAsk::Status).await;
+            let LinearAnswer::Status { status } = answer else { unreachable!() };
+            (status.connected == expected).then_some(())
+        })
+        .await;
+    };
+    connected(true).await;
+    let (code, address) = code_from(&home, "desk").await;
+    let join = MachinesRequest::Pair { kind: None, name: "home".to_owned(), address, alternates: vec![], code };
+    assert_eq!(Client::ask_machines(&desk.0, &join).await, MachinesAnswer::Done);
+    let mut controller = Client::join(&desk.0).await;
+    until("the full member received the shared key", async || {
+        let (answer, _) = linear_ask(&mut controller, LinearAsk::Status).await;
+        matches!(answer, LinearAnswer::Status { status } if status.connected).then_some(())
+    })
+    .await;
+    wait_for_address(&desk, "away").await;
+    let demote = MachinesRequest::SetKind { machine: Some("away".into()), kind: MachineKind::Worker };
+    assert!(matches!(
+        Client::ask_machines(&desk.0, &demote).await,
+        MachinesAnswer::Kind { kind: MachineKind::Worker, .. }
+    ));
+    connected(false).await;
+    for path in [&home, &desk] {
+        let MachinesAnswer::Machines { trust, .. } = Client::ask_machines(&path.0, &MachinesRequest::List).await else {
+            panic!()
+        };
+        assert!(trust.replace_linear_key);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2583,7 +2652,7 @@ async fn a_machine_that_missed_a_linear_disconnect_does_not_restore_its_local_te
     let connect = || LinearAsk::Connect { key: LINEAR_KEY.to_owned() };
     linear_ask(&mut here, connect()).await;
     let (code, address) = code_from(&home, "away").await;
-    let pair = MachinesRequest::Pair { name: "home".to_owned(), address, alternates: vec![], code };
+    let pair = MachinesRequest::Pair { kind: None, name: "home".to_owned(), address, alternates: vec![], code };
     assert_eq!(Client::ask_machines(&away.0, &pair).await, MachinesAnswer::Done);
     let switch = |on| MachinesRequest::Switch { name: "home".to_owned(), on };
     let connected = async |client: &mut Client| {

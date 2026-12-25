@@ -1,9 +1,10 @@
 //! Adds a project of another machine's to this one: its repository cloned, its private files brought and its setup
-//! command run. All of it is done here, on the machine that gets the project, so that it comes to its end whoever is
-//! left to watch. The private files are not copied once: the checkout joins those its project shares.
+//! command run. A Worker waits for the initiating daemon to approve private files at the hub. Both daemons keep
+//! going if the app closes.
 
 use crate::child::watched::{Stopping, failure, watched};
 use crate::daemon::Daemon;
+use crate::delegation::remote;
 use crate::git::checkout::STOPPED;
 use crate::projects::Cloned;
 use crate::setup;
@@ -39,7 +40,17 @@ impl Adding {
 }
 
 /// Where it stands, from now to its end. Follows what is already under way for the folder.
-pub(crate) fn begin(daemon: &Arc<Daemon>, asked: AddCheckout) -> watch::Receiver<Told> {
+pub(crate) fn begin(daemon: &Arc<Daemon>, mut asked: AddCheckout) -> watch::Receiver<Told> {
+    if let Some(worker) = asked.assign_to.take() {
+        let (tell, told) = watch::channel(Told::Item(CheckoutStep::default()));
+        let machines = daemon.machines.clone();
+        tokio::spawn(async move {
+            let added = remote::assign_checkout(&machines, worker, asked, &tell).await;
+            let ended = added.map_or_else(|why| Ended::Failed(Failure::failed(why)), Ended::Completed);
+            tell.send_replace(Streamed::End(ended));
+        });
+        return told;
+    }
     let mut adding = daemon.adding.lock();
     let folder = asked.folder.clone();
     let told = adding.entry(folder.clone()).or_insert_with(|| {
@@ -67,12 +78,12 @@ struct Steps<'a> {
 
 impl Steps<'_> {
     fn say(&self, doing: &str, said: String) {
-        self.tell.send_replace(Told::Item(CheckoutStep { doing: doing.to_owned(), said }));
+        self.tell.send_replace(Told::Item(CheckoutStep { doing: doing.to_owned(), said, awaiting_files: None }));
     }
 
     /// Fails only while the machine does not have the project: from then on, what does not come about is said beside it.
     async fn add(&self, asked: AddCheckout) -> Result<CheckoutAdded, String> {
-        let AddCheckout { remote, within, folder, from, files, setup } = asked;
+        let AddCheckout { remote, within, folder, from, files, setup, .. } = asked;
         let (git, projects) = (self.daemon.git(), self.daemon.projects());
         let say = |said| self.say("Cloning the repository", said);
         say(String::new());
@@ -101,7 +112,11 @@ impl Steps<'_> {
             ));
         }
         if let Some(files) = files {
-            self.say("Bringing the private files", String::new());
+            self.tell.send_replace(Told::Item(CheckoutStep {
+                doing: "Bringing the private files".to_owned(),
+                awaiting_files: Some(cloned.at.project),
+                ..Default::default()
+            }));
             let joining = self.daemon.machines.join_environment(cloned.at.project, from, files);
             let missing = tokio::select! {
                 missing = joining => missing,

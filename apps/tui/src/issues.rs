@@ -74,7 +74,7 @@ impl Issues {
         self.view.visible(true);
     }
 
-    /// At the key that connects Linear, of the daemon on `on`.
+    /// Key entry uses the local daemon, including on a page from another machine.
     pub fn show_key(&mut self, on: Machine) {
         self.state.open(on, true);
         self.view.visible(true);
@@ -230,7 +230,11 @@ impl Dialog for Issues {
         let here = Here { thread, linked: &linked, project, starts: !around.starting() };
         let asked = match back && self.state.stage() == Stage::Issues {
             true => Some(Request::Back),
-            false => self.state.key(&press(key), &here, around.reachable()),
+            false => self.state.key(
+                &press(key),
+                &here,
+                if self.state.shows_key() { around.up(self.state.on()) } else { around.reachable() },
+            ),
         };
         self.asked(asked, around)
     }
@@ -260,7 +264,13 @@ impl Dialog for Issues {
         let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
         let here = Here { thread, linked: &linked, project, starts: !around.starting() };
         let machine = around.machine_named(app, self.state.on());
-        Issues::draw(self, app, &here, machine.as_deref(), around.down(), around.reachable());
+        let (down, reachable) = if self.state.shows_key() {
+            let up = around.up(self.state.on());
+            ((!up).then_some("offline"), up)
+        } else {
+            (around.down(), around.reachable())
+        };
+        Issues::draw(self, app, &here, machine.as_deref(), down, reachable);
     }
 }
 

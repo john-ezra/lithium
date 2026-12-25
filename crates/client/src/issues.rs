@@ -156,9 +156,9 @@ impl<T> Default for Issues<T> {
 }
 
 impl<T: Copy + PartialEq> Issues<T> {
-    /// Shown, of the daemon on `on`, at the key that connects Linear where `key`, forgetting what another daemon
-    /// said. It then asks how the connection stands, [`LinearAsk::Status`].
+    /// Key entry always belongs to the local daemon, even while viewing a delegated thread.
     pub fn open(&mut self, on: Machine, key: bool) {
+        let on = if key { Machine::HERE } else { on };
         if std::mem::replace(&mut self.on, on) != on {
             (self.said, self.listed, self.cursor) = (None, None, 0);
         }
@@ -231,6 +231,9 @@ impl<T: Copy + PartialEq> Issues<T> {
             Ok(LinearAnswer::Status { status }) if awaited == Awaited::Status => {
                 let listing = status.account.is_some() && !status.bindings.is_empty();
                 self.said = Some(status);
+                if !self.can_connect() {
+                    self.key.clear();
+                }
                 self.failed = None;
                 if listing {
                     return Some(LinearAsk::Issues { state: IssueListState::Open });
@@ -245,6 +248,10 @@ impl<T: Copy + PartialEq> Issues<T> {
             Ok(_) => {}
         }
         None
+    }
+
+    fn can_connect(&self) -> bool {
+        self.said.as_ref().is_some_and(|status| status.connected || status.detail.is_none())
     }
 
     fn connected(&self) -> bool {
@@ -269,7 +276,7 @@ impl<T: Copy + PartialEq> Issues<T> {
 
     /// Text pasted goes into the key where it shows.
     pub fn paste(&mut self, text: &str) {
-        if self.stage == Stage::Key {
+        if self.stage == Stage::Key && self.can_connect() {
             self.key.paste(text);
         }
     }
@@ -302,6 +309,9 @@ impl<T: Copy + PartialEq> Issues<T> {
         if press.matches("escape") {
             self.key.clear();
             return Some(Request::Back);
+        }
+        if !self.can_connect() {
+            return None;
         }
         if press.matches("enter") {
             if !reachable || self.key.is_blank() {
@@ -423,6 +433,11 @@ impl<T: Copy + PartialEq> Issues<T> {
     /// How the connection stands, in a line, and the tone it is said in.
     pub fn summary(&self, fit: &impl Fit) -> (String, Tone) {
         let Some(said) = &self.said else { return ("Linear".to_owned(), Tone::Muted) };
+        if !said.connected
+            && let Some(reason) = &said.detail
+        {
+            return (shown(fit, reason), Tone::Muted);
+        }
         let workspace = said.workspace.as_deref().map(|workspace| format!(" · {}", fit.one_line(workspace)));
         let summary = match (&said.account, said.connected) {
             (_, false) if self.stage == Stage::Key => "Not connected.".to_owned(),
@@ -453,9 +468,10 @@ impl<T: Copy + PartialEq> Issues<T> {
     pub fn rows(&self, here: &Here, fit: &impl Fit) -> Vec<Row> {
         match self.stage {
             Stage::Issues => self.issue_rows(here, fit),
+            Stage::Key if !self.can_connect() => Vec::new(),
             Stage::Key => vec![
                 Row::Plain("Personal API key".to_owned()),
-                Row::Said("Shared with all paired machines.".to_owned()),
+                Row::Said("Shared with full members only. Workers do not receive this key.".to_owned()),
                 Row::Said(format!("Create one: {KEY_HELP}")),
                 Row::Blank,
                 Row::Key {

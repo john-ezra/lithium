@@ -8,9 +8,12 @@ use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::ThreadResponse;
+use lithium_client::unsent::DraftOf;
+use lithium_protocol::machines::{MachineKind, Member};
 use lithium_protocol::{
-    At, ClientMessage, DaemonLine, ItemId, ItemKind, OrganizeAction, Project, ProjectId, RequestId, Source, Thread,
-    ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate,
+    At, CachedListing, ClientMessage, DaemonLine, Favorites, GroupUpdate, ItemId, ItemKind, MachinesListed,
+    OrganizeAction, Project, ProjectId, RequestId, Source, Thread, ThreadEvent, ThreadId, ThreadUpdate, Workspace,
+    WorkspaceUpdate,
 };
 use mock::Client;
 
@@ -162,4 +165,106 @@ fn holding(project: ProjectId) -> Workspace {
         scratch: None,
         not_loaded: Vec::new(),
     }
+}
+
+fn group(kind: MachineKind) -> MachinesListed {
+    let member = Member {
+        name: "studio".into(),
+        kind,
+        addresses: vec![],
+        off: false,
+        connected: true,
+        other_links: None,
+        last_connected: None,
+    };
+    MachinesListed { members: vec![member], ..Default::default() }
+}
+
+fn from_studio(client: &mut Client, line: DaemonLine) {
+    let machine = client.daemons.machines().member("studio").unwrap();
+    _ = client.inbox.hear(machine, Heard::Said(Box::new(line)));
+    while client.daemons.notice(&Shown::default()).is_some() {}
+}
+
+#[test]
+fn lost_access_clears_remote_work_but_keeps_the_draft_for_when_it_returns() {
+    let role = |kind| GroupUpdate::Reachability { needs_kind: false, kind, by: None, lan: None, listening: vec![] };
+    let members = GroupUpdate::Machines(Box::new(group(MachineKind::Both)));
+    let catalogue = GroupUpdate::Catalogue {
+        listings: vec![CachedListing {
+            machine: "studio".into(),
+            confirmed: 1,
+            current: true,
+            projects: holding(ProjectId(1)).projects,
+            repositories: vec![],
+            scratch: None,
+            threads: vec![],
+        }],
+    };
+    let mut client = Client::new();
+    let workspace = |message: &ClientMessage| matches!(message, ClientMessage::Workspace(_));
+    let snapshot = WorkspaceUpdate::Snapshot { workspace: Box::new(holding(ProjectId(1))) };
+    client.hear_line(lithium_testing::whole(client.request_id(workspace), 0, &snapshot));
+    let group = client.request_id(|message| matches!(message, ClientMessage::Group(_)));
+    client.hear_line(lithium_testing::item(group, 1, &members));
+    let remote = client.daemons.machines().member("studio").unwrap();
+    let first = client.request_id(workspace);
+    from_studio(&mut client, lithium_testing::whole(first, 0, &snapshot));
+    let project = ProjectAt::new(remote, ProjectId(1));
+    assert!(client.daemons.project(project).is_some());
+    let id = ThreadAt::new(remote, ThreadId(3));
+    let thread = Thread::new(id.id, "test", "/work/project");
+    let opened = Opened { thread, stream: RequestId(9999), number: 1 };
+    client.daemons.follow(id, opened);
+    let draft = DraftOf::Thread(id);
+    client.daemons.type_into(draft, "unsent".into());
+
+    client.hear_line(lithium_testing::item(group, 2, &role(MachineKind::Worker)));
+    client.hear_line(lithium_testing::item(group, 3, &catalogue));
+    from_studio(&mut client, lithium_testing::whole(first, 1, &snapshot));
+    assert!(client.daemons.project(project).is_none());
+    assert!(client.daemons.project(ProjectAt::new(Machine::HERE, ProjectId(1))).is_some());
+    assert!(!client.daemons.up(remote));
+    assert!(!client.daemons.machines().hosts_projects(remote));
+    assert!(client.daemons.open(id).is_none());
+
+    client.hear_line(lithium_testing::item(group, 4, &role(MachineKind::Both)));
+    let next = client.request_id(workspace);
+    assert_ne!(next, first);
+    from_studio(&mut client, lithium_testing::whole(next, 0, &snapshot));
+    assert!(client.daemons.project(project).is_some());
+    assert!(
+        client
+            .sent
+            .borrow()
+            .iter()
+            .any(|line| matches!(&line.message, ClientMessage::Open(ask) if ask.thread == id.id))
+    );
+    assert_eq!(client.daemons.unsent().draft(draft).text, "unsent");
+}
+
+#[test]
+fn a_workers_favorites_cannot_reach_this_machine_through_an_open_workspace() {
+    let mut client = Client::new();
+    let group_stream = client.request_id(|message| matches!(message, ClientMessage::Group(_)));
+    let role = |n, kind| lithium_testing::item(group_stream, n, &GroupUpdate::Machines(Box::new(group(kind))));
+    let star = |id: &str| Favorites::default().toggle("test".into(), id.into(), 1);
+    client.hear_line(role(1, MachineKind::Worker));
+    let workspace = client.request_id(|message| matches!(message, ClientMessage::Workspace(_)));
+    let snapshot = Workspace { favorites: star("initial"), ..holding(ProjectId(1)) };
+    let first = WorkspaceUpdate::Snapshot { workspace: Box::new(snapshot) };
+    from_studio(&mut client, lithium_testing::whole(workspace, 0, &first));
+    let changed = |n, id| lithium_testing::item(workspace, n, &WorkspaceUpdate::Favorites { favorites: star(id) });
+    client.hear_line(role(2, MachineKind::Both));
+    from_studio(&mut client, changed(1, "approved"));
+    client.hear_line(role(3, MachineKind::Worker));
+    from_studio(&mut client, changed(2, "later"));
+    let favorite = |id| client.daemons.models().favorite(Machine::HERE, "test", id);
+    assert!(!favorite("initial") && favorite("approved") && !favorite("later"));
+    let sent = client.sent.borrow();
+    let merged = sent.iter().filter_map(|line| match &line.message {
+        ClientMessage::MergeFavorites(request) => Some(&request.favorites),
+        _ => None,
+    });
+    assert!(merged.eq([&star("approved")]));
 }

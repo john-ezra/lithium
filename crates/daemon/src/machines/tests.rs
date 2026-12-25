@@ -11,8 +11,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tokio::sync::mpsc;
 
-struct Daemon {
-    machines: Arc<Machines>,
+pub(super) struct Daemon {
+    pub(super) machines: Arc<Machines>,
     listening: Option<tokio::task::JoinHandle<()>>,
     store: Store,
     directory: TestDirectory,
@@ -24,6 +24,10 @@ impl Daemon {
         let store = Store::open(&directory.0).unwrap();
         let machines = Arc::new(Machines::new(&store, ListSender::new(8), crate::linear::ENDPOINT));
         Self { machines, listening: None, store, directory }
+    }
+
+    pub(super) async fn demote(&self, key: PublicKey) {
+        self.machines.administer(hub::Change::Kind { key, kind: MachineKind::Worker }).await.unwrap();
     }
 
     #[cfg(unix)]
@@ -63,20 +67,35 @@ impl Daemon {
     }
 
     async fn allow(&self, name: &str) -> PairingCode {
-        match self.ask(MachinesRequest::Allow { name: name.to_owned() }).await {
+        self.allow_as(name, MachineKind::Both).await
+    }
+
+    async fn allow_as(&self, name: &str, kind: MachineKind) -> PairingCode {
+        match self.ask(MachinesRequest::Allow { name: name.to_owned(), kind }).await {
             MachinesAnswer::Code { code, .. } => code,
             other => panic!("no code: {other:?}"),
         }
     }
 
     async fn pair(&self, name: &str, address: SocketAddr, code: &PairingCode) -> MachinesAnswer {
-        self.ask(MachinesRequest::Pair { name: name.to_owned(), address, alternates: vec![], code: code.clone() }).await
+        self.ask(MachinesRequest::Pair {
+            kind: None,
+            name: name.to_owned(),
+            address,
+            alternates: vec![],
+            code: code.clone(),
+        })
+        .await
     }
 
     fn serving() -> Self {
+        Self::serving_links(mpsc::unbounded_channel().0)
+    }
+
+    fn serving_links(serve: mpsc::UnboundedSender<Channel>) -> Self {
         let mut daemon = Self::new();
         let place = ListenAddress::At("127.0.0.1:0".parse().unwrap());
-        daemon.listening = Some(tokio::spawn(daemon.machines.keep_listening(vec![place], mpsc::unbounded_channel().0)));
+        daemon.listening = Some(tokio::spawn(daemon.machines.keep_listening(vec![place], serve)));
         daemon
     }
 
@@ -84,8 +103,15 @@ impl Daemon {
         let inspect =
             MachinesRequest::InspectPairing { name: "Desktop".into(), address, alternates: vec![], code: code.clone() };
         let MachinesAnswer::Preview { preview } = self.ask(inspect).await else { panic!("no preview") };
-        let plan =
-            PairingPlan { preview: *preview, code: Some(code.clone()), goal, kind: MachineKind::Both, lan: false };
+        let kind = if goal == PairingGoal::FormHere { MachineKind::Both } else { preview.invited_as.unwrap() };
+        let plan = PairingPlan {
+            preview: *preview,
+            code: Some(code.clone()),
+            goal,
+            kind,
+            invitee: MachineKind::Both,
+            lan: false,
+        };
         MachinesRequest::ConfirmPairing { plan: Box::new(plan) }
     }
 
@@ -129,7 +155,7 @@ fn member(name: &str, addresses: &[SocketAddr]) -> Member {
     }
 }
 
-async fn paired() -> (Daemon, Daemon, SocketAddr) {
+pub(super) async fn paired() -> (Daemon, Daemon, SocketAddr) {
     paired_to(Daemon::new()).await
 }
 
@@ -195,8 +221,13 @@ async fn a_restarted_member_keeps_a_deleted_threads_usage_once_even_with_the_hub
     let terminals = crate::Terminals::with_shell(["/bin/false"]);
     let owner =
         Arc::new(crate::daemon::Daemon::open(Store::open(&directory.0).unwrap(), agents, git, terminals).unwrap());
-    let pair =
-        MachinesRequest::Pair { name: "Hub".into(), address, alternates: vec![], code: hub.allow("Owner").await };
+    let pair = MachinesRequest::Pair {
+        kind: None,
+        name: "Hub".into(),
+        address,
+        alternates: vec![],
+        code: hub.allow("Owner").await,
+    };
     assert_eq!(said_of(&owner.machines, pair).await, MachinesAnswer::Done);
 
     let mut changes = viewer.machines.follow_catalogue();
@@ -270,6 +301,11 @@ async fn the_new_machine_can_be_hub_and_admit_a_third_machine_through_the_first(
     let mut first = Daemon::new();
     let address = first.listen().await;
     let hub = Daemon::serving();
+    let code = first.allow_as("Laptop", MachineKind::Worker).await;
+    let refused = hub.review(address, &code, PairingGoal::FormHere).await;
+    assert!(matches!(hub.ask(refused).await, MachinesAnswer::Refused { .. }));
+    assert!(hub.list().await.is_empty() && first.list().await.is_empty());
+
     let form = hub.review(address, &first.allow("Laptop").await, PairingGoal::FormHere).await;
     let paired = hub.ask(form).await;
     assert!(matches!(paired, MachinesAnswer::Paired { .. }), "{paired:?}");
@@ -277,11 +313,12 @@ async fn the_new_machine_can_be_hub_and_admit_a_third_machine_through_the_first(
     assert_eq!(first.machines.list().unwrap().hub, "Laptop");
 
     let third = Daemon::serving();
-    let join = third.review(address, &first.allow("Worker").await, PairingGoal::Join).await;
+    let code = first.allow_as("Worker", MachineKind::Worker).await;
+    let join = third.review(address, &code, PairingGoal::Join).await;
     let joined = third.ask(join).await;
     assert!(matches!(joined, MachinesAnswer::Paired { .. }), "{joined:?}");
     assert_eq!(third.machines.list().unwrap().hub, "Laptop");
-    assert!(hub.list().await.iter().any(|m| m.name == "Worker"));
+    assert!(hub.list().await.iter().any(|m| m.name == "Worker" && m.kind == MachineKind::Worker));
 }
 
 #[tokio::test]
@@ -544,4 +581,140 @@ fn a_lan_place_takes_a_port_and_answers_only_nearby_machines() {
     let near = ["192.168.1.2", "10.0.0.5", "127.0.0.1", "100.101.2.3", "169.254.0.9", "8.8.8.8", "100.128.0.1"]
         .map(|ip| nearby(ip.parse().unwrap()));
     assert_eq!(near, [true, true, true, true, true, false, false]);
+}
+
+#[tokio::test]
+async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another() {
+    use super::broker::{READY, THREADS};
+    use super::streams::Streams;
+
+    let (serve, mut links) = mpsc::unbounded_channel();
+    let hub = Daemon::serving_links(serve);
+    let address = loop {
+        if let Some(at) = lock(&hub.machines.listening).first().copied() {
+            break at;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    // A connection lasts only while its machine can serve the streams the other end opens.
+    let (serve, _served) = mpsc::unbounded_channel();
+    let caller = Daemon::serving_links(serve);
+    assert_eq!(caller.pair("Hub", address, &hub.allow("Laptop").await).await, MachinesAnswer::Done);
+    let hub_key = hub.machines.key().unwrap().public();
+    caller.machines.clone().exchange(hub_key, vec![address]).await;
+    let mut local = caller.machines.link("Hub").await.map_err(|e| e.for_agent()).unwrap().stream;
+    let mut remote = links.recv().await.unwrap();
+    assert_eq!(remote.admitted(&hub.machines).await.unwrap(), Some(THREADS));
+    local.write_all(b"connected").await.unwrap();
+    let mut message = [0; 9];
+    remote.stream.read_exact(&mut message).await.unwrap();
+    assert_eq!(&message, b"connected");
+    let change = MachinesRequest::SetKind { machine: Some("Laptop".into()), kind: MachineKind::Worker };
+    let answer = hub.ask(change).await;
+    assert!(matches!(answer, MachinesAnswer::Kind { kind: MachineKind::Worker, .. }), "{answer:?}");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), remote.stream.read_u8()).await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    // A Worker keeps a connection to the hub, to take work on. Open a stream on one by hand, so that nothing asks
+    // the caller to enforce its new role.
+    let (mut socket, mut transport) =
+        link::dial(LINK, address, &caller.machines.key().unwrap(), &hub_key).await.map_err(|_| "handshake").unwrap();
+    noise::write_transport(&mut socket, &mut transport, &[]).await.unwrap();
+    assert_eq!(noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.unwrap(), [READY]);
+    let (streams, driver) = Streams::pair(true);
+    let (network, wire) = tokio::io::duplex(64 * 1024);
+    let carrying = tokio::spawn(async move {
+        tokio::select! {
+            _ = driver.run(wire, |_| Ok(())) => {}
+            _ = link::transport(socket, transport, network) => {}
+        }
+    });
+    streams.open().await.unwrap().write_u8(THREADS).await.unwrap();
+    let mut reopened = links.recv().await.unwrap();
+    assert_eq!(reopened.admitted(&hub.machines).await.unwrap(), None);
+    carrying.abort();
+}
+
+#[tokio::test]
+async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_role() {
+    use super::exchange::{Answer, Request, ask_direct};
+    use super::management::{Management, Route};
+    use lithium_protocol::machines::{Channel, ReleaseAction};
+
+    let (hub, member, address) = paired().await;
+    let peer = member.machines.key().unwrap();
+    let hub_key = hub.machines.key().unwrap().public();
+    let earlier = member.machines.roster().unwrap().told_to(&hub_key);
+    hub.demote(peer.public()).await;
+    let group = hub.machines.roster().unwrap().group_id().unwrap();
+    let route = serde_json::json!({ "group": group, "hub": hub_key, "origin": peer.public(), "target": hub_key });
+    let route: Route = serde_json::from_value(route).unwrap();
+    let manage = |action| Request::Manage { route, action };
+    // Chosen to receive the shared library, it may say what it holds. It still has nothing to publish to the group.
+    // Only a native library can be shared, so elsewhere it asks as a Worker nobody chose.
+    #[cfg(not(unix))]
+    let publishing = library::Packet::default();
+    #[cfg(unix)]
+    let publishing: library::Packet = {
+        use lithium_protocol::configuration::{PeerPlan, SkillDistribution, SkillSelection};
+        hub.create_library().await;
+        let (source, receiver) = (hub_key.member_id(), peer.public().member_id());
+        hub.distribute(SkillDistribution { source: Some(source.clone()), enabled: [source, receiver].into() }).await;
+        assert!(hub.machines.roster().unwrap().receives_library(peer.public()));
+        let package = library::Package::default();
+        let revision = library::Revision { author: peer.public(), digest: package.digest(), clock: Default::default() };
+        let mut packet = library::Packet::default();
+        packet.profile = Some(library::Profile {
+            plan: PeerPlan { skills: SkillSelection::All, receive_only: false },
+            instructions: true,
+            available: Vec::new(),
+            pending: false,
+            conflict: false,
+            ready: true,
+        });
+        packet
+            .changes
+            .push(library::Change { unit: "skills/review".into(), version: library::Version { revision, package } });
+        // It names the publication the hub holds, as a packet the hub would take from the library's source does.
+        let mut packet = serde_json::to_value(&packet).unwrap();
+        packet["publication"] = serde_json::to_value(hub.machines.roster().unwrap().publication()).unwrap();
+        serde_json::from_value(packet).unwrap()
+    };
+
+    // Send the old full member's requests directly over its authenticated connection. Its own report still calls
+    // it a full member.
+    let ask = async |request: Request| ask_direct(&peer, &hub_key, vec![address], &request).await;
+    assert!(matches!(ask(Request::Roster(Box::new(earlier))).await, Ok(Answer::Roster(_))));
+    assert!(hub.machines.roster().unwrap().worker(peer.public()));
+    for request in [
+        Request::Release { action: ReleaseAction::Choose(Channel::Dev) },
+        manage(Management::Release(ReleaseAction::Choose(Channel::Dev))),
+        manage(Management::Startup(None)),
+        manage(Management::PersonalSkills),
+        manage(Management::Configure(lithium_protocol::configuration::Configure::Inspect)),
+        Request::Library { packet: Box::new(publishing) },
+        Request::Linear(Default::default()),
+        Request::Hub {
+            operation: Box::new(hub::Operation::Change {
+                group,
+                change: hub::Change::Kind { key: peer.public(), kind: MachineKind::Both },
+            }),
+        },
+    ] {
+        assert!(ask(request).await.is_err());
+    }
+    // A project's requests travel on a work stream, which a Worker may open. Each answers to its caller's role too.
+    let inspect = lithium_protocol::environment::EnvironmentAction::Inspect;
+    for request in [
+        serde_json::json!({ "Environment": { "project": 1, "action": inspect } }),
+        serde_json::json!({ "EnvironmentStatus": { "project": 1, "expected": projects::environment::Sharing::default() } }),
+    ] {
+        let (mut asking, serving) = tokio::io::duplex(64 * 1024);
+        asking.write_all(&lithium_protocol::encode(&request)).await.unwrap();
+        hub.machines.serve_project(peer.public(), serving).await.unwrap();
+        assert_eq!(asking.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+    }
+    let status = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
+    assert!(matches!(hub.ask(status).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
 }

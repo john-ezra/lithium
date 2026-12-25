@@ -43,10 +43,10 @@ fn opening_lands_in_the_project_last_used_or_else_the_most_recent_of_every_machi
     }
 }
 
-/// A controller is where the user sits and a worker takes only what agents send it: a thread started on either
-/// unasked would run an agent on a machine the user set to start none, and starting `lithium` asks for no machine.
+/// A controller needs another machine to host the thread. A worker can neither start one here nor
+/// use the last project to start one on another machine.
 #[test]
-fn lithium_opens_in_another_machines_project_though_one_on_a_controller_or_a_worker_was_used_last() {
+fn opening_uses_a_project_only_where_this_machine_can_start_a_thread() {
     let list = |folder: &str, active| {
         let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
         let projects = vec![Project { active: Some(active), ..project(folder) }];
@@ -85,8 +85,12 @@ fn lithium_opens_in_another_machines_project_though_one_on_a_controller_or_a_wor
             ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
             _ => None,
         });
-        let wanted = if kind == both { (Machine::HERE, here) } else { (mini, there) };
-        assert_eq!(started, Some((wanted.0, wanted.1.to_owned())), "{kind:?}, with mini {mini_is:?}");
+        let wanted = match kind {
+            MachineKind::Both => Some((Machine::HERE, here.to_owned())),
+            MachineKind::Controller => Some((mini, there.to_owned())),
+            MachineKind::Worker => None,
+        };
+        assert_eq!(started, wanted, "{kind:?}, with mini {mini_is:?}");
     }
 }
 

@@ -2,6 +2,7 @@
 //! of work links.
 
 use super::catalogue;
+use super::hub::{Change, Operation};
 use super::library::Packet;
 use super::link::{Fault, LINKED_WITHIN, StandingLink, dial};
 use super::management::{self, Managed, Management, Route};
@@ -10,7 +11,7 @@ use super::presence::Snapshot;
 use super::roster::{Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, lock};
 use crate::linear;
-use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -56,6 +57,24 @@ pub(super) enum Request {
     /// The target takes it, answering with its own.
     Roster(Box<Shared>),
     Linear(linear::Shared),
+}
+
+impl Request {
+    /// All a Worker may ask: to follow the group, report its own listing, take the library chosen for it, answer the
+    /// hub's call, and leave. Whoever answers one of these still judges it as it would a full member's.
+    fn open_to_worker(&self, roster: &Roster, worker: PublicKey) -> bool {
+        match self {
+            Self::Roster(_) | Self::Observe { .. } | Self::Catalogue { .. } | Self::CallBack => true,
+            Self::Hub { operation } => match &**operation {
+                // One that slept through a move still has to find its hub.
+                Operation::Locate { .. } => true,
+                Operation::Change { change: Change::Remove { key }, .. } => *key == worker,
+                _ => false,
+            },
+            Self::Library { packet } => roster.receives_library(worker) && packet.report_only(),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -277,6 +296,18 @@ impl Machines {
         self.exchange_with_hub(true);
     }
 
+    pub(super) fn apply_data_permissions(&self, roster: &Roster, own: PublicKey) {
+        let full = roster.hub().is_none() || roster.full(own);
+        if self.linear.set_allowed(full) {
+            self.list.send(crate::thread::ListChange::LinearChanged);
+        }
+        if roster.worker(own) {
+            for key in roster.member_keys() {
+                self.catalogue.forget(&self.directory, key);
+            }
+        }
+    }
+
     // Membership must still hold when taking or copying the key, even for an exchange
     // started before a removal. No network operation holds the roster lock.
     fn linear_for(
@@ -285,7 +316,9 @@ impl Machines {
         incoming: Option<linear::Shared>,
     ) -> Result<Option<linear::Shared>, String> {
         let _writing = lock(&self.writing);
-        if !self.hub_contact(&self.roster()?, *member) {
+        let roster = self.roster()?;
+        let own = super::files::read_key(&self.directory).map_err(super::said)?.ok_or(NOT_A_MEMBER)?.public();
+        if !roster.full(*member) || !roster.full(own) || !self.hub_contact(&roster, *member) {
             return Ok(None);
         }
         if let Some(shared) = incoming
@@ -434,7 +467,10 @@ impl Machines {
         let presence = standing.snapshot().unwrap_or_default();
         *sent = Some(presence.clone());
         let catalogue = *published.borrow();
-        let (confirm, current) = self.catalogue.confirmed(link, ready.then_some(own));
+        let (confirm, mut current) = self.catalogue.confirmed(link, ready.then_some(own));
+        if !self.roster()?.full(caller) {
+            current.retain(|owner, _| *owner == caller);
+        }
         Ok(Answer::Changed { revision: self.exchanges.present(), catalogue, presence, current, confirm })
     }
 
@@ -449,7 +485,9 @@ impl Machines {
                     if let Err(error) = self.share_catalogue(key, &mut connection).await {
                         eprintln!("lithiumd: could not synchronize the group catalogue: {error}");
                     }
-                    if !library && !self.configuration.participating() {
+                    // A Worker takes the library only where the hub says one is chosen for it.
+                    let own_library = self.configuration.participating() && self.standing().kind != MachineKind::Worker;
+                    if !library && !own_library {
                         self.configuration.peer_status().disabled(key);
                     } else if self.share_library(key, &mut connection).await.is_err() {
                         self.configuration.peer_status().offline(key);
@@ -504,7 +542,13 @@ impl Machines {
 
     async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, ExchangeFailure> {
         let own = self.key().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
-        Connection::open(&own, key, addresses).await
+        let connection = Connection::open(&own, key, addresses).await.inspect_err(|error| {
+            if matches!(error, ExchangeFailure::NotTaken) {
+                self.seems_outdated(*key);
+            }
+        })?;
+        self.speaks_current(*key);
+        Ok(connection)
     }
 
     /// Choose a connection before sending anything. After dispatch, even a timeout can mean success.
@@ -627,6 +671,9 @@ impl Machines {
     pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<Roster, String> {
         let own = self.key()?.public();
         let taken = self.rewrite(|roster| roster.receive(members.clone(), own, key))?;
+        if taken.value {
+            self.fell_behind();
+        }
         if taken.roster.holds_exactly(&members) {
             self.exchanges.give(key, taken.present);
         }
@@ -640,7 +687,10 @@ impl Machines {
             roster.of(caller).is_some_and(|kept| kept.here.is_some() || kept.entry.removed)
         };
         let accepted = self.accept(GROUP, stream, held).await?;
-        Ok(accepted.map(|(stream, transport, caller)| GroupConnection { stream, transport, caller }))
+        Ok(accepted.map(|(stream, transport, caller)| {
+            self.speaks_current(caller);
+            GroupConnection { stream, transport, caller }
+        }))
     }
 
     pub(super) async fn serve_group(self: &Arc<Self>, grouped: GroupConnection) {
@@ -659,6 +709,12 @@ impl Machines {
                 Ok(Ok(None)) => None,
                 Ok(Err(_)) | Err(_) => return,
             };
+            // Its kind is read for each request, since the hub can change it between two on one connection. A request
+            // of a type this daemon does not know is not one a Worker may make.
+            let Ok(roster) = self.roster() else { return };
+            if roster.worker(caller) && !request.as_ref().is_some_and(|asked| asked.open_to_worker(&roster, caller)) {
+                return;
+            }
             let answered = match request {
                 Some(Request::Hub { operation }) => Ok(Answer::Hub { result: self.hub_operation(caller, *operation) }),
                 Some(Request::Observe { since, confirmed, callbacks }) => {
@@ -714,11 +770,15 @@ impl Machines {
     fn answer_roster(&self, caller: PublicKey, members: Shared) -> Result<Shared, String> {
         let roster = self.take(caller, members)?;
         let mut answer = roster.told_to(&caller);
-        if roster.of(&caller).and_then(|m| m.here.as_ref()).is_some_and(|l| !l.off) {
-            answer.library = self.configuration.participating()
-                || self.configuration.peer_status().participating(caller)
-                || roster.members().any(|(entry, _)| entry.key != caller)
-                || self.has_shared_library(&roster);
+        if roster.enabled(caller) {
+            answer.library = if roster.worker(caller) {
+                roster.receives_library(caller)
+            } else {
+                self.configuration.participating()
+                    || self.configuration.peer_status().participating(caller)
+                    || roster.members().any(|(entry, _)| entry.key != caller)
+                    || self.has_shared_library(&roster)
+            };
         }
         Ok(answer)
     }

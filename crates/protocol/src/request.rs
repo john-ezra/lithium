@@ -521,6 +521,10 @@ pub struct ProjectCheckout {
 /// Only of a daemon that offers [`crate::ADD_CHECKOUT`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddCheckout {
+    /// When a Worker needs private files, the initiating full daemon approves the assignment after cloning.
+    /// Only of a daemon that offers [`crate::ASSIGN_CHECKOUT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_to: Option<crate::MemberId>,
     /// As [`crate::environment::ProjectSource`] gives it.
     pub remote: String,
     pub within: Option<String>,

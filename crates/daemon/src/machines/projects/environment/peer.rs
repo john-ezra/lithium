@@ -69,6 +69,15 @@ impl Machines {
         mut stream: DuplexStream,
     ) -> io::Result<()> {
         let request = tokio::time::timeout(ANSWERED_WITHIN, read(&mut stream)).await??;
+        let roster = self.roster().map_err(io::Error::other)?;
+        // A Worker may fetch the private files a full member chose for its checkout, and nothing else. The source
+        // checks the caller, checkout, file and revision again before handing over any bytes.
+        let fetching = matches!(request, Request::PrivateFile { .. })
+            && roster.worker(caller)
+            && self.key().is_ok_and(|own| roster.full(own.public()));
+        if !roster.full(caller) && !fetching {
+            return Ok(());
+        }
         let answer = match request {
             Request::EnvironmentStatus { project, expected } => {
                 Answer::EnvironmentStatus { result: self.shared_status(project, &expected).await }

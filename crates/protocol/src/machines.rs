@@ -5,7 +5,7 @@
 //! The hub admits each member and introduces pairs for direct work on demand.
 //! Each daemon names the members itself, and every request and record on this machine names a member that way; between
 //! daemons only keys cross. Whether a member is switched off is kept by this daemon alone and copied to no other
-//! machine. A machine's [`MachineKind`] is its own to write, and every member is told it with the group.
+//! machine. The hub alone decides each member's [`MachineKind`] and tells it to every member with the group.
 //!
 //! A pairing code is 16 random bytes in Crockford's base32, `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, most significant bit
 //! first, five bits to a character, so its 26th character ends with two zero bits. It is read without regard to case,
@@ -18,17 +18,22 @@
 //! length, then one Noise message, of at most [`HANDSHAKE_FRAME`] bytes during the handshake. Every handshake payload
 //! is empty. A target closes having sent nothing a connection of a kind it does not know, one it refuses, and one whose
 //! handshake has not ended five seconds after it was accepted. The kinds:
-//! - [`PAIRING`]: `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`, keyed by the code. The target then sends [`GRANTED`] or
-//!   [`REFUSED`] and closes.
+//! - [`PAIRING`]: `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`, keyed by the code. Each single-use code authorizes
+//!   a specific role. The full member submits the admission to its hub.
 //! - [`TAILNET_PAIRING`]: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, which proves nothing itself: the target goes on only
 //!   where its own Tailscale says the connection's source is a device of its own user. The caller then sends
-//!   [`JOIN_AT`] and a port, or [`JOIN`], and the target answers [`GRANTED`] or [`REFUSED`] and closes.
+//!   [`JOIN_AT`] and a port, or [`JOIN`]. The target requires local approval for this caller before admission.
 //! - [`LINK`]: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, so that the target learns which member calls before it answers.
 //!   The caller proves its introduction in the first encrypted frame. Once accepted, both ends can open
-//!   independent work streams until the link breaks. Empty frames keep the connection alive.
-//! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. A request of a
-//!   `type` the target does not know is answered `{"type":"unknown"}`, so that an earlier daemon refuses a later
-//!   request with nothing changed.
+//!   independent work streams until the link breaks, and each stream is served by the kind the hub last gave its
+//!   opener. Empty frames keep the connection alive.
+//! - [`GROUP`]: made as a link is, then one JSON request and one JSON answer to a transport message. The target
+//!   checks the caller's kind on each request and closes on one that kind may not make, an unknown `type` from a
+//!   Worker included. A full member's request of a `type` the target does not know is answered
+//!   `{"type":"unknown"}`, so that an earlier daemon refuses a later request with nothing changed.
+//!
+//! Every kind's first byte changed when the hub began to decide kinds, so that a daemon from before, which would
+//! serve a Worker anything, is sent nothing and takes nothing.
 
 use crate::configuration::{Configuration, Configure};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -124,7 +129,7 @@ pub struct ReleaseStatus {
 }
 
 /// Raised by any change a peer of the previous version would misread.
-pub const MACHINES_VERSION: u32 = 16;
+pub const MACHINES_VERSION: u32 = 17;
 
 /// Only the update exchange and a stop keep the same meaning across incompatible versions.
 const RELEASE: &str = "release_v1";
@@ -184,6 +189,40 @@ pub enum ConnectionHello {
     Tools(crate::tools::ToolsHello),
 }
 
+/// What the local daemon has noticed about the group that its owner should act on. Names are the aliases on this
+/// machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupTrust {
+    /// Members whose daemon seems to predate the hub deciding kinds. They are sent nothing until updated.
+    pub incompatible: Vec<String>,
+    /// On the hub alone: a full member held a newer group than it did, as after the hub is restored from a backup.
+    pub behind: bool,
+    pub replace_linear_key: bool,
+}
+
+impl GroupTrust {
+    /// The same warnings appear in Settings and on a headless hub.
+    pub fn notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if self.behind {
+            notices.push(
+                "This hub held an older copy of the group than its members, as after restoring a backup. Check each machine's kind."
+                    .into(),
+            );
+        }
+        if !self.incompatible.is_empty() {
+            let names = self.incompatible.join(", ");
+            notices.push(format!(
+                "Lithium cannot confirm that the version on {names} enforces Worker restrictions. Update and reconnect these machines or remove them at the hub."
+            ));
+        }
+        if self.replace_linear_key {
+            notices.push("A previous member or Worker may have a copy of the Linear key. Revoke it in Linear and connect a new key in Lithium.".into());
+        }
+        notices
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum HubAction {
@@ -200,6 +239,13 @@ pub enum HubAction {
         alternates: Vec<SocketAddr>,
         code: PairingCode,
     },
+}
+
+impl HubAction {
+    pub fn join_replacement(name: &str, link: &str) -> Result<Self, String> {
+        let PairingLink { address, alternates, code } = read_pairing_link(link)?;
+        Ok(Self::Rejoin { name: name.into(), address, alternates, code })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +294,12 @@ pub enum MachinesRequest {
     /// where a member has that name.
     Allow {
         name: String,
+        kind: MachineKind,
+    },
+    /// Approve one Tailscale request. The same device must reconnect before the request expires.
+    Approve {
+        id: u32,
+        kind: MachineKind,
     },
     /// Contact only this user's online Tailscale devices. Listing devices alone never sends a discovery request.
     Discover,
@@ -265,6 +317,9 @@ pub enum MachinesRequest {
     /// Each address is dialed in turn until one pairs.
     Pair {
         name: String,
+        /// If set, join only with this role. Never changes an existing membership.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<MachineKind>,
         address: SocketAddr,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         alternates: Vec<SocketAddr>,
@@ -294,6 +349,8 @@ pub enum MachinesRequest {
     PairTailnet {
         device: String,
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<MachineKind>,
         port: Option<u16>,
     },
     /// Answered with [`MachinesAnswer::Reachability`].
@@ -307,7 +364,7 @@ pub enum MachinesRequest {
     SetLan {
         enabled: bool,
     },
-    /// Ask this machine (None) or a reachable member to keep its new work role.
+    /// Ask the hub to give a member this kind, or set it here on a machine in no group. None names this machine.
     SetKind {
         machine: Option<String>,
         kind: MachineKind,
@@ -381,6 +438,10 @@ pub enum MachinesAnswer {
         members: Vec<Member>,
         dialed_at: Vec<SocketAddr>,
         codes: Vec<UnusedCode>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pairing_requests: Vec<PairingRequest>,
+        #[serde(default)]
+        trust: GroupTrust,
     },
     /// In the order of their names.
     Tailnet {
@@ -418,8 +479,7 @@ pub enum MachinesAnswer {
     },
 }
 
-/// What a machine of the group is for. The kinds of two machines alone decide whether the agents of one may work on the
-/// other: never out of a worker or into a controller, and always otherwise.
+/// A Worker can receive delegated work but cannot open work links to any other machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MachineKind {
@@ -427,7 +487,7 @@ pub enum MachineKind {
     Controller,
     /// Takes delegated work and hosts no projects.
     Worker,
-    /// What a machine is until it is set otherwise.
+    /// Full access, able to send and receive delegated work.
     #[default]
     Both,
 }
@@ -466,7 +526,7 @@ pub struct Member {
     pub name: String,
     /// Empty when no address is known.
     pub addresses: Vec<SocketAddr>,
-    /// As the group last heard it from the machine.
+    /// As the hub last gave it.
     #[serde(default, skip_serializing_if = "MachineKind::is_both")]
     pub kind: MachineKind,
     /// Here alone: a member still, linked to by nothing of this machine's.
@@ -511,8 +571,34 @@ pub struct UnusedCode {
     /// Unique among this daemon's codes while it runs.
     pub id: u64,
     pub name: String,
+    #[serde(default)]
+    pub kind: MachineKind,
     /// Seconds since the Unix epoch.
     pub expires: u64,
+}
+
+/// A request from a device on this user's Tailscale account. Only shown on the accepting machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingRequest {
+    pub id: u32,
+    pub name: String,
+    /// When present, the caller wants this machine to join its group in the given role.
+    pub joining_as: Option<MachineKind>,
+    /// The requested role. A direct CLI join without `--kind` leaves the choice to the approver.
+    pub requested: Option<MachineKind>,
+    pub approved: Option<MachineKind>,
+    pub expires: u64,
+}
+
+impl PairingRequest {
+    /// What approving it did, where the approval named `kind` for the caller. An invitation into the caller's group
+    /// leaves that role as the caller's own, and what was accepted is the role offered here.
+    pub fn approved_as(&self, kind: MachineKind) -> String {
+        match self.joining_as {
+            Some(role) => format!("Approved joining as {role:?}."),
+            None => format!("Approved as {kind:?}."),
+        }
+    }
 }
 
 /// Membership and identity are rechecked at confirmation. Names and addresses alone can be reused.
@@ -521,6 +607,8 @@ pub struct PairingPreview {
     pub peer: [u8; 32],
     pub name: String,
     pub kind: MachineKind,
+    /// A code grants this role to the machine that redeems it.
+    pub invited_as: Option<MachineKind>,
     pub group: Option<GroupPreview>,
     pub local_group: Option<[u8; 16]>,
     pub address: SocketAddr,
@@ -551,11 +639,21 @@ pub struct PairingPlan {
     pub code: Option<PairingCode>,
     pub goal: PairingGoal,
     pub kind: MachineKind,
+    /// When this machine invites the other one, this is the role it grants.
+    pub invitee: MachineKind,
     /// Explicit consent to enable local network listening on this machine.
     pub lan: bool,
 }
 
 impl PairingPlan {
+    pub fn inviting(&self) -> bool {
+        matches!(self.goal, PairingGoal::FormHere | PairingGoal::Add)
+    }
+
+    pub fn peer_kind(&self) -> MachineKind {
+        if self.inviting() { self.invitee } else { self.preview.kind }
+    }
+
     /// Adding a member keeps this machine as it is. An outgoing controller needs no new listener unless it is the hub.
     pub fn needs_listener(&self) -> bool {
         self.goal != PairingGoal::Add && (self.goal == PairingGoal::FormHere || self.kind != MachineKind::Controller)
@@ -593,13 +691,17 @@ pub const CODE_LABEL: &str = "lithium pairing code v1";
 
 pub const PROLOGUE: &str = "lithium link";
 
-pub const PAIRING: u8 = 0x21;
+pub const PAIRING: u8 = 0x31;
 
-pub const LINK: u8 = 0x42;
+pub const LINK: u8 = 0x52;
 
-pub const TAILNET_PAIRING: u8 = 0x23;
+pub const TAILNET_PAIRING: u8 = 0x33;
 
-pub const GROUP: u8 = 0x14;
+pub const GROUP: u8 = 0x36;
+
+/// What a daemon from before the hub decided kinds opens a group exchange with. It is read only far enough to name
+/// the member that needs updating.
+pub const GROUP_BEFORE_KINDS: u8 = 0x14;
 
 /// Sent by a caller pairing over Tailscale that listens nowhere it could be dialed back at.
 pub const JOIN: u8 = 0;
@@ -635,6 +737,34 @@ const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 const CODE_LENGTH: usize = 26;
 
+const LINK_SCHEME: &str = "lithium://";
+
+pub const ADDRESS_FAULT: &str = "the address is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300";
+
+pub fn is_pairing_link(typed: &str) -> bool {
+    typed.trim().starts_with(LINK_SCHEME)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingLink {
+    pub address: SocketAddr,
+    pub alternates: Vec<SocketAddr>,
+    pub code: PairingCode,
+}
+
+/// The error never holds what was typed, which holds the code.
+pub fn read_pairing_link(typed: &str) -> Result<PairingLink, String> {
+    let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
+    let Some((addresses, code)) = carried else {
+        return Err("a pairing link is lithium://, addresses between commas, #, and a code".to_owned());
+    };
+    let mut addresses =
+        addresses.trim_end_matches('/').split(',').map(|address| address.parse().map_err(|_| ADDRESS_FAULT));
+    let address = addresses.next().ok_or(ADDRESS_FAULT)??;
+    let alternates = addresses.collect::<Result<_, _>>()?;
+    Ok(PairingLink { address, alternates, code: PairingCode::read(code)? })
+}
+
 /// Nothing but [`PairingCode::written`] and its serialization shows it, its `Debug` included.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingCode([u8; 16]);
@@ -646,6 +776,11 @@ impl PairingCode {
 
     pub fn bytes(&self) -> &[u8; 16] {
         &self.0
+    }
+
+    pub fn link(&self, addresses: &[SocketAddr]) -> String {
+        let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
+        format!("{LINK_SCHEME}{}#{}", addresses.join(","), self.written())
     }
 
     pub fn written(&self) -> String {
