@@ -43,7 +43,9 @@ Shared actions reuse the same letters: `n` new, `r` rename, `d` delete, `j` next
 
 ### Direct keys, terminals, and search
 
-Press `Alt+PageUp` or `Alt+PageDown` to move up or down the thread list, even across projects. Hold `Ctrl` as well to switch projects and pick up where you left off. These shortcuts work inside a terminal too. On a keyboard without page keys, use `Leader t k` and `Leader t j` for threads or `Leader p k` and `Leader p j` for projects.
+Hold `Alt` and press `K` to move up the thread list or `J` to move down, even across projects. You can also use `PageUp` and `PageDown` in place of `K` and `J`. Hold `Ctrl` as well to switch projects and pick up where you left off. These shortcuts work inside an embedded terminal too.
+
+If your terminal uses Option to type characters, you can still switch threads with `Leader t k` and `Leader t j` and projects with `Leader p k` and `Leader p j`.
 
 Outside a terminal, `Ctrl+P` searches commands, projects, threads, and messages, and `Ctrl+K` opens the command palette. Inside a terminal, use `Leader f f` and `Leader f c` instead. The shell keeps `Ctrl+P`, `Ctrl+K`, and `Ctrl+C`.
 

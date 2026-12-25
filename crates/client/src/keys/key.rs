@@ -334,6 +334,10 @@ impl Press {
             return true;
         }
         match (self.code, self.base_layout) {
+            // Legacy terminals send Ctrl+Alt+J as Escape followed by a line feed. Plain line feed stays a newline.
+            (KeyCode::LineFeed, _) if self.modifiers == Modifiers::ALT => {
+                key == Key::new(KeyCode::Char('j'), Modifiers::CTRL | Modifiers::ALT)
+            }
             (KeyCode::Char(character), Some(base)) if !character.is_ascii() => {
                 Key::new(KeyCode::Char(base), self.modifiers) == key
             }

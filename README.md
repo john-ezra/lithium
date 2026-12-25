@@ -106,7 +106,7 @@ In both apps you can reach every command in three steps. Press and release the l
 - `Ctrl+K` or `Leader f c` opens the command palette.
 - `Leader p p` chooses a project. It carries an unstarted draft with you or resumes work in the chosen project. `Leader p n` adds a folder.
 - `Leader t n` starts a new thread. `Leader v l` opens projects.
-- `Alt+PageUp` and `Alt+PageDown` switch threads. Add `Ctrl` to switch projects. The leader equivalents are `Leader t k` and `Leader t j` for threads, `Leader p k` and `Leader p j` for projects.
+- `Alt+K` and `Alt+J` switch to the previous and next thread. `Alt+PageUp` and `Alt+PageDown` do the same. Add `Ctrl` to either pair to switch projects. The leader equivalents are `Leader t k` and `Leader t j` for threads, `Leader p k` and `Leader p j` for projects.
 - `Leader a m` chooses the agent and model. `Leader a p` changes permissions.
 - `Leader v t` toggles terminals, from inside one too. `Alt+Arrow` moves between panes.
 - `Leader s s` opens Settings, `Leader s k` shows every key and `Leader s q` quits.
