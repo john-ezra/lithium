@@ -668,8 +668,8 @@ mod tests {
             Box::pin(async { lithium_protocol::ModelList::Unavailable { reason: String::new() } })
         });
         let writer = Writer::new(
-            lithium_protocol::Writer::default(),
-            "Codex".to_owned(),
+            lithium_protocol::Writer::for_provider("codex", "codex"),
+            true,
             Some(crate::writer::codex(&git_runs, crate::accounts::LaunchSetup::default())),
             unlisted,
         );

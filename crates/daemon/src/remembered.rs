@@ -71,19 +71,19 @@ impl Remembered {
         Ok(self.defaults.set(|held| held.agents_start_fast = allowed, tell)?.unwrap_or_else(|| self.list.count()))
     }
 
-    /// Who writes text for the user.
-    pub(crate) fn writer(&self) -> Writer {
+    pub(crate) fn writer(&self) -> Option<Writer> {
         self.writer.get()
     }
 
-    /// The list's number that holds the writer, the one it is now at where nothing changed. `None` where its agent
-    /// writes nothing, which is not taken.
-    pub(crate) fn set_writer(&self, writer: Writer, agents: &Agents) -> Option<u64> {
-        if !agents.writes(&writer.agent) {
-            return None;
+    /// The list's number that holds the writer, the one it is now at where nothing changed.
+    pub(crate) fn set_writer(&self, writer: Option<Writer>, agents: &Agents) -> Result<u64, String> {
+        if let Some(chosen) = &writer
+            && !agents.writes(&chosen.agent)
+        {
+            return Err(format!("{} does not write", chosen.agent));
         }
-        let set = self.writer.set(writer.clone(), || self.list.send(ListChange::Writer(writer)));
-        Some(set.unwrap_or_else(|| self.list.count()))
+        let set = self.writer.set(writer.clone(), || self.list.send(ListChange::Writer(writer)))?;
+        Ok(set.unwrap_or_else(|| self.list.count()))
     }
 
     /// As the agents that write change.
@@ -211,7 +211,7 @@ fn read<T: DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
 
 struct RememberedWriter {
     path: PathBuf,
-    writer: Mutex<Writer>,
+    writer: Mutex<Option<Writer>>,
 }
 
 impl RememberedWriter {
@@ -221,25 +221,24 @@ impl RememberedWriter {
         Self { path, writer: Mutex::new(writer) }
     }
 
-    fn get(&self) -> Writer {
+    fn get(&self) -> Option<Writer> {
         self.lock().clone()
     }
 
-    /// `tell` is told under the lock.
-    fn set(&self, writer: Writer, tell: impl FnOnce() -> u64) -> Option<u64> {
+    /// Only announce a reset once a restart can no longer restore the old recipient.
+    fn set(&self, writer: Option<Writer>, tell: impl FnOnce() -> u64) -> Result<Option<u64>, String> {
         let mut held = self.lock();
         if *held == writer {
-            return None;
+            return Ok(None);
         }
         let bytes = serde_json::to_vec(&writer).expect("who writes is JSON");
-        if let Err(error) = crate::store::replace(&self.path, &bytes) {
-            eprintln!("lithiumd: who writes text for the user cannot be kept: {error}");
-        }
+        crate::store::replace(&self.path, &bytes)
+            .map_err(|error| format!("Could not save the text generation model: {error}"))?;
         *held = writer;
-        Some(tell())
+        Ok(Some(tell()))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Writer> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Writer>> {
         self.writer.lock().expect("who writes is consistent")
     }
 }

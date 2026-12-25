@@ -1,6 +1,6 @@
 use crate::client::{Client, HUNG, Run, SocketPath, temp_folder};
 use lithium_protocol::{ItemId, ItemKind, SendId, Switch, Thread, ThreadId, request};
-use lithiumd::{Agent, Agents, Conversation, FromUser, Turn, TurnFuture, TurnStart};
+use lithiumd::{Agent, Agents, Conversation, FromUser, TestAgent, Turn, TurnFuture, TurnStart, WriteFn};
 use std::sync::{Arc, Mutex};
 
 /// Each message an agent was given: the agent, what it carried on from, what came ahead of the message, and it.
@@ -48,6 +48,36 @@ async fn exchange(client: &mut Client, thread: &mut Thread, agent: &str, text: &
     for event in client.events_until_turn_completes(thread.id).await {
         thread.apply(&event);
     }
+}
+
+#[test]
+fn only_the_current_provider_receives_the_conversation_to_title_by_default() {
+    let path = SocketPath::new();
+    let reached = Arc::new(Mutex::new(Vec::new()));
+    let writer = |name: &'static str| -> WriteFn {
+        let reached = reached.clone();
+        Arc::new(move |_| {
+            reached.lock().unwrap().push(name);
+            Box::pin(async move { Ok(serde_json::json!({ "title": name })) })
+        })
+    };
+    let mut agents = Agents::new();
+    for name in ["claude", "codex"] {
+        agents = agents
+            .register(name, |_, _| Box::new(TestAgent::new(std::time::Duration::ZERO)))
+            .writing(name, writer(name));
+    }
+    let run = Run::start(&path, agents);
+    run.block_on(async {
+        let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+        client.exchange(&mut thread, "First").await;
+        client.follow_until(&mut thread, |thread| !thread.titling).await;
+        assert_eq!(*reached.lock().unwrap(), ["claude"]);
+
+        exchange(&mut client, &mut thread, "codex", "Second").await;
+        client.call(request::RegenerateTitle { thread: thread.id }).await.unwrap();
+        assert_eq!(*reached.lock().unwrap(), ["claude", "codex"]);
+    });
 }
 
 /// What a provider lacks of the conversation, or is told twice, shows nowhere: it only answers worse.

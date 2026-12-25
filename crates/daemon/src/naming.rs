@@ -52,8 +52,8 @@ pub(crate) struct ConversationMessage {
 }
 
 /// Returns where the thread showed it begun, if it was; the title comes later.
-pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId) -> At {
-    let writer = daemon.writer();
+pub(crate) fn title_first(daemon: &Arc<Daemon>, thread: &Arc<Thread>, send_id: SendId, agent: &str) -> At {
+    let writer = daemon.writer(agent);
     if !writer.can_write() {
         return At::default();
     }
@@ -79,7 +79,7 @@ pub(crate) enum TitleOutcome {
 /// With where the title, or that none came, took effect; nothing where it was overtaken, and the change that overtook it
 /// says so.
 pub(crate) async fn title_again(daemon: Arc<Daemon>, thread: Arc<Thread>) -> (Result<Retitled, Failure>, At) {
-    let writer = daemon.writer();
+    let writer = daemon.writer(&thread.runs_on().0);
     let Some(titling) = thread.titling().begin_again() else {
         return (Err(Failure::not_found(crate::daemon::no_such_thread(thread.id()))), At::default());
     };
@@ -384,7 +384,6 @@ fn failure(error: &str) -> String {
 }
 
 pub(crate) struct BranchNaming {
-    pub(crate) writer: Writer,
     pub(crate) git: Git,
     pub(crate) store: Store,
     pub(crate) project: String,
@@ -394,29 +393,42 @@ pub(crate) struct BranchNaming {
 }
 
 /// The agent is given the first message only once the renaming has ended, whether or not it took.
-pub(crate) fn name_branch(thread: &Arc<Thread>, naming: BranchNaming) {
+pub(crate) fn name_branch(
+    thread: &Arc<Thread>,
+    naming: BranchNaming,
+    writer: impl FnOnce(&str) -> Writer + Send + 'static,
+) {
     let (sending, sent) = oneshot::channel();
     thread.branch().name_from(sending);
     let thread = Arc::downgrade(thread);
     tokio::spawn(async move {
         let Ok(first) = sent.await else { return };
-        let renamed = renamed(&naming, first).await;
-        naming.heads.read();
-        let notice = renamed
-            .err()
-            .map(|error| format!("Could not rename the worktree branch, so it stays {}. {error}", naming.branch));
+        let writer = writer(&first.agent);
+        let notice = if writer.can_write() {
+            let renamed = renamed(&naming, &writer, first).await;
+            naming.heads.read();
+            renamed
+                .err()
+                .map(|error| format!("Could not rename the worktree branch, so it stays {}. {error}", naming.branch))
+        } else {
+            None
+        };
         if let Some(thread) = thread.upgrade() {
             thread.branch().named(notice);
         }
     });
 }
 
-async fn renamed(naming: &BranchNaming, (text, attachments): FirstMessage) -> Result<String, String> {
-    let attached = attachments.iter().filter_map(|attachment| Attached::of(&naming.store, attachment));
+async fn renamed(naming: &BranchNaming, writer: &Writer, first: FirstMessage) -> Result<String, String> {
+    let attached = first.attachments.iter().filter_map(|attachment| Attached::of(&naming.store, attachment));
     let attached: Vec<Attached> = attached.collect();
-    let asked =
-        WriteRequest { prompt: branch_prompt(&text, &attached), keys: BRANCH_KEYS, images: attached, apart: false };
-    let writing = naming.writer.write(Path::new(&naming.project), &asked);
+    let asked = WriteRequest {
+        prompt: branch_prompt(&first.text, &attached),
+        keys: BRANCH_KEYS,
+        images: attached,
+        apart: false,
+    };
+    let writing = writer.write(Path::new(&naming.project), &asked);
     let written = tokio::time::timeout(BRANCH_LIMIT, writing)
         .await
         .map_err(|_| format!("Timed out after {} seconds.", BRANCH_LIMIT.as_secs()))??;
