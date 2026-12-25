@@ -338,7 +338,7 @@ lithium preferences reset <key>
 - **Private file sharing.** Under **Settings > Projects**, select a project and open **Environment** to sync untracked, Git-ignored regular files up to 1 MiB between participating checkouts over encrypted links. Lithium copies selected files into new worktrees before running setup.
 - **Project secrets.** When you enter a secret in the masked dialog, Lithium writes it to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without putting it in chat history or logs. Any command or agent with file access can still read that file.
 - **Scheduled tasks.** Minimum interval under **Settings > Scheduled tasks** is 1 minute, or `60000` ms.
-- **Linear.** Connect once for the group with a personal API key under **Settings > Linear**, then open Issues with `Leader p i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
+- **Linear.** Connect once for the full members of a group with a personal API key under **Settings > Linear**, then open Issues with `Leader p i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
 
 ### Agent configuration
 
@@ -563,12 +563,15 @@ lithium service uninstall
 
 ## Pairing machines
 
-Connect only your own machines. Members can open each other's conversations, files, and terminals, and run agents with the accounts signed in there. Letting someone else use your account can break its provider's terms.
+Connect only your own machines. A full member (Controller or Both) can open conversations, files, and terminals on other members and run agents with the accounts signed in there. Treat a full member as trusted with the entire group. Letting someone else use your account can break its provider's terms.
 
 Manage machines in **Settings > Machines** or with `lithium pair`:
 
 ```
-lithium pair --allow <name> [--kind <kind>]
+lithium pair --allow <name> [--as <kind>]
+lithiumd pair --requests
+lithiumd pair --approve <id> [--as <kind>]
+lithiumd pair --review-group
 lithium pair <name> <ip:port> <code> [--kind <kind>]
 lithium pair <name> <pairing-link> [--kind <kind>]
 lithium pair --tailscale [<device> [<name>] [--port <port>] [--kind <kind>]]
@@ -587,7 +590,19 @@ lithium pair (--switch-off | --switch-on) <name>
 lithium pair --forget <name>
 ```
 
-One machine in each group is the hub, publishing membership, shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay only on the owning machine. Members connect peer to peer for thread work and keep working with reachable peers if the hub goes offline; no machine takes over automatically. Pairing links work once for five minutes. Paste links in the app rather than passing them on the command line so codes stay out of shell history.
+One full machine is the hub. It approves membership and roles, and publishes shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay on the owning machine. A full member connects directly to a Worker to delegate, follow, and stop tasks.
+
+### Group permissions and upgrades
+
+**Adding a machine.** A one-use invitation grants Worker access by default. Choose another role on the inviting full machine if you trust the new device with the whole group. For example, `lithium pair --allow Laptop --as controller` allows a laptop to open work on other machines. Keep the link private. It lasts five minutes. Paste it in the app to keep the code out of your shell history. With Tailscale, approve the requesting device and role in **Settings > Machines**, then retry on that device.
+
+**A headless machine.** Sign in to the accepting machine over SSH. Run `lithiumd pair --requests`, check the device and request number, and run `lithiumd pair --approve <id>` for Worker or add `--as controller` or `--as both` for full access. You can also issue a link with `lithiumd pair --allow <name> [--as <kind>]`. The first hub must be a full machine that listens for connections.
+
+**Upgrading an existing group.** Update the daemon on every machine and let each reconnect to the existing hub. Keep older daemons off untrusted networks until updated. Earlier versions can still grant one another access. On the hub, open **Settings > Machines** or run `lithiumd pair --review-group`. Review every identity and role together. Remove any machine you no longer trust. Upgraded daemons keep existing pairings and local work, and wait for review before opening remote work. Replace any Linear key shared by earlier versions.
+
+**While the hub is offline.** Only the hub can change membership or roles. Each machine keeps the last signed list it verified. Members exchange lists on connection and pass on changes. The newest valid revision wins regardless of which member supplied it. Access has no time limit. If two valid lists disagree at the same revision, work between machines pauses until the hub resolves it. No machine takes over automatically.
+
+**After a demotion.** Machines close unauthorized work links as soon as they learn the decision. Check **Settings > Machines** or `lithiumd pair --hub` on the hub for members that have yet to confirm it. An isolated set of machines can keep using earlier permissions until one of them receives the change. A demotion cannot erase copies of data a full member already received. Revoke its old Linear key in Linear and connect a new key in Lithium.
 
 ### What a machine is for
 
@@ -599,14 +614,14 @@ A machine's kind governs where projects live and where work runs:
 | `controller` | No; opens remote projects | No | Yes |
 | `worker` | No; delegated tasks only | Yes | No |
 
-Change kind in **Settings > Machines** or with `lithium pair --kind <kind> [--of <name>]`. Existing connections, pairings, and the hub role stay intact.
+A full member can request a change in **Settings > Machines** or with `lithium pair --kind <kind> [--of <name>]`. Transfer the hub to another full machine before making it a Worker. Workers cannot promote themselves, change group settings, publish instructions or skills, or receive the Linear key. They receive their own work, assigned materials, and the group identities and addresses they need to exchange permissions. They do not receive other members' thread listings. Include any required issue context in the delegated task and make Linear updates from a full member.
 
 ### How a machine can be reached
 
 Set how another machine proves itself when pairing with `lithium pair --reachable-by`:
 
 - `code` requires a one-time pairing code or link.
-- `tailscale` also lets devices signed in to your own Tailscale account pair without a code, excluding tagged and shared devices. Anyone who can add a device to that Tailscale account can pair unless you require `code`.
+- `tailscale` also accepts requests from devices signed in to your own Tailscale account, excluding tagged and shared devices. Each request needs approval on the accepting machine.
 
 Listening addresses:
 
@@ -619,7 +634,7 @@ If pairing fails, check four things: `lithiumd` is running on both machines, fir
 ### Moving or replacing the hub
 
 - **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Machines** or run `lithium pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
-- **Permanent loss.** On one surviving machine that accepts connections, run `lithium pair --recover-hub --confirm` to create a replacement group from its last confirmed state. For each other machine, including a returning former hub, run `lithium pair --allow <name>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine.
+- **Permanent loss.** On one surviving full member that accepts connections, run `lithium pair --recover-hub --confirm` to create a replacement group from its last confirmed state. For each other machine, including a returning former hub, run `lithium pair --allow <name>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine.
 
 ## Working on Lithium
 
