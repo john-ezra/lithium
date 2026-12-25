@@ -8,7 +8,7 @@ use crate::github::pulls::{self, Check, Detail, LocateFailure, PullRequestQuery}
 use crate::pull_requests::{self as acting, Update};
 use crate::sync;
 use crate::thread::Thread;
-use lithium_protocol::{MergeMethod, PullRequestAddress, RuntimeMode};
+use lithium_protocol::{MergeMethod, PullRequestAddress, PullRequestState, RuntimeMode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -807,6 +807,12 @@ fn merge(caller: Caller, given: Map<String, Value>) -> CallFuture {
         let expected = &asked.expected_head_sha;
         let (state, _) =
             acting::merge(&caller.daemon, &folder, &target, expected, method, asked.auto).await.map_err(failed)?;
+        // The agent has its own merge from this call, so its watch ends without a wake.
+        if state == PullRequestState::Merged
+            && let Some(thread) = caller.daemon.thread(caller.thread)
+        {
+            let _ = acting::unwatch(&thread, &target);
+        }
         let mut said = identity(&target);
         said["state"] = json!(state);
         Ok(said)
@@ -868,7 +874,7 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::terminal::Terminals;
     use crate::test_agent::TestAgent;
-    use lithium_protocol::{LinkSource, PullRequestLink, PullRequestSnapshot, PullRequestState, SendId};
+    use lithium_protocol::{LinkSource, PullRequestLink, PullRequestSnapshot, SendId};
     use std::ffi::OsStr;
     use std::path::Path;
 

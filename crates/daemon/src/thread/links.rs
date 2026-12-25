@@ -128,9 +128,13 @@ impl PullRequests<'_> {
         end_watches(&mut self.0.record.peek().log);
     }
 
-    pub(crate) fn read_watches(&self, reads: Vec<WatchRead>) {
+    /// News is not told while a turn runs or a message is about to open one, since the turn may overtake it or learn it
+    /// by itself. Its watch is left as it was, for a read once the turn has ended to tell the news, as a task that ends
+    /// meanwhile is told of then. Returns the pull requests that wait for such a read.
+    pub(crate) fn read_watches(&self, reads: Vec<WatchRead>) -> Vec<(String, String, u64)> {
         let mut state = self.0.record.peek();
-        let mut news = Vec::new();
+        let hears = !state.turn.running() && state.log.thread().next_waiting().is_none();
+        let (mut news, mut owed) = (Vec::new(), Vec::new());
         for read in reads {
             let WatchRead { host, repository, number, started, watch, snapshot, news: found } = read;
             let Some(link) =
@@ -146,13 +150,17 @@ impl PullRequests<'_> {
                 let (host, repository) = (host.clone(), repository.clone());
                 state.log.publish(ThreadEvent::PullRequestSynced { host, repository, number, snapshot });
             }
+            if found.is_some() && !hears {
+                owed.push((host, repository, number));
+                continue;
+            }
             if watched {
                 let watch = Box::new(watch);
                 state.log.publish(ThreadEvent::PullRequestWatched { host, repository, number, watch });
             }
             news.extend(found);
         }
-        let Some((text, summary)) = watch::wake(news) else { return };
+        let Some((text, summary)) = watch::wake(news) else { return owed };
         let queued = {
             let state = &mut *state;
             state.turn.queue_wake(&mut state.log, text, WakeOf::News(summary)).is_some()
@@ -161,6 +169,7 @@ impl PullRequests<'_> {
         if queued {
             self.0.wake_answering();
         }
+        owed
     }
 
     pub(crate) fn commands_since(&self, since: Option<ItemId>) -> Vec<(ItemId, String)> {
