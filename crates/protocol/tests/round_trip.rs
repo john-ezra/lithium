@@ -726,6 +726,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         id: "claude_work".to_owned(),
         provider: "claude".to_owned(),
         enabled: true,
+        isolated: false,
         missing_programs: Vec::new(),
         name: text.clone(),
         arguments: Some("--add-dir \"/a b\"".to_owned()),
