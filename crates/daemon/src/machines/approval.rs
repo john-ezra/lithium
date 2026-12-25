@@ -83,7 +83,7 @@ impl Machines {
         if self.standing().kind == MachineKind::Worker && request.joining_as != Some(MachineKind::Worker) {
             return Err("A standalone Worker can only join another machine's group as a Worker.".into());
         }
-        if request.joining_as.is_some() && request.requested == Some(MachineKind::Worker) {
+        if request.joining_as.is_some() && request.requested.is_none_or(|kind| kind == MachineKind::Worker) {
             return Err("Only a Controller or Both can invite another machine.".into());
         }
         let kind = request.requested.unwrap_or(MachineKind::Worker);
