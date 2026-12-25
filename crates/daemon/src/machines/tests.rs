@@ -640,7 +640,6 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
 async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_role() {
     use super::exchange::{Answer, Request, ask_direct};
     use super::management::{Management, Route};
-    use lithium_protocol::configuration::{PeerPlan, SkillDistribution, SkillSelection};
     use lithium_protocol::machines::{Channel, ReleaseAction};
 
     let (hub, member, address) = paired().await;
@@ -653,28 +652,35 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     let route: Route = serde_json::from_value(route).unwrap();
     let manage = |action| Request::Manage { route, action };
     // Chosen to receive the shared library, it may say what it holds. It still has nothing to publish to the group.
-    hub.create_library().await;
-    let (source, receiver) = (hub_key.member_id(), peer.public().member_id());
-    hub.distribute(SkillDistribution { source: Some(source.clone()), enabled: [source, receiver].into() }).await;
-    assert!(hub.machines.roster().unwrap().receives_library(peer.public()));
-    let package = library::Package::default();
-    let revision = library::Revision { author: peer.public(), digest: package.digest(), clock: Default::default() };
-    let mut publishing = library::Packet::default();
-    publishing.profile = Some(library::Profile {
-        plan: PeerPlan { skills: SkillSelection::All, receive_only: false },
-        instructions: true,
-        available: Vec::new(),
-        pending: false,
-        conflict: false,
-        ready: true,
-    });
-    publishing
-        .changes
-        .push(library::Change { unit: "skills/review".into(), version: library::Version { revision, package } });
-    // It names the publication the hub holds, as a packet the hub would take from the library's source does.
-    let mut publishing = serde_json::to_value(&publishing).unwrap();
-    publishing["publication"] = serde_json::to_value(hub.machines.roster().unwrap().publication()).unwrap();
-    let publishing: library::Packet = serde_json::from_value(publishing).unwrap();
+    // Only a native library can be shared, so elsewhere it asks as a Worker nobody chose.
+    #[cfg(not(unix))]
+    let publishing = library::Packet::default();
+    #[cfg(unix)]
+    let publishing: library::Packet = {
+        use lithium_protocol::configuration::{PeerPlan, SkillDistribution, SkillSelection};
+        hub.create_library().await;
+        let (source, receiver) = (hub_key.member_id(), peer.public().member_id());
+        hub.distribute(SkillDistribution { source: Some(source.clone()), enabled: [source, receiver].into() }).await;
+        assert!(hub.machines.roster().unwrap().receives_library(peer.public()));
+        let package = library::Package::default();
+        let revision = library::Revision { author: peer.public(), digest: package.digest(), clock: Default::default() };
+        let mut packet = library::Packet::default();
+        packet.profile = Some(library::Profile {
+            plan: PeerPlan { skills: SkillSelection::All, receive_only: false },
+            instructions: true,
+            available: Vec::new(),
+            pending: false,
+            conflict: false,
+            ready: true,
+        });
+        packet
+            .changes
+            .push(library::Change { unit: "skills/review".into(), version: library::Version { revision, package } });
+        // It names the publication the hub holds, as a packet the hub would take from the library's source does.
+        let mut packet = serde_json::to_value(&packet).unwrap();
+        packet["publication"] = serde_json::to_value(hub.machines.roster().unwrap().publication()).unwrap();
+        serde_json::from_value(packet).unwrap()
+    };
 
     // Send the old full member's requests directly over its authenticated connection. Its own report still calls
     // it a full member.
