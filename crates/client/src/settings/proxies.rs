@@ -5,7 +5,7 @@
 //! told to the connection's machine once, as it is saved. That machine never tells it back, so nothing here or in an
 //! interface can show one.
 
-use crate::data::{ProxyAddress, ProxyChange, ProxyConnection, SecretValue};
+use crate::data::{ProxyAddress, ProxyChange, ProxyConnection, ProxyRouting, SecretValue};
 use crate::keys::Hint;
 use crate::proxy::found;
 
@@ -126,6 +126,8 @@ pub enum Row<I> {
     New,
     Connection(I),
     Name(I),
+    Routing(I),
+    Mode(I, ProxyRouting),
     Address(I),
     Key(I),
 }
@@ -134,47 +136,25 @@ impl<I> Row<I> {
     pub fn connection(&self) -> Option<&I> {
         match self {
             Self::New => None,
-            Self::Connection(id) | Self::Name(id) | Self::Address(id) | Self::Key(id) => Some(id),
+            Self::Connection(id)
+            | Self::Name(id)
+            | Self::Routing(id)
+            | Self::Mode(id, _)
+            | Self::Address(id)
+            | Self::Key(id) => Some(id),
         }
     }
 
     /// Whether the row is one of a connection's own fields, set in under it.
     pub fn field(&self) -> bool {
-        matches!(self, Self::Name(_) | Self::Address(_) | Self::Key(_))
-    }
-
-    /// Enter on the row. `connection` is the row's own, and `all` the machine's.
-    pub fn choose(&self, connection: Option<&ProxyConnection>, all: &[ProxyConnection]) -> Option<Action> {
-        let taken = |except: Option<&str>| -> Vec<String> {
-            let others = all.iter().filter(|other| Some(other.id.as_str()) != except);
-            others.filter_map(|other| other.address.clone()).collect()
-        };
-        if matches!(self, Self::New) {
-            let taken = taken(None);
-            // Where the proxy listens on its own machine unless it is set up otherwise, to accept or type over.
-            let usual = if taken.iter().any(|held| held == ProxyAddress::USUAL) { "" } else { ProxyAddress::USUAL };
-            return Some(Action::Ask(ProxyAsk::NewAddress { taken }, String::new(), usual.to_owned()));
-        }
-        let connection = connection?;
-        let id = connection.id.clone();
-        Some(match self {
-            Self::New => return None,
-            Self::Connection(_) => {
-                Action::Change(ProxyChange::SetEnabled { connection: id, enabled: !connection.enabled })
-            }
-            Self::Name(_) => Action::Ask(ProxyAsk::Name, id, connection.name.clone()),
-            Self::Address(_) => {
-                let before = connection.address.clone()?;
-                let ask = ProxyAsk::Address { before: before.clone(), taken: taken(Some(&id)) };
-                Action::Ask(ask, id, before)
-            }
-            Self::Key(_) => Action::Ask(ProxyAsk::Key, id, String::new()),
-        })
+        !matches!(self, Self::New | Self::Connection(_))
     }
 
     /// What `d` on the row asks the daemon to remove, and the question that confirms it first.
     pub fn removal(&self, connection: &ProxyConnection) -> Option<(ProxyChange, String)> {
-        let Self::Connection(_) = self else { return None };
+        if !matches!(self, Self::Connection(_)) || connection.routing != ProxyRouting::Optional {
+            return None;
+        }
         let question = format!(
             "Remove the connection {}? Its saved management key is deleted, and its accounts' limits no longer show. \
              Its threads go on only with another agent, even if it is connected again, and those left on it will be \
@@ -188,10 +168,15 @@ impl<I> Row<I> {
         match self {
             Self::New => vec![Hint::own("enter", "connect")],
             Self::Connection(_) => {
-                let turn = if connection.is_some_and(|connection| connection.enabled) { "turn off" } else { "turn on" };
+                if connection.is_some_and(|c| c.routing != ProxyRouting::Optional) {
+                    return vec![Hint::own("enter", "routing options")];
+                }
+                let turn = if connection.is_some_and(|c| c.enabled) { "turn off" } else { "turn on" };
                 vec![Hint::own("enter", turn), Hint::own("d", "remove")]
             }
             Self::Name(_) => vec![Hint::own("enter", "rename")],
+            Self::Routing(_) => vec![Hint::own("enter", "show or hide choices")],
+            Self::Mode(_, _) => vec![Hint::own("enter", "select")],
             Self::Address(_) | Self::Key(_) => vec![Hint::own("enter", "change")],
         }
     }
@@ -221,30 +206,110 @@ pub fn connect<I>() -> Line<I> {
     Line { row: Row::New, name: "Connect a proxy".to_owned(), said: String::new(), failed: Vec::new() }
 }
 
-/// The connection's own row, which says what the machine found at its proxy, and a row for each of its fields.
-pub fn lines<I: Clone>(connection: &ProxyConnection, id: I) -> Vec<Line<I>> {
-    let found = found(connection);
-    let field = |row, name: &str, said: String| Line { row, name: name.to_owned(), said, failed: Vec::new() };
-    // An interface that manages the machine is told the address. Nothing else reads this page.
-    let address = connection.address.clone().unwrap_or_else(|| "Kept on its machine".to_owned());
-    vec![
-        Line {
-            row: Row::Connection(id.clone()),
-            name: connection.name.clone(),
-            said: found.said,
-            failed: found.failed,
-        },
-        field(Row::Name(id.clone()), "Name", connection.name.clone()),
-        field(Row::Address(id.clone()), "Address", address),
-        field(Row::Key(id), "Management key", "Saved · Reads its accounts, limits and API keys".to_owned()),
-    ]
+fn label(routing: ProxyRouting) -> &'static str {
+    match routing {
+        ProxyRouting::Optional => "Optional",
+        ProxyRouting::Preferred => "Preferred",
+        ProxyRouting::Required => "Required",
+    }
+}
+
+#[derive(Default)]
+pub struct Options {
+    /// Opening the choices must never change how the machine sends requests.
+    expanded: Option<String>,
+}
+
+impl Options {
+    /// Enter on the row. `connection` is the row's own, and `all` the machine's.
+    pub fn choose<I>(
+        &mut self,
+        row: &Row<I>,
+        connection: Option<&ProxyConnection>,
+        all: &[ProxyConnection],
+    ) -> Option<Action> {
+        let taken = |except: Option<&str>| -> Vec<String> {
+            let others = all.iter().filter(|other| Some(other.id.as_str()) != except);
+            others.filter_map(|other| other.address.clone()).collect()
+        };
+        if matches!(row, Row::New) {
+            let taken = taken(None);
+            // Where the proxy listens on its own machine unless it is set up otherwise, to accept or type over.
+            let usual = if taken.iter().any(|held| held == ProxyAddress::USUAL) { "" } else { ProxyAddress::USUAL };
+            return Some(Action::Ask(ProxyAsk::NewAddress { taken }, String::new(), usual.to_owned()));
+        }
+        let connection = connection?;
+        let id = connection.id.clone();
+        Some(match row {
+            Row::New => return None,
+            Row::Connection(_) if connection.routing == ProxyRouting::Optional => {
+                Action::Change(ProxyChange::SetEnabled { connection: id, enabled: !connection.enabled })
+            }
+            Row::Name(_) => Action::Ask(ProxyAsk::Name, id, connection.name.clone()),
+            Row::Connection(_) | Row::Routing(_) => {
+                self.expanded = (self.expanded.as_ref() != Some(&id)).then_some(id);
+                return None;
+            }
+            Row::Mode(_, routing) => {
+                if self.expanded.as_ref() != Some(&id) || connection.routing == *routing {
+                    return None;
+                }
+                Action::Change(ProxyChange::SetRouting { connection: id, routing: *routing })
+            }
+            Row::Address(_) => {
+                let before = connection.address.clone()?;
+                let ask = ProxyAsk::Address { before: before.clone(), taken: taken(Some(&id)) };
+                Action::Ask(ask, id, before)
+            }
+            Row::Key(_) => Action::Ask(ProxyAsk::Key, id, String::new()),
+        })
+    }
+
+    /// The connection's own row, its fields and any routing choices the user opened.
+    pub fn lines<I: Clone>(&self, connection: &ProxyConnection, id: I) -> Vec<Line<I>> {
+        let found = found(connection);
+        let field = |row, name: &str, said: String| Line { row, name: name.to_owned(), said, failed: Vec::new() };
+        let open = self.expanded.as_ref() == Some(&connection.id);
+        let mark = if open { "▾" } else { "▸" };
+        let mut routing = format!("{} {mark}", label(connection.routing));
+        if connection.routing != ProxyRouting::Optional {
+            routing.push_str("  Choose Optional to turn off or remove");
+        }
+        let mut lines = vec![
+            Line {
+                row: Row::Connection(id.clone()),
+                name: connection.name.clone(),
+                said: found.said,
+                failed: found.failed,
+            },
+            field(Row::Name(id.clone()), "Name", connection.name.clone()),
+            field(Row::Routing(id.clone()), "Routing", routing),
+        ];
+        if open {
+            for (mode, about) in [
+                (ProxyRouting::Optional, "Use this proxy only when selected."),
+                (ProxyRouting::Preferred, "Default for new threads unless you choose a login."),
+                (ProxyRouting::Required, "All Claude and Codex model requests use this proxy."),
+            ] {
+                lines.push(field(Row::Mode(id.clone(), mode), label(mode), about.to_owned()));
+            }
+        }
+        // An interface that manages the machine is told the address. Nothing else reads this page.
+        let address = connection.address.clone().unwrap_or_else(|| "Kept on its machine".to_owned());
+        lines.push(field(Row::Address(id.clone()), "Address", address));
+        lines.push(field(Row::Key(id), "Management key", "Saved · Reads its accounts, limits and API keys".to_owned()));
+        lines
+    }
 }
 
 /// What the providers page says beside the row that opens this one.
 pub fn summary(proxies: &[ProxyConnection]) -> String {
     match proxies {
         [] => "Connect a proxy that pools your accounts".to_owned(),
-        [only] => found(only).said,
-        several => format!("{} connections", several.len()),
+        [only] => format!("{} · {}", label(only.routing), found(only).said),
+        several => match several.iter().find(|c| c.routing != ProxyRouting::Optional) {
+            Some(active) => format!("{} · {}", label(active.routing), active.name),
+            None => format!("Optional · {} connections", several.len()),
+        },
     }
 }

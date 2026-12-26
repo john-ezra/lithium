@@ -27,6 +27,7 @@ pub type Row = proxies::Row<usize>;
 
 pub struct Proxies {
     machine: Machine,
+    options: proxies::Options,
     /// What is asked, and of which connection by its id, which is empty for a new one.
     asking: Option<(ProxyAsk, String)>,
     typing: Typing,
@@ -59,6 +60,7 @@ impl Proxies {
     pub fn new(machine: Machine, window: &mut Window, cx: &mut App) -> Self {
         Self {
             machine,
+            options: proxies::Options::default(),
             asking: None,
             typing: Typing::new(window, cx),
             changing: Vec::new(),
@@ -103,7 +105,7 @@ impl MachinePage for Proxies {
         let mut lines = vec![choice(proxies::connect())];
         for (at, connection) in connections.iter().enumerate() {
             lines.push(apart());
-            lines.extend(proxies::lines(connection, at).into_iter().map(choice));
+            lines.extend(self.options.lines(connection, at).into_iter().map(choice));
         }
         if connections.is_empty() {
             lines.extend([apart(), Line::Said(proxies::NONE_YET.to_owned())]);
@@ -126,6 +128,10 @@ impl MachinePage for Proxies {
                     .map(|why| div().pl(UNIT * 5.).line_height(LINE).text_color(error).child(look::one_line(&why)));
                 (valued(connection.enabled), failed.collect())
             }
+            Act::Proxy(row @ Row::Mode(_, mode)) => {
+                let active = own(row, &connections(self.machine, cx)).is_some_and(|c| c.routing == mode);
+                (valued(active).pl(UNIT * 10.), Vec::new())
+            }
             Act::Proxy(row) if row.field() => (valued(false).pl(UNIT * 5.), Vec::new()),
             _ => (valued(false), Vec::new()),
         }
@@ -134,7 +140,7 @@ impl MachinePage for Proxies {
     fn chose(&mut self, act: Act, window: &mut Window, cx: &mut App) {
         let Act::Proxy(row) = act else { return };
         let connections = connections(self.machine, cx);
-        match row.choose(own(row, &connections), &connections) {
+        match self.options.choose(&row, own(row, &connections), &connections) {
             Some(Action::Ask(ask, connection, typed)) => self.ask(ask, connection, typed, window, cx),
             Some(Action::Change(change)) => self.change(change, cx),
             None => {}
