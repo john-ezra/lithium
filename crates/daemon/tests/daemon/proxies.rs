@@ -462,8 +462,8 @@ const CLAUDE_STARTED_WITH: &str = r#"printf '%s|%s|%s|%s|%s\n' "${ANTHROPIC_BASE
 const CODEX_STARTED_WITH: &str = r#"(printf '%s|%s|' "${CLIPROXYAPI_API_KEY-unset}" "${OPENAI_API_KEY-unset}"; shift 2; printf '%s\n' "$*") >> "$1.variables"; "#;
 
 /// A daemon whose Claude and Codex are stand-ins that write what each was started with beside `launches`, and whose
-/// own environment holds a login of each provider's. Both are on, and the proxy is connected.
-async fn through(path: &SocketPath, proxy: &StandIn, launches: &Path) -> (Watching, ProxyConnection) {
+/// own environment holds a login of each provider's. Both are on.
+async fn standing_in(path: &SocketPath, launches: &Path) -> Watching {
     let claude = crate::claude::stand_in_inheriting(
         &launches.join("claude"),
         "lasts",
@@ -479,10 +479,7 @@ async fn through(path: &SocketPath, proxy: &StandIn, launches: &Path) -> (Watchi
     let agents = Agents::new()
         .provide("claude", crate::claude::with_launch_options(claude))
         .provide("codex", running_codex(codex));
-    let mut watching = Watching::start_with(path, agents, &["claude", "codex"]).await;
-    watching.connect(proxy, "the-key").await;
-    let (connection, _) = watching.read().await;
-    (watching, connection)
+    Watching::start_with(path, agents, &["claude", "codex"]).await
 }
 
 fn running_codex(codex: Codex) -> Provider {
@@ -519,8 +516,16 @@ async fn a_thread_on_a_connection_runs_through_its_proxy_on_a_key_read_for_each_
     std::fs::create_dir(&launches).unwrap();
     let proxy = StandIn::start("the-key").await;
     proxy.take_from_clients(&["first-client-key", "another-client-key"]);
-    let (mut watching, connection) = through(&path, &proxy, &launches).await;
+    let mut watching = standing_in(&path, &launches).await;
+    // A proxy that has not answered since it was connected, as one that is down when the daemon starts has not, says
+    // nothing against its choices. Were they withdrawn, a project that starts on one would be given another agent.
+    proxy.answer(Answers::RefusesKey);
+    watching.connect(&proxy, "the-key").await;
+    let connection = watching.until(|connection| matches!(connection.reading, ProxyReading::Failed { .. })).await;
     let (claude, codex) = (entry(&path, &connection, "claude").await, entry(&path, &connection, "codex").await);
+    proxy.answer(Answers::Well);
+    watching.refresh().await;
+    watching.read().await;
     let mut client = Client::join(&path.0).await;
     let mut on_claude = client.start(&claude.id, &temp_folder()).await;
     let mut on_codex = client.start(&codex.id, &temp_folder()).await;
@@ -560,7 +565,9 @@ async fn the_key_a_program_runs_through_a_proxy_on_is_kept_in_no_file_and_told_t
     std::fs::create_dir(&launches).unwrap();
     let proxy = StandIn::start("the-key").await;
     proxy.take_from_clients(&["the-client-key"]);
-    let (_watching, connection) = through(&path, &proxy, &launches).await;
+    let mut watching = standing_in(&path, &launches).await;
+    watching.connect(&proxy, "the-key").await;
+    let (connection, _) = watching.read().await;
     let claude = entry(&path, &connection, "claude").await;
     let mut client = Client::join(&path.0).await;
     let mut thread = client.start(&claude.id, &temp_folder()).await;

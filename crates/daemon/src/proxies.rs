@@ -87,6 +87,9 @@ struct Held {
     /// Every account the proxy has listed since the daemon started or the address changed, in the order first seen.
     /// An account's number is its place among those of its provider, so it keeps it while others come and go.
     seen: Vec<Seen>,
+    /// The providers the proxy listed an account of when it last answered, since the daemon started or the address
+    /// changed. `None` until it has answered.
+    pooled: Option<Vec<Provider>>,
 }
 
 struct Seen {
@@ -118,7 +121,7 @@ type Answered = Vec<(Listed, Result<Vec<Limit>, PooledFailure>)>;
 
 impl Held {
     fn new(stored: Stored) -> Self {
-        Self { stored, read: Read::NotYet, seen: Vec::new() }
+        Self { stored, read: Read::NotYet, seen: Vec::new(), pooled: None }
     }
 
     /// The account's id and number, which it is given as it is first seen.
@@ -136,14 +139,12 @@ impl Held {
         Ok((id, u32::try_from(before + 1).unwrap_or(u32::MAX)))
     }
 
-    /// Whether the proxy pools an account of the provider, as far as is known: what was last read of it says, a
-    /// proxy that cannot be read is taken as it last was, and one not yet read is not held against it.
+    /// Whether the proxy pools an account of the provider, as far as is known. Only an answer of the proxy's that
+    /// listed none says it does not: while it cannot be read it is taken as it last answered, and one that has never
+    /// answered, as one that is down when the daemon starts has not, is not held against its choices. Were it, a
+    /// project that starts on one would quietly be given another agent in its place.
     fn pools(&self, provider: Provider) -> bool {
-        match &self.read {
-            Read::NotYet => true,
-            Read::Failed(_) => self.seen.iter().any(|seen| seen.provider == provider),
-            Read::Accounts(accounts) => accounts.iter().any(|pooled| pooled.provider == provider),
-        }
+        self.pooled.as_ref().is_none_or(|pooled| pooled.contains(&provider))
     }
 
     /// A failed proxy leaves only its failure. An account that failed alone keeps what was last read of it.
@@ -174,6 +175,7 @@ impl Held {
             })
             .collect();
         accounts.sort_by_key(|pooled| (pooled.provider, pooled.number));
+        self.pooled = Some(accounts.iter().map(|pooled| pooled.provider).collect());
         self.read = Read::Accounts(accounts);
     }
 
@@ -458,6 +460,7 @@ impl Proxies {
         // Another address is another proxy, whose accounts are other accounts, numbered from the first.
         if new_address && let Some(held) = held.iter_mut().find(|held| held.stored.id == id) {
             held.seen.clear();
+            held.pooled = None;
         }
         Ok(id)
     }
