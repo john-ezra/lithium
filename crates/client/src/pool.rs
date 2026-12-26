@@ -58,6 +58,11 @@ impl<'a> Pooled<'a> {
         self.accounts.get(self.on?)
     }
 
+    /// Whether its limits are of several accounts as one, and so an average, or one account's own.
+    pub fn averaged(&self) -> bool {
+        self.read > 1
+    }
+
     /// How many accounts its limits cover, as "3 accounts", or "2 of 3 accounts" where one could not be read.
     pub fn covers(&self) -> String {
         let all = self.accounts.len();
