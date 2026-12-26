@@ -109,7 +109,7 @@ fn windows(
     overall.chain(scoped).collect()
 }
 
-fn family(name: &str) -> Option<Models> {
+pub(crate) fn family(name: &str) -> Option<Models> {
     let name = name.trim();
     let named = |family: &str| name.eq_ignore_ascii_case(family);
     if named("Fable") {

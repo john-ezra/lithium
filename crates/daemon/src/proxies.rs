@@ -19,8 +19,9 @@
 //! typed for.
 //!
 //! A proxy is read on the rhythm the accounts' limits are asked for, only while a client follows the daemon's list,
-//! and at once when its connection is added or changed or the providers are refreshed. Each reading runs apart from
-//! every other and from the accounts' own, so a proxy that is slow or gone holds nothing up. The limits read go to
+//! and at once when its connection is added or changed, the providers are refreshed or a turn stops on a limit
+//! without a reset time. Each reading runs apart from every other and from the accounts' own, so a proxy that is
+//! slow or gone holds nothing up. The limits read go to
 //! [`Subscriptions`], which holds them with those of the machine's own accounts, since one of those can be a
 //! subscription the proxy pools too. What is read is held in memory alone. The list is told each pooled account's
 //! provider, a number, and its limits, under an id that is never another account's; what the proxy calls the account
@@ -36,7 +37,7 @@ use crate::daemon::Daemon;
 use crate::limits::LimitsPoller;
 use crate::secrets::Secrets;
 use crate::store::replace;
-use crate::thread::{ListChange, ListSender};
+use crate::thread::{LimitStop, ListChange, ListSender};
 use api::{Listed, Provider, Proxy};
 use lithium_protocol::{
     Limit, Limits, PooledAccount, PooledFailure, PooledName, ProxyAddress, ProxyChange, ProxyConnection, ProxyFailure,
@@ -163,6 +164,10 @@ struct Held {
     /// Whether the proxy has answered, since its accounts were last read, that it lacks the call that says which of
     /// them a conversation is on. Only since then, as the proxy can be upgraded.
     lacks_affinity: bool,
+    /// Failures waiting for or still showing a recovery time.
+    limited: Vec<(Provider, LimitStop)>,
+    /// A stopped turn needs one fresh reading even if no client follows the list.
+    pending: bool,
 }
 
 struct Seen {
@@ -193,7 +198,15 @@ type Answered = Vec<(Listed, Result<(Vec<Limit>, u64), PooledFailure>)>;
 
 impl Held {
     fn new(stored: Stored) -> Self {
-        Self { stored, read: Read::NotYet, seen: Vec::new(), pooled: None, lacks_affinity: false }
+        Self {
+            stored,
+            read: Read::NotYet,
+            seen: Vec::new(),
+            pooled: None,
+            lacks_affinity: false,
+            limited: Vec::new(),
+            pending: false,
+        }
     }
 
     /// The account's id and number, which it is given as it is first seen.
@@ -225,9 +238,19 @@ impl Held {
         self.stored.enabled && matches!(self.read, Read::Accounts(_)) && !self.lacks_affinity
     }
 
+    /// Only this answer counts. The subscription meters can keep an old reading when a request fails.
+    fn recoveries(&mut self, accounts: Option<&Answered>) {
+        self.pending = false;
+        self.limited.retain(|(provider, stop)| {
+            let at = accounts.and_then(|accounts| recovery(accounts, *provider, stop.model.as_deref()));
+            stop.show(&self.stored.id, at)
+        });
+    }
+
     /// The accounts the proxy now lists, with what was read of each. A failed proxy leaves only its failure.
     fn hear(&mut self, said: Result<Answered, ProxyFailure>) -> Vec<Relayed> {
         self.lacks_affinity = false;
+        self.recoveries(said.as_ref().ok());
         let said = match said {
             Ok(said) => said,
             Err(why) => {
@@ -457,6 +480,7 @@ impl Proxies {
             self.asking.afresh(&id, || {
                 if let Some(held) = self.lock().iter_mut().find(|held| held.stored.id == id) {
                     held.read = Read::NotYet;
+                    held.recoveries(None);
                 }
                 self.subscriptions.pool(&id, Vec::new());
             });
@@ -615,6 +639,9 @@ impl Proxies {
                 None => Held::new(stored),
             })
             .collect();
+        for mut removed in before {
+            removed.recoveries(None);
+        }
         // Another address is another proxy, whose accounts are other accounts, numbered from the first.
         if new_address && let Some(held) = held.iter_mut().find(|held| held.stored.id == id) {
             held.seen.clear();
@@ -638,11 +665,13 @@ impl Proxies {
         self.secrets.keep(key).map_err(|error| format!("the daemon cannot keep the key: {error}"))
     }
 
-    /// Starts a reading of each proxy whose connection is on and due. When to look again.
-    fn read_due(&self, daemon: &Arc<Daemon>, reading: &mut JoinSet<()>) -> Instant {
+    /// Starts the readings due now. Only a client following the list needs a timer for the next ones.
+    fn read_due(&self, daemon: &Arc<Daemon>, reading: &mut JoinSet<()>) -> Option<Instant> {
+        let followed = daemon.followed();
         let on: Vec<String> = {
             let held = self.lock();
-            held.iter().filter(|held| held.stored.enabled).map(|held| held.stored.id.clone()).collect()
+            let due = |held: &&Held| held.stored.enabled && (followed || held.pending);
+            held.iter().filter(due).map(|held| held.stored.id.clone()).collect()
         };
         let (at, due) = self.asking.due(on.iter().cloned(), false);
         for id in due {
@@ -663,7 +692,7 @@ impl Proxies {
                 daemon.read_pooled_accounts();
             });
         }
-        self.asking.next(on)
+        followed.then(|| self.asking.next(on))
     }
 
     /// The connection's name and its proxy, for a program about to start through it. The error says, for the user,
@@ -733,6 +762,16 @@ struct Entry {
 impl Through for Entry {
     fn connection(&self) -> &str {
         &self.connection
+    }
+
+    fn limited(&self, stop: LimitStop) {
+        self.proxies.asking.afresh(&self.connection, || {
+            let mut held = self.proxies.lock();
+            if let Some(held) = held.iter_mut().find(|held| held.stored.id == self.connection && held.stored.enabled) {
+                held.pending = true;
+                held.limited.push((self.provider, stop));
+            }
+        });
     }
 
     fn offered(&self) -> Result<(), String> {
@@ -836,18 +875,44 @@ async fn read(proxy: Arc<Proxy>, daemon: &Daemon) -> Result<Answered, ProxyFailu
     Ok(said.into_iter().map(|(_, listed, said)| (listed, said)).collect())
 }
 
-/// Reads the proxies while a client follows the daemon's list, each on its own, so that none waits on another.
+/// An account waits for its last blocking window. The pool waits for the first such account. A single account with
+/// room, an unread account or an unknown reset makes the pool's recovery uncertain.
+fn recovery(accounts: &Answered, provider: Provider, model: Option<&str>) -> Option<u64> {
+    let now = crate::account::now();
+    let family = model
+        .map(crate::claude::requested_model)
+        .and_then(|name| name.split('-').find_map(crate::claude::usage::family));
+    let mut first = None;
+    for (_, answer) in accounts.iter().filter(|(listed, _)| listed.provider == provider) {
+        let (windows, _) = answer.as_ref().ok()?;
+        let mut last = None;
+        for limit in windows {
+            if limit.window().models.is_some_and(|models| Some(models) != family)
+                || limit.resets().is_some_and(|at| at <= now)
+            {
+                continue;
+            }
+            if limit.used()?.percent() == 100 {
+                last = last.max(Some(limit.resets()?));
+            }
+        }
+        let at = last?;
+        first = Some(first.map_or(at, |before: u64| before.min(at)));
+    }
+    first
+}
+
+/// Reads each proxy on its own, so that none waits on another. Even without a client, a stopped turn needs a reading.
 pub(crate) async fn run(daemon: Arc<Daemon>) {
     // Dropped with the future, which stops what is being read.
     let mut reading = JoinSet::new();
     loop {
         let looking = daemon.proxies().asking.looked();
-        if !daemon.followed() {
+        while reading.try_join_next().is_some() {}
+        let Some(next) = daemon.proxies().read_due(&daemon, &mut reading) else {
             looking.await;
             continue;
-        }
-        let next = daemon.proxies().read_due(&daemon, &mut reading);
-        while reading.try_join_next().is_some() {}
+        };
         tokio::select! {
             () = tokio::time::sleep_until(next) => {}
             () = looking => {}

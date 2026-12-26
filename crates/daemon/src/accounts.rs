@@ -7,7 +7,7 @@ use crate::agents::Agents;
 use crate::proxies::Proxies;
 use crate::remembered::Remembered;
 use crate::store::replace;
-use crate::thread::{ListChange, ListSender};
+use crate::thread::{LimitStop, ListChange, ListSender};
 use crate::writer::WriteFn;
 use lithium_protocol::{AccountChange, Limits, OptionValue, Pool, SendId, home, private_folder};
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,9 @@ pub(crate) trait Through: Send + Sync {
 
     /// What a program starts by. The error says, for the user, why none may start.
     fn setup(&self) -> SetupFuture;
+
+    /// A turn stopped on a limit without a reset time.
+    fn limited(&self, stop: LimitStop);
 }
 
 pub(crate) type SetupFuture = Pin<Box<dyn Future<Output = Result<Setup, String>> + Send>>;
@@ -214,7 +217,7 @@ impl LaunchSetup {
 
     /// The connection its programs start through, which the machine's requirement settles before the entry's own
     /// choice does.
-    fn route(&self) -> Option<Arc<dyn Through>> {
+    pub(crate) fn route(&self) -> Option<Arc<dyn Through>> {
         self.required.borrow().clone().or_else(|| self.through.clone())
     }
 

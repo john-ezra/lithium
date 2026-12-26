@@ -619,6 +619,9 @@ pub struct Translator {
     leaves_results_unnamed: bool,
     /// Whether Claude's last message is its own account of having no sign-in it can use.
     signed_out: bool,
+    pub(super) limited: bool,
+    /// A rejected request can have a reset even without the utilization a meter needs.
+    pub(super) reset: bool,
     /// Why Claude Code would say so of a turn that runs through a proxy connection, where the provider's own
     /// sign-in is not what it lacks.
     refused: Option<String>,
@@ -921,7 +924,10 @@ impl Translator {
                 self.signed_out = error.as_deref() == Some("authentication_failed");
                 if message.model.as_deref() != Some(SYNTHETIC) {
                     self.stop = Some(Stop::Replied);
+                    self.limited = false;
+                    self.reset = false;
                 }
+                self.limited |= error.as_deref() == Some("rate_limit");
                 self.whole(message, &mut steps);
                 steps.extend(uuid.map(Step::Cursor));
             }
@@ -954,6 +960,9 @@ impl Translator {
             }
             Message::Result { subtype, is_error, result, errors, api_error_status, .. } => {
                 self.steered = false;
+                if let Some(status) = api_error_status {
+                    self.limited = status == 429;
+                }
                 // Claude Code accounts for a 403 in the same way, and signing in cannot grant the access it lacks.
                 let signed_out = self.signed_out && api_error_status != Some(403);
                 let outcome = outcome(&subtype, is_error, result, errors).map_err(|why| match &self.refused {
@@ -1020,6 +1029,10 @@ impl Translator {
                 steps.push(Step::Unsupported(request_id))
             }
             Message::RateLimitEvent { rate_limit_info: Some(info) } => {
+                if info.status.as_deref() == Some("rejected") {
+                    self.limited = true;
+                    self.reset = info.resets_at.is_some_and(|at| at > crate::account::now());
+                }
                 if let Some(limit) = info.limit() {
                     steps.push(Step::Limits(vec![limit]));
                 }
@@ -1593,6 +1606,8 @@ fn strip_controls(text: &str) -> String {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RateLimitInfo {
+    #[serde(default, deserialize_with = "lenient")]
+    status: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     rate_limit_type: Option<String>,
     /// A fraction of the window: the SDK's types do not say, and Claude Code 2.1.332 was seen to send 0.77 of a window

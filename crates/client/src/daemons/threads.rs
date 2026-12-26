@@ -5,7 +5,6 @@
 use super::streams::{Reading, reader};
 use super::{Daemons, Followed, NotReopened, NotSent, Notice, SubmittedMessage, ThreadCopy, ThreadStream, Ticket};
 use crate::catch_up::same;
-use crate::change::ThreadChange;
 use crate::link::Opened;
 use crate::machine::{Machine, ThreadAt};
 use crate::response::{self, Response};
@@ -316,7 +315,7 @@ impl Daemons {
             return;
         }
         if let Some(held) = daemon.copy(thread) {
-            held.change(ThreadChange::of(event), |held| held.apply(event));
+            held.apply(event);
             self.drafts_take(ThreadAt::new(machine, thread));
         }
     }

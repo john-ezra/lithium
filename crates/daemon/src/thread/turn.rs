@@ -9,12 +9,12 @@ use crate::subagents::Natives;
 use crate::usage::Count;
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Goal, Item, ItemId, ItemKind,
-    ItemState, Limits, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
+    ItemState, Limits, PoolRecovery, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
     since_cleared,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use tokio::sync::{mpsc, oneshot};
 
 /// What the daemon knows of the agent's turns: the one it runs, the message handed to the agent, those withdrawn, and
@@ -114,6 +114,7 @@ impl TurnState {
                 (item, None, None)
             }
         };
+        log.show_recovery(None);
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
         let (private, lapsed) = (Default::default(), Vec::new());
         self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, private, lapsed });
@@ -489,6 +490,29 @@ pub(super) fn unsettle(log: &mut Log) {
 #[derive(Clone)]
 pub(crate) struct TurnRecord(pub(super) Arc<Record>);
 
+/// A proxy can answer after the next turn starts, or even after the thread is deleted.
+pub(crate) struct LimitStop {
+    record: Weak<Record>,
+    failure: ItemId,
+    pub(crate) model: Option<String>,
+}
+
+impl LimitStop {
+    /// Keep updating an estimate only while it still belongs to this failure and the pool is still exhausted.
+    pub(crate) fn show(&self, connection: &str, at: Option<u64>) -> bool {
+        let Some(record) = self.record.upgrade() else { return false };
+        let mut state = record.peek();
+        let thread = state.log.thread();
+        if thread.limits.pool().is_none_or(|pool| pool.connection != connection)
+            || thread.items.last().map(|item| item.id) != Some(self.failure)
+        {
+            return false;
+        }
+        state.log.show_recovery(at.map(|at| PoolRecovery { failure: self.failure, at }));
+        at.is_some()
+    }
+}
+
 impl TurnRecord {
     pub(crate) fn id(&self) -> ThreadId {
         self.0.peek().log.thread().id
@@ -593,6 +617,14 @@ impl TurnRecord {
     pub(crate) fn end_turn(&self) {
         let state = &mut *self.0.lock();
         state.turn.end(&mut state.log);
+    }
+
+    pub(crate) fn limit_stop(&self, failure: ItemId) -> LimitStop {
+        let state = self.0.peek();
+        let thread = state.log.thread();
+        let model = thread.settings.model.as_deref().or_else(|| thread.selection.as_ref()?.model.as_deref());
+        let model = model.map(str::to_owned);
+        LimitStop { record: Arc::downgrade(&self.0), failure, model }
     }
 
     pub(crate) fn ask(

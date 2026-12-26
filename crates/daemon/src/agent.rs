@@ -363,6 +363,8 @@ pub struct Turn {
     handoff: Option<String>,
     attached: Vec<Attached>,
     set_aside: bool,
+    /// The route that ran out of usage, if the provider gave no reset time.
+    limited: Option<Arc<dyn crate::accounts::Through>>,
     /// The turn's [`ItemKind::Todos`] item, once the agent has said its list, with the list as it last said it.
     todos: Option<(ItemId, Vec<Todo>)>,
 }
@@ -477,17 +479,40 @@ impl Turn {
             TurnOpener::Woke(_) => Vec::new(),
         };
         let (opening, from_user, interrupted, chose) = record.begin(opening)?;
-        let (handed, set_aside, todos) = (false, false, None);
-        let turn =
-            Self { record, store, account, from_user, opening, chose, handed, handoff, attached, set_aside, todos };
+        let turn = Self {
+            record,
+            store,
+            account,
+            from_user,
+            opening,
+            chose,
+            handed: false,
+            handoff,
+            attached,
+            set_aside: false,
+            limited: None,
+            todos: None,
+        };
         Some((turn, interrupted))
     }
 
     pub(crate) fn left_running(record: TurnRecord, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
-        let (chose, handed, handoff, attached, set_aside, todos) = (None, false, None, Vec::new(), false, None);
-        Some(Self { record, store, account, from_user, opening, chose, handed, handoff, attached, set_aside, todos })
+        Some(Self {
+            record,
+            store,
+            account,
+            from_user,
+            opening,
+            chose: None,
+            handed: false,
+            handoff: None,
+            attached: Vec::new(),
+            set_aside: false,
+            limited: None,
+            todos: None,
+        })
     }
 
     /// The agent may give the message to its program only once this returns: a daemon that stops before the message is
@@ -744,6 +769,33 @@ impl Turn {
         self.account.hear(limits);
     }
 
+    /// Only the provider's terminal error, never streamed text or a request it will retry. Either program can
+    /// put the limit or its reset in the error's words alone.
+    pub(crate) fn provider_failure(&mut self, reason: &str, limited: bool) {
+        let Some(route) = self.account.route() else { return };
+        let reason = reason.to_ascii_lowercase().replace(['_', '-'], " ");
+        let says_limit = [
+            "usage limit",
+            "hit your limit",
+            "rate limit exceeded",
+            "rate limit reached",
+            "rate limit error",
+            "429 too many requests",
+            "api error: 429",
+        ];
+        if !limited && !says_limit.iter().any(|word| reason.contains(word)) {
+            return;
+        }
+        let timed = ["reset", "try again", "retry after", "retry at", "retry in"].iter().any(|word| {
+            reason.split_once(word).is_some_and(|(_, after)| {
+                after.split(['.', '\n']).next().is_some_and(|time| time.contains(|c: char| c.is_ascii_digit()))
+            })
+        });
+        if !timed {
+            self.limited = Some(route);
+        }
+    }
+
     /// For an agent that asks its program for the limits after the turn, whose answer may come once the turn has ended.
     pub(crate) fn account(&self) -> &Account {
         &self.account
@@ -797,6 +849,11 @@ impl Turn {
         if let Some((kind, why)) = why {
             let item = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text: why, at: None });
             self.record.publish(ThreadEvent::ItemCompleted { item, at: None });
+            if kind == ItemKind::Failure
+                && let Some(route) = self.limited
+            {
+                route.limited(self.record.limit_stop(item));
+            }
         }
         self.record.end_turn();
     }
