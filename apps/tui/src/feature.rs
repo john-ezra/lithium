@@ -12,7 +12,7 @@
 use crate::confirm::Confirm;
 use crate::dialogs::DialogOpen;
 use crate::links::Target;
-use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, Ticket};
+use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, NextMessage, Ticket};
 use lithium_client::data::{
     BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId, Thread,
     ThreadId,
@@ -349,6 +349,13 @@ impl<'a> Model<'a> {
     /// The branch the new thread's worktree would start from.
     pub fn new_base(&self) -> Option<String> {
         self.daemons.new_base(self.on)
+    }
+
+    pub fn runs_next(&self) -> NextMessage {
+        match self.shown {
+            Some(id) => self.daemons.runs_next(id),
+            None => NextMessage { agent: self.agent(), selection: self.selection(), changes_settings: false },
+        }
     }
 
     /// What the next message of the thread shown would run on, or what the new thread would.

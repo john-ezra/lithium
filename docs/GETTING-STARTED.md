@@ -61,7 +61,9 @@ Add a project with `Leader p n`, switch with `Leader p p`, and start a thread wi
 
 Press `Leader a m` to pick any model across enabled providers, and press `f` to star favorites across your machines. Switch providers mid-thread and Lithium passes the new agent your recorded conversation history while keeping each provider's session if you switch back. Reasoning effort and permissions also live under `Leader a`, including **Plan** mode to review a plan before edits.
 
-Press `Enter` to send, and `Shift+Enter` for a newline, or `Ctrl+J` in the terminal. While an agent runs, `Enter` steers the current turn, `Leader m q` queues a message for the next turn, and `Leader t x` stops the turn. When an agent pauses for approval or asks a question, your draft stays put. Press `Tab` to review and answer, or `Esc` from the review to return to your draft.
+Press `Enter` to send, and `Shift+Enter` for a newline, or `Ctrl+J` in the terminal. While an agent runs, `Enter` steers the current turn. If you change the agent, permissions, Plan, model or model options, the button says **Queue** and `Enter` saves the message for a turn with those settings. The current turn keeps its permissions. Use `Leader t x` to stop it or `Leader m q` to queue a message even when the settings match.
+
+When an agent pauses for approval or asks a question, your draft stays put. Press `Tab` to review and answer, or `Esc` from the review to return to your draft.
 
 In the message box, `/` opens commands such as `/model`, `/compact`, `/handoff`, `/side`, and `/usage`, `$` inserts a skill, and `@` attaches a file. Start a side chat with `Leader c n` or `/side` beside a running thread, then press `Leader c a` from it to attach that side chat to the main thread. Under `Leader t`, `Leader m`, and `Leader a`, you can fork from a reply, rewind and edit an earlier message, compact an idle thread, or request a handoff briefing for a fresh thread. Use `Leader t` to pin threads, settle finished ones into the **Settled** shelf, or archive them.
 
