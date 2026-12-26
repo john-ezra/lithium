@@ -12,6 +12,7 @@ use gpui::{
 };
 use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
+use lithium_client::models::provider_name;
 use lithium_client::standing::{SPIN_EVERY, ThreadStanding, pull_requests_word, running_badge};
 use lithium_client::thread_list::branch_named;
 use lithium_client::unsent::DraftOf;
@@ -227,7 +228,7 @@ impl Threads {
                     .when(!kept.is_empty(), |line| line.child(muted(kept)))
                     .when_some(pulls, |line, (word, tone)| line.child(muted(word).text_color(look::tone(tone, cx))))
                     .when(!narrow && !branch.is_empty(), |line| line.child(muted(branch)))
-                    .when(!narrow, |line| line.child(muted(one_line(&thread.agent))));
+                    .when(!narrow, |line| line.child(muted(one_line(provider_name(&thread.agent)))));
                 (line.into_any_element(), narrow && stands.turns())
             }
         }

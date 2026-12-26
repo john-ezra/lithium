@@ -3,7 +3,7 @@
 use crate::daemons::{DaemonOffer, Offers};
 use crate::machine::Machine;
 use crate::revision::Revision;
-use lithium_protocol::{Favorites, ModelList};
+use lithium_protocol::{Account, Favorites, ModelList};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -137,13 +137,13 @@ fn entry(offered: Option<&DaemonOffer>, agent: &str) -> String {
     offered.map_or_else(|| agent.to_owned(), |offered| offered.starred_under(agent))
 }
 
-/// `kind` is the id of the provider's first account.
+/// A provider or account in a view without the machine's list of account names.
 pub fn provider_name(kind: &str) -> &str {
     match kind {
         "claude" => "Claude",
         "codex" => "Codex",
         "antigravity" => "Antigravity",
-        other => other,
+        other => Account::label_from_id(other).unwrap_or(other),
     }
 }
 

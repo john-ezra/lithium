@@ -533,7 +533,13 @@ impl DaemonOffer {
 
     pub fn name_of(&self, agent: &str) -> String {
         let account = self.accounts.iter().find(|account| account.id == agent);
-        account.map_or(agent, |account| account.name.as_str()).to_owned()
+        account.map_or_else(|| Account::label_from_id(agent).unwrap_or(agent).to_owned(), |a| a.name.clone())
+    }
+
+    /// Disabled accounts and switched-off connections still have an entry on their machine.
+    pub(crate) fn removed(&self, agent: &str) -> Option<&'static str> {
+        let name = Account::label_from_id(agent)?;
+        (!self.accounts.is_empty() && !self.accounts.iter().any(|account| account.id == agent)).then_some(name)
     }
 
     /// The entry the agent's models are starred under, as [`Favorites`] tells entries: the provider for its first

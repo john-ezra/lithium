@@ -43,7 +43,7 @@ fn to(agent: &str, thread: ThreadId, text: &str, steer: Option<ItemId>) -> reque
     request::Send { thread, text, send_id, agent, selection: None, steer, attachments: Vec::new() }
 }
 
-async fn exchange(client: &mut Client, thread: &mut Thread, agent: &str, text: &str) {
+pub(super) async fn exchange(client: &mut Client, thread: &mut Thread, agent: &str, text: &str) {
     client.send(to(agent, thread.id, text, None)).await;
     for event in client.events_until_turn_completes(thread.id).await {
         thread.apply(&event);
