@@ -2716,6 +2716,7 @@ pub(crate) fn stand_in_inheriting(
 }
 
 /// Who a stand-in for Claude Code says is signed in to it as it starts, and how much of the week it says they have used.
+#[derive(Clone, Copy)]
 pub(crate) struct SignedIn {
     pub(crate) address: &'static str,
     pub(crate) when_asked: u32,
@@ -2724,27 +2725,25 @@ pub(crate) struct SignedIn {
     pub(crate) asked: usize,
 }
 
-/// Claude as the daemon provides it, whose every program is signed in as `who` says when it starts.
+/// Claude as the daemon provides it, whose every program is signed in as `who` says when it starts, and goes on
+/// telling of that sign-in's use whoever signs in after.
 pub(crate) fn signed_in(who: Arc<Mutex<SignedIn>>) -> Provider {
     let claude = Claude::new(move |_: &Command| {
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
-        let who = who.clone();
+        let (who, mine) = (who.clone(), *who.lock().unwrap());
         tokio::spawn(async move {
             let mut lines = BufReader::new(input).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let sent: Value = serde_json::from_str(&line).unwrap();
-                let answer = {
-                    let mut who = who.lock().unwrap();
-                    match sent["request"]["subtype"].as_str() {
-                        Some("initialize") => json!({"account": {"email": who.address, "subscriptionType": "max"}}),
-                        Some("get_usage") => {
-                            who.asked += 1;
-                            json!({"rate_limits": {"seven_day": {"utilization": who.when_asked}}})
-                        }
-                        Some(_) => json!({}),
-                        None => json!({"rateLimitType": "seven_day", "utilization": f64::from(who.in_a_turn) / 100.0}),
+                let answer = match sent["request"]["subtype"].as_str() {
+                    Some("initialize") => json!({"account": {"email": mine.address, "subscriptionType": "max"}}),
+                    Some("get_usage") => {
+                        who.lock().unwrap().asked += 1;
+                        json!({"rate_limits": {"seven_day": {"utilization": mine.when_asked}}})
                     }
+                    Some(_) => json!({}),
+                    None => json!({"rateLimitType": "seven_day", "utilization": f64::from(mine.in_a_turn) / 100.0}),
                 };
                 let said = match sent["request_id"].as_str() {
                     Some(id) => vec![success(id, answer).to_string()],

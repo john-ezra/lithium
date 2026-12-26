@@ -559,8 +559,7 @@ async fn an_account_signed_in_as_another_outside_lithium_never_shows_or_feeds_th
     let mut after = other.start("claude", &temp_folder()).await;
     other.exchange(&mut after, "Hello").await;
     assert_eq!(watching.until_used(9).await, None, "still one with a subscription it is not signed in to");
-    // Its program was opened while the first was signed in, and still answers.
-    who.lock().unwrap().in_a_turn = 60;
+    // Its program was opened while the first was signed in, and still tells of the first's use.
     client.exchange(&mut before, "Again").await;
 
     let now = Client::join(&path.0).await.workspace().await;
