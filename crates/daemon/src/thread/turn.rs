@@ -94,11 +94,20 @@ impl TurnState {
     }
 
     /// A turn the agent started opens in the conversation at once; a message's, once the agent takes the message up.
+    /// The thread runs on what the message was sent to run on from here, not from when the agent's program is given
+    /// it: the message leaves the queue however its turn ends, and the client that sent it holds its choice no longer.
     fn begin(&mut self, log: &mut Log, opening: &TurnOpener) -> Option<Begun> {
         let (item, pending, chosen) = match opening {
             TurnOpener::Message(_) if log.closed() => return None,
             TurnOpener::Message(message) => {
-                let chosen = message.selection.clone().filter(|_| chooses(log, message));
+                // A choice made for an agent the daemon no longer has is not one for the agent the thread stays on.
+                let here = message.agent.as_ref().is_none_or(|agent| *agent == log.thread().agent);
+                let chosen = message.selection.clone().filter(|_| here && chooses(log, message));
+                if let Some(selection) = &chosen
+                    && log.thread().selection.as_ref().is_some_and(|held| held != selection)
+                {
+                    log.publish(ThreadEvent::Selected { selection: selection.clone() });
+                }
                 (message.id, Some(message.id), chosen)
             }
             TurnOpener::Woke(text) => {
@@ -123,7 +132,7 @@ impl TurnState {
         true
     }
 
-    fn hand_over(&mut self, log: &mut Log, selection: Option<&Selection>) -> Result<(), TurnFailed> {
+    fn hand_over(&mut self, log: &mut Log) -> Result<(), TurnFailed> {
         let Some(message) = self.pending() else { return Ok(()) };
         if !self.handed() {
             if self.interrupted() {
@@ -131,11 +140,6 @@ impl TurnState {
             }
             log.hand_over(message).map_err(|reason| agent::unsaved(&reason))?;
             self.handed = Some(message);
-        }
-        if let Some(selection) = selection
-            && log.thread().selection.as_ref().is_some_and(|held| held != selection)
-        {
-            log.publish(ThreadEvent::Selected { selection: selection.clone() });
         }
         Ok(())
     }
@@ -551,9 +555,9 @@ impl TurnRecord {
         }
     }
 
-    pub(crate) fn hand_over(&self, selection: Option<&Selection>) -> Result<(), TurnFailed> {
+    pub(crate) fn hand_over(&self) -> Result<(), TurnFailed> {
         let state = &mut *self.0.peek();
-        state.turn.hand_over(&mut state.log, selection)
+        state.turn.hand_over(&mut state.log)
     }
 
     pub(crate) fn set_aside(&self) -> bool {

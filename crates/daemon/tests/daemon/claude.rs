@@ -364,12 +364,16 @@ impl Recording {
     }
 }
 
+/// A process of no turns is one that cannot be started.
 fn scripted(processes: Vec<Vec<Vec<String>>>, given: Arc<Mutex<Vec<Vec<Value>>>>) -> Claude {
     let processes = Mutex::new(VecDeque::from(processes));
     let launch = move |command: &Command| {
         let Some(turns) = processes.lock().unwrap().pop_front() else {
             return Err(io::Error::other("the script has no more Claude processes"));
         };
+        if turns.is_empty() {
+            return Err(io::Error::other("the script has this Claude process fail to start"));
+        }
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (output, daemon_output) = tokio::io::duplex(1 << 16);
         tokio::spawn(play(launch_flags(command), turns, input, output, given.clone()));
@@ -603,6 +607,32 @@ async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers()
 
 fn user(text: &str) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null})
+}
+
+/// The interface holds a choice only until the daemon takes the message that carries it, and sends the next message
+/// with none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_whose_first_message_claude_never_started_for_runs_the_next_on_what_the_first_chose() {
+    let path = SocketPath::new();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    start_daemon(&path, scripted(vec![Vec::new(), vec![reply("Two")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let model = Some("sample".to_owned());
+    let chosen = Selection { model, mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
+
+    // As the interface sends a new thread's first message, naming the agent the choice is of.
+    let (agent, send_id) = (Some("claude".to_owned()), SendId::new().unwrap());
+    let (text, selection, attachments) = ("First".to_owned(), Some(chosen), Vec::new());
+    client.send(request::Send { thread: thread.id, text, send_id, agent, selection, steer: None, attachments }).await;
+    for event in client.events_until_turn_completes(thread.id).await {
+        thread.apply(&event);
+    }
+    client.exchange(&mut thread, "Second").await;
+
+    let given = given.lock().unwrap().clone();
+    let [launch] = &given[..] else { panic!("Claude Code was started {} times", given.len()) };
+    assert_eq!(without_ids(&launch[1..]), [user("Second")], "the first message reached Claude Code");
+    assert_eq!((&launch[0]["permission-mode"], &launch[0]["model"]), (&json!("default"), &json!("sample")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3095,7 +3125,7 @@ async fn a_model_claude_code_refuses_fails_the_turn_before_its_message_and_the_n
 
     let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
     assert_eq!(kinds, [UserMessage, AssistantText, UserMessage, Failure, UserMessage, AssistantText]);
-    assert_eq!((refused_on, thread.selection), (Some(chosen(None, RuntimeMode::FullAccess, false)), Some(sonnet)));
+    assert_eq!((refused_on, thread.selection), (Some(sonnet.clone()), Some(sonnet)));
     let launches = given.lock().unwrap().clone();
     let sent: Vec<_> = launches.iter().flatten().filter_map(|line| line["message"]["content"].as_str()).collect();
     assert_eq!((launches.len(), sent), (1, vec!["First", "Third"]));

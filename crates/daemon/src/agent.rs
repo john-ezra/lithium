@@ -463,10 +463,9 @@ impl Turn {
     }
 
     /// The agent may give the message to its program only once this returns: a daemon that stops before the message is
-    /// taken up then never gives it again. The error says why the message must not be given. From then on the thread
-    /// runs on what the message was sent to run on.
+    /// taken up then never gives it again. The error says why the message must not be given.
     pub fn handing_over(&mut self) -> Result<(), TurnFailed> {
-        self.record.hand_over(self.chose.as_ref())
+        self.record.hand_over()
     }
 
     /// Does nothing for a turn already open.
