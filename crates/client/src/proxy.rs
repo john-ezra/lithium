@@ -1,4 +1,4 @@
-//! What an interface says of a CLIProxyAPI connection: what the machine found at its proxy, what its pooled accounts
+//! What an interface says of a proxy connection: what the machine found at its proxy, what its pooled accounts
 //! are called, and why a reading failed. The machine tells a failure as what failed, never as what the proxy or a
 //! provider answered, and these are the words for each.
 

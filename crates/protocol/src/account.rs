@@ -37,7 +37,7 @@ pub struct Account {
     /// Words split as a shell splits them; `None` for a provider whose program takes none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
-    /// The id of the CLIProxyAPI connection it runs through, on its machine. Such an entry is the connection's own:
+    /// The id of the proxy connection it runs through, on its machine. Such an entry is the connection's own:
     /// it has no sign-in, folder or launch options of its own, and is named, switched and removed with the connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<String>,

@@ -380,10 +380,9 @@ impl TurnState {
             return false;
         }
         let Some(waiting) = self.users_waiting(log, message) else { return false };
-        // One for another agent needs a turn of its own.
-        let here = waiting.agent.as_ref().is_none_or(|agent| *agent == log.thread().agent);
-        let steers = here && !super::is_command(&waiting.text);
-        steers && running.to_agent.send(FromUser::Steer(message)).is_ok()
+        log.thread().can_steer(waiting)
+            && !super::is_command(&waiting.text)
+            && running.to_agent.send(FromUser::Steer(message)).is_ok()
     }
 
     /// As [`super::Thread::restart_with`] says.
@@ -406,11 +405,11 @@ impl TurnState {
         true
     }
 
-    /// Once the file has the change whole, the message is the agent's until the turn ends. The thread offers the
-    /// agent only what may be sent into a turn, so any message that still waits is given.
+    /// The program may have reported a change of mode since the offer. Once the file has the change whole, the
+    /// message is the agent's until the turn ends.
     fn steer(&self, log: &mut Log, message: ItemId) -> Option<WaitingMessage> {
         self.taking()?;
-        let waiting = self.waits(log, message)?.clone();
+        let waiting = self.waits(log, message).filter(|waiting| log.thread().can_steer(waiting))?.clone();
         log.publish_whole(ThreadEvent::Steering { message }).ok()?;
         Some(waiting)
     }

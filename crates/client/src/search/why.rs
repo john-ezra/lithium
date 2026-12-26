@@ -63,7 +63,7 @@ pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str
         Command::UndoArrangement => "No arrangement to undo",
         Command::ChoosePane if standing.thread => "Focus a pane beside the conversation",
         Command::Jump(_) => "No thread in this position",
-        Command::SendNow => "Needs a waiting message and a running turn",
+        Command::SendNow => "Needs a waiting message that matches the running turn’s settings",
         Command::EditQueued => "No waiting message",
         Command::Queue | Command::SendAndNew | Command::SendInBackground => "Write a message first",
         Command::OpenImage => "Attach an image first",

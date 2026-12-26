@@ -835,6 +835,41 @@ async fn choosing_approval_again_after_a_session_mode_change_restores_it() {
     assert_eq!(last[0]["permission-mode"], "default");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supervised_message_sent_during_full_access_reaches_claude_only_under_supervision() {
+    let path = SocketPath::new();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let first = vec![vec![begins().to_string(), asks_for_ls(1)], reply("One").split_off(1)];
+    start_daemon(&path, scripted(vec![first, vec![reply("Two")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.say_on(thread.id, "First", Some(chosen(None, RuntimeMode::FullAccess, false))).await;
+    client.follow_until(&mut thread, |t| t.items.iter().any(|item| item.kind == PermissionRequest)).await;
+    let steer = request::Send {
+        thread: thread.id,
+        text: "Second".to_owned(),
+        send_id: SendId::new().unwrap(),
+        agent: Some("claude".to_owned()),
+        selection: crate::client::supervised(),
+        attachments: Vec::new(),
+        steer: thread.running_turn,
+    };
+    client.call(steer).await.unwrap();
+    allow_every_request(&mut client, &mut thread, 1).await;
+    client.settle(&mut thread).await;
+
+    let given = given.lock().unwrap();
+    let mut delivered = Vec::new();
+    for launch in given.iter() {
+        for line in launch {
+            if let Some(text) = line["message"]["content"].as_str() {
+                delivered.push((text, &launch[0]["permission-mode"]));
+            }
+        }
+    }
+    assert_eq!(delivered, [("First", &json!("bypassPermissions")), ("Second", &json!("default"))]);
+}
+
 fn partial() -> Vec<String> {
     let event = |event: Value| json!({"type": "stream_event", "parent_tool_use_id": null, "event": event});
     [

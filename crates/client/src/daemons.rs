@@ -26,8 +26,9 @@ use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, S
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
-    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, RememberedChoice, Replied,
-    RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
+    Favorites, GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection,
+    RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload,
+    Writer, request,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -121,6 +122,26 @@ struct Daemon {
     not_kept: HashMap<(ThreadId, SendId), String>,
     /// Why the daemon last did not edit or remove each message waiting.
     not_changed: HashMap<(ThreadId, ItemId), NotChanged>,
+}
+
+/// The settings the message box shows, including whether the next message needs a new turn to use them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NextMessage {
+    pub agent: Option<String>,
+    pub selection: Option<Selection>,
+    pub changes_settings: bool,
+}
+
+/// Send now acts on the edited message or the oldest one the agent has yet to read. Never skip ahead to a message with
+/// matching settings.
+pub(crate) fn send_now_request(thread: &Thread, edited: Option<ItemId>) -> Option<request::SendNow> {
+    let turn = thread.running_turn?;
+    let unread = |id| thread.users_waiting(id) || thread.waits_to_be_read(id);
+    let waiting =
+        thread.waiting.iter().find(|waiting| edited.is_none_or(|id| waiting.id == id) && unread(waiting.id))?;
+    // One the turn's agent holds already fitted the turn when it was given, and is only read sooner.
+    let takes = thread.waits_to_be_read(waiting.id) || thread.can_steer(waiting);
+    takes.then_some(request::SendNow { thread: thread.id, item: waiting.id, turn })
 }
 
 /// What a thread's next message is to run on.
@@ -482,7 +503,7 @@ pub struct DaemonOffer {
     /// As [`Workspace::agents_start_fast`](lithium_protocol::Workspace::agents_start_fast).
     pub agents_start_fast: bool,
     pub accounts: Vec<Account>,
-    /// The CLIProxyAPI connections the machine keeps, each with what it last read of the accounts its proxy pools.
+    /// The proxy connections the machine keeps, each with what it last read of the accounts its proxy pools.
     pub proxies: Vec<ProxyConnection>,
     pub writer: Option<WriterOffer>,
     /// Threads without a project are known by starting in it.
@@ -517,10 +538,18 @@ impl DaemonOffer {
         account.map_or(agent, |account| account.name.as_str()).to_owned()
     }
 
-    /// The provider of the agent's account, or the agent itself where it has none listed.
-    pub fn provider_of(&self, agent: &str) -> String {
-        let account = self.accounts.iter().find(|account| account.id == agent);
-        account.map_or(agent, |account| account.provider.as_str()).to_owned()
+    /// The entry the agent's models are starred under, as [`Favorites`] tells entries: the provider for its first
+    /// account, and otherwise the provider with the user's name for the entry, which for one that runs through a
+    /// connection is the connection's. The agent itself where it has no account listed.
+    pub fn starred_under(&self, agent: &str) -> String {
+        let Some(account) = self.accounts.iter().find(|account| account.id == agent) else {
+            return agent.to_owned();
+        };
+        if account.is_first() {
+            return account.provider.clone();
+        }
+        let connection = account.through.as_ref().and_then(|id| self.proxies.iter().find(|proxy| proxy.id == *id));
+        Favorites::named(&account.provider, connection.map_or(&account.name, |connection| &connection.name))
     }
 
     /// The accounts of the agent's provider, the agent's own among them.
@@ -566,7 +595,7 @@ impl Offers {
         self.0.borrow().of.get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
     }
 
-    /// The CLIProxyAPI connections the machine's daemon keeps, as it last listed them.
+    /// The proxy connections the machine's daemon keeps, as it last listed them.
     pub fn proxies(&self, machine: Machine) -> Vec<ProxyConnection> {
         self.0.borrow().of.get(&machine).map(|offer| offer.proxies.clone()).unwrap_or_default()
     }
@@ -1261,8 +1290,8 @@ impl Daemons {
         self.call_quietly(id.machine, message, kept).is_ok()
     }
 
-    /// What the thread's box holds, sent as a message that joins `steer` while that turn runs, and otherwise waits
-    /// for its own. The box keeps an edit of a waiting message under way.
+    /// What the thread's box holds, offered to `steer` if its settings fit that turn, and otherwise queued.
+    /// The box keeps an edit of a waiting message under way.
     pub fn send_draft(&mut self, id: ThreadAt, steer: Option<ItemId>) -> Result<(), NotSent> {
         self.submit(id, None, steer).map(|_| ())
     }
@@ -1277,6 +1306,10 @@ impl Daemons {
         let command = action.is_some();
         let Draft { text, files, contexts, .. } = self.outgoing(DraftOf::Thread(id), action);
         let (agent, selection) = self.next_choice(id);
+        // An older daemon can accept steering without checking the settings the message carries.
+        let steer = steer.filter(|_| {
+            self.thread(id).is_some_and(|thread| thread.can_steer_with(agent.as_deref(), selection.as_ref()))
+        });
         self.hand(
             id,
             SubmittedMessage { send_id, text, files, contexts, agent, selection, steer, command, handed: false },
@@ -1407,12 +1440,12 @@ impl Daemons {
 
     /// What the thread's next message would run on, as [`Self::runs_next`] says; `None` where its agent takes no choice.
     pub fn selection(&self, id: ThreadAt) -> Option<Selection> {
-        self.runs_next(id)?.1
+        self.runs_next(id).selection
     }
 
     /// The agent the thread's next message would run on, as [`Self::runs_next`] says.
     pub fn agent(&self, id: ThreadAt) -> Option<String> {
-        Some(self.runs_next(id)?.0)
+        self.runs_next(id).agent
     }
 
     /// What was chosen for the thread's next message here, or else what the last message waiting was sent to run on. The
@@ -1429,15 +1462,17 @@ impl Daemons {
     }
 
     /// As [`Self::next_choice`] says, or else what the thread is on.
-    fn runs_next(&self, id: ThreadAt) -> Option<(String, Option<Selection>)> {
-        let thread = self.thread(id)?;
+    pub fn runs_next(&self, id: ThreadAt) -> NextMessage {
+        let Some(thread) = self.thread(id) else { return NextMessage::default() };
         let (agent, selection) = self.next_choice(id);
-        let another = agent.filter(|agent| *agent != thread.agent);
-        let held = thread.selection.clone();
-        Some(match another {
-            Some(agent) => (agent, selection.or(held)),
-            None => (thread.agent.clone(), held.map(|held| selection.unwrap_or(held))),
-        })
+        let changes_settings = !thread.can_steer_with(agent.as_deref(), selection.as_ref());
+        let agent = agent.unwrap_or_else(|| thread.agent.clone());
+        let selection = if agent == thread.agent && thread.selection.is_none() {
+            None
+        } else {
+            selection.or_else(|| thread.selection.clone())
+        };
+        NextMessage { agent: Some(agent), selection, changes_settings }
     }
 
     /// Whether the new thread on `machine` can start in a new worktree: it has a folder, in a project, which the daemon
@@ -1665,8 +1700,7 @@ impl Daemons {
         self.unsent.type_in(of, &text);
     }
 
-    /// `text` goes to the thread as the user's message, joining the turn `steer` while it runs, with what the thread's
-    /// box carries; the box empties.
+    /// Send `text` with what the box carries, as [`Self::send_draft`] does. The box empties.
     pub fn send_typed(&mut self, id: ThreadAt, text: String, steer: Option<ItemId>) -> Result<(), NotSent> {
         self.unsent.type_in(DraftOf::Thread(id), &text);
         self.send_draft(id, steer)
@@ -1797,7 +1831,6 @@ impl Daemons {
     /// message where it changed; the box then holds again the text returned, which it held before the edit. `None`
     /// where no edit was under way.
     pub fn end_edit(&mut self, id: ThreadAt, how: EditEnd) -> Option<String> {
-        let running = self.thread(id).and_then(|thread| thread.running_turn);
         let Edit { message: item, original, typed } = self.unsent.set_edit(id, None)?;
         let thread = id.id;
         // The contexts it was sent with stay with it.
@@ -1818,11 +1851,7 @@ impl Daemons {
                 };
                 let _ = self.call_quietly(id.machine, request::RemoveWaiting { thread, item }, removed);
             }
-            EditEnd::SentNow => {
-                if let Some(turn) = running {
-                    self.send(id.machine, request::SendNow { thread, item, turn });
-                }
-            }
+            EditEnd::SentNow => self.send_waiting_now(id, Some(item)),
             EditEnd::Saved | EditEnd::Cancelled => {}
         }
         Some(self.unsent.draft(DraftOf::Thread(id)).text.clone())
@@ -1864,20 +1893,21 @@ impl Daemons {
         Some(EditTakenUp::InBox)
     }
 
-    /// The user's oldest message the agent has yet to read is sent on, as [`request::SendNow`] says: one that waits
-    /// joins the running turn, and one the turn's agent holds already is to be read now. With an edit of a waiting
-    /// message under way, that message joins the turn, as the edit is saved, and the box holds again the text returned.
+    /// Send on the user's oldest message the agent has yet to read, as [`request::SendNow`] says: offer one that waits
+    /// to the running turn, and have one the turn's agent holds already read now. With an edit under way, save and
+    /// offer that message instead and return the draft to the box.
     pub fn send_now(&mut self, id: ThreadAt) -> Option<String> {
         if self.unsent.edit(id).is_some() {
             return self.end_edit(id, EditEnd::SentNow);
         }
-        let thread = self.thread(id)?;
-        let users = |message: &ItemId| thread.users_waiting(*message) || thread.waits_to_be_read(*message);
-        let first = thread.waiting.iter().map(|waiting| waiting.id).find(users);
-        if let (Some(item), Some(turn)) = (first, thread.running_turn) {
-            self.send(id.machine, request::SendNow { thread: id.id, item, turn });
-        }
+        self.send_waiting_now(id, None);
         None
+    }
+
+    fn send_waiting_now(&self, id: ThreadAt, edited: Option<ItemId>) {
+        if let Some(request) = self.thread(id).and_then(|thread| send_now_request(&thread, edited)) {
+            self.send(id.machine, request);
+        }
     }
 
     /// The agent and what it is to run on, as chosen here and not yet taken.

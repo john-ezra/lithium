@@ -79,7 +79,7 @@ pub struct SideChat {
 /// Opens the workspace's stream: what the daemon lists and offers, whole, then each change to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
-    /// Whether the CLIProxyAPI connections come with their addresses. Only an interface asks, to show the machine's
+    /// Whether the proxy connections come with their addresses. Only an interface asks, to show the machine's
     /// connections: a daemon or an agent that reads the workspace is told none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub proxy_addresses: bool,
@@ -114,7 +114,8 @@ pub struct Send {
 
 /// Takes effect only if the turn `turn` opened runs and its agent has taken up what opened it; the message is then given
 /// to the agent as [`ThreadEvent::Steering`], and joins the turn as [`ThreadEvent::Steered`] once the agent takes it in.
-/// An agent that cannot steer, a turn that ends first, and a command such as `/compact` leave the message waiting.
+/// A message that changes the agent or its settings waits for a turn of its own. An agent that cannot steer,
+/// a turn that ends first, and a command such as `/compact` also leave the message waiting.
 ///
 /// Of a message the agent was given so and has yet to take in, it asks that the agent read it now, whatever the turn is
 /// doing: the agent breaks off what it runs to take the message in, or else the turn ends, as interrupted, and the
@@ -652,8 +653,8 @@ pub struct ChangeAccount {
     pub change: AccountChange,
 }
 
-/// Answered once the daemon's file of CLIProxyAPI connections holds the change, which [`WorkspaceUpdate::Accounts`]
-/// tells; refused when nothing changes. Only of a daemon that offers [`crate::CLIPROXYAPI`].
+/// Answered once the daemon's file of proxy connections holds the change, which [`WorkspaceUpdate::Accounts`]
+/// tells; refused when nothing changes. Only of a daemon that offers [`crate::PROXIES`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeProxy {
     pub change: crate::ProxyChange,
@@ -661,7 +662,7 @@ pub struct ChangeProxy {
 
 /// What the connection's proxy calls each account it pools, as it last listed them. Asked only when the user asks to
 /// see the accounts, and answered only to the interface that asked. Only of a daemon that offers
-/// [`crate::CLIPROXYAPI`].
+/// [`crate::PROXIES`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PooledAccounts {
     pub connection: String,

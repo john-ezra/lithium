@@ -57,7 +57,7 @@ impl Source<TerminalEvent, ()> for Option<Feed> {
 /// count. A connection that falls behind is sent it whole again.
 pub(super) struct WorkspaceFeed {
     linked: bool,
-    /// Whether the client asked for the CLIProxyAPI connections' addresses, as
+    /// Whether the client asked for the proxy connections' addresses, as
     /// [`lithium_protocol::request::Workspace`] says.
     addresses: bool,
     daemon: Arc<Daemon>,
