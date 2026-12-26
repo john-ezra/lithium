@@ -371,9 +371,14 @@ impl TurnState {
         self.waits(log, message).filter(|_| !log.thread().is_wake(message))
     }
 
-    /// Whether the agent was handed the message.
+    /// Whether the agent was handed the message. One its program holds unread already it is asked to read now, as
+    /// [`FromUser::ReadNow`] says.
     pub(super) fn send_now(&self, log: &Log, message: ItemId, turn: ItemId) -> bool {
         let Some(running) = self.taking().filter(|_| log.thread().running_turn == Some(turn)) else { return false };
+        if log.thread().waits_to_be_read(message) {
+            let _ = running.to_agent.send(FromUser::ReadNow(message));
+            return false;
+        }
         let Some(waiting) = self.users_waiting(log, message) else { return false };
         // One for another agent needs a turn of its own.
         let here = waiting.agent.as_ref().is_none_or(|agent| *agent == log.thread().agent);
@@ -383,8 +388,8 @@ impl TurnState {
 
     /// As [`super::Thread::restart_with`] says.
     pub(super) fn restart_with(&mut self, log: &mut Log, message: ItemId) -> bool {
-        let held = self.users_waiting(log, message).map(|waiting| waiting.held);
-        if held != Some(false) || !self.running() || self.interrupted() {
+        let waits = self.users_waiting(log, message).is_some_and(|waiting| !waiting.held);
+        if !(waits || log.thread().waits_to_be_read(message)) || !self.running() || self.interrupted() {
             return false;
         }
         // One the agent's program holds unread is left to a turn of its own as this turn ends, so it is passed too.
@@ -392,8 +397,8 @@ impl TurnState {
         let stays = |id: &ItemId| thread.is_wake(*id) || self.pending() == Some(*id) || self.handed == Some(*id);
         let mut ahead = thread.waiting.iter().map(|waiting| waiting.id).take_while(|id| *id != message);
         if let Some(before) = ahead.find(|id| !stays(id)) {
-            let moved = ThreadEvent::WaitingMoved { item: message, before: Some(before) };
-            if self.change_waiting(log, message, moved).is_err() {
+            // Only once the file has the move whole, as any change to what waits.
+            if log.publish_whole(ThreadEvent::WaitingMoved { item: message, before: Some(before) }).is_err() {
                 return false;
             }
         }
@@ -603,6 +608,12 @@ impl TurnRecord {
 
     pub(crate) fn steered(&self, message: ItemId) {
         TurnState::steered(&mut self.0.lock().log, message);
+    }
+
+    /// As [`super::Thread::restart_with`] says.
+    pub(crate) fn restart_with(&self, message: ItemId) -> bool {
+        let state = &mut *self.0.lock();
+        state.turn.restart_with(&mut state.log, message)
     }
 
     pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {

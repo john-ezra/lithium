@@ -654,9 +654,9 @@ impl Thread {
         state.turn.send_now(&state.log, message, turn)
     }
 
-    /// Ends the running turn so that `message`, which waits, is answered next: ahead of every other message but a wake
-    /// and one the agent was handed to open a turn. False, with nothing changed, where the message is held or no turn
-    /// runs to be ended.
+    /// Ends the running turn so that `message`, which waits or which the agent's program holds unread, is answered
+    /// next: ahead of every other message but a wake and one the agent was handed to open a turn. False, with nothing
+    /// changed, where the message is held or no turn runs to be ended.
     pub(crate) fn restart_with(&self, message: ItemId) -> bool {
         let state = &mut *self.record.lock();
         state.turn.restart_with(&mut state.log, message)
@@ -1786,6 +1786,7 @@ mod tests {
                                 }
                             }
                         }
+                        FromUser::ReadNow(message) => turn.restart_with(message),
                         _ => {}
                     }
                 }
@@ -1902,6 +1903,34 @@ mod tests {
         );
         assert!(thread.subscribe().unwrap().0.waiting.is_empty());
         assert!(ended && closed && thread.stop().await);
+    }
+
+    #[tokio::test]
+    async fn a_message_the_agent_holds_unread_is_answered_next_once_sent_now_and_no_other_is_held() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, given, mut events, turn) = steering(&store).await;
+        thread.send(SentMessage::typed("Queued".to_owned())).unwrap();
+        thread.send(SentMessage { steer: Some(turn), ..SentMessage::typed(UNREAD.to_owned()) }).unwrap();
+        let unread = loop {
+            if let ThreadEvent::Steering { message } = events.recv().await.unwrap() {
+                break message;
+            }
+        };
+
+        thread.send_now(unread, turn);
+        turn_ends(&mut events).await;
+        let answered = loop {
+            if let ThreadEvent::TurnStarted { message, .. } = events.recv().await.unwrap() {
+                break message;
+            }
+        };
+        let waiting = thread.subscribe().unwrap().0.waiting;
+        assert!(thread.stop().await);
+
+        assert_eq!(answered, unread, "the message sent now was not the next answered");
+        assert_eq!(*given.lock().unwrap(), ["First", "steered Unread", UNREAD]);
+        assert!(matches!(&waiting[..], [queued] if queued.text == "Queued" && !queued.held), "{waiting:?}");
     }
 
     #[tokio::test]

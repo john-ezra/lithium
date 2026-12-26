@@ -1469,6 +1469,8 @@ impl Following<'_> {
                     self.server.adapter.send(&protocol::answer(&id, &result));
                 }
             }
+            // Codex cannot be asked to break off for what it holds, so the turn ends for the message.
+            FromUser::ReadNow(message) => self.turn.restart_with(message),
             // Codex takes either in without ending what the turn runs, so a notice goes as a steer.
             FromUser::Steer(message) | FromUser::Notice(message) => {
                 let turn = self.translator.as_ref()?.turn().to_owned();

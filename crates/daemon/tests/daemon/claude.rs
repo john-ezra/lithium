@@ -647,7 +647,7 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
     client.say(thread.id, &prompt).await;
-    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
     client.exchange(&mut thread, "Next").await;
@@ -981,6 +981,61 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_waiting_for_no_subagen
     let background =
         json!({"type": "control_request", "request": {"subtype": "background_tasks", "tool_use_id": "toolu_a"}});
     assert_eq!(launches, [vec![options(None), user("First"), background, steer]]);
+}
+
+/// As Claude Code 2.1.358 answered the request: it ends what the turn runs, says so in a result that names the turn's
+/// first message, and goes on to the message it held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_claude_holds_unread_is_read_now_in_the_same_turn_once_sent_now() {
+    let working = reply("Working")[..2].to_vec();
+    let broke_off = json!({
+        "type": "result", "subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_tools",
+        "user_message_uuids": [EARLIER_UUID], "session_id": "s"
+    });
+    let read = [vec![broke_off.to_string()], reply("Read")].concat();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![working, Vec::new(), read]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    let id = thread.id;
+    let conversing = async {
+        client.say(id, "First").await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Working")).await;
+        let steer = request::Send {
+            agent: None,
+            thread: id,
+            text: "Second".to_owned(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+            attachments: Vec::new(),
+            steer: thread.running_turn,
+        };
+        client.send(steer).await;
+        client.follow_until(&mut thread, |thread| thread.waiting.iter().any(|message| message.steering)).await;
+        let (item, turn) = (thread.waiting[0].id, thread.running_turn.unwrap());
+        client.send(request::SendNow { thread: id, item, turn }).await;
+        client.settle(&mut thread).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("the message was never read");
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Working", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Read", false),
+        ]
+    );
+    let launches = given.lock().unwrap().clone();
+    let [launch] = &launches[..] else { panic!("Claude Code was let go: {launches:?}") };
+    let mut steer = user("Second");
+    steer["priority"] = json!("next");
+    let read_now = json!({"type": "control_request", "request": {
+        "subtype": "interrupt", "send_now": true, "message_uuid": launch[2]["uuid"]
+    }});
+    assert_eq!(without_ids(launch), [options(None), user("First"), steer, read_now]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

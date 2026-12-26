@@ -58,6 +58,28 @@ fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_remov
 }
 
 #[test]
+fn sending_now_names_the_users_oldest_unread_message_though_the_agent_already_holds_it() {
+    let (app, sent) = showing(100, 24, earlier());
+    for message in [
+        waiting(2, "Ping"),
+        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+        started(3, ItemKind::AssistantText, "Pong"),
+        waiting(4, "Read this"),
+        event(ThreadEvent::Steering { message: ItemId(4) }),
+        waiting(5, "Queued after it"),
+    ] {
+        app.proxy().send(message).unwrap();
+    }
+    settled(&app);
+    crate::testing::shortcut(&app, "m s");
+
+    assert_eq!(
+        unnamed(&sent.borrow()),
+        [ClientMessage::SendNow(request::SendNow { thread: THREAD, item: ItemId(4), turn: ItemId(2) })]
+    );
+}
+
+#[test]
 fn a_waiting_message_says_below_the_running_turn_what_it_waits_for_and_joins_the_conversation_as_its_turn_starts() {
     let (app, _) = screen_of_height(30);
     for message in [

@@ -1864,14 +1864,17 @@ impl Daemons {
         Some(EditTakenUp::InBox)
     }
 
-    /// The user's oldest waiting message joins the running turn; with an edit of a waiting message under way, that
-    /// message does, as the edit is saved, and the box holds again the text returned.
+    /// The user's oldest message the agent has yet to read is sent on, as [`request::SendNow`] says: one that waits
+    /// joins the running turn, and one the turn's agent holds already is to be read now. With an edit of a waiting
+    /// message under way, that message joins the turn, as the edit is saved, and the box holds again the text returned.
     pub fn send_now(&mut self, id: ThreadAt) -> Option<String> {
         if self.unsent.edit(id).is_some() {
             return self.end_edit(id, EditEnd::SentNow);
         }
-        let first = self.users_waiting(id).first().map(|(message, _)| *message);
-        if let (Some(item), Some(turn)) = (first, self.thread(id).and_then(|thread| thread.running_turn)) {
+        let thread = self.thread(id)?;
+        let users = |message: &ItemId| thread.users_waiting(*message) || thread.waits_to_be_read(*message);
+        let first = thread.waiting.iter().map(|waiting| waiting.id).find(users);
+        if let (Some(item), Some(turn)) = (first, thread.running_turn) {
             self.send(id.machine, request::SendNow { thread: id.id, item, turn });
         }
         None

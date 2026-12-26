@@ -51,6 +51,8 @@ pub struct Stands {
     pub holds_queue: bool,
     /// Whether a message of the user's waits.
     pub users_waiting: bool,
+    /// Whether the running turn's agent holds a message of the user's it has yet to read.
+    pub unread: bool,
     /// Whether the box holds words, not only space.
     pub typed: bool,
     /// Whether files or contexts go with the next message.
@@ -116,12 +118,14 @@ impl Stands {
     /// `new_thread`. The rest is unset.
     pub fn of(new_thread: bool, thread: Option<&Thread>, draft: &Draft, text: &str) -> Self {
         let users_waiting = |thread: &Thread| thread.waiting.iter().any(|waiting| thread.users_waiting(waiting.id));
+        let unread = |thread: &Thread| thread.waiting.iter().any(|waiting| thread.waits_to_be_read(waiting.id));
         Self {
             new_thread,
             takes: new_thread || thread.is_some_and(|thread| thread.allows(Action::Send)),
             running: thread.and_then(|thread| thread.running_turn),
             holds_queue: thread.is_some_and(Thread::holds_queue),
             users_waiting: thread.is_some_and(users_waiting),
+            unread: thread.is_some_and(unread),
             typed: !text.trim().is_empty(),
             carries: draft.carries(),
             editing: draft.edit.is_some(),
@@ -199,7 +203,7 @@ impl Stands {
         match command {
             Command::Queue => thread_takes && !self.editing && (self.sendable() || self.holds_queue),
             Command::EditQueued => thread_takes && self.users_waiting,
-            Command::SendNow => thread_takes && self.running.is_some() && self.users_waiting,
+            Command::SendNow => thread_takes && self.running.is_some() && (self.users_waiting || self.unread),
             Command::SendInBackground => {
                 self.reachable && self.new_thread && !self.starting && !self.unplaced && self.sendable()
             }
