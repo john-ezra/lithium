@@ -453,7 +453,6 @@ fn reconnect_uses_the_focused_side_chats_own_login() {
         missing_programs: vec![],
         name: id.into(),
         arguments: Some(String::new()),
-        variables: Vec::new(),
         through: None,
         limits: Limits::NoSource,
     };

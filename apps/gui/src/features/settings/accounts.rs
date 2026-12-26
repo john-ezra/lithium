@@ -1,6 +1,4 @@
 //! Launch options stay on the selected machine as conversations and connections change.
-//!
-//! A variable's sensitive value is the secret this page asks for, typed as [`Typing`] takes one.
 
 use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED, titled};
 use super::{Act, Line, Mark, Settings};
@@ -176,8 +174,7 @@ impl MachinePage for Accounts {
         }
     }
 
-    /// A letter on the row marked: `a` adds a preset of its provider, `r` renames it, `d` removes it or the variable,
-    /// as confirmed. While a variable's value is asked, Tab turns it sensitive or plain.
+    /// A letter on the row marked: `a` adds a preset of its provider, `r` renames it, `d` removes it, as confirmed.
     fn key(
         &mut self,
         keystroke: &Keystroke,
@@ -185,22 +182,15 @@ impl MachinePage for Accounts {
         window: &mut Window,
         cx: &mut App,
     ) -> (bool, Option<Confirmation>) {
-        if let Some((mut asking, of)) = self.asking.take() {
-            if keystroke.key == "tab" && !keystroke.modifiers.modified() && asking.turns().is_some() {
-                self.typing.turn(asking.turn() == Some(true), window, cx);
-                self.asking = Some((asking, of));
-                return (true, None);
-            }
-            match self.typing.key(keystroke, asking.masked(), cx) {
+        if let Some((asking, of)) = self.asking.take() {
+            // Nothing this page asks is a secret.
+            match self.typing.key(keystroke, false, cx) {
                 Keyed::LetGo => {}
-                Keyed::Given(typed) => match asking.answer(of.clone(), typed) {
-                    Ok(Some(Action::Change(change))) => self.change(change, cx),
-                    Ok(Some(Action::Ask(next, of, typed))) => self.ask(next, of, typed, window, cx),
-                    Ok(None) => {}
+                Keyed::Given(typed) => match asking.change(of.clone(), typed) {
+                    Ok(change) => self.change(change, cx),
                     Err(why) => (self.said, self.asking) = (Some(why), Some((asking, of))),
                 },
-                Keyed::Masked(issue) => (self.said, self.asking) = (issue.map(str::to_owned), Some((asking, of))),
-                Keyed::Field => {
+                Keyed::Masked(_) | Keyed::Field => {
                     self.asking = Some((asking, of));
                     return (false, None);
                 }
@@ -236,10 +226,8 @@ impl MachinePage for Accounts {
 
     fn hints(&self, marked: Option<Act>, cx: &App) -> Vec<Hint> {
         if let Some((ask, _)) = &self.asking {
-            let blank = self.typing.is_blank(ask.masked(), cx);
-            let mut hints = vec![Hint::own("enter", ask.submit(blank)), Hint::own("esc", "cancel")];
-            hints.extend(ask.turns().map(|turn| Hint::own("tab", turn)));
-            return hints;
+            let blank = self.typing.is_blank(false, cx);
+            return vec![Hint::own("enter", ask.submit(blank)), Hint::own("esc", "cancel")];
         }
         let Some(row) = row_of(marked) else { return Vec::new() };
         accounts(self.machine, cx).get(*row.account()).map(|account| row.hints(account)).unwrap_or_default()
@@ -259,12 +247,11 @@ impl MachinePage for Accounts {
             }
             _ => account.map_or_else(String::new, |account| account.name.clone()),
         };
-        Some(Prompt { question: asking.question(&of), typed: self.typing.shown(asking.masked()), about: None })
+        Some(Prompt { question: asking.question(&of), typed: self.typing.shown(false), about: None })
     }
 
     fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
-        let (asking, _) = self.asking.as_ref()?;
-        (!asking.masked()).then(|| self.typing.focus(cx))
+        self.asking.as_ref().map(|_| self.typing.focus(cx))
     }
 
     fn has_input(&self, cx: &App) -> bool {

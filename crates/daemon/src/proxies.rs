@@ -278,7 +278,6 @@ impl Proxies {
                     preferences: Vec::new(),
                     missing_programs: Vec::new(),
                     arguments: None,
-                    variables: Vec::new(),
                     through: Some(connection.clone()),
                     // The proxy chooses the account each request is served by, so no account's limits are the
                     // thread's. Each pooled account's are told with the connection.

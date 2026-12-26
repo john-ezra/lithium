@@ -38,8 +38,6 @@ enum AccountPrompt {
     Remove { change: AccountChange, question: String, choice: Confirm },
 }
 
-use crate::keys::press;
-use crate::private_prompt::SecretInput;
 use lithium_client::settings::launch::{self, Action, LaunchAsk};
 
 pub struct Accounts {
@@ -59,9 +57,6 @@ pub struct Accounts {
     options: launch::Options,
     /// What is asked, and what has been typed.
     asking: Option<(AccountPrompt, String)>,
-    /// What is typed of a variable's sensitive value, in place of the text beside what is asked. Only its mask reaches
-    /// a widget.
-    secret: SecretInput,
     /// Seconds since the Unix epoch.
     now: Box<dyn Fn() -> u64>,
     room: Room,
@@ -85,7 +80,7 @@ impl Accounts {
     ) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::Word).visible(false);
+        let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let prompt = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().child(&rows).child(&notice).child(&prompt);
@@ -107,7 +102,6 @@ impl Accounts {
             window,
             options: launch::Options::default(),
             asking,
-            secret: SecretInput::default(),
             now,
             room: room.clone(),
             on: Machine::HERE,
@@ -136,8 +130,7 @@ impl Accounts {
     }
 
     pub fn show(&mut self, app: &App, machine: Option<String>) {
-        self.machine = machine;
-        self.stop_asking();
+        (self.machine, self.asking) = (machine, None);
         self.options = launch::Options::default();
         self.cursor = self.first();
         self.notice.visible(false);
@@ -218,53 +211,30 @@ impl Accounts {
             AccountPrompt::Remove { change, choice, .. } => {
                 let answer = choice.key(key)?;
                 let change = change.clone();
-                self.stop_asking();
+                self.asking = None;
                 return (answer == 1).then_some(AccountsChoice::Change(change));
             }
             AccountPrompt::Edit(ask, target) => (ask, target),
         };
         match key.code {
-            KeyCode::Escape => self.stop_asking(),
-            KeyCode::Enter => {
-                let answer = if ask.masked() { self.secret.take().0 } else { typed.clone() };
-                match ask.answer(target.clone(), answer) {
-                    Ok(Some(Action::Change(change))) => {
-                        self.stop_asking();
-                        return Some(AccountsChoice::Change(change));
-                    }
-                    Ok(Some(Action::Ask(next, target, text))) => self.ask(AccountPrompt::Edit(next, target), &text),
-                    Ok(None) => self.stop_asking(),
-                    Err(why) => self.tell(app, &why),
-                }
-            }
-            KeyCode::Tab => match ask.turn() {
-                // What stands typed turns sensitive with it. Nothing typed masked ever turns plain.
-                Some(true) => self.secret.paste(&std::mem::take(typed)),
-                Some(false) => self.secret.clear(),
-                None => {}
-            },
-            _ if ask.masked() => self.secret.key(&press(key)),
+            KeyCode::Escape => self.asking = None,
             KeyCode::Backspace => drop(typed.pop()),
             _ if key.matches("ctrl+u") => typed.clear(),
             KeyCode::Char(char) if (key.modifiers.without_locks() & !Modifiers::SHIFT).is_empty() => typed.push(char),
+            KeyCode::Enter => match ask.change(target.clone(), typed.clone()) {
+                Ok(change) => {
+                    self.asking = None;
+                    return Some(AccountsChoice::Change(change));
+                }
+                Err(why) => self.tell(app, &why),
+            },
             _ => {}
         }
         None
     }
 
     fn ask(&mut self, asking: AccountPrompt, value: &str) {
-        self.secret.clear();
         self.asking = Some((asking, value.to_owned()));
-    }
-
-    fn stop_asking(&mut self) {
-        self.secret.clear();
-        self.asking = None;
-    }
-
-    /// Whether nothing but spaces is typed in answer to `ask`.
-    fn blank(&self, ask: &LaunchAsk, typed: &str) -> bool {
-        if ask.masked() { self.secret.is_blank() } else { typed.trim().is_empty() }
     }
 
     fn cursor_rows(&self) -> Vec<Row> {
@@ -277,10 +247,11 @@ impl Accounts {
 
     fn keys_now(&self) -> Vec<Hint> {
         if let Some((AccountPrompt::Edit(ask, _), typed)) = &self.asking {
-            let mut keys = vec![Hint::own("enter", ask.submit(self.blank(ask, typed))), Hint::own("esc", "cancel")];
-            keys.extend(ask.turns().map(|turn| Hint::own("tab", turn)));
-            keys.push(Hint::own("ctrl+u", "clear"));
-            return keys;
+            return vec![
+                Hint::own("enter", ask.submit(typed.trim().is_empty())),
+                Hint::own("esc", "cancel"),
+                Hint::own("ctrl+u", "clear"),
+            ];
         }
         let mut keys = self
             .cursor
@@ -299,11 +270,6 @@ impl Accounts {
         let question = match asking {
             AccountPrompt::Edit(ask @ (LaunchAsk::NewName | LaunchAsk::NewAccount), provider) => {
                 ask.question(provider_name(provider))
-            }
-            AccountPrompt::Edit(ask, id) if ask.masked() => {
-                let question = ask.question(name(id));
-                let room = usize::from(self.room.width()).saturating_sub(3 + columns(app, &question));
-                return Some(format!("{question}{}▏", self.secret.masked(room)));
             }
             AccountPrompt::Edit(ask, id) => ask.question(name(id)),
             AccountPrompt::Remove { question, .. } => return Some(question.clone()),
@@ -423,12 +389,7 @@ impl Dialog for Accounts {
     }
 
     fn has_input(&self) -> bool {
-        self.asking.as_ref().is_some_and(|(_, text)| !text.is_empty()) || !self.secret.is_empty()
-    }
-
-    fn hide(&mut self) {
-        self.view.visible(false);
-        self.stop_asking();
+        self.asking.as_ref().is_some_and(|(_, text)| !text.is_empty())
     }
 
     fn view(&self) -> &View {
@@ -473,15 +434,8 @@ impl Dialog for Accounts {
     }
 
     fn paste(&mut self, app: &App, text: &str, _: &mut dyn DialogSurroundings) -> DialogOutcome {
-        if let Some((AccountPrompt::Edit(ask, _), typed)) = &mut self.asking {
-            if ask.masked() {
-                self.secret.paste(text);
-                if let Some(issue) = self.secret.issue() {
-                    self.tell(app, issue);
-                }
-            } else {
-                typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
-            }
+        if let Some((AccountPrompt::Edit(..), typed)) = &mut self.asking {
+            typed.extend(text.chars().filter(|char| !matches!(char, '\n' | '\r')));
             Accounts::draw(self, app);
         }
         DialogOutcome::Took

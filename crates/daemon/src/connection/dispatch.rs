@@ -128,7 +128,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
             }
             ClientMessage::Workspace(asked) => {
-                let source = Ok(WorkspaceFeed::of(daemon.clone(), self.linked, asked.variables));
+                let source = Ok(WorkspaceFeed::of(daemon.clone(), self.linked, asked.proxy_addresses));
                 Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
             }
             // Another machine's client has no say in this machine's group.

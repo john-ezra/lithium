@@ -372,7 +372,6 @@ fn a_new_installation_keeps_the_first_draft_unsent_until_permissions_are_confirm
                 missing_programs: Vec::new(),
                 name: "Codex".into(),
                 arguments: None,
-                variables: Vec::new(),
                 through: None,
                 limits: Limits::NoSource,
             };

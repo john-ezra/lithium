@@ -24,7 +24,7 @@ impl<W> Connection<'_, W> {
     }
 
     fn open_login(&mut self, request: RequestId, agent: &str) -> Result<Login, Failure> {
-        let (provider, launching, _) = target(self.daemon, agent)?;
+        let (provider, launching) = target(self.daemon, agent)?;
         let claim =
             launching.claim_sign_in().ok_or_else(|| Failure::refused("A sign-in is already open for this account."))?;
         let enabled = launching.follow();
@@ -97,13 +97,12 @@ impl Source<LoginScreen, LoginStatus> for Login {
     }
 }
 
-/// The provider, the account that signs in, and the account itself.
-fn target(daemon: &Daemon, agent: &str) -> Result<(String, LaunchSetup, LaunchSetup), Failure> {
+fn target(daemon: &Daemon, agent: &str) -> Result<(String, LaunchSetup), Failure> {
     daemon.machines.standing().require_work().map_err(Failure::refused)?;
     daemon
         .accounts()
         .login(agent)
-        .filter(|(provider, ..)| matches!(provider.as_str(), "claude" | "codex"))
+        .filter(|(provider, _)| matches!(provider.as_str(), "claude" | "codex"))
         .ok_or_else(|| Failure::refused("Choose an enabled, installed provider account."))
 }
 
@@ -120,17 +119,16 @@ fn cli(provider: &str, launching: &LaunchSetup) -> Result<Command, Failure> {
     Ok(command)
 }
 
-/// Checked as the account itself starts its programs, so that it says what the account's threads will use: a preset
-/// shares the first account's folder, and has variables of its own.
 pub(super) async fn status(daemon: &Daemon, agent: &str) -> Result<LoginStatus, Failure> {
-    let (provider, _, launching) = target(daemon, agent)?;
+    let (provider, launching) = target(daemon, agent)?;
     let since = launching.generation();
     let result = if provider == "claude" {
         claude_status(cli(&provider, &launching)?)
             .await
             .unwrap_or(LoginStatus { sign_in: SignIn::Unavailable, expires_at: None })
     } else {
-        let sign_in = match daemon.agents().sign_in(agent).await {
+        let owner = if launching.home().is_some() { agent } else { &provider };
+        let sign_in = match daemon.agents().sign_in(owner).await {
             SignIn::Email(_) => SignIn::SignedIn,
             other => other,
         };

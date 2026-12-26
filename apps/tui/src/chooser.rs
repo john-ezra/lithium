@@ -586,7 +586,6 @@ mod tests {
             missing_programs: Vec::new(),
             name: agent.clone(),
             arguments: None,
-            variables: Vec::new(),
             through: None,
             limits: Limits::NoSource,
         };
