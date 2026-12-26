@@ -549,6 +549,7 @@ mod tests {
             arguments: None,
             through: None,
             limits: Limits::NoSource { pool: None },
+            pooled: None,
         };
         let offer = WholeList { accounts: vec![account], ..Default::default() };
         app.proxy().send(offer.clone()).unwrap();

@@ -8,11 +8,12 @@
 //! off the runtime's threads. A failure says what failed and nothing more, since a reply's body or headers can hold
 //! credentials: none of either, and nothing of the key, reaches an error, a log or an interface.
 
+use crate::account::{Subscription, now};
 use crate::agent::reading::lenient;
 use lithium_protocol::{Limit, PooledFailure, ProxyAddress, ProxyFailure};
 use serde::Deserialize;
 use serde_json::json;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 pub(super) const ANSWERED_WITHIN: Duration = Duration::from_secs(15);
 
@@ -75,6 +76,13 @@ pub(super) struct Proxy {
     pub key: String,
 }
 
+impl Listed {
+    /// Only an account signed in to a subscription has an address.
+    pub(super) fn subscription(&self) -> Option<Subscription> {
+        Some(Subscription::new(self.provider.name(), self.email.as_deref()?, self.workspace.clone()))
+    }
+}
+
 impl Proxy {
     /// An account of a provider Lithium does not read, or one the proxy has disabled, is left out.
     pub(super) fn accounts(&self) -> Result<Vec<Listed>, ProxyFailure> {
@@ -96,8 +104,8 @@ impl Proxy {
         Ok(listed.collect())
     }
 
-    /// The account's limits as its provider says them now.
-    pub(super) fn limits(&self, account: &Listed) -> Result<Vec<Limit>, PooledFailure> {
+    /// The account's limits as its provider says them now, and when it did.
+    pub(super) fn limits(&self, account: &Listed) -> Result<(Vec<Limit>, u64), PooledFailure> {
         let (url, mut header) = match account.provider {
             // Anthropic's endpoint can refuse a request that does not name Claude Code.
             Provider::Claude => (
@@ -115,7 +123,7 @@ impl Proxy {
         }
         let asked = json!({"auth_index": account.index, "method": "GET", "url": url, "header": header});
         let relayed = self.ask("api-call", Some(asked.to_string())).map_err(|why| PooledFailure::Proxy { why })?;
-        let received = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+        let received = now();
         let relayed: Relayed =
             serde_json::from_str(&relayed).map_err(|_| PooledFailure::Proxy { why: unreadable() })?;
         let said = match relayed.status_code {
@@ -131,7 +139,7 @@ impl Proxy {
                 });
             }
         };
-        said.ok_or(PooledFailure::Unreadable)
+        said.map(|limits| (limits, received)).ok_or(PooledFailure::Unreadable)
     }
 
     /// The keys the proxy takes from its clients, in the order its configuration lists them. A program that Lithium

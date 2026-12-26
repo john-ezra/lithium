@@ -319,7 +319,7 @@ impl Antigravity {
 
     pub fn asker(&self) -> Option<Asker> {
         let (program, groups) = (self.program?, self.groups.clone());
-        Some(Arc::new(move || Box::pin(limits(program, groups.clone()))))
+        Some(Arc::new(move |_| Box::pin(limits(program, groups.clone()))))
     }
 
     pub fn sign_in(&self) -> Option<SignInCheck> {

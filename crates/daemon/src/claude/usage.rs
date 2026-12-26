@@ -3,7 +3,7 @@
 //! adapter, so that no turn waits on it.
 
 use super::translate::{self, CallAnswer};
-use crate::account::Account;
+use crate::account::{Account, Subscription};
 use crate::accounts::ProviderGeneration;
 use crate::agent::reading::{Each, lenient};
 use lithium_protocol::{Limit, Models, UsedPercent, Window};
@@ -20,13 +20,15 @@ pub(super) fn request() -> Value {
 
 pub(super) struct Usage {
     account: Option<(Account, ProviderGeneration)>,
+    /// Who is signed in to the program, whose limits it tells of.
+    signed_in: Option<Subscription>,
     /// Until it is answered. An answer to a call made before this one is passed over.
     asked: Option<u64>,
 }
 
 impl Usage {
     pub(super) fn new(account: Option<(Account, ProviderGeneration)>) -> Self {
-        Self { account, asked: None }
+        Self { account, signed_in: None, asked: None }
     }
 
     fn current(&self) -> Option<&Account> {
@@ -37,14 +39,23 @@ impl Usage {
         self.account.as_ref().is_some_and(|(account, _)| account.launch_state().enabled())
     }
 
-    pub(super) fn report(&self, windows: Vec<Limit>) {
+    /// As the program says once it has started.
+    pub(super) fn run_as(&mut self, signed_in: Option<Subscription>) {
+        self.signed_in = signed_in;
         if let Some(account) = self.current() {
-            account.hear(windows);
+            account.run_as(self.signed_in.clone());
         }
     }
 
+    pub(super) fn report(&self, windows: Vec<Limit>) {
+        if let Some(account) = self.current() {
+            account.hear_as(self.signed_in.as_ref(), windows);
+        }
+    }
+
+    /// `None` where the account is not to be asked, as while a proxy tells of its limits.
     pub(super) fn ask(&mut self, id: u64) -> Option<Value> {
-        self.current()?;
+        self.current().filter(|account| !account.relayed())?;
         self.asked = Some(id);
         Some(super::control(id, request()))
     }

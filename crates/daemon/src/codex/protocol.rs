@@ -5,6 +5,7 @@
 //! `Other`, so that a newer Codex is still followed; but every member of a request put to the user is read, since what
 //! it asks beyond what Lithium knows must not go unseen.
 
+use crate::account::Subscription;
 use crate::jsonrpc::{self, Message};
 use lithium_protocol::{DecodeError, decode};
 use serde::de::DeserializeOwned;
@@ -638,6 +639,16 @@ pub struct AccountResponse {
     pub account: Option<Account>,
     /// Whether the model provider Codex is set up for needs a sign-in to OpenAI.
     pub requires_openai_auth: bool,
+    #[serde(default, deserialize_with = "lenient")]
+    pub workspace_routing: Option<WorkspaceRouting>,
+}
+
+/// The ChatGPT workspace signed in to.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRouting {
+    pub chatgpt_account_id: String,
 }
 
 /// Read only as far as to know it is one of the schema's ways of signing in, so that anything else is not taken for a
@@ -666,6 +677,13 @@ fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(given: D) -> 
 impl AccountResponse {
     pub fn signed_in(&self) -> bool {
         self.account.is_some() || !self.requires_openai_auth
+    }
+
+    /// `None` unless signed in with ChatGPT, whose plan alone has limits.
+    pub fn subscription(&self) -> Option<Subscription> {
+        let Some(Account::Chatgpt { email: Some(address), .. }) = &self.account else { return None };
+        let workspace = self.workspace_routing.as_ref().map(|routing| routing.chatgpt_account_id.clone());
+        Some(Subscription::new("codex", address, workspace))
     }
 }
 
@@ -2200,7 +2218,8 @@ mod tests {
         ));
         let chatgpt = Account::Chatgpt { email: Some("user@example.com".to_owned()), _plan_type: "plus".to_owned() };
         for account in [Account::ApiKey, chatgpt, Account::AmazonBedrock, Account::Gcp] {
-            let answer = AccountResponse { account: Some(account), requires_openai_auth: true };
+            let answer =
+                AccountResponse { account: Some(account), requires_openai_auth: true, workspace_routing: None };
             read.push(("v2/GetAccountResponse", value(answer), typed::<AccountResponse>));
         }
         let snapshot = || RateLimitSnapshot {

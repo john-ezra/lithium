@@ -75,9 +75,10 @@ pub struct PooledAccount {
     pub provider: String,
     /// Among the proxy's accounts of the provider, from 1.
     pub number: u32,
-    /// As last read whole. [`Limits::Unavailable`] where no reading has succeeded.
+    /// The latest heard of each window, from the proxy or from an account of the machine's that is the same
+    /// subscription, as [`Account::pooled`] says. [`Limits::Unavailable`] where nothing has been.
     pub limits: Limits,
-    /// Why the latest reading failed, where it did. What `limits` holds is then from an earlier one.
+    /// Why the proxy's latest reading failed, where it did. What `limits` holds is then not from that one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<PooledFailure>,
 }

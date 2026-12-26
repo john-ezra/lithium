@@ -411,6 +411,7 @@ mod tests {
             arguments: None,
             through: None,
             limits: Limits::NoSource { pool: None },
+            pooled: None,
         }];
         let mut setup = Welcome::open(Machine::HERE, true, true);
         setup.shown(&accounts);

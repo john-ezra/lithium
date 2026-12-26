@@ -186,6 +186,7 @@ mod tests {
             missing_programs: Vec::new(),
             arguments: None,
             through: Some(connection.id.clone()),
+            pooled: None,
             limits: limits.clone(),
         };
         let offer = DaemonOffer { accounts: vec![entry], proxies: vec![connection], ..DaemonOffer::default() };

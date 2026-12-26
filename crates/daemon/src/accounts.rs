@@ -1,10 +1,9 @@
 //! A provider is enabled once per machine. Its accounts keep their names and launch arguments, so older threads
 //! still resolve the same agent. All sign-in belongs to the provider's CLI.
 
-use crate::account::Account;
+use crate::account::{Account, Subscriptions};
 use crate::agent::{Agent, Asker, Commander, Constructor, Lister, SignInCheck};
 use crate::agents::Agents;
-use crate::limits::LimitsPoller;
 use crate::proxies::Proxies;
 use crate::remembered::Remembered;
 use crate::store::replace;
@@ -577,9 +576,8 @@ pub(crate) struct Accounts {
     #[cfg(unix)]
     pub(crate) preferences: crate::provider_preferences::Preferences,
     held: Mutex<Held>,
-    /// By id, as the threads run on them.
-    running: Mutex<HashMap<String, Account>>,
-    asking: LimitsPoller,
+    /// Each account by its id, as the threads run on it, with what the proxies pool.
+    subscriptions: Arc<Subscriptions>,
     refreshing: tokio::sync::Mutex<()>,
     list: ListSender,
 }
@@ -590,6 +588,7 @@ impl Accounts {
     pub(crate) fn open(
         path: PathBuf,
         proxies: Arc<Proxies>,
+        subscriptions: Arc<Subscriptions>,
         agents: &Agents,
         list: ListSender,
         takes_work: bool,
@@ -660,7 +659,6 @@ impl Accounts {
                 agents.add(&account.stored.id, &account.stored.provider, account.launching.clone());
             }
         }
-        let (running, asking) = (Mutex::default(), LimitsPoller::default());
         Ok(Self {
             #[cfg(unix)]
             preferences: crate::provider_preferences::Preferences::new(
@@ -670,8 +668,7 @@ impl Accounts {
             path,
             proxies,
             held: Mutex::new(held),
-            running,
-            asking,
+            subscriptions,
             refreshing: Default::default(),
             list,
         })
@@ -679,28 +676,13 @@ impl Accounts {
 
     /// The one a thread of the agent `name` runs on, started as `launching` says.
     pub(crate) fn of(&self, name: &str, agent: &dyn Agent, launching: LaunchSetup) -> Account {
-        let mut running = self.running();
-        let made = || Account::telling(launching.unheard(agent.hears_limits()), self.list.clone());
-        let account = running.entry(name.to_owned()).or_insert_with(made).clone();
+        let account = self.subscriptions.account(name, launching.unheard(agent.hears_limits()));
         account.launched(launching);
         account
     }
 
-    /// The one whose limits are asked for outside any turn.
-    pub(crate) fn asked(&self, name: &str) -> Account {
-        let mut running = self.running();
-        running
-            .entry(name.to_owned())
-            .or_insert_with(|| Account::telling(Limits::NotYetKnown, self.list.clone()))
-            .clone()
-    }
-
-    pub(crate) fn asking(&self) -> &LimitsPoller {
-        &self.asking
-    }
-
-    fn limits(&self, name: &str) -> Option<Limits> {
-        self.running().get(name).map(Account::limits)
+    pub(crate) fn subscriptions(&self) -> &Arc<Subscriptions> {
+        &self.subscriptions
     }
 
     /// Whether the provider is switched on here and its programs are installed, so that it may be asked anything.
@@ -745,6 +727,8 @@ impl Accounts {
             .filter_map(|account| {
                 let stored = &account.stored;
                 let (_, provider, _) = agents.providers().find(|(kind, ..)| *kind == stored.provider)?;
+                let unheard = || (account.launching.unheard(provider.hears_limits), None);
+                let (limits, pooled) = self.subscriptions.shown(&stored.id).unwrap_or_else(unheard);
                 Some(lithium_protocol::Account {
                     id: stored.id.clone(),
                     provider: stored.provider.clone(),
@@ -758,7 +742,8 @@ impl Accounts {
                     missing_programs: held.missing.get(&stored.provider).cloned().unwrap_or_default(),
                     arguments: provider.takes_arguments.then(|| stored.arguments.clone()),
                     through: None,
-                    limits: self.limits(&stored.id).unwrap_or_else(|| account.launching.unheard(provider.hears_limits)),
+                    limits,
+                    pooled,
                 })
             })
             .collect()
@@ -791,7 +776,7 @@ impl Accounts {
             daemon.proxies().refresh();
         } else if !rename {
             agents.forget_models(&id);
-            self.asking.afresh(&id, || self.forget_limits(&id));
+            self.subscriptions.asking().afresh(&id, || self.subscriptions.forget(&id));
         }
         agents.follow_commands(&self.list);
         // The agents that write are told again, as an account added or removed is one more or one fewer.
@@ -804,7 +789,7 @@ impl Accounts {
         for account in held.accounts.iter().filter(|account| account.stored.provider == kind) {
             let id = &account.stored.id;
             agents.forget_models(id);
-            self.asking.afresh(id, || self.forget_limits(id));
+            self.subscriptions.asking().afresh(id, || self.subscriptions.forget(id));
         }
     }
 
@@ -813,11 +798,7 @@ impl Accounts {
     pub(crate) fn reroute(&self, agents: &Agents, id: &str) {
         agents.forget_models(id);
         let Some(launching) = agents.launching(id) else { return };
-        self.asking.afresh(id, || {
-            if let Some(running) = self.running().get(id) {
-                running.reroute(launching.unheard(true));
-            }
-        });
+        self.subscriptions.asking().afresh(id, || self.subscriptions.reroute(id, launching.unheard(true)));
     }
 
     /// Presets share the first account's login. Resolve both the home and its lock while the account is still
@@ -840,7 +821,7 @@ impl Accounts {
             }
             account.launching.login_changed.send_replace(());
             tokio::spawn(self.refresh_models(agents, stored.id.clone()));
-            self.asking.afresh(&stored.id, || self.forget_limits(&stored.id));
+            self.subscriptions.asking().afresh(&stored.id, || self.subscriptions.forget(&stored.id));
         }
     }
 
@@ -899,12 +880,6 @@ impl Accounts {
         }
         self.list.send(ListChange::Accounts);
         remembered.tell_writer();
-    }
-
-    fn forget_limits(&self, name: &str) {
-        if let Some(account) = self.running().get(name) {
-            account.forget();
-        }
     }
 
     fn keep(&self, agents: &Agents, change: AccountChange) -> Result<String, String> {
@@ -1027,11 +1002,6 @@ impl Accounts {
     fn lock(&self) -> MutexGuard<'_, Held> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.held.lock().expect("the accounts are consistent")
-    }
-
-    fn running(&self) -> MutexGuard<'_, HashMap<String, Account>> {
-        // Nothing panics while the lock is held, so it is never poisoned.
-        self.running.lock().expect("the accounts are consistent")
     }
 }
 

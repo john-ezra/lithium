@@ -297,6 +297,7 @@ mod tests {
             missing_programs: vec![],
             arguments: None,
             through: None,
+            pooled: None,
             limits: Limits::NotYetKnown,
         }];
         let mut shown = SignIns::default();

@@ -163,7 +163,7 @@ pub struct AccountLimits {
     /// The provider, the account where it is not the provider's own, and how old the readings are once that matters.
     /// An account a proxy pools is named after its connection.
     pub heading: String,
-    /// Why the latest reading failed, where what shows is from an earlier one.
+    /// Why the proxy's latest reading failed, where what shows is not from that one.
     pub note: Option<String>,
     pub shows: AccountShows,
 }
@@ -182,10 +182,16 @@ const NONE_REPORTED: &str = "The provider reported none.";
 pub const NO_LIMITS_HERE: &str = "No usage limits available on this machine.";
 
 /// Of every account that is on and has a source of limits, each provider's together, its first account first, and
-/// then of every account the machine's proxy connections that are on pool, each connection's together.
+/// then of every account the machine's proxy connections that are on pool, each connection's together. An account that
+/// is one with a pooled account is left to its connection, so that a subscription shows once.
 /// `now` is seconds since the Unix epoch.
 pub fn of_accounts(accounts: Vec<Account>, proxies: &[ProxyConnection], now: u64) -> Vec<AccountLimits> {
-    let follows = |account: &Account| account.active() && !matches!(account.limits, Limits::NoSource { .. });
+    let lists = |connection: &ProxyConnection, id| {
+        proxy::accounts(connection).is_ok_and(|accounts| accounts.iter().any(|pooled| pooled.id == id))
+    };
+    let by_proxy = |account: &Account| account.pooled.is_some_and(|id| proxies.iter().any(|proxy| lists(proxy, id)));
+    let told = |account: &Account| !matches!(account.limits, Limits::NoSource { .. });
+    let follows = |account: &Account| account.active() && told(account) && !by_proxy(account);
     let shown = by_provider(accounts).into_iter().filter(follows);
     let own = shown.map(|account| {
         let (shows, age) = match gauges(&account.limits, now) {

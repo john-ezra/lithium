@@ -1,6 +1,7 @@
 //! A stand-in for CLIProxyAPI's management API answers for made-up accounts, as version 8.1.37 of the proxy and the two
 //! providers behind it were seen to answer, so that no test reaches a proxy or a provider.
 
+use crate::claude::SignedIn;
 use crate::client::{Client, Run, SocketPath, conversation, temp_folder};
 use lithium_protocol::{
     Account, AccountChange, CommandList, ItemKind, Limit, Limits, ModelList, Models, PooledAccount, PooledFailure,
@@ -102,6 +103,13 @@ fn expected() -> Vec<(String, u32, Vec<Limit>)> {
         ("claude".to_owned(), 2, vec![limit(5 * 60, None, 8.0, 1_798_804_800), limit(WEEK, None, 0.0, 1_799_193_600)]),
         ("codex".to_owned(), 1, vec![limit(WEEK, None, 67.0, 1_798_322_334)]),
     ]
+}
+
+/// The percent used of the week every model counts towards.
+fn week(limits: &Limits) -> Option<u8> {
+    let Limits::Heard { windows } = limits else { return None };
+    let week = Window { minutes: NonZeroU32::new(WEEK).unwrap(), models: None };
+    windows.iter().find(|reading| reading.limit.window() == week)?.limit.used().map(|used| used.percent())
 }
 
 fn said(accounts: &[PooledAccount]) -> Vec<(String, u32, Vec<Limit>)> {
@@ -262,6 +270,7 @@ fn provider(name: &str) -> Provider {
 struct Watching {
     client: Client,
     stream: RequestId,
+    accounts: Vec<Account>,
     proxies: Vec<ProxyConnection>,
 }
 
@@ -292,7 +301,7 @@ impl Watching {
         else {
             panic!("the workspace's stream did not begin whole")
         };
-        Self { client, stream, proxies: workspace.proxies }
+        Self { client, stream, accounts: workspace.accounts, proxies: workspace.proxies }
     }
 
     async fn change(&mut self, change: ProxyChange) {
@@ -318,11 +327,39 @@ impl Watching {
             {
                 return only.clone();
             }
-            if let Streamed::Item(WorkspaceUpdate::Accounts { proxies, .. }) =
-                self.client.streamed::<request::Workspace>(self.stream).await
-            {
-                self.proxies = proxies;
+            self.next().await;
+        }
+    }
+
+    async fn next(&mut self) {
+        if let Streamed::Item(WorkspaceUpdate::Accounts { accounts, proxies, .. }) =
+            self.client.streamed::<request::Workspace>(self.stream).await
+        {
+            (self.accounts, self.proxies) = (accounts, proxies);
+        }
+    }
+
+    /// How much of its week the machine's own Claude account has used, once that is `used`, and the same of the pooled
+    /// account it is one with, where there is one.
+    async fn until_used(&mut self, used: u8) -> Option<(u32, Option<u8>)> {
+        let waiting = async {
+            loop {
+                let own = self.accounts.iter().find(|account| account.id == "claude").unwrap();
+                if week(&own.limits) == Some(used) {
+                    let pooled = self.pooled().into_iter().find(|pooled| Some(pooled.id) == own.pooled);
+                    assert_eq!(own.pooled.is_some(), pooled.is_some(), "one with an account no proxy lists");
+                    return pooled.map(|pooled| (pooled.number, week(&pooled.limits)));
+                }
+                self.next().await;
             }
+        };
+        tokio::time::timeout(Duration::from_secs(20), waiting).await.expect("the account never showed that use")
+    }
+
+    fn pooled(&self) -> Vec<PooledAccount> {
+        match self.proxies.first().map(|connection| &connection.reading) {
+            Some(ProxyReading::Read { accounts }) => accounts.clone(),
+            _ => Vec::new(),
         }
     }
 
@@ -464,6 +501,74 @@ async fn an_account_that_fails_keeps_its_last_reading_and_a_proxy_that_fails_sho
     let failed = watching.until(|connection| matches!(connection.reading, ProxyReading::Failed { .. })).await;
 
     assert_eq!(failed.reading, ProxyReading::Failed { why: ProxyFailure::Status { status: 401 } });
+}
+
+/// A machine whose own Claude account is signed in as `who`, and whose proxy pools the accounts [`files`] lists.
+async fn signed_in_beside_a_proxy(path: &SocketPath, proxy: &StandIn, who: &Arc<Mutex<SignedIn>>) -> Watching {
+    let agents =
+        Agents::new().provide("claude", crate::claude::signed_in(who.clone())).provide("codex", provider("Codex"));
+    let mut watching = Watching::start_with(path, agents, &["claude", "codex"]).await;
+    assert_eq!(watching.until_used(5).await, None);
+    watching.connect(proxy, "the-key").await;
+    watching
+}
+
+fn signed_in_as(address: &'static str) -> Arc<Mutex<SignedIn>> {
+    Arc::new(Mutex::new(SignedIn { address, when_asked: 5, in_a_turn: 50, asked: 0 }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_signed_in_here_and_pooled_has_one_meter_and_is_asked_about_once() {
+    let path = SocketPath::new();
+    let proxy = StandIn::start("the-key").await;
+    let who = signed_in_as("Ada@Example.com");
+    let mut watching = signed_in_beside_a_proxy(&path, &proxy, &who).await;
+
+    assert_eq!(watching.until_used(41).await, Some((1, Some(41))), "not one with the pooled account of its address");
+    assert_eq!(said(&watching.pooled()), expected(), "an account that is only pooled changed");
+    let asked = who.lock().unwrap().asked;
+    watching.refresh().await;
+    assert_eq!(watching.until_used(41).await, Some((1, Some(41))));
+    let mut client = Client::join(&path.0).await;
+    let mut thread = client.start("claude", &temp_folder()).await;
+    client.exchange(&mut thread, "Hello").await;
+
+    assert_eq!(watching.until_used(50).await, Some((1, Some(50))), "what the turn said is not the pooled account's");
+    assert_eq!(week(&thread.limits), Some(50));
+    assert_eq!(who.lock().unwrap().asked, asked, "the provider was asked again for what the proxy tells");
+
+    let connection = watching.proxies[0].id.clone();
+    watching.change(ProxyChange::SetEnabled { connection, enabled: false }).await;
+
+    assert_eq!(watching.until_used(5).await, None, "the account was not asked about on its own again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_account_signed_in_as_another_outside_lithium_never_shows_or_feeds_the_meter_it_shared() {
+    let path = SocketPath::new();
+    let proxy = StandIn::start("the-key").await;
+    let who = signed_in_as("ada@example.com");
+    let mut watching = signed_in_beside_a_proxy(&path, &proxy, &who).await;
+    assert_eq!(watching.until_used(41).await, Some((1, Some(41))));
+    let (mut client, mut other) = (Client::join(&path.0).await, Client::join(&path.0).await);
+    let mut before = client.start("claude", &temp_folder()).await;
+    client.exchange(&mut before, "Hello").await;
+    assert_eq!(watching.until_used(50).await, Some((1, Some(50))));
+
+    *who.lock().unwrap() = SignedIn { address: "eve@example.com", when_asked: 9, in_a_turn: 9, asked: 0 };
+    let mut after = other.start("claude", &temp_folder()).await;
+    other.exchange(&mut after, "Hello").await;
+    assert_eq!(watching.until_used(9).await, None, "still one with a subscription it is not signed in to");
+    // Its program was opened while the first was signed in, and still tells of the first's use.
+    client.exchange(&mut before, "Again").await;
+
+    let now = Client::join(&path.0).await.workspace().await;
+    let own = now.accounts.iter().find(|account| account.id == "claude").unwrap();
+    assert_eq!((week(&own.limits), own.pooled), (Some(9), None));
+    let Limits::Heard { windows } = &own.limits else { unreachable!() };
+    assert_eq!(windows.len(), 1, "a window of the first subscription stayed: {windows:?}");
+    let ProxyReading::Read { accounts } = &now.proxies[0].reading else { panic!("the proxy was not read") };
+    assert_eq!(week(&accounts[0].limits), Some(50), "another subscription's use reached the pooled account");
 }
 
 /// What the stand-in for Claude Code writes of each start: the proxy's address and key as it was given them, its own
