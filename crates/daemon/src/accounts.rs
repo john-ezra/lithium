@@ -88,6 +88,9 @@ pub struct ProviderParts {
 /// A proxy connection an entry runs through. The entry keeps nothing of its own: what its programs start by is
 /// asked of the connection as each one starts, so it is always what the connection says then.
 pub(crate) trait Through: Send + Sync {
+    /// The connection's id, as the machine lists it.
+    fn connection(&self) -> &str;
+
     /// Whether the connection takes work. The error says, for the user, why it takes none.
     fn offered(&self) -> Result<(), String>;
 
@@ -209,8 +212,24 @@ impl LaunchSetup {
         self.through.is_none()
     }
 
+    /// The connection its programs start through, which the machine's requirement settles before the entry's own
+    /// choice does.
+    fn route(&self) -> Option<Arc<dyn Through>> {
+        self.required.borrow().clone().or_else(|| self.through.clone())
+    }
+
     pub(crate) fn runs_through(&self) -> bool {
-        self.through.is_some() || self.required.borrow().is_some()
+        self.route().is_some()
+    }
+
+    /// Its limits before any are heard. Through a connection none ever are: what the program reports is of whichever
+    /// account the proxy chose for that request, so the connection is named, whose pool is what there is.
+    pub(crate) fn unheard(&self, provider_tells: bool) -> Limits {
+        match self.route() {
+            Some(connection) => Limits::NoSource { pool: Some(connection.connection().to_owned()) },
+            None if provider_tells => Limits::NotYetKnown,
+            None => Limits::NoSource { pool: None },
+        }
     }
 
     /// What a thread of an entry that runs through a connection is told where one on an account of the provider's
@@ -275,12 +294,9 @@ impl LaunchSetup {
     /// What a program starts by. The error says, for the user, why none may start: one started apart from the
     /// connection the entry runs through would run on other credentials than the user chose.
     pub async fn now(&self) -> Result<Setup, String> {
-        let required = self.required.borrow().clone();
-        let Some(connection) = required.as_ref().or(self.through.as_ref()) else { return self.kept() };
+        let Some(connection) = self.route() else { return self.kept() };
         // Requiring a different proxy must not resume a paused connection.
-        if required.is_some()
-            && let Some(own) = &self.through
-        {
+        if let Some(own) = &self.through {
             own.offered()?;
         }
         connection.offered()?;
@@ -660,8 +676,7 @@ impl Accounts {
 
     /// The one a thread of the agent `name` runs on, started as `launching` says.
     pub(crate) fn of(&self, name: &str, agent: &dyn Agent, launching: LaunchSetup) -> Account {
-        // Through a connection, what the program reports is of whichever account the proxy chose for that request.
-        let account = self.subscriptions.account(name, agent.hears_limits() && !launching.runs_through());
+        let account = self.subscriptions.account(name, launching.unheard(agent.hears_limits()));
         account.launched(launching);
         account
     }
@@ -712,9 +727,8 @@ impl Accounts {
             .filter_map(|account| {
                 let stored = &account.stored;
                 let (_, provider, _) = agents.providers().find(|(kind, ..)| *kind == stored.provider)?;
-                let hears = provider.hears_limits && !account.launching.runs_through();
-                let unheard = if hears { Limits::NotYetKnown } else { Limits::NoSource };
-                let (limits, pooled) = self.subscriptions.shown(&stored.id).unwrap_or((unheard, None));
+                let unheard = || (account.launching.unheard(provider.hears_limits), None);
+                let (limits, pooled) = self.subscriptions.shown(&stored.id).unwrap_or_else(unheard);
                 Some(lithium_protocol::Account {
                     id: stored.id.clone(),
                     provider: stored.provider.clone(),
@@ -781,15 +795,10 @@ impl Accounts {
 
     /// A running account keeps its identity and any active turn. Its next turn needs a new program, and a pooled
     /// account's limits must never be attributed to the login the user selected.
-    pub(crate) fn reroute(&self, agents: &Agents, kind: &str) {
-        let held = self.lock();
-        for account in held.accounts.iter().filter(|account| account.stored.provider == kind) {
-            let id = &account.stored.id;
-            agents.forget_models(id);
-            self.subscriptions.asking().afresh(id, || {
-                self.subscriptions.reroute(id, account.launching.runs_through());
-            });
-        }
+    pub(crate) fn reroute(&self, agents: &Agents, id: &str) {
+        agents.forget_models(id);
+        let Some(launching) = agents.launching(id) else { return };
+        self.subscriptions.asking().afresh(id, || self.subscriptions.reroute(id, launching.unheard(true)));
     }
 
     /// Presets share the first account's login. Resolve both the home and its lock while the account is still

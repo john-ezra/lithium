@@ -2036,16 +2036,21 @@ pub struct ContextUsage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Limits {
-    NoSource,
+    /// The provider's program tells of none.
+    NoSource {
+        /// The id of the machine's proxy connection it runs through, where it runs through one. The accounts that
+        /// connection's proxy pools are then what it has, and their limits are told with the [`ProxyConnection`]. A
+        /// peer that does not know of this reads no source alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool: Option<String>,
+    },
     /// The provider has said nothing of them since the daemon started, and has yet to be asked.
     NotYetKnown,
     /// Asked, the provider's program said none: it is not installed or not signed in, it signs in with an API key,
     /// which no plan's limits apply to, or it did not answer.
     Unavailable,
     /// In the order first heard, each as last heard.
-    Heard {
-        windows: Vec<LimitReading>,
-    },
+    Heard { windows: Vec<LimitReading> },
 }
 
 /// Says at least one of how much is used and when it resets, since a window said with neither tells nothing; so it is

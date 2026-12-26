@@ -53,7 +53,7 @@ impl Provider {
 
     pub(super) const ALL: [Self; 2] = [Self::Claude, Self::Codex];
 
-    fn named(name: &str) -> Option<Self> {
+    pub(super) fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|provider| provider.name() == name)
     }
 }

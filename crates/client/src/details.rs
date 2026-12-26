@@ -11,13 +11,15 @@ use crate::agents::{Agent, AgentGroup, thread_title};
 use crate::amounts::dollars;
 use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
-use crate::data::{Account, BackgroundCommand, ContextUsage, IssueLink, Limits, PullRequestLink, PullRequestStanding};
-use crate::data::{TerminalHint, Thread, Todo};
+use crate::daemons::DaemonOffer;
+use crate::data::{BackgroundCommand, ContextUsage, IssueLink, Limits, PooledAccount, PullRequestLink};
+use crate::data::{PullRequestStanding, TerminalHint, Thread, Todo};
 use crate::keys::Command;
-use crate::limits::{Fill, Gauge, LimitGauges, NOT_YET_KNOWN, fill, gauges};
+use crate::limits::{Fill, Gauge, LimitGauges, NOT_AVAILABLE, NOT_YET_KNOWN, fill, gauges};
 use crate::machine::ThreadAt;
 use crate::palette::Tone;
 use crate::panes::{Companion, FileId, Panes, PullRequestId};
+use crate::pool::Pool;
 use crate::terminal_pane;
 
 /// Named in place of the title of a thread yet to start.
@@ -37,6 +39,9 @@ pub const COMMANDS_MOST: usize = 4;
 
 const MODELS_MOST: usize = 4;
 
+/// Of the accounts a proxy pools. `/usage` lists them all.
+const POOLED_MOST: usize = 4;
+
 /// The list of prices that comes with the daemon has none for the model.
 const UNPRICED: &str = "no price";
 
@@ -51,8 +56,10 @@ pub struct Facts<'a> {
     pub current: bool,
     /// What its next message runs on, as the line under the message box says it.
     pub runs_on: Option<RunsOn>,
-    /// The accounts of the provider the new thread would start on. Their limits show only where there is no thread.
-    pub accounts: Vec<Account>,
+    /// What the daemon of the page's machine offers, once that is known.
+    pub offer: Option<DaemonOffer>,
+    /// The agent the new thread would start on. Read only where there is no thread.
+    pub starts_on: Option<String>,
     /// Seconds since the Unix epoch.
     pub now: u64,
     /// The skills the thread's calls show the agent loaded, where the column is to show them.
@@ -95,9 +102,16 @@ pub enum Section<'a> {
     /// Under the heading, the model in up to [`MODEL_ROWS`], then the mode; either may be empty.
     Model(RunsOn),
     Context(Context),
-    /// Of the thread.
+    /// Of the thread, on an account of its provider's own.
     Limits(LimitGauges),
-    /// Of the accounts the new thread would start on, each with its windows or why it has none.
+    /// Of the thread, through a proxy connection: the pool as one, then each account in it, which say no more than
+    /// their meters. A conversation goes on when the proxy moves it off a full account, so the pool is what the thread
+    /// has left.
+    PoolLimits {
+        pool: AccountLimits,
+        accounts: Listed<AccountLimits>,
+    },
+    /// Of what the new thread could start on: each account, and each pool its choices run through.
     AccountLimits(Vec<AccountLimits>),
     Cost(Cost),
     PullRequests(Listed<PullRequest>),
@@ -119,7 +133,7 @@ impl Section<'_> {
             Section::Terminals(_) => "Terminals",
             Section::Model(_) => "Model",
             Section::Context(_) => "Context",
-            Section::Limits(_) | Section::AccountLimits(_) => "Limits",
+            Section::Limits(_) | Section::PoolLimits { .. } | Section::AccountLimits(_) => "Limits",
             Section::Cost(_) => "Estimated API cost",
             Section::PullRequests(_) => "Pull requests",
             Section::Skills(_) => "Skills loaded",
@@ -217,10 +231,15 @@ impl Context {
     }
 }
 
-/// One account the new thread could start on: its name, then its windows and how old they are, or why it has none.
+/// An account's limits, or a pool's.
 pub struct AccountLimits {
+    /// The account's, or the connection's whose pool it is.
     pub name: String,
-    pub shows: Result<(Vec<Gauge>, Option<String>), &'static str>,
+    /// At the right of the name, muted: the accounts a pool's windows cover, how old they are, or that there are none.
+    pub beside: Option<String>,
+    pub windows: Vec<Gauge>,
+    /// Under the name in place of the windows, muted, in a sentence: why a connection shows no pool.
+    pub why: Option<String>,
 }
 
 pub struct Cost {
@@ -259,9 +278,15 @@ pub fn lines(added: u64, removed: u64) -> (String, String) {
 pub fn sections<'a>(facts: &Facts<'a>) -> Vec<Section<'a>> {
     let thread = facts.thread;
     let current = thread.filter(|_| facts.current);
+    let offer = facts.offer.as_ref();
     let limits = match thread {
-        Some(thread) => thread_limits(&thread.limits, facts.now),
-        None => account_limits(&facts.accounts, facts.now),
+        Some(thread) => match offer.and_then(|offer| Pool::of(offer, &thread.agent, &thread.limits, facts.now)) {
+            Some(pool) => Some(pool_limits(&pool, facts.now)),
+            None => thread_limits(&thread.limits, facts.now),
+        },
+        None => {
+            offer.zip(facts.starts_on.as_deref()).and_then(|(offer, agent)| starting_limits(offer, agent, facts.now))
+        }
     };
     [
         Some(Section::Title(title(thread))),
@@ -363,18 +388,58 @@ fn thread_limits(limits: &Limits, now: u64) -> Option<Section<'static>> {
     }
 }
 
-/// An account whose limits are not yet known says so; one that reported windows lists them; the rest are left out.
-fn account_limits(accounts: &[Account], now: u64) -> Option<Section<'static>> {
-    let shown = |account: &Account| {
-        let shows = match (&account.limits, gauges(&account.limits, now)) {
-            (Limits::NotYetKnown, LimitGauges::Unknown(why)) => Err(why),
-            (_, LimitGauges::Heard { windows, age }) if !windows.is_empty() => Ok((windows, age)),
-            _ => return None,
+fn pool_limits(pool: &Pool, now: u64) -> Section<'static> {
+    let accounts = pool.pooled.as_ref().map(|pooled| &pooled.accounts[..]).unwrap_or_default();
+    let account = |(name, account): &(String, &PooledAccount)| account_limits(name, &account.limits, now);
+    let accounts = Listed { entries: accounts.iter().map(account).collect(), most: POOLED_MOST };
+    Section::PoolLimits { pool: whole_pool(pool, now), accounts }
+}
+
+/// An account of the provider's own whose limits are not yet known says so, one that reported windows lists them, and
+/// the rest are left out. Choices that run through one connection share its pool, which shows once.
+fn starting_limits(offer: &DaemonOffer, agent: &str, now: u64) -> Option<Section<'static>> {
+    let (mut shown, mut pools) = (Vec::new(), Vec::new());
+    for account in offer.provider_accounts(agent) {
+        if let Some(pool) = Pool::of(offer, &account.id, &account.limits, now) {
+            let id = pool.connection.id.as_str();
+            if !pools.contains(&id) {
+                pools.push(id);
+                shown.push(whole_pool(&pool, now));
+            }
+            continue;
+        }
+        let listed = match &account.limits {
+            Limits::NotYetKnown => true,
+            Limits::Heard { windows } => !windows.is_empty(),
+            Limits::NoSource { .. } | Limits::Unavailable => false,
         };
-        Some(AccountLimits { name: account.name.clone(), shows })
-    };
-    let shown: Vec<AccountLimits> = accounts.iter().filter_map(shown).collect();
+        if listed {
+            shown.push(account_limits(&account.name, &account.limits, now));
+        }
+    }
     (!shown.is_empty()).then_some(Section::AccountLimits(shown))
+}
+
+fn whole_pool(pool: &Pool, now: u64) -> AccountLimits {
+    let name = &pool.connection.name;
+    match &pool.pooled {
+        Err(why) => AccountLimits { name: name.clone(), beside: None, windows: Vec::new(), why: Some(why.said()) },
+        Ok(pooled) => {
+            let said = account_limits(name, &pooled.limits, now);
+            let covers = (!said.windows.is_empty()).then(|| pooled.covers());
+            let beside = covers.into_iter().chain(said.beside).collect::<Vec<_>>().join(" · ");
+            AccountLimits { beside: Some(beside), ..said }
+        }
+    }
+}
+
+fn account_limits(name: &str, limits: &Limits, now: u64) -> AccountLimits {
+    let (windows, beside) = match gauges(limits, now) {
+        LimitGauges::Unknown(why) => (Vec::new(), Some(why.to_owned())),
+        LimitGauges::Heard { windows, .. } if windows.is_empty() => (windows, Some(NOT_AVAILABLE.to_owned())),
+        LimitGauges::Heard { windows, age } => (windows, age),
+    };
+    AccountLimits { name: name.to_owned(), beside, windows, why: None }
 }
 
 /// Each model has a row of its own only where there are more than one.

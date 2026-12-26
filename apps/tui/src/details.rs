@@ -7,7 +7,7 @@
 
 use crate::agents::{self, Agent, Lineage};
 use crate::click::{Click, Clicks, RowClick};
-use crate::fit::{columns, cut_end, one_line, wrapped_within};
+use crate::fit::{columns, cut_end, one_line, wrapped, wrapped_within};
 use crate::frame::Room;
 use crate::limits;
 use crate::links;
@@ -286,6 +286,7 @@ impl Pen<'_> {
             Said::Model(runs_on) => one(self.runs_on(heading, runs_on)),
             Said::Context(context) => one(self.context(heading, context)),
             Said::Limits(limits) => one(self.limits(heading, limits)),
+            Said::PoolLimits { pool, accounts } => one(self.pool_limits(heading, pool, accounts)),
             Said::AccountLimits(accounts) => one(self.accounts_limits(heading, accounts)),
             Said::Cost(cost) => one(self.cost(heading, cost)),
             Said::PullRequests(pull_requests) => one(self.pull_requests(heading, pull_requests)),
@@ -370,20 +371,51 @@ impl Pen<'_> {
     }
 
     fn accounts_limits(&self, heading: &'static str, accounts: Vec<AccountLimits>) -> Section {
-        let theme = self.theme;
-        let entry = |AccountLimits { name, shows }: AccountLimits| {
-            let name = one_line(self.app, &name).fg(theme.foreground);
-            match shows {
-                Err(why) => vec![self.spread(name, Some(why.fg(theme.muted)))],
-                Ok((windows, age)) => {
-                    let mut rows = vec![self.spread(name, age.map(|age| age.fg(theme.muted)))];
-                    rows.extend(self.gauges(windows));
-                    rows
-                }
-            }
-        };
-        let entries: Vec<Vec<Line>> = accounts.into_iter().map(entry).collect();
+        let entries = accounts.into_iter().map(|account| self.account_limits(account)).collect();
         Section::listed(vec![self.heading(heading, None)], entries, usize::MAX)
+    }
+
+    /// The pool whole, as the session row says it, and under it as many of its accounts as fit.
+    fn pool_limits(&self, heading: &'static str, pool: AccountLimits, accounts: Listed<AccountLimits>) -> Section {
+        let mut head = vec![self.heading(heading, None)];
+        head.extend(self.account_limits(pool));
+        let windows = accounts.entries.iter().flat_map(|account| &account.windows);
+        let named = windows.map(|gauge| columns(self.app, &gauge.name)).max().unwrap_or(0);
+        let entries = accounts.entries.into_iter().map(|account| self.pooled_limits(account, named)).collect();
+        Section { in_session: true, ..Section::listed(head, entries, accounts.most) }
+    }
+
+    fn account_limits(&self, AccountLimits { name, beside, windows, why }: AccountLimits) -> Vec<Line> {
+        let mut rows = vec![self.account_name(&name, beside)];
+        rows.extend(self.gauges(windows));
+        let why = why.iter().flat_map(|why| wrapped(self.app, why, self.inside));
+        rows.extend(why.map(|row| self.muted(&row)));
+        rows
+    }
+
+    /// An account under its pool: each window on one row, its name in the first `named` columns.
+    fn pooled_limits(&self, AccountLimits { name, beside, windows, .. }: AccountLimits, named: usize) -> Vec<Line> {
+        const PERCENT: usize = " 100%".len();
+        let muted = self.theme.muted;
+        let mut rows = vec![self.account_name(&name, beside)];
+        for Gauge { name, used, reset } in windows {
+            let Some((used, tone)) = used else {
+                rows.push(self.spread(name.fg(muted), reset.map(|reset| reset.fg(muted))));
+                continue;
+            };
+            let lead = format!("{name}{} ", " ".repeat(named - columns(self.app, &name)));
+            let meter = self.inside.saturating_sub(columns(self.app, &lead) + PERCENT);
+            let mut row = vec![lead.fg(muted)];
+            row.extend(limits::meter(meter, used, tone, self.theme));
+            row.push(format!("{:>PERCENT$}", format!("{used}%")).fg(toned(self.theme, tone)));
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn account_name(&self, name: &str, beside: Option<String>) -> Line {
+        let name = one_line(self.app, name).fg(self.theme.foreground);
+        self.spread(name, beside.map(|beside| beside.fg(self.theme.muted)))
     }
 
     fn gauges(&self, windows: Vec<Gauge>) -> Vec<Line> {

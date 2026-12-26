@@ -1,8 +1,8 @@
 //! The proxy connections this machine keeps: each a proxy the user runs, which pools several of their subscriptions
 //! behind one address. The proxy is CLIProxyAPI or any other that answers its management API, which is all [`api`]
 //! asks of one. Everything the daemon does with a proxy hangs off its connection: running a provider's programs
-//! through it, and reading the usage limits of each account it pools, since a thread that runs through it has none of
-//! its own.
+//! through it, and reading the usage limits of each account it pools, which are all that a thread running through it
+//! has, so that thread's own limits name the connection.
 //!
 //! A connection is itself what a thread is started on. For each provider whose programs can run through a proxy it is
 //! an agent beside that provider's accounts, with nothing more saved for it: what such a program starts by is put
@@ -28,7 +28,7 @@
 mod api;
 
 use crate::account::{Relayed, Subscriptions};
-use crate::accounts::{Setup, SetupFuture, Through, inherited_login};
+use crate::accounts::{LaunchSetup, Setup, SetupFuture, Through, inherited_login};
 use crate::agents::Agents;
 use crate::daemon::Daemon;
 use crate::limits::LimitsPoller;
@@ -336,13 +336,10 @@ impl Proxies {
     /// Programs already open can finish their turn. The next turn must pick up the new route or key, including on
     /// threads that had selected another connection.
     fn reroute(&self, daemon: &Daemon) {
-        let agents = daemon.agents();
-        let ids: Vec<_> = self.lock().iter().map(|held| held.stored.id.clone()).collect();
-        for provider in Provider::ALL {
-            daemon.accounts().reroute(agents, provider.name());
-            for id in &ids {
-                let entry = entry_id(provider, id);
-                agents.forget_models(&entry);
+        let (agents, accounts) = (daemon.agents(), daemon.accounts());
+        for account in accounts.listed(agents) {
+            if Provider::named(&account.provider).is_some() {
+                accounts.reroute(agents, &account.id);
             }
         }
     }
@@ -359,8 +356,9 @@ impl Proxies {
                     continue;
                 };
                 let id = entry_id(provider, &connection);
+                let launching = agents.launching(&id);
                 entries.push(lithium_protocol::Account {
-                    enabled: agents.launching(&id).is_some_and(|setup| setup.enabled()),
+                    enabled: launching.as_ref().is_some_and(LaunchSetup::enabled),
                     id,
                     provider: kind.to_owned(),
                     name: format!("{name} · {}", of.name),
@@ -369,9 +367,7 @@ impl Proxies {
                     missing_programs: Vec::new(),
                     arguments: None,
                     through: Some(connection.clone()),
-                    // The proxy chooses the account each request is served by, so no account's limits are the
-                    // thread's. Each pooled account's are told with the connection.
-                    limits: Limits::NoSource,
+                    limits: launching.map_or(Limits::NoSource { pool: None }, |setup| setup.unheard(false)),
                     pooled: None,
                 });
             }
@@ -719,6 +715,10 @@ struct Entry {
 }
 
 impl Through for Entry {
+    fn connection(&self) -> &str {
+        &self.connection
+    }
+
     fn offered(&self) -> Result<(), String> {
         let held = self.proxies.lock();
         let held = held.iter().find(|held| held.stored.id == self.connection).ok_or(REMOVED)?;

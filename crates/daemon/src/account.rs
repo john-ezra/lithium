@@ -143,9 +143,8 @@ type Shows = Box<dyn Fn(&Limits) + Send>;
 
 /// An account that threads run on.
 struct Direct {
-    /// Whether its provider tells of its limits. Where its programs run through a proxy, what they tell is of whichever
-    /// account the proxy chose, and so is none of this one's.
-    told: bool,
+    /// What its limits are until any are heard, as [`LaunchSetup::unheard`] says them.
+    unheard: Limits,
     /// Whom its programs last said they are signed in as.
     signed_in: Option<Subscription>,
     reading: Reading,
@@ -155,13 +154,18 @@ struct Direct {
 }
 
 impl Direct {
-    fn new(told: bool) -> Self {
+    fn new(unheard: Limits) -> Self {
         let (reading, launching) = (Reading::new(), LaunchSetup::default());
-        Self { told, signed_in: None, reading, threads: Vec::new(), next: 0, launching }
+        Self { unheard, signed_in: None, reading, threads: Vec::new(), next: 0, launching }
+    }
+
+    /// Whether any are ever heard. What a program says of limits is not this account's, where nothing is.
+    fn told(&self) -> bool {
+        !matches!(self.unheard, Limits::NoSource { .. })
     }
 
     fn limits(&self) -> Limits {
-        if self.told { self.reading.limits() } else { Limits::NoSource }
+        if self.told() { self.reading.limits() } else { self.unheard.clone() }
     }
 
     fn forget(&mut self) {
@@ -275,7 +279,7 @@ impl State {
     /// Perhaps not every window there is, since a program tells of some as it goes.
     fn hear(&mut self, name: &str, windows: Vec<Limit>) {
         let account = self.account(name);
-        if account.told && !windows.is_empty() {
+        if account.told() && !windows.is_empty() {
             account.reading.hear(windows, now(), false);
             self.tell();
         }
@@ -308,17 +312,17 @@ impl Subscriptions {
         &self.asking
     }
 
-    /// The one of the name, which is held from now on. `told` where it is new and its provider tells of its limits.
-    pub(crate) fn account(self: &Arc<Self>, name: &str, told: bool) -> Account {
-        self.lock().accounts.entry(name.to_owned()).or_insert_with(|| Direct::new(told));
+    /// The one of the name, which is held from now on. Where it is new, its limits are `unheard` until any are heard.
+    pub(crate) fn account(self: &Arc<Self>, name: &str, unheard: Limits) -> Account {
+        self.lock().accounts.entry(name.to_owned()).or_insert_with(|| Direct::new(unheard));
         Account { name: name.to_owned(), held: self.clone() }
     }
 
-    /// The programs of the account of that name now start through a proxy, where `pooled`, or no longer do.
-    pub(crate) fn reroute(&self, name: &str, pooled: bool) {
+    /// Nothing heard over the route before is of the one the account's programs now start over.
+    pub(crate) fn reroute(&self, name: &str, unheard: Limits) {
         let mut state = self.lock();
         if let Some(account) = state.accounts.get_mut(name) {
-            account.told = !pooled;
+            account.unheard = unheard;
             account.forget();
             state.tell();
         }
@@ -413,7 +417,7 @@ impl Drop for LimitsFollower {
 impl Account {
     /// One apart from the daemon's own. `told` when the agent's provider tells of its limits.
     pub(crate) fn new(told: bool) -> Self {
-        Arc::<Subscriptions>::default().account("", told)
+        Arc::<Subscriptions>::default().account("", LaunchSetup::default().unheard(told))
     }
 
     pub(crate) fn removed(name: &'static str) -> Self {
@@ -445,11 +449,11 @@ impl Account {
     /// another than before, nothing heard until now is this account's. Whether it was.
     pub(crate) fn signed_in(&self, subscription: Option<Subscription>) -> bool {
         self.held.lock().change(&self.name, |held| {
-            let another = held.told && !alike(held.signed_in.as_ref(), subscription.as_ref());
+            let another = held.told() && !alike(held.signed_in.as_ref(), subscription.as_ref());
             if another {
                 held.forget();
             }
-            held.signed_in = subscription.filter(|_| held.told);
+            held.signed_in = subscription.filter(|_| held.told());
             another
         })
     }
@@ -514,7 +518,7 @@ mod tests {
         ];
         for (case, signed_in, pooled, one) in cases {
             let subscriptions = Arc::<Subscriptions>::default();
-            let account = subscriptions.account("codex", true);
+            let account = subscriptions.account("codex", Limits::NotYetKnown);
             for connection in ["a", "b"] {
                 let listed = pooled.iter().filter(|(of, _)| *of == connection).map(|(_, subscription)| Relayed {
                     id: SendId::new().unwrap(),

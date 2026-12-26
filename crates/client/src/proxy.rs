@@ -2,7 +2,7 @@
 //! are called, and why a reading failed. The machine tells a failure as what failed, never as what the proxy or a
 //! provider answered, and these are the words for each.
 
-use crate::data::{PooledAccount, PooledFailure, ProxyConnection, ProxyReading};
+use crate::data::{PooledAccount, PooledFailure, ProxyConnection, ProxyFailure, ProxyReading};
 use crate::models::provider_name;
 
 /// What the machine last found at a connection's proxy, as Settings says beside the connection.
@@ -44,6 +44,54 @@ pub fn found(connection: &ProxyConnection) -> Found {
 }
 
 pub const NONE_POOLED: &str = "No accounts of a provider that is on here";
+
+/// Why a connection shows no account its proxy pools.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoAccounts {
+    Off,
+    NotYetRead,
+    Failed(ProxyFailure),
+    NonePooled,
+    /// None of this provider, as it is named, though it pools another's.
+    NoneOf(String),
+}
+
+impl NoAccounts {
+    /// In a sentence, under the connection's name.
+    pub fn said(&self) -> String {
+        match self {
+            Self::Off => "Switched off in Settings > Providers > Proxies.".to_owned(),
+            Self::NotYetRead => "Not yet read. Its accounts show once the proxy has answered.".to_owned(),
+            Self::Failed(why) => why.said(),
+            Self::NonePooled => format!("{NONE_POOLED}."),
+            Self::NoneOf(provider) => format!("No {provider} accounts."),
+        }
+    }
+
+    /// In a few words, where a sentence has no room.
+    pub fn brief(&self) -> String {
+        match self {
+            Self::Off => "proxy switched off".to_owned(),
+            Self::NotYetRead => "proxy not yet read".to_owned(),
+            Self::Failed(_) => "proxy not connected".to_owned(),
+            Self::NonePooled => "no accounts in the proxy".to_owned(),
+            Self::NoneOf(provider) => format!("no {provider} accounts in the proxy"),
+        }
+    }
+}
+
+/// The accounts the connection's proxy pools, as it was last read, of which there is at least one.
+pub fn accounts(connection: &ProxyConnection) -> Result<&[PooledAccount], NoAccounts> {
+    if !connection.enabled {
+        return Err(NoAccounts::Off);
+    }
+    match &connection.reading {
+        ProxyReading::NotYetRead => Err(NoAccounts::NotYetRead),
+        ProxyReading::Failed { why } => Err(NoAccounts::Failed(*why)),
+        ProxyReading::Read { accounts } if accounts.is_empty() => Err(NoAccounts::NonePooled),
+        ProxyReading::Read { accounts } => Ok(accounts),
+    }
+}
 
 /// What an account a proxy pools is called: its provider, and its number where the proxy pools several of that
 /// provider's. `among` are the proxy's accounts.

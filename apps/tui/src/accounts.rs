@@ -11,10 +11,12 @@ use crate::window::Window;
 use lithium_client::daemons::{Offers, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::keys::Hint;
+use lithium_client::limits::LimitsText;
 pub use lithium_client::limits::by_provider;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
 pub use lithium_client::models::provider_name;
+use lithium_client::pool;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
@@ -306,6 +308,7 @@ impl Accounts {
         let mut lines: Vec<(Option<Row>, View)> = Vec::new();
         let mut provider = None;
         let accounts = self.accounts();
+        let offer = self.offers.of(self.on);
         for account in &accounts {
             if provider != Some(&account.provider) {
                 if provider.is_some() {
@@ -322,7 +325,10 @@ impl Accounts {
                         view.add(&Text::new(app, cut_end(app, &name, inside.saturating_sub(2))).wrap(WrapMode::None));
                         view
                     }
-                    Row::Account(_) => self.account_line(app, account, &row, &name, inside),
+                    Row::Account(_) => {
+                        let said = pool::text(&account.id, &account.limits, offer.as_ref(), (self.now)());
+                        self.account_line(app, &said, &row, &name, inside)
+                    }
                     _ => self.detail(app, &row, &name, &one_line(app, &said)),
                 };
                 lines.push((Some(row), view));
@@ -343,10 +349,9 @@ impl Accounts {
         }
     }
 
-    fn account_line(&self, app: &App, account: &Account, row: &Row, name: &str, inside: usize) -> View {
+    fn account_line(&self, app: &App, said: &LimitsText, row: &Row, name: &str, inside: usize) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
-        let said = lithium_client::limits::text(&account.limits, (self.now)());
         let name = one_line(app, name);
         let room = inside.saturating_sub(4);
         let measure = Columns(app);

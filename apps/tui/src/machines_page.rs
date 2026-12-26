@@ -548,8 +548,8 @@ mod tests {
             name: "Codex".into(),
             arguments: None,
             through: None,
+            limits: Limits::NoSource { pool: None },
             pooled: None,
-            limits: Limits::NoSource,
         };
         let offer = WholeList { accounts: vec![account], ..Default::default() };
         app.proxy().send(offer.clone()).unwrap();

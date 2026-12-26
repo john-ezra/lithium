@@ -587,8 +587,8 @@ mod tests {
             name: agent.clone(),
             arguments: None,
             through: None,
+            limits: Limits::NoSource { pool: None },
             pooled: None,
-            limits: Limits::NoSource,
         };
         let projects = vec![Project { defaults, ..project(folder) }];
         let (remembered, threads) = (BTreeMap::new(), Vec::new());

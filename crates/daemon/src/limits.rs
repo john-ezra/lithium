@@ -4,6 +4,7 @@
 
 use crate::agent::Who;
 use crate::daemon::Daemon;
+use lithium_protocol::Limits;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -93,7 +94,7 @@ pub(crate) async fn poll(daemon: &Arc<Daemon>, refresh: bool) -> Instant {
     let (at, due) = subscriptions.asking().due(askers.keys().cloned(), refresh);
     for id in due {
         let (subscriptions, asker) = (subscriptions.clone(), askers[&id].clone());
-        let account = subscriptions.account(&id, true);
+        let account = subscriptions.account(&id, Limits::NotYetKnown);
         if refresh {
             subscriptions.forget(&id);
         }

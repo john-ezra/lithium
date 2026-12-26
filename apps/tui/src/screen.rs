@@ -1756,7 +1756,6 @@ impl Screen {
             PageContents::New(_) => None,
         };
         let thread = conversation.as_ref().map(|conversation| conversation.thread());
-        let offered = self.offered(self.on);
         let runs_on = self.page.runs_on(app, &self.model());
         let facts = lithium_client::details::Facts {
             thread: thread.as_deref(),
@@ -1765,11 +1764,8 @@ impl Screen {
                 model: runs_on.model_and_options(),
                 mode: runs_on.mode,
             }),
-            accounts: self
-                .shown_agent()
-                .zip(offered.as_ref())
-                .map(|(agent, offered)| offered.provider_accounts(&agent))
-                .unwrap_or_default(),
+            offer: self.offered(self.on),
+            starts_on: self.shown_agent(),
             now: (self.now)(),
             skills: conversation.as_ref().filter(|_| self.interface.shows_loaded_skills()).map(|c| c.skills()),
             workspace: self

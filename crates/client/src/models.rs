@@ -160,7 +160,7 @@ fn a_star_is_its_entrys_own_and_reaches_a_machine_whose_entry_has_the_same_name(
         missing_programs: Vec::new(),
         arguments: None,
         through: through.map(Into::into),
-        limits: Limits::NoSource,
+        limits: Limits::NoSource { pool: None },
         pooled: None,
     };
     // Each machine makes its own id for a connection, and the id of the connection's entry from it.
