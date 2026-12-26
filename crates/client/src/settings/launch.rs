@@ -311,6 +311,7 @@ mod tests {
             missing_programs: vec![],
             arguments: None,
             through: None,
+            pooled: None,
             limits: crate::data::Limits::NotYetKnown,
         };
         let mut options = Options::default();

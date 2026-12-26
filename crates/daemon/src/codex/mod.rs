@@ -9,11 +9,12 @@ mod subagents;
 mod translate;
 pub(crate) mod usage;
 
+use crate::account::Subscription;
 use crate::accounts::{LaunchSetup, ProviderGeneration, Setup, StandardSpeed};
 use crate::agent::item;
 use crate::agent::{
     Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, OpenItem,
-    RewindFuture, SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, email,
+    RewindFuture, SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, Who, email,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
@@ -185,9 +186,9 @@ impl Codex {
     /// Only a ChatGPT account has a plan's limits, so no other is asked for them.
     pub fn asker(&self) -> Asker {
         let codex = self.clone();
-        Arc::new(move || {
+        Arc::new(move |who| {
             let codex = codex.clone();
-            Box::pin(async move { codex.limits().await })
+            Box::pin(async move { codex.limits(who).await })
         })
     }
 
@@ -218,9 +219,9 @@ impl Codex {
         Some((adapter, signed_in))
     }
 
-    async fn limits(&self) -> Option<Vec<Limit>> {
+    async fn limits(&self, who: Who) -> Option<Vec<Limit>> {
         let (mut adapter, signed_in) = self.account().await?;
-        if !matches!(signed_in.account, Some(protocol::Account::Chatgpt { .. })) {
+        if !who(signed_in.subscription()) || !matches!(signed_in.account, Some(protocol::Account::Chatgpt { .. })) {
             return None;
         }
         let read = ClientRequest::RateLimitsRead(RateLimitsReadParams { exclude_reset_credit_details: true });
@@ -335,6 +336,8 @@ pub struct CodexAgent {
 
 struct Server {
     adapter: Adapter,
+    /// Who is signed in to it, whose limits it tells of.
+    signed_in: Option<Subscription>,
     provider: ProviderGeneration,
     login: ProviderGeneration,
     /// A native subagent can outlive its parent's turn and keep using this server.
@@ -731,6 +734,7 @@ impl Codex {
         if !account.signed_in() {
             return Err(crate::accounts::sign_in_again("Codex"));
         }
+        let signed_in = account.subscription();
         // Codex resumes on the saved provider even when launched with a different one. Only a native fork
         // can carry the history to another provider. Check before sending the message, in both directions.
         let mut id = 2;
@@ -794,6 +798,7 @@ impl Codex {
         let (conversation, commands) = (loaded.thread.id, Commands::default());
         let server = Server {
             adapter,
+            signed_in,
             provider,
             login,
             working: None,
@@ -927,6 +932,9 @@ impl CodexAgent {
             return Ok(None);
         };
         let (server, settings) = connected.map_err(unsent)?;
+        if server.provider.current() {
+            turn.account().run_as(server.signed_in.clone());
+        }
         turn.settings(settings);
         Ok(Some(server))
     }
@@ -1404,7 +1412,8 @@ impl Following<'_> {
     fn hear(&mut self, kind: NotificationMethod, message: &Unread) {
         match kind.read(message) {
             Ok(Notification::RateLimitsUpdated(updated)) if self.server.provider.current() => {
-                self.turn.limits(translate::limits(updated.rate_limits));
+                let limits = translate::limits(updated.rate_limits);
+                self.turn.account().hear_as(self.server.signed_in.as_ref(), limits);
             }
             Ok(_) => {}
             Err(error) => eprintln!("lithiumd: skipped what Codex said of its account, which is {error}"),

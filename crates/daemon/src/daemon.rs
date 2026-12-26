@@ -1,3 +1,4 @@
+use crate::account::Subscriptions;
 use crate::accounts::Accounts;
 use crate::adding::Adding;
 use crate::agent::{Conversation, ListFuture};
@@ -284,10 +285,12 @@ impl Daemon {
             history.push(loaded);
         })?;
         let secrets = crate::secrets::Secrets::open(store.secrets())?;
-        let proxies = Proxies::open(store.proxies().to_owned(), secrets, list.clone(), &agents)?;
+        let subscriptions = Subscriptions::telling(list.clone());
+        let proxies = Proxies::open(store.proxies().to_owned(), secrets, subscriptions.clone(), list.clone(), &agents)?;
         let accounts = Accounts::open(
             store.accounts().to_owned(),
             proxies.clone(),
+            subscriptions,
             &agents,
             list.clone(),
             machines.standing().takes_work(),

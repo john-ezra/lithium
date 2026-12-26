@@ -1,4 +1,4 @@
-use crate::account::Account;
+use crate::account::{Account, Subscription};
 use crate::attachments::Attached;
 use crate::store::Store;
 use crate::subagents::Subagents;
@@ -100,9 +100,13 @@ pub type Lister = Arc<dyn Fn() -> ListFuture + Send + Sync>;
 
 pub type ListFuture = Pin<Box<dyn Future<Output = ModelList> + Send>>;
 
-/// `None` where the program says none: one not signed in, one signed in with an API key, which no plan's limits apply
-/// to, or one that does not start or answer.
-pub type Asker = Arc<dyn Fn() -> AskFuture + Send + Sync>;
+/// Has the provider's program say who is signed in to it, where it can, and then its limits, where [`Who`] says to ask
+/// for them. `None` where it is not to be asked, or says none: one not signed in, one signed in with an API key, which
+/// no plan's limits apply to, or one that does not start or answer.
+pub type Asker = Arc<dyn Fn(Who) -> AskFuture + Send + Sync>;
+
+/// Told of the subscription signed in to, or `None` for any other answer. Never called where there is no answer.
+pub type Who = Box<dyn FnOnce(Option<Subscription>) -> bool + Send>;
 
 pub type AskFuture = Pin<Box<dyn Future<Output = Option<Vec<Limit>>> + Send>>;
 
@@ -726,7 +730,7 @@ impl Turn {
         self.record.settle(settings);
     }
 
-    /// Said unasked. The daemon keeps them only while it runs.
+    /// Said unasked, by a program that does not say who is signed in to it. The daemon keeps them only while it runs.
     pub fn limits(&mut self, limits: Vec<Limit>) {
         self.account.hear(limits);
     }

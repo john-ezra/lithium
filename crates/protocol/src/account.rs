@@ -1,4 +1,4 @@
-use crate::Limits;
+use crate::{Limits, SendId};
 use serde::{Deserialize, Serialize};
 
 /// Returned only to the interface that asked. A launch preset and the workspace listing never hold a login.
@@ -42,6 +42,11 @@ pub struct Account {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<String>,
     pub limits: Limits,
+    /// The account a proxy connection of the machine pools that is the same subscription, by its
+    /// [`crate::PooledAccount::id`]. `limits` is then what is known of the subscription by either, as the pooled
+    /// account's are, and a view of all limits shows it once, under the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pooled: Option<SendId>,
 }
 
 impl Account {

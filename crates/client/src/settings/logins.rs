@@ -531,6 +531,7 @@ mod tests {
                 name: "Claude".into(),
                 arguments: None,
                 through: None,
+                pooled: None,
                 limits: crate::data::Limits::NotYetKnown,
             }]),
             proxies: Vec::new(),

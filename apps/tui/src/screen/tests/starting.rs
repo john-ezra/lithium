@@ -374,6 +374,7 @@ fn a_new_installation_keeps_the_first_draft_unsent_until_permissions_are_confirm
                 arguments: None,
                 through: None,
                 limits: Limits::NoSource { pool: None },
+                pooled: None,
             };
             let agents: Vec<_> = enabled.then(|| account.id.clone()).into_iter().collect();
             let list =

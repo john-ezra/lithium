@@ -11,7 +11,7 @@ pub(crate) mod usage;
 
 pub(crate) use options::requested_model;
 
-use crate::account::Account;
+use crate::account::{Account, Subscription};
 use crate::accounts::{LaunchSetup, ProviderGeneration, StandardSpeed, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
@@ -271,10 +271,13 @@ impl Claude {
     /// A limits query starts no conversation, user hooks or tool servers.
     pub fn asker(&self) -> Asker {
         let claude = self.clone();
-        Arc::new(move || {
+        Arc::new(move |who| {
             let claude = claude.clone();
             Box::pin(async move {
-                let (mut kept, _) = claude.inspect(None, Purpose::Account).await.ok()?;
+                let (mut kept, init) = claude.inspect(None, Purpose::Account).await.ok()?;
+                if !who(subscription(&init)) {
+                    return None;
+                }
                 match kept.call(usage::request()).await? {
                     CallAnswer::With(answer) => Some(usage::limits(answer)).filter(|windows| !windows.is_empty()),
                     CallAnswer::Refused => None,
@@ -376,6 +379,12 @@ enum Purpose<'a> {
     Conversation(&'a mut Turn),
     Catalog,
     Account,
+}
+
+/// Whose limits Claude Code tells of, as it answers that it has initialized.
+fn subscription(init: &Value) -> Option<Subscription> {
+    let SignIn::Email(address) = sign_in(&init["account"]) else { return None };
+    Some(Subscription::new("claude", &address, None))
 }
 
 fn sign_in(account: &Value) -> SignIn {
@@ -945,6 +954,7 @@ impl ClaudeAgent {
                 Err(_) if attempt == 0 && thread.is_some() => continue,
                 Err(_) => break,
             };
+            kept.usage.run_as(subscription(&init));
             if let Some(Server { command, args, env }) = server {
                 if let Some(turn) = turn.as_mut() {
                     turn.starting(Some("Connecting Lithium's tools"));

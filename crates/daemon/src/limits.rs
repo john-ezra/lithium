@@ -1,7 +1,10 @@
 //! Asked outside any turn, so that the limits show before any thread has run, and only while a client follows the
-//! daemon's list. Each ask is a program started only to ask, which ends once it has answered.
+//! daemon's list. Each ask is a program started only to ask, which ends once it has answered. It says who is signed in
+//! first, and is not asked for the limits of a subscription that a proxy tells of.
 
+use crate::agent::Who;
 use crate::daemon::Daemon;
+use lithium_protocol::Limits;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -51,12 +54,10 @@ impl LimitsPoller {
     }
 
     /// Calls `keep` unless it has been asked afresh since `at`.
-    pub(crate) fn answered(&self, id: &str, at: Instant, keep: impl FnOnce()) {
+    pub(crate) fn answered<T>(&self, id: &str, at: Instant, keep: impl FnOnce() -> T) -> Option<T> {
         // Kept while the lock is held, so that no change forgets what was heard between the look and the keeping.
         let asked = self.lock();
-        if asked.get(id) == Some(&at) {
-            keep();
-        }
+        (asked.get(id) == Some(&at)).then(keep)
     }
 
     pub(crate) fn next(&self, ids: impl IntoIterator<Item = String>) -> Instant {
@@ -72,7 +73,7 @@ impl LimitsPoller {
 
 pub(crate) async fn run(daemon: Arc<Daemon>) {
     loop {
-        let looking = daemon.accounts().asking().looked();
+        let looking = daemon.accounts().subscriptions().asking().looked();
         if !daemon.followed() {
             looking.await;
             continue;
@@ -85,25 +86,36 @@ pub(crate) async fn run(daemon: Arc<Daemon>) {
     }
 }
 
-/// A manual refresh can follow a change of login. Discard windows that the new plan may never report.
+/// A manual refresh can follow a change of login or plan. Discard windows that the new one may never report.
 pub(crate) async fn poll(daemon: &Arc<Daemon>, refresh: bool) -> Instant {
-    let asking = daemon.accounts().asking();
+    let subscriptions = daemon.accounts().subscriptions();
     let askers: HashMap<String, _> = daemon.agents().askers().into_iter().collect();
     let mut asked = JoinSet::new();
-    let (at, due) = asking.due(askers.keys().cloned(), refresh);
+    let (at, due) = subscriptions.asking().due(askers.keys().cloned(), refresh);
     for id in due {
-        let (daemon, account, asker) = (daemon.clone(), daemon.accounts().asked(&id), askers[&id].clone());
+        let (subscriptions, asker) = (subscriptions.clone(), askers[&id].clone());
+        let account = subscriptions.account(&id, Limits::NotYetKnown);
         if refresh {
-            account.forget();
+            subscriptions.forget(&id);
         }
         asked.spawn(async move {
-            let said = asker().await;
-            daemon.accounts().asking().answered(&id, at, || match said {
+            let who: Who = {
+                let (subscriptions, account, id) = (subscriptions.clone(), account.clone(), id.clone());
+                Box::new(move |subscription| {
+                    let asked = subscriptions.asking().answered(&id, at, || {
+                        account.signed_in(subscription);
+                        !account.relayed()
+                    });
+                    asked.unwrap_or(false)
+                })
+            };
+            let said = asker(who).await;
+            subscriptions.asking().answered(&id, at, || match said {
                 Some(windows) => account.hear(windows),
                 None => account.none_said(),
             });
         });
     }
     asked.join_all().await;
-    asking.next(askers.into_keys())
+    subscriptions.asking().next(askers.into_keys())
 }

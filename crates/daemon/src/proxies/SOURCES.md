@@ -41,7 +41,7 @@ The shapes of the answers to `GET /v0/management/auth-files`, `POST /v0/manageme
 - A Claude window that says only when it resets is kept, as Lithium keeps one from Claude Code's own answer. T3 Code drops a window without a utilization.
 - A pooled account is told to interfaces by its provider and a number. What the proxy calls it, an email address, stays on the machine until the user asks to see accounts. T3 Code shows the address.
 - An account of a provider that is switched off on the machine is not asked about. An account of a provider Lithium does not read is left out without being named as skipped.
-- An account that is both pooled and signed in directly on the machine shows twice. T3 Code shows it once.
+- An account that is both pooled and signed in directly on the machine shows once, as in T3 Code, and under the connection. Lithium matches the two by provider, address and, for Codex, workspace, on the machine that holds the connection, and shows the latest reading of each window whichever of the two it came from.
 - The models each account serves, `auth-files/models`, are not asked for.
 - The daemon's own HTTP proxy settings are not used to reach the proxy, so that the management key goes to the address it was typed for and nowhere else.
 - A connection is also what a thread is started on, as the next section says. Nothing of that is taken from T3 Code.

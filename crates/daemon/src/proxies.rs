@@ -20,14 +20,16 @@
 //!
 //! A proxy is read on the rhythm the accounts' limits are asked for, only while a client follows the daemon's list,
 //! and at once when its connection is added or changed or the providers are refreshed. Each reading runs apart from
-//! every other and from the accounts' own, so a proxy that is slow or gone holds nothing up. What is read is held in
-//! memory alone. The list is told each pooled account's provider, a number, and its limits, under an id that is never
-//! another account's; what the proxy calls the account names its owner, and is told only to an interface that asks
-//! for it.
+//! every other and from the accounts' own, so a proxy that is slow or gone holds nothing up. The limits read go to
+//! [`Subscriptions`], which holds them with those of the machine's own accounts, since one of those can be a
+//! subscription the proxy pools too. What is read is held in memory alone. The list is told each pooled account's
+//! provider, a number, and its limits, under an id that is never another account's; what the proxy calls the account
+//! names its owner, and is told only to an interface that asks for it.
 
 pub(crate) mod affinity;
 mod api;
 
+use crate::account::{Relayed, Subscriptions};
 use crate::accounts::{LaunchSetup, Setup, SetupFuture, Through, inherited_login};
 use crate::agents::Agents;
 use crate::daemon::Daemon;
@@ -37,14 +39,13 @@ use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use api::{Listed, Provider, Proxy};
 use lithium_protocol::{
-    Limit, LimitReading, Limits, PooledAccount, PooledFailure, PooledName, ProxyAddress, ProxyChange, ProxyConnection,
-    ProxyFailure, ProxyReading, ProxyRouting, SendId,
+    Limit, Limits, PooledAccount, PooledFailure, PooledName, ProxyAddress, ProxyChange, ProxyConnection, ProxyFailure,
+    ProxyReading, ProxyRouting, SendId,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::Instant;
@@ -180,18 +181,15 @@ enum Read {
 struct Pooled {
     /// What the proxy knows the account by.
     index: String,
-    file: String,
     provider: Provider,
     id: SendId,
     number: u32,
     email: Option<String>,
-    /// As last read whole. `None` where no reading has succeeded.
-    windows: Option<Vec<LimitReading>>,
     failed: Option<PooledFailure>,
 }
 
-/// Each account a proxy listed, with its limits or why they could not be read.
-type Answered = Vec<(Listed, Result<Vec<Limit>, PooledFailure>)>;
+/// Each account a proxy listed, with its limits and when its provider said them, or why they could not be read.
+type Answered = Vec<(Listed, Result<(Vec<Limit>, u64), PooledFailure>)>;
 
 impl Held {
     fn new(stored: Stored) -> Self {
@@ -227,40 +225,35 @@ impl Held {
         self.stored.enabled && matches!(self.read, Read::Accounts(_)) && !self.lacks_affinity
     }
 
-    /// A failed proxy leaves only its failure. An account that failed alone keeps what was last read of it.
-    fn hear(&mut self, said: Result<Answered, ProxyFailure>) {
+    /// The accounts the proxy now lists, with what was read of each. A failed proxy leaves only its failure.
+    fn hear(&mut self, said: Result<Answered, ProxyFailure>) -> Vec<Relayed> {
         self.lacks_affinity = false;
         let said = match said {
             Ok(said) => said,
-            Err(why) => return self.read = Read::Failed(why),
+            Err(why) => {
+                self.read = Read::Failed(why);
+                return Vec::new();
+            }
         };
-        let mut before = match std::mem::replace(&mut self.read, Read::NotYet) {
-            Read::Accounts(accounts) => accounts,
-            Read::NotYet | Read::Failed(_) => Vec::new(),
-        };
-        let heard = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-        let mut accounts: Vec<Pooled> = said
+        let mut accounts: Vec<(Pooled, Relayed)> = said
             .into_iter()
             .filter_map(|(listed, said)| {
-                let same = |pooled: &Pooled| pooled.provider == listed.provider && pooled.file == listed.file;
-                let earlier = before.iter().position(same);
-                let earlier = earlier.and_then(|at| before.swap_remove(at).windows);
-                let (windows, failed) = match said {
-                    Ok(limits) => (Some(limits.into_iter().map(|limit| LimitReading { limit, heard }).collect()), None),
-                    Err(why) => (earlier, Some(why)),
-                };
                 // An account that cannot be given an id is left out, and is seen again at the next reading.
                 let (id, number) = self.known(listed.provider, &listed.file).ok()?;
-                let Listed { index, file, provider, email, .. } = listed;
-                Some(Pooled { index, file, provider, id, number, email, windows, failed })
+                let (subscription, failed) = (listed.subscription(), said.as_ref().err().copied());
+                let Listed { index, provider, email, .. } = listed;
+                let pooled = Pooled { index, provider, id, number, email, failed };
+                Some((pooled, Relayed { id, subscription, windows: said.ok() }))
             })
             .collect();
-        accounts.sort_by_key(|pooled| (pooled.provider, pooled.number));
+        accounts.sort_by_key(|(pooled, _)| (pooled.provider, pooled.number));
+        let (accounts, relayed): (Vec<Pooled>, _) = accounts.into_iter().unzip();
         self.pooled = Some(accounts.iter().map(|pooled| pooled.provider).collect());
         self.read = Read::Accounts(accounts);
+        relayed
     }
 
-    fn listed(&self, setup: bool) -> ProxyConnection {
+    fn listed(&self, setup: bool, subscriptions: &Subscriptions) -> ProxyConnection {
         let stored = &self.stored;
         let reading = match &self.read {
             Read::NotYet => ProxyReading::NotYetRead,
@@ -272,8 +265,8 @@ impl Held {
                         id: pooled.id,
                         provider: pooled.provider.name().to_owned(),
                         number: pooled.number,
-                        limits: match &pooled.windows {
-                            Some(windows) => Limits::Heard { windows: windows.clone() },
+                        limits: match subscriptions.pooled(pooled.id) {
+                            Some(windows) => Limits::Heard { windows },
                             None => Limits::Unavailable,
                         },
                         failed: pooled.failed,
@@ -298,13 +291,21 @@ pub(crate) struct Proxies {
     agent: ureq::Agent,
     held: Mutex<Vec<Held>>,
     asking: LimitsPoller,
+    /// Holds what is read of each pooled account's limits.
+    subscriptions: Arc<Subscriptions>,
     list: ListSender,
 }
 
 impl Proxies {
     /// A file that is there but cannot be read is left as it is, since writing over it would lose every connection it
     /// holds.
-    pub(crate) fn open(path: PathBuf, secrets: Secrets, list: ListSender, agents: &Agents) -> io::Result<Arc<Self>> {
+    pub(crate) fn open(
+        path: PathBuf,
+        secrets: Secrets,
+        subscriptions: Arc<Subscriptions>,
+        list: ListSender,
+        agents: &Agents,
+    ) -> io::Result<Arc<Self>> {
         let file = match File::read(&path)? {
             Some(file) => Some(file),
             None => File::carried_over(&path)?,
@@ -312,8 +313,8 @@ impl Proxies {
         let connections = file.map_or_else(Vec::new, |file| file.connections);
         let ids: Vec<String> = connections.iter().map(|stored| stored.id.clone()).collect();
         let held = Mutex::new(connections.into_iter().map(Held::new).collect());
-        let proxies =
-            Arc::new(Self { path, secrets, agent: api::agent(), held, asking: LimitsPoller::default(), list });
+        let (agent, asking) = (api::agent(), LimitsPoller::default());
+        let proxies = Arc::new(Self { path, secrets, agent, held, asking, subscriptions, list });
         proxies.route(agents);
         for id in ids {
             proxies.offer(agents, &id);
@@ -382,6 +383,7 @@ impl Proxies {
                     arguments: None,
                     through: Some(connection.clone()),
                     limits: launching.map_or(Limits::NoSource { pool: None }, |setup| setup.unheard(false)),
+                    pooled: None,
                 });
             }
         }
@@ -403,7 +405,7 @@ impl Proxies {
 
     /// With each connection's address only where `setup`. Never its key.
     pub(crate) fn listed_to(&self, setup: bool) -> Vec<ProxyConnection> {
-        self.lock().iter().map(|held| held.listed(setup)).collect()
+        self.lock().iter().map(|held| held.listed(setup, &self.subscriptions)).collect()
     }
 
     /// What the connection's proxy calls each account it last listed. The error says, for the user, why there is
@@ -456,6 +458,7 @@ impl Proxies {
                 if let Some(held) = self.lock().iter_mut().find(|held| held.stored.id == id) {
                     held.read = Read::NotYet;
                 }
+                self.subscriptions.pool(&id, Vec::new());
             });
         }
         if reroute {
@@ -653,7 +656,7 @@ impl Proxies {
                 let proxies = daemon.proxies();
                 proxies.asking.answered(&id, at, || {
                     if let Some(held) = proxies.lock().iter_mut().find(|held| held.stored.id == id) {
-                        held.hear(said);
+                        proxies.subscriptions.pool(&id, held.hear(said));
                     }
                     proxies.list.send(ListChange::Accounts);
                 });

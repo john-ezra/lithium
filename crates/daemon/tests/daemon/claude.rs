@@ -2715,6 +2715,59 @@ pub(crate) fn stand_in_inheriting(
     Claude::spawning(command)
 }
 
+/// Who a stand-in for Claude Code says is signed in to it as it starts, and how much of the week it says they have used.
+#[derive(Clone, Copy)]
+pub(crate) struct SignedIn {
+    pub(crate) address: &'static str,
+    pub(crate) when_asked: u32,
+    pub(crate) in_a_turn: u32,
+    /// How many times it has been asked for the limits.
+    pub(crate) asked: usize,
+}
+
+/// Claude as the daemon provides it, whose every program is signed in as `who` says when it starts, and goes on
+/// telling of that sign-in's use whoever signs in after.
+pub(crate) fn signed_in(who: Arc<Mutex<SignedIn>>) -> Provider {
+    let claude = Claude::new(move |_: &Command| {
+        let (daemon_input, input) = tokio::io::duplex(1 << 16);
+        let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+        let (who, mine) = (who.clone(), *who.lock().unwrap());
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(input).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let sent: Value = serde_json::from_str(&line).unwrap();
+                let answer = match sent["request"]["subtype"].as_str() {
+                    Some("initialize") => json!({"account": {"email": mine.address, "subscriptionType": "max"}}),
+                    Some("get_usage") => {
+                        who.lock().unwrap().asked += 1;
+                        json!({"rate_limits": {"seven_day": {"utilization": mine.when_asked}}})
+                    }
+                    Some(_) => json!({}),
+                    None => json!({"rateLimitType": "seven_day", "utilization": f64::from(mine.in_a_turn) / 100.0}),
+                };
+                let said = match sent["request_id"].as_str() {
+                    Some(id) => vec![success(id, answer).to_string()],
+                    None => {
+                        let mut said = reply("One");
+                        said.insert(1, json!({"type": "rate_limit_event", "rate_limit_info": answer}).to_string());
+                        said
+                    }
+                };
+                write(&mut output, &said, sent["uuid"].as_str().unwrap_or_default()).await;
+            }
+        });
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude Code"))
+    });
+    Provider {
+        hears_limits: true,
+        agent: Arc::new(move |launching| {
+            let parts = (with_launch_options(claude.clone()).agent)(launching.clone());
+            ProviderParts { asker: Some(claude.on(launching).asker()), ..parts }
+        }),
+        ..with_launch_options(Claude::installed())
+    }
+}
+
 /// Claude as the daemon provides it, with accounts that have launch options, and nothing but conversations started.
 pub(crate) fn with_launch_options(claude: Claude) -> Provider {
     Provider {
