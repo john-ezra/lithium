@@ -18,6 +18,7 @@ use lithium_client::data::{Account, AccountChange};
 use lithium_client::limits::{self, Form};
 use lithium_client::machine::Machine;
 use lithium_client::models::provider_name;
+use lithium_client::pool;
 use lithium_client::response::Response;
 use lithium_client::settings::Choice;
 use lithium_client::settings::launch::{self, Action, LaunchAsk};
@@ -76,7 +77,10 @@ impl Accounts {
         let measure = Shaped::new(FontWeight::NORMAL, window, cx);
         let room = f32::from(self.room.get() - gap).max(0.) as usize;
         let name = look::one_line(name);
-        let said = accounts(self.machine, cx).get(at).map(|account| limits::text(&account.limits, now_ms() / 1000));
+        let offer = Daemons::global(cx).snapshot().offer(self.machine);
+        let said = accounts(self.machine, cx)
+            .get(at)
+            .map(|account| pool::text(&account.id, &account.limits, offer.as_ref(), now_ms() / 1000));
         let form = said.as_ref().and_then(|said| said.beside(&name, room, &measure));
         let (held, settings) = (self.room.clone(), cx.entity().downgrade());
         // Measured as the window draws, when a notice to draw again goes unheard, so it is sent once the frame is done.

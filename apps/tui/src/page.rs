@@ -34,6 +34,7 @@ use lithium_client::message_box::{Primary, RunSettings, Stands};
 use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
 use lithium_client::placement;
+use lithium_client::pool;
 use lithium_client::settings::{found, keeps_lane};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
@@ -833,7 +834,7 @@ impl Page {
         let thread = conversation.thread();
         let theme = app.theme();
         let said = lithium_client::limits::with_context(
-            lithium_client::limits::text(&thread.limits, model.now()),
+            pool::text(&thread.agent, &thread.limits, model.offered(model.on()).as_ref(), model.now()),
             thread.context,
         );
         said.fitting(width.saturating_sub(usize::from(LEFT + RIGHT)), &Columns(app))

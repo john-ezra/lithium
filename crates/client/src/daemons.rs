@@ -575,7 +575,7 @@ impl DaemonOffer {
     }
 
     /// The accounts of the agent's provider, the agent's own among them.
-    pub fn provider_accounts(&self, agent: &str) -> Vec<Account> {
+    pub(crate) fn provider_accounts(&self, agent: &str) -> Vec<Account> {
         let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
         self.accounts
             .iter()

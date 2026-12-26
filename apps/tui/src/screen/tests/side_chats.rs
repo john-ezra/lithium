@@ -454,7 +454,7 @@ fn reconnect_uses_the_focused_side_chats_own_login() {
         name: id.into(),
         arguments: Some(String::new()),
         through: None,
-        limits: Limits::NoSource,
+        limits: Limits::NoSource { pool: None },
     };
     let agents = vec!["claude".into(), "work".into()];
     app.proxy()
