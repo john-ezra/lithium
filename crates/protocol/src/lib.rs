@@ -2653,12 +2653,12 @@ impl Thread {
             ThreadEvent::Commands { commands } => self.commands.clone_from(commands),
             ThreadEvent::SetupPrinted { lines } => self.setup_printed.clone_from(lines),
             ThreadEvent::Selected { selection } => {
-                // A runtime mode the program said it moved into belongs to the previous choice, so a new mode or plan
-                // drops it until the program says again. Its words for its mode stay, since it may say them before the
-                // thread records what it was asked to run on.
+                // A runtime mode or planning the program said it was in belongs to the previous choice, so a new mode
+                // or plan drops both until the program says again. Its words for its mode stay, since it may say them
+                // before the thread records what it was asked to run on.
                 let held = self.selection.as_ref();
                 if held.is_none_or(|held| (held.mode, held.plan) != (selection.mode, selection.plan)) {
-                    self.settings.runtime_mode = None;
+                    (self.settings.runtime_mode, self.settings.plan) = (None, false);
                 }
                 self.selection = Some(selection.clone());
             }
