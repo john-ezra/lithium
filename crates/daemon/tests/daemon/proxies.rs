@@ -537,6 +537,11 @@ async fn open_direct_threads_use_a_required_proxy_and_return_to_their_logins_whe
         }
         first.exchange(&mut claude, "Hello").await;
         second.exchange(&mut codex, "Hello").await;
+        for thread in [&claude, &codex] {
+            assert_eq!(conversation(thread).last(), Some(&(ItemKind::AssistantText, "Partial reply", false)));
+        }
+        let saved = std::fs::read_to_string(launches.join("codex.provider")).unwrap();
+        assert_eq!(saved.trim(), if routing == ProxyRouting::Required { "cliproxyapi" } else { "openai" });
 
         let claude_run = started(&launches, "claude").pop().unwrap();
         let codex_run = started(&launches, "codex").pop().unwrap();

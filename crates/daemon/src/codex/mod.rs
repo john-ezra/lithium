@@ -21,6 +21,7 @@ use crate::child::{ANSWER_WITHIN, Adapter, DeliveryFailure, LineWait, OwedAnswer
 use crate::goal::{self, Command as GoalCommand};
 use crate::guidance::{Guidance, Tools};
 use crate::handoff;
+use crate::proxies::CODEX_PROVIDER;
 use crate::subagents::Subagents;
 use crate::tools::{self, Bridge, ToolToken};
 use ask::{Question, RequestKind, UserPrompt};
@@ -681,7 +682,11 @@ impl Codex {
         let config = config(bridged.as_ref());
         let provider = self.launching.generation();
         let login = self.launching.login_generation();
+        let proxied = self.launching.runs_through();
         let setup = self.launching.now().await?;
+        if !login.current() {
+            return Err("The sign-in or proxy changed while Codex was starting. Try again.".to_owned());
+        }
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
                 // Starting in a folder that is not there fails as a program that is not there does, or on Windows as a
@@ -722,6 +727,20 @@ impl Codex {
         if !account.signed_in() {
             return Err(crate::accounts::sign_in_again("Codex"));
         }
+        // Codex resumes on the saved provider even when launched with a different one. Only a native fork
+        // can carry the history to another provider. Check before sending the message, in both directions.
+        let mut id = 2;
+        let mut opening = opening;
+        if let ConversationStart::Resume(conversation) = opening {
+            let read = ClientRequest::ThreadRead(ThreadParams { thread_id: conversation.to_owned() });
+            let saved: protocol::ThreadReadResponse = call(&mut adapter, id, read, STARTING)
+                .await
+                .map_err(|_| "Codex could not verify the model provider of this conversation.".to_owned())?;
+            id += 1;
+            if (saved.thread.model_provider == CODEX_PROVIDER) != proxied {
+                opening = ConversationStart::Fork(conversation, None);
+            }
+        }
         let resumed = matches!(opening, ConversationStart::Resume(_));
         let (request, doing) = match opening {
             ConversationStart::Resume(id) => {
@@ -739,7 +758,7 @@ impl Codex {
             }
         };
         let loaded: ThreadResponse =
-            call(&mut adapter, 2, request, STARTING).await.map_err(|unanswered| match unanswered {
+            call(&mut adapter, id, request, STARTING).await.map_err(|unanswered| match unanswered {
                 CallFailure::Refused(error) if PROTOCOL_ERRORS.contains(&error.code) => {
                     format!("Codex could not {doing}: {} {}", error.message, versions(version.as_deref()))
                 }
@@ -749,6 +768,9 @@ impl Codex {
                 }
                 CallFailure::Stopped(why) => why,
             })?;
+        if proxied && loaded.model_provider.as_deref() != Some(CODEX_PROVIDER) {
+            return Err("Codex did not confirm the proxy for this conversation. No message was sent.".to_owned());
+        }
         let settings = translate::settings(&loaded);
         let model = loaded.model.clone();
         let tools = bridged.is_some();
@@ -763,7 +785,7 @@ impl Codex {
             version,
             model,
             tools,
-            next: 3,
+            next: id + 1,
             goal: None,
             natives,
             commands,
@@ -996,6 +1018,10 @@ impl CodexAgent {
                     .0
             }
         };
+        // A new native conversation becomes the thread's only after Codex takes a turn in it.
+        if self.conversation.as_ref() != Some(&server.conversation) {
+            return Err(NotRewound::Cannot("Send a message on the new proxy setting before rewinding.".to_owned()));
+        }
         let (id, params) =
             (server.next_id(), ThreadRevertParams { thread_id: server.conversation.clone(), before_turn_id: before });
         let reverted =
@@ -1767,7 +1793,16 @@ mod tests {
             vec![[naming(4, "turn"), completed("turn")].concat(), line(&json!({"id":5,"result":{"config":{}}}))],
         ]
         .concat();
-        let resumed = [answers(4), vec![[naming(4, "third"), completed("third")].concat()]].concat();
+        let resumed = [
+            answers(2),
+            vec![
+                line(&json!({"id":2,"result":{"thread":{"modelProvider":"openai"}}})),
+                line(&json!({"id":3,"result":{"thread":{"id":"conversation"}}})),
+                line(&json!({"id":4,"result":{"config":{}}})),
+                [naming(5, "third"), completed("third")].concat(),
+            ],
+        ]
+        .concat();
         let scripts = vec![Script { writes: first, closing: false }, Script { writes: resumed, closing: false }];
         let (sent, let_go) = (Arc::default(), Arc::default());
         let agent = codex(scripts, &sent, &let_go);
@@ -1787,9 +1822,9 @@ mod tests {
         let second: Vec<_> = requests(1).collect();
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_eq!(first[4..], ["config/read", "turn/start", "config/read", "turn/start"].map(str::to_owned));
-        assert_eq!(second[3..], ["thread/resume", "config/read", "turn/start"].map(str::to_owned));
-        let resume: Value = lines(1).nth(3).unwrap();
-        let third: Value = lines(1).nth(5).unwrap();
+        assert_eq!(second[4..], ["thread/resume", "config/read", "turn/start"].map(str::to_owned));
+        let resume: Value = lines(1).nth(4).unwrap();
+        let third: Value = lines(1).nth(6).unwrap();
         assert_eq!(
             (&resume["params"]["threadId"], &third["params"]["input"][0]["text"]),
             (&json!("conversation"), &json!("Third"))

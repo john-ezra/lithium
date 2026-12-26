@@ -38,18 +38,18 @@ async fn converse(path: &Path, prompts: &[&str]) -> Thread {
     thread
 }
 
-fn handshake(conversation: Option<&str>) -> [Value; 4] {
+fn handshake(conversation: Option<&str>) -> Vec<Value> {
     let config = json!({"tools.update_plan.enabled": true});
     let loads = match conversation {
         Some(id) => json!({
-            "id": 2, "method": "thread/resume",
+            "id": 3, "method": "thread/resume",
             "params": {"threadId": id, "excludeTurns": true, "config": config}
         }),
         None => json!({
             "id": 2, "method": "thread/start", "params": {"cwd": temp_folder(), "config": config}
         }),
     };
-    [
+    let mut requests = vec![
         json!({
             "id": 0, "method": "initialize",
             "params": {
@@ -59,8 +59,12 @@ fn handshake(conversation: Option<&str>) -> [Value; 4] {
         }),
         json!({"method": "initialized"}),
         json!({"id": 1, "method": "account/read", "params": {"refreshToken": false}}),
-        loads,
-    ]
+    ];
+    if let Some(id) = conversation {
+        requests.push(json!({"id":2,"method":"thread/read","params":{"threadId":id}}));
+    }
+    requests.push(loads);
+    requests
 }
 
 /// A turn's start in Supervised, the mode every message in these tests is sent in.
@@ -225,6 +229,12 @@ async fn play(
     // Recordings predate the per-turn settings lookup or made it elsewhere in the session.
     let mut script = Vec::new();
     for next in exchanges {
+        if next.sent["method"] == "thread/resume" {
+            script.push(exchange(
+                json!({"id": "read", "method": "thread/read"}),
+                [json!({"id":"read","result":{"thread":{"modelProvider":"openai"}}})],
+            ));
+        }
         if next.sent["method"] == "turn/start"
             && !script.last().is_some_and(|last: &Exchange| last.sent["method"] == "config/read")
         {
@@ -464,7 +474,7 @@ async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conv
             launch(None, [config_read(3), recorded_turn_start(4, conversation, &prompts[0], "gpt-6-luna")]),
             launch(
                 Some(conversation),
-                [config_read(3), recorded_turn_start(4, conversation, &prompts[1], "gpt-6-luna")]
+                [config_read(4), recorded_turn_start(5, conversation, &prompts[1], "gpt-6-luna")]
             )
         ]
     );
@@ -542,7 +552,7 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     let conversation = "01a0d5ef-62bd-7c20-861b-0528ff7d86bd";
     assert_eq!(
         given.lock().unwrap()[1],
-        launch(Some(conversation), [config_read(3), recorded_turn_start(4, conversation, &prompts[1], "gpt-6-luna")])
+        launch(Some(conversation), [config_read(4), recorded_turn_start(5, conversation, &prompts[1], "gpt-6-luna")])
     );
 }
 
@@ -1657,7 +1667,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
             ),
             launch(
                 Some(conversation),
-                [config_read(3), recorded_turn_start(4, conversation, &prompts[2], "gpt-6.2-sol")]
+                [config_read(4), recorded_turn_start(5, conversation, &prompts[2], "gpt-6.2-sol")]
             ),
         ]
     );
@@ -1798,8 +1808,16 @@ while read -r line; do
     *'"method":"account/read"'*)
         if first account/read; then continue; fi
         printf '{"id":%s,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}\n' "$id" ;;
-    *'"method":"thread/start"'* | *'"method":"thread/resume"'*)
-        printf '{"id":%s,"result":{"thread":{"id":"conversation-1"}}}\n' "$id" ;;
+    *'"method":"thread/read"'*)
+        printf '{"id":%s,"result":{"thread":{"modelProvider":"%s"}}}\n' "$id" "$(cat "$LAUNCHES.provider")" ;;
+    *'"method":"thread/start"'* | *'"method":"thread/fork"'* | *'"method":"thread/resume"'*)
+        case "$line" in
+        *'"method":"thread/resume"'*) provider=$(cat "$LAUNCHES.provider") ;;
+        *) provider=openai
+           if [ -n "$LITHIUM_PROXY_API_KEY" ]; then provider=cliproxyapi; fi
+           echo "$provider" > "$LAUNCHES.provider" ;;
+        esac
+        printf '{"id":%s,"result":{"thread":{"id":"conversation-1"},"modelProvider":"%s"}}\n' "$id" "$provider" ;;
     *'"method":"config/read"'*) printf '{"id":%s,"result":{"config":{}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
         turns=$((turns + 1))
@@ -1909,7 +1927,7 @@ async fn an_app_server_that_dies_mid_turn_fails_the_turn_saying_why_and_the_next
     );
     assert_eq!(
         sent_to(&launches, 2),
-        launch(Some("conversation-1"), [config_read(3), turn_start(4, "conversation-1", "Second")])
+        launch(Some("conversation-1"), [config_read(4), turn_start(5, "conversation-1", "Second")])
     );
 }
 
@@ -1937,7 +1955,7 @@ async fn an_app_server_that_exits_between_turns_is_started_again_and_resumes_the
     assert_eq!(sent_to(&launches, 1), launch(None, [config_read(3), turn_start(4, "conversation-1", "First")]));
     assert_eq!(
         sent_to(&launches, 2),
-        launch(Some("conversation-1"), [config_read(3), turn_start(4, "conversation-1", "Second")])
+        launch(Some("conversation-1"), [config_read(4), turn_start(5, "conversation-1", "Second")])
     );
 }
 
@@ -2042,7 +2060,7 @@ async fn a_message_lithium_cannot_follow_fails_the_turn_naming_both_codexes_and_
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(sent_to(&launches, 2)[3]["method"], "thread/resume");
+    assert_eq!(sent_to(&launches, 2)[4]["method"], "thread/resume");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2156,7 +2174,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
         sent_to(&launches, 1)[4..],
         [config_read(3), turn_start(4, "conversation-1", "First"), turn_interrupt(5, "conversation-1", "turn-1")]
     );
-    assert_eq!(sent_to(&launches, 2)[3]["method"], "thread/resume");
+    assert_eq!(sent_to(&launches, 2)[4]["method"], "thread/resume");
 }
 
 #[cfg(unix)]
