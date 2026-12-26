@@ -62,10 +62,11 @@ const LONGEST_KEY: usize = 4096;
 /// How many of a proxy's accounts are asked about at a time.
 const AT_ONCE: usize = 16;
 
-/// The id Codex is told to know the proxy by, as one of its model providers. It keeps the name of the proxy Lithium
-/// first connected to: Codex writes the id into each conversation it starts, and refuses to take one up again once it
-/// is no longer told of a provider with that id.
-const CODEX_PROVIDER: &str = "cliproxyapi";
+/// The id Codex is told to know the proxy by, as one of its model providers. Codex writes it into each conversation it
+/// starts, and refuses to take one up again once it is no longer told of a provider with that id, so changing it ends
+/// every conversation started under it. It is named for Lithium so that it is never a provider the user's own Codex
+/// settings define, whose other settings would then come along.
+const CODEX_PROVIDER: &str = "lithium-proxy";
 
 /// The variable Codex is told to read the proxy's key from.
 const CODEX_KEY: &str = "LITHIUM_PROXY_API_KEY";

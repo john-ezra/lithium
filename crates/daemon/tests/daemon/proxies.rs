@@ -557,9 +557,9 @@ async fn a_thread_on_a_connection_runs_through_its_proxy_on_a_key_read_for_each_
          connection was off"
     );
     let configured = format!(
-        "-c model_provider=cliproxyapi -c model_providers.cliproxyapi.name=Proxy -c \
-         model_providers.cliproxyapi.base_url={address}/v1 -c model_providers.cliproxyapi.wire_api=responses -c \
-         model_providers.cliproxyapi.env_key=LITHIUM_PROXY_API_KEY"
+        "-c model_provider=lithium-proxy -c model_providers.lithium-proxy.name=Proxy -c \
+         model_providers.lithium-proxy.base_url={address}/v1 -c model_providers.lithium-proxy.wire_api=responses -c \
+         model_providers.lithium-proxy.env_key=LITHIUM_PROXY_API_KEY"
     );
     assert_eq!(started(&launches, "codex"), [format!("first-client-key|unset|{configured}")]);
     let said = conversation(&on_claude);
