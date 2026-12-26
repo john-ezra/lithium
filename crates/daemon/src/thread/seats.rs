@@ -6,7 +6,6 @@ use crate::account::{Account, LimitsFollower};
 use crate::accounts::LaunchState;
 use crate::agent::{self, Agent, Conversation, EndedFuture, Turn, TurnFailed, TurnFuture, TurnOpener, TurnStart};
 use crate::thread::TurnRecord;
-use crate::thread::log::Shown;
 use lithium_protocol::{Limits, Selection, WaitingMessage};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -243,13 +242,14 @@ impl Seats {
     fn move_to(&mut self, at: usize, selection: Option<Selection>) -> bool {
         let seat = &self.seats[at];
         let selection = selection.filter(|_| seat.chooses);
-        if !self.record.switch(&seat.name, selection, seat.agent.rewinds()) {
+        // Before the switch is told, since whoever hears of it may ask at once whether the agent may run.
+        self.attendance.lock().state = seat.state.clone();
+        if !self.record.switch(&seat.name, selection, seat.agent.rewinds(), seat.account.limits()) {
             return false;
         }
         self.on = at;
-        let (state, limits) = (seat.state.clone(), follow_limits(&self.record.0, &seat.account));
+        let limits = follow_limits(&self.record.0, &seat.account);
         let mut attending = self.attendance.lock();
-        attending.state = state;
         // A thread deleted meanwhile follows none. Either is let go of outside the lock, as in [`Attendance::leave`].
         let unused = match attending.limits.is_some() {
             true => attending.limits.replace(limits),
@@ -280,16 +280,5 @@ impl Seat {
 /// Not recorded in the thread's file: limits are the account's, which the daemon does not keep.
 fn follow_limits(record: &Arc<Record>, account: &Account) -> LimitsFollower {
     let record = record.clone();
-    account.follow(move |limits: &Limits| {
-        let mut state = record.peek();
-        let shown = &state.log.thread().limits;
-        let same = match (shown.pool(), limits.pool()) {
-            // Which account of the pool the thread is on is the thread's own, and its agent's account does not say it.
-            (Some(shown), Some(told)) => shown.connection == told.connection,
-            _ => shown == limits,
-        };
-        if !same {
-            state.log.show(Shown::Limits(limits.clone()));
-        }
-    })
+    account.follow(move |limits: &Limits| record.peek().log.show_limits(limits.clone()))
 }

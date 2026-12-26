@@ -2,11 +2,11 @@
 //! followers only once the file has it, and the list hears of it before the followers do; a change that is never
 //! written goes through [`Shown`], which no change the file keeps can be made into.
 
-use super::{ListChange, ListSender};
+use super::{ListChange, ListSender, Proxied};
 use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
 use lithium_protocol::{
-    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, Source, TerminalActivity,
+    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, SendId, Source, TerminalActivity,
     TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::HashMap;
@@ -37,8 +37,12 @@ pub(super) struct Log {
     /// reached the list by then.
     listed: u64,
     activity: Activity,
-    /// What each agent the thread has run on last kept, by the agent's name, as its file holds it.
+    /// What each agent the thread has run on last kept, by the agent's name, as its file holds it, but for a
+    /// conversation that a rewind has ended.
     kept: HashMap<String, String>,
+    /// The conversation a proxy last said the pooled account of, with that account. Only [`Self::show_limits`] reads
+    /// it, which says whether it is still the thread's.
+    pooled: Option<(Proxied, SendId)>,
     /// As its file holds it, conversation set aside or not.
     usage: Usage,
 }
@@ -134,6 +138,7 @@ impl Log {
             listed,
             activity,
             kept,
+            pooled: None,
             usage,
         }
     }
@@ -267,6 +272,36 @@ impl Log {
     pub(super) fn keep(&mut self, kept: &str) {
         self.journal.keep(kept);
         self.kept.insert(self.thread.agent.clone(), kept.to_owned());
+        self.show_limits(self.thread.limits.clone());
+    }
+
+    /// For the agent the thread is on, whose next turn starts another conversation than the one it kept.
+    pub(super) fn begin_afresh(&mut self) {
+        self.kept.remove(&self.thread.agent);
+        self.show_limits(self.thread.limits.clone());
+    }
+
+    /// `limits` are those of the account of the agent the thread is on, which cannot say which account of a pool the
+    /// thread's own conversation is on. That is shown for as long as the thread is on the conversation it was said of.
+    pub(super) fn show_limits(&mut self, mut limits: Limits) {
+        if let Limits::NoSource { pool: Some(pool) } = &mut limits {
+            let conversation = self.kept.get(&self.thread.agent);
+            let said = self
+                .pooled
+                .as_ref()
+                .filter(|(asked, _)| asked.connection == pool.connection && Some(&asked.conversation) == conversation);
+            pool.account = said.map(|(_, account)| *account);
+        }
+        if self.thread.limits != limits {
+            self.show(Shown::Limits(limits));
+        }
+    }
+
+    /// `None` where the proxy does not say. Told in the order asked, so what is held is of the conversation asked about
+    /// last.
+    pub(super) fn heard_account(&mut self, asked: Proxied, account: Option<SendId>) {
+        self.pooled = account.map(|account| (asked, account));
+        self.show_limits(self.thread.limits.clone());
     }
 
     /// The file keeps each count, and the thread's followers are told what they come to.

@@ -13,8 +13,8 @@ use crate::account::Subscription;
 use crate::accounts::{LaunchSetup, ProviderGeneration, Setup, StandardSpeed};
 use crate::agent::item;
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, OpenItem,
-    RewindFuture, SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, Who, email,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, GoesOn, Lister, Meter, NotRewound,
+    OpenItem, RewindFuture, SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, Who, email,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
@@ -1725,7 +1725,7 @@ impl Agent for CodexAgent {
     }
 
     fn rewind(&mut self, to: ItemId, _kept: usize) -> RewindFuture<'_> {
-        Box::pin(self.revert(to))
+        Box::pin(async move { self.revert(to).await.map(|()| GoesOn::InPlace) })
     }
 }
 

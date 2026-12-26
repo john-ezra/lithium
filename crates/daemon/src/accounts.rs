@@ -545,8 +545,13 @@ impl Held {
         Ok(name.to_owned())
     }
 
+    /// Whether the provider is switched on here and can run.
+    fn runs(&self, kind: &str) -> bool {
+        self.takes_work && self.enabled.contains(kind) && !self.missing.contains_key(kind)
+    }
+
     fn apply(&self, kind: &str, setup: &LaunchSetup) {
-        let active = self.takes_work && self.enabled.contains(kind) && !self.missing.contains_key(kind);
+        let active = self.runs(kind);
         if setup.enabled() != active {
             setup.set_enabled(active);
         }
@@ -687,8 +692,7 @@ impl Accounts {
 
     /// Whether the provider is switched on here and its programs are installed, so that it may be asked anything.
     pub(crate) fn runs(&self, provider: &str) -> bool {
-        let held = self.lock();
-        held.takes_work && held.enabled.contains(provider) && !held.missing.contains_key(provider)
+        self.lock().runs(provider)
     }
 
     #[cfg_attr(windows, expect(dead_code, reason = "only the library engine uses it, which Windows lacks yet"))]

@@ -2,7 +2,7 @@ use crate::client::{Client, SocketPath, start_daemon};
 use crate::repository::{git, repository, text};
 use lithium_protocol::request;
 use lithium_protocol::{Diff, ItemId, ItemKind, NewWorktree, SendId, Thread};
-use lithiumd::{Agent, Agents, Git, NotRewound, RewindFuture, Turn, TurnFuture, TurnStart};
+use lithiumd::{Agent, Agents, Git, GoesOn, NotRewound, RewindFuture, Turn, TurnFuture, TurnStart};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +43,7 @@ impl Agent for Writer {
             return Box::pin(std::future::ready(Err(refused)));
         }
         self.rewound.lock().unwrap().push(to);
-        Box::pin(std::future::ready(Ok(())))
+        Box::pin(std::future::ready(Ok(GoesOn::InPlace)))
     }
 }
 

@@ -3,8 +3,9 @@
 //! asked for the threads that someone follows, so that a thread shows the limits of the account it runs on.
 //!
 //! A proxy moves a conversation only as it serves a request of that conversation. So it is asked as the thread is
-//! opened, after each answer the thread's agent hears and as each turn ends, and then no more often than the proxy's
-//! accounts are read. It is never an error for a proxy not to say: the thread then shows its whole pool.
+//! opened or goes on with another agent, after each answer its agent hears and as each turn ends, and then no more
+//! often than the proxy's accounts are read. It is never an error for a proxy not to say: the thread then shows its
+//! whole pool.
 
 use super::api::Binding;
 use super::{Proxies, Read};
@@ -17,15 +18,17 @@ use tokio::task::spawn_blocking;
 /// Must be called inside a Tokio runtime.
 pub(crate) fn follow(thread: &Arc<Thread>, proxies: &Arc<Proxies>) -> Rereads {
     // The context a request filled is told with its answer. A request that failed ends the turn.
-    let served =
-        |event: &ThreadEvent| matches!(event, ThreadEvent::ContextChanged { .. } | ThreadEvent::TurnCompleted { .. });
+    let moved = |event: &ThreadEvent| {
+        use ThreadEvent::{ContextChanged, Switched, TurnCompleted};
+        matches!(event, Switched { .. } | ContextChanged { .. } | TurnCompleted { .. })
+    };
     let proxies = proxies.clone();
-    Rereads::follow(thread, served, move |thread| {
+    Rereads::follow(thread, moved, move |thread| {
         let proxies = proxies.clone();
         async move {
             let Some(asked) = thread.proxied() else { return };
             let account = proxies.account_of(&asked).await;
-            thread.set_pooled_account(&asked.connection, account);
+            thread.set_pooled_account(asked, account);
         }
     })
 }

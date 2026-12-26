@@ -1,4 +1,4 @@
-use crate::agent::{Agent, FromUser, Lister, RewindFuture, Turn, TurnFuture, TurnStart};
+use crate::agent::{Agent, FromUser, GoesOn, Lister, RewindFuture, Turn, TurnFuture, TurnStart};
 use lithium_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -86,6 +86,6 @@ impl Agent for TestAgent {
     }
 
     fn rewind(&mut self, _to: ItemId, _kept: usize) -> RewindFuture<'_> {
-        Box::pin(std::future::ready(Ok(())))
+        Box::pin(std::future::ready(Ok(GoesOn::InPlace)))
     }
 }

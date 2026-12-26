@@ -3,13 +3,14 @@
 
 use super::log::{Log, Shown};
 use super::{INTERRUPT_FIRST, INTERRUPTED, Record};
-use crate::agent::{self, Conversation, FromUser, TurnFailed, TurnOpener, TurnOutcome};
+use crate::agent::{self, Conversation, FromUser, GoesOn, TurnFailed, TurnOpener, TurnOutcome};
 use crate::delegation;
 use crate::subagents::Natives;
 use crate::usage::Count;
 use lithium_protocol::{
     AcceptedAnswers, Action, Answer, At, Attachment, BackgroundCommand, ContextUsage, Goal, Item, ItemId, ItemKind,
-    ItemState, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage, since_cleared,
+    ItemState, Limits, Question, Reply, Selection, Settings, Task, ThreadEvent, ThreadId, WaitingMessage,
+    since_cleared,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -518,11 +519,16 @@ impl TurnRecord {
         agents.all(|agent| agent == Some(first)).then(|| first.to_owned())
     }
 
-    /// The thread goes on with `agent`. False once the store has closed.
-    pub(super) fn switch(&self, agent: &str, selection: Option<Selection>, rewinds: bool) -> bool {
+    /// The thread goes on with `agent`, whose account has `limits`. False once the store has closed.
+    pub(super) fn switch(&self, agent: &str, selection: Option<Selection>, rewinds: bool, limits: Limits) -> bool {
         let mut state = self.0.peek();
         let (item, agent) = (state.log.next_id(), agent.to_owned());
-        state.log.publish(ThreadEvent::Switched { item, agent, selection, rewinds, at: None })
+        let switched = state.log.publish(ThreadEvent::Switched { item, agent, selection, rewinds, at: None });
+        if switched {
+            // With the switch, so that no one ever sees the agent's conversation beside another agent's connection.
+            state.log.show_limits(limits);
+        }
+        switched
     }
 
     /// What `agent` takes up as the thread first runs on it here.
@@ -788,8 +794,14 @@ impl TurnRecord {
     }
 
     /// Where it took effect, unless the store has closed.
-    pub(super) fn rewound(&self, message: ItemId) -> Option<At> {
+    pub(super) fn rewound(&self, message: ItemId, goes_on: GoesOn) -> Option<At> {
         let mut state = self.0.lock();
-        state.log.publish(ThreadEvent::Rewound { message }).then(|| state.log.at())
+        if !state.log.publish(ThreadEvent::Rewound { message }) {
+            return None;
+        }
+        if goes_on == GoesOn::Afresh {
+            state.log.begin_afresh();
+        }
+        Some(state.log.at())
     }
 }
