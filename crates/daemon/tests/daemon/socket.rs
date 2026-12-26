@@ -318,7 +318,13 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
 
 fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
     let (started_by, project, rewinds) = (started.started_by, started.project, started.rewinds);
-    Thread { started_by, project, limits: Limits::NoSource, rewinds, ..Thread::new(started.id, agent, folder) }
+    Thread {
+        started_by,
+        project,
+        limits: Limits::NoSource { pool: None },
+        rewinds,
+        ..Thread::new(started.id, agent, folder)
+    }
 }
 
 fn said(id: u64, text: &str, send_id: SendId) -> Item {

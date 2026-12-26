@@ -546,8 +546,12 @@ async fn open_direct_threads_use_a_required_proxy_and_return_to_their_logins_whe
         }
         first.exchange(&mut claude, "Hello").await;
         second.exchange(&mut codex, "Hello").await;
+        let required = (routing == ProxyRouting::Required).then_some(&connection.id);
         for thread in [&claude, &codex] {
             assert_eq!(conversation(thread).last(), Some(&(ItemKind::AssistantText, "Partial reply", false)));
+            // Whose limits an interface shows for the thread.
+            let pool = if let Limits::NoSource { pool } = &thread.limits { pool.as_ref() } else { None };
+            assert_eq!(pool, required, "{} by {routing:?}", thread.agent);
         }
         let saved = std::fs::read_to_string(launches.join("codex.provider")).unwrap();
         assert_eq!(saved.trim(), if routing == ProxyRouting::Required { "lithium-proxy" } else { "openai" });

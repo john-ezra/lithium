@@ -833,7 +833,7 @@ impl Page {
         let thread = conversation.thread();
         let theme = app.theme();
         let said = lithium_client::limits::with_context(
-            lithium_client::limits::text(&thread.limits, model.now()),
+            lithium_client::pool::text(&thread, model.offered(model.on()).as_ref(), model.now()),
             thread.context,
         );
         said.fitting(width.saturating_sub(usize::from(LEFT + RIGHT)), &Columns(app))

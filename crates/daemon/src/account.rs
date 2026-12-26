@@ -46,14 +46,17 @@ impl Drop for LimitsFollower {
 impl Account {
     /// `told` when the agent's provider tells of its limits; otherwise there is no source for them.
     pub(crate) fn new(told: bool) -> Self {
-        let limits = if told { Limits::NotYetKnown } else { Limits::NoSource };
         let launching = LaunchSetup::default();
+        let limits = launching.unheard(told);
         Self(Arc::new(Mutex::new(AccountState { limits, list: None, threads: Vec::new(), next: 0, launching })))
     }
 
-    pub(crate) fn telling(told: bool, list: ListSender) -> Self {
-        let account = Self::new(told);
-        account.lock().list = Some(list);
+    /// One whose limits are `unheard` until any are heard, as [`LaunchSetup::unheard`] says them.
+    pub(crate) fn telling(unheard: Limits, list: ListSender) -> Self {
+        let account = Self::new(false);
+        let mut held = account.lock();
+        (held.limits, held.list) = (unheard, Some(list));
+        drop(held);
         account
     }
 
@@ -104,7 +107,7 @@ impl Account {
         let mut known = match std::mem::replace(&mut held.limits, Limits::NotYetKnown) {
             Limits::Heard { windows } => windows,
             // What a program says of limits is not this account's, where nothing is.
-            Limits::NoSource => return held.limits = Limits::NoSource,
+            none @ Limits::NoSource { .. } => return held.limits = none,
             Limits::NotYetKnown | Limits::Unavailable => Vec::new(),
         };
         for limit in report {
@@ -117,9 +120,10 @@ impl Account {
         held.tell();
     }
 
-    pub(crate) fn reroute(&self, pooled: bool) {
+    /// Nothing heard over the route before is of the one its programs now start over.
+    pub(crate) fn reroute(&self, unheard: Limits) {
         let mut held = self.lock();
-        held.limits = if pooled { Limits::NoSource } else { Limits::NotYetKnown };
+        held.limits = unheard;
         held.tell();
     }
 
