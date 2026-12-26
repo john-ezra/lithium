@@ -332,8 +332,7 @@ impl Daemon {
                 (kept, _) => Conversation::kept(kept),
             };
             let mut seated = seating(&name, conversation).unwrap_or_else(|| {
-                let label =
-                    lithium_protocol::Account::permanent_name(&name).expect("only recognized agents are loaded");
+                let label = lithium_protocol::Account::label_from_id(&name).expect("only recognized agents are loaded");
                 Seated::removed(label)
             });
             // A subagent's child shows what its provider ran, and nothing more unless the subagent runs again.
@@ -1603,7 +1602,7 @@ mod tests {
         with_providers(&directory, |_, daemon| {
             let agents = daemon.agents();
             assert_eq!(agents.offered(), ["claude", "claude_work"]);
-            assert_eq!(agents.launching("claude_work").kept().unwrap().arguments, ["--verbose"]);
+            assert_eq!(agents.launching("claude_work").unwrap().kept().unwrap().arguments, ["--verbose"]);
             let settings = std::fs::read_to_string(&path).unwrap();
             assert!(!settings.contains("old-variable") && !settings.contains("old-key"));
             #[cfg(unix)]

@@ -46,16 +46,17 @@ pub struct Account {
 
 impl Account {
     /// What a saved agent ID still identifies without the machine's account list. Only separate logins and
-    /// CLIProxyAPI connections have permanent IDs. A named launch preset can reuse a former preset's ID.
-    pub fn permanent_name(id: &str) -> Option<&'static str> {
+    /// proxy connections have permanent IDs. A named launch preset can reuse a former preset's ID.
+    pub fn label_from_id(id: &str) -> Option<&'static str> {
         let (provider, rest) = id.split_once('-')?;
-        let connection = rest.strip_prefix("cliproxyapi-");
+        // Connections carried over from the original integration keep their first prefix.
+        let connection = rest.strip_prefix("proxy-").or_else(|| rest.strip_prefix("cliproxyapi-"));
         crate::hex::parse::<16>(connection.unwrap_or(rest))?;
         match (provider, connection.is_some()) {
             ("claude", false) => Some("Claude account"),
             ("codex", false) => Some("Codex account"),
-            ("claude", true) => Some("Claude via CLIProxyAPI"),
-            ("codex", true) => Some("Codex via CLIProxyAPI"),
+            ("claude", true) => Some("Claude proxy connection"),
+            ("codex", true) => Some("Codex proxy connection"),
             _ => None,
         }
     }

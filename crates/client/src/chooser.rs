@@ -139,7 +139,7 @@ pub struct RemovedAgent {
 pub fn removed_agent(facts: &impl Facts) -> Option<RemovedAgent> {
     facts.shown()?;
     let agent = facts.agent()?;
-    Account::permanent_name(&agent)?;
+    Account::label_from_id(&agent)?;
     let offer = facts.offered(facts.on())?;
     let name = offer.removed(&agent)?;
     Some(RemovedAgent { name, can_choose: offer.accounts.iter().any(Account::active) })
@@ -548,7 +548,7 @@ impl Chooser {
             && let Some(listed) = self.listed_models(models, &agent).into_iter().find(|listed| listed.id == model)
         {
             self.cursor = Some(Choice::Model(agent, listed));
-        } else if self.agent.as_ref().is_some_and(|agent| !self.agents.contains(agent)) {
+        } else if self.replacing_agent() {
             self.cursor = self.choices(models).into_iter().next();
         }
     }
@@ -740,9 +740,13 @@ impl Chooser {
         }
     }
 
+    fn replacing_agent(&self) -> bool {
+        self.agent.as_ref().is_some_and(|agent| !self.agents.contains(agent))
+    }
+
     /// Even a single replacement needs a name when choosing it will switch accounts.
     fn show_agent(&self) -> bool {
-        self.agents.len() > 1 || self.agent.as_ref().is_some_and(|agent| !self.agents.contains(agent))
+        self.agents.len() > 1 || self.replacing_agent()
     }
 
     fn model_rows(&self, models: &impl Models, rows: &mut Vec<Row>) {

@@ -165,7 +165,7 @@ impl Agents {
         let mut registry = self.registry.write().expect("the agents are consistent");
         if let Some(entry) = registry.agents.remove(id)
             && let Some(launching) = entry.launching
-            && let Some(name) = Account::permanent_name(id)
+            && let Some(name) = Account::label_from_id(id)
         {
             launching.remove(name);
         }
@@ -200,7 +200,7 @@ impl Agents {
     /// A disabled provider still owns its history. A removed, permanently identified entry leaves readable history.
     pub(crate) fn recognizes(&self, name: &str) -> bool {
         self.read().agents.get(name).is_some_and(|entry| entry.constructor.is_some())
-            || Account::permanent_name(name).is_some()
+            || Account::label_from_id(name).is_some()
     }
 
     /// Take the constructor and its launch setup together, before the entry can be removed.
@@ -210,8 +210,8 @@ impl Agents {
         Some((entry.constructor.clone()?, entry.launching.clone().unwrap_or_default(), entry.lister.is_some()))
     }
 
-    pub(crate) fn launching(&self, name: &str) -> LaunchSetup {
-        self.read().agents.get(name).and_then(|entry| entry.launching.clone()).unwrap_or_default()
+    pub(crate) fn launching(&self, name: &str) -> Option<LaunchSetup> {
+        self.read().agents.get(name)?.launching.clone()
     }
 
     pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
@@ -257,8 +257,8 @@ impl Agents {
                 format!("Check the provider for \"{agent}\" in Settings > Providers on this machine.")
             });
         }
-        if let Some(name) = Account::permanent_name(agent) {
-            return format!("{name} was removed. Choose another agent.");
+        if let Some(name) = Account::label_from_id(agent) {
+            return format!("The {name} was removed. Choose another agent.");
         }
         let known: Vec<&str> = registry.runnable().map(String::as_str).collect();
         format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", "))
@@ -306,7 +306,9 @@ impl Agents {
     pub(crate) fn forget_models(&self, agent: &str) {
         let setup = self.launching(agent);
         let mut models = self.models.lock().expect("the models are consistent");
-        setup.invalidate();
+        if let Some(setup) = setup {
+            setup.invalidate();
+        }
         models.remove(agent);
     }
 

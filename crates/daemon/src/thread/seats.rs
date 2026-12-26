@@ -3,7 +3,7 @@
 
 use super::{Record, fork};
 use crate::account::{Account, LimitsFollower};
-use crate::accounts::{LaunchSetup, LaunchState};
+use crate::accounts::LaunchState;
 use crate::agent::{self, Agent, Conversation, EndedFuture, Turn, TurnFailed, TurnFuture, TurnOpener, TurnStart};
 use crate::thread::TurnRecord;
 use crate::thread::log::Shown;
@@ -23,11 +23,7 @@ pub(crate) struct Seated {
 impl Seated {
     /// Retain the thread's selection and identity without constructing a provider on a different login.
     pub(crate) fn removed(name: &'static str) -> Self {
-        let launching = LaunchSetup::default();
-        launching.remove(name);
-        let account = Account::new(false);
-        account.launched(launching);
-        Self { agent: Box::new(Removed), account, chooses: true }
+        Self { agent: Box::new(Removed), account: Account::removed(name), chooses: true }
     }
 }
 

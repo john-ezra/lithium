@@ -57,6 +57,12 @@ impl Account {
         account
     }
 
+    pub(crate) fn removed(name: &'static str) -> Self {
+        let account = Self::new(false);
+        account.lock().launching.remove(name);
+        account
+    }
+
     pub(crate) fn launched(&self, launching: LaunchSetup) {
         self.lock().launching = launching;
     }

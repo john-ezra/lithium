@@ -174,9 +174,9 @@ impl<I> Row<I> {
     pub fn removal(&self, connection: &ProxyConnection) -> Option<(ProxyChange, String)> {
         let Self::Connection(_) = self else { return None };
         let question = format!(
-            "Remove the connection {}? Its saved management key is deleted, and its accounts' limits no longer show. \
-             You can still read its threads. Choose another agent in each to continue, even if you reconnect the \
-             same proxy. To pause this connection, switch it off.",
+            "Remove the connection {}? This deletes its saved management key and hides its accounts’ limits. \
+             Its threads stay readable. To continue a thread, choose another agent, even if you reconnect the same \
+             proxy. To pause the connection, switch it off.",
             connection.name
         );
         Some((ProxyChange::Remove { connection: connection.id.clone() }, question))

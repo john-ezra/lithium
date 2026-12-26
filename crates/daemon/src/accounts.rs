@@ -146,7 +146,7 @@ impl LaunchState {
 }
 
 fn removed(name: &str) -> String {
-    format!("{name} was removed. Choose another agent with /model to continue.")
+    format!("The {name} was removed. Choose another agent with /model to continue.")
 }
 
 /// A provider process opened before a refresh may still be using the previous login.

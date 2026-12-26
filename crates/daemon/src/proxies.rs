@@ -303,7 +303,7 @@ impl Proxies {
                 };
                 let id = entry_id(provider, &connection);
                 entries.push(lithium_protocol::Account {
-                    enabled: agents.launching(&id).enabled(),
+                    enabled: agents.launching(&id).is_some_and(|setup| setup.enabled()),
                     id,
                     provider: kind.to_owned(),
                     name: format!("{name} · {}", of.name),
@@ -371,9 +371,9 @@ impl Proxies {
                 let entry = entry_id(provider, &id);
                 if removes {
                     agents.remove(&entry);
-                } else {
+                } else if let Some(setup) = agents.launching(&entry) {
                     // A program a thread keeps open started by what the connection said before.
-                    agents.launching(&entry).restart_programs();
+                    setup.restart_programs();
                 }
                 agents.forget_models(&entry);
             }

@@ -143,7 +143,7 @@ pub fn provider_name(kind: &str) -> &str {
         "claude" => "Claude",
         "codex" => "Codex",
         "antigravity" => "Antigravity",
-        other => Account::permanent_name(other).unwrap_or(other),
+        other => Account::label_from_id(other).unwrap_or(other),
     }
 }
 

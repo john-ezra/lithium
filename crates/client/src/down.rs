@@ -91,14 +91,14 @@ pub fn provider_notice(facts: &impl Facts, key: Option<&str>) -> Option<String> 
     }
     let chooser::RemovedAgent { name, can_choose } = chooser::removed_agent(facts)?;
     if !facts.thread_shown()?.allows(Action::Send) {
-        return Some(format!("{name} was removed."));
+        return Some(format!("The {name} was removed."));
     }
     let next = if can_choose {
-        format!("Choose another agent{} to continue.", shortcut())
+        format!("Choose another agent{}.", shortcut())
     } else {
         "Enable a provider in Settings > Providers, then choose another agent.".to_owned()
     };
-    Some(format!("{name} was removed. {next}"))
+    Some(format!("The {name} was removed. {next}"))
 }
 
 /// What is said of the threads a daemon has on disk and does not list, so that none goes missing unsaid. `home` is the
