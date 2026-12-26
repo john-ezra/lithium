@@ -15,7 +15,7 @@ use crate::daemons::DaemonOffer;
 use crate::data::{BackgroundCommand, ContextUsage, IssueLink, Limits, PooledAccount, PullRequestLink};
 use crate::data::{PullRequestStanding, TerminalHint, Thread, Todo};
 use crate::keys::Command;
-use crate::limits::{Fill, Gauge, LimitGauges, NOT_AVAILABLE, NOT_YET_KNOWN, fill, gauges};
+use crate::limits::{Fill, Gauge, LimitGauges, NOT_AVAILABLE, NOT_YET_KNOWN, averaged_gauges, fill, gauges};
 use crate::machine::ThreadAt;
 use crate::palette::Tone;
 use crate::panes::{Companion, FileId, Panes, PullRequestId};
@@ -44,6 +44,9 @@ const POOLED_MOST: usize = 4;
 
 /// Beside the pooled account a thread is on.
 const ON_ACCOUNT: &str = "this thread";
+
+/// Beside a pool whose windows say several accounts as one, after how many.
+const AVERAGE: &str = "average";
 
 /// The list of prices that comes with the daemon has none for the model.
 const UNPRICED: &str = "no price";
@@ -107,8 +110,9 @@ pub enum Section<'a> {
     Context(Context),
     /// Of the thread, on an account of its provider's own.
     Limits(LimitGauges),
-    /// Of the thread, through a proxy connection: the pool as one, then what is in it. A conversation goes on when the
-    /// proxy moves it off a full account, so the pool is what the thread has left.
+    /// Of the thread, through a proxy connection: the pool as one, then what is in it, where that is more than the one
+    /// account the pool's own windows say already. A conversation goes on when the proxy moves it off a full account,
+    /// so the pool is what the thread has left.
     PoolLimits {
         pool: AccountLimits,
         under: UnderPool,
@@ -237,7 +241,8 @@ impl Context {
 pub enum UnderPool {
     /// The one the thread is on, whole as the pool is.
     On(AccountLimits),
-    /// Every one, where the proxy does not say which the thread is on. Each says no more than its meters.
+    /// Every one, where the proxy does not say which the thread is on. Each says no more than its meters. None under a
+    /// pool of one account, or one with none to show.
     Any(Listed<AccountLimits>),
 }
 
@@ -400,7 +405,8 @@ fn thread_limits(limits: &Limits, now: u64) -> Option<Section<'static>> {
 }
 
 fn pool_limits(pool: &Pool, now: u64) -> Section<'static> {
-    let pooled = pool.pooled.as_ref().ok();
+    // A pool of one account is that account, which under it would only be said again.
+    let pooled = pool.pooled.as_ref().ok().filter(|pooled| pooled.accounts.len() > 1);
     let account = |(name, account): &(String, &PooledAccount)| account_limits(name, &account.limits, now);
     let under = match pooled.and_then(Pooled::on) {
         Some(on) => UnderPool::On(noted(ON_ACCOUNT, account(on))),
@@ -442,8 +448,12 @@ fn whole_pool(pool: &Pool, now: u64) -> AccountLimits {
     match &pool.pooled {
         Err(why) => AccountLimits { name: name.clone(), beside: None, windows: Vec::new(), why: Some(why.said()) },
         Ok(pooled) => {
-            let said = account_limits(name, &pooled.limits, now);
-            if said.windows.is_empty() { said } else { noted(&pooled.covers(), said) }
+            let (limits, covers) = match pooled.averaged() {
+                true => (averaged_gauges(&pooled.limits, now), format!("{} · {AVERAGE}", pooled.covers())),
+                false => (gauges(&pooled.limits, now), pooled.covers()),
+            };
+            let said = gauged(name, limits);
+            if said.windows.is_empty() { said } else { noted(&covers, said) }
         }
     }
 }
@@ -455,7 +465,11 @@ fn noted(note: &str, said: AccountLimits) -> AccountLimits {
 }
 
 fn account_limits(name: &str, limits: &Limits, now: u64) -> AccountLimits {
-    let (windows, beside) = match gauges(limits, now) {
+    gauged(name, gauges(limits, now))
+}
+
+fn gauged(name: &str, limits: LimitGauges) -> AccountLimits {
+    let (windows, beside) = match limits {
         LimitGauges::Unknown(why) => (Vec::new(), Some(why.to_owned())),
         LimitGauges::Heard { windows, .. } if windows.is_empty() => (windows, Some(NOT_AVAILABLE.to_owned())),
         LimitGauges::Heard { windows, age } => (windows, age),

@@ -100,6 +100,16 @@ pub enum LimitGauges {
 
 /// `now` is seconds since the Unix epoch.
 pub fn gauges(limits: &Limits, now: u64) -> LimitGauges {
+    gauges_resetting(limits, now, Window::reset)
+}
+
+/// As [`gauges`], of what several accounts have as one. A window's reset is then the soonest of theirs, when only that
+/// account's share of what is used comes back, so it is said as the first of them.
+pub fn averaged_gauges(limits: &Limits, now: u64) -> LimitGauges {
+    gauges_resetting(limits, now, Window::first_reset)
+}
+
+fn gauges_resetting(limits: &Limits, now: u64, reset: fn(&Window) -> Option<String>) -> LimitGauges {
     let windows = match limits {
         Limits::NoSource { .. } => return LimitGauges::Unknown(NO_SOURCE),
         Limits::NotYetKnown => return LimitGauges::Unknown(NOT_YET_KNOWN),
@@ -110,7 +120,7 @@ pub fn gauges(limits: &Limits, now: u64) -> LimitGauges {
     let age = age(&windows.iter().collect::<Vec<_>>(), now);
     let gauge = |window: Window| Gauge {
         used: window.used.map(|used| (used, tone(Some(used)))),
-        reset: window.reset(),
+        reset: reset(&window),
         name: window.name,
     };
     LimitGauges::Heard { windows: windows.into_iter().map(gauge).collect(), age }
@@ -330,6 +340,13 @@ impl Window {
             Reset::Unknown => None,
             Reset::In(left) => Some(format!("resets in {}", duration(left))),
             Reset::Passed => Some("has reset".to_owned()),
+        }
+    }
+
+    fn first_reset(&self) -> Option<String> {
+        match self.resets {
+            Reset::In(left) => Some(format!("first reset in {}", duration(left))),
+            Reset::Unknown | Reset::Passed => self.reset(),
         }
     }
 
