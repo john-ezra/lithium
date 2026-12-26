@@ -116,6 +116,10 @@ pub struct Send {
 /// to the agent as [`ThreadEvent::Steering`], and joins the turn as [`ThreadEvent::Steered`] once the agent takes it in.
 /// A message that changes the agent or its settings waits for a turn of its own. An agent that cannot steer,
 /// a turn that ends first, and a command such as `/compact` also leave the message waiting.
+///
+/// Of a message the agent was given so and has yet to take in, it asks that the agent read it now, whatever the turn is
+/// doing: the agent breaks off what it runs to take the message in, or else the turn ends, as interrupted, and the
+/// message is answered next. Either way no other message is held.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendNow {
     pub thread: ThreadId,

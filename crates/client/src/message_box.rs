@@ -54,7 +54,7 @@ pub struct Stands {
     pub holds_queue: bool,
     /// Whether a message of the user's waits.
     pub users_waiting: bool,
-    /// Whether the message Send now would take can join this turn.
+    /// Whether the message Send now would take can join this turn, or the turn's agent holds it unread.
     pub can_send_now: bool,
     /// Whether the box holds words, not only space.
     pub typed: bool,

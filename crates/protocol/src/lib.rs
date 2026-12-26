@@ -2859,6 +2859,12 @@ impl Thread {
         self.waiting.iter().any(|waiting| waiting.id == message && !waiting.steering) && !self.is_wake(message)
     }
 
+    /// One of the user's that the agent's program has, sent into the running turn, and has yet to take in. It is no
+    /// longer theirs to change or remove, and can only be read sooner, as [`request::SendNow`] says.
+    pub fn waits_to_be_read(&self, message: ItemId) -> bool {
+        self.waiting.iter().any(|waiting| waiting.id == message && waiting.steering) && !self.is_wake(message)
+    }
+
     /// A child thread's first message, the task its parent's agent gave it. Its project's setup may come before it.
     pub fn parent_task(&self) -> Option<ItemId> {
         self.delegated_from.as_ref()?;

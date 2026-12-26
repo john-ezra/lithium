@@ -54,6 +54,8 @@ pub(super) struct SearchTarget {
     project: Option<ProjectAt>,
     placement: Option<lithium_client::data::ThreadPlace>,
     queued: Vec<ItemId>,
+    /// Those the running turn's agent holds, which sending now has it read.
+    unread: Vec<ItemId>,
     turn: Option<ItemId>,
     unseen: Option<(ItemId, bool)>,
     request: Option<conversation::ReviewTarget>,
@@ -63,7 +65,9 @@ impl SearchTarget {
     pub(super) fn still_applies(&self, command: Command, current: &Self) -> bool {
         self.origin == current.origin
             && match command {
-                Command::SendNow => self.turn == current.turn && self.queued == current.queued,
+                Command::SendNow => {
+                    self.turn == current.turn && self.queued == current.queued && self.unread == current.unread
+                }
                 Command::EditQueued => self.queued == current.queued,
                 Command::Review => self.request == current.request,
                 Command::Stop => self.turn == current.turn,
@@ -232,6 +236,10 @@ impl Screen {
             .iter()
             .flat_map(|t| t.waiting.iter().filter(|item| t.users_waiting(item.id)).map(|item| item.id))
             .collect();
+        let unread = thread
+            .iter()
+            .flat_map(|t| t.waiting.iter().filter(|item| t.waits_to_be_read(item.id)).map(|item| item.id))
+            .collect();
         let placement = match row {
             Some(Spot::Thread(id)) => self.list.read().threads.get(&id).map(|thread| thread.place),
             None => thread.as_ref().map(|thread| thread.place),
@@ -243,6 +251,7 @@ impl Screen {
             destinations: HashMap::new(),
             project: self.action_project(app),
             queued,
+            unread,
             unseen: thread.as_ref().and_then(|t| Some((t.ended?, t.unseen()))),
             turn: thread.and_then(|thread| thread.running_turn),
             request: match child {

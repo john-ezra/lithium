@@ -405,6 +405,10 @@ pub enum FromUser {
     /// it only where its program reads it between tool calls and leaves what runs alone. One whose program would end
     /// what it runs to read it passes over this.
     Notice(ItemId),
+    /// The user wants a message read now that the agent's program holds unread, given with [`Turn::steer`] in this
+    /// turn. An agent whose program can break off what it runs to take the message in asks that of it, and the turn
+    /// goes on. Any other ends the turn with [`Turn::restart_with`].
+    ReadNow(ItemId),
 }
 
 pub(crate) enum TurnOpener {
@@ -565,6 +569,12 @@ impl Turn {
     /// taken in already.
     pub fn steered(&mut self, message: ItemId) {
         self.record.steered(message);
+    }
+
+    /// Ends the turn as interrupted, which [`Self::from_user`] then reports, so that `message` is answered next. For
+    /// an agent whose program cannot be made to read at once what [`Self::steer`] gave it.
+    pub fn restart_with(&mut self, message: ItemId) {
+        self.record.restart_with(message);
     }
 
     pub fn attached(&self, attachments: &[Attachment]) -> Vec<Attached> {
