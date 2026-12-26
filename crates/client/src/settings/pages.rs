@@ -188,7 +188,7 @@ pub struct Host {
     pub up: bool,
     /// Its accounts, once its daemon has offered them and while it is up.
     pub accounts: Option<Vec<Account>>,
-    /// Its CLIProxyAPI connections, as its daemon offers them with the accounts.
+    /// Its proxy connections, as its daemon offers them with the accounts.
     pub proxies: Vec<ProxyConnection>,
 }
 
@@ -324,7 +324,7 @@ impl<T> Providers<'_, T> {
         let Some(accounts) = &host.accounts else { return lines };
         lines.push(choice(Choice::Accounts(host.machine), "Launch options", "Accounts, presets and arguments", false));
         let found = fit.one_line(&proxies::summary(&host.proxies));
-        lines.push(choice(Choice::Proxies(host.machine), "CLIProxyAPI", found, false));
+        lines.push(choice(Choice::Proxies(host.machine), "Proxies", found, false));
         if host.machine == self.on {
             lines.push(choice(Choice::Writer, "Text generation model", writes(self, accounts, fit), false));
         }

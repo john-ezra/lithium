@@ -135,7 +135,7 @@ pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 
-pub const CLIPROXYAPI: &str = "cliproxyapi";
+pub const PROXIES: &str = "proxies";
 
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +157,7 @@ impl Hello {
                 ADD_CHECKOUT.into(),
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
-                CLIPROXYAPI.into(),
+                PROXIES.into(),
             ],
         }
     }
@@ -484,7 +484,7 @@ pub struct Workspace {
     pub choosing: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<Account>,
-    /// The CLIProxyAPI connections the machine keeps, each with what it last read of the accounts its proxy pools.
+    /// The proxy connections the machine keeps, each with what it last read of the accounts its proxy pools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proxies: Vec<ProxyConnection>,
     pub projects: Vec<Project>,
@@ -539,7 +539,7 @@ pub enum WorkspaceUpdate {
         agent: String,
         remembered: RememberedChoice,
     },
-    /// Replaces the agents, those choosing, the accounts and the CLIProxyAPI connections, whenever an account or a
+    /// Replaces the agents, those choosing, the accounts and the proxy connections, whenever an account or a
     /// connection changes or limits are told of either.
     Accounts {
         agents: Vec<String>,

@@ -1,4 +1,4 @@
-//! The CLIProxyAPI connections of a machine: connecting a proxy, and renaming, moving, switching off or removing a
+//! The proxy connections of a machine: connecting a proxy, and renaming, moving, switching off or removing a
 //! connection. Each connection's row says what the machine found at its proxy, as soon as it has asked.
 
 use crate::click::{Clicks, PointerAction, RowClick};
@@ -262,9 +262,8 @@ impl Proxies {
         self.about.fg(theme.muted);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.title.set_text(
-            self.machine.as_ref().map_or_else(|| "CLIProxyAPI".to_owned(), |on| format!("CLIProxyAPI on {on}")),
-        );
+        self.title
+            .set_text(self.machine.as_ref().map_or_else(|| "Proxies".to_owned(), |on| format!("Proxies on {on}")));
         let connections = self.connections();
         let asked = self.asked(app, &connections);
         let (prompt, about) = match (&self.asking, &asked) {
@@ -373,7 +372,7 @@ impl Dialog for Proxies {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in CLIProxyAPI", self.named.all())
+        ("Here, in the proxies", self.named.all())
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {

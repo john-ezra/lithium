@@ -79,7 +79,7 @@ pub struct SideChat {
 /// Opens the workspace's stream: what the daemon lists and offers, whole, then each change to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
-    /// Whether the CLIProxyAPI connections come with their addresses. Only an interface asks, to show the machine's
+    /// Whether the proxy connections come with their addresses. Only an interface asks, to show the machine's
     /// connections: a daemon or an agent that reads the workspace is told none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub proxy_addresses: bool,
@@ -649,8 +649,8 @@ pub struct ChangeAccount {
     pub change: AccountChange,
 }
 
-/// Answered once the daemon's file of CLIProxyAPI connections holds the change, which [`WorkspaceUpdate::Accounts`]
-/// tells; refused when nothing changes. Only of a daemon that offers [`crate::CLIPROXYAPI`].
+/// Answered once the daemon's file of proxy connections holds the change, which [`WorkspaceUpdate::Accounts`]
+/// tells; refused when nothing changes. Only of a daemon that offers [`crate::PROXIES`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeProxy {
     pub change: crate::ProxyChange,
@@ -658,7 +658,7 @@ pub struct ChangeProxy {
 
 /// What the connection's proxy calls each account it pools, as it last listed them. Asked only when the user asks to
 /// see the accounts, and answered only to the interface that asked. Only of a daemon that offers
-/// [`crate::CLIPROXYAPI`].
+/// [`crate::PROXIES`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PooledAccounts {
     pub connection: String,

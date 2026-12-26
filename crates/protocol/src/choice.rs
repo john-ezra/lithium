@@ -89,7 +89,9 @@ impl Writer {
     }
 }
 
-/// By provider and model ID. A removal has to outlive a machine that still holds the star.
+/// By entry and model ID, an entry being what lists models in the picker: a provider's first account, told by the
+/// provider's name as every machine has it, or any other account or connection of the provider, told by
+/// [`Favorites::named`]. A removal has to outlive a machine that still holds the star.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Favorites(BTreeMap<String, BTreeMap<String, Star>>);
 
@@ -118,20 +120,27 @@ impl Favorites {
         self.0.is_empty()
     }
 
-    fn last(&self, provider: &str, model: &str) -> Option<Star> {
-        self.0.get(provider)?.get(model).copied()
+    /// An entry that is not its provider's first account. Its id is its machine's own, so it is told by the user's
+    /// name for it, and entries of one name on different machines share their stars. No provider's name holds a `/`,
+    /// so no two entries are told alike.
+    pub fn named(provider: &str, name: &str) -> String {
+        format!("{provider}/{name}")
     }
 
-    pub fn contains(&self, provider: &str, model: &str) -> bool {
-        self.last(provider, model).is_some_and(|star| star.starred)
+    fn last(&self, entry: &str, model: &str) -> Option<Star> {
+        self.0.get(entry)?.get(model).copied()
+    }
+
+    pub fn contains(&self, entry: &str, model: &str) -> bool {
+        self.last(entry, model).is_some_and(|star| star.starred)
     }
 
     /// Only the change, later than any change to this model the user has seen.
-    pub fn toggle(&self, provider: String, model: String, now_ms: u64) -> Self {
-        let last = self.last(&provider, &model);
+    pub fn toggle(&self, entry: String, model: String, now_ms: u64) -> Self {
+        let last = self.last(&entry, &model);
         let changed_ms = last.map_or(now_ms, |star| now_ms.max(star.changed_ms.saturating_add(1)));
         let star = Star { changed_ms, starred: !last.is_some_and(|star| star.starred) };
-        Self(BTreeMap::from([(provider, BTreeMap::from([(model, star)]))]))
+        Self(BTreeMap::from([(entry, BTreeMap::from([(model, star)]))]))
     }
 
     /// At the same millisecond a removal wins, whichever machine hears it first.
@@ -140,11 +149,11 @@ impl Favorites {
             return false;
         }
         let mut changed = false;
-        for (provider, models) in &other.0 {
+        for (entry, models) in &other.0 {
             for (model, &star) in models {
                 let rank = |s: Star| (s.changed_ms, !s.starred);
-                if self.last(provider, model).is_none_or(|held| rank(star) > rank(held)) {
-                    self.0.entry(provider.clone()).or_default().insert(model.clone(), star);
+                if self.last(entry, model).is_none_or(|held| rank(star) > rank(held)) {
+                    self.0.entry(entry.clone()).or_default().insert(model.clone(), star);
                     changed = true;
                 }
             }

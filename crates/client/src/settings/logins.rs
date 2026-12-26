@@ -112,7 +112,7 @@ impl<T> Default for Logins<T> {
     }
 }
 
-/// Whether the account has a sign-in of the provider's. An entry that runs through a CLIProxyAPI connection has none.
+/// Whether the account has a sign-in of the provider's. An entry that runs through a proxy connection has none.
 pub fn available(account: &Account) -> bool {
     matches!(account.provider.as_str(), "claude" | "codex") && account.active() && account.through.is_none()
 }
