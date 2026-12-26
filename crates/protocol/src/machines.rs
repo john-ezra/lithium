@@ -22,7 +22,7 @@
 //!   a specific role. The full member submits the admission to its hub.
 //! - [`TAILNET_PAIRING`]: `Noise_XX_25519_ChaChaPoly_BLAKE2s`, which proves nothing itself: the target goes on only
 //!   where its own Tailscale says the connection's source is a device of its own user. The caller then sends
-//!   [`JOIN_AT`] and a port, or [`JOIN`]. The target requires local approval for this caller before admission.
+//!   [`JOIN_AT`] and a port, or [`JOIN`]. A full member must approve the caller and its role before admission.
 //! - [`LINK`]: `Noise_IK_25519_ChaChaPoly_BLAKE2s`, so that the target learns which member calls before it answers.
 //!   The caller proves its introduction in the first encrypted frame. Once accepted, both ends can open
 //!   independent work streams until the link breaks, and each stream is served by the kind the hub last gave its
@@ -135,8 +135,9 @@ pub const MACHINES_VERSION: u32 = 17;
 const RELEASE: &str = "release_v1";
 pub const PAIRING_LINKS: &str = "pairing_links";
 pub const REVIEW_PAIRING: &str = "review_pairing";
+pub const PAIRING_WAIT: &str = "pairing_wait";
 const STOP: &str = "stop_v1";
-pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS, REVIEW_PAIRING, STOP];
+pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS, REVIEW_PAIRING, PAIRING_WAIT, STOP];
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,7 +297,7 @@ pub enum MachinesRequest {
         name: String,
         kind: MachineKind,
     },
-    /// Approve one Tailscale request. The same device must reconnect before the request expires.
+    /// Approve one live Tailscale request from this machine or another full member.
     Approve {
         id: u32,
         kind: MachineKind,
@@ -383,9 +384,19 @@ pub enum MachinesRequest {
     },
 }
 
+impl MachinesRequest {
+    pub fn waits_for_approval(&self) -> bool {
+        matches!(self, Self::PairTailnet { .. }) || matches!(self, Self::ConfirmPairing { plan } if plan.code.is_none())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MachinesAnswer {
+    /// With PAIRING_WAIT, a Tailscale join can report its number before the final answer on this connection.
+    PairingPending {
+        id: u32,
+    },
     Discovered {
         previews: Vec<PairingPreview>,
     },
@@ -577,7 +588,7 @@ pub struct UnusedCode {
     pub expires: u64,
 }
 
-/// A request from a device on this user's Tailscale account. Only shown on the accepting machine.
+/// A request from a device on this user's Tailscale account. A group shares it only with full members.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRequest {
     pub id: u32,

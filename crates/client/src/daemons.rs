@@ -1004,7 +1004,10 @@ impl Daemons {
         if self.stop_reading_stream(ticket) {
             return;
         }
-        let Some(machine) = ticket.link() else { return };
+        let Some(machine) = ticket.link() else {
+            self.transport.get_mut().cancel_pairing(ticket.request);
+            return;
+        };
         let asked = self.asked.get_mut().get_mut(&machine).and_then(|asked| asked.get_mut(&RequestId(ticket.request)));
         if let Some(asked) = asked {
             asked.told = false;
@@ -1016,8 +1019,8 @@ impl Daemons {
         self.send(machine, message).then_some(()).ok_or(NotSent::Down)
     }
 
-    /// Of a command about the group, asked of this machine's daemon on a connection of its own, the ticket its one
-    /// answer comes back under. It is always sent: a connection that cannot be made, or that ends before the daemon
+    /// Of a command about the group, asked of this machine's daemon on a connection of its own, the ticket its
+    /// answers come back under. It is always sent: a connection that cannot be made, or that ends before the daemon
     /// answers, is told as that answer.
     pub(crate) fn ask_group(&self, asked: MachinesRequest) -> Ticket {
         let ticket = Ticket::apart(next_request());

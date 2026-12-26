@@ -11,7 +11,7 @@ const HELP: &str = "\
 Usage: lithiumd pair <action>
 
   --requests                     List incoming Tailscale requests
-  --approve <id> [--as <kind>]   Approve one request, then retry from that device
+  --approve <id> [--as <kind>]   Approve a pending request and its role
   --allow <name> [--as <kind>]   Create a one-use link valid for five minutes
   --revoke <number>              Revoke an unused link
   --reachable-by code|tailscale  Require a link or also accept pairing requests
@@ -103,9 +103,7 @@ async fn run(args: &[&str]) -> Result<String, String> {
             Ok(with_status(&mut daemon, "Removed the machine from the group.".to_owned()).await)
         }
         MachinesAnswer::Done if args[0] == "--revoke" => Ok("Link revoked.".into()),
-        MachinesAnswer::Done if let Some(request) = approving => {
-            Ok(format!("{} Retry from that device before the request expires.", request.approved_as(kind)))
-        }
+        MachinesAnswer::Done if let Some(request) = approving => Ok(request.approved_as(kind)),
         MachinesAnswer::Code { id, code, listening, .. } => {
             if listening.is_empty() {
                 return Err("No listening address. Run lithiumd pair --reachable-by tailscale or lithiumd pair --lan on, then create a new link.".into());

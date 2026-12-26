@@ -78,6 +78,10 @@ impl Asking for Asks<'_> {
         }
     }
 
+    fn stop_hearing(&mut self, ticket: Ticket) {
+        self.client.stop_hearing(ticket);
+    }
+
     fn release_status(&mut self) -> Ticket {
         self.client.manage_release(None, ReleaseAction::Status)
     }
@@ -359,8 +363,8 @@ impl View for Machines {
         cx.notify();
     }
 
-    fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.model.hidden();
+    fn put_away(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.with(cx, |model, asks| model.close(asks));
     }
 
     fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {

@@ -4,7 +4,7 @@
 use super::noise::PublicKey;
 use super::roster::Roster;
 use super::{Machines, lock};
-use lithium_protocol::machines::Member;
+use lithium_protocol::machines::{Member, PairingRequest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +17,8 @@ pub(super) struct Links {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     direct: BTreeSet<PublicKey>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) pairing_requests: Vec<PairingRequest>,
     // Older subscribers require this empty map. Never accept secondhand reports.
     #[serde(skip_deserializing)]
     reports: BTreeMap<PublicKey, ()>,
@@ -46,6 +48,18 @@ impl Links {
     pub fn snapshot(&self, roster: &Roster) -> Snapshot {
         let direct = self.open.values().map(|(key, _)| *key).filter(|key| roster.is_member(key)).collect();
         Snapshot { direct, ..Snapshot::default() }
+    }
+
+    pub(super) fn hub_requests(&self, hub: PublicKey) -> Vec<PairingRequest> {
+        let now = super::since_epoch(std::time::SystemTime::now());
+        self.open
+            .values()
+            .find_map(|(peer, report)| (*peer == hub).then_some(&report.as_ref()?.pairing_requests))
+            .into_iter()
+            .flatten()
+            .filter(|request| request.expires > now)
+            .cloned()
+            .collect()
     }
 
     pub fn members(&self, roster: &Roster) -> Vec<Member> {

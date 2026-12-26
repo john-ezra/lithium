@@ -129,7 +129,7 @@ impl Drop for Daemon {
 }
 
 async fn said_of(machines: &Arc<Machines>, request: MachinesRequest) -> MachinesAnswer {
-    match machines.answer(request, async |_: &str| (0, 0)).await {
+    match machines.answer(request, None, async |_: &str| (0, 0)).await {
         MachinesReply::Said(answer) => answer,
         MachinesReply::Linked(_) => panic!("linked where an answer was due"),
     }

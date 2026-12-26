@@ -121,7 +121,7 @@ Open **Settings > Machines**, or search with `Leader f f`, to form a group with 
 Connect only your own machines: full members can run agents with the accounts signed in on other machines, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) forbid letting anyone else use yours.
 
 - **Hub.** Pick a machine that usually stays online. It manages group settings, passes along update requests and introduces machines for direct work. Open connections stay usable if the hub goes offline.
-- **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account. Approve the device in **Settings > Machines** before it can join.
+- **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account. To join a group, request access once. Approve the device and its role in **Settings > Machines** on any Controller or machine set to Both. Pairing finishes automatically.
 - **Local network.** Shares a one-time pairing link valid for five minutes via **Create pairing link** in search.
 - **Machine kinds.** New members default to **Worker**. Set a laptop to **Controller** to send work without local agents, a build box to **Worker** for delegated tasks, or **Both** to host projects and start threads. See [machine kinds](docs/TECHNICAL.md#what-a-machine-is-for).
 

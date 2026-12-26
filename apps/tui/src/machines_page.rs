@@ -20,6 +20,8 @@ use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
 use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark, Width};
 use lithium_client::palette::Tone;
+use lithium_client::response::Response;
+use lithium_client::response::machines::MachinesResponse;
 use lithium_client::revision::Revision;
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -65,6 +67,10 @@ impl Asking for Asks<'_> {
         };
         self.0.hear(ticket);
         ticket
+    }
+
+    fn stop_hearing(&mut self, ticket: Ticket) {
+        self.0.stop_hearing(ticket);
     }
 
     fn release_status(&mut self) -> Ticket {
@@ -440,6 +446,9 @@ impl Feature for MachinesPage {
         };
         let fit = TerminalFit { app, inside: 0 };
         let confirming = self.model.confirming(&fit).is_some();
+        if matches!(answer, Some(Response::Machines(MachinesResponse::PairingPending { .. }))) {
+            cx.hear(ticket);
+        }
         self.model.heard(ticket, answer, &mut Asks(cx), &fit);
         if !confirming {
             self.confirm(app);
@@ -471,8 +480,8 @@ impl Dialog for MachinesPage {
         ("Here, among the machines", self.named.all())
     }
 
-    fn hidden(&mut self, _: &App, _: &mut dyn DialogSurroundings) {
-        self.model.hidden();
+    fn hidden(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
+        self.model.close(&mut Asks(around));
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {

@@ -19,8 +19,8 @@ Usage: lithium pair <action>
 
 Join a group:
   --allow <name> [--as <kind>] Create a one-use, five-minute invitation
-  --requests                   List Tailscale requests on this machine
-  --approve <id> [--as <kind>] Approve a device, then retry from that device
+  --requests                   List pending Tailscale requests
+  --approve <id> [--as <kind>] Approve a pending request and its role
   <name> <ip:port> <code>      Pair by code
   <name> <link>                Pair by link
   --tailscale                  List your Tailscale devices
@@ -247,7 +247,13 @@ fn tailnet_pairing(args: &[&str]) -> Result<PairCommand, String> {
 
 pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Path) -> Result<String, String> {
     let mut link = Link::connect_for_machines(path).await.map_err(|error| error.to_string())?;
-    let answer = answered(command.clone().ask(&mut link, kind).await)?;
+    let mut answer = answered(command.clone().ask(&mut link, kind).await)?;
+    if let MachinesResponse::PairingPending { id } = answer {
+        eprintln!(
+            "Waiting for approval of request {id}. In Settings > Machines on the other machine or any Controller or Both in its group, approve within five minutes. Press Ctrl+C to cancel."
+        );
+        answer = answered(link.finish_pairing().await)?;
+    }
     match (command, answer) {
         (PairCommand::Hub(_), MachinesResponse::Hub(summary)) => Ok(summary),
         (PairCommand::Allow(name, kind), MachinesResponse::Code { id, code, seconds, listening }) => {
