@@ -2818,6 +2818,22 @@ impl Thread {
         }
     }
 
+    /// Steering sends only the message. A fresh choice must match both the thread's choice and the permissions
+    /// the program reports, which can change during a turn, for example after a session grant.
+    pub fn can_steer_with(&self, agent: Option<&str>, selection: Option<&Selection>) -> bool {
+        if agent.is_some_and(|agent| agent != self.agent) {
+            return false;
+        }
+        let Some(chosen) = selection else { return true };
+        self.selection.as_ref() == Some(chosen)
+            && self.settings.runtime_mode.is_none_or(|mode| mode == chosen.mode && !chosen.plan)
+            && (!self.settings.plan || chosen.plan)
+    }
+
+    pub fn can_steer(&self, message: &WaitingMessage) -> bool {
+        self.can_steer_with(message.agent.as_deref(), message.selection.as_ref())
+    }
+
     pub fn next_waiting(&self) -> Option<&WaitingMessage> {
         self.waiting.iter().find(|waiting| !waiting.held)
     }
