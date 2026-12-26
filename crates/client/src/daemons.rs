@@ -26,8 +26,9 @@ use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, S
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
-    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, RememberedChoice, Replied,
-    RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
+    Favorites, GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection,
+    RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload,
+    Writer, request,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -482,7 +483,7 @@ pub struct DaemonOffer {
     /// As [`Workspace::agents_start_fast`](lithium_protocol::Workspace::agents_start_fast).
     pub agents_start_fast: bool,
     pub accounts: Vec<Account>,
-    /// The CLIProxyAPI connections the machine keeps, each with what it last read of the accounts its proxy pools.
+    /// The proxy connections the machine keeps, each with what it last read of the accounts its proxy pools.
     pub proxies: Vec<ProxyConnection>,
     pub writer: Option<WriterOffer>,
     /// Threads without a project are known by starting in it.
@@ -523,10 +524,18 @@ impl DaemonOffer {
         (!self.accounts.is_empty() && !self.accounts.iter().any(|account| account.id == agent)).then_some(name)
     }
 
-    /// The provider of the agent's account, or the agent itself where it has none listed.
-    pub fn provider_of(&self, agent: &str) -> String {
-        let account = self.accounts.iter().find(|account| account.id == agent);
-        account.map_or(agent, |account| account.provider.as_str()).to_owned()
+    /// The entry the agent's models are starred under, as [`Favorites`] tells entries: the provider for its first
+    /// account, and otherwise the provider with the user's name for the entry, which for one that runs through a
+    /// connection is the connection's. The agent itself where it has no account listed.
+    pub fn starred_under(&self, agent: &str) -> String {
+        let Some(account) = self.accounts.iter().find(|account| account.id == agent) else {
+            return agent.to_owned();
+        };
+        if account.is_first() {
+            return account.provider.clone();
+        }
+        let connection = account.through.as_ref().and_then(|id| self.proxies.iter().find(|proxy| proxy.id == *id));
+        Favorites::named(&account.provider, connection.map_or(&account.name, |connection| &connection.name))
     }
 
     /// The accounts of the agent's provider, the agent's own among them.
@@ -572,7 +581,7 @@ impl Offers {
         self.0.borrow().of.get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
     }
 
-    /// The CLIProxyAPI connections the machine's daemon keeps, as it last listed them.
+    /// The proxy connections the machine's daemon keeps, as it last listed them.
     pub fn proxies(&self, machine: Machine) -> Vec<ProxyConnection> {
         self.0.borrow().of.get(&machine).map(|offer| offer.proxies.clone()).unwrap_or_default()
     }

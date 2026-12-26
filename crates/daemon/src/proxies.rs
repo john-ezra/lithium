@@ -1,7 +1,8 @@
-//! The CLIProxyAPI connections this machine keeps: each a proxy the user runs, which pools several of their
-//! subscriptions behind one address. Everything the daemon does with a proxy hangs off its connection: running a
-//! provider's programs through it, and reading the usage limits of each account it pools, since a thread that runs
-//! through it has none of its own.
+//! The proxy connections this machine keeps: each a proxy the user runs, which pools several of their subscriptions
+//! behind one address. The proxy is CLIProxyAPI or any other that answers its management API, which is all [`api`]
+//! asks of one. Everything the daemon does with a proxy hangs off its connection: running a provider's programs
+//! through it, and reading the usage limits of each account it pools, since a thread that runs through it has none of
+//! its own.
 //!
 //! A connection is itself what a thread is started on. For each provider whose programs can run through a proxy it is
 //! an agent beside that provider's accounts, with nothing more saved for it: what such a program starts by is put
@@ -10,7 +11,7 @@
 //! one that is off, removed or unreachable starts none and says why. It never falls back to the provider's own
 //! sign-in.
 //!
-//! The file, `cliproxyapi.json` in the state directory, holds each connection's id, name, address and switch. Its
+//! The file, `proxies.json` in the state directory, holds each connection's id, name, address and switch. Its
 //! management key is in the daemon's secrets, under an id the file records, and is read only to be sent to the
 //! connection's own address. Changing the address deletes the key, so that none is ever sent to an address it was not
 //! typed for.
@@ -38,7 +39,7 @@ use lithium_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -48,8 +49,11 @@ use tokio::time::Instant;
 /// A daemon refuses a file of another version, which it would misread.
 const VERSION: u32 = 1;
 
-/// What a connection is named until the user renames it.
-const NAME: &str = "CLIProxyAPI";
+/// What a connection is named until the user renames it, and what Codex is told the proxy is called.
+const NAME: &str = "Proxy";
+
+/// The name the file and each connection's agents carried in the one build that named them for CLIProxyAPI.
+const FORMER: &str = "cliproxyapi";
 
 const LONGEST_NAME: usize = 64;
 
@@ -58,11 +62,13 @@ const LONGEST_KEY: usize = 4096;
 /// How many of a proxy's accounts are asked about at a time.
 const AT_ONCE: usize = 16;
 
-/// What Codex is told to call the proxy, as one of its model providers.
+/// The id Codex is told to know the proxy by, as one of its model providers. It keeps the name of the proxy Lithium
+/// first connected to: Codex writes the id into each conversation it starts, and refuses to take one up again once it
+/// is no longer told of a provider with that id.
 const CODEX_PROVIDER: &str = "cliproxyapi";
 
 /// The variable Codex is told to read the proxy's key from.
-const CODEX_KEY: &str = "CLIPROXYAPI_API_KEY";
+const CODEX_KEY: &str = "LITHIUM_PROXY_API_KEY";
 
 #[derive(Serialize, Deserialize)]
 struct File {
@@ -70,9 +76,44 @@ struct File {
     connections: Vec<Stored>,
 }
 
+impl File {
+    /// `None` where there is none. One that is there and cannot be read is an error that names it.
+    fn read(path: &Path) -> io::Result<Option<Self>> {
+        let unreadable = |why: String| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            io::Error::new(io::ErrorKind::InvalidData, format!("{name} cannot be read: {why}"))
+        };
+        let bytes = match std::fs::read(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+            Ok(bytes) => bytes,
+        };
+        let file: Self = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+        if file.version != VERSION {
+            return Err(unreadable(format!("unsupported version {}", file.version)));
+        }
+        Ok(Some(file))
+    }
+
+    /// The file a daemon kept under its former name, brought to `path`, which has none yet. Each connection's agents
+    /// then had that name in their ids, between the provider's and the connection's, and every thread that runs on
+    /// one holds its id. So the connection takes the name into its own id here, and its agents keep theirs.
+    fn carried_over(path: &Path) -> io::Result<Option<Self>> {
+        let former = path.with_file_name(format!("{FORMER}.json"));
+        let Some(mut file) = Self::read(&former)? else { return Ok(None) };
+        for stored in &mut file.connections {
+            stored.id = format!("{FORMER}-{}", stored.id);
+        }
+        replace(path, &serde_json::to_vec_pretty(&file)?)?;
+        std::fs::remove_file(former)?;
+        Ok(Some(file))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Stored {
-    /// Random, so never one a removed connection had: what named that one cannot come to name another.
+    /// Random after its first word, so never one a removed connection had: what named that one cannot come to name
+    /// another. [`entry_id`] says what the word is for.
     id: String,
     name: String,
     address: String,
@@ -223,19 +264,11 @@ impl Proxies {
     /// A file that is there but cannot be read is left as it is, since writing over it would lose every connection it
     /// holds.
     pub(crate) fn open(path: PathBuf, secrets: Secrets, list: ListSender, agents: &Agents) -> io::Result<Arc<Self>> {
-        let unreadable =
-            |why: String| io::Error::new(io::ErrorKind::InvalidData, format!("cliproxyapi.json cannot be read: {why}"));
-        let connections = match std::fs::read(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-            Ok(bytes) => {
-                let file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-                if file.version != VERSION {
-                    return Err(unreadable(format!("unsupported version {}", file.version)));
-                }
-                file.connections
-            }
+        let file = match File::read(&path)? {
+            Some(file) => Some(file),
+            None => File::carried_over(&path)?,
         };
+        let connections = file.map_or_else(Vec::new, |file| file.connections);
         let ids: Vec<String> = connections.iter().map(|stored| stored.id.clone()).collect();
         let held = Mutex::new(connections.into_iter().map(Held::new).collect());
         let proxies =
@@ -377,10 +410,11 @@ impl Proxies {
                     let _ = self.secrets.forget(key);
                     return Err("The daemon could not make an id for the connection.".to_owned());
                 };
+                let id = format!("proxy-{id}");
                 let name = unused_name(&stored);
                 let address = address.into();
-                stored.push(Stored { id: id.to_string(), name, address, management_key: key, enabled: true });
-                id.to_string()
+                stored.push(Stored { id: id.clone(), name, address, management_key: key, enabled: true });
+                id
             }
             ProxyChange::SetAddress { connection, address, management_key } => {
                 let at = at(&connection)?;
@@ -537,17 +571,17 @@ impl Proxies {
     }
 }
 
-const NO_SUCH: &str = "This machine has no such CLIProxyAPI connection.";
+const NO_SUCH: &str = "This machine has no such proxy connection.";
 
-const REMOVED: &str = "The CLIProxyAPI connection this ran through was removed from its machine, so nothing can run \
+const REMOVED: &str = "The proxy connection this ran through was removed from its machine, so nothing can run \
                        through it. Choose another agent to go on.";
 
 fn on(stored: &Stored) -> Result<(), String> {
     match stored.enabled {
         true => Ok(()),
         false => Err(format!(
-            "{} is switched off, so nothing runs through it. Switch it on in Settings > Providers > CLIProxyAPI on \
-             its machine.",
+            "{} is switched off, so nothing runs through it. Switch it on in Settings > Providers > Proxies on its \
+             machine.",
             stored.name
         )),
     }
@@ -557,10 +591,11 @@ fn cannot_run(name: &str, why: &str) -> String {
     format!("Nothing can run through {name}. {why}")
 }
 
-/// The agent a connection is for a provider. No account or preset has such an id, and since a connection's id is
-/// never another's, neither has the agent of any other connection, one removed included.
+/// The agent a connection is for a provider. A connection's id begins with a word, where an account's goes on from its
+/// provider's name with hexadecimal digits and a preset's with an underscore, so neither has such an id. And since a
+/// connection's id is never another's, neither has the agent of any other connection, one removed included.
 fn entry_id(provider: Provider, connection: &str) -> String {
-    format!("{}-cliproxyapi-{connection}", provider.name())
+    format!("{}-{connection}", provider.name())
 }
 
 /// A connection as the agent it is for one provider.
@@ -590,7 +625,7 @@ impl Through for Entry {
             let address = proxy.address.clone();
             let keys = spawn_blocking(move || proxy.api_keys()).await.unwrap_or(Err(ProxyFailure::Unreachable));
             let key = keys.map_err(|why| cannot_run(&name, &why.said()))?.into_iter().next().ok_or_else(|| {
-                let none = "The proxy lists no API key for its clients. Add one under api-keys in CLIProxyAPI's \
+                let none = "The proxy lists no API key for its clients. Add one under api-keys in the proxy's \
                             configuration, then send your message again.";
                 cannot_run(&name, none)
             })?;
@@ -635,7 +670,7 @@ fn through(provider: Provider, address: &ProxyAddress, key: String) -> Setup {
     }
 }
 
-/// The proxy's own name, and with a number where a connection already has that.
+/// [`NAME`], and with a number where a connection already has that.
 fn unused_name(stored: &[Stored]) -> String {
     let mut number = 1;
     loop {
