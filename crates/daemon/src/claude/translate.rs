@@ -619,7 +619,7 @@ pub struct Translator {
     leaves_results_unnamed: bool,
     /// Whether Claude's last message is its own account of having no sign-in it can use.
     signed_out: bool,
-    /// Why Claude Code would say so of a turn that runs through a CLIProxyAPI connection, where the provider's own
+    /// Why Claude Code would say so of a turn that runs through a proxy connection, where the provider's own
     /// sign-in is not what it lacks.
     refused: Option<String>,
     streaming: Option<StreamedMessage>,
@@ -721,7 +721,7 @@ impl Translator {
         Self { answers: message.map(|message| vec![message]), ..Self::default() }
     }
 
-    /// For a turn that runs through a CLIProxyAPI connection, which is refused as `refused` says where one on an
+    /// For a turn that runs through a proxy connection, which is refused as `refused` says where one on an
     /// account of the provider's would be told to sign in.
     pub fn through(mut self, refused: Option<String>) -> Self {
         self.refused = refused;

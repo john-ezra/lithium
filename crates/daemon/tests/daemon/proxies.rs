@@ -346,7 +346,7 @@ async fn a_management_key_is_kept_in_a_private_file_sent_only_to_its_own_proxy_a
         let told = serde_json::to_string(told).unwrap();
         assert!(!told.contains("the-first-key") && !told.contains("example.com"), "{told}");
     }
-    let file = std::fs::read_to_string(path.state().join("cliproxyapi.json")).unwrap();
+    let file = std::fs::read_to_string(path.state().join("proxies.json")).unwrap();
     assert!(!file.contains("the-first-key"), "{file}");
     let secrets = path.state().join("secrets");
     let kept = |folder: &Path| -> Vec<PathBuf> {
@@ -463,7 +463,7 @@ const CLAUDE_STARTED_WITH: &str = r#"printf '%s|%s|%s|%s|%s\n' "${ANTHROPIC_BASE
 
 /// What the stand-in for Codex writes of each start: the proxy's key, a key its daemon inherited, and what the daemon
 /// added to its command line.
-const CODEX_STARTED_WITH: &str = r#"(printf '%s|%s|' "${CLIPROXYAPI_API_KEY-unset}" "${OPENAI_API_KEY-unset}"; shift 2; printf '%s\n' "$*") >> "$1.variables"; "#;
+const CODEX_STARTED_WITH: &str = r#"(printf '%s|%s|' "${LITHIUM_PROXY_API_KEY-unset}" "${OPENAI_API_KEY-unset}"; shift 2; printf '%s\n' "$*") >> "$1.variables"; "#;
 
 /// A daemon whose Claude and Codex are stand-ins that write what each was started with beside `launches`, and whose
 /// own environment holds a login of each provider's. Both are on.
@@ -616,9 +616,9 @@ async fn a_thread_on_a_connection_runs_through_its_proxy_on_a_key_read_for_each_
          connection was off"
     );
     let configured = format!(
-        "-c model_provider=cliproxyapi -c model_providers.cliproxyapi.name=CLIProxyAPI -c \
+        "-c model_provider=cliproxyapi -c model_providers.cliproxyapi.name=Proxy -c \
          model_providers.cliproxyapi.base_url={address}/v1 -c model_providers.cliproxyapi.wire_api=responses -c \
-         model_providers.cliproxyapi.env_key=CLIPROXYAPI_API_KEY"
+         model_providers.cliproxyapi.env_key=LITHIUM_PROXY_API_KEY"
     );
     assert_eq!(started(&launches, "codex"), [format!("first-client-key|unset|{configured}")]);
     let said = conversation(&on_claude);

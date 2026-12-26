@@ -51,7 +51,7 @@ pub enum Act {
     Chose(Choice),
     /// A row of the launch options.
     Account(accounts::Row),
-    /// A row of the CLIProxyAPI connections.
+    /// A row of the proxy connections.
     Proxy(proxies::Row),
     Updates(updates::Act),
     /// How a thread that wants attention is told of.

@@ -336,7 +336,7 @@ fn chart(chart: &Chart, measure: Measure, cx: &App) -> Option<AnyElement> {
     Some(drawn.into_any_element())
 }
 
-/// Each provider's account on the thread's machine, and each account its CLIProxyAPI connections pool, with its
+/// Each provider's account on the thread's machine, and each account its proxy connections pool, with its
 /// windows or why there are none.
 fn limits(cx: &App) -> Vec<AnyElement> {
     let offer = Daemons::global(cx).snapshot().offer(Showing::global(cx).machine());

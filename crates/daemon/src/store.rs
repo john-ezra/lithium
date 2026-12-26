@@ -331,7 +331,7 @@ impl Store {
         let secrets = directory.join("secrets");
         let projects = directory.join(PROJECTS);
         let accounts = directory.join(ACCOUNTS);
-        let proxies = directory.join("cliproxyapi.json");
+        let proxies = directory.join("proxies.json");
         let (last_thread, remembered) = (directory.join(LAST_THREAD), directory.join("remembered"));
         let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");

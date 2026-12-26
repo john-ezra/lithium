@@ -1,4 +1,4 @@
-//! What the user saved on this machine to be kept secret, such as a CLIProxyAPI connection's management key. Each is
+//! What the user saved on this machine to be kept secret, such as a proxy connection's management key. Each is
 //! a file of its own, readable only by the user, in a folder only the user may enter, under an id made for it: whoever
 //! keeps a secret records the id and nothing else. A value is written whole beside its file and renamed into place. It
 //! is read only to be handed to what its keeper names, and no error or log line holds one.

@@ -93,9 +93,9 @@ fn launch_label(account: &Account) -> String {
     }
 }
 
-/// What is said of an entry that is a CLIProxyAPI connection's: it has no login or arguments of its own, and is named,
-/// switched and removed as its connection is, under Settings > Providers > CLIProxyAPI.
-pub const THROUGH: &str = "Runs through CLIProxyAPI";
+/// What is said of an entry that is a proxy connection's: it has no login or arguments of its own, and is named,
+/// switched and removed as its connection is, under Settings > Providers > Proxies.
+pub const THROUGH: &str = "Runs through a proxy";
 
 fn removal_question(account: &Account) -> String {
     let (provider, name) = (provider_name(&account.provider), &account.name);

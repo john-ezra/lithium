@@ -43,7 +43,7 @@ impl Catalog {
     pub(crate) fn toggle(&self, machine: Machine, agent: &str, id: &str) -> Favorites {
         let held = self.0.borrow();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        held.favorites.toggle(provider(held.offers.of(machine).as_ref(), agent), id.to_owned(), now.as_millis() as u64)
+        held.favorites.toggle(entry(held.offers.of(machine).as_ref(), agent), id.to_owned(), now.as_millis() as u64)
     }
 
     pub(crate) fn merge_favorites(&self, favorites: &Favorites) -> bool {
@@ -128,13 +128,13 @@ pub(crate) fn name_in(list: Option<&ModelList>, id: &str) -> String {
 }
 
 /// As [`Catalog::favorite`], of what the agent's machine offers, if anything is known of it: a favorite is the
-/// provider's, whichever of its accounts lists it.
+/// entry's that lists it, and no other's of its provider.
 pub(crate) fn favorite_in(favorites: &Favorites, offered: Option<&DaemonOffer>, agent: &str, id: &str) -> bool {
-    favorites.contains(&provider(offered, agent), id)
+    favorites.contains(&entry(offered, agent), id)
 }
 
-fn provider(offered: Option<&DaemonOffer>, agent: &str) -> String {
-    offered.map_or_else(|| agent.to_owned(), |offered| offered.provider_of(agent))
+fn entry(offered: Option<&DaemonOffer>, agent: &str) -> String {
+    offered.map_or_else(|| agent.to_owned(), |offered| offered.starred_under(agent))
 }
 
 /// `kind` is the id of the provider's first account.
@@ -145,4 +145,46 @@ pub fn provider_name(kind: &str) -> &str {
         "antigravity" => "Antigravity",
         other => other,
     }
+}
+
+#[test]
+fn a_star_is_its_entrys_own_and_reaches_a_machine_whose_entry_has_the_same_name() {
+    use lithium_protocol::{Account, Limits, ProxyConnection, ProxyReading};
+    let account = |id: &str, through: Option<&str>| Account {
+        id: id.into(),
+        provider: "claude".into(),
+        name: "As shown".into(),
+        enabled: true,
+        isolated: false,
+        preferences: Vec::new(),
+        missing_programs: Vec::new(),
+        arguments: None,
+        through: through.map(Into::into),
+        limits: Limits::NoSource,
+    };
+    // Each machine makes its own id for a connection, and the id of the connection's entry from it.
+    let machine = |connection: &str, name: &str| DaemonOffer {
+        accounts: vec![account("claude", None), account(&format!("claude-through-{connection}"), Some(connection))],
+        proxies: vec![ProxyConnection {
+            id: connection.into(),
+            name: name.into(),
+            enabled: true,
+            routing: Default::default(),
+            address: None,
+            reading: ProxyReading::NotYetRead,
+        }],
+        ..DaemonOffer::default()
+    };
+    let (here, there, other) = (machine("one", "Pool"), machine("two", "Pool"), machine("three", "Other"));
+    let star = |entry: String| Favorites::default().toggle(entry, "fable".into(), 1);
+    let favorite =
+        |starred: &Favorites, offer: &DaemonOffer, agent: &str| favorite_in(starred, Some(offer), agent, "fable");
+
+    let through = star(here.starred_under("claude-through-one"));
+    assert!(favorite(&through, &here, "claude-through-one") && favorite(&through, &there, "claude-through-two"));
+    assert!(!favorite(&through, &here, "claude") && !favorite(&through, &other, "claude-through-three"));
+
+    // As every star was filed before an entry had its own.
+    let direct = star("claude".into());
+    assert!(favorite(&direct, &here, "claude") && !favorite(&direct, &here, "claude-through-one"));
 }

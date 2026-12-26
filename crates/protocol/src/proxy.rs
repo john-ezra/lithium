@@ -1,4 +1,4 @@
-//! A CLIProxyAPI connection: a proxy the user runs, which pools several of their subscriptions behind one address.
+//! A proxy connection: a proxy the user runs, which pools several of their subscriptions behind one address.
 //! The machine that reaches the proxy keeps the connection, and everything Lithium does with that proxy hangs off it.
 //! A machine can prefer a connection for new threads or require it for every supported model request.
 
@@ -105,8 +105,7 @@ impl ProxyFailure {
     pub fn said(self) -> String {
         match self {
             Self::KeyLost => {
-                "The saved management key cannot be read. Enter it again in Settings > Providers > CLIProxyAPI."
-                    .to_owned()
+                "The saved management key cannot be read. Enter it again in Settings > Providers > Proxies.".to_owned()
             }
             Self::TimedOut => "The proxy did not answer within 15 seconds.".to_owned(),
             Self::Unreachable => "The proxy could not be reached at its address.".to_owned(),
@@ -152,7 +151,7 @@ impl std::fmt::Debug for PooledName {
     }
 }
 
-/// A change to the CLIProxyAPI connections a machine keeps. Only of a daemon that offers [`crate::CLIPROXYAPI`].
+/// A change to the proxy connections a machine keeps. Only of a daemon that offers [`crate::PROXIES`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProxyChange {

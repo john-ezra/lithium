@@ -1,4 +1,4 @@
-//! A machine's CLIProxyAPI connections: connecting a proxy, and renaming, moving, switching off or removing a
+//! A machine's proxy connections: connecting a proxy, and renaming, moving, switching off or removing a
 //! connection. Its rows, what each asks and what each changes are the client library's
 //! ([`lithium_client::settings::proxies`]); this draws them and asks the machine's daemon. Each connection's row says
 //! what the machine found at its proxy as its daemon's offer tells it, so one just connected goes from being checked
@@ -90,7 +90,7 @@ impl MachinePage for Proxies {
     }
 
     fn title(&self, cx: &App) -> String {
-        titled("CLIProxyAPI", self.machine, cx)
+        titled("Proxies", self.machine, cx)
     }
 
     fn lines(&self, cx: &App) -> Vec<Line> {

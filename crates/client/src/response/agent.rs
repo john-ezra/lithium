@@ -4,7 +4,7 @@
 pub enum AgentResponse {
     /// The daemon's file of accounts holds the change, which the offers tell.
     AccountChanged,
-    /// The daemon's file of CLIProxyAPI connections holds the change, which the offers tell.
+    /// The daemon's file of proxy connections holds the change, which the offers tell.
     ProxyChanged,
     PooledAccounts(Vec<lithium_protocol::PooledName>),
     SignIn(lithium_protocol::SignIn),
