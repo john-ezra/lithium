@@ -32,7 +32,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use lithium_client::chooser;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
-use lithium_client::daemons::Page;
+use lithium_client::daemons::{NextMessage, Page};
 use lithium_client::data::{CommandList, OrganizeAction, ThreadId, ThreadState, Upload};
 use lithium_client::goal;
 use lithium_client::link::DROPPED;
@@ -157,6 +157,7 @@ impl MessageBox {
             starting: new.starting,
             unplaced: new_thread && new.choices.folder.is_empty(),
             rewinding: of.as_ref().is_some_and(|of| of.rewinding()),
+            changes_settings: of.as_ref().is_some_and(|of| of.runs_next().changes_settings),
             ..Stands::of(&ChooserPage::of(self.thread, cx), &self.draft, &self.input.read(cx).value())
         }
     }
@@ -938,18 +939,18 @@ fn pictures(files: &[Upload], mut before: Vec<Thumbnail>, cx: &mut App) -> Vec<T
 pub(super) fn runs_on(page: Page, cx: &App) -> Option<RunSettings> {
     let snapshot = Daemons::global(cx).snapshot();
     let machine = page.machine();
-    let (thread, agent, selection) = match page {
+    let (thread, next) = match page {
         Page::Thread(at) => {
             let of = snapshot.thread(at)?;
-            (Some(of.thread()), of.agent(), of.selection())
+            (Some(of.thread()), of.runs_next().clone())
         }
         Page::New(_) => {
             let new = snapshot.new_thread();
-            (None, new.agent, new.selection)
+            (None, NextMessage { agent: new.agent, selection: new.selection, changes_settings: false })
         }
     };
-    let listed = agent.clone().and_then(|agent| snapshot.models(machine, agent));
-    RunSettings::of(thread.as_deref(), agent.as_deref(), selection, listed.as_ref())
+    let listed = next.agent.clone().and_then(|agent| snapshot.models(machine, agent));
+    RunSettings::of(thread.as_deref(), next, listed.as_ref())
 }
 
 impl View for MessageBox {

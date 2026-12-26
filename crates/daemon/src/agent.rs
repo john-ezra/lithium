@@ -550,7 +550,7 @@ impl Turn {
 
     /// Returns the message as it stands, edits and all, once the thread's file records that the agent has it; only then
     /// may the agent give it to its program, and never again in this turn. `None`: the user removed it or interrupted
-    /// the turn, the daemon took back one of its own, or the file cannot be written.
+    /// the turn, the daemon took back one of its own, the settings no longer match, or the file cannot be written.
     ///
     /// Until the agent says with [`Self::steered`] that its program took the message in, it waits. A turn that ends
     /// before that leaves it to a turn of its own, so a program that could still take it in then must be let go.

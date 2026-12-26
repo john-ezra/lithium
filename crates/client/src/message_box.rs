@@ -11,6 +11,7 @@ pub mod recall;
 pub mod slash;
 
 use crate::chooser::{Facts, PLAN, mode_name};
+use crate::daemons::{self, NextMessage};
 use crate::keys::{Command, entry_of};
 use crate::search::capitalized;
 use crate::unsent::Draft;
@@ -47,10 +48,14 @@ pub struct Stands {
     /// Whether the thread takes messages; a new thread does.
     pub takes: bool,
     pub running: Option<ItemId>,
+    /// The next message needs its own turn for its choice to take effect.
+    pub changes_settings: bool,
     /// Whether the daemon holds the thread's waiting messages until a person sends.
     pub holds_queue: bool,
     /// Whether a message of the user's waits.
     pub users_waiting: bool,
+    /// Whether the message Send now would take can join this turn.
+    pub can_send_now: bool,
     /// Whether the box holds words, not only space.
     pub typed: bool,
     /// Whether files or contexts go with the next message.
@@ -84,6 +89,7 @@ pub enum Primary {
     Halt(Command),
     Save,
     Resume,
+    Queue,
     Steer,
     Send,
     /// Sending, which cannot go yet.
@@ -96,6 +102,7 @@ impl Primary {
             Self::Halt(command) => capitalized(entry_of(command).hint),
             Self::Save => "Save".to_owned(),
             Self::Resume => "Resume".to_owned(),
+            Self::Queue => "Queue".to_owned(),
             Self::Steer => "Steer".to_owned(),
             Self::Send | Self::Idle => "Send".to_owned(),
         }
@@ -118,16 +125,19 @@ impl Stands {
         let shown = page.thread_shown();
         let thread = shown.as_deref();
         let users_waiting = |thread: &Thread| thread.waiting.iter().any(|waiting| thread.users_waiting(waiting.id));
-        // Resume carries no choice. Switching a paused thread needs a message naming the replacement.
-        let resumable = |thread: &Thread| {
-            thread.holds_queue() && page.offered(page.on()).is_none_or(|offer| offer.removed(&thread.agent).is_none())
-        };
+        // Resume and Send now carry no choice. Switching needs a message naming the replacement.
+        let current = thread.filter(|thread| {
+            !thread.waiting.is_empty()
+                && page.offered(page.on()).is_none_or(|offer| offer.removed(&thread.agent).is_none())
+        });
+        let edited = draft.edit.as_ref().map(|edit| edit.message);
         Self {
             new_thread,
             takes: new_thread || thread.is_some_and(|thread| thread.allows(Action::Send)),
             running: thread.and_then(|thread| thread.running_turn),
-            holds_queue: thread.is_some_and(resumable),
+            holds_queue: current.is_some_and(Thread::holds_queue),
             users_waiting: thread.is_some_and(users_waiting),
+            can_send_now: current.is_some_and(|thread| daemons::send_now_request(thread, edited).is_some()),
             typed: !text.trim().is_empty(),
             carries: draft.carries(),
             editing: draft.edit.is_some(),
@@ -149,7 +159,10 @@ impl Stands {
             () if empty && !self.editing && self.holds_queue => Sending::Resume,
             () if empty => Sending::Nothing,
             () if self.editing => Sending::Save,
-            () => Sending::Send { steer: self.running.filter(|_| how != SendMode::Queued), then_new },
+            () => Sending::Send {
+                steer: self.running.filter(|_| !self.changes_settings && how != SendMode::Queued),
+                then_new,
+            },
         }
     }
 
@@ -168,7 +181,7 @@ impl Stands {
 
     /// Whether what the box holds would join the turn that runs.
     pub fn steers(&self) -> bool {
-        self.sends() && !self.editing && self.running.is_some() && self.sendable()
+        self.primary(None) == Primary::Steer
     }
 
     /// What the button does, where `halts` is the command the table puts on it while that command can run.
@@ -177,8 +190,11 @@ impl Stands {
             Some(command) if !self.sendable() && !self.editing => Primary::Halt(command),
             _ if self.sends() && self.editing => Primary::Save,
             _ if self.sends() && self.resumes() => Primary::Resume,
-            _ if self.steers() => Primary::Steer,
-            _ if self.sends() && self.sendable() && !self.starting => Primary::Send,
+            _ if self.sends() && self.sendable() && !self.starting => match self.running {
+                None => Primary::Send,
+                Some(_) if self.changes_settings => Primary::Queue,
+                Some(_) => Primary::Steer,
+            },
             _ => Primary::Idle,
         }
     }
@@ -187,6 +203,7 @@ impl Stands {
     pub fn enter(&self) -> Option<&'static str> {
         let word = match () {
             () if self.resumes() => "resume",
+            () if self.running.is_some() && self.changes_settings => "queue",
             () if self.running.is_some() => "steer",
             () => "send",
         };
@@ -205,7 +222,7 @@ impl Stands {
         match command {
             Command::Queue => thread_takes && !self.editing && (self.sendable() || self.holds_queue),
             Command::EditQueued => thread_takes && self.users_waiting,
-            Command::SendNow => thread_takes && self.running.is_some() && self.users_waiting,
+            Command::SendNow => thread_takes && self.can_send_now,
             Command::SendInBackground => {
                 self.reachable && self.new_thread && !self.starting && !self.unplaced && self.sendable()
             }
@@ -235,22 +252,15 @@ pub struct RunSettings {
 }
 
 impl RunSettings {
-    /// Of the thread shown, or the new thread where `None`: as `selection` chooses for its next message on `agent`, with
-    /// the models `listed` for it, or else as the thread last ran. `None` for a new thread nothing is chosen for.
-    pub fn of(
-        thread: Option<&Thread>,
-        agent: Option<&str>,
-        selection: Option<Selection>,
-        listed: Option<&ModelList>,
-    ) -> Option<Self> {
+    /// Of the next message, or else as the thread last ran. A new thread may have no choice yet.
+    pub fn of(thread: Option<&Thread>, next: NextMessage, listed: Option<&ModelList>) -> Option<Self> {
+        let NextMessage { agent, selection, changes_settings } = next;
         let Some(thread) = thread else { return Some(chosen(selection?, None, listed)) };
         Some(match selection {
             Some(mut selection) => {
-                // A message sent in the mode the thread runs in goes to the program's session as it is, which the
-                // program may have moved into another mode by itself.
-                let here = agent == Some(thread.agent.as_str());
-                let held = thread.selection.as_ref().filter(|_| here).map(|held| (held.mode, held.plan));
-                if held == Some((selection.mode, selection.plan)) {
+                // A follow-up keeps a session grant. An explicit choice can take it back.
+                let here = agent.as_ref() == Some(&thread.agent);
+                if !changes_settings {
                     match (thread.settings.runtime_mode, thread.settings.plan) {
                         (Some(mode), _) => (selection.mode, selection.plan) = (mode, false),
                         (None, plan) => selection.plan |= plan,

@@ -5,7 +5,7 @@
 use super::{Client, Snapshot, Ticket};
 use crate::agents::{Lineage, Locates};
 use crate::chooser::Part;
-use crate::daemons::{self, Since, ThreadSnapshot};
+use crate::daemons::{self, NextMessage, Since, ThreadSnapshot};
 use crate::machine::{Machine, ThreadAt};
 use crate::revision::Revision;
 use lithium_protocol::{Answer, ItemId, OrganizeAction, Reply, SecretValue, Selection, SendId, Task, Thread, ThreadId};
@@ -168,8 +168,7 @@ pub struct OfThread {
 /// What the library holds of a thread besides its copy.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Standing {
-    agent: Option<String>,
-    selection: Option<Selection>,
+    next: NextMessage,
     follows: bool,
     unsettled: bool,
     rewinding: bool,
@@ -179,8 +178,7 @@ pub(super) struct Standing {
 impl Standing {
     pub(super) fn read(daemons: &daemons::Daemons, at: ThreadAt) -> Self {
         Self {
-            agent: daemons.agent(at),
-            selection: daemons.selection(at),
+            next: daemons.runs_next(at),
             follows: daemons.follows(at),
             unsettled: daemons.unsettled(at),
             rewinding: daemons.rewinding(at),
@@ -219,12 +217,16 @@ impl OfThread {
 
     /// The agent its next message would run on.
     pub fn agent(&self) -> Option<String> {
-        self.standing.agent.clone()
+        self.standing.next.agent.clone()
     }
 
     /// What its next message would run on, where its agent takes a choice.
     pub fn selection(&self) -> Option<Selection> {
-        self.standing.selection.clone()
+        self.standing.next.selection.clone()
+    }
+
+    pub fn runs_next(&self) -> &NextMessage {
+        &self.standing.next
     }
 
     /// Whether the current connection follows it, and so whether anything can be done to it.

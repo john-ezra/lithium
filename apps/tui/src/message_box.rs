@@ -439,6 +439,7 @@ pub fn stands(model: &Model, text: &str) -> Stands {
         starting: model.unsent().starting(),
         unplaced: new_thread && model.unsent().new_thread().folder.is_empty(),
         rewinding: model.shown().is_some_and(|shown| model.rewinding(shown)),
+        changes_settings: model.runs_next().changes_settings,
         ..Stands::of(model, &model.draft(), text)
     }
 }

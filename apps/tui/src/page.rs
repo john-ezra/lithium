@@ -20,8 +20,8 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, toned};
 use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
 use lithium_client::conversation::words::outcome;
-use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{Action, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState};
+use lithium_client::daemons::{Daemons, NextMessage, Ticket};
+use lithium_client::data::{Action, ItemId, ItemKind, TaskStatus, Thread, ThreadId, ThreadState};
 use lithium_client::down::{CATCHING_UP, Down, provider_notice};
 use lithium_client::goal;
 use lithium_client::group::NO_PROJECT;
@@ -361,7 +361,7 @@ struct Unmarked {
     draft: Arc<Draft>,
     new: Option<Arc<NewThread>>,
     switching: Option<String>,
-    runs_on: Option<(String, Option<Selection>)>,
+    runs_on: Option<NextMessage>,
     rewinding: bool,
 }
 
@@ -625,7 +625,7 @@ impl Page {
             draft: unsent.draft(self.draft_of(model.on())),
             switching: new.as_ref().and_then(|new| model.switching(new.working_folder())),
             new,
-            runs_on: model.shown().and_then(|_| Some((model.agent()?, model.selection()))),
+            runs_on: model.shown().map(|_| model.runs_next()),
             rewinding: self.rewinding(model),
         }
     }
@@ -863,13 +863,13 @@ impl Page {
     /// The footer, the strip, and the details all take it from here, so they cannot differ.
     pub fn runs_on(&self, app: &App, model: &Model) -> Option<RunSettings> {
         let shown = |part: &str| cut_end(app, &one_line(app, part), SETTING_MOST);
-        let agent = model.agent();
-        let listed = agent.as_deref().and_then(|agent| model.models(agent));
+        let next = model.runs_next();
+        let listed = next.agent.as_deref().and_then(|agent| model.models(agent));
         let thread = match &*self.shown {
             PageContents::Thread(conversation) => Some(conversation.borrow().thread()),
             PageContents::New(_) => None,
         };
-        let runs = RunSettings::of(thread.as_deref(), agent.as_deref(), model.selection(), listed.as_ref())?;
+        let runs = RunSettings::of(thread.as_deref(), next, listed.as_ref())?;
         let options = runs.options.iter().map(|option| shown(option)).filter(|option| !option.is_empty()).collect();
         Some(RunSettings { model: shown(&runs.model), options, mode: shown(&runs.mode) })
     }
@@ -904,7 +904,9 @@ impl Page {
         let pressed = match primary {
             Primary::Halt(command) => key(command),
             Primary::Idle => None,
-            Primary::Save | Primary::Resume | Primary::Steer | Primary::Send => key_named("enter").map(Click::Key),
+            Primary::Save | Primary::Resume | Primary::Queue | Primary::Steer | Primary::Send => {
+                key_named("enter").map(Click::Key)
+            }
         };
         let theme::Fill { ground: fill, ink } = match primary {
             // The theme keeps the error color legible on the page, so the page's color is legible on it.
