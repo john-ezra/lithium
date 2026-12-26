@@ -118,8 +118,8 @@ pub struct Send {
 /// a turn that ends first, and a command such as `/compact` also leave the message waiting.
 ///
 /// Of a message the agent was given so and has yet to take in, it asks that the agent read it now, whatever the turn is
-/// doing: the agent breaks off what it runs to take the message in, or else the turn ends, as interrupted, and the
-/// message is answered next. Either way no other message is held.
+/// doing: the agent breaks off what it runs to take the message in, or moves it to the background, or else the turn
+/// ends, as interrupted, and the message is answered next. Either way no other message is held.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendNow {
     pub thread: ThreadId,
