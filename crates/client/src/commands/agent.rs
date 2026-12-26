@@ -73,7 +73,7 @@ impl Daemons {
         })
     }
 
-    /// Answered once the daemon's file of CLIProxyAPI connections holds the change, or refused when nothing changes.
+    /// Answered once the daemon's file of proxy connections holds the change, or refused when nothing changes.
     /// The connections as changed are held in [`Daemons::offers`].
     pub fn change_proxy(&self, machine: Machine, change: ProxyChange) -> Result<Ticket, NotSent> {
         self.call(machine, request::ChangeProxy { change }, |_, _, changed| {

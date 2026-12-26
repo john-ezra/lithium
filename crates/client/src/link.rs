@@ -787,16 +787,14 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
             let reason = Failure::refused("Update Lithium on that machine to add separate accounts.");
             Some(ask.replier(line.id).reply((Err(reason), Default::default())))
         }
-        ClientMessage::ChangeProxy(ask)
-            if !hello.capabilities.iter().any(|name| name == lithium_protocol::CLIPROXYAPI) =>
-        {
-            let reason = Failure::refused("Update Lithium on that machine to connect it to CLIProxyAPI.");
+        ClientMessage::ChangeProxy(ask) if !hello.capabilities.iter().any(|name| name == lithium_protocol::PROXIES) => {
+            let reason = Failure::refused("Update Lithium on that machine to connect it to a proxy.");
             Some(ask.replier(line.id).reply((Err(reason), Default::default())))
         }
         ClientMessage::PooledAccounts(ask)
-            if !hello.capabilities.iter().any(|name| name == lithium_protocol::CLIPROXYAPI) =>
+            if !hello.capabilities.iter().any(|name| name == lithium_protocol::PROXIES) =>
         {
-            let reason = Failure::refused("Update Lithium on that machine to connect it to CLIProxyAPI.");
+            let reason = Failure::refused("Update Lithium on that machine to connect it to a proxy.");
             Some(ask.replier(line.id).reply(Err(reason)))
         }
         ClientMessage::ProviderSignIn(ask) if !hello.capabilities.iter().any(|name| name == PROVIDER_SIGN_IN) => {

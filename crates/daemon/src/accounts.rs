@@ -86,7 +86,7 @@ pub struct ProviderParts {
     pub writer: Option<WriteFn>,
 }
 
-/// A CLIProxyAPI connection an entry runs through. The entry keeps nothing of its own: what its programs start by is
+/// A proxy connection an entry runs through. The entry keeps nothing of its own: what its programs start by is
 /// asked of the connection as each one starts, so it is always what the connection says then.
 pub(crate) trait Through: Send + Sync {
     /// Whether the connection takes work. The error says, for the user, why it takes none.
@@ -153,7 +153,7 @@ impl LaunchSetup {
     /// would be told to sign in, which here mends nothing.
     pub(crate) fn refused_through(&self) -> Option<String> {
         let refused = "The proxy this runs through refused the request as not signed in. Check the accounts it pools \
-                       and its API keys in CLIProxyAPI, then send your message again.";
+                       and its API keys, then send your message again.";
         self.runs_through().then(|| refused.to_owned())
     }
 
@@ -208,7 +208,7 @@ impl LaunchSetup {
     /// As the account's own record says, for the provider's sign-in, which only such an account has.
     pub(crate) fn kept(&self) -> Result<Setup, String> {
         if self.through.is_some() {
-            return Err("This runs through a CLIProxyAPI connection, which has no sign-in of its own.".to_owned());
+            return Err("This runs through a proxy connection, which has no sign-in of its own.".to_owned());
         }
         Ok(self.lock().clone())
     }
@@ -617,7 +617,7 @@ impl Accounts {
             .collect()
     }
 
-    /// Those whose provider the daemon has. After each provider's accounts come the CLIProxyAPI connections, each as
+    /// Those whose provider the daemon has. After each provider's accounts come the proxy connections, each as
     /// the agent it is for that provider.
     pub(crate) fn listed(&self, agents: &Agents) -> Vec<lithium_protocol::Account> {
         let mut listed = self.stored(agents);

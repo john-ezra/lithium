@@ -1,4 +1,4 @@
-//! What OpenAI's usage endpoint answers for an account signed in with ChatGPT, as a CLIProxyAPI proxy relays it. The
+//! What OpenAI's usage endpoint answers for an account signed in with ChatGPT, as a proxy relays it. The
 //! app-server gives a thread's own account the same limits in another shape, which [`super::translate::limits`] reads.
 
 use crate::agent::reading::lenient;

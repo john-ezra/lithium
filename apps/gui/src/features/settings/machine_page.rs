@@ -1,4 +1,4 @@
-//! A page of one machine's that shows in place of the providers' page: its launch options, or its CLIProxyAPI
+//! A page of one machine's that shows in place of the providers' page: its launch options, or its proxy
 //! connections. Settings lists the page's rows as it lists its own and hands it the keys; the page says what each row
 //! does, asks for what is typed, and asks the machine's daemon for each change.
 //!

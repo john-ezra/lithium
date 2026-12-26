@@ -153,7 +153,7 @@ pub fn with_context(mut said: LimitsText, context: Option<ContextUsage>) -> Limi
 }
 
 /// The limits of one provider's account, as the usage dialog shows each: an account of the machine's own, or one a
-/// CLIProxyAPI proxy pools.
+/// proxy pools.
 pub struct AccountLimits {
     /// The provider, the account where it is not the provider's own, and how old the readings are once that matters.
     /// An account a proxy pools is named after its connection.
@@ -177,7 +177,7 @@ const NONE_REPORTED: &str = "The provider reported none.";
 pub const NO_LIMITS_HERE: &str = "No usage limits available on this machine.";
 
 /// Of every account that is on and has a source of limits, each provider's together, its first account first, and
-/// then of every account the machine's CLIProxyAPI connections that are on pool, each connection's together.
+/// then of every account the machine's proxy connections that are on pool, each connection's together.
 /// `now` is seconds since the Unix epoch.
 pub fn of_accounts(accounts: Vec<Account>, proxies: &[ProxyConnection], now: u64) -> Vec<AccountLimits> {
     let follows = |account: &Account| account.active() && account.limits != Limits::NoSource;

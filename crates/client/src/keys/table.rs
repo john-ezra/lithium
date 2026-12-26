@@ -492,7 +492,7 @@ pub enum DialogKind {
     /// Shown in the palette's dialog.
     Keys,
     Accounts,
-    /// A machine's CLIProxyAPI connections.
+    /// A machine's proxy connections.
     Proxies,
     Welcome,
     Usage,
