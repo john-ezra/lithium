@@ -957,6 +957,7 @@ impl ClaudeAgent {
             let reuse = same_login && kept.runs(&on, turn.has_selection());
             if !reuse && kept.background {
                 self.kept = Some(kept);
+                turn.choice_refused();
                 let why = if same_login {
                     BACKGROUND_BLOCKS.to_owned()
                 } else {

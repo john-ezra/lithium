@@ -3156,12 +3156,14 @@ async fn a_change_of_mode_while_claude_works_in_the_background_fails_the_turn_an
     let full = chosen(None, RuntimeMode::FullAccess, false);
     exchange_on(&mut client, &mut thread, full.clone(), "First").await;
     exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::ApprovalRequired, false), "Second").await;
-    exchange_on(&mut client, &mut thread, full, "Third").await;
+    let refused_on = thread.selection.clone();
+    exchange_on(&mut client, &mut thread, full.clone(), "Third").await;
 
     let said: Vec<_> = conversation(&thread).into_iter().map(|(kind, text, _)| (kind, text.to_owned())).collect();
     let kinds: Vec<_> = said.iter().map(|(kind, _)| *kind).collect();
     assert_eq!(kinds, [UserMessage, AssistantText, UserMessage, Failure, UserMessage, AssistantText]);
     assert_eq!((said[5].1.as_str(), given.lock().unwrap().len()), ("Kept", 1));
+    assert_eq!(refused_on, Some(full), "the thread says it runs on a mode the Claude it kept does not run on");
 }
 
 #[tokio::test(flavor = "multi_thread")]

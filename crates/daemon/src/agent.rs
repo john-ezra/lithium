@@ -463,9 +463,16 @@ impl Turn {
     }
 
     /// The agent may give the message to its program only once this returns: a daemon that stops before the message is
-    /// taken up then never gives it again. The error says why the message must not be given.
+    /// taken up then never gives it again. The error says why the message must not be given. From then on the thread
+    /// runs on what the message was sent to run on, as it does from the end of a turn that never comes to this.
     pub fn handing_over(&mut self) -> Result<(), TurnFailed> {
         self.record.hand_over()
+    }
+
+    /// For an agent that fails the turn because the program it keeps will not change to what the message chose: the
+    /// thread stays on what that program runs on, and the next message chooses again.
+    pub(crate) fn choice_refused(&mut self) {
+        self.record.refuse_choice();
     }
 
     /// Does nothing for a turn already open.
