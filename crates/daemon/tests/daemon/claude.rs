@@ -1018,6 +1018,23 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_waiting_for_no_subagen
     assert_eq!(launches, [vec![options(None), user("First"), background, steer]]);
 }
 
+/// Sends the message into the running turn, and has it read now once Claude Code holds it unread.
+async fn send_now(client: &mut Client, thread: &mut Thread, text: &str) {
+    let steer = request::Send {
+        agent: None,
+        thread: thread.id,
+        text: text.to_owned(),
+        send_id: SendId::new().unwrap(),
+        selection: None,
+        attachments: Vec::new(),
+        steer: thread.running_turn,
+    };
+    client.send(steer).await;
+    client.follow_until(thread, |thread| thread.waiting.iter().any(|message| message.steering)).await;
+    let (item, turn) = (thread.waiting[0].id, thread.running_turn.unwrap());
+    client.send(request::SendNow { thread: thread.id, item, turn }).await;
+}
+
 /// As Claude Code 2.1.358 answered the request: it ends what the turn runs, says so in a result that names the turn's
 /// first message, and goes on to the message it held.
 #[tokio::test(flavor = "multi_thread")]
@@ -1033,23 +1050,10 @@ async fn a_message_claude_holds_unread_is_read_now_in_the_same_turn_once_sent_no
     start_daemon(&path, scripted(vec![vec![working, Vec::new(), read]], given.clone()));
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
-    let id = thread.id;
     let conversing = async {
-        client.say(id, "First").await;
+        client.say(thread.id, "First").await;
         client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Working")).await;
-        let steer = request::Send {
-            agent: None,
-            thread: id,
-            text: "Second".to_owned(),
-            send_id: SendId::new().unwrap(),
-            selection: None,
-            attachments: Vec::new(),
-            steer: thread.running_turn,
-        };
-        client.send(steer).await;
-        client.follow_until(&mut thread, |thread| thread.waiting.iter().any(|message| message.steering)).await;
-        let (item, turn) = (thread.waiting[0].id, thread.running_turn.unwrap());
-        client.send(request::SendNow { thread: id, item, turn }).await;
+        send_now(&mut client, &mut thread, "Second").await;
         client.settle(&mut thread).await;
     };
     tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("the message was never read");
@@ -1071,6 +1075,43 @@ async fn a_message_claude_holds_unread_is_read_now_in_the_same_turn_once_sent_no
         "subtype": "interrupt", "send_now": true, "message_uuid": launch[2]["uuid"]
     }});
     assert_eq!(without_ids(launch), [options(None), user("First"), steer, read_now]);
+}
+
+/// As Claude Code 2.1.358 does: it moves no command that has only just started, and says when it can. It then ends the
+/// command's call, leaving the command to run, and reads the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_claude_waits_on_goes_on_in_the_background_when_a_message_is_sent_now() {
+    let mut working = reply("Working")[..2].to_vec();
+    working.push(
+        json!({"type": "assistant", "message": {"id": "msg-b", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_b",
+            "name": "Bash", "input": {"command": "cargo build"}}]}})
+        .to_string(),
+    );
+    let movable = json!({"type": "system", "subtype": "task_started", "task_id": "task-b", "tool_use_id": "toolu_b",
+        "description": "Build", "is_backgrounded": false, "task_type": "local_bash"});
+    let moved = json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result",
+        "tool_use_id": "toolu_b", "content": "Command was manually backgrounded by user with ID: task-b."}]}});
+    let read = [vec![moved.to_string()], reply("Read")].concat();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    let turns = vec![working, Vec::new(), vec![movable.to_string()], read];
+    start_daemon(&path, scripted(vec![turns], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    let conversing = async {
+        client.say(thread.id, "First").await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
+        send_now(&mut client, &mut thread, "Second").await;
+        client.settle(&mut thread).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("the message was never read");
+
+    let launches = given.lock().unwrap().clone();
+    let mut steer = user("Second");
+    steer["priority"] = json!("next");
+    let moves =
+        json!({"type": "control_request", "request": {"subtype": "background_tasks", "tool_use_id": "toolu_b"}});
+    assert_eq!(without_ids(&launches[0]), [options(None), user("First"), steer, moves.clone(), moves]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -421,8 +421,8 @@ pub enum FromUser {
     /// what it runs to read it passes over this.
     Notice(ItemId),
     /// The user wants a message read now that the agent's program holds unread, given with [`Turn::steer`] in this
-    /// turn. An agent whose program can break off what it runs to take the message in asks that of it, and the turn
-    /// goes on. Any other ends the turn with [`Turn::restart_with`].
+    /// turn. An agent whose program can break off what it runs to take the message in, or move it to the background,
+    /// asks that of it, and the turn goes on. Any other ends the turn with [`Turn::restart_with`].
     ReadNow(ItemId),
 }
 
