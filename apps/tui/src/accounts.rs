@@ -189,7 +189,9 @@ impl Accounts {
             Row::Account(_) if key.matches("a") && account.arguments.is_some() => {
                 self.ask(AccountPrompt::Edit(LaunchAsk::NewName, account.provider), "")
             }
-            Row::Account(_) if key.matches("r") => self.ask(AccountPrompt::Edit(LaunchAsk::Rename, id), &account.name),
+            _ if key.matches("r") && cursor.renames(&account) => {
+                self.ask(AccountPrompt::Edit(LaunchAsk::Rename, id), &account.name)
+            }
             _ if key.matches("d") => {
                 if let Some((change, question)) = cursor.removal(&account) {
                     self.ask(AccountPrompt::Remove { change, question, choice: Confirm::new("Keep", "Remove") }, "");

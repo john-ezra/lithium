@@ -5,6 +5,7 @@ use crate::account::Account;
 use crate::agent::{Agent, Asker, Commander, Constructor, Lister, SignInCheck};
 use crate::agents::Agents;
 use crate::limits::LimitsPoller;
+use crate::proxies::Proxies;
 use crate::remembered::Remembered;
 use crate::secrets::Secrets;
 use crate::store::replace;
@@ -16,6 +17,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
 
@@ -89,10 +91,24 @@ pub struct ProviderParts {
     pub writer: Option<WriteFn>,
 }
 
+/// A CLIProxyAPI connection an entry runs through. The entry keeps nothing of its own: what its programs start by is
+/// asked of the connection as each one starts, so it is always what the connection says then.
+pub(crate) trait Through: Send + Sync {
+    /// Whether the connection takes work. The error says, for the user, why it takes none.
+    fn offered(&self) -> Result<(), String>;
+
+    /// What a program starts by. The error says, for the user, why none may start.
+    fn setup(&self) -> SetupFuture;
+}
+
+pub(crate) type SetupFuture = Pin<Box<dyn Future<Output = Result<Setup, String>> + Send>>;
+
 /// Read as each program starts, so that a change applies to the programs started after it.
 #[derive(Clone)]
 pub struct LaunchSetup {
     setup: Arc<Mutex<Read>>,
+    /// Set for an entry that runs through a connection, whose programs start by nothing `setup` holds.
+    through: Option<Arc<dyn Through>>,
     /// Claimed on the home that actually signs in. Presets use the first account's claim.
     signing_in: Arc<tokio::sync::Mutex<()>>,
     refreshed: watch::Sender<()>,
@@ -122,6 +138,7 @@ impl Default for LaunchSetup {
     fn default() -> Self {
         Self {
             setup: Arc::default(),
+            through: None,
             signing_in: Arc::default(),
             refreshed: watch::Sender::new(()),
             login_changed: watch::Sender::new(()),
@@ -135,6 +152,28 @@ impl LaunchSetup {
         Self { enabled: self.enabled.clone(), ..Self::default() }
     }
 
+    /// An entry of this provider that runs through a connection, sharing the provider's switch.
+    pub(crate) fn through(&self, connection: Arc<dyn Through>) -> Self {
+        Self { through: Some(connection), ..self.another_account() }
+    }
+
+    pub(crate) fn runs_through(&self) -> bool {
+        self.through.is_some()
+    }
+
+    /// What a thread of an entry that runs through a connection is told where one on an account of the provider's
+    /// would be told to sign in, which here mends nothing.
+    pub(crate) fn refused_through(&self) -> Option<String> {
+        let refused = "The proxy this runs through refused the request as not signed in. Check the accounts it pools \
+                       and its API keys in CLIProxyAPI, then send your message again.";
+        self.runs_through().then(|| refused.to_owned())
+    }
+
+    /// Why the entry takes no work though its provider is on, for the user.
+    pub(crate) fn not_offered(&self) -> Option<String> {
+        self.through.as_ref()?.offered().err()
+    }
+
     pub(crate) fn claim_sign_in(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         self.signing_in.clone().try_lock_owned().ok()
     }
@@ -143,10 +182,13 @@ impl LaunchSetup {
         self.enabled.send_replace(enabled);
     }
 
+    /// Whether it takes work: its provider is on, and so is the connection it runs through, where it runs through one.
     pub(crate) fn enabled(&self) -> bool {
-        *self.enabled.borrow()
+        *self.enabled.borrow() && self.not_offered().is_none()
     }
 
+    /// The provider's switch alone. What a connection that takes no work stops is said as a program would start, by
+    /// [`Self::now`], which says why.
     pub(crate) fn follow(&self) -> watch::Receiver<bool> {
         self.enabled.subscribe()
     }
@@ -166,12 +208,28 @@ impl LaunchSetup {
         self.refreshed.send_replace(());
     }
 
-    /// The error says, for the user, why no program may start: one started without a variable the account had, whose
-    /// saved value cannot be read or which was removed with the account, would run on other credentials than the
-    /// account names.
-    pub fn now(&self) -> Result<Setup, String> {
+    /// What a program starts by. The error says, for the user, why none may start: one started without a variable the
+    /// account had, whose saved value cannot be read or which was removed with the account, or apart from the
+    /// connection the entry runs through, would run on other credentials than the user chose.
+    pub async fn now(&self) -> Result<Setup, String> {
+        match &self.through {
+            Some(connection) => connection.setup().await,
+            None => self.kept(),
+        }
+    }
+
+    /// As the account's own record says, for the provider's sign-in, which only such an account has.
+    pub(crate) fn kept(&self) -> Result<Setup, String> {
+        if self.through.is_some() {
+            return Err("This runs through a CLIProxyAPI connection, which has no sign-in of its own.".to_owned());
+        }
         let read = self.lock();
         read.cannot_start.clone().map_or_else(|| Ok(read.setup.clone()), Err)
+    }
+
+    /// A program opened before this still runs on what the entry no longer uses, so its next turn starts another.
+    pub(crate) fn restart_programs(&self) {
+        self.login_changed.send_replace(());
     }
 
     /// Known even of a setup no program may start on.
@@ -212,6 +270,8 @@ pub struct Setup {
     pub(crate) profile: Option<(String, PathBuf)>,
     /// In the order the user entered them, each with its value as the program is to read it.
     pub(crate) variables: Vec<(String, String)>,
+    /// Variables the daemon may have inherited that the program must start without.
+    pub(crate) without: Vec<&'static str>,
 }
 
 /// The variables that name the folder of a provider's CLI, and those of a login or an endpoint the daemon may have
@@ -240,20 +300,26 @@ fn folder_variables(provider: &str) -> (&'static [&'static str], &'static [&'sta
     }
 }
 
+/// The variables of a login or an endpoint of the provider's that the daemon may have inherited, any of which would
+/// have a program that is to run through a connection run on something else. Where Codex keeps its state is not one.
+pub(crate) fn inherited_login(provider: &str) -> Vec<&'static str> {
+    let (_, inherited) = folder_variables(provider);
+    inherited.iter().copied().filter(|name| *name != "CODEX_SQLITE_HOME").collect()
+}
+
 impl Setup {
     pub fn home(&self) -> Option<&Path> {
         self.profile.as_ref().map(|(_, home)| home.as_path())
     }
 
     /// Apply after the daemon's environment, and before what Lithium sets for the launch itself. The login or endpoint
-    /// an account with its own folder inherited goes first, the account's variables may then name one anew, and its
-    /// folder outranks them.
+    /// an account with its own folder inherited goes first, with whatever else the program is to start without. The
+    /// account's variables may then name one anew, and its folder outranks them.
     pub fn apply(&self, command: &mut tokio::process::Command) {
         let folder = self.profile.as_ref().map(|(provider, home)| (folder_variables(provider), home));
-        if let Some(((_, inherited), _)) = folder {
-            for name in inherited {
-                command.env_remove(name);
-            }
+        let inherited = folder.iter().flat_map(|((_, inherited), _)| inherited.iter());
+        for name in inherited.chain(&self.without) {
+            command.env_remove(name);
         }
         for (name, value) in &self.variables {
             command.env(name, value);
@@ -484,6 +550,7 @@ impl LoadedAccount {
             arguments: words(&stored.arguments),
             profile: stored.home.clone().map(|home| (stored.provider.clone(), home)),
             variables: variables.collect(),
+            without: Vec::new(),
         };
         self.launching.set(setup, unreadable);
     }
@@ -516,6 +583,8 @@ fn variable_named(name: &str, stored: &StoredAccount, provider: &str) -> Result<
 pub(crate) struct Accounts {
     path: PathBuf,
     secrets: Secrets,
+    /// Each of its connections is an agent beside the accounts, and is listed with them.
+    proxies: Arc<Proxies>,
     #[cfg(unix)]
     pub(crate) preferences: crate::provider_preferences::Preferences,
     held: Mutex<Held>,
@@ -532,6 +601,7 @@ impl Accounts {
     pub(crate) fn open(
         path: PathBuf,
         secrets: Secrets,
+        proxies: Arc<Proxies>,
         agents: &Agents,
         list: ListSender,
         takes_work: bool,
@@ -613,6 +683,7 @@ impl Accounts {
             ),
             path,
             secrets,
+            proxies,
             held: Mutex::new(held),
             running,
             asking,
@@ -624,7 +695,9 @@ impl Accounts {
     /// The one a thread of the agent `name` runs on, started as `launching` says.
     pub(crate) fn of(&self, name: &str, agent: &dyn Agent, launching: LaunchSetup) -> Account {
         let mut running = self.running();
-        let made = || Account::telling(agent.hears_limits(), self.list.clone());
+        // Through a connection, what the program reports is of whichever account the proxy chose for that request.
+        let hears = agent.hears_limits() && !launching.runs_through();
+        let made = || Account::telling(hears, self.list.clone());
         let account = running.entry(name.to_owned()).or_insert_with(made).clone();
         account.launched(launching);
         account
@@ -674,8 +747,18 @@ impl Accounts {
         self.listed_to(agents, false)
     }
 
-    /// With each account's variables only where `variables`, and never a sensitive one's value.
+    /// With each account's variables only where `variables`, and never a sensitive one's value. After each
+    /// provider's accounts come the CLIProxyAPI connections, each as the agent it is for that provider.
     pub(crate) fn listed_to(&self, agents: &Agents, variables: bool) -> Vec<lithium_protocol::Account> {
+        let mut listed = self.stored(agents, variables);
+        for entry in self.proxies.entries(agents) {
+            let last = listed.iter().rposition(|account| account.provider == entry.provider);
+            listed.insert(last.map_or(listed.len(), |last| last + 1), entry);
+        }
+        listed
+    }
+
+    fn stored(&self, agents: &Agents, variables: bool) -> Vec<lithium_protocol::Account> {
         let held = self.lock();
         held.accounts
             .iter()
@@ -696,6 +779,7 @@ impl Accounts {
                     missing_programs: held.missing.get(&stored.provider).cloned().unwrap_or_default(),
                     arguments: provider.takes_arguments.then(|| stored.arguments.clone()),
                     variables: stored.variables.iter().filter(|_| variables).map(StoredVariable::told).collect(),
+                    through: None,
                     limits: self.limits(&stored.id).unwrap_or(unheard),
                 })
             })

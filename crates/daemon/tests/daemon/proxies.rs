@@ -1,13 +1,13 @@
 //! A stand-in for CLIProxyAPI's management API answers for made-up accounts, as version 8.1.37 of the proxy and the two
 //! providers behind it were seen to answer, so that no test reaches a proxy or a provider.
 
-use crate::client::{Client, SocketPath};
+use crate::client::{Client, SocketPath, conversation, temp_folder};
 use lithium_protocol::{
-    AccountChange, CommandList, Limit, Limits, ModelList, Models, PooledAccount, PooledFailure, ProxyChange,
-    ProxyConnection, ProxyFailure, ProxyReading, RequestId, SecretValue, Streamed, UsedPercent, Window,
+    Account, AccountChange, CommandList, ItemKind, Limit, Limits, ModelList, Models, PooledAccount, PooledFailure,
+    ProxyChange, ProxyConnection, ProxyFailure, ProxyReading, RequestId, SecretValue, Streamed, UsedPercent, Window,
     WorkspaceUpdate, request,
 };
-use lithiumd::{Agents, Commander, Lister, Provider, ProviderParts, TestAgent};
+use lithiumd::{Agents, Codex, Commander, Lister, Provider, ProviderParts, TestAgent};
 use serde_json::{Value, json};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -132,6 +132,8 @@ struct StandIn {
     address: String,
     asked: Arc<Mutex<Vec<Asked>>>,
     answers: Arc<Mutex<Answers>>,
+    /// The keys it takes from its clients, as its configuration lists them.
+    client_keys: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl StandIn {
@@ -139,7 +141,8 @@ impl StandIn {
     async fn start(key: &'static str) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
-        let proxy = Self { address, asked: Arc::default(), answers: Arc::new(Mutex::new(Answers::Well)) };
+        let answers = Arc::new(Mutex::new(Answers::Well));
+        let proxy = Self { address, asked: Arc::default(), answers, client_keys: Arc::default() };
         let serving = proxy.clone();
         tokio::spawn(async move {
             loop {
@@ -172,6 +175,9 @@ impl StandIn {
                     let (status, answer) = match first.split(' ').collect::<Vec<_>>().as_slice() {
                         _ if !keyed => (401, json!({"error": "invalid management key"})),
                         ["GET", "/v0/management/auth-files", ..] => (200, json!({"files": files()})),
+                        ["GET", "/v0/management/api-keys", ..] => {
+                            (200, json!({"api-keys": *serving.client_keys.lock().unwrap()}))
+                        }
                         ["POST", "/v0/management/api-call", ..] => {
                             assert_eq!(body["header"]["Authorization"], "Bearer $TOKEN$", "no place for the token");
                             let (status, usage) = usage(account.as_deref().unwrap_or_default(), answers);
@@ -196,6 +202,10 @@ impl StandIn {
 
     fn answer(&self, answers: Answers) {
         *self.answers.lock().unwrap() = answers;
+    }
+
+    fn take_from_clients(&self, keys: &[&'static str]) {
+        *self.client_keys.lock().unwrap() = keys.to_vec();
     }
 
     /// The `authorization` header of each request so far.
@@ -249,10 +259,12 @@ struct Watching {
 impl Watching {
     /// Of a daemon that has Claude and Codex, with each of `on` switched on.
     async fn start(path: &SocketPath, on: &[&str]) -> Self {
-        crate::client::start_daemon(
-            path,
-            Agents::new().provide("claude", provider("Claude")).provide("codex", provider("Codex")),
-        );
+        let agents = Agents::new().provide("claude", provider("Claude")).provide("codex", provider("Codex"));
+        Self::start_with(path, agents, on).await
+    }
+
+    async fn start_with(path: &SocketPath, agents: Agents, on: &[&str]) -> Self {
+        crate::client::start_daemon(path, agents);
         let mut client = Client::join(&path.0).await;
         for provider in on {
             let change = AccountChange::SetProviderEnabled { provider: (*provider).to_owned(), enabled: true };
@@ -439,4 +451,134 @@ async fn an_account_that_fails_keeps_its_last_reading_and_a_proxy_that_fails_sho
     let failed = watching.until(|connection| matches!(connection.reading, ProxyReading::Failed { .. })).await;
 
     assert_eq!(failed.reading, ProxyReading::Failed { why: ProxyFailure::Status { status: 401 } });
+}
+
+/// What the stand-in for Claude Code writes of each start: the proxy's address and key as it was given them, its own
+/// key, a login its daemon inherited, and how long it is to cache for.
+const CLAUDE_STARTED_WITH: &str = r#"printf '%s|%s|%s|%s|%s\n' "${ANTHROPIC_BASE_URL-unset}" "${ANTHROPIC_AUTH_TOKEN-unset}" "${ANTHROPIC_API_KEY-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "${ENABLE_PROMPT_CACHING_1H-unset}" >> "$1.variables"; "#;
+
+/// What the stand-in for Codex writes of each start: the proxy's key, a key its daemon inherited, and what the daemon
+/// added to its command line.
+const CODEX_STARTED_WITH: &str = r#"(printf '%s|%s|' "${CLIPROXYAPI_API_KEY-unset}" "${OPENAI_API_KEY-unset}"; shift 2; printf '%s\n' "$*") >> "$1.variables"; "#;
+
+/// A daemon whose Claude and Codex are stand-ins that write what each was started with beside `launches`, and whose
+/// own environment holds a login of each provider's. Both are on, and the proxy is connected.
+async fn through(path: &SocketPath, proxy: &StandIn, launches: &Path) -> (Watching, ProxyConnection) {
+    let claude = crate::claude::stand_in_inheriting(
+        &launches.join("claude"),
+        "lasts",
+        CLAUDE_STARTED_WITH,
+        &[("CLAUDE_CODE_OAUTH_TOKEN", "inherited-token"), ("ANTHROPIC_API_KEY", "inherited-key")],
+    );
+    let codex = crate::codex::stand_in_inheriting(
+        &launches.join("codex"),
+        "lasts",
+        CODEX_STARTED_WITH,
+        &[("OPENAI_API_KEY", "inherited-key")],
+    );
+    let agents = Agents::new()
+        .provide("claude", crate::claude::with_launch_options(claude))
+        .provide("codex", running_codex(codex));
+    let mut watching = Watching::start_with(path, agents, &["claude", "codex"]).await;
+    watching.connect(proxy, "the-key").await;
+    let (connection, _) = watching.read().await;
+    (watching, connection)
+}
+
+fn running_codex(codex: Codex) -> Provider {
+    Provider {
+        name: "Codex".to_owned(),
+        agent: Arc::new(move |launching| {
+            let codex = codex.on(launching);
+            let constructor = Arc::new(move |folder: &Path, kept| Box::new(codex.agent(folder, kept)) as _);
+            ProviderParts { constructor, ..(provider("Codex").agent)(Default::default()) }
+        }),
+        ..provider("Codex")
+    }
+}
+
+/// The agent the connection is for the provider, as the machine lists it beside the provider's accounts.
+async fn entry(path: &SocketPath, connection: &ProxyConnection, provider: &str) -> Account {
+    let listed = Client::join(&path.0).await.workspace().await;
+    let through =
+        |account: &&Account| account.provider == provider && account.through.as_deref() == Some(connection.id.as_str());
+    let entry = listed.accounts.iter().find(through).unwrap_or_else(|| panic!("no {provider} through the connection"));
+    assert!(entry.enabled && listed.choosing.contains(&entry.id), "{entry:?} is not offered");
+    entry.clone()
+}
+
+fn started(launches: &Path, program: &str) -> Vec<String> {
+    let written = std::fs::read_to_string(launches.join(program).with_extension("variables")).unwrap_or_default();
+    written.lines().map(str::to_owned).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_on_a_connection_runs_through_its_proxy_on_a_key_read_for_each_program_and_never_directly() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    std::fs::create_dir(&launches).unwrap();
+    let proxy = StandIn::start("the-key").await;
+    proxy.take_from_clients(&["first-client-key", "another-client-key"]);
+    let (mut watching, connection) = through(&path, &proxy, &launches).await;
+    let (claude, codex) = (entry(&path, &connection, "claude").await, entry(&path, &connection, "codex").await);
+    let mut client = Client::join(&path.0).await;
+    let mut on_claude = client.start(&claude.id, &temp_folder()).await;
+    let mut on_codex = client.start(&codex.id, &temp_folder()).await;
+
+    client.exchange(&mut on_claude, "First").await;
+    client.exchange(&mut on_codex, "First").await;
+    // The proxy takes another key from now on, and the connection is changed, which the next turn starts anew by.
+    proxy.take_from_clients(&["second-client-key"]);
+    let management_key = SecretValue("the-key".to_owned());
+    watching.change(ProxyChange::SetManagementKey { connection: connection.id.clone(), management_key }).await;
+    client.exchange(&mut on_claude, "Second").await;
+    watching.change(ProxyChange::SetEnabled { connection: connection.id.clone(), enabled: false }).await;
+    client.exchange(&mut on_claude, "Third").await;
+
+    let address = &proxy.address;
+    assert_eq!(
+        started(&launches, "claude"),
+        [format!("{address}|first-client-key||unset|1"), format!("{address}|second-client-key||unset|1")],
+        "Claude Code was not started through the proxy alone, on the key the proxy took then, or started while its \
+         connection was off"
+    );
+    let configured = format!(
+        "-c model_provider=cliproxyapi -c model_providers.cliproxyapi.name=CLIProxyAPI -c \
+         model_providers.cliproxyapi.base_url={address}/v1 -c model_providers.cliproxyapi.wire_api=responses -c \
+         model_providers.cliproxyapi.env_key=CLIPROXYAPI_API_KEY"
+    );
+    assert_eq!(started(&launches, "codex"), [format!("first-client-key|unset|{configured}")]);
+    let said = conversation(&on_claude);
+    let (ended, ..) = said.last().unwrap();
+    assert_eq!(*ended, ItemKind::Failure, "the turn that started nothing did not say so: {said:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_a_program_runs_through_a_proxy_on_is_kept_in_no_file_and_told_to_no_one() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    std::fs::create_dir(&launches).unwrap();
+    let proxy = StandIn::start("the-key").await;
+    proxy.take_from_clients(&["the-client-key"]);
+    let (_watching, connection) = through(&path, &proxy, &launches).await;
+    let claude = entry(&path, &connection, "claude").await;
+    let mut client = Client::join(&path.0).await;
+    let mut thread = client.start(&claude.id, &temp_folder()).await;
+
+    client.exchange(&mut thread, "First").await;
+
+    assert_eq!(started(&launches, "claude").len(), 1, "no program ran through the proxy");
+    let shown = Client::join(&path.0).await.workspace_asked(request::Workspace { variables: true }).await;
+    let told = format!("{}{}", serde_json::to_string(&shown).unwrap(), serde_json::to_string(&thread).unwrap());
+    assert!(!told.contains("the-client-key") && !told.contains("the-key"), "{told}");
+    let mut folders = vec![path.home()];
+    while let Some(folder) = folders.pop() {
+        for kept in std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().path()) {
+            if kept.is_dir() {
+                folders.push(kept);
+            } else if let Ok(held) = std::fs::read_to_string(&kept) {
+                assert!(!held.contains("the-client-key"), "{} holds the key", kept.display());
+            }
+        }
+    }
 }

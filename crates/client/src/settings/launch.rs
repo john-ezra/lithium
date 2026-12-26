@@ -151,7 +151,9 @@ fn add_account(account: &Account) -> Option<String> {
 }
 
 fn launch_label(account: &Account) -> String {
-    if account.isolated {
+    if account.through.is_some() {
+        format!("{} · {THROUGH}", account.name)
+    } else if account.isolated {
         format!("{} · Separate login", account.name)
     } else if !account.is_first() {
         format!("{} · Shares default login", account.name)
@@ -159,6 +161,10 @@ fn launch_label(account: &Account) -> String {
         account.name.clone()
     }
 }
+
+/// What is said of an entry that is a CLIProxyAPI connection's: it has no login, arguments or variables of its own,
+/// and is named, switched and removed as its connection is, under Settings > Providers > CLIProxyAPI.
+pub const THROUGH: &str = "Runs through CLIProxyAPI";
 
 fn removal_question(account: &Account) -> String {
     let (provider, name) = (provider_name(&account.provider), &account.name);
@@ -211,11 +217,16 @@ impl<I> Row<I> {
         }
     }
 
+    /// Whether `r` on the row renames its account. A connection's entry is named after its connection.
+    pub fn renames(&self, account: &Account) -> bool {
+        matches!(self, Self::Account(_)) && account.through.is_none()
+    }
+
     /// What `d` on the row asks the daemon to remove, and the question that confirms it first.
     pub fn removal(&self, account: &Account) -> Option<(AccountChange, String)> {
         let id = account.id.clone();
         match self {
-            Self::Account(_) if !account.is_first() => {
+            Self::Account(_) if !account.is_first() && account.through.is_none() => {
                 Some((AccountChange::Remove { account: id }, removal_question(account)))
             }
             Self::Variable(_, at) => {
@@ -235,8 +246,10 @@ impl<I> Row<I> {
                 if account.arguments.is_some() {
                     keys.push(Hint::own("a", "add preset"));
                 }
-                keys.push(Hint::own("r", "rename"));
-                if !account.is_first() {
+                if self.renames(account) {
+                    keys.push(Hint::own("r", "rename"));
+                }
+                if self.removal(account).is_some() {
                     keys.push(Hint::own("d", "remove"));
                 }
             }
@@ -413,6 +426,7 @@ mod tests {
             missing_programs: vec![],
             arguments: None,
             variables: Vec::new(),
+            through: None,
             limits: crate::data::Limits::NotYetKnown,
         };
         let mut options = Options::default();

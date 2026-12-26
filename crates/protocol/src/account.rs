@@ -23,7 +23,8 @@ pub struct Account {
     pub id: String,
     /// The provider, by the name of its first account.
     pub provider: String,
-    /// The machine's choice for the whole provider. A missing program never changes that choice.
+    /// The machine's choice for the whole provider. A missing program never changes that choice. An entry that runs
+    /// [`through`](Self::through) a connection is on only while its connection takes work too.
     pub enabled: bool,
     /// Uses its own local CLI folder. The path stays on the machine that runs it.
     #[serde(default)]
@@ -40,6 +41,10 @@ pub struct Account {
     /// shows the machine's launch options does; every other reader is told none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<AccountVariable>,
+    /// The id of the CLIProxyAPI connection it runs through, on its machine. Such an entry is the connection's own:
+    /// it has no sign-in, folder or launch options of its own, and is named, switched and removed with the connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<String>,
     pub limits: Limits,
 }
 

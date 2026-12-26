@@ -16,7 +16,8 @@ pub enum Reveal {
 impl Reveal {
     fn includes(self, account: &Account) -> bool {
         match self {
-            Self::All => account.active(),
+            // What a connection's proxy calls its accounts is asked of the connection, not of its entries.
+            Self::All => account.active() && account.through.is_none(),
             Self::Logins => super::logins::available(account) && (account.isolated || account.is_first()),
         }
     }
@@ -300,6 +301,7 @@ mod tests {
             missing_programs: vec![],
             arguments: None,
             variables: Vec::new(),
+            through: None,
             limits: Limits::NotYetKnown,
         }];
         let mut shown = SignIns::default();

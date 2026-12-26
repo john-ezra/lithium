@@ -221,7 +221,9 @@ impl MachinePage for Accounts {
             (Row::Account(_), "a") if account.arguments.is_some() => {
                 self.ask(LaunchAsk::NewName, account.provider, String::new(), window, cx);
             }
-            (Row::Account(_), "r") => self.ask(LaunchAsk::Rename, account.id, account.name, window, cx),
+            (row, "r") if row.renames(&account) => {
+                self.ask(LaunchAsk::Rename, account.id, account.name, window, cx);
+            }
             (_, "d") => {
                 let Some((change, question)) = row.removal(&account) else { return (false, None) };
                 self.removing = Some(change);

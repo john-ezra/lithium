@@ -341,7 +341,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::ChangeProxy(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
                 Replying::run(reply, async move {
-                    let changing = tokio::task::spawn_blocking(move || daemon.proxies().change(asked.change));
+                    let changing = tokio::task::spawn_blocking(move || daemon.proxies().change(&daemon, asked.change));
                     let changed = changing.await.unwrap_or_else(|_| Err("Connection change interrupted.".into()));
                     listed(changed.map(|at| ((), at)))
                 })

@@ -548,6 +548,7 @@ mod tests {
             name: "Codex".into(),
             arguments: None,
             variables: Vec::new(),
+            through: None,
             limits: Limits::NoSource,
         };
         let offer = WholeList { accounts: vec![account], ..Default::default() };

@@ -2,7 +2,7 @@
 //! are called, and why a reading failed. The machine tells a failure as what failed, never as what the proxy or a
 //! provider answered, and these are the words for each.
 
-use crate::data::{PooledAccount, PooledFailure, ProxyConnection, ProxyFailure, ProxyReading};
+use crate::data::{PooledAccount, PooledFailure, ProxyConnection, ProxyReading};
 use crate::models::provider_name;
 
 /// What the machine last found at a connection's proxy, as Settings says beside the connection.
@@ -22,7 +22,7 @@ pub fn found(connection: &ProxyConnection) -> Found {
     let accounts = match &connection.reading {
         ProxyReading::NotYetRead => return said("Checking…"),
         ProxyReading::Failed { why } => {
-            return Found { said: "Not connected".to_owned(), failed: vec![proxy_failure(*why)] };
+            return Found { said: "Not connected".to_owned(), failed: vec![why.said()] };
         }
         ProxyReading::Read { accounts } if accounts.is_empty() => return said(NONE_POOLED),
         ProxyReading::Read { accounts } => accounts,
@@ -55,30 +55,10 @@ pub fn pooled_name(among: &[PooledAccount], account: &PooledAccount) -> String {
     }
 }
 
-/// Why nothing could be read from a proxy, in a sentence.
-pub fn proxy_failure(why: ProxyFailure) -> String {
-    match why {
-        ProxyFailure::KeyLost => {
-            "The saved management key cannot be read. Enter it again in Settings > Providers > CLIProxyAPI.".to_owned()
-        }
-        ProxyFailure::TimedOut => "The proxy did not answer within 15 seconds.".to_owned(),
-        ProxyFailure::Unreachable => "The proxy could not be reached at its address.".to_owned(),
-        ProxyFailure::Status { status: 401 } => "The proxy refused the management key (HTTP 401).".to_owned(),
-        ProxyFailure::Status { status: 404 } => {
-            "Nothing at that address answers as CLIProxyAPI's management API (HTTP 404).".to_owned()
-        }
-        ProxyFailure::Status { status: status @ 300..=399 } => {
-            format!("The proxy answered with a redirect (HTTP {status}), which Lithium does not follow.")
-        }
-        ProxyFailure::Status { status } => format!("The proxy answered with HTTP {status}."),
-        ProxyFailure::Unreadable => "The proxy's answer could not be read as CLIProxyAPI's.".to_owned(),
-    }
-}
-
 /// Why one pooled account's limits could not be read, in a sentence.
 pub fn pooled_failure(why: PooledFailure) -> String {
     match why {
-        PooledFailure::Proxy { why } => proxy_failure(why),
+        PooledFailure::Proxy { why } => why.said(),
         PooledFailure::Refused { status } => {
             format!("The provider refused this account's usage check (HTTP {status}).")
         }

@@ -115,8 +115,9 @@ impl ProxyAsk {
     }
 }
 
-const KEY_IS_FOR: &str = "The management key from CLIProxyAPI's configuration. Lithium lists the accounts the proxy \
-                          pools and reads their limits with it, and sends it only to that address.";
+const KEY_IS_FOR: &str = "The management key from CLIProxyAPI's configuration. With it Lithium lists the accounts the \
+                          proxy pools, reads their limits, and reads the API key that threads run through the proxy \
+                          on. It is sent only to that address.";
 
 /// The terminal keeps a row by the connection's id, the desktop by the connection's place in the list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +176,9 @@ impl<I> Row<I> {
     pub fn removal(&self, connection: &ProxyConnection) -> Option<(ProxyChange, String)> {
         let Self::Connection(_) = self else { return None };
         let question = format!(
-            "Remove the connection {}? Its saved management key is deleted, and its accounts' limits no longer show.",
+            "Remove the connection {}? Its saved management key is deleted, and its accounts' limits no longer show. \
+             Its threads go on only with another agent, even if it is connected again, and those left on it will be \
+             unavailable after restart. To pause it instead, switch it off.",
             connection.name
         );
         Some((ProxyChange::Remove { connection: connection.id.clone() }, question))
@@ -209,8 +212,9 @@ pub enum Action {
 }
 
 /// What the page says under its first row while the machine has no connection.
-pub const NONE_YET: &str = "CLIProxyAPI pools several of your subscriptions behind one address. Connect it here to see \
-                            each pooled account's limits in /usage.";
+pub const NONE_YET: &str = "CLIProxyAPI pools several of your subscriptions behind one address. Connect it here to \
+                            start Claude and Codex threads through it, and to see each pooled account's limits in \
+                            /usage.";
 
 /// The row that connects another proxy, which is the page's first.
 pub fn connect<I>() -> Line<I> {
@@ -232,7 +236,7 @@ pub fn lines<I: Clone>(connection: &ProxyConnection, id: I) -> Vec<Line<I>> {
         },
         field(Row::Name(id.clone()), "Name", connection.name.clone()),
         field(Row::Address(id.clone()), "Address", address),
-        field(Row::Key(id), "Management key", "Saved · Lists its accounts and reads their limits".to_owned()),
+        field(Row::Key(id), "Management key", "Saved · Reads its accounts, limits and API keys".to_owned()),
     ]
 }
 
