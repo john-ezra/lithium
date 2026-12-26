@@ -9,12 +9,14 @@ mod subagents;
 mod translate;
 pub(crate) mod usage;
 
+pub(crate) use options::requested_model;
+
 use crate::account::{Account, Subscription};
 use crate::accounts::{LaunchSetup, ProviderGeneration, StandardSpeed, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, RewindFuture,
-    SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, email,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, GoesOn, Lister, Meter, NotRewound,
+    RewindFuture, SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, email,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -1542,13 +1544,17 @@ impl Agent for ClaudeAgent {
                 },
                 _ => return Err(NotRewound::Cannot(NO_CURSOR.to_owned())),
             };
-            if resume_at.is_none() {
-                self.session = None;
-            }
+            let goes_on = match resume_at {
+                Some(_) => GoesOn::InPlace,
+                None => {
+                    self.session = None;
+                    GoesOn::Afresh
+                }
+            };
             self.resume_at = resume_at;
             (self.kept, self.handed) = (None, None);
             self.turns.truncate(at.unwrap_or(0));
-            Ok(())
+            Ok(goes_on)
         })
     }
 }

@@ -3,7 +3,7 @@ mod prompts;
 use crate::git::Git;
 use crate::git::actions::{DEFAULT_BRANCHES, PushOutcome, Scratch};
 use crate::github::{self, pulls};
-use crate::head::Heads;
+use crate::rereads::Rereads;
 use crate::sync::SyncQueue;
 use crate::thread::Thread;
 use crate::writer::{WriteRequest, Writers};
@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 pub(crate) struct ActionContext {
     pub(crate) git: Git,
     pub(crate) thread: Arc<Thread>,
-    pub(crate) heads: Heads,
+    pub(crate) heads: Rereads,
     pub(crate) writers: Writers,
 }
 
@@ -667,7 +667,7 @@ mod tests {
             store.create("codex", clone.to_str().unwrap(), &Origin::default(), SendId::new().unwrap()).unwrap();
         let agent = Box::new(TestAgent::new(Duration::ZERO));
         let thread = Arc::new(Thread::start(stored, store.clone(), agent, list.clone(), Account::new(false)));
-        let heads = Heads::follow(&thread, git_runs.clone(), Default::default());
+        let heads = crate::head::follow(&thread, git_runs.clone(), Default::default());
         let write = crate::writer::codex(&git_runs, crate::accounts::LaunchSetup::default());
         let writers = Writers {
             agents: Arc::new(crate::Agents::new().writing("codex", write)),

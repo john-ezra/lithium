@@ -434,6 +434,10 @@ impl Account {
         self.held.lock().account(&self.name).launching.launch_state()
     }
 
+    pub(crate) fn limits(&self) -> Limits {
+        self.held.lock().account(&self.name).limits()
+    }
+
     /// The thread `shows` the limits until the returned [`LimitsFollower`] is dropped.
     pub(crate) fn follow(&self, shows: impl Fn(&Limits) + Send + 'static) -> LimitsFollower {
         let mut state = self.held.lock();

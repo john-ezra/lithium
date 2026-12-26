@@ -21,6 +21,11 @@ const LARGER: &str = "1m";
 const FAST: &str = "on";
 const NORMAL: &str = "off";
 
+/// What Claude Code's requests call the model it says it runs on.
+pub(crate) fn requested_model(said: &str) -> &str {
+    said.strip_suffix(LARGER_WINDOW).unwrap_or(said)
+}
+
 pub(super) struct ResolvedOptions {
     pub model: Option<String>,
     pub effort: Option<String>,

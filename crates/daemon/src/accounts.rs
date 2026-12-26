@@ -9,7 +9,7 @@ use crate::remembered::Remembered;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use crate::writer::WriteFn;
-use lithium_protocol::{AccountChange, Limits, OptionValue, SendId, home, private_folder};
+use lithium_protocol::{AccountChange, Limits, OptionValue, Pool, SendId, home, private_folder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -226,7 +226,7 @@ impl LaunchSetup {
     /// account the proxy chose for that request, so the connection is named, whose pool is what there is.
     pub(crate) fn unheard(&self, provider_tells: bool) -> Limits {
         match self.route() {
-            Some(connection) => Limits::NoSource { pool: Some(connection.connection().to_owned()) },
+            Some(connection) => Limits::NoSource { pool: Some(Pool::of(connection.connection())) },
             None if provider_tells => Limits::NotYetKnown,
             None => Limits::NoSource { pool: None },
         }
@@ -545,8 +545,13 @@ impl Held {
         Ok(name.to_owned())
     }
 
+    /// Whether the provider is switched on here and can run.
+    fn runs(&self, kind: &str) -> bool {
+        self.takes_work && self.enabled.contains(kind) && !self.missing.contains_key(kind)
+    }
+
     fn apply(&self, kind: &str, setup: &LaunchSetup) {
-        let active = self.takes_work && self.enabled.contains(kind) && !self.missing.contains_key(kind);
+        let active = self.runs(kind);
         if setup.enabled() != active {
             setup.set_enabled(active);
         }
@@ -687,8 +692,7 @@ impl Accounts {
 
     /// Whether the provider is switched on here and its programs are installed, so that it may be asked anything.
     pub(crate) fn runs(&self, provider: &str) -> bool {
-        let held = self.lock();
-        held.takes_work && held.enabled.contains(provider) && !held.missing.contains_key(provider)
+        self.lock().runs(provider)
     }
 
     #[cfg_attr(windows, expect(dead_code, reason = "only the library engine uses it, which Windows lacks yet"))]

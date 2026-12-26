@@ -19,7 +19,7 @@ use crate::limits::{Fill, Gauge, LimitGauges, NOT_AVAILABLE, NOT_YET_KNOWN, fill
 use crate::machine::ThreadAt;
 use crate::palette::Tone;
 use crate::panes::{Companion, FileId, Panes, PullRequestId};
-use crate::pool::Pool;
+use crate::pool::{Pool, Pooled};
 use crate::terminal_pane;
 
 /// Named in place of the title of a thread yet to start.
@@ -41,6 +41,9 @@ const MODELS_MOST: usize = 4;
 
 /// Of the accounts a proxy pools. `/usage` lists them all.
 const POOLED_MOST: usize = 4;
+
+/// Beside the pooled account a thread is on.
+const ON_ACCOUNT: &str = "this thread";
 
 /// The list of prices that comes with the daemon has none for the model.
 const UNPRICED: &str = "no price";
@@ -104,12 +107,11 @@ pub enum Section<'a> {
     Context(Context),
     /// Of the thread, on an account of its provider's own.
     Limits(LimitGauges),
-    /// Of the thread, through a proxy connection: the pool as one, then each account in it, which say no more than
-    /// their meters. A conversation goes on when the proxy moves it off a full account, so the pool is what the thread
-    /// has left.
+    /// Of the thread, through a proxy connection: the pool as one, then what is in it. A conversation goes on when the
+    /// proxy moves it off a full account, so the pool is what the thread has left.
     PoolLimits {
         pool: AccountLimits,
-        accounts: Listed<AccountLimits>,
+        under: UnderPool,
     },
     /// Of what the new thread could start on: each account, and each pool its choices run through.
     AccountLimits(Vec<AccountLimits>),
@@ -231,11 +233,20 @@ impl Context {
     }
 }
 
+/// The accounts of a pool, as a thread that runs through it shows them.
+pub enum UnderPool {
+    /// The one the thread is on, whole as the pool is.
+    On(AccountLimits),
+    /// Every one, where the proxy does not say which the thread is on. Each says no more than its meters.
+    Any(Listed<AccountLimits>),
+}
+
 /// An account's limits, or a pool's.
 pub struct AccountLimits {
     /// The account's, or the connection's whose pool it is.
     pub name: String,
-    /// At the right of the name, muted: the accounts a pool's windows cover, how old they are, or that there are none.
+    /// At the right of the name, muted: the accounts a pool's windows cover, that the thread is on the account, how old
+    /// they are, or that there are none.
     pub beside: Option<String>,
     pub windows: Vec<Gauge>,
     /// Under the name in place of the windows, muted, in a sentence: why a connection shows no pool.
@@ -389,10 +400,16 @@ fn thread_limits(limits: &Limits, now: u64) -> Option<Section<'static>> {
 }
 
 fn pool_limits(pool: &Pool, now: u64) -> Section<'static> {
-    let accounts = pool.pooled.as_ref().map(|pooled| &pooled.accounts[..]).unwrap_or_default();
+    let pooled = pool.pooled.as_ref().ok();
     let account = |(name, account): &(String, &PooledAccount)| account_limits(name, &account.limits, now);
-    let accounts = Listed { entries: accounts.iter().map(account).collect(), most: POOLED_MOST };
-    Section::PoolLimits { pool: whole_pool(pool, now), accounts }
+    let under = match pooled.and_then(Pooled::on) {
+        Some(on) => UnderPool::On(noted(ON_ACCOUNT, account(on))),
+        None => {
+            let entries = pooled.into_iter().flat_map(|pooled| &pooled.accounts).map(account).collect();
+            UnderPool::Any(Listed { entries, most: POOLED_MOST })
+        }
+    };
+    Section::PoolLimits { pool: whole_pool(pool, now), under }
 }
 
 /// An account of the provider's own whose limits are not yet known says so, one that reported windows lists them, and
@@ -426,11 +443,15 @@ fn whole_pool(pool: &Pool, now: u64) -> AccountLimits {
         Err(why) => AccountLimits { name: name.clone(), beside: None, windows: Vec::new(), why: Some(why.said()) },
         Ok(pooled) => {
             let said = account_limits(name, &pooled.limits, now);
-            let covers = (!said.windows.is_empty()).then(|| pooled.covers());
-            let beside = covers.into_iter().chain(said.beside).collect::<Vec<_>>().join(" · ");
-            AccountLimits { beside: Some(beside), ..said }
+            if said.windows.is_empty() { said } else { noted(&pooled.covers(), said) }
         }
     }
+}
+
+/// With `note` before what is beside the name already.
+fn noted(note: &str, said: AccountLimits) -> AccountLimits {
+    let beside = said.beside.map_or_else(|| note.to_owned(), |beside| format!("{note} · {beside}"));
+    AccountLimits { beside: Some(beside), ..said }
 }
 
 fn account_limits(name: &str, limits: &Limits, now: u64) -> AccountLimits {

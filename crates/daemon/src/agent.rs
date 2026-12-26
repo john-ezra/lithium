@@ -86,7 +86,16 @@ pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 
 pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<(), NotRewound>> + Send + 'a>>;
+pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<GoesOn, NotRewound>> + Send + 'a>>;
+
+/// Which of its provider's conversations a rewound agent takes its next turn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoesOn {
+    /// The one it last kept.
+    InPlace,
+    /// Another, which it keeps in turn.
+    Afresh,
+}
 
 /// In words for the user.
 #[derive(Debug)]
@@ -286,7 +295,7 @@ pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<String> {
     caught(move || agent.wake()).await.ok()
 }
 
-pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<(), NotRewound> {
+pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<GoesOn, NotRewound> {
     caught(move || agent.rewind(to, kept)).await.unwrap_or_else(|panic| Err(NotRewound::Failed(panicked(panic).0)))
 }
 

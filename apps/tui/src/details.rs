@@ -17,7 +17,7 @@ use crate::theme::toned;
 use crate::todos;
 use lithium_client::data::Todo;
 use lithium_client::details::{self, AccountLimits, Choice, Cost, Facts, Issue, Listed, PullRequest, Running, RunsOn};
-use lithium_client::details::{PaneRow, Section as Said, Skill, Terminal};
+use lithium_client::details::{PaneRow, Section as Said, Skill, Terminal, UnderPool};
 use lithium_client::keys::{Command, Hint, Keys};
 use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
@@ -286,7 +286,7 @@ impl Pen<'_> {
             Said::Model(runs_on) => one(self.runs_on(heading, runs_on)),
             Said::Context(context) => one(self.context(heading, context)),
             Said::Limits(limits) => one(self.limits(heading, limits)),
-            Said::PoolLimits { pool, accounts } => one(self.pool_limits(heading, pool, accounts)),
+            Said::PoolLimits { pool, under } => one(self.pool_limits(heading, pool, under)),
             Said::AccountLimits(accounts) => one(self.accounts_limits(heading, accounts)),
             Said::Cost(cost) => one(self.cost(heading, cost)),
             Said::PullRequests(pull_requests) => one(self.pull_requests(heading, pull_requests)),
@@ -375,14 +375,23 @@ impl Pen<'_> {
         Section::listed(vec![self.heading(heading, None)], entries, usize::MAX)
     }
 
-    /// The pool whole, as the session row says it, and under it as many of its accounts as fit.
-    fn pool_limits(&self, heading: &'static str, pool: AccountLimits, accounts: Listed<AccountLimits>) -> Section {
+    /// The pool whole, as the session row says it, and under it the account the thread is on, or as many of the pool's
+    /// as fit.
+    fn pool_limits(&self, heading: &'static str, pool: AccountLimits, under: UnderPool) -> Section {
         let mut head = vec![self.heading(heading, None)];
         head.extend(self.account_limits(pool));
-        let windows = accounts.entries.iter().flat_map(|account| &account.windows);
-        let named = windows.map(|gauge| columns(self.app, &gauge.name)).max().unwrap_or(0);
-        let entries = accounts.entries.into_iter().map(|account| self.pooled_limits(account, named)).collect();
-        Section { in_session: true, ..Section::listed(head, entries, accounts.most) }
+        match under {
+            UnderPool::On(account) => {
+                head.extend(self.account_limits(account));
+                Section::whole(head, true)
+            }
+            UnderPool::Any(accounts) => {
+                let windows = accounts.entries.iter().flat_map(|account| &account.windows);
+                let named = windows.map(|gauge| columns(self.app, &gauge.name)).max().unwrap_or(0);
+                let entries = accounts.entries.into_iter().map(|account| self.pooled_limits(account, named)).collect();
+                Section { in_session: true, ..Section::listed(head, entries, accounts.most) }
+            }
+        }
     }
 
     fn account_limits(&self, AccountLimits { name, beside, windows, why }: AccountLimits) -> Vec<Line> {

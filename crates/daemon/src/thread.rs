@@ -2,7 +2,7 @@
 use crate::account::Account;
 #[cfg(test)]
 use crate::agent::Agent;
-use crate::agent::{self, CANNOT_REWIND, NotRewound, Turn, TurnFailed, TurnOpener, TurnOutcome, TurnStart};
+use crate::agent::{self, CANNOT_REWIND, GoesOn, NotRewound, Turn, TurnFailed, TurnOpener, TurnOutcome, TurnStart};
 use crate::checkpoint::Checkpoints;
 use crate::goal;
 use crate::machines::Standing;
@@ -246,6 +246,17 @@ pub struct SentMessage {
     /// Already kept by the store.
     pub attachments: Vec<Attachment>,
     pub unattended: bool,
+}
+
+/// What a proxy knows a thread's conversation by.
+#[derive(Clone)]
+pub(crate) struct Proxied {
+    /// The id of the connection the thread runs through.
+    pub(crate) connection: String,
+    /// The provider's own id for the conversation, which its program sends with each request.
+    pub(crate) conversation: String,
+    /// What the program last said it runs on.
+    pub(crate) model: Option<String>,
 }
 
 /// A message new to the thread.
@@ -574,6 +585,26 @@ impl Thread {
         }
     }
 
+    /// `None` while no one follows the thread, and for one whose agent may not run, that runs through no proxy
+    /// connection, or whose conversation has yet to start.
+    pub(crate) fn proxied(&self) -> Option<Proxied> {
+        if !self.attendance.lock().state.enabled() {
+            return None;
+        }
+        let state = self.record.peek();
+        let thread = state.log.live().filter(|_| state.log.followed())?;
+        Some(Proxied {
+            connection: thread.limits.pool()?.connection.clone(),
+            conversation: state.log.kept(&thread.agent)?.clone(),
+            model: thread.settings.model.as_ref().map(|model| model.to_string()),
+        })
+    }
+
+    /// Not recorded in the thread's file: which of its accounts a conversation is on is the proxy's to say.
+    pub(crate) fn set_pooled_account(&self, asked: Proxied, account: Option<SendId>) {
+        self.record.peek().log.heard_account(asked, account);
+    }
+
     pub(crate) fn select(&self, selection: Selection) {
         self.record.select(selection);
     }
@@ -812,17 +843,17 @@ async fn rewind(
     // its first turn of its own is again one yet to take it, and carries on from where it was forked, not from a
     // conversation of its own cut back to nothing.
     let rolled_back = match kept == 0 && seats.refork() {
-        true => Ok(()),
+        true => Ok(GoesOn::Afresh),
         false => agent::rewind(seats.agent(), message, conversed).await,
     };
-    if let Err(not) = rolled_back {
+    let goes_on = rolled_back.map_err(|not| {
         let (why, advice) = match not {
             NotRewound::Failed(why) => (why, " Try again; if it keeps failing, check the provider."),
             NotRewound::Cannot(why) => (why, ""),
         };
         let why = why.trim_end_matches('.');
-        return Err(format!("The provider could not roll back this conversation: {why}.{advice}"));
-    }
+        format!("The provider could not roll back this conversation: {why}.{advice}")
+    })?;
     if let Some(checkpoints) = restoring
         && let Err(why) = checkpoints.restore(folder, kept).await
     {
@@ -832,7 +863,7 @@ async fn rewind(
              rewound: {why}."
         ));
     }
-    let Some(at) = record.rewound(message) else {
+    let Some(at) = record.rewound(message, goes_on) else {
         let undone = match restoring {
             Some(checkpoints) => checkpoints.undo_restore(folder).await,
             None => Ok(()),
@@ -1215,7 +1246,8 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store, Worktree};
     use lithium_protocol::{
-        AcceptedAnswers, ItemKind, ItemState, Limit, Limits, Question, Setting, TerminalNumber, UsedPercent, Window,
+        AcceptedAnswers, ItemKind, ItemState, Limit, Limits, Pool, Question, Setting, TerminalNumber, UsedPercent,
+        Window,
     };
 
     fn unlisted() -> ListSender {
@@ -1260,12 +1292,12 @@ mod tests {
     }
 
     /// Keeps a conversation of its provider's, as every agent that carries one on natively does, and answers at once.
-    struct Keeps;
+    struct Keeps(&'static str);
 
     impl Agent for Keeps {
         fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                turn.keep("kept");
+                turn.keep(self.0);
                 let reply = turn.start_item(ItemKind::AssistantText, "Answered");
                 turn.complete(reply);
                 Ok(())
@@ -1280,7 +1312,7 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let source = Thread::start(stored, store.clone(), Box::new(Keeps), unlisted(), Account::new(false));
+        let source = Thread::start(stored, store.clone(), Box::new(Keeps("kept")), unlisted(), Account::new(false));
         exchange(&source, "Before the fork").await;
         let reply = source.subscribe().unwrap().0.items[1].id;
         let point = source.fork().point(ForkAt::Reply(reply)).unwrap();
@@ -1288,7 +1320,7 @@ mod tests {
             .create_fork("test", "/", &Origin::default(), SendId::new().unwrap(), &point.from, point.first_item())
             .unwrap();
         let given = Arc::new(Mutex::new(None));
-        let seated = || Seated { agent: Box::new(Keeps), account: Account::new(false), chooses: false };
+        let seated = || Seated { agent: Box::new(Keeps("kept")), account: Account::new(false), chooses: false };
         let seating: Seating = Arc::new({
             let given = given.clone();
             move |_, conversation| {
@@ -2689,6 +2721,41 @@ mod tests {
         assert_eq!(account.followers(), 1, "the account still holds a thread that went");
         drop(kept);
         until(&|| account.followers() == 0).await;
+    }
+
+    /// Beside another conversation of the thread's, an account looks as right as its own would, and its limits are not
+    /// the ones the next message meets.
+    #[tokio::test]
+    async fn a_pooled_account_is_shown_only_beside_the_conversation_a_proxy_said_it_of() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let subscriptions = Arc::<crate::account::Subscriptions>::default();
+        let seated = move |name: &str, conversation| {
+            let account = subscriptions.account(name, Limits::NoSource { pool: Some(Pool::of("proxy")) });
+            Seated { agent: Box::new(Keeps(conversation)), account, chooses: false }
+        };
+        let stored = store.create("one", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let first = seated("one", "first");
+        let seating: Seating = Arc::new(move |name, _| Some(seated(name, "second")));
+        let thread = Thread::seated(stored, store, first, seating, unlisted());
+        let _following = thread.events().unwrap();
+        let on = || thread.subscribe().unwrap().0.limits.pool().unwrap().account;
+        let [ada, grace] = [(); 2].map(|()| Some(SendId::new().unwrap()));
+
+        exchange(&thread, "To the first").await;
+        let about_first = thread.proxied().unwrap();
+        thread.set_pooled_account(about_first.clone(), ada);
+        assert_eq!(on(), ada);
+
+        let mut events = thread.events().unwrap();
+        let to_second = SentMessage { agent: Some("two".to_owned()), ..SentMessage::typed("To the second") };
+        thread.send(to_second).unwrap();
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+        assert_eq!(on(), None, "the first conversation's account was shown beside the second");
+        thread.set_pooled_account(about_first, ada);
+        assert_eq!(on(), None, "a late answer about the first conversation was shown beside the second");
+        thread.set_pooled_account(thread.proxied().unwrap(), grace);
+        assert_eq!(on(), grace);
     }
 
     #[test]

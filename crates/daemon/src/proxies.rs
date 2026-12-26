@@ -2,7 +2,8 @@
 //! behind one address. The proxy is CLIProxyAPI or any other that answers its management API, which is all [`api`]
 //! asks of one. Everything the daemon does with a proxy hangs off its connection: running a provider's programs
 //! through it, and reading the usage limits of each account it pools, which are all that a thread running through it
-//! has, so that thread's own limits name the connection.
+//! has, so that thread's own limits name the connection. Which of those accounts the thread is on is [`affinity`]'s
+//! to ask, of a proxy that says.
 //!
 //! A connection is itself what a thread is started on. For each provider whose programs can run through a proxy it is
 //! an agent beside that provider's accounts, with nothing more saved for it: what such a program starts by is put
@@ -25,6 +26,7 @@
 //! provider, a number, and its limits, under an id that is never another account's; what the proxy calls the account
 //! names its owner, and is told only to an interface that asks for it.
 
+pub(crate) mod affinity;
 mod api;
 
 use crate::account::{Relayed, Subscriptions};
@@ -158,6 +160,9 @@ struct Held {
     /// The providers the proxy listed an account of when it last answered, since the daemon started or the address
     /// changed. `None` until it has answered.
     pooled: Option<Vec<Provider>>,
+    /// Whether the proxy has answered, since its accounts were last read, that it lacks the call that says which of
+    /// them a conversation is on. Only since then, as the proxy can be upgraded.
+    lacks_affinity: bool,
 }
 
 struct Seen {
@@ -174,6 +179,8 @@ enum Read {
 }
 
 struct Pooled {
+    /// What the proxy knows the account by.
+    index: String,
     provider: Provider,
     id: SendId,
     number: u32,
@@ -186,7 +193,7 @@ type Answered = Vec<(Listed, Result<(Vec<Limit>, u64), PooledFailure>)>;
 
 impl Held {
     fn new(stored: Stored) -> Self {
-        Self { stored, read: Read::NotYet, seen: Vec::new(), pooled: None }
+        Self { stored, read: Read::NotYet, seen: Vec::new(), pooled: None, lacks_affinity: false }
     }
 
     /// The account's id and number, which it is given as it is first seen.
@@ -212,8 +219,15 @@ impl Held {
         self.pooled.as_ref().is_none_or(|pooled| pooled.contains(&provider))
     }
 
+    /// Whether the proxy may be asked which of its accounts a conversation is on: only while it is on and has listed
+    /// them.
+    fn says_accounts(&self) -> bool {
+        self.stored.enabled && matches!(self.read, Read::Accounts(_)) && !self.lacks_affinity
+    }
+
     /// The accounts the proxy now lists, with what was read of each. A failed proxy leaves only its failure.
     fn hear(&mut self, said: Result<Answered, ProxyFailure>) -> Vec<Relayed> {
+        self.lacks_affinity = false;
         let said = match said {
             Ok(said) => said,
             Err(why) => {
@@ -226,9 +240,10 @@ impl Held {
             .filter_map(|(listed, said)| {
                 // An account that cannot be given an id is left out, and is seen again at the next reading.
                 let (id, number) = self.known(listed.provider, &listed.file).ok()?;
-                let subscription = listed.subscription();
-                let (provider, email, failed) = (listed.provider, listed.email, said.as_ref().err().copied());
-                Some((Pooled { provider, id, number, email, failed }, Relayed { id, subscription, windows: said.ok() }))
+                let (subscription, failed) = (listed.subscription(), said.as_ref().err().copied());
+                let Listed { index, provider, email, .. } = listed;
+                let pooled = Pooled { index, provider, id, number, email, failed };
+                Some((pooled, Relayed { id, subscription, windows: said.ok() }))
             })
             .collect();
         accounts.sort_by_key(|(pooled, _)| (pooled.provider, pooled.number));
@@ -645,6 +660,7 @@ impl Proxies {
                     }
                     proxies.list.send(ListChange::Accounts);
                 });
+                daemon.read_pooled_accounts();
             });
         }
         self.asking.next(on)
