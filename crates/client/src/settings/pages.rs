@@ -257,7 +257,8 @@ impl<T> Providers<'_, T> {
         let mut lines = Vec::new();
         for (index, account) in accounts.iter().filter(|account| account.is_first()).enumerate() {
             let act = Choice::Provider(host.machine, index);
-            let presets = accounts.iter().filter(|other| other.provider == account.provider);
+            let signs_in = |other: &&Account| other.provider == account.provider && other.through.is_none();
+            let presets = accounts.iter().filter(signs_in);
             let showing = self.sign_ins.showing(host.machine) && account.active();
             let multiple = showing && presets.clone().nth(1).is_some();
             let said = if (self.pending)(act) {

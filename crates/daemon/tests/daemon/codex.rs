@@ -1836,6 +1836,17 @@ done
 "#;
 
 fn stand_in(launches: &Path, first: &str) -> Codex {
+    stand_in_inheriting(launches, first, "", &[])
+}
+
+/// A stand-in whose shell runs `before` as it starts, with the launches' file as its first argument and what the
+/// daemon added to its command line from the third on. Its daemon's own environment holds each of `inherited`.
+pub(crate) fn stand_in_inheriting(
+    launches: &Path,
+    first: &str,
+    before: &'static str,
+    inherited: &'static [(&'static str, &'static str)],
+) -> Codex {
     let (launches, first) = (launches.to_owned(), first.to_owned());
     let command = move || {
         // `tool("sh")` runs Git's shell directly on Windows, without the `bin\sh.exe` wrapper that otherwise keeps
@@ -1844,13 +1855,14 @@ fn stand_in(launches: &Path, first: &str) -> Codex {
         command
             .env("PATH", lithium_testing::tools_path())
             .arg("-c")
-            .arg(format!("{}{STAND_IN}", lithium_testing::NAMING))
+            .arg(format!("{}{before}{STAND_IN}", lithium_testing::NAMING))
             .arg("stand-in")
             .arg(&launches)
             .arg(&first);
         command
     };
-    Codex::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())])
+    let path = [("PATH".into(), std::env::var_os("PATH").unwrap())];
+    Codex::spawning(command, path.into_iter().chain(inherited.iter().map(|(name, value)| (name.into(), value.into()))))
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {

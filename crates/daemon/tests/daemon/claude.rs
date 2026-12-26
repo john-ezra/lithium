@@ -2600,12 +2600,23 @@ fn stand_in(launches: &Path, first: &str) -> Claude {
 
 /// A stand-in whose shell runs `before` as it starts, with the launches' file as its first argument.
 fn stand_in_after(launches: &Path, first: &str, before: &'static str) -> Claude {
+    stand_in_inheriting(launches, first, before, &[])
+}
+
+/// As [`stand_in_after`], started by a daemon whose own environment holds each of `inherited`.
+pub(crate) fn stand_in_inheriting(
+    launches: &Path,
+    first: &str,
+    before: &'static str,
+    inherited: &'static [(&'static str, &'static str)],
+) -> Claude {
     let (launches, first, sent) = (launches.to_owned(), first.to_owned(), sent_beside(launches));
     let command = move || {
         // `tool("sh")` runs Git's shell directly on Windows, without the `bin\sh.exe` wrapper that otherwise keeps
         // the pipes open and hides the shell's own process id.
         let mut command = Command::new(lithium_testing::tool("sh"));
         command
+            .envs(inherited.iter().copied())
             .env("PATH", lithium_testing::tools_path())
             .arg("-c")
             .arg(format!("{}{before}{STAND_IN}", lithium_testing::NAMING))
@@ -2619,7 +2630,7 @@ fn stand_in_after(launches: &Path, first: &str, before: &'static str) -> Claude 
 }
 
 /// Claude as the daemon provides it, with accounts that have launch options, and nothing but conversations started.
-fn with_launch_options(claude: Claude) -> Provider {
+pub(crate) fn with_launch_options(claude: Claude) -> Provider {
     Provider {
         name: "Claude".to_owned(),
         programs: &[],

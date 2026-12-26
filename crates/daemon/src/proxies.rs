@@ -1,6 +1,14 @@
 //! The CLIProxyAPI connections this machine keeps: each a proxy the user runs, which pools several of their
-//! subscriptions behind one address. Everything the daemon does with a proxy hangs off its connection. So far that is
-//! reading the usage limits of each account the proxy pools, since a thread that runs through it has none of its own.
+//! subscriptions behind one address. Everything the daemon does with a proxy hangs off its connection: running a
+//! provider's programs through it, and reading the usage limits of each account it pools, since a thread that runs
+//! through it has none of its own.
+//!
+//! A connection is itself what a thread is started on. For each provider whose programs can run through a proxy it is
+//! an agent beside that provider's accounts, with nothing more saved for it: what such a program starts by is put
+//! together from the connection as each one starts, with a key the proxy takes from its clients, read from the proxy
+//! there and then and held no longer. So a change to the connection is what its threads' next programs start by, and
+//! one that is off, removed or unreachable starts none and says why. It never falls back to the provider's own
+//! sign-in.
 //!
 //! The file, `cliproxyapi.json` in the state directory, holds each connection's id, name, address and switch. Its
 //! management key is in the daemon's secrets, under an id the file records, and is read only to be sent to the
@@ -16,6 +24,8 @@
 
 mod api;
 
+use crate::accounts::{Setup, SetupFuture, Through, inherited_login};
+use crate::agents::Agents;
 use crate::daemon::Daemon;
 use crate::limits::LimitsPoller;
 use crate::secrets::Secrets;
@@ -48,6 +58,12 @@ const LONGEST_KEY: usize = 4096;
 /// How many of a proxy's accounts are asked about at a time.
 const AT_ONCE: usize = 16;
 
+/// What Codex is told to call the proxy, as one of its model providers.
+const CODEX_PROVIDER: &str = "cliproxyapi";
+
+/// The variable Codex is told to read the proxy's key from.
+const CODEX_KEY: &str = "CLIPROXYAPI_API_KEY";
+
 #[derive(Serialize, Deserialize)]
 struct File {
     version: u32,
@@ -71,6 +87,9 @@ struct Held {
     /// Every account the proxy has listed since the daemon started or the address changed, in the order first seen.
     /// An account's number is its place among those of its provider, so it keeps it while others come and go.
     seen: Vec<Seen>,
+    /// The providers the proxy listed an account of when it last answered, since the daemon started or the address
+    /// changed. `None` until it has answered.
+    pooled: Option<Vec<Provider>>,
 }
 
 struct Seen {
@@ -102,7 +121,7 @@ type Answered = Vec<(Listed, Result<Vec<Limit>, PooledFailure>)>;
 
 impl Held {
     fn new(stored: Stored) -> Self {
-        Self { stored, read: Read::NotYet, seen: Vec::new() }
+        Self { stored, read: Read::NotYet, seen: Vec::new(), pooled: None }
     }
 
     /// The account's id and number, which it is given as it is first seen.
@@ -118,6 +137,14 @@ impl Held {
         let among = self.seen.iter().filter(|seen| seen.provider == provider);
         let before = among.take_while(|seen| seen.id != id).count();
         Ok((id, u32::try_from(before + 1).unwrap_or(u32::MAX)))
+    }
+
+    /// Whether the proxy pools an account of the provider, as far as is known. Only an answer of the proxy's that
+    /// listed none says it does not: while it cannot be read it is taken as it last answered, and one that has never
+    /// answered, as one that is down when the daemon starts has not, is not held against its choices. Were it, a
+    /// project that starts on one would quietly be given another agent in its place.
+    fn pools(&self, provider: Provider) -> bool {
+        self.pooled.as_ref().is_none_or(|pooled| pooled.contains(&provider))
     }
 
     /// A failed proxy leaves only its failure. An account that failed alone keeps what was last read of it.
@@ -148,6 +175,7 @@ impl Held {
             })
             .collect();
         accounts.sort_by_key(|pooled| (pooled.provider, pooled.number));
+        self.pooled = Some(accounts.iter().map(|pooled| pooled.provider).collect());
         self.read = Read::Accounts(accounts);
     }
 
@@ -194,7 +222,7 @@ pub(crate) struct Proxies {
 impl Proxies {
     /// A file that is there but cannot be read is left as it is, since writing over it would lose every connection it
     /// holds.
-    pub(crate) fn open(path: PathBuf, secrets: Secrets, list: ListSender) -> io::Result<Self> {
+    pub(crate) fn open(path: PathBuf, secrets: Secrets, list: ListSender, agents: &Agents) -> io::Result<Arc<Self>> {
         let unreadable =
             |why: String| io::Error::new(io::ErrorKind::InvalidData, format!("cliproxyapi.json cannot be read: {why}"));
         let connections = match std::fs::read(&path) {
@@ -208,8 +236,57 @@ impl Proxies {
                 file.connections
             }
         };
+        let ids: Vec<String> = connections.iter().map(|stored| stored.id.clone()).collect();
         let held = Mutex::new(connections.into_iter().map(Held::new).collect());
-        Ok(Self { path, secrets, agent: api::agent(), held, asking: LimitsPoller::default(), list })
+        let proxies =
+            Arc::new(Self { path, secrets, agent: api::agent(), held, asking: LimitsPoller::default(), list });
+        for id in ids {
+            proxies.offer(agents, &id);
+        }
+        Ok(proxies)
+    }
+
+    /// Makes the connection an agent of each provider this daemon has whose programs can run through a proxy.
+    fn offer(self: &Arc<Self>, agents: &Agents, connection: &str) {
+        for provider in Provider::ALL {
+            let Some((kind, _, first)) = agents.providers().find(|(kind, ..)| *kind == provider.name()) else {
+                continue;
+            };
+            let entry = Entry { proxies: self.clone(), connection: connection.to_owned(), provider };
+            agents.add(&entry_id(provider, connection), kind, first.through(Arc::new(entry)));
+        }
+    }
+
+    /// Each connection as the agent it is for each provider, beside that provider's accounts and named after the
+    /// connection.
+    pub(crate) fn entries(&self, agents: &Agents) -> Vec<lithium_protocol::Account> {
+        let connections: Vec<(String, String)> =
+            self.lock().iter().map(|held| (held.stored.id.clone(), held.stored.name.clone())).collect();
+        let mut entries = Vec::new();
+        for (connection, name) in connections {
+            for provider in Provider::ALL {
+                let Some((kind, of, _)) = agents.providers().find(|(kind, ..)| *kind == provider.name()) else {
+                    continue;
+                };
+                let id = entry_id(provider, &connection);
+                entries.push(lithium_protocol::Account {
+                    enabled: agents.launching(&id).enabled(),
+                    id,
+                    provider: kind.to_owned(),
+                    name: format!("{name} · {}", of.name),
+                    isolated: false,
+                    preferences: Vec::new(),
+                    missing_programs: Vec::new(),
+                    arguments: None,
+                    variables: Vec::new(),
+                    through: Some(connection.clone()),
+                    // The proxy chooses the account each request is served by, so no account's limits are the
+                    // thread's. Each pooled account's are told with the connection.
+                    limits: Limits::NoSource,
+                });
+            }
+        }
+        entries
     }
 
     /// Reads those that are due, as soon as it can.
@@ -242,9 +319,15 @@ impl Proxies {
     /// The file keeps `change` before it takes effect, and the list is told of it. A change to what the proxy is asked
     /// with has it asked at once, so that the user learns there and then whether the connection works. The list's
     /// number that holds the change; the error says, for the user, why nothing changed.
-    pub(crate) fn change(&self, change: ProxyChange) -> Result<u64, String> {
+    pub(crate) fn change(self: &Arc<Self>, daemon: &Daemon, change: ProxyChange) -> Result<u64, String> {
         let renames = matches!(change, ProxyChange::Rename { .. });
+        let (adds, removes) = (matches!(change, ProxyChange::Add { .. }), matches!(change, ProxyChange::Remove { .. }));
         let id = self.keep(change)?;
+        let agents = daemon.agents();
+        if adds {
+            self.offer(agents, &id);
+            agents.follow_commands(&self.list);
+        }
         if !renames {
             // What was read of it was read as it stood before.
             self.asking.afresh(&id, || {
@@ -252,8 +335,19 @@ impl Proxies {
                     held.read = Read::NotYet;
                 }
             });
+            for provider in Provider::ALL {
+                let entry = entry_id(provider, &id);
+                agents.forget_models(&entry);
+                // A program a thread keeps open started by what the connection said before.
+                agents.launching(&entry).restart_programs();
+                if removes {
+                    agents.remove(&entry);
+                }
+            }
         }
-        Ok(self.list.send(ListChange::Accounts))
+        // The agents that write are told again, as a connection added or removed is some more or fewer.
+        let listed = self.list.send(ListChange::Accounts);
+        Ok(listed.max(daemon.remembered().tell_writer()))
     }
 
     fn keep(&self, change: ProxyChange) -> Result<String, String> {
@@ -366,6 +460,7 @@ impl Proxies {
         // Another address is another proxy, whose accounts are other accounts, numbered from the first.
         if new_address && let Some(held) = held.iter_mut().find(|held| held.stored.id == id) {
             held.seen.clear();
+            held.pooled = None;
         }
         Ok(id)
     }
@@ -412,6 +507,21 @@ impl Proxies {
         self.asking.next(on)
     }
 
+    /// The connection's name and its proxy, for a program about to start through it. The error says, for the user,
+    /// why none may.
+    fn starting(&self, id: &str) -> Result<(String, Proxy), String> {
+        let name = {
+            let held = self.lock();
+            let stored = &held.iter().find(|held| held.stored.id == id).ok_or(REMOVED)?.stored;
+            on(stored)?;
+            stored.name.clone()
+        };
+        match self.proxy(id).ok_or(REMOVED)? {
+            Ok(proxy) => Ok((name, proxy)),
+            Err(why) => Err(cannot_run(&name, &why.said())),
+        }
+    }
+
     /// `None` where the connection is gone.
     fn proxy(&self, id: &str) -> Option<Result<Proxy, ProxyFailure>> {
         let held = self.lock();
@@ -428,6 +538,102 @@ impl Proxies {
 }
 
 const NO_SUCH: &str = "This machine has no such CLIProxyAPI connection.";
+
+const REMOVED: &str = "The CLIProxyAPI connection this ran through was removed from its machine, so nothing can run \
+                       through it. Choose another agent to go on.";
+
+fn on(stored: &Stored) -> Result<(), String> {
+    match stored.enabled {
+        true => Ok(()),
+        false => Err(format!(
+            "{} is switched off, so nothing runs through it. Switch it on in Settings > Providers > CLIProxyAPI on \
+             its machine.",
+            stored.name
+        )),
+    }
+}
+
+fn cannot_run(name: &str, why: &str) -> String {
+    format!("Nothing can run through {name}. {why}")
+}
+
+/// The agent a connection is for a provider. No account or preset has such an id, and since a connection's id is
+/// never another's, neither has the agent of any other connection, one removed included.
+fn entry_id(provider: Provider, connection: &str) -> String {
+    format!("{}-cliproxyapi-{connection}", provider.name())
+}
+
+/// A connection as the agent it is for one provider.
+struct Entry {
+    proxies: Arc<Proxies>,
+    connection: String,
+    provider: Provider,
+}
+
+impl Through for Entry {
+    fn offered(&self) -> Result<(), String> {
+        let held = self.proxies.lock();
+        let held = held.iter().find(|held| held.stored.id == self.connection).ok_or(REMOVED)?;
+        on(&held.stored)?;
+        match held.pools(self.provider) {
+            true => Ok(()),
+            false => Err(format!("{}'s proxy pools no account of this provider.", held.stored.name)),
+        }
+    }
+
+    /// The key is asked of the proxy for each program, so that one the proxy no longer takes is never used again, and
+    /// none is kept.
+    fn setup(&self) -> SetupFuture {
+        let (proxies, connection, provider) = (self.proxies.clone(), self.connection.clone(), self.provider);
+        Box::pin(async move {
+            let (name, proxy) = proxies.starting(&connection)?;
+            let address = proxy.address.clone();
+            let keys = spawn_blocking(move || proxy.api_keys()).await.unwrap_or(Err(ProxyFailure::Unreachable));
+            let key = keys.map_err(|why| cannot_run(&name, &why.said()))?.into_iter().next().ok_or_else(|| {
+                let none = "The proxy lists no API key for its clients. Add one under api-keys in CLIProxyAPI's \
+                            configuration, then send your message again.";
+                cannot_run(&name, none)
+            })?;
+            Ok(through(provider, &address, key))
+        })
+    }
+}
+
+/// What a provider's program starts by to run through the proxy at `address` as the client `key` names. It starts in
+/// the provider's own folder, so the user's settings, instructions and history are those of the provider's first
+/// account, and without any login or endpoint the daemon inherited, which could outrank the proxy's.
+fn through(provider: Provider, address: &ProxyAddress, key: String) -> Setup {
+    let (arguments, variables) = match provider {
+        Provider::Claude => (
+            Vec::new(),
+            vec![
+                ("ANTHROPIC_BASE_URL", address.as_str().to_owned()),
+                ("ANTHROPIC_AUTH_TOKEN", key),
+                // Set and empty, so that no key of the user's own is sent in place of the proxy's.
+                ("ANTHROPIC_API_KEY", String::new()),
+                // The proxy's accounts are subscriptions, whose cache Claude Code otherwise writes for five minutes.
+                ("ENABLE_PROMPT_CACHING_1H", "1".to_owned()),
+            ],
+        ),
+        Provider::Codex => {
+            let said = |name: &str, value: &str| format!("model_providers.{CODEX_PROVIDER}.{name}={value}");
+            let configured = [
+                format!("model_provider={CODEX_PROVIDER}"),
+                said("name", NAME),
+                said("base_url", &address.at("v1")),
+                said("wire_api", "responses"),
+                said("env_key", CODEX_KEY),
+            ];
+            (configured.into_iter().flat_map(|said| ["-c".to_owned(), said]).collect(), vec![(CODEX_KEY, key)])
+        }
+    };
+    Setup {
+        arguments,
+        profile: None,
+        variables: variables.into_iter().map(|(name, value)| (name.to_owned(), value)).collect(),
+        without: inherited_login(provider.name()),
+    }
+}
 
 /// The proxy's own name, and with a number where a connection already has that.
 fn unused_name(stored: &[Stored]) -> String {

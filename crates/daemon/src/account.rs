@@ -97,7 +97,9 @@ impl Account {
         let mut held = self.lock();
         let mut known = match std::mem::replace(&mut held.limits, Limits::NotYetKnown) {
             Limits::Heard { windows } => windows,
-            Limits::NoSource | Limits::NotYetKnown | Limits::Unavailable => Vec::new(),
+            // What a program says of limits is not this account's, where nothing is.
+            Limits::NoSource => return held.limits = Limits::NoSource,
+            Limits::NotYetKnown | Limits::Unavailable => Vec::new(),
         };
         for limit in report {
             match known.iter_mut().find(|known| known.limit.window() == limit.window()) {

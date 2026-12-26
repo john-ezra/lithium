@@ -71,6 +71,30 @@ pub enum ProxyFailure {
     Unreadable,
 }
 
+impl ProxyFailure {
+    /// In a sentence for the user, the same wherever it is said: beside the connection, and of a thread that could
+    /// not start through it.
+    pub fn said(self) -> String {
+        match self {
+            Self::KeyLost => {
+                "The saved management key cannot be read. Enter it again in Settings > Providers > CLIProxyAPI."
+                    .to_owned()
+            }
+            Self::TimedOut => "The proxy did not answer within 15 seconds.".to_owned(),
+            Self::Unreachable => "The proxy could not be reached at its address.".to_owned(),
+            Self::Status { status: 401 } => "The proxy refused the management key (HTTP 401).".to_owned(),
+            Self::Status { status: 404 } => {
+                "Nothing at that address answers as CLIProxyAPI's management API (HTTP 404).".to_owned()
+            }
+            Self::Status { status: status @ 300..=399 } => {
+                format!("The proxy answered with a redirect (HTTP {status}), which Lithium does not follow.")
+            }
+            Self::Status { status } => format!("The proxy answered with HTTP {status}."),
+            Self::Unreadable => "The proxy's answer could not be read as CLIProxyAPI's.".to_owned(),
+        }
+    }
+}
+
 /// Why one pooled account's limits could not be read, while the proxy answered for others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

@@ -112,14 +112,16 @@ impl<T> Default for Logins<T> {
     }
 }
 
+/// Whether the account has a sign-in of the provider's. An entry that runs through a CLIProxyAPI connection has none.
 pub fn available(account: &Account) -> bool {
-    matches!(account.provider.as_str(), "claude" | "codex") && account.active()
+    matches!(account.provider.as_str(), "claude" | "codex") && account.active() && account.through.is_none()
 }
 
 fn groups(hosts: &[Host]) -> impl Iterator<Item = Group> {
     let mut groups = BTreeMap::new();
     for account in hosts.iter().filter(|host| !host.controller).flat_map(|host| host.accounts.iter().flatten()) {
-        if matches!(account.provider.as_str(), "claude" | "codex") && (account.enabled || account.isolated) {
+        let signs_in = account.through.is_none() && (account.enabled || account.isolated);
+        if matches!(account.provider.as_str(), "claude" | "codex") && signs_in {
             let group = Group::of(account);
             let key = (group.provider.clone(), group.name.as_ref().map(|name| name.to_lowercase()));
             groups.entry(key).or_insert(group);
@@ -529,6 +531,7 @@ mod tests {
                 name: "Claude".into(),
                 arguments: None,
                 variables: Vec::new(),
+                through: None,
                 limits: crate::data::Limits::NotYetKnown,
             }]),
             proxies: Vec::new(),

@@ -116,7 +116,7 @@ fn cli(provider: &str, launching: &LaunchSetup) -> Result<Command, Failure> {
     if provider == "claude" {
         crate::claude::launch::private_environment(&mut command);
     }
-    launching.now().map_err(Failure::failed)?.apply(&mut command);
+    launching.kept().map_err(Failure::failed)?.apply(&mut command);
     Ok(command)
 }
 

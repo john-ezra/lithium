@@ -619,6 +619,9 @@ pub struct Translator {
     leaves_results_unnamed: bool,
     /// Whether Claude's last message is its own account of having no sign-in it can use.
     signed_out: bool,
+    /// Why Claude Code would say so of a turn that runs through a CLIProxyAPI connection, where the provider's own
+    /// sign-in is not what it lacks.
+    refused: Option<String>,
     streaming: Option<StreamedMessage>,
     /// By the id their results name.
     tools: HashMap<String, Key>,
@@ -716,6 +719,18 @@ impl Translator {
     /// With `None`, a turn Claude started by itself, whose first line is the one that began it.
     pub fn answering(message: Option<String>) -> Self {
         Self { answers: message.map(|message| vec![message]), ..Self::default() }
+    }
+
+    /// For a turn that runs through a CLIProxyAPI connection, which is refused as `refused` says where one on an
+    /// account of the provider's would be told to sign in.
+    pub fn through(mut self, refused: Option<String>) -> Self {
+        self.refused = refused;
+        self
+    }
+
+    /// Whether the proxy the turn runs through has refused it, as a key it no longer takes would be.
+    pub fn refused(&self) -> bool {
+        self.signed_out && self.refused.is_some()
     }
 
     /// Such as a refusal to start or a crashed worker. It is no turn's own end, but why the turn failed if the adapter
@@ -941,8 +956,11 @@ impl Translator {
                 self.steered = false;
                 // Claude Code accounts for a 403 in the same way, and signing in cannot grant the access it lacks.
                 let signed_out = self.signed_out && api_error_status != Some(403);
-                let outcome = outcome(&subtype, is_error, result, errors)
-                    .map_err(|why| if signed_out { crate::accounts::sign_in_again("Claude") } else { why });
+                let outcome = outcome(&subtype, is_error, result, errors).map_err(|why| match &self.refused {
+                    _ if !signed_out => why,
+                    Some(refused) => refused.clone(),
+                    None => crate::accounts::sign_in_again("Claude"),
+                });
                 // A result that names no message, as one of a turn Claude started by itself, does not say by that alone
                 // that the message sent into the turn will be answered next.
                 match !self.interrupted && !self.unread.is_empty() && (self.queued || !unnamed) {

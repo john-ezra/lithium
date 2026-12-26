@@ -866,7 +866,7 @@ impl ClaudeAgent {
         let provider = self.claude.launching.generation();
         let login = self.claude.launching.login_generation();
         let mut command = (self.claude.command)().map_err(|error| TurnFailed(error.to_string()))?;
-        let setup = self.claude.launching.now().map_err(TurnFailed)?;
+        let setup = self.claude.launching.now().await.map_err(TurnFailed)?;
         setup.apply(&mut command);
         let arguments = setup.arguments;
         let _settings = launch::configure(&mut command, self, &on, &arguments, &purpose).map_err(TurnFailed)?;
@@ -1019,7 +1019,7 @@ impl ClaudeAgent {
         answering: Option<String>,
     ) -> Result<(), Unfinished> {
         let mut reading = TurnReader {
-            translator: Translator::answering(answering.clone()),
+            translator: Translator::answering(answering.clone()).through(self.claude.launching.refused_through()),
             items: item::Open::default(),
             asked: HashMap::new(),
             steers: HashMap::new(),
@@ -1110,7 +1110,13 @@ impl ClaudeAgent {
                         reading.over = true;
                         reading.translator.outlast();
                     }
-                    Read::Ended(outcome) => return self.ended(kept, reading, outcome),
+                    Read::Ended(outcome) => {
+                        if outcome.is_err() && reading.translator.refused() {
+                            // The next program asks the proxy for its key again.
+                            self.claude.launching.restart_programs();
+                        }
+                        return self.ended(kept, reading, outcome);
+                    }
                 }
             }
             if ended {

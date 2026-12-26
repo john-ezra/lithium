@@ -17,8 +17,8 @@ const NO_SESSION_PERSISTENCE_REJECTED: &str = "error: unknown option '--no-sessi
 pub fn claude(git: &Git, launching: LaunchSetup) -> WriteFn {
     let git = git.clone();
     Arc::new(move |writing| {
-        let (git, setup) = (git.clone(), launching.now());
-        Box::pin(async move { write(&git, &setup?, writing).await })
+        let (git, launching) = (git.clone(), launching.clone());
+        Box::pin(async move { write(&git, &launching.now().await?, writing).await })
     })
 }
 
