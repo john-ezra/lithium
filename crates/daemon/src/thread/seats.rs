@@ -147,8 +147,8 @@ impl Seats {
     /// The agent the message names, or the one that delegated the tasks it tells the end of, or else the one the thread
     /// is on.
     pub(super) fn wanted(&mut self, message: &WaitingMessage) -> Wanted {
-        if let Some(named) = self.record.named(message) {
-            return Wanted { at: self.seat(&named), stays: true };
+        if let Some(named) = &message.agent {
+            return Wanted { at: self.seat(named), stays: true };
         }
         // A task result cannot choose another login for a thread whose entry was removed.
         if self.state().removed() {

@@ -137,6 +137,7 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
     };
     let start = ClientMessage::Start(request::Start {
         agent: Some("claude".to_owned()),
+        selection: None,
         folder: folder.to_owned(),
         worktree: None,
         first: None,

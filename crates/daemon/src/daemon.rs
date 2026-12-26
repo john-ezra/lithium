@@ -17,7 +17,7 @@ use crate::rereads::Rereads;
 use crate::schedules::Schedules;
 use crate::scratch::{self, Scratch};
 use crate::setup::AskedBy;
-use crate::store::{Origin, Store, StoredThread, Worktree};
+use crate::store::{Kin, NewThread, Origin, Store, StoredThread, Worktree};
 use crate::subagents::{Natives, Relay, SubagentEvent};
 use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
@@ -28,7 +28,7 @@ use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     At, DelegatedFrom, GitStanding, ItemId, ItemKind, NewWorktree, NotLoadedReason, OrganizeAction, Project,
     ProjectAction, ProjectId, RemovableWorktree, Selection, SendId, Source, Task, ThreadEvent, ThreadId,
-    ThreadNotLoaded, ThreadSummary, UsageReport,
+    ThreadNotLoaded, ThreadSummary, UsageReport, request,
 };
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -93,21 +93,13 @@ pub(crate) fn no_such_thread(id: ThreadId) -> String {
 /// Closes without an outcome when its making ends without one, as on a panic.
 struct PendingStart(watch::Receiver<Option<Result<Arc<Thread>, String>>>);
 
-/// Dropped however the making ends, a panic included, so that the start is never left under way.
-enum StartKind<'a> {
-    Thread {
-        agent: Option<&'a str>,
-        folder: &'a str,
-        worktree: Option<&'a NewWorktree>,
-        first: Option<&'a str>,
-        asked_by: AskedBy,
-    },
-    Fork {
-        thread: ThreadId,
-        at: ForkAt,
-    },
+#[derive(Clone)]
+pub(crate) enum Start {
+    Thread(request::Start, AskedBy),
+    Fork { send_id: SendId, thread: ThreadId, at: ForkAt },
 }
 
+/// Dropped however the making ends, a panic included, so that the start is never left under way.
 struct StartGuard<'a> {
     daemon: &'a Daemon,
     send_id: SendId,
@@ -401,10 +393,7 @@ impl Daemon {
         self.heard.lock().expect("the subagents' feed is taken once").take()
     }
 
-    /// A start whose `send_id` started a thread the daemon still has, or is under way, is a start sent again, answered
-    /// as the first was. On an error nothing is made, no worktree nor branch, and the same start sent again is carried
-    /// out afresh. A start in the scratch folder works in a new folder of its own there, named from `first`, with no
-    /// worktree whatever `worktree` asks. Must be called inside a Tokio runtime.
+    #[cfg(test)]
     pub(crate) async fn start(
         &self,
         send_id: SendId,
@@ -413,29 +402,29 @@ impl Daemon {
         worktree: Option<&NewWorktree>,
         first: Option<&str>,
     ) -> Result<Arc<Thread>, String> {
-        self.start_asked(send_id, agent, folder, worktree, first, AskedBy::User).await
+        let start = request::Start {
+            agent: agent.map(str::to_owned),
+            selection: None,
+            folder: folder.to_owned(),
+            worktree: worktree.cloned(),
+            first: first.map(str::to_owned),
+            send_id,
+        };
+        self.start_once(Start::Thread(start, AskedBy::User)).await
     }
 
-    async fn start_asked(
-        &self,
-        send_id: SendId,
-        agent: Option<&str>,
-        folder: &str,
-        worktree: Option<&NewWorktree>,
-        first: Option<&str>,
-        asked_by: AskedBy,
-    ) -> Result<Arc<Thread>, String> {
-        self.once(send_id, StartKind::Thread { agent, folder, worktree, first, asked_by }).await
-    }
-
-    /// Starts a fork, side chat or handoff in the source's workspace, once for each `send_id` as a start is.
-    pub(crate) async fn fork(&self, send_id: SendId, thread: ThreadId, at: ForkAt) -> Result<Arc<Thread>, String> {
-        self.machines.standing().require_host()?;
-        self.once(send_id, StartKind::Fork { thread, at }).await
-    }
-
-    /// Makes the thread a start names, unless its `send_id` already started one the daemon still has or is starting.
-    async fn once(&self, send_id: SendId, making: StartKind<'_>) -> Result<Arc<Thread>, String> {
+    /// A start whose `send_id` started a thread the daemon still has, or is under way, is a start sent again, answered
+    /// as the first was. On an error nothing is made, no worktree nor branch, and the same start sent again is carried
+    /// out afresh. A start in the scratch folder works in a new folder of its own there, named from `first`, with no
+    /// worktree whatever `worktree` asks. Must be called inside a Tokio runtime.
+    pub(crate) async fn start_once(&self, making: Start) -> Result<Arc<Thread>, String> {
+        let send_id = match &making {
+            Start::Thread(start, _) => start.send_id,
+            Start::Fork { send_id, .. } => {
+                self.machines.standing().require_host()?;
+                *send_id
+            }
+        };
         loop {
             let (under_way, claimed) = {
                 let mut starting = self.starting();
@@ -463,10 +452,8 @@ impl Daemon {
             if let Some(telling) = claimed {
                 let ending = StartGuard { daemon: self, send_id, under_way: &under_way, telling };
                 let outcome = match making {
-                    StartKind::Thread { agent, folder, worktree, first, asked_by } => {
-                        self.make(send_id, &under_way, agent, folder, worktree, first, asked_by).await
-                    }
-                    StartKind::Fork { thread, at } => self.make_fork(send_id, &under_way, thread, at).await,
+                    Start::Thread(start, asked_by) => self.make(start, &under_way, asked_by).await,
+                    Start::Fork { thread, at, .. } => self.make_fork(send_id, &under_way, thread, at).await,
                 };
                 ending.tell(&outcome);
                 return outcome;
@@ -481,18 +468,15 @@ impl Daemon {
     }
 
     /// The start stops being under way in the moment the thread joins the table.
-    #[allow(clippy::too_many_arguments)]
     async fn make(
         &self,
-        send_id: SendId,
+        start: request::Start,
         under_way: &Arc<PendingStart>,
-        agent: Option<&str>,
-        folder: &str,
-        worktree: Option<&NewWorktree>,
-        first: Option<&str>,
         asked_by: AskedBy,
     ) -> Result<Arc<Thread>, String> {
         self.machines.standing().require_work()?;
+        let request::Start { agent, selection, folder, worktree, first, send_id } = start;
+        let (agent, folder, worktree, first) = (agent.as_deref(), folder.as_str(), worktree.as_ref(), first.as_deref());
         let default = if agent.is_none() { self.agents.first().map(|agent| self.preferred_agent(agent)) } else { None };
         let Some(agent) = agent.or(default.as_deref()) else {
             return Err("Enable a provider in Settings > Providers on this machine.".to_owned());
@@ -521,13 +505,14 @@ impl Daemon {
         let own = alone.then(|| folder.clone());
         let (path, mut origin, made) = self.place(folder, worktree, project, asked_by).await?;
         origin.project = Some(project);
-        let (store, name) = (self.store.clone(), agent.to_owned());
+        let store = self.store.clone();
         // Made before the thread's file is, so that a making that fails in the agent's own code leaves no thread.
         let seating = seating(&self.agents, &self.accounts, &path);
         let Some(seated) = seating(agent, Conversation::New) else {
             return Err(self.unplaced(made, self.agents.none_named(agent)).await);
         };
-        let created = tokio::task::spawn_blocking(move || store.create(&name, &path, &origin, send_id)).await;
+        let new = NewThread { agent: agent.to_owned(), folder: path, origin, send_id, selection };
+        let created = tokio::task::spawn_blocking(move || store.create_thread(new, Kin::Alone)).await;
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
@@ -580,11 +565,10 @@ impl Daemon {
         let seating = seating(&self.agents, &self.accounts, &folder);
         let seated = seating(&point.agent, point.conversation(&point.agent));
         let seated = seated.ok_or_else(|| self.agents.none_named(&point.agent))?;
-        let (store, name, from, first) =
-            (self.store.clone(), point.agent.clone(), point.from.clone(), point.first_item());
-        let created =
-            tokio::task::spawn_blocking(move || store.create_fork(&name, &folder, &origin, send_id, &from, first))
-                .await;
+        let store = self.store.clone();
+        let new = NewThread { agent: point.agent.clone(), folder, origin, send_id, selection: point.selection.take() };
+        let kin = Kin::Fork(point.from.clone(), point.first_item());
+        let created = tokio::task::spawn_blocking(move || store.create_thread(new, kin)).await;
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => return Err(format!("the daemon cannot keep a new thread: {error}")),
@@ -605,9 +589,6 @@ impl Daemon {
         } else {
             served.thread.fork().carry_on_from(&point);
         }
-        if let Some(selection) = point.selection.take() {
-            served.thread.select(selection);
-        }
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(id, served);
@@ -617,29 +598,30 @@ impl Daemon {
         Ok(thread)
     }
 
-    /// With no message, the thread holds the launch's selection until one comes.
     pub(crate) async fn launch(&self, launch: Launch<'_>) -> Result<Arc<Thread>, LaunchFailure> {
         let Launch { start, agent, folder, worktree, message, selection, asked_by } = launch;
-        let first = message.as_ref().map(|(text, _)| text.as_str());
-        let started = self.start_asked(start, Some(agent), folder, worktree, first, asked_by).await;
-        let thread = started.map_err(LaunchFailure::Unstarted)?;
-        match (message, selection) {
-            (Some((text, send_id)), selection) => {
-                let sent = SentMessage {
-                    text,
-                    send_id,
-                    agent: None,
-                    selection,
-                    steer: None,
-                    attachments: Vec::new(),
-                    unattended: true,
-                };
-                if let Err(why) = thread.send(sent) {
-                    return Err(LaunchFailure::Unkept(thread, why));
-                }
+        let start = request::Start {
+            agent: Some(agent.to_owned()),
+            selection: selection.clone(),
+            folder: folder.to_owned(),
+            worktree: worktree.cloned(),
+            first: message.as_ref().map(|(text, _)| text.clone()),
+            send_id: start,
+        };
+        let thread = self.start_once(Start::Thread(start, asked_by)).await.map_err(LaunchFailure::Unstarted)?;
+        if let Some((text, send_id)) = message {
+            let sent = SentMessage {
+                text,
+                send_id,
+                agent: Some(agent.to_owned()),
+                selection,
+                steer: None,
+                attachments: Vec::new(),
+                unattended: true,
+            };
+            if let Err(why) = thread.send(sent) {
+                return Err(LaunchFailure::Unkept(thread, why));
             }
-            (None, Some(selection)) => thread.select(selection),
-            (None, None) => {}
         }
         Ok(thread)
     }
@@ -700,7 +682,7 @@ impl Daemon {
             item: ItemId(0),
             text: prompt,
             send_id: Some(message),
-            agent: None,
+            agent: Some(task.agent.clone()),
             selection: task.selection.clone(),
             attachments: Vec::new(),
             held: false,
@@ -708,10 +690,12 @@ impl Daemon {
         };
         let native = task.is_native();
         let from = DelegatedFrom { thread: parent.id(), task: task.id, title: task.title.clone(), native };
-        let (store, id, name) = (self.store.clone(), task.child, task.agent.clone());
+        let store = self.store.clone();
+        let new =
+            NewThread { agent: task.agent.clone(), folder, origin, send_id: start, selection: task.selection.clone() };
+        let child = task.child;
         let created =
-            tokio::task::spawn_blocking(move || store.create_child(id, &name, &folder, &origin, start, from, &first))
-                .await;
+            tokio::task::spawn_blocking(move || store.create_thread(new, Kin::Child(child, from, &first))).await;
         let stored = match created.map_err(io::Error::other).flatten() {
             Ok(stored) => stored,
             Err(error) => {
@@ -722,7 +706,7 @@ impl Daemon {
         let served = ServedThread::taken_up(stored, seated, seating, self.serving(), setup.is_some());
         served.head.read();
         let thread = served.thread.clone();
-        threads.insert(id, served);
+        threads.insert(child, served);
         drop(threads);
         self.set_up(&thread, setup);
         Ok(Some(thread))
@@ -1482,9 +1466,14 @@ mod tests {
             held: false,
             unattended: false,
         };
-        store
-            .create_child(child, "test", &format!("{worktree}/sub"), &Origin::default(), send_id(), from, &first)
-            .unwrap();
+        let new = NewThread {
+            agent: "test".to_owned(),
+            folder: format!("{worktree}/sub"),
+            origin: Origin::default(),
+            send_id: send_id(),
+            selection: None,
+        };
+        store.create_thread(new, Kin::Child(child, from, &first)).unwrap();
         let made = Worktree {
             path: library_worktree.clone(),
             branch: "c".to_owned(),

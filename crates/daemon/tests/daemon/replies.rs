@@ -110,6 +110,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
     vec![
         request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: folder(),
             worktree: None,
             first: None,
@@ -118,6 +119,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         .into(),
         request::StartTask(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: folder(),
             worktree: None,
             first: None,
@@ -126,8 +128,8 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         .into(),
         request::Open { thread }.into(),
         request::Fork { thread, reply: item, send_id: send_id() }.into(),
-        request::SideChat { thread, send_id: send_id() }.into(),
-        request::Handoff { agent: None, thread, send_id: send_id() }.into(),
+        request::SideChat { agent: None, selection: None, thread, send_id: send_id() }.into(),
+        request::Handoff { selection: None, agent: None, thread, send_id: send_id() }.into(),
         request::MergeFavorites { favorites: Default::default() }.into(),
         request::Send {
             agent: None,

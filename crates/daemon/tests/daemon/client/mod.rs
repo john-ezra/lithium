@@ -334,7 +334,8 @@ impl Client {
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
         let send_id = SendId::new().unwrap();
         let (agent, folder) = (Some(agent.to_owned()), folder.to_owned());
-        let started = self.opened(request::Start { agent, folder, worktree: None, first: None, send_id }).await;
+        let started =
+            self.opened(request::Start { selection: None, agent, folder, worktree: None, first: None, send_id }).await;
         started.unwrap_or_else(|failure| panic!("the daemon did not start the thread: {}", failure.message))
     }
 

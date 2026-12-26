@@ -711,6 +711,7 @@ async fn a_controller_keeps_its_pairing_policy_and_link_but_refuses_work_even_af
     assert_eq!(made(&target, controller), MachinesAnswer::Kind { machine: None, kind: controller });
     let start = || request::Start {
         agent: Some("test".into()),
+        selection: None,
         folder: temp_folder(),
         worktree: None,
         first: None,

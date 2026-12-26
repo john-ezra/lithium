@@ -67,7 +67,12 @@ fn a_handoff_starts_with_only_the_edited_briefing_even_after_a_restart() {
         let (mut client, mut source) = Client::with_thread(&path.0, "test", &temp_folder()).await;
         client.exchange_on(&mut source, "Not part of the briefing", supervised()).await;
         let mut next = client
-            .opened(request::Handoff { agent: None, thread: source.id, send_id: SendId::new().unwrap() })
+            .opened(request::Handoff {
+                selection: None,
+                agent: None,
+                thread: source.id,
+                send_id: SendId::new().unwrap(),
+            })
             .await
             .unwrap();
         assert_eq!(next.selection, source.selection);

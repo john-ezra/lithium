@@ -1219,7 +1219,8 @@ impl Daemons {
         match start.choice.handoff {
             Some(thread) => {
                 let (send_id, agent) = (start.send_id, start.choice.agent.clone());
-                self.ask_starting(machine, request::Handoff { thread, send_id, agent });
+                let selection = start.choice.selection.clone();
+                self.ask_starting(machine, request::Handoff { thread, send_id, agent, selection });
             }
             None => self.ask_starting(machine, start.message()),
         }
@@ -1546,12 +1547,21 @@ impl Daemons {
     fn start_with(&mut self, machine: Machine, alone: bool, action: Option<String>) -> Result<(), NotSent> {
         let (send_id, first_id) = (SendId::new()?, SendId::new()?);
         let (new, defaults) = (self.unsent.new_thread(), self.new_defaults(machine));
+        // A draft can reach a machine before its first provider listing. Keep any permissions already chosen.
+        let mut selection = self.new_selection(machine);
+        if selection.is_none()
+            && !self.list.read().listed.contains(&machine)
+            && let Some(mode) = new.mode.or(defaults.mode)
+        {
+            let chosen = new.choice.clone().unwrap_or_default();
+            selection = Some(Selection { mode, plan: new.plan.unwrap_or(chosen.plan), ..chosen });
+        }
         // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
         let choice = StartChoice {
             handoff: new.handoff.as_ref().map(|from| from.source),
             folder: new.folder.clone(),
             agent: self.new_agent(machine),
-            selection: self.new_selection(machine),
+            selection,
             worktree: new.worktree(self.branches(machine, &new.folder).as_ref()),
             alone,
         };
@@ -1573,7 +1583,8 @@ impl Daemons {
             return;
         };
         let offered = self.offered(id.machine);
-        let agent = self.thread(id).map(|thread| thread.agent.clone());
+        // A repeated start can reopen a thread another client has already switched to a different agent.
+        let agent = choice.agent.or_else(|| self.thread(id).map(|thread| thread.agent.clone()));
         let starts = || new_thread::starts_on(offered.as_ref()?, agent.as_ref()?, &defaults, None);
         if let Some(selection) = choice.selection.or_else(starts)
             && let Some(agent) = agent.clone()
@@ -1600,7 +1611,7 @@ impl Daemons {
 
     /// Open a side chat without sending anything from the parent.
     pub fn open_side_chat(&mut self, parent: ThreadAt) -> Result<Option<Ticket>, NotSent> {
-        let request = request::SideChat { thread: parent.id, send_id: SendId::new()? };
+        let request = request::SideChat { thread: parent.id, send_id: SendId::new()?, agent: None, selection: None };
         Ok(self.ask_side_chat(parent, request, None))
     }
 
@@ -1613,7 +1624,9 @@ impl Daemons {
         let editing = self.unsent.edit(parent).is_some();
         let Draft { files, contexts, .. } = Arc::unwrap_or_clone(self.unsent.draft(of));
         let words = !editing && (!text.trim().is_empty() || !files.is_empty() || !contexts.is_empty());
-        let (agent, selection) = self.next_choice(parent);
+        let (agent, selection) = if words { self.next_choice(parent) } else { (None, None) };
+        let side_chat =
+            request::SideChat { thread: parent.id, send_id, agent: agent.clone(), selection: selection.clone() };
         let first = words.then(|| SubmittedMessage {
             send_id: first_id,
             text: text.to_owned(),
@@ -1625,7 +1638,6 @@ impl Daemons {
             command: false,
             handed: false,
         });
-        let side_chat = request::SideChat { thread: parent.id, send_id };
         let Some(ticket) = self.ask_side_chat(parent, side_chat, first) else {
             return Ok(None);
         };

@@ -541,6 +541,7 @@ impl Client {
         let send_id = SendId::new().unwrap();
         let start = request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: places.folder(),
             worktree: None,
             first: None,

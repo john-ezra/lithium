@@ -47,9 +47,7 @@ pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
                 attachments,
             })
         }
-        ClientMessage::Start(request::Start { agent, folder, worktree, first, .. }) => {
-            ClientMessage::Start(request::Start { agent, folder, worktree, first, send_id: unnamed_id() })
-        }
+        ClientMessage::Start(start) => ClientMessage::Start(request::Start { send_id: unnamed_id(), ..start }),
         other => other,
     };
     sent.iter().map(unnamed).collect()

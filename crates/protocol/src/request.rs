@@ -24,6 +24,9 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Start {
     pub agent: Option<String>,
+    /// The thread starts with this choice even if the first message never arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
     pub folder: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<NewWorktree>,
@@ -57,7 +60,7 @@ pub struct Fork {
 }
 
 /// Starts a fresh conversation in the source thread's workspace, with its links, and its agent and choices unless
-/// `agent` names another. Opens the new thread's stream as a start does. The client sends the edited briefing
+/// the client chose others. Opens the new thread's stream as a start does. The client sends the edited briefing
 /// separately.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
@@ -65,6 +68,8 @@ pub struct Handoff {
     pub send_id: SendId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
 }
 
 /// Starts a side chat beside `thread`, which may be running: a fork through the end of its last turn that ended whole,
@@ -74,6 +79,10 @@ pub struct Handoff {
 pub struct SideChat {
     pub thread: ThreadId,
     pub send_id: SendId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
 }
 
 /// Opens the workspace's stream: what the daemon lists and offers, whole, then each change to it.

@@ -605,6 +605,7 @@ impl Thread {
         self.record.peek().log.heard_account(asked, account);
     }
 
+    #[cfg(test)]
     pub(crate) fn select(&self, selection: Selection) {
         self.record.select(selection);
     }
@@ -1316,9 +1317,15 @@ mod tests {
         exchange(&source, "Before the fork").await;
         let reply = source.subscribe().unwrap().0.items[1].id;
         let point = source.fork().point(ForkAt::Reply(reply)).unwrap();
-        let stored = store
-            .create_fork("test", "/", &Origin::default(), SendId::new().unwrap(), &point.from, point.first_item())
-            .unwrap();
+        let new = crate::store::NewThread {
+            agent: "test".to_owned(),
+            folder: "/".to_owned(),
+            origin: Origin::default(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        };
+        let kin = crate::store::Kin::Fork(point.from.clone(), point.first_item());
+        let stored = store.create_thread(new, kin).unwrap();
         let given = Arc::new(Mutex::new(None));
         let seated = || Seated { agent: Box::new(Keeps("kept")), account: Account::new(false), chooses: false };
         let seating: Seating = Arc::new({

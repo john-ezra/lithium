@@ -134,10 +134,10 @@ pub(crate) struct Start {
 
 impl Start {
     pub(crate) fn message(&self) -> request::Start {
-        let StartChoice { folder, agent, worktree, alone, .. } = &self.choice;
+        let StartChoice { folder, agent, selection, worktree, alone, .. } = &self.choice;
         let first = alone.then(|| comments::sent(&self.first, &self.contexts));
         let (agent, folder, worktree) = (agent.clone(), folder.clone(), worktree.clone());
-        request::Start { agent, folder, worktree, first, send_id: self.send_id }
+        request::Start { agent, selection: selection.clone(), folder, worktree, first, send_id: self.send_id }
     }
 }
 

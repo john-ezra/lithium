@@ -673,6 +673,7 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
     let started = client
         .opened(request::Start {
             agent: None,
+            selection: None,
             folder: temp_folder(),
             worktree: None,
             first: None,
@@ -713,6 +714,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     for message in [
         ClientMessage::Start(request::Start {
             agent: Some("codex".to_owned()),
+            selection: None,
             folder: temp_folder(),
             worktree: None,
             first: None,
@@ -720,6 +722,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
         }),
         ClientMessage::Start(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: "relative/path".to_owned(),
             worktree: None,
             first: None,
@@ -727,6 +730,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
         }),
         ClientMessage::Start(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: MISSING.to_owned(),
             worktree: None,
             first: None,
@@ -734,6 +738,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
         }),
         ClientMessage::Start(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: file.to_str().unwrap().to_owned(),
             worktree: None,
             first: None,

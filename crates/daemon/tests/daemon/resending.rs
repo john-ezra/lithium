@@ -65,7 +65,14 @@ fn send(thread: ThreadId, text: &str, send_id: SendId) -> request::Send {
 }
 
 fn start(folder: &str, send_id: SendId) -> request::Start {
-    request::Start { agent: Some("noting".to_owned()), folder: folder.to_owned(), worktree: None, first: None, send_id }
+    request::Start {
+        selection: None,
+        agent: Some("noting".to_owned()),
+        folder: folder.to_owned(),
+        worktree: None,
+        first: None,
+        send_id,
+    }
 }
 
 fn messages(thread: &Thread) -> Vec<(&str, Option<SendId>)> {
@@ -277,6 +284,7 @@ async fn a_start_sent_again_on_the_connection_that_follows_its_thread_opens_its_
     let (started, last, folder) = (SendId::new().unwrap(), SendId::new().unwrap(), temp_folder());
     let start = request::Start {
         agent: Some("streaming".to_owned()),
+        selection: None,
         folder: folder.clone(),
         worktree: None,
         first: None,

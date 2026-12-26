@@ -112,7 +112,14 @@ fn converse(
     // A thread whose turn has ended, so that the app's showing it is kept in its file, which tells the check the app has
     // the keyboard.
     let send_id = SendId::new().map_err(|error| format!("cannot name the thread's start: {error}"))?;
-    let start = request::Start { agent: Some("test".to_owned()), folder, worktree: None, first: None, send_id };
+    let start = request::Start {
+        selection: None,
+        agent: Some("test".to_owned()),
+        folder,
+        worktree: None,
+        first: None,
+        send_id,
+    };
     call(started.until_it_answers(&places.socket)?, start)
         .map_err(|error| format!("cannot start a thread: {error}"))?;
     let shown_thread = ThreadFile::new(&places.lithium.userdata(), &[]);
