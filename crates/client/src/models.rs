@@ -169,6 +169,7 @@ fn a_star_is_its_entrys_own_and_reaches_a_machine_whose_entry_has_the_same_name(
             id: connection.into(),
             name: name.into(),
             enabled: true,
+            routing: Default::default(),
             address: None,
             reading: ProxyReading::NotYetRead,
         }],

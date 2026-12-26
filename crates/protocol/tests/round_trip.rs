@@ -751,6 +751,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         id: "connection".to_owned(),
         name: text.clone(),
         enabled: true,
+        routing: lithium_protocol::ProxyRouting::Required,
         address: address.map(str::to_owned),
         reading,
     };
@@ -849,6 +850,10 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         lithium_protocol::ProxyChange::SetManagementKey { connection: connection.clone(), management_key: key() },
         lithium_protocol::ProxyChange::Rename { connection: connection.clone(), name: name.clone() },
         lithium_protocol::ProxyChange::SetEnabled { connection: connection.clone(), enabled: false },
+        lithium_protocol::ProxyChange::SetRouting {
+            connection: connection.clone(),
+            routing: lithium_protocol::ProxyRouting::Preferred,
+        },
         lithium_protocol::ProxyChange::Remove { connection: connection.clone() },
     ] {
         round_trip(&ClientMessage::ChangeProxy(request::ChangeProxy { change }));

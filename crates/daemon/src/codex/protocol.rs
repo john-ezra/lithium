@@ -180,6 +180,8 @@ pub enum ClientRequest {
     ModelList(ModelListParams),
     #[serde(rename = "thread/start")]
     ThreadStart(ThreadStartParams),
+    #[serde(rename = "thread/read")]
+    ThreadRead(ThreadParams),
     #[serde(rename = "thread/resume")]
     ThreadResume(ThreadResumeParams),
     #[serde(rename = "thread/fork")]
@@ -363,6 +365,9 @@ pub struct ThreadForkParams {
     /// The turns after it are left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_turn_id: Option<String>,
+    /// Keep the goal when the same Lithium conversation moves to a different model provider.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub defer_goal_continuation: bool,
     pub exclude_turns: bool,
     pub config: Config,
 }
@@ -461,7 +466,7 @@ pub struct TurnInterruptParams {
     pub turn_id: String,
 }
 
-/// Definitions `v2/ThreadCompactStartParams`, `v2/ThreadGoalGetParams`, and `v2/ThreadGoalClearParams`.
+/// Definitions `v2/ThreadReadParams` (without turns), `v2/ThreadCompactStartParams`, `v2/ThreadGoalGetParams`, and `v2/ThreadGoalClearParams`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadParams {
@@ -664,6 +669,20 @@ impl AccountResponse {
     }
 }
 
+/// Codex binds each saved thread to the model provider that created it.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct ThreadReadResponse {
+    pub thread: SavedThread,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SavedThread {
+    pub model_provider: String,
+}
+
 /// Definitions `v2/ThreadStartResponse`, `v2/ThreadResumeResponse`, and `v2/ThreadForkResponse`, which agree in what
 /// Lithium reads. What the conversation runs on is only shown, so it is read leniently, and one Lithium cannot read is
 /// none.
@@ -672,6 +691,7 @@ impl AccountResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadResponse {
     pub thread: ThreadRef,
+    pub model_provider: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub model: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -1872,6 +1892,7 @@ mod tests {
             ClientRequest::ModelList(ModelListParams { cursor: None }),
             ClientRequest::ModelList(ModelListParams { cursor: Some("page".to_owned()) }),
             ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: config() }),
+            ClientRequest::ThreadRead(ThreadParams { thread_id: thread() }),
             ClientRequest::ThreadResume(ThreadResumeParams {
                 thread_id: thread(),
                 exclude_turns: true,
@@ -1880,12 +1901,14 @@ mod tests {
             ClientRequest::ThreadFork(ThreadForkParams {
                 thread_id: thread(),
                 last_turn_id: Some("turn".to_owned()),
+                defer_goal_continuation: false,
                 exclude_turns: true,
                 config: config(),
             }),
             ClientRequest::ThreadFork(ThreadForkParams {
                 thread_id: thread(),
                 last_turn_id: None,
+                defer_goal_continuation: true,
                 exclude_turns: true,
                 config: config(),
             }),
@@ -2098,6 +2121,11 @@ mod tests {
         let mut read: Vec<(&str, Value, Reader)> = vec![
             ("InitializeResponse", value(InitializeResponse { user_agent }), typed::<InitializeResponse>),
             (
+                "v2/ThreadReadResponse",
+                value(ThreadReadResponse { thread: SavedThread { model_provider: "openai".to_owned() } }),
+                typed::<ThreadReadResponse>,
+            ),
+            (
                 "v2/ConfigReadResponse",
                 value(ConfigReadResponse {
                     config: TurnConfig {
@@ -2207,6 +2235,7 @@ mod tests {
             for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse", "v2/ThreadForkResponse"] {
                 let response = ThreadResponse {
                     thread: ThreadRef { id: "thread".to_owned() },
+                    model_provider: Some("openai".to_owned()),
                     model: Some("gpt-6.2-sol".to_owned()),
                     service_tier: Some("priority".to_owned()),
                     approval_policy: policy(),

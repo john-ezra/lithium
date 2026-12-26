@@ -52,6 +52,7 @@ pub struct Proxies {
     /// `None` where the interface links to only one machine.
     machine: Option<String>,
     cursor: Row,
+    options: proxies::Options,
     window: Window<Row>,
     /// What is asked, and what has been typed.
     asking: Option<(Prompt, String)>,
@@ -91,6 +92,7 @@ impl Proxies {
             offers,
             machine: None,
             cursor: Row::New,
+            options: proxies::Options::default(),
             window,
             asking: None,
             secret: SecretInput::default(),
@@ -113,7 +115,7 @@ impl Proxies {
 
     fn lines(&self) -> Vec<proxies::Line<String>> {
         let connections = self.connections();
-        let own = connections.iter().flat_map(|connection| proxies::lines(connection, connection.id.clone()));
+        let own = connections.iter().flat_map(|connection| self.options.lines(connection, connection.id.clone()));
         std::iter::once(proxies::connect()).chain(own).collect()
     }
 
@@ -121,6 +123,7 @@ impl Proxies {
         self.machine = machine;
         self.stop_asking();
         self.cursor = Row::New;
+        self.options = proxies::Options::default();
         self.notice.visible(false);
         self.view.visible(true);
         self.draw(app);
@@ -167,7 +170,7 @@ impl Proxies {
                 self.ask(Prompt::Remove { change, question, choice: Confirm::new("Keep", "Remove") }, "");
             }
         } else if key.matches("enter") && key.kind != KeyEventKind::Repeat {
-            match self.cursor.choose(own, &connections) {
+            match self.options.choose(&self.cursor, own, &connections) {
                 Some(Action::Ask(ask, connection, text)) => self.ask(Prompt::Edit(ask, connection), &text),
                 Some(Action::Change(change)) => return Some(Some(change)),
                 None => {}
@@ -290,8 +293,11 @@ impl Proxies {
             if matches!(row, Row::Connection(_)) {
                 lines.push((None, View::new(app).height(1)));
             }
-            let view =
-                if row.field() { self.field(app, &row, &name, &said) } else { self.heading(app, &row, &name, &said) };
+            let view = if row.field() {
+                self.field(app, &row, &name, &said, &connections)
+            } else {
+                self.heading(app, &row, &name, &said)
+            };
             lines.push((Some(row), view));
             // Under the connection's fields would part it from them, so what failed shows right under its name.
             for line in failed.iter().flat_map(|why| wrapped(app, why, inside.saturating_sub(FIELD.len()))) {
@@ -328,11 +334,17 @@ impl Proxies {
         view
     }
 
-    fn field(&self, app: &App, row: &Row, label: &str, said: &str) -> View {
+    fn field(&self, app: &App, row: &Row, label: &str, said: &str, connections: &[ProxyConnection]) -> View {
         let theme = app.theme();
         let view = self.line(app, row);
         // Under the mark's two columns, so that a field stands where what failed does.
-        let label = format!("{}{label:<16}", &FIELD[2..]);
+        let label = if let Row::Mode(id, mode) = row {
+            let selected = connections.iter().any(|c| c.id == *id && c.routing == *mode);
+            let dot = if selected { "●" } else { " " };
+            format!("{FIELD}{dot} {label:<12}")
+        } else {
+            format!("{}{label:<16}", &FIELD[2..])
+        };
         let room = usize::from(self.room.width()).saturating_sub(4 + columns(app, &label));
         view.add(&Text::new(app, label).fg(theme.muted).wrap(WrapMode::None));
         view.add(&Text::new(app, cut_end(app, &one_line(app, said), room)).wrap(WrapMode::None));

@@ -102,7 +102,11 @@ pub(crate) type SetupFuture = Pin<Box<dyn Future<Output = Result<Setup, String>>
 #[derive(Clone)]
 pub struct LaunchSetup {
     setup: Arc<Mutex<Setup>>,
-    /// Set for an entry that runs through a connection, whose programs start by nothing `setup` holds.
+    /// Shared with every profile, preset and explicit proxy choice of this provider.
+    required: watch::Sender<Option<Arc<dyn Through>>>,
+    /// A running turn or native subagent can still send requests without another launch.
+    pub(crate) activity: Arc<tokio::sync::RwLock<()>>,
+    /// The thread's own proxy choice, which takes effect again when the machine's requirement is lifted.
     through: Option<Arc<dyn Through>>,
     /// Claimed on the home that actually signs in. Presets use the first account's claim.
     signing_in: Arc<tokio::sync::Mutex<()>>,
@@ -151,11 +155,18 @@ fn removed(name: &str) -> String {
 
 /// A provider process opened before a refresh may still be using the previous login.
 #[derive(Clone)]
-pub(crate) struct ProviderGeneration(watch::Receiver<()>);
+pub(crate) struct ProviderGeneration {
+    account: watch::Receiver<()>,
+    route: watch::Receiver<Option<Arc<dyn Through>>>,
+}
 
 impl ProviderGeneration {
+    pub(crate) async fn rerouted(&mut self) {
+        let _ = self.route.changed().await;
+    }
+
     pub(crate) fn current(&self) -> bool {
-        matches!(self.0.has_changed(), Ok(false))
+        matches!(self.account.has_changed(), Ok(false)) && matches!(self.route.has_changed(), Ok(false))
     }
 }
 
@@ -163,6 +174,8 @@ impl Default for LaunchSetup {
     fn default() -> Self {
         Self {
             setup: Arc::default(),
+            required: watch::Sender::new(None),
+            activity: Arc::default(),
             through: None,
             signing_in: Arc::default(),
             refreshed: watch::Sender::new(()),
@@ -175,7 +188,12 @@ impl Default for LaunchSetup {
 
 impl LaunchSetup {
     fn another_account(&self) -> Self {
-        Self { enabled: self.enabled.clone(), ..Self::default() }
+        Self {
+            enabled: self.enabled.clone(),
+            required: self.required.clone(),
+            activity: self.activity.clone(),
+            ..Self::default()
+        }
     }
 
     /// An entry of this provider that runs through a connection, sharing the provider's switch.
@@ -183,8 +201,17 @@ impl LaunchSetup {
         Self { through: Some(connection), ..self.another_account() }
     }
 
+    pub(crate) fn require_proxy(&self, connection: Option<Arc<dyn Through>>) {
+        // Even a thread whose preset has since been removed must reopen on the new route.
+        self.required.send_replace(connection);
+    }
+
+    pub(crate) fn has_login(&self) -> bool {
+        self.through.is_none()
+    }
+
     pub(crate) fn runs_through(&self) -> bool {
-        self.through.is_some()
+        self.through.is_some() || self.required.borrow().is_some()
     }
 
     /// What a thread of an entry that runs through a connection is told where one on an account of the provider's
@@ -233,13 +260,13 @@ impl LaunchSetup {
 
     /// Independent of availability so a refresh leaves threads waiting on the provider switch alone.
     pub(crate) fn generation(&self) -> ProviderGeneration {
-        ProviderGeneration(self.refreshed.subscribe())
+        ProviderGeneration { account: self.refreshed.subscribe(), route: self.required.subscribe() }
     }
 
     /// Checking models or usage alone leaves an open conversation's process usable. A sign-in, or a change to the
     /// connection the entry runs through, leaves it on what the entry no longer uses.
     pub(crate) fn login_generation(&self) -> ProviderGeneration {
-        ProviderGeneration(self.login_changed.subscribe())
+        ProviderGeneration { account: self.login_changed.subscribe(), route: self.required.subscribe() }
     }
 
     pub(crate) fn invalidate(&self) {
@@ -249,9 +276,20 @@ impl LaunchSetup {
     /// What a program starts by. The error says, for the user, why none may start: one started apart from the
     /// connection the entry runs through would run on other credentials than the user chose.
     pub async fn now(&self) -> Result<Setup, String> {
-        let Some(connection) = &self.through else { return self.kept() };
-        let setup = connection.setup().await?;
+        let required = self.required.borrow().clone();
+        let Some(connection) = required.as_ref().or(self.through.as_ref()) else { return self.kept() };
+        // Requiring a different proxy must not resume a paused connection.
+        if required.is_some()
+            && let Some(own) = &self.through
+        {
+            own.offered()?;
+        }
+        connection.offered()?;
+        let mut setup = connection.setup().await?;
         self.require_present()?;
+        // A resumed session belongs to its original CLI folder. A preset's command line can select a different
+        // endpoint or login, so the proxy supplies the launch arguments while it is required.
+        setup.profile.clone_from(&self.lock().profile);
         Ok(setup)
     }
 
@@ -690,7 +728,8 @@ impl Accounts {
             .filter_map(|account| {
                 let stored = &account.stored;
                 let (_, provider, _) = agents.providers().find(|(kind, ..)| *kind == stored.provider)?;
-                let unheard = if provider.hears_limits { Limits::NotYetKnown } else { Limits::NoSource };
+                let hears = provider.hears_limits && !account.launching.runs_through();
+                let unheard = if hears { Limits::NotYetKnown } else { Limits::NoSource };
                 Some(lithium_protocol::Account {
                     id: stored.id.clone(),
                     provider: stored.provider.clone(),
@@ -751,6 +790,21 @@ impl Accounts {
             let id = &account.stored.id;
             agents.forget_models(id);
             self.asking.afresh(id, || self.forget_limits(id));
+        }
+    }
+
+    /// A running account keeps its identity and any active turn. Its next turn needs a new program, and a pooled
+    /// account's limits must never be attributed to the login the user selected.
+    pub(crate) fn reroute(&self, agents: &Agents, kind: &str) {
+        let held = self.lock();
+        for account in held.accounts.iter().filter(|account| account.stored.provider == kind) {
+            let id = &account.stored.id;
+            agents.forget_models(id);
+            self.asking.afresh(id, || {
+                if let Some(running) = self.running().get(id) {
+                    running.reroute(account.launching.runs_through());
+                }
+            });
         }
     }
 
