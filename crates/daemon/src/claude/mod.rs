@@ -1464,6 +1464,19 @@ impl Agent for ClaudeAgent {
         }
     }
 
+    /// A permission mode is taken only as a query starts, so a Claude kept on another is let go, and the next message
+    /// starts one on it. Not one that runs something in the background, which that would end: it may wake by itself,
+    /// on what it was started on.
+    fn takes(&mut self, chosen: &Selection) -> bool {
+        let on = SessionSettings::of(chosen.clone());
+        match &self.kept {
+            Some(kept) if kept.runs(&on, true) => {}
+            Some(kept) if kept.background => return false,
+            _ => self.kept = None,
+        }
+        true
+    }
+
     /// Claude Code resumes a session at any message of Claude's own in its transcript.
     fn rewinds(&self) -> bool {
         true

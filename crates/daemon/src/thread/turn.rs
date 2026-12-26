@@ -98,7 +98,11 @@ impl TurnState {
         let (item, pending, chosen) = match opening {
             TurnOpener::Message(_) if log.closed() => return None,
             TurnOpener::Message(message) => {
-                let chosen = message.selection.clone().filter(|_| chooses(log, message));
+                // A choice made for an agent the daemon no longer has is not one for the agent the thread stays on,
+                // and that of a message the agent was handed in a turn set aside was taken then.
+                let here = message.agent.as_ref().is_none_or(|agent| *agent == log.thread().agent);
+                let taken = self.handed == Some(message.id);
+                let chosen = message.selection.clone().filter(|_| here && !taken && chooses(log, message));
                 (message.id, Some(message.id), chosen)
             }
             TurnOpener::Woke(text) => {
@@ -554,6 +558,10 @@ impl TurnRecord {
     pub(crate) fn hand_over(&self, selection: Option<&Selection>) -> Result<(), TurnFailed> {
         let state = &mut *self.0.peek();
         state.turn.hand_over(&mut state.log, selection)
+    }
+
+    pub(crate) fn withdrew(&self, message: ItemId) -> bool {
+        self.0.peek().turn.withdrew(message)
     }
 
     pub(crate) fn set_aside(&self) -> bool {
