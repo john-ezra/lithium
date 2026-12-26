@@ -278,10 +278,9 @@ impl Daemon {
             history.push(loaded);
         })?;
         let secrets = crate::secrets::Secrets::open(store.secrets())?;
-        let proxies = Proxies::open(store.proxies().to_owned(), secrets.clone(), list.clone(), &agents)?;
+        let proxies = Proxies::open(store.proxies().to_owned(), secrets, list.clone(), &agents)?;
         let accounts = Accounts::open(
             store.accounts().to_owned(),
-            secrets,
             proxies.clone(),
             &agents,
             list.clone(),

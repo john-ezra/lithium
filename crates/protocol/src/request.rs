@@ -79,11 +79,10 @@ pub struct SideChat {
 /// Opens the workspace's stream: what the daemon lists and offers, whole, then each change to it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
-    /// Whether the accounts come with their variables, and the CLIProxyAPI connections with their addresses. Only an
-    /// interface asks, to show the machine's launch options and its connections: a daemon or an agent that reads the
-    /// workspace is told none.
+    /// Whether the CLIProxyAPI connections come with their addresses. Only an interface asks, to show the machine's
+    /// connections: a daemon or an agent that reads the workspace is told none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub variables: bool,
+    pub proxy_addresses: bool,
 }
 
 /// Opens the group's stream: the machines of this machine's group, then how the daemon may be reached, then each change

@@ -273,7 +273,7 @@ impl Watching {
                 .await
                 .unwrap_or_else(|failure| panic!("{}", failure.message));
         }
-        let stream = client.subscribe(request::Workspace { variables: true }).await.unwrap();
+        let stream = client.subscribe(request::Workspace { proxy_addresses: true }).await.unwrap();
         let Streamed::Item(WorkspaceUpdate::Snapshot { workspace }) =
             client.streamed::<request::Workspace>(stream).await
         else {
@@ -333,7 +333,7 @@ async fn a_management_key_is_kept_in_a_private_file_sent_only_to_its_own_proxy_a
     watching.connect(&first, "the-first-key").await;
     let (connection, before) = watching.read().await;
 
-    let shown = Client::join(&path.0).await.workspace_asked(request::Workspace { variables: true }).await;
+    let shown = Client::join(&path.0).await.workspace_asked(request::Workspace { proxy_addresses: true }).await;
     let read = Client::join(&path.0).await.workspace().await;
 
     assert_eq!(shown.proxies[0].address.as_deref(), Some(first.address.as_str()));
@@ -575,7 +575,7 @@ async fn the_key_a_program_runs_through_a_proxy_on_is_kept_in_no_file_and_told_t
     client.exchange(&mut thread, "First").await;
 
     assert_eq!(started(&launches, "claude").len(), 1, "no program ran through the proxy");
-    let shown = Client::join(&path.0).await.workspace_asked(request::Workspace { variables: true }).await;
+    let shown = Client::join(&path.0).await.workspace_asked(request::Workspace { proxy_addresses: true }).await;
     let told = format!("{}{}", serde_json::to_string(&shown).unwrap(), serde_json::to_string(&thread).unwrap());
     assert!(!told.contains("the-client-key") && !told.contains("the-key"), "{told}");
     let mut folders = vec![path.home()];

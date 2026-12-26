@@ -145,16 +145,6 @@ impl Typing {
         self.field.read(cx).focus_handle(cx)
     }
 
-    /// What stands typed in the field turns secret with it, or the answer turns plain and starts empty, so that
-    /// nothing typed masked ever shows.
-    pub fn turn(&mut self, secret: bool, window: &mut Window, cx: &mut App) {
-        self.secret.clear();
-        if secret {
-            self.secret.paste(&self.field.read(cx).value());
-        }
-        self.field.update(cx, |field, cx| field.set_value("", window, cx));
-    }
-
     /// A secret is taken as Enter gives it, and no longer held here.
     pub fn key(&mut self, keystroke: &Keystroke, secret: bool, cx: &App) -> Keyed {
         let plain = !keystroke.modifiers.modified();

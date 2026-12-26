@@ -16,8 +16,8 @@ pub struct ProxyConnection {
     pub name: String,
     /// Whether the machine contacts the proxy at all.
     pub enabled: bool,
-    /// Told only on a workspace stream opened with [`crate::request::Workspace::variables`], which an interface that
-    /// manages the machine does; every other reader is told none.
+    /// Told only on a workspace stream opened with [`crate::request::Workspace::proxy_addresses`], which an interface
+    /// that manages the machine does; every other reader is told none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     pub reading: ProxyReading,

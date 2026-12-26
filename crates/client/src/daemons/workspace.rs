@@ -17,7 +17,7 @@ impl Daemons {
     /// is down.
     pub(super) fn follow_workspace(&self, machine: Machine) {
         let followed =
-            self.subscribing(machine, request::Workspace { variables: true }, QUIET, move |daemons, _, said| {
+            self.subscribing(machine, request::Workspace { proxy_addresses: true }, QUIET, move |daemons, _, said| {
                 if let Streamed::Item(update) = said {
                     daemons.workspace_changed(machine, update);
                 }

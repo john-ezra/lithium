@@ -547,7 +547,6 @@ mod tests {
             missing_programs: vec![],
             name: "Codex".into(),
             arguments: None,
-            variables: Vec::new(),
             through: None,
             limits: Limits::NoSource,
         };

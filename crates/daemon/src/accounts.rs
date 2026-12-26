@@ -7,11 +7,10 @@ use crate::agents::Agents;
 use crate::limits::LimitsPoller;
 use crate::proxies::Proxies;
 use crate::remembered::Remembered;
-use crate::secrets::Secrets;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use crate::writer::WriteFn;
-use lithium_protocol::{AccountChange, AccountVariable, Limits, OptionValue, SendId, home, private_folder};
+use lithium_protocol::{AccountChange, Limits, OptionValue, SendId, home, private_folder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -24,12 +23,8 @@ use tokio::sync::{broadcast, watch};
 /// A daemon refuses a file of another version, which it would misread.
 const PRESETS: u32 = 2;
 const PROFILES: u32 = 3;
-const VARIABLES: u32 = 4;
 
 const LONGEST_ID: usize = 64;
-
-/// Well under what a system lets one variable of a program's environment hold.
-const LONGEST_VALUE: usize = 32 * 1024;
 
 pub(crate) fn sign_in_again(provider: &str) -> String {
     format!(
@@ -38,8 +33,8 @@ pub(crate) fn sign_in_again(provider: &str) -> String {
     )
 }
 
-pub(crate) const PREVIOUS_LOGIN_BUSY: &str = "Background agents or commands are still running under the account's \
-                                             previous sign-in or variables. Wait for them to finish, then try again.";
+pub(crate) const PREVIOUS_LOGIN_BUSY: &str = "Background agents or commands are still running under the previous \
+                                             sign-in or proxy settings. Wait for them to finish, then try again.";
 
 /// The option that sets how fast a provider's models answer, and its value at which they use up an account's limits no
 /// sooner than usual.
@@ -106,7 +101,7 @@ pub(crate) type SetupFuture = Pin<Box<dyn Future<Output = Result<Setup, String>>
 /// Read as each program starts, so that a change applies to the programs started after it.
 #[derive(Clone)]
 pub struct LaunchSetup {
-    setup: Arc<Mutex<Read>>,
+    setup: Arc<Mutex<Setup>>,
     /// Set for an entry that runs through a connection, whose programs start by nothing `setup` holds.
     through: Option<Arc<dyn Through>>,
     /// Claimed on the home that actually signs in. Presets use the first account's claim.
@@ -115,13 +110,6 @@ pub struct LaunchSetup {
     login_changed: watch::Sender<()>,
     /// Shared by all accounts of this provider, including threads already open.
     enabled: watch::Sender<bool>,
-}
-
-#[derive(Default)]
-struct Read {
-    setup: Setup,
-    /// Why no program may start as it says, in words for the user.
-    cannot_start: Option<String>,
 }
 
 /// A provider process opened before a refresh may still be using the previous login.
@@ -199,7 +187,7 @@ impl LaunchSetup {
     }
 
     /// Checking models or usage alone leaves an open conversation's process usable. A sign-in, or a change to the
-    /// account's variables, leaves it on what the account no longer uses.
+    /// connection the entry runs through, leaves it on what the entry no longer uses.
     pub(crate) fn login_generation(&self) -> ProviderGeneration {
         ProviderGeneration(self.login_changed.subscribe())
     }
@@ -208,9 +196,8 @@ impl LaunchSetup {
         self.refreshed.send_replace(());
     }
 
-    /// What a program starts by. The error says, for the user, why none may start: one started without a variable the
-    /// account had, whose saved value cannot be read or which was removed with the account, or apart from the
-    /// connection the entry runs through, would run on other credentials than the user chose.
+    /// What a program starts by. The error says, for the user, why none may start: one started apart from the
+    /// connection the entry runs through would run on other credentials than the user chose.
     pub async fn now(&self) -> Result<Setup, String> {
         match &self.through {
             Some(connection) => connection.setup().await,
@@ -223,8 +210,7 @@ impl LaunchSetup {
         if self.through.is_some() {
             return Err("This runs through a CLIProxyAPI connection, which has no sign-in of its own.".to_owned());
         }
-        let read = self.lock();
-        read.cannot_start.clone().map_or_else(|| Ok(read.setup.clone()), Err)
+        Ok(self.lock().clone())
     }
 
     /// A program opened before this still runs on what the entry no longer uses, so its next turn starts another.
@@ -232,32 +218,21 @@ impl LaunchSetup {
         self.login_changed.send_replace(());
     }
 
-    /// Known even of a setup no program may start on.
+    /// The folder of the account's own, where it has one.
     pub(crate) fn home(&self) -> Option<PathBuf> {
-        self.lock().setup.home().map(Path::to_owned)
+        self.lock().home().map(Path::to_owned)
     }
 
-    fn set(&self, setup: Setup, cannot_start: Option<String>) {
-        *self.lock() = Read { setup, cannot_start };
-    }
-
-    /// The account was removed with its variables. Its threads still hold this, so nothing of the variables stays in
-    /// it, and no program starts by it, for the reason given, until an account is made again under its id.
-    fn forget_variables(&self, why: String) {
-        {
-            let mut read = self.lock();
-            read.setup.variables.clear();
-            read.cannot_start = Some(why);
-        }
-        self.login_changed.send_replace(());
+    fn set(&self, setup: Setup) {
+        *self.lock() = setup;
     }
 
     #[cfg(test)]
     pub(crate) fn of(setup: Setup) -> Self {
-        Self { setup: Arc::new(Mutex::new(Read { setup, cannot_start: None })), ..Self::default() }
+        Self { setup: Arc::new(Mutex::new(setup)), ..Self::default() }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Read> {
+    fn lock(&self) -> MutexGuard<'_, Setup> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.setup.lock().expect("an account's setup is consistent")
     }
@@ -268,7 +243,7 @@ pub struct Setup {
     /// Added to the program's command line.
     pub arguments: Vec<String>,
     pub(crate) profile: Option<(String, PathBuf)>,
-    /// In the order the user entered them, each with its value as the program is to read it.
+    /// What the program is to read from its environment to run through a connection.
     pub(crate) variables: Vec<(String, String)>,
     /// Variables the daemon may have inherited that the program must start without.
     pub(crate) without: Vec<&'static str>,
@@ -313,8 +288,8 @@ impl Setup {
     }
 
     /// Apply after the daemon's environment, and before what Lithium sets for the launch itself. The login or endpoint
-    /// an account with its own folder inherited goes first, with whatever else the program is to start without. The
-    /// account's variables may then name one anew, and its folder outranks them.
+    /// an account with its own folder inherited goes first, with whatever else the program is to start without. Then
+    /// come the variables a connection has it read, and the account's folder.
     pub fn apply(&self, command: &mut tokio::process::Command) {
         let folder = self.profile.as_ref().map(|(provider, home)| (folder_variables(provider), home));
         let inherited = folder.iter().flat_map(|((_, inherited), _)| inherited.iter());
@@ -385,42 +360,6 @@ struct StoredAccount {
     arguments: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    variables: Vec<StoredVariable>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct StoredVariable {
-    name: String,
-    #[serde(flatten)]
-    value: StoredValue,
-}
-
-/// Written beside the name as `value`, or as `secret` for a sensitive one: the id its value is kept under in the
-/// daemon's secrets, which is all the file holds of it.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StoredValue {
-    Value(String),
-    Secret(SendId),
-}
-
-impl StoredVariable {
-    fn secret(&self) -> Option<SendId> {
-        match self.value {
-            StoredValue::Secret(id) => Some(id),
-            StoredValue::Value(_) => None,
-        }
-    }
-
-    /// As an interface is told of it.
-    fn told(&self) -> AccountVariable {
-        let value = match &self.value {
-            StoredValue::Value(value) => Some(value.clone()),
-            StoredValue::Secret(_) => None,
-        };
-        AccountVariable { name: self.name.clone(), sensitive: value.is_none(), value }
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -440,23 +379,18 @@ impl File {
                 let unreadable = |why: String| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("accounts.json cannot be read: {why}"))
                 };
-                let mut file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-                if !matches!(file.version, 1 | PRESETS | PROFILES | VARIABLES) {
+                let file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+                if !matches!(file.version, 1 | PRESETS | PROFILES) {
                     return Err(unreadable(format!("unsupported version {}", file.version)));
                 }
-                for account in &mut file.accounts {
+                for account in &file.accounts {
                     if let Some(home) = &account.home
-                        && (file.version < PROFILES
+                        && (file.version != PROFILES
                             || !home.is_absolute()
                             || account.id == account.provider
                             || !matches!(account.provider.as_str(), "claude" | "codex"))
                     {
                         return Err(unreadable("invalid account folder".into()));
-                    }
-                    // The first file kept keys and variables in itself, which no later daemon takes up. Only this
-                    // version holds variables entered since.
-                    if file.version != VARIABLES {
-                        account.variables.clear();
                     }
                 }
                 Ok(Some(file))
@@ -465,15 +399,8 @@ impl File {
     }
 
     fn save(&mut self, path: &Path) -> io::Result<()> {
-        // An older daemon would otherwise run these threads on the provider's default account, or without their
-        // variables, which its next save would drop.
-        self.version = if self.accounts.iter().any(|account| !account.variables.is_empty()) {
-            VARIABLES
-        } else if self.accounts.iter().any(|account| account.home.is_some()) {
-            PROFILES
-        } else {
-            PRESETS
-        };
+        // An older daemon would otherwise run these threads on the provider's default account.
+        self.version = if self.accounts.iter().any(|account| account.home.is_some()) { PROFILES } else { PRESETS };
         let bytes = serde_json::to_vec_pretty(self)?;
         replace(path, &bytes)
     }
@@ -481,9 +408,6 @@ impl File {
 
 struct Held {
     accounts: Vec<LoadedAccount>,
-    /// By its id, what each account removed since the daemon started had its programs start by, which its threads
-    /// still hold. An account made again under the id takes it up, and those threads go on as the new one says.
-    removed: HashMap<String, LaunchSetup>,
     enabled: BTreeSet<String>,
     takes_work: bool,
     missing: HashMap<String, Vec<String>>,
@@ -527,62 +451,18 @@ struct LoadedAccount {
 }
 
 impl LoadedAccount {
-    fn launch(&self, secrets: &Secrets) {
-        let stored = &self.stored;
-        let mut unreadable = None;
-        let variables = stored.variables.iter().filter_map(|variable| {
-            let value = match &variable.value {
-                StoredValue::Value(value) => value.clone(),
-                StoredValue::Secret(id) => secrets.read(*id).ok().or_else(|| {
-                    unreadable.get_or_insert_with(|| {
-                        format!(
-                            "{} cannot start: the saved value of its variable {} cannot be read. Enter it again in \
-                             Settings > Providers > Launch options.",
-                            stored.name, variable.name
-                        )
-                    });
-                    None
-                })?,
-            };
-            Some((variable.name.clone(), value))
+    fn launch(&self) {
+        self.launching.set(Setup {
+            arguments: words(&self.stored.arguments),
+            profile: self.stored.home.clone().map(|home| (self.stored.provider.clone(), home)),
+            ..Setup::default()
         });
-        let setup = Setup {
-            arguments: words(&stored.arguments),
-            profile: stored.home.clone().map(|home| (stored.provider.clone(), home)),
-            variables: variables.collect(),
-            without: Vec::new(),
-        };
-        self.launching.set(setup, unreadable);
     }
-}
-
-/// The error says, for the user, why the account of the provider named `provider` cannot have a variable of the name.
-fn variable_named(name: &str, stored: &StoredAccount, provider: &str) -> Result<(), String> {
-    if !AccountVariable::named(name) {
-        return Err(AccountVariable::NAMED.to_owned());
-    }
-    let kind = stored.provider.as_str();
-    if kind == "claude" && crate::claude::launch::OWN.contains(&name) {
-        return Err(format!(
-            "Lithium decides {name} itself for every program it starts on {}, so a variable cannot set it.",
-            stored.name
-        ));
-    }
-    // Every account has the folder Lithium gives it, its own or the provider's default, which its sign-in, the skill
-    // library and the shared preferences go by. A variable would move its conversations and its check to another.
-    if matches!(kind, "claude" | "codex") && folder_variables(kind).0.contains(&name) {
-        return Err(format!(
-            "{name} names the folder {provider} keeps its sign-in and settings in, which Lithium decides for every \
-             account and preset. For a separate folder, choose Add {provider} account."
-        ));
-    }
-    Ok(())
 }
 
 /// The first account of each provider that the file has no record of is first among its provider's.
 pub(crate) struct Accounts {
     path: PathBuf,
-    secrets: Secrets,
     /// Each of its connections is an agent beside the accounts, and is listed with them.
     proxies: Arc<Proxies>,
     #[cfg(unix)]
@@ -600,7 +480,6 @@ impl Accounts {
     /// it is, since writing over it would lose every account it holds.
     pub(crate) fn open(
         path: PathBuf,
-        secrets: Secrets,
         proxies: Arc<Proxies>,
         agents: &Agents,
         list: ListSender,
@@ -624,7 +503,6 @@ impl Accounts {
                     name: provider.name.clone(),
                     arguments: String::new(),
                     home: None,
-                    variables: Vec::new(),
                 };
                 let at = stored.iter().position(|account| account.provider == kind).unwrap_or(stored.len());
                 stored.insert(at, first);
@@ -639,7 +517,7 @@ impl Accounts {
                 .map(|account| account.provider.clone())
                 .collect();
             if upgrade {
-                // Preserve the original privately. No later version takes up or passes on its keys or variables.
+                // Preserve the original privately. Version 2 neither deserializes nor passes on its keys or variables.
                 std::fs::hard_link(&path, path.with_extension("v1.json"))?;
             }
             // Even an empty choice is final. Never infer consent again on a later restart.
@@ -660,7 +538,6 @@ impl Accounts {
             .collect();
         let held = Held {
             accounts,
-            removed: HashMap::new(),
             enabled: file.enabled_providers,
             takes_work,
             missing: missing_programs(agents, takes_work),
@@ -669,7 +546,7 @@ impl Accounts {
             held.apply(kind, setup);
         }
         for account in &held.accounts {
-            account.launch(&secrets);
+            account.launch();
             if account.stored.id != account.stored.provider {
                 agents.add(&account.stored.id, &account.stored.provider, account.launching.clone());
             }
@@ -682,7 +559,6 @@ impl Accounts {
                 list.clone(),
             ),
             path,
-            secrets,
             proxies,
             held: Mutex::new(held),
             running,
@@ -741,16 +617,10 @@ impl Accounts {
             .collect()
     }
 
-    /// Those whose provider the daemon has, as everything but an interface that shows their launch options is told of
-    /// them: without their variables.
+    /// Those whose provider the daemon has. After each provider's accounts come the CLIProxyAPI connections, each as
+    /// the agent it is for that provider.
     pub(crate) fn listed(&self, agents: &Agents) -> Vec<lithium_protocol::Account> {
-        self.listed_to(agents, false)
-    }
-
-    /// With each account's variables only where `variables`, and never a sensitive one's value. After each
-    /// provider's accounts come the CLIProxyAPI connections, each as the agent it is for that provider.
-    pub(crate) fn listed_to(&self, agents: &Agents, variables: bool) -> Vec<lithium_protocol::Account> {
-        let mut listed = self.stored(agents, variables);
+        let mut listed = self.stored(agents);
         for entry in self.proxies.entries(agents) {
             let last = listed.iter().rposition(|account| account.provider == entry.provider);
             listed.insert(last.map_or(listed.len(), |last| last + 1), entry);
@@ -758,7 +628,7 @@ impl Accounts {
         listed
     }
 
-    fn stored(&self, agents: &Agents, variables: bool) -> Vec<lithium_protocol::Account> {
+    fn stored(&self, agents: &Agents) -> Vec<lithium_protocol::Account> {
         let held = self.lock();
         held.accounts
             .iter()
@@ -778,7 +648,6 @@ impl Accounts {
                     preferences: Vec::new(),
                     missing_programs: held.missing.get(&stored.provider).cloned().unwrap_or_default(),
                     arguments: provider.takes_arguments.then(|| stored.arguments.clone()),
-                    variables: stored.variables.iter().filter(|_| variables).map(StoredVariable::told).collect(),
                     through: None,
                     limits: self.limits(&stored.id).unwrap_or(unheard),
                 })
@@ -830,16 +699,15 @@ impl Accounts {
         }
     }
 
-    /// The provider, the account that signs in, and the account itself, whose own variables its check runs with.
     /// Presets share the first account's login. Resolve both the home and its lock while the account is still
     /// known, so removing it cannot silently select the default home.
-    pub(crate) fn login(&self, id: &str) -> Option<(String, LaunchSetup, LaunchSetup)> {
+    pub(crate) fn login(&self, id: &str) -> Option<(String, LaunchSetup)> {
         let held = self.lock();
         let find = |name: &str| held.accounts.iter().find(|account| account.stored.id == name);
         let account = find(id)?;
         let provider = &account.stored.provider;
         let owner = if account.stored.home.is_some() { account } else { find(provider)? };
-        owner.launching.enabled().then(|| (provider.clone(), owner.launching.clone(), account.launching.clone()))
+        owner.launching.enabled().then(|| (provider.clone(), owner.launching.clone()))
     }
 
     pub(crate) fn signed_in(&self, agents: &Agents, provider: &str, home: Option<&Path>) {
@@ -968,14 +836,12 @@ impl Accounts {
                     let id = available_ids(kind, &name)?.find(|id| !taken(id)).ok_or("No preset id is available.")?;
                     (id, None)
                 };
-                let (arguments, variables) = (String::new(), Vec::new());
-                (None, StoredAccount { id, provider: kind.to_owned(), name, arguments, home, variables })
+                let stored = StoredAccount { id, provider: kind.to_owned(), name, arguments: String::new(), home };
+                (None, stored)
             }
             AccountChange::Rename { account, .. }
             | AccountChange::Remove { account }
-            | AccountChange::SetArguments { account, .. }
-            | AccountChange::SetVariable { account, .. }
-            | AccountChange::RemoveVariable { account, .. } => {
+            | AccountChange::SetArguments { account, .. } => {
                 let Some(index) = held.accounts.iter().position(|held| held.stored.id == *account) else {
                     return Err(format!("this daemon has no account \"{account}\""));
                 };
@@ -986,10 +852,6 @@ impl Accounts {
             return Err(format!("this daemon has no provider named \"{}\"", stored.provider));
         };
         let mut removed = false;
-        let variables = matches!(change, AccountChange::SetVariable { .. } | AccountChange::RemoveVariable { .. });
-        // The secret the change keeps, and those it leaves without a variable. The file holds the change before any
-        // is forgotten, so a change that fails leaves every value where it was.
-        let (mut kept, mut dropped) = (None, Vec::new());
         match change {
             AccountChange::SetPreference { .. } | AccountChange::SetProviderEnabled { .. } => {
                 unreachable!("handled before editing account records")
@@ -1001,48 +863,11 @@ impl Accounts {
             AccountChange::Remove { .. } if stored.id == stored.provider => {
                 return Err(format!("the first {} preset cannot be removed", provider.name));
             }
-            AccountChange::Remove { .. } => {
-                removed = true;
-                dropped.extend(stored.variables.iter().filter_map(StoredVariable::secret));
-            }
+            AccountChange::Remove { .. } => removed = true,
             AccountChange::SetArguments { .. } if !provider.takes_arguments => {
                 return Err(format!("{} takes no launch arguments", provider.name));
             }
             AccountChange::SetArguments { arguments, .. } => stored.arguments = arguments.trim().to_owned(),
-            AccountChange::SetVariable { .. } | AccountChange::RemoveVariable { .. } if !provider.takes_arguments => {
-                return Err(format!("{} has no launch options", provider.name));
-            }
-            AccountChange::SetVariable { name, sensitive, value, .. } => {
-                variable_named(&name, &stored, &provider.name)?;
-                let value = value.0;
-                if value.len() > LONGEST_VALUE {
-                    return Err(format!("The value of {name} is longer than {LONGEST_VALUE} bytes."));
-                }
-                if value.contains('\0') {
-                    return Err(format!("The value of {name} holds a NUL character, which no program can be given."));
-                }
-                let value = if sensitive {
-                    let cannot = |error| format!("the daemon cannot keep the value of {name}: {error}");
-                    let id = self.secrets.keep(&value).map_err(cannot)?;
-                    kept = Some(id);
-                    StoredValue::Secret(id)
-                } else {
-                    StoredValue::Value(value)
-                };
-                match stored.variables.iter_mut().find(|variable| variable.name == name) {
-                    Some(variable) => {
-                        dropped.extend(variable.secret());
-                        variable.value = value;
-                    }
-                    None => stored.variables.push(StoredVariable { name, value }),
-                }
-            }
-            AccountChange::RemoveVariable { name, .. } => {
-                let Some(at) = stored.variables.iter().position(|variable| variable.name == name) else {
-                    return Err(format!("{} has no variable named {name}", stored.name));
-                };
-                dropped.extend(stored.variables.remove(at).secret());
-            }
         }
         let id = stored.id.clone();
         let accounts = &mut file.accounts;
@@ -1057,45 +882,20 @@ impl Accounts {
             {
                 let _ = std::fs::remove_dir(home);
             }
-            if let Some(id) = kept {
-                let _ = self.secrets.forget(id);
-            }
             return Err(format!("the daemon cannot keep the change: {error}"));
-        }
-        for id in dropped {
-            if let Err(error) = self.secrets.forget(id) {
-                eprintln!("lithiumd: cannot delete a saved value no variable uses any more: {error}");
-            }
         }
         match (index, removed) {
             (Some(index), true) => {
-                let account = held.accounts.remove(index);
+                held.accounts.remove(index);
                 agents.remove(&id);
-                if !account.stored.variables.is_empty() {
-                    // A thread of it would otherwise go on with them, or without them on other credentials.
-                    account.launching.forget_variables(format!(
-                        "{0} was removed, and its variables with it. Add {0} again in Settings > Providers > Launch \
-                         options to go on with its conversations.",
-                        account.stored.name
-                    ));
-                }
-                held.removed.insert(id.clone(), account.launching);
             }
             (Some(index), false) => {
-                let account = &mut held.accounts[index];
-                account.stored = stored;
-                account.launch(&self.secrets);
-                if variables {
-                    // A program the account keeps open still has the variables it started with.
-                    account.launching.login_changed.send_replace(());
-                }
+                held.accounts[index].stored = stored;
+                held.accounts[index].launch();
             }
             (None, _) => {
-                let launching = held.removed.remove(&id).unwrap_or_else(|| first.another_account());
-                let account = LoadedAccount { stored, launching };
-                account.launch(&self.secrets);
-                // A thread of an account removed under this id may keep a program open that started as that one said.
-                account.launching.login_changed.send_replace(());
+                let account = LoadedAccount { stored, launching: first.another_account() };
+                account.launch();
                 agents.add(&id, &account.stored.provider, account.launching.clone());
                 held.accounts.push(account);
             }

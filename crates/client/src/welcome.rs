@@ -409,7 +409,6 @@ mod tests {
             preferences: Vec::new(),
             missing_programs: Vec::new(),
             arguments: None,
-            variables: Vec::new(),
             through: None,
             limits: Limits::NoSource,
         }];
