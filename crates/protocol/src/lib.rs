@@ -2069,12 +2069,22 @@ pub struct Pool {
     /// not say, as many cannot. A peer that does not know of this reads the pool alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<SendId>,
+    /// Only for the thread whose turn stopped on a limit. Like the limits, never saved with its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<PoolRecovery>,
 }
 
 impl Pool {
     pub fn of(connection: impl Into<String>) -> Self {
-        Self { connection: connection.into(), account: None }
+        Self { connection: connection.into(), account: None, recovery: None }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolRecovery {
+    pub failure: ItemId,
+    /// When the first account can serve the thread again, in seconds since the Unix epoch.
+    pub at: u64,
 }
 
 /// Says at least one of how much is used and when it resets, since a window said with neither tells nothing; so it is

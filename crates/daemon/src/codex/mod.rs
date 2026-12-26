@@ -1572,6 +1572,11 @@ impl Following<'_> {
             }
             Step::Ended(outcome) => {
                 if let Some(translator) = &self.translator {
+                    if let Err(why) = &outcome
+                        && self.server.login.current()
+                    {
+                        self.turn.provider_failure(why, translator.limited());
+                    }
                     self.server.commands.left(translator.running_commands());
                 }
                 // Codex has resolved every request of the turn by now; any still open is denied all the same, so

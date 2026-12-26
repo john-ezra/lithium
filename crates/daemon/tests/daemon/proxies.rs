@@ -49,6 +49,17 @@ fn files() -> Value {
 /// window is its weekly, which the provider gives first.
 fn usage(account: &str, answers: Answers) -> (u16, Value) {
     match account {
+        CLAUDE_ONE if matches!(answers, Answers::Limited(_)) => (
+            200,
+            json!({
+                "five_hour": {"utilization": 100, "resets_at": "2099-01-01T13:00:00Z"},
+                "seven_day": {"utilization": 100, "resets_at": "2099-01-01T16:00:00Z"},
+            }),
+        ),
+        CLAUDE_TWO if let Answers::Limited(used) = answers => match used {
+            Some(used) => (200, json!({"seven_day": {"utilization": used, "resets_at": "2099-01-01T14:00:00Z"}})),
+            None => (429, json!({})),
+        },
         CLAUDE_ONE => (
             200,
             json!({
@@ -123,6 +134,8 @@ fn said(accounts: &[PooledAccount]) -> Vec<(String, u32, Vec<Limit>)> {
 #[derive(Clone, Copy, PartialEq)]
 enum Answers {
     Well,
+    /// The first Claude account is full. The second reports this percentage or cannot be read.
+    Limited(Option<u8>),
     /// The second Claude account's provider answers 429.
     RateLimitsOne,
     /// The proxy answers 401, as it does a wrong key.
@@ -630,6 +643,42 @@ async fn entry(path: &SocketPath, connection: &ProxyConnection, provider: &str) 
 fn started(launches: &Path, program: &str) -> Vec<String> {
     let written = std::fs::read_to_string(launches.join(program).with_extension("variables")).unwrap_or_default();
     written.lines().map(str::to_owned).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_stop_shows_the_first_usable_account_only_when_the_fresh_pool_is_exhausted() {
+    let path = SocketPath::new();
+    let proxy = StandIn::start("the-key").await;
+    proxy.take_from_clients(&["pooled"]);
+    let claude = crate::claude::stand_in_inheriting(&path.folder().join("claude"), "limited", "", &[]);
+    let agents =
+        Agents::new().provide("claude", crate::claude::with_launch_options(claude)).provide("codex", provider("Codex"));
+    let mut watching = Watching::start_with(&path, agents, &["claude", "codex"]).await;
+    watching.connect(&proxy, "the-key").await;
+    let (connection, _) = watching.read().await;
+    let claude = entry(&path, &connection, "claude").await;
+    let (mut client, mut thread) = Client::with_thread(&path.0, &claude.id, &temp_folder()).await;
+
+    // The 13:00 reset still leaves the first account blocked until 16:00. Only the second can serve at 14:00.
+    // Its last reading stays on the meter when it subsequently fails, but cannot establish exhaustion.
+    for (used, expected) in [(Some(100), Some(4_070_959_200)), (None, None), (Some(99), None)] {
+        proxy.answer(Answers::Limited(used));
+        client.exchange(&mut thread, "Continue").await;
+        let failure = thread.items.last().unwrap();
+        assert_eq!(failure.kind, ItemKind::Failure);
+        watching
+            .until(|connection| {
+                let ProxyReading::Read { accounts } = &connection.reading else { return false };
+                let second = &accounts[1];
+                week(&accounts[0].limits) == Some(100)
+                    && second.failed.is_some() == used.is_none()
+                    && used.is_none_or(|used| week(&second.limits) == Some(used))
+            })
+            .await;
+        let shown = Client::join(&path.0).await.open(thread.id).await;
+        let recovery = shown.limits.pool().unwrap().recovery;
+        assert_eq!(recovery.map(|r| (r.failure, r.at)), expected.map(|at| (failure.id, at)));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

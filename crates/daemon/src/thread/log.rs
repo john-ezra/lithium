@@ -6,8 +6,8 @@ use super::{ListChange, ListSender, Proxied};
 use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
 use lithium_protocol::{
-    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, SendId, Source, TerminalActivity,
-    TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
+    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, PoolRecovery, SendId, Source,
+    TerminalActivity, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::HashMap;
 use std::io;
@@ -291,9 +291,21 @@ impl Log {
                 .as_ref()
                 .filter(|(asked, _)| asked.connection == pool.connection && Some(&asked.conversation) == conversation);
             pool.account = said.map(|(_, account)| *account);
+            pool.recovery =
+                self.thread.limits.pool().filter(|old| old.connection == pool.connection).and_then(|old| old.recovery);
         }
         if self.thread.limits != limits {
             self.show(Shown::Limits(limits));
+        }
+    }
+
+    pub(super) fn show_recovery(&mut self, recovery: Option<PoolRecovery>) {
+        if let Some(pool) = self.thread.limits.pool()
+            && pool.recovery != recovery
+        {
+            let mut pool = pool.clone();
+            pool.recovery = recovery;
+            self.show(Shown::Limits(Limits::NoSource { pool: Some(pool) }));
         }
     }
 

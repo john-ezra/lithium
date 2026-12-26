@@ -1334,8 +1334,20 @@ pub enum TurnStatus {
 
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
 pub struct TurnError {
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_error_info: Option<Value>,
+}
+
+impl TurnError {
+    pub fn limited(&self) -> bool {
+        let Some(info) = &self.codex_error_info else { return false };
+        // A custom endpoint can surface as an HTTP failure after Codex has exhausted its retries.
+        matches!(info.as_str(), Some("usageLimitExceeded" | "rateLimitExceeded"))
+            || info.as_object().is_some_and(|kinds| kinds.values().any(|details| details["httpStatusCode"] == 429))
+    }
 }
 
 /// Definitions `v2/ItemStartedNotification` and `v2/ItemCompletedNotification`.
@@ -2441,7 +2453,7 @@ mod tests {
                 arguments: Some(json!({"q": "rust"})),
                 status: *status,
                 result: Some(McpResult { content: vec![json!({"type": "text", "text": "Found"})] }),
-                error: Some(TurnError { message: "Failed".to_owned() }),
+                error: Some(TurnError { message: "Failed".to_owned(), codex_error_info: None }),
             });
         }
         let mut notifications = Vec::new();
@@ -2452,7 +2464,8 @@ mod tests {
             notifications.extend([started, completed]);
         }
         for status in [TurnStatus::Completed, TurnStatus::Interrupted, TurnStatus::Failed, TurnStatus::InProgress] {
-            let error = Some(TurnError { message: "Failed".to_owned() });
+            let error =
+                Some(TurnError { message: "Failed".to_owned(), codex_error_info: Some(json!("usageLimitExceeded")) });
             notifications.push(value(Notification::TurnCompleted(TurnNotification { turn: Turn { status, error } })));
         }
         notifications.push(value(Notification::TurnStarted));
@@ -2465,7 +2478,7 @@ mod tests {
                 summary_index: 1,
             })),
             value(Notification::Error(ErrorNotification {
-                error: TurnError { message: "Failed".to_owned() },
+                error: TurnError { message: "Failed".to_owned(), codex_error_info: Some(json!("rateLimitExceeded")) },
                 will_retry: false,
             })),
         ]);

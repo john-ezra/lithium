@@ -265,7 +265,7 @@ fn body(
         ItemKind::PermissionRequest => quoted(item, thread, request_line(item, thread, cx), cx),
         ItemKind::Question => quoted(item, thread, questions(item, thread, cx), cx),
         ItemKind::Notice => note(item.text.clone(), colors.warning, colors.warning).into_any_element(),
-        ItemKind::Failure => note(words::failure(&item.text), colors.error, colors.error).into_any_element(),
+        ItemKind::Failure => note(words::failure(thread, item), colors.error, colors.error).into_any_element(),
         ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction | ItemKind::Cleared | ItemKind::Switched => {
             let said = words::note(item, one_line).unwrap_or_else(|| item.text.clone());
             note(said, colors.muted, colors.muted).children(attached(item, drawing, cx)).into_any_element()

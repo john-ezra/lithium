@@ -567,7 +567,7 @@ impl ItemDisplay {
                 text.set_text(words::wake(thread, item.id, |text| one_line(app, text)).unwrap_or_default());
             }
             Body::Failure(text) => {
-                text.set_text(printable(&words::failure(&item.text)));
+                text.set_text(printable(&words::failure(thread, item)));
             }
             Body::Markdown(markdown, reply) => {
                 let read = (item.text.len() != reply.held).then(|| blocks::read(&item.text));

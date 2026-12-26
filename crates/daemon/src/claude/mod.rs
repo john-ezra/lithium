@@ -1208,6 +1208,12 @@ impl ClaudeAgent {
                         reading.translator.outlast();
                     }
                     Read::Ended(outcome) => {
+                        if let Err(why) = &outcome
+                            && !reading.translator.reset
+                            && kept.login.current()
+                        {
+                            turn.provider_failure(why, reading.translator.limited);
+                        }
                         if outcome.is_err() && reading.translator.refused() {
                             // The next program asks the proxy for its key again.
                             self.claude.launching.restart_programs();

@@ -50,8 +50,18 @@ pub fn note(item: &Item, line: impl Fn(&str) -> String) -> Option<String> {
 /// What a message that asks for compaction says, sent or waiting.
 pub const COMPACTION: &str = "Context compaction";
 
-pub fn failure(text: &str) -> String {
-    format!("Turn failed: {text}")
+pub fn failure(thread: &Thread, item: &Item) -> String {
+    let mut said = format!("Turn failed: {}", item.text);
+    if let Some(recovery) = thread.limits.pool().and_then(|pool| pool.recovery)
+        && recovery.failure == item.id
+    {
+        let mut time = crate::amounts::clock(recovery.at);
+        if !recovery.at.is_multiple_of(60) {
+            time.push_str(&format!(":{:02}", recovery.at % 60));
+        }
+        said.push_str(&format!("\nNext proxy account available at {time}."));
+    }
+    said
 }
 
 /// What woke the agent for `message`: a pull request it watches, a question a task it delegated asks, or tasks it

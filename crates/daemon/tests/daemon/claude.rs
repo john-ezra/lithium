@@ -1521,6 +1521,10 @@ while read -r message; do
         started "$own"
     fi
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"session-1","user_message_uuids":["%s"]}\n' "$uuid"
+    if [ "$FIRST" = limited ]; then
+        printf '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"Usage limit reached","user_message_uuid":"%s"}\n' "$uuid"
+        continue
+    fi
     printf '{"type":"stream_event","parent_tool_use_id":null,"user_message_uuid":"%s","event":{"type":"message_start","message":{"id":"m"}}}\n' "$uuid"
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}}'

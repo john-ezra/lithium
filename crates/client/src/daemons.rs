@@ -27,8 +27,8 @@ use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
     Favorites, GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
-    RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload,
-    Writer, request,
+    RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    Upload, Writer, request,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -425,9 +425,10 @@ impl ThreadCopy {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
-    fn change(&self, hint: ThreadChange, change: impl FnOnce(&mut Thread)) {
+    fn apply(&self, event: &ThreadEvent) {
         let mut held = self.0.borrow_mut();
-        change(Arc::make_mut(&mut held.thread));
+        let hint = ThreadChange::of(event, &held.thread);
+        Arc::make_mut(&mut held.thread).apply(event);
         held.revision.bump();
         let at = held.revision;
         if held.hints.len() == HINTS {

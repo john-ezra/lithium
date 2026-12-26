@@ -3,7 +3,7 @@
 use super::protocol::{
     Approval, ApprovalName, CommandAction, FileChange, ItemNotification, LimitId, Notification, PlanStep,
     PlanStepStatus, RateLimitSnapshot, RateLimitWindow, RequestId, Sandbox, SandboxKind, SettingsNotification,
-    ThreadItem, ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnStatus,
+    ThreadItem, ThreadResponse, TokenUsageNotification, ToolStatus, Turn, TurnError, TurnStatus,
 };
 use crate::agent::item::{self, TextBlock, image_type};
 use crate::agent::{CompactionOutcome, ItemInput, first_line};
@@ -84,7 +84,7 @@ pub struct Translator {
     /// given.
     calls: HashMap<String, (String, Vec<String>, Option<ItemInput>)>,
     /// The last failure Codex is not retrying: the turn's reason for failing when its end gives none.
-    error: Option<String>,
+    error: Option<TurnError>,
     compacting: HashSet<String>,
     /// Oldest first.
     commands: Vec<(String, String)>,
@@ -126,7 +126,7 @@ impl Translator {
                     self.texts.entry(delta.item_id.clone()).or_insert_with(|| TextBlock::new(ItemKind::Thinking));
                 text.show(&delta.delta, || delta.item_id.clone(), &mut steps);
             }
-            Notification::Error(error) if !error.will_retry => self.error = Some(error.error.message),
+            Notification::Error(error) if !error.will_retry => self.error = Some(error.error),
             Notification::ServerRequestResolved(resolved) => steps.push(Step::Resolved(resolved.request_id)),
             Notification::TurnCompleted(completed) => {
                 // A compaction that fails can end the turn without Codex saying the compaction ended.
@@ -257,16 +257,33 @@ impl Translator {
         self.calls.get(id).map(|(title, held, _)| (title.as_str(), held.as_slice()))
     }
 
+    pub fn limited(&self) -> bool {
+        self.error.as_ref().is_some_and(TurnError::limited)
+    }
+
     fn ended(&mut self, turn: Turn) -> Result<(), String> {
         match turn.status {
-            TurnStatus::Completed => Ok(()),
-            TurnStatus::Interrupted => Err("Codex interrupted this turn.".to_owned()),
-            _ => Err(turn
-                .error
-                .map(|error| error.message)
-                .or_else(|| self.error.take())
-                .unwrap_or_else(|| "Codex ended this turn as failed, without saying why.".to_owned())),
+            TurnStatus::Completed => return Ok(()),
+            TurnStatus::Interrupted => {
+                self.error = None;
+                return Err("Codex interrupted this turn.".to_owned());
+            }
+            _ => {}
         }
+        if let Some(mut error) = turn.error {
+            // The completion can repeat the final error with just its message.
+            if error.codex_error_info.is_none()
+                && let Some(previous) = self.error.take().filter(|previous| previous.message == error.message)
+            {
+                error.codex_error_info = previous.codex_error_info;
+            }
+            self.error = Some(error);
+        }
+        Err(self
+            .error
+            .as_ref()
+            .map(|error| error.message.clone())
+            .unwrap_or_else(|| "Codex ended this turn as failed, without saying why.".to_owned()))
     }
 }
 

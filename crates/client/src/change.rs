@@ -1,7 +1,7 @@
 //! What changed of a thread's copy, kept with the copy as hints, so that a view drawing it again draws only what a
 //! change touched.
 
-use lithium_protocol::{ItemId, ThreadEvent};
+use lithium_protocol::{ItemId, Thread, ThreadEvent};
 
 /// What changed of a thread followed, by the parts an app draws apart from the rest of it. Each is a few numbers, as
 /// one comes with every piece of a streamed reply.
@@ -21,8 +21,16 @@ pub enum ThreadChange {
 }
 
 impl ThreadChange {
-    pub(crate) fn of(event: &ThreadEvent) -> Self {
+    pub(crate) fn of(event: &ThreadEvent, before: &Thread) -> Self {
         match event {
+            ThreadEvent::LimitsChanged { limits } => {
+                let was = before.limits.pool().and_then(|pool| pool.recovery);
+                let now = limits.pool().and_then(|pool| pool.recovery);
+                match now.or(was) {
+                    Some(recovery) if was != now => Self::Item(recovery.failure),
+                    _ => Self::Other,
+                }
+            }
             ThreadEvent::TextAppended { item, .. }
             | ThreadEvent::AttachmentAdded { item, .. }
             | ThreadEvent::InputGiven { item, .. }
@@ -69,7 +77,6 @@ impl ThreadChange {
             | ThreadEvent::HeadChanged { .. }
             | ThreadEvent::Terminal { .. }
             | ThreadEvent::SettingsChanged { .. }
-            | ThreadEvent::LimitsChanged { .. }
             | ThreadEvent::ContextChanged { .. }
             | ThreadEvent::UsageChanged { .. }
             | ThreadEvent::GoalChanged { .. }

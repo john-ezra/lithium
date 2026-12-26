@@ -11,7 +11,7 @@
 //!
 //! All of this is held in memory alone: after a restart nothing is known until it is heard again.
 
-use crate::accounts::{LaunchSetup, LaunchState};
+use crate::accounts::{LaunchSetup, LaunchState, Through};
 use crate::limits::LimitsPoller;
 use crate::thread::{ListChange, ListSender};
 use lithium_protocol::{Limit, LimitReading, Limits, SendId};
@@ -432,6 +432,12 @@ impl Account {
 
     pub(crate) fn launch_state(&self) -> LaunchState {
         self.held.lock().account(&self.name).launching.launch_state()
+    }
+
+    pub(crate) fn route(&self) -> Option<Arc<dyn Through>> {
+        let mut state = self.held.lock();
+        let launching = &state.account(&self.name).launching;
+        launching.launch_state().enabled().then(|| launching.route())?
     }
 
     pub(crate) fn limits(&self) -> Limits {
