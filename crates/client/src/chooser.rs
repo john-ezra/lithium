@@ -14,8 +14,8 @@ use crate::models::Catalog;
 use crate::new_thread::NewThread;
 use crate::revision::Revision;
 use lithium_protocol::{
-    Action, BranchList, DefaultModel, Defaults, GitStanding, Head, Model, ModelList, ModelOption, OptionValue, Options,
-    RememberedChoice, RuntimeMode, Selection, Thread,
+    Account, Action, BranchList, DefaultModel, Defaults, GitStanding, Head, Model, ModelList, ModelOption, OptionValue,
+    Options, RememberedChoice, RuntimeMode, Selection, Thread,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -129,6 +129,22 @@ pub fn needs_provider(facts: &impl Facts) -> bool {
         && facts.agent().is_none_or(|agent| offer.accounts.iter().any(|account| account.id == agent))
 }
 
+/// What used to run the thread, and whether the machine offers a replacement.
+pub struct RemovedAgent {
+    pub name: &'static str,
+    pub can_choose: bool,
+}
+
+/// The next message's agent, so picking another one clears the notice before sending.
+pub fn removed_agent(facts: &impl Facts) -> Option<RemovedAgent> {
+    facts.shown()?;
+    let agent = facts.agent()?;
+    Account::permanent_name(&agent)?;
+    let offer = facts.offered(facts.on())?;
+    let name = offer.removed(&agent)?;
+    Some(RemovedAgent { name, can_choose: offer.accounts.iter().any(Account::active) })
+}
+
 /// Whether the page's machine says it does not run the new thread's agent. Starting is then the daemon's to refuse,
 /// which says what to check, so a new installation's permissions are not asked for a thread that cannot start.
 pub fn refuses_agent(facts: &impl Facts) -> bool {
@@ -182,10 +198,11 @@ fn choosing(facts: &impl Facts, command: Command) -> Option<(Selection, String)>
     }
     let agent = facts.agent()?;
     if let Some(offered) = facts.offered(facts.on())
-        && offered.accounts.iter().any(|account| account.id == agent && !account.active())
+        && (offered.removed(&agent).is_some()
+            || offered.accounts.iter().any(|account| account.id == agent && !account.active()))
     {
         // Let the user redirect an unsent draft or a thread explicitly, without silently switching where it goes.
-        if command != Command::Model || !offered.accounts.iter().any(|account| account.active()) {
+        if command != Command::Model || !offered.accounts.iter().any(Account::active) {
             return None;
         }
         let new = facts.new_thread();
@@ -531,6 +548,8 @@ impl Chooser {
             && let Some(listed) = self.listed_models(models, &agent).into_iter().find(|listed| listed.id == model)
         {
             self.cursor = Some(Choice::Model(agent, listed));
+        } else if self.agent.as_ref().is_some_and(|agent| !self.agents.contains(agent)) {
+            self.cursor = self.choices(models).into_iter().next();
         }
     }
 
@@ -721,6 +740,11 @@ impl Chooser {
         }
     }
 
+    /// Even a single replacement needs a name when choosing it will switch accounts.
+    fn show_agent(&self) -> bool {
+        self.agents.len() > 1 || self.agent.as_ref().is_some_and(|agent| !self.agents.contains(agent))
+    }
+
     fn model_rows(&self, models: &impl Models, rows: &mut Vec<Row>) {
         let mut favorites = Vec::new();
         let mut others = Vec::new();
@@ -740,7 +764,7 @@ impl Chooser {
                     None
                 }
             };
-            if self.agents.len() > 1 && (said.is_some() || !listed.is_empty()) {
+            if self.show_agent() && (said.is_some() || !listed.is_empty()) {
                 others.push(Row::Agent(self.names.get(agent).unwrap_or(agent).clone()));
             }
             others.extend(said.map(Row::Said));
@@ -807,7 +831,7 @@ impl Chooser {
                 let mut name = model.name.clone();
                 if self.favorite(models, agent, model) {
                     name = format!("★ {name}");
-                    if self.agents.len() > 1 {
+                    if self.show_agent() {
                         name.push_str(&format!(" · {}", self.names.get(agent).unwrap_or(agent)));
                     }
                 }

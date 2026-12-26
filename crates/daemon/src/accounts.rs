@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tokio::sync::{broadcast, watch};
 
 /// A daemon refuses a file of another version, which it would misread.
@@ -110,6 +110,43 @@ pub struct LaunchSetup {
     login_changed: watch::Sender<()>,
     /// Shared by all accounts of this provider, including threads already open.
     enabled: watch::Sender<bool>,
+    /// Unlike the provider switch, removal belongs to one entry and is permanent.
+    removed: Arc<OnceLock<&'static str>>,
+}
+
+/// An open conversation keeps this even after its entry has left the registry.
+#[derive(Clone)]
+pub(crate) struct LaunchState {
+    provider: watch::Receiver<bool>,
+    removed: Arc<OnceLock<&'static str>>,
+}
+
+impl LaunchState {
+    pub(crate) fn removed(&self) -> bool {
+        self.removed.get().is_some()
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !self.removed() && *self.provider.borrow()
+    }
+
+    pub(crate) fn require(&self) -> Result<(), String> {
+        if let Some(name) = self.removed.get() {
+            return Err(removed(name));
+        }
+        if !*self.provider.borrow() {
+            return Err("Enable this thread's provider in Settings > Providers on its machine.".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.provider.changed().await
+    }
+}
+
+fn removed(name: &str) -> String {
+    format!("{name} was removed. Choose another agent with /model to continue.")
 }
 
 /// A provider process opened before a refresh may still be using the previous login.
@@ -131,6 +168,7 @@ impl Default for LaunchSetup {
             refreshed: watch::Sender::new(()),
             login_changed: watch::Sender::new(()),
             enabled: watch::Sender::new(true),
+            removed: Arc::default(),
         }
     }
 }
@@ -172,13 +210,25 @@ impl LaunchSetup {
 
     /// Whether it takes work: its provider is on, and so is the connection it runs through, where it runs through one.
     pub(crate) fn enabled(&self) -> bool {
-        *self.enabled.borrow() && self.not_offered().is_none()
+        self.removed.get().is_none() && *self.enabled.borrow() && self.not_offered().is_none()
     }
 
     /// The provider's switch alone. What a connection that takes no work stops is said as a program would start, by
     /// [`Self::now`], which says why.
     pub(crate) fn follow(&self) -> watch::Receiver<bool> {
         self.enabled.subscribe()
+    }
+
+    pub(crate) fn launch_state(&self) -> LaunchState {
+        LaunchState { provider: self.follow(), removed: self.removed.clone() }
+    }
+
+    /// Wake threads to recheck their entry without switching off the other accounts of this provider.
+    pub(crate) fn remove(&self, name: &'static str) {
+        let _ = self.removed.set(name);
+        self.invalidate();
+        self.restart_programs();
+        self.enabled.send_modify(|_| {});
     }
 
     /// Independent of availability so a refresh leaves threads waiting on the provider switch alone.
@@ -199,14 +249,19 @@ impl LaunchSetup {
     /// What a program starts by. The error says, for the user, why none may start: one started apart from the
     /// connection the entry runs through would run on other credentials than the user chose.
     pub async fn now(&self) -> Result<Setup, String> {
-        match &self.through {
-            Some(connection) => connection.setup().await,
-            None => self.kept(),
-        }
+        let Some(connection) = &self.through else { return self.kept() };
+        let setup = connection.setup().await?;
+        self.require_present()?;
+        Ok(setup)
+    }
+
+    fn require_present(&self) -> Result<(), String> {
+        self.removed.get().map_or(Ok(()), |name| Err(removed(name)))
     }
 
     /// As the account's own record says, for the provider's sign-in, which only such an account has.
     pub(crate) fn kept(&self) -> Result<Setup, String> {
+        self.require_present()?;
         if self.through.is_some() {
             return Err("This runs through a CLIProxyAPI connection, which has no sign-in of its own.".to_owned());
         }

@@ -386,8 +386,8 @@ impl Thread {
     pub fn send(&self, sent: SentMessage) -> Result<Option<Sent>, String> {
         self.standing.borrow().require_work()?;
         // Another agent than the thread's may run where the thread's may not.
-        if sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
-            require_enabled(&self.attendance.lock().enabled)?;
+        if sent.unattended || sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
+            self.attendance.lock().state.require()?;
         }
         let SentMessage { text, send_id, agent, selection, steer, attachments, unattended } = sent;
         let (added, at, stopping, starts) = {
@@ -693,14 +693,6 @@ impl Thread {
     }
 }
 
-fn require_enabled(enabled: &watch::Receiver<bool>) -> Result<(), String> {
-    if *enabled.borrow() {
-        Ok(())
-    } else {
-        Err("Enable this thread's provider in Settings > Providers on its machine.".to_owned())
-    }
-}
-
 struct Answering {
     standing: watch::Receiver<Standing>,
     record: TurnRecord,
@@ -724,7 +716,7 @@ async fn answer(
     loop {
         // Finish a running turn through a role or provider change, but keep queued messages on disk until work resumes.
         let works = standing.borrow_and_update().takes_work();
-        let next = record.first_to_answer().map(|message| (seats.wanted(&message), message));
+        let next = record.first_to_answer(seats.state().removed()).map(|message| (seats.wanted(&message), message));
         let ready = works && next.as_ref().is_some_and(|(wanted, _)| seats.ready(*wanted));
         let (wanted, opening) = tokio::select! {
             // A rewind comes first, since a turn would otherwise be rewound with the rest; then what an agent started
@@ -732,7 +724,7 @@ async fn answer(
             biased;
             Ok(()) = standing.changed() => continue,
             Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
-                if let Err(reason) = standing.borrow().require_work().and_then(|_| require_enabled(seats.enabled())) {
+                if let Err(reason) = standing.borrow().require_work().and_then(|_| seats.state().require()) {
                     let _ = said.send(Err(reason));
                     continue;
                 }
@@ -760,6 +752,7 @@ async fn answer(
         let gone = match seats.go_on(wanted, &opening) {
             Ok(true) => None,
             Ok(false) => return,
+            Err(_) if matches!(opening, TurnOpener::Woke(_)) => continue,
             Err(why) => Some(TurnOutcome::Failed(TurnFailed(why))),
         };
         // A fork's conversation is settled as its first message goes, so that it carries on from where the thread

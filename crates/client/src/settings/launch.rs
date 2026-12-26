@@ -101,7 +101,8 @@ fn removal_question(account: &Account) -> String {
     let (provider, name) = (provider_name(&account.provider), &account.name);
     if account.isolated {
         return format!(
-            "Remove {name} from {provider}? Its threads will be unavailable after restart. Its folder and sign-in stay on this machine."
+            "Remove {name} from {provider}? Its folder and sign-in stay on this machine. You can still read its threads. \
+             Choose another agent in a thread to continue it."
         );
     }
     format!("Remove the {provider} preset {name}? Its threads will be unavailable after restart.")

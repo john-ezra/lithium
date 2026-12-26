@@ -177,8 +177,8 @@ impl<I> Row<I> {
         let Self::Connection(_) = self else { return None };
         let question = format!(
             "Remove the connection {}? Its saved management key is deleted, and its accounts' limits no longer show. \
-             Its threads go on only with another agent, even if it is connected again, and those left on it will be \
-             unavailable after restart. To pause it instead, switch it off.",
+             You can still read its threads. Choose another agent in each to continue, even if you reconnect the \
+             same proxy. To pause this connection, switch it off.",
             connection.name
         );
         Some((ProxyChange::Remove { connection: connection.id.clone() }, question))

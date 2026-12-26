@@ -1,7 +1,7 @@
 //! The limits are the account's, not a thread's, so the daemon holds one copy for each agent. They are held in memory
 //! alone: after a restart they are not yet known until heard again.
 
-use crate::accounts::LaunchSetup;
+use crate::accounts::{LaunchSetup, LaunchState};
 use crate::thread::{ListChange, ListSender};
 use lithium_protocol::{Limit, LimitReading, Limits};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -61,8 +61,8 @@ impl Account {
         self.lock().launching = launching;
     }
 
-    pub(crate) fn enabled(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.lock().launching.follow()
+    pub(crate) fn launch_state(&self) -> LaunchState {
+        self.lock().launching.launch_state()
     }
 
     pub(crate) fn limits(&self) -> Limits {

@@ -2,7 +2,8 @@
 //! one whose link dropped, and one the app has yet to catch up with; and of the threads a daemon keeps and does not
 //! list. Each app draws the words in the color their [`Tone`] names.
 
-use crate::data::{NotLoadedReason, ThreadNotLoaded};
+use crate::chooser::{self, Facts};
+use crate::data::{Action, NotLoadedReason, ThreadNotLoaded};
 use crate::link::{Disconnected, Outage};
 use crate::local::folder_as_shown;
 use crate::machine::Machine;
@@ -82,10 +83,22 @@ impl Down<'_> {
 /// Said on the page while the link is up and the daemon has yet to tell the thread shown.
 pub const CATCHING_UP: &str = "Catching up with the daemon; nothing is sent until then.";
 
-/// Said on the page where no provider is enabled to start a conversation, with the key that chooses one.
-pub fn choose_provider(key: Option<&str>) -> String {
-    let key = key.map(|key| format!(" ({key})")).unwrap_or_default();
-    format!("Choose an agent{key} to start a conversation.")
+/// What to choose before the next message can run. The page bar alone can lose its agent on a narrow screen.
+pub fn provider_notice(facts: &impl Facts, key: Option<&str>) -> Option<String> {
+    let shortcut = || key.map(|key| format!(" ({key})")).unwrap_or_default();
+    if chooser::needs_provider(facts) {
+        return Some(format!("Choose an agent{} to start a conversation.", shortcut()));
+    }
+    let chooser::RemovedAgent { name, can_choose } = chooser::removed_agent(facts)?;
+    if !facts.thread_shown()?.allows(Action::Send) {
+        return Some(format!("{name} was removed."));
+    }
+    let next = if can_choose {
+        format!("Choose another agent{} to continue.", shortcut())
+    } else {
+        "Enable a provider in Settings > Providers, then choose another agent.".to_owned()
+    };
+    Some(format!("{name} was removed. {next}"))
 }
 
 /// What is said of the threads a daemon has on disk and does not list, so that none goes missing unsaid. `home` is the
@@ -107,7 +120,7 @@ pub fn not_loaded(not_loaded: &[ThreadNotLoaded], home: Option<&str>, machine: O
             NotLoadedReason::Older => format!("{threads} written by an older Lithium"),
             NotLoadedReason::Unreadable if count == 1 => format!("{threads} whose file cannot be read"),
             NotLoadedReason::Unreadable => format!("{threads} whose files cannot be read"),
-            NotLoadedReason::NoAgent => format!("{threads} of an account since removed"),
+            NotLoadedReason::NoAgent => format!("{threads} with an unknown agent"),
         });
     }
     let listed = match parts.split_last() {

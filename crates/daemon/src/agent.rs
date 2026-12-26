@@ -555,6 +555,9 @@ impl Turn {
     /// Until the agent says with [`Self::steered`] that its program took the message in, it waits. A turn that ends
     /// before that leaves it to a turn of its own, so a program that could still take it in then must be let go.
     pub fn steer(&mut self, message: ItemId) -> Option<WaitingMessage> {
+        if self.account.launch_state().removed() {
+            return None;
+        }
         self.record.steer(message)
     }
 

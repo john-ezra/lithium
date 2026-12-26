@@ -336,12 +336,13 @@ impl Proxies {
             });
             for provider in Provider::ALL {
                 let entry = entry_id(provider, &id);
-                agents.forget_models(&entry);
-                // A program a thread keeps open started by what the connection said before.
-                agents.launching(&entry).restart_programs();
                 if removes {
                     agents.remove(&entry);
+                } else {
+                    // A program a thread keeps open started by what the connection said before.
+                    agents.launching(&entry).restart_programs();
                 }
+                agents.forget_models(&entry);
             }
         }
         // The agents that write are told again, as a connection added or removed is some more or fewer.

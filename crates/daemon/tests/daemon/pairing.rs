@@ -1233,11 +1233,7 @@ esac
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn the_next_message_in_a_running_thread_uses_the_new_login() {
-    use lithium_protocol::{AccountChange, Ended, Streamed};
-
-    let (target, caller) = (SocketPath::new(), SocketPath::new());
+fn with_claude(target: &SocketPath) {
     target.without_providers();
     lithium_testing::program(
         &target.folder().join("providers"),
@@ -1264,6 +1260,70 @@ while read -r line; do
 done
 "#,
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn threads_of_removed_accounts_and_connections_stay_readable_and_require_an_explicit_switch() {
+    use lithium_protocol::{AccountChange, ProxyChange};
+
+    let path = SocketPath::new();
+    with_claude(&path);
+    let daemon = Daemon::start(&path, "");
+    daemon.listed();
+    let mut client = Client::join(&path.0).await;
+    for change in [
+        AccountChange::SetProviderEnabled { provider: "claude".into(), enabled: true },
+        AccountChange::AddProfile { provider: "claude".into(), name: "Work".into() },
+    ] {
+        client.call(request::ChangeAccount { change }).await.unwrap();
+    }
+    crate::proxies::connect(&mut client).await;
+    let accounts = client.workspace().await.accounts;
+    let mut before = Vec::new();
+    for entry in accounts.into_iter().filter(|a| a.provider == "claude" && !a.is_first()) {
+        let (mut client, mut thread) = Client::with_thread(&path.0, &entry.id, &temp_folder()).await;
+        client.exchange(&mut thread, "First").await;
+        assert!(thread.items.iter().any(|item| item.kind == ItemKind::AssistantText));
+        if let Some(connection) = entry.through {
+            let change = ProxyChange::Remove { connection };
+            client.call(request::ChangeProxy { change }).await.unwrap();
+        } else {
+            let change = AccountChange::Remove { account: entry.id };
+            client.call(request::ChangeAccount { change }).await.unwrap();
+        }
+        let send = client.say(thread.id, "No choice yet").await;
+        assert!(client.reply(send).await.read::<()>().is_err());
+        before.push(thread);
+    }
+    assert_eq!(before.len(), 2);
+    daemon.stop();
+
+    let restarted = Daemon::start(&path, "");
+    restarted.listed();
+    let mut client = Client::join(&path.0).await;
+    let workspace = client.workspace().await;
+    assert_eq!(workspace.threads.len(), 2, "{:?}", workspace.not_loaded);
+    for saved in before {
+        let mut client = Client::join(&path.0).await;
+        let mut thread = client.open(saved.id).await;
+        assert_eq!((&thread.agent, &thread.items), (&saved.agent, &saved.items));
+        let send = client.say(thread.id, "No choice").await;
+        assert!(client.reply(send).await.read::<()>().is_err());
+
+        crate::switching::exchange(&mut client, &mut thread, "test", "Continue").await;
+        assert_eq!(thread.agent, "test");
+        assert_eq!(thread.items.last().unwrap().text, REPLY);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_next_message_in_a_running_thread_uses_the_new_login() {
+    use lithium_protocol::{AccountChange, Ended, Streamed};
+
+    let (target, caller) = (SocketPath::new(), SocketPath::new());
+    with_claude(&target);
     let (_target, _caller) = paired(&target, &caller);
     let mut client = Client::join_on(&caller.0, "Mac mini").await;
     let change = AccountChange::SetProviderEnabled { provider: "claude".into(), enabled: true };

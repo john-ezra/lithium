@@ -148,7 +148,6 @@ impl MessageBox {
         let (daemons, page) = (Daemons::global(cx), self.page(cx));
         let snapshot = daemons.snapshot();
         let of = page.thread().and_then(|at| snapshot.thread(at));
-        let thread = of.as_ref().map(|of| of.thread());
         let new = snapshot.new_thread();
         let new_thread = matches!(page, Page::New(_));
         let machine = page.machine();
@@ -158,7 +157,7 @@ impl MessageBox {
             starting: new.starting,
             unplaced: new_thread && new.choices.folder.is_empty(),
             rewinding: of.as_ref().is_some_and(|of| of.rewinding()),
-            ..Stands::of(new_thread, thread.as_deref(), &self.draft, &self.input.read(cx).value())
+            ..Stands::of(&ChooserPage::of(self.thread, cx), &self.draft, &self.input.read(cx).value())
         }
     }
 
@@ -216,6 +215,14 @@ impl MessageBox {
                 self.replaced(cx);
             }
             (Sending::Send { steer, then_new }, Page::Thread(at)) => {
+                if let Some(removed) = chooser::removed_agent(&ChooserPage::of(self.thread, cx)) {
+                    let opening = if removed.can_choose {
+                        Opening::Chooser(Command::Model, Some(at))
+                    } else {
+                        Opening::Welcome { on: at.machine, first: false }
+                    };
+                    return cx.emit(Ask::PutUp(opening));
+                }
                 client.send_draft(at, steer);
                 crate::preferences::use_page_project(cx);
                 self.clear(window, cx);

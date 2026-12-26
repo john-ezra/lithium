@@ -5,6 +5,7 @@
 use crate::attach;
 use crate::click::{Clicks, RowClick};
 use crate::conversation::Conversation;
+use crate::dialogs::DialogOpen;
 use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{cut_end, shown_reason};
 use crate::frame::Room;
@@ -315,6 +316,14 @@ impl MessageBox {
             (Sending::Resume, Some(id)) => _ = cx.daemons().resume_thread(id),
             (Sending::Save, _) => self.end_edit(EditEnd::Saved, cx),
             (Sending::Send { steer, then_new }, Some(id)) => {
+                if let Some(removed) = lithium_client::chooser::removed_agent(&cx.model()) {
+                    let ask = if removed.can_choose {
+                        Ask::OpenDialog(DialogOpen::Chooser(Command::Model, Some(id)))
+                    } else {
+                        Ask::Providers(id.machine)
+                    };
+                    return cx.queue(ask);
+                }
                 if send_typed(id, &text, steer, cx) {
                     self.message.set_text("");
                     cx.queue(Ask::UseProject);
@@ -430,7 +439,7 @@ pub fn stands(model: &Model, text: &str) -> Stands {
         starting: model.unsent().starting(),
         unplaced: new_thread && model.unsent().new_thread().folder.is_empty(),
         rewinding: model.shown().is_some_and(|shown| model.rewinding(shown)),
-        ..Stands::of(new_thread, model.thread_shown().as_deref(), &model.draft(), text)
+        ..Stands::of(model, &model.draft(), text)
     }
 }
 

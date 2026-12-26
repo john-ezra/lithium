@@ -10,7 +10,7 @@ pub mod not_taken;
 pub mod recall;
 pub mod slash;
 
-use crate::chooser::{PLAN, mode_name};
+use crate::chooser::{Facts, PLAN, mode_name};
 use crate::keys::{Command, entry_of};
 use crate::search::capitalized;
 use crate::unsent::Draft;
@@ -112,15 +112,21 @@ pub enum Stopping {
 }
 
 impl Stands {
-    /// What the box's draft and `text` say, and the thread shown where the library holds it, or else the page's
-    /// `new_thread`. The rest is unset.
-    pub fn of(new_thread: bool, thread: Option<&Thread>, draft: &Draft, text: &str) -> Self {
+    /// What the page and the box's draft and `text` say. The rest is unset.
+    pub fn of(page: &impl Facts, draft: &Draft, text: &str) -> Self {
+        let new_thread = page.shown().is_none();
+        let shown = page.thread_shown();
+        let thread = shown.as_deref();
         let users_waiting = |thread: &Thread| thread.waiting.iter().any(|waiting| thread.users_waiting(waiting.id));
+        // Resume carries no choice. Switching a paused thread needs a message naming the replacement.
+        let resumable = |thread: &Thread| {
+            thread.holds_queue() && page.offered(page.on()).is_none_or(|offer| offer.removed(&thread.agent).is_none())
+        };
         Self {
             new_thread,
             takes: new_thread || thread.is_some_and(|thread| thread.allows(Action::Send)),
             running: thread.and_then(|thread| thread.running_turn),
-            holds_queue: thread.is_some_and(Thread::holds_queue),
+            holds_queue: thread.is_some_and(resumable),
             users_waiting: thread.is_some_and(users_waiting),
             typed: !text.trim().is_empty(),
             carries: draft.carries(),

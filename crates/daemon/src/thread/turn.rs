@@ -345,6 +345,10 @@ impl TurnState {
     /// Not a message that is the agent's already, handed or being given by the running turn, nor one withdrawn, which
     /// is not to be given at all.
     pub(super) fn hold(&self, log: &mut Log) {
+        self.hold_while(log, |_, _| true);
+    }
+
+    fn hold_while(&self, log: &mut Log, keep: impl Fn(&WaitingMessage, &str) -> bool) {
         let pending = self.pending();
         let holds = |waiting: &&WaitingMessage| {
             !waiting.held
@@ -352,7 +356,14 @@ impl TurnState {
                 && Some(waiting.id) != self.handed
                 && !self.withdrew(waiting.id)
         };
-        let items: Vec<ItemId> = log.thread().waiting.iter().filter(holds).map(|waiting| waiting.id).collect();
+        let thread = log.thread();
+        let items: Vec<ItemId> = thread
+            .waiting
+            .iter()
+            .filter(holds)
+            .take_while(|waiting| keep(waiting, &thread.agent))
+            .map(|waiting| waiting.id)
+            .collect();
         if !items.is_empty() {
             log.publish(ThreadEvent::Held { items });
         }
@@ -742,10 +753,18 @@ impl TurnRecord {
         })
     }
 
-    pub(super) fn first_to_answer(&self) -> Option<WaitingMessage> {
-        let state = self.0.peek();
-        let held = state.branch.holds_messages() || state.setup.holds_messages();
-        state.log.thread().next_waiting().filter(|_| !held).cloned()
+    pub(super) fn first_to_answer(&self, removed: bool) -> Option<WaitingMessage> {
+        let state = &mut *self.0.peek();
+        if state.branch.holds_messages() || state.setup.holds_messages() {
+            return None;
+        }
+        if removed {
+            // Keep the queue editable. Only a user's explicit switch can lead it now, even after Resume.
+            state.turn.hold_while(&mut state.log, |waiting, here| {
+                waiting.unattended || waiting.agent.as_deref().is_none_or(|agent| agent == here)
+            });
+        }
+        state.log.thread().next_waiting().cloned()
     }
 
     /// Also the number of the folder's checkpoint once they had all ended.
