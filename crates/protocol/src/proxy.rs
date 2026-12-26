@@ -1,11 +1,20 @@
 //! A CLIProxyAPI connection: a proxy the user runs, which pools several of their subscriptions behind one address.
 //! The machine that reaches the proxy keeps the connection, and everything Lithium does with that proxy hangs off it.
-//! So far that is reading the usage limits of each account the proxy pools, which a thread that runs through it has
-//! none of its own to show.
+//! A machine can prefer a connection for new threads or require it for every supported model request.
 
-use crate::{Limits, SecretValue, SendId};
+use crate::{Account, Limits, SecretValue, SendId};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv6Addr;
+
+/// The one connection a machine prefers or requires must be enabled. All others are optional.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyRouting {
+    #[default]
+    Optional,
+    Preferred,
+    Required,
+}
 
 /// As a machine lists it. Its management key is told to nobody.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,11 +25,30 @@ pub struct ProxyConnection {
     pub name: String,
     /// Whether the machine contacts the proxy at all.
     pub enabled: bool,
+    #[serde(default)]
+    pub routing: ProxyRouting,
     /// Told only on a workspace stream opened with [`crate::request::Workspace::proxy_addresses`], which an interface
     /// that manages the machine does; every other reader is told none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     pub reading: ProxyReading,
+}
+
+impl ProxyConnection {
+    /// For an implicit new conversation only. Keep its provider and model, and switch to the preferred
+    /// connection's account if the machine offers one. Once started, a thread never repeats this choice.
+    pub fn preferred_agent(connections: &[Self], accounts: &[Account], agent: String) -> String {
+        let Some(proxy) = connections.iter().find(|c| c.routing == ProxyRouting::Preferred) else {
+            return agent;
+        };
+        let Some(source) = accounts.iter().find(|account| account.id == agent) else {
+            return agent;
+        };
+        let matching = accounts.iter().find(|account| {
+            account.provider == source.provider && account.through.as_ref() == Some(&proxy.id) && account.active()
+        });
+        matching.map_or(agent, |account| account.id.clone())
+    }
 }
 
 /// What the machine last read of the accounts a proxy pools. Held in memory alone.
@@ -151,6 +179,11 @@ pub enum ProxyChange {
     SetEnabled {
         connection: String,
         enabled: bool,
+    },
+    /// Only of a daemon that offers [`crate::PROXY_ROUTING`].
+    SetRouting {
+        connection: String,
+        routing: ProxyRouting,
     },
     /// Deletes its saved key with it.
     Remove {

@@ -6,7 +6,8 @@ use super::streams::Reading;
 use super::{Daemons, Gone, Notice, Outage, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
 use lithium_protocol::{
-    Account, Favorites, GroupUpdate, Limits, RequestId, Streamed, Workspace, WorkspaceUpdate, request,
+    Account, Favorites, GroupUpdate, Limits, ProxyConnection, ProxyRouting, RequestId, Streamed, Workspace,
+    WorkspaceUpdate, request,
 };
 
 /// Folds into a copy the library holds, told under no ticket.
@@ -47,7 +48,7 @@ impl Daemons {
             WorkspaceUpdate::Favorites { favorites } => self.favorites(machine, favorites),
             WorkspaceUpdate::Models { agent, models } => self.listed_models(machine, agent, models),
             WorkspaceUpdate::Accounts { agents, choosing, accounts, proxies } => {
-                self.accounts_told(machine, &accounts);
+                self.accounts_told(machine, &accounts, &proxies);
                 self.offered_mut(machine, |offered| {
                     offered.agent_names = agents;
                     offered.choosing = choosing;
@@ -89,8 +90,16 @@ impl Daemons {
 
     /// An account changed otherwise than in name starts its agent's program otherwise, whose commands may then differ,
     /// and the daemon tells of an agent's commands only as their files change.
-    fn accounts_told(&mut self, machine: Machine, accounts: &[Account]) {
-        let held = self.offered(machine).map(|offered| offered.accounts).unwrap_or_default();
+    fn accounts_told(&mut self, machine: Machine, accounts: &[Account], proxies: &[ProxyConnection]) {
+        let offered = self.offered(machine).unwrap_or_default();
+        let required = |connections: &[ProxyConnection]| {
+            connections.iter().find(|proxy| proxy.routing == ProxyRouting::Required).map(|proxy| proxy.id.clone())
+        };
+        if required(proxies) != required(&offered.proxies) {
+            self.commands.forget(machine);
+            self.models.forget(machine);
+        }
+        let held = offered.accounts;
         let starts = |account: &Account| Account { name: String::new(), limits: Limits::NoSource, ..account.clone() };
         for account in accounts.iter().filter(|account| !held.iter().any(|before| starts(before) == starts(account))) {
             self.commands.stale(machine, &account.id);
@@ -118,7 +127,7 @@ impl Daemons {
         } = workspace;
         self.daemon(machine);
         self.favorites(machine, favorites);
-        self.accounts_told(machine, &accounts);
+        self.accounts_told(machine, &accounts, &proxies);
         self.list.relist(machine, &projects, &threads);
         self.offered_mut(machine, |offered| {
             offered.agent_names = agents;

@@ -480,7 +480,7 @@ impl Daemon {
         asked_by: AskedBy,
     ) -> Result<Arc<Thread>, String> {
         self.machines.standing().require_work()?;
-        let default = self.agents.first();
+        let default = if agent.is_none() { self.agents.first().map(|agent| self.preferred_agent(agent)) } else { None };
         let Some(agent) = agent.or(default.as_deref()) else {
             return Err("Enable a provider in Settings > Providers on this machine.".to_owned());
         };
@@ -1186,6 +1186,15 @@ impl Daemon {
 
     pub(crate) fn accounts(&self) -> &Accounts {
         &self.accounts
+    }
+
+    /// The same choice the apps make when a start or new schedule names no agent.
+    pub(crate) fn preferred_agent(&self, agent: String) -> String {
+        let connections = self.proxies.listed_to(false);
+        if connections.is_empty() {
+            return agent;
+        }
+        lithium_protocol::ProxyConnection::preferred_agent(&connections, &self.accounts.listed(&self.agents), agent)
     }
 
     pub(crate) fn proxies(&self) -> &Arc<Proxies> {

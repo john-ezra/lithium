@@ -82,6 +82,7 @@ pub use places::{
 };
 pub use proxy::{
     PooledAccount, PooledFailure, PooledName, ProxyAddress, ProxyChange, ProxyConnection, ProxyFailure, ProxyReading,
+    ProxyRouting,
 };
 pub use pull_request::{
     CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
@@ -136,6 +137,7 @@ pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
 pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 
 pub const CLIPROXYAPI: &str = "cliproxyapi";
+pub const PROXY_ROUTING: &str = "proxy_routing";
 
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +160,7 @@ impl Hello {
                 ASSIGN_CHECKOUT.into(),
                 ARCHIVE_SUBAGENTS.into(),
                 CLIPROXYAPI.into(),
+                PROXY_ROUTING.into(),
             ],
         }
     }

@@ -422,6 +422,8 @@ struct Session {
     /// In words for the user, since Claude last began a turn: why the next turn began, if Claude began it by itself.
     notified: Vec<String>,
     background: bool,
+    /// Held between turns while this process can wake itself or still has a message to answer.
+    working: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     /// Goes with the adapter, whose program runs the commands, and they with it.
     commands: Option<Background>,
     natives: subagents::Natives,
@@ -476,6 +478,7 @@ impl Session {
             held: VecDeque::new(),
             notified: Vec::new(),
             background: false,
+            working: None,
             commands,
             natives,
             usage: usage::Usage::new(account),
@@ -865,7 +868,11 @@ impl ClaudeAgent {
         let provider = self.claude.launching.generation();
         let login = self.claude.launching.login_generation();
         let mut command = (self.claude.command)().map_err(|error| TurnFailed(error.to_string()))?;
-        let setup = self.claude.launching.now().await.map_err(TurnFailed)?;
+        let setup = match purpose {
+            Purpose::Account => self.claude.launching.kept(),
+            _ => self.claude.launching.now().await,
+        }
+        .map_err(TurnFailed)?;
         setup.apply(&mut command);
         let arguments = setup.arguments;
         let _settings = launch::configure(&mut command, self, &on, &arguments, &purpose).map_err(TurnFailed)?;
@@ -1333,6 +1340,54 @@ impl Unfinished {
     }
 }
 
+impl ClaudeAgent {
+    async fn answer(&mut self, start: TurnStart<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
+        self.turns.push((turn.opening(), None));
+        self.goal_command = None;
+        let TurnStart::Message(prompt) = start else {
+            // A turn Claude started by itself is read from the adapter that started it, which is kept.
+            let Some(kept) = self.kept.take() else {
+                return Ok(());
+            };
+            return self.follow(kept, turn, None).await.map_err(Unfinished::why);
+        };
+        let pursuing;
+        let commanded = goal::command(prompt).filter(|_| turn.attachments().is_empty());
+        let prompt = match commanded.map(|command| goal::plan(command, turn.goal())) {
+            None => prompt,
+            Some(Plan::Pursue(objective)) => {
+                self.goal_command = Some(None);
+                pursuing = goal::pursuing(&objective);
+                &pursuing
+            }
+            Some(Plan::Drop(then)) => {
+                self.goal_command = Some(then);
+                CLEAR_GOAL
+            }
+            Some(answered) => {
+                match answered {
+                    Plan::Show(goal) => turn.set_goal(goal),
+                    Plan::Say(notice) => turn.say(ItemKind::Notice, notice),
+                    _ => {}
+                }
+                self.answered_here();
+                return Ok(());
+            }
+        };
+        let uuid = message_uuid(turn.thread(), turn.opening(), turn.opening());
+        let kept = match self.handed.take() {
+            // Claude began a turn of its own before taking the message up, and has the message still, unless its
+            // adapter has stopped since.
+            Some(handed) if handed == uuid => match self.kept.take() {
+                Some(kept) => kept,
+                None => return Err(TurnFailed(STOPPED.to_owned())),
+            },
+            _ => self.deliver(turn, prompt, &uuid).await?,
+        };
+        self.follow(kept, turn, Some(uuid)).await.map_err(Unfinished::reason)
+    }
+}
+
 impl Agent for ClaudeAgent {
     /// Claude Code tells of a claude.ai plan's limits in its turns, and when asked after each.
     fn hears_limits(&self) -> bool {
@@ -1346,49 +1401,12 @@ impl Agent for ClaudeAgent {
 
     fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            self.turns.push((turn.opening(), None));
-            self.goal_command = None;
-            let TurnStart::Message(prompt) = start else {
-                // A turn Claude started by itself is read from the adapter that started it, which is kept.
-                let Some(kept) = self.kept.take() else {
-                    return Ok(());
-                };
-                return self.follow(kept, turn, None).await.map_err(Unfinished::why);
-            };
-            let pursuing;
-            let commanded = goal::command(prompt).filter(|_| turn.attachments().is_empty());
-            let prompt = match commanded.map(|command| goal::plan(command, turn.goal())) {
-                None => prompt,
-                Some(Plan::Pursue(objective)) => {
-                    self.goal_command = Some(None);
-                    pursuing = goal::pursuing(&objective);
-                    &pursuing
-                }
-                Some(Plan::Drop(then)) => {
-                    self.goal_command = Some(then);
-                    CLEAR_GOAL
-                }
-                Some(answered) => {
-                    match answered {
-                        Plan::Show(goal) => turn.set_goal(goal),
-                        Plan::Say(notice) => turn.say(ItemKind::Notice, notice),
-                        _ => {}
-                    }
-                    self.answered_here();
-                    return Ok(());
-                }
-            };
-            let uuid = message_uuid(turn.thread(), turn.opening(), turn.opening());
-            let kept = match self.handed.take() {
-                // Claude began a turn of its own before taking the message up, and has the message still, unless its
-                // adapter has stopped since.
-                Some(handed) if handed == uuid => match self.kept.take() {
-                    Some(kept) => kept,
-                    None => return Err(TurnFailed(STOPPED.to_owned())),
-                },
-                _ => self.deliver(turn, prompt, &uuid).await?,
-            };
-            self.follow(kept, turn, Some(uuid)).await.map_err(Unfinished::reason)
+            let working = self.claude.launching.activity.clone().read_owned().await;
+            let result = self.answer(start, turn).await;
+            if let Some(kept) = &mut self.kept {
+                kept.working = (kept.background || self.handed.is_some()).then_some(working);
+            }
+            result
         })
     }
 
@@ -1414,7 +1432,11 @@ impl Agent for ClaudeAgent {
                 if self.handed.is_some() {
                     return std::future::pending().await;
                 }
+                if !kept.background {
+                    kept.working = None;
+                }
                 let between = tokio::select! {
+                    () = kept.login.rerouted(), if !kept.background => BetweenTurns::Failed,
                     peeked = kept.adapter.peek() => match peeked {
                         Ok(Some(line)) => translate::between(line),
                         Ok(None) | Err(_) => BetweenTurns::Failed,

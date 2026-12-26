@@ -26,8 +26,9 @@ use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, S
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
-    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, RememberedChoice, Replied,
-    RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
+    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
+    RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload,
+    Writer, request,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -513,8 +514,24 @@ impl DaemonOffer {
     }
 
     pub fn name_of(&self, agent: &str) -> String {
-        let account = self.accounts.iter().find(|account| account.id == agent);
-        account.map_or(agent, |account| account.name.as_str()).to_owned()
+        let Some(account) = self.accounts.iter().find(|account| account.id == agent) else {
+            return agent.to_owned();
+        };
+        self.account_name(account)
+    }
+
+    /// A required connection changes where messages go, even on an existing thread that keeps its own login.
+    fn account_name(&self, account: &Account) -> String {
+        if let Some(proxy) = self.proxies.iter().find(|proxy| proxy.routing == ProxyRouting::Required)
+            && account.through.as_ref() != Some(&proxy.id)
+            && self
+                .accounts
+                .iter()
+                .any(|other| other.provider == account.provider && other.through.as_ref() == Some(&proxy.id))
+        {
+            return format!("{} via {}", account.name, proxy.name);
+        }
+        account.name.clone()
     }
 
     /// The provider of the agent's account, or the agent itself where it has none listed.
@@ -541,7 +558,7 @@ impl DaemonOffer {
     }
 
     pub fn names(&self) -> BTreeMap<String, String> {
-        self.accounts.iter().map(|account| (account.id.clone(), account.name.clone())).collect()
+        self.accounts.iter().map(|account| (account.id.clone(), self.account_name(account))).collect()
     }
 }
 

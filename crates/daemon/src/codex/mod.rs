@@ -211,7 +211,7 @@ impl Codex {
     }
 
     async fn account(&self) -> Option<(Adapter, AccountResponse)> {
-        let mut adapter = self.asking().await.ok()?;
+        let mut adapter = self.asking(self.launching.kept()).await.ok()?;
         let who = ClientRequest::AccountRead(AccountReadParams { refresh_token: false });
         let signed_in = call::<AccountResponse>(&mut adapter, 1, who, STARTING).await.ok()?;
         Some((adapter, signed_in))
@@ -228,9 +228,9 @@ impl Codex {
     }
 
     /// Its session begun, so the next request it is sent is numbered 1.
-    async fn asking(&self) -> Result<Adapter, StartFailure> {
+    async fn asking(&self, setup: Result<Setup, String>) -> Result<Adapter, StartFailure> {
         let here = std::env::current_dir().map_err(|_| StartFailure::Unstarted)?;
-        let setup = self.launching.now().await.map_err(|_| StartFailure::Unstarted)?;
+        let setup = setup.map_err(|_| StartFailure::Unstarted)?;
         let mut adapter = (self.launch)(None, here, None, setup).await.map_err(|_| StartFailure::Unstarted)?;
         if call::<InitializeResponse>(&mut adapter, 0, initialize(), STARTING).await.is_err() {
             return Err(StartFailure::Refused);
@@ -241,7 +241,7 @@ impl Codex {
 
     async fn models(&self) -> ModelList {
         let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
-        let mut adapter = match self.asking().await {
+        let mut adapter = match self.asking(self.launching.now().await).await {
             Ok(adapter) => adapter,
             Err(StartFailure::Unstarted) => {
                 return unlisted("Codex's app-server would not start to say which models Codex offers.");
@@ -281,7 +281,7 @@ impl Codex {
             Box::pin(async move {
                 let skills =
                     ClientRequest::SkillsList(SkillsListParams { cwds: vec![folder.clone()], force_reload: true });
-                let listed = match codex.asking().await {
+                let listed = match codex.asking(codex.launching.now().await).await {
                     Ok(mut adapter) => call::<SkillsListResponse>(&mut adapter, 1, skills, STARTING).await.ok(),
                     Err(_) => None,
                 };

@@ -793,6 +793,13 @@ fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
             let reason = Failure::refused("Update Lithium on that machine to connect it to CLIProxyAPI.");
             Some(ask.replier(line.id).reply((Err(reason), Default::default())))
         }
+        ClientMessage::ChangeProxy(ask)
+            if matches!(ask.change, lithium_protocol::ProxyChange::SetRouting { .. })
+                && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROXY_ROUTING) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to change proxy routing.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
         ClientMessage::PooledAccounts(ask)
             if !hello.capabilities.iter().any(|name| name == lithium_protocol::CLIPROXYAPI) =>
         {

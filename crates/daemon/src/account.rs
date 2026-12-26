@@ -111,6 +111,12 @@ impl Account {
         held.tell();
     }
 
+    pub(crate) fn reroute(&self, pooled: bool) {
+        let mut held = self.lock();
+        held.limits = if pooled { Limits::NoSource } else { Limits::NotYetKnown };
+        held.tell();
+    }
+
     /// For an account whose program now starts otherwise, and so may be signed in to another account of the provider's.
     pub(crate) fn forget(&self) {
         let mut held = self.lock();

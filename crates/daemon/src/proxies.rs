@@ -8,9 +8,10 @@
 //! together from the connection as each one starts, with a key the proxy takes from its clients, read from the proxy
 //! there and then and held no longer. So a change to the connection is what its threads' next programs start by, and
 //! one that is off, removed or unreachable starts none and says why. It never falls back to the provider's own
-//! sign-in.
+//! sign-in. When a connection is required, every Claude and Codex launch uses it, including text generation.
+//! Existing threads keep their choice for when the requirement is lifted.
 //!
-//! The file, `cliproxyapi.json` in the state directory, holds each connection's id, name, address and switch. Its
+//! The file, `cliproxyapi.json` in the state directory, holds each connection's id, name, address, switch and routing. Its
 //! management key is in the daemon's secrets, under an id the file records, and is read only to be sent to the
 //! connection's own address. Changing the address deletes the key, so that none is ever sent to an address it was not
 //! typed for.
@@ -34,7 +35,7 @@ use crate::thread::{ListChange, ListSender};
 use api::{Listed, Provider, Proxy};
 use lithium_protocol::{
     Limit, LimitReading, Limits, PooledAccount, PooledFailure, PooledName, ProxyAddress, ProxyChange, ProxyConnection,
-    ProxyFailure, ProxyReading, SendId,
+    ProxyFailure, ProxyReading, ProxyRouting, SendId,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -45,8 +46,10 @@ use tokio::sync::Semaphore;
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::Instant;
 
-/// A daemon refuses a file of another version, which it would misread.
-const VERSION: u32 = 1;
+/// Older daemons ignore new fields. They must refuse the file while a machine route is set, lest they send a
+/// conversation directly. Returning to Optional restores the old format.
+const OPTIONAL: u32 = 1;
+const ROUTED: u32 = 2;
 
 /// What a connection is named until the user renames it.
 const NAME: &str = "CLIProxyAPI";
@@ -79,6 +82,29 @@ struct Stored {
     /// The id the key is kept under in the daemon's secrets, which is all the file holds of it.
     management_key: SendId,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "optional")]
+    routing: ProxyRouting,
+}
+
+fn optional(routing: &ProxyRouting) -> bool {
+    *routing == ProxyRouting::Optional
+}
+
+impl File {
+    /// At most one connection supplies the machine's route, and that connection must be on.
+    fn new(connections: Vec<Stored>) -> Result<Self, String> {
+        let mut routed = connections.iter().filter(|stored| !optional(&stored.routing));
+        let version = if let Some(chosen) = routed.next() {
+            on(chosen)?;
+            if routed.next().is_some() {
+                return Err("Set the other proxy's Routing to Optional first.".to_owned());
+            }
+            ROUTED
+        } else {
+            OPTIONAL
+        };
+        Ok(Self { version, connections })
+    }
 }
 
 struct Held {
@@ -204,6 +230,7 @@ impl Held {
             id: stored.id.clone(),
             name: stored.name.clone(),
             enabled: stored.enabled,
+            routing: stored.routing,
             address: setup.then(|| stored.address.clone()),
             reading,
         }
@@ -230,16 +257,18 @@ impl Proxies {
             Err(error) => return Err(error),
             Ok(bytes) => {
                 let file: File = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
-                if file.version != VERSION {
-                    return Err(unreadable(format!("unsupported version {}", file.version)));
+                let checked = File::new(file.connections).map_err(unreadable)?;
+                if file.version != checked.version {
+                    return Err(unreadable(format!("unsupported version {} for these connections", file.version)));
                 }
-                file.connections
+                checked.connections
             }
         };
         let ids: Vec<String> = connections.iter().map(|stored| stored.id.clone()).collect();
         let held = Mutex::new(connections.into_iter().map(Held::new).collect());
         let proxies =
             Arc::new(Self { path, secrets, agent: api::agent(), held, asking: LimitsPoller::default(), list });
+        proxies.route(agents);
         for id in ids {
             proxies.offer(agents, &id);
         }
@@ -254,6 +283,35 @@ impl Proxies {
             };
             let entry = Entry { proxies: self.clone(), connection: connection.to_owned(), provider };
             agents.add(&entry_id(provider, connection), kind, first.through(Arc::new(entry)));
+        }
+    }
+
+    /// A machine requirement overrides the route of every account without changing the agent a thread remembers.
+    fn route(self: &Arc<Self>, agents: &Agents) {
+        let held = self.lock();
+        let required =
+            held.iter().find(|held| held.stored.routing == ProxyRouting::Required).map(|held| &held.stored.id);
+        for provider in Provider::ALL {
+            let Some((.., first)) = agents.providers().find(|(kind, ..)| *kind == provider.name()) else {
+                continue;
+            };
+            first.require_proxy(required.map(|connection| {
+                Arc::new(Entry { proxies: self.clone(), connection: connection.to_owned(), provider }) as _
+            }));
+        }
+    }
+
+    /// Programs already open can finish their turn. The next turn must pick up the new route or key, including on
+    /// threads that had selected another connection.
+    fn reroute(&self, daemon: &Daemon) {
+        let agents = daemon.agents();
+        let ids: Vec<_> = self.lock().iter().map(|held| held.stored.id.clone()).collect();
+        for provider in Provider::ALL {
+            daemon.accounts().reroute(agents, provider.name());
+            for id in &ids {
+                let entry = entry_id(provider, id);
+                agents.forget_models(&entry);
+            }
         }
     }
 
@@ -319,25 +377,39 @@ impl Proxies {
     /// with has it asked at once, so that the user learns there and then whether the connection works. The list's
     /// number that holds the change; the error says, for the user, why nothing changed.
     pub(crate) fn change(self: &Arc<Self>, daemon: &Daemon, change: ProxyChange) -> Result<u64, String> {
-        let renames = matches!(change, ProxyChange::Rename { .. });
+        let credentials_changed = !matches!(change, ProxyChange::Rename { .. } | ProxyChange::SetRouting { .. });
         let (adds, removes) = (matches!(change, ProxyChange::Add { .. }), matches!(change, ProxyChange::Remove { .. }));
-        let id = self.keep(change)?;
         let agents = daemon.agents();
+        // A Claude process with outstanding work can send its next request without asking Lithium to start a turn.
+        let _idle = match change {
+            ProxyChange::SetRouting { routing: ProxyRouting::Required, .. } => {
+                let activity = agents.launching("claude").activity;
+                Some(activity.try_write_owned().map_err(|_| {
+                    "Wait for Claude's turns and background tasks to finish before requiring a proxy.".to_owned()
+                })?)
+            }
+            _ => None,
+        };
+        let (id, reroute) = self.keep(change)?;
         if adds {
             self.offer(agents, &id);
             agents.follow_commands(&self.list);
         }
-        if !renames {
+        if credentials_changed {
             // What was read of it was read as it stood before.
             self.asking.afresh(&id, || {
                 if let Some(held) = self.lock().iter_mut().find(|held| held.stored.id == id) {
                     held.read = Read::NotYet;
                 }
             });
+        }
+        if reroute {
+            self.route(agents);
+            self.reroute(daemon);
+        } else if credentials_changed {
             for provider in Provider::ALL {
                 let entry = entry_id(provider, &id);
                 agents.forget_models(&entry);
-                // A program a thread keeps open started by what the connection said before.
                 agents.launching(&entry).restart_programs();
                 if removes {
                     agents.remove(&entry);
@@ -349,12 +421,18 @@ impl Proxies {
         Ok(listed.max(daemon.remembered().tell_writer()))
     }
 
-    fn keep(&self, change: ProxyChange) -> Result<String, String> {
+    /// The connection that changed, and whether the change affects every supported launch.
+    fn keep(&self, change: ProxyChange) -> Result<(String, bool), String> {
         let mut held = self.lock();
         let mut stored: Vec<Stored> = held.iter().map(|held| held.stored.clone()).collect();
         let at = |connection: &str| {
             held.iter().position(|held| held.stored.id == connection).ok_or_else(|| NO_SUCH.to_owned())
         };
+        if let ProxyChange::SetEnabled { connection, enabled: false } | ProxyChange::Remove { connection } = &change
+            && held[at(connection)?].stored.routing != ProxyRouting::Optional
+        {
+            return Err("Set Routing to Optional before switching off or removing this connection.".to_owned());
+        }
         let taken = |address: &ProxyAddress, except: Option<usize>| {
             let same =
                 |(place, other): (usize, &Held)| Some(place) != except && other.stored.address == address.as_str();
@@ -366,6 +444,7 @@ impl Proxies {
         // The secret to delete once the file no longer names it, and the one to delete should the file not be kept.
         let (mut old, mut new) = (None, None);
         let mut new_address = false;
+        let mut reroute = false;
         let id = match change {
             ProxyChange::Add { address, management_key } => {
                 let address = ProxyAddress::parse(&address)?;
@@ -378,7 +457,14 @@ impl Proxies {
                 };
                 let name = unused_name(&stored);
                 let address = address.into();
-                stored.push(Stored { id: id.to_string(), name, address, management_key: key, enabled: true });
+                stored.push(Stored {
+                    id: id.to_string(),
+                    name,
+                    address,
+                    management_key: key,
+                    enabled: true,
+                    routing: ProxyRouting::Optional,
+                });
                 id.to_string()
             }
             ProxyChange::SetAddress { connection, address, management_key } => {
@@ -426,12 +512,24 @@ impl Proxies {
                 stored[at].enabled = enabled;
                 connection
             }
+            ProxyChange::SetRouting { connection, routing } => {
+                let current = &mut stored[at(&connection)?].routing;
+                if *current == routing {
+                    return Err("This connection already uses that routing.".to_owned());
+                }
+                reroute = *current == ProxyRouting::Required || routing == ProxyRouting::Required;
+                *current = routing;
+                connection
+            }
             ProxyChange::Remove { connection } => {
                 old = Some(stored.remove(at(&connection)?).management_key);
                 connection
             }
         };
-        let file = File { version: VERSION, connections: stored };
+        let file = File::new(stored)?;
+        if new.is_some() && file.connections.iter().any(|c| c.id == id && c.routing == ProxyRouting::Required) {
+            reroute = true;
+        }
         let bytes = serde_json::to_vec_pretty(&file).map_err(|error| error.to_string());
         if let Err(error) = bytes.and_then(|bytes| replace(&self.path, &bytes).map_err(|error| error.to_string())) {
             if let Some(new) = new {
@@ -461,7 +559,7 @@ impl Proxies {
             held.seen.clear();
             held.pooled = None;
         }
-        Ok(id)
+        Ok((id, reroute))
     }
 
     /// The id the key is now kept under. The error says, for the user, why it will not do.

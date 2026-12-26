@@ -325,6 +325,7 @@ mod tests {
             proxies: vec![ProxyConnection {
                 id: "proxy".into(),
                 name: "CLIProxyAPI".into(),
+                routing: Default::default(),
                 enabled: true,
                 address: None,
                 reading,
