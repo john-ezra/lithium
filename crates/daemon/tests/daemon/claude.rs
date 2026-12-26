@@ -3132,7 +3132,7 @@ async fn a_model_claude_code_refuses_fails_the_turn_before_its_message_and_the_n
     exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::FullAccess, false), "First").await;
     exchange_on(&mut client, &mut thread, sonnet.clone(), "Second").await;
     let refused_on = thread.selection.clone();
-    exchange_on(&mut client, &mut thread, sonnet.clone(), "Third").await;
+    client.exchange(&mut thread, "Third").await;
 
     let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
     assert_eq!(kinds, [UserMessage, AssistantText, UserMessage, Failure, UserMessage, AssistantText]);
@@ -3157,7 +3157,7 @@ async fn a_change_of_mode_while_claude_works_in_the_background_fails_the_turn_an
     exchange_on(&mut client, &mut thread, full.clone(), "First").await;
     exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::ApprovalRequired, false), "Second").await;
     let refused_on = thread.selection.clone();
-    exchange_on(&mut client, &mut thread, full.clone(), "Third").await;
+    client.exchange(&mut thread, "Third").await;
 
     let said: Vec<_> = conversation(&thread).into_iter().map(|(kind, text, _)| (kind, text.to_owned())).collect();
     let kinds: Vec<_> = said.iter().map(|(kind, _)| *kind).collect();

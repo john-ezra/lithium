@@ -786,6 +786,7 @@ async fn answer(
         if turn.is_set_aside() {
             continue;
         }
+        turn.choose_unhanded(seats.agent());
         turn.finish(ending);
         if !seats.come_back() {
             return;

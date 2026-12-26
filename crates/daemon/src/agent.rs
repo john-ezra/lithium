@@ -57,6 +57,14 @@ pub trait Agent: Send + 'static {
     /// conversation. One whose program runs nothing in the background lets the program go.
     fn rest(&mut self) {}
 
+    /// The thread is to run on `chosen` from its next message, though the turn of the message that chose it ends with
+    /// the agent never handed that message. `false` where the agent keeps a program that cannot come to run on it,
+    /// when the thread stays on what that program runs on. An agent that tells its program what to run on with every
+    /// message keeps none such.
+    fn takes(&mut self, _chosen: &Selection) -> bool {
+        true
+    }
+
     fn rewinds(&self) -> bool {
         false
     }
@@ -336,6 +344,8 @@ pub struct Turn {
     from_user: mpsc::UnboundedReceiver<FromUser>,
     opening: ItemId,
     chose: Option<Selection>,
+    /// Whether [`Self::handing_over`] has let the agent give the message, when the thread took what it chose.
+    handed: bool,
     /// What the thread has said on other agents that this one has yet to hear, in words for it.
     handoff: Option<String>,
     attached: Vec<Attached>,
@@ -450,29 +460,40 @@ impl Turn {
             TurnOpener::Woke(_) => Vec::new(),
         };
         let (opening, from_user, interrupted, chose) = record.begin(opening)?;
-        let (set_aside, todos) = (false, None);
-        let turn = Self { record, store, account, from_user, opening, chose, handoff, attached, set_aside, todos };
+        let (handed, set_aside, todos) = (false, false, None);
+        let turn =
+            Self { record, store, account, from_user, opening, chose, handed, handoff, attached, set_aside, todos };
         Some((turn, interrupted))
     }
 
     pub(crate) fn left_running(record: TurnRecord, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
-        let (chose, handoff, attached, set_aside, todos) = (None, None, Vec::new(), false, None);
-        Some(Self { record, store, account, from_user, opening, chose, handoff, attached, set_aside, todos })
+        let (chose, handed, handoff, attached, set_aside, todos) = (None, false, None, Vec::new(), false, None);
+        Some(Self { record, store, account, from_user, opening, chose, handed, handoff, attached, set_aside, todos })
     }
 
     /// The agent may give the message to its program only once this returns: a daemon that stops before the message is
     /// taken up then never gives it again. The error says why the message must not be given. From then on the thread
-    /// runs on what the message was sent to run on, as it does from the end of a turn that never comes to this.
+    /// runs on what the message was sent to run on.
     pub fn handing_over(&mut self) -> Result<(), TurnFailed> {
-        self.record.hand_over()
+        self.record.hand_over(self.chose.as_ref())?;
+        self.handed = true;
+        Ok(())
     }
 
-    /// For an agent that fails the turn because the program it keeps will not change to what the message chose: the
-    /// thread stays on what that program runs on, and the next message chooses again.
-    pub(crate) fn choice_refused(&mut self) {
-        self.record.refuse_choice();
+    /// As the turn ends with `agent` never handed its message, as when its program would not start or the message was
+    /// answered here: the thread runs on what the message was sent to run on all the same, where [`Agent::takes`] lets
+    /// it, since the message leaves the queue and the client that sent it holds its choice no longer. Not a message
+    /// withdrawn, which is not given at all. Before [`Self::finish`], which takes the message up: a daemon that stops
+    /// between the two finds a message nothing took up waiting still, with its choice.
+    pub(crate) fn choose_unhanded(&mut self, agent: &mut dyn Agent) {
+        if let Some(chose) = self.chose.as_ref().filter(|_| !self.handed)
+            && !self.record.withdrew(self.opening)
+            && agent.takes(chose)
+        {
+            self.record.select(chose.clone());
+        }
     }
 
     /// Does nothing for a turn already open.

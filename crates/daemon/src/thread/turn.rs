@@ -42,8 +42,6 @@ struct LiveTurn {
     pending: Option<ItemId>,
     /// The daemon's own messages that [`TurnState::lapse`] found in the hands of the agent's program.
     lapsed: Vec<ItemId>,
-    /// What the message chose for the thread to run on, until [`TurnState::choose`] takes it.
-    chosen: Option<Selection>,
 }
 
 /// What one of the daemon's own messages tells the agent of.
@@ -101,10 +99,11 @@ impl TurnState {
             TurnOpener::Message(_) if log.closed() => return None,
             TurnOpener::Message(message) => {
                 // A choice made for an agent the daemon no longer has is not one for the agent the thread stays on,
-                // and a message withdrawn chooses nothing, as it is not given at all.
+                // and that of a message the agent was handed in a turn set aside was taken then.
                 let here = message.agent.as_ref().is_none_or(|agent| *agent == log.thread().agent);
-                let counts = here && chooses(log, message) && !self.withdrew(message.id);
-                (message.id, Some(message.id), message.selection.clone().filter(|_| counts))
+                let taken = self.handed == Some(message.id);
+                let chosen = message.selection.clone().filter(|_| here && !taken && chooses(log, message));
+                (message.id, Some(message.id), chosen)
             }
             TurnOpener::Woke(text) => {
                 let item = log.next_id();
@@ -116,26 +115,8 @@ impl TurnState {
         };
         let ((to_agent, from_user), (interrupt, interrupted)) = (mpsc::unbounded_channel(), oneshot::channel());
         let (private, lapsed) = (Default::default(), Vec::new());
-        let live = LiveTurn { to_agent, interrupt: Some(interrupt), pending, private, lapsed, chosen: chosen.clone() };
-        self.live = Some(live);
+        self.live = Some(LiveTurn { to_agent, interrupt: Some(interrupt), pending, private, lapsed });
         Some((item, from_user, interrupted, chosen))
-    }
-
-    /// The thread runs on what the message chose from here: from when the agent is handed the message, or else from
-    /// when its turn ends, as the message leaves the queue then and the client that sent it holds its choice no longer.
-    fn choose(&mut self, log: &mut Log) {
-        if let Some(selection) = self.live.as_mut().and_then(|turn| turn.chosen.take())
-            && log.thread().selection.as_ref().is_some_and(|held| *held != selection)
-        {
-            log.publish(ThreadEvent::Selected { selection });
-        }
-    }
-
-    /// The agent keeps a program that stays on what it ran on, so the thread stays on that too.
-    fn refuse_choice(&mut self) {
-        if let Some(turn) = &mut self.live {
-            turn.chosen = None;
-        }
     }
 
     /// Whether the message the turn answers was taken up now.
@@ -146,7 +127,7 @@ impl TurnState {
         true
     }
 
-    fn hand_over(&mut self, log: &mut Log) -> Result<(), TurnFailed> {
+    fn hand_over(&mut self, log: &mut Log, selection: Option<&Selection>) -> Result<(), TurnFailed> {
         let Some(message) = self.pending() else { return Ok(()) };
         if !self.handed() {
             if self.interrupted() {
@@ -155,7 +136,11 @@ impl TurnState {
             log.hand_over(message).map_err(|reason| agent::unsaved(&reason))?;
             self.handed = Some(message);
         }
-        self.choose(log);
+        if let Some(selection) = selection
+            && log.thread().selection.as_ref().is_some_and(|held| held != selection)
+        {
+            log.publish(ThreadEvent::Selected { selection: selection.clone() });
+        }
         Ok(())
     }
 
@@ -173,7 +158,6 @@ impl TurnState {
     }
 
     fn end(&mut self, log: &mut Log) {
-        self.choose(log);
         // One the program never took in would be left to a turn of its own.
         for wake in self.live.take().map(|turn| turn.lapsed).unwrap_or_default() {
             if log.thread().waiting.iter().any(|waiting| waiting.id == wake) {
@@ -571,13 +555,13 @@ impl TurnRecord {
         }
     }
 
-    pub(crate) fn hand_over(&self) -> Result<(), TurnFailed> {
+    pub(crate) fn hand_over(&self, selection: Option<&Selection>) -> Result<(), TurnFailed> {
         let state = &mut *self.0.peek();
-        state.turn.hand_over(&mut state.log)
+        state.turn.hand_over(&mut state.log, selection)
     }
 
-    pub(crate) fn refuse_choice(&self) {
-        self.0.peek().turn.refuse_choice();
+    pub(crate) fn withdrew(&self, message: ItemId) -> bool {
+        self.0.peek().turn.withdrew(message)
     }
 
     pub(crate) fn set_aside(&self) -> bool {

@@ -1121,8 +1121,8 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lines: Vec<String>,
     },
-    /// Sent when the agent is handed a message to run on it, or as that message's turn ends where the agent never was,
-    /// or when an agent launched the thread, with no message, to run on it.
+    /// Sent when the agent is handed a message to run on it, or as that message's turn ends with the agent never
+    /// handed it, or when an agent launched the thread, with no message, to run on it.
     Selected {
         selection: Selection,
     },
