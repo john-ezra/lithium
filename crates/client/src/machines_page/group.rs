@@ -8,6 +8,7 @@ use crate::welcome::{FORM_HELP, JOIN_HELP};
 #[derive(Default)]
 pub(super) struct Flow {
     pub(super) stage: Stage,
+    pub(super) pending: Option<u32>,
     intent: Intent,
     /// A command from Welcome has its own previous screen. The generic picker has its own choice of intent.
     from_menu: bool,
@@ -409,6 +410,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
     }
 
     pub(super) fn flow_hints(&self) -> Vec<Hint> {
+        if self.flow.pending.is_some() {
+            return vec![Hint::own("esc", "cancel request")];
+        }
         let mut keys = Vec::new();
         if !self.busy() {
             keys.push(Hint::own("enter", if self.cursor == Some(Row::Review) { "confirm" } else { "choose" }));
@@ -507,7 +511,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     lines.text(format!("Access for {}", fit.one_line(&plan.preview.name)));
                 } else {
                     lines.text("Request access for this machine".into());
-                    lines.said("Approve this role on the other machine before retrying.", 0);
+                    lines.said("Pairing finishes when you approve this role.", 0);
                 }
                 if let Some(group) = &plan.preview.group {
                     group_details(lines, group);
@@ -522,7 +526,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
             Stage::Review(plan) => {
                 let name = fit.one_line(&plan.preview.name);
                 let connection = if plan.preview.over_tailscale { "Tailscale" } else { "Local network" };
-                lines.text("Review your group".into());
+                if let Some(id) = self.flow.pending {
+                    lines.text(format!("Waiting for approval · Request {id}"));
+                    lines.said(approval_instructions(plan.goal), 0);
+                    lines
+                        .said("Pairing finishes automatically after approval. The request expires in five minutes.", 0);
+                    lines.drawn.push(Line::Gap);
+                } else {
+                    lines.text("Review your group".into());
+                }
                 lines.said(&format!("{connection} · {name} · {}", plan.preview.address), 0);
                 if let Some(other) = &plan.preview.group {
                     group_details(lines, other);
@@ -543,6 +555,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
                     && self.reachable.as_ref().is_some_and(|here| here.by.is_none())
                 {
                     lines.said("This controller will initiate connections to the group.", 0);
+                }
+                if self.flow.pending.is_some() {
+                    return;
                 }
                 lines.drawn.push(Line::Gap);
                 lines.action(Row::Review, review_action(plan.goal));
@@ -651,13 +666,22 @@ impl<T: Copy + Eq> MachinesPage<T> {
             "Full machines can use group conversations, files, terminals and signed-in agents. Workers receive delegated work only.",
         );
         if plan.code.is_none() {
-            says.push_str(" Approve the request on the other machine, then retry here within five minutes.");
+            says.push(' ');
+            says.push_str(approval_instructions(plan.goal));
         }
         if let Some(change) = self.listener_change(plan) {
             says.push(' ');
             says.push_str(change);
         }
         Some(Confirming { question, says, go: review_action(plan.goal) })
+    }
+}
+
+fn approval_instructions(goal: PairingGoal) -> &'static str {
+    if goal == PairingGoal::Join {
+        "Approve the matching request in Settings > Machines on any Controller or Both in the group."
+    } else {
+        "Approve the matching request in Settings > Machines on the other machine."
     }
 }
 

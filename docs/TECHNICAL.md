@@ -644,9 +644,11 @@ One full machine is the hub. It alone decides who is a member and what kind each
 
 ### Group permissions and upgrades
 
-**Adding a machine.** A one-use invitation grants Worker access by default. Choose another role on the inviting full machine if you trust the new device with the whole group. For example, `lithium pair --allow Laptop --as controller` allows a laptop to open work on other machines. Keep the link private. It lasts five minutes. Paste it in the app to keep the code out of your shell history. With Tailscale, approve the requesting device and role in **Settings > Machines**, then retry on that device. When joining by code, link or Tailscale, append `--kind <kind>` to require that role. A different approval stops the join. Pairing never changes an existing member’s role.
+**Adding a machine.** A one-use invitation grants Worker access by default. Choose another role on the inviting full machine if you trust the new device with the whole group. For example, `lithium pair --allow Laptop --as controller` allows a laptop to open work on other machines. Keep the link private. It lasts five minutes. Paste it in the app to keep the code out of your shell history. When joining by code, link or Tailscale, append `--kind <kind>` to require that role. A different approval stops the join. Pairing never changes an existing member’s role.
 
-**A headless machine.** Sign in to the accepting machine over SSH. Run `lithiumd pair --requests`, check the device and request number, and run `lithiumd pair --approve <id>`. A device asking to join gets Worker access unless you add `--as controller` or `--as both`. When a full machine invites this one into its group, the request names the role offered here, and approving it accepts that role. You can also issue a link with `lithiumd pair --allow <name> [--as <kind>]`. The first hub must be a full machine that listens for connections. To approve an existing Worker as a full member, run `lithiumd pair --kind both --of <name>` from a full machine. Use `controller` for a machine that only sends work.
+**Tailscale requests.** Leave the request open for up to five minutes. In **Settings > Machines** on any connected Controller or machine set to Both in the group, match the request number and approve the device and role. If the other machine is standalone, approve there. Pairing finishes automatically. To withdraw a pending request, press Esc in the app or Ctrl+C in the terminal running the command.
+
+**A headless machine.** From any full member of the group, or on the standalone machine receiving an invitation, run `lithiumd pair --requests`, check the device and request number, and run `lithiumd pair --approve <id>`. A device asking to join gets Worker access unless you add `--as controller` or `--as both`. When a full machine invites this one into its group, the request names the role offered here, and approving it accepts that role. You can also issue a link with `lithiumd pair --allow <name> [--as <kind>]`. The first hub must be a full machine that listens for connections. To approve an existing Worker as a full member, run `lithiumd pair --kind both --of <name>` from a full machine. Use `controller` for a machine that only sends work.
 
 **Upgrading an existing group.** This version changes how machines recognize each other, so a machine that has it and one that does not exchange nothing. Pairings, kinds and local work carry over, and nothing waits for a review.
 
@@ -682,7 +684,7 @@ A full member can request a change in **Settings > Machines** or with `lithium p
 Set how another machine proves itself when pairing with `lithium pair --reachable-by`:
 
 - `code` requires a one-time pairing code or link.
-- `tailscale` also accepts requests from devices signed in to your own Tailscale account, excluding tagged and shared devices. Each request needs approval on the accepting machine.
+- `tailscale` also accepts requests from devices signed in to your own Tailscale account, excluding tagged and shared devices. Each request needs approval. Only full members can review and approve requests to join their group.
 
 Listening addresses:
 

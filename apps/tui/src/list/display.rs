@@ -74,7 +74,8 @@ impl List {
         let (asks, between) = (theme.warning, theme.muted);
         let (list, family) = (self.copy.read(), self.family());
         let asking = self.asking_besides(None, &family);
-        let mut down: Vec<_> = self.down.iter().collect();
+        let mut down: Vec<_> =
+            self.down.iter().filter(|(machine, _)| self.machines.read().permits_link(**machine)).collect();
         down.sort_unstable_by_key(|(machine, _)| **machine);
         let down = down.into_iter().map(|(machine, (down, tone))| match self.machines.paired_name(*machine) {
             Some(name) => format!("{} {down}", one_line(app, &name)).fg(toned(&theme, *tone)),

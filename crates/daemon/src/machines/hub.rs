@@ -91,6 +91,7 @@ pub(super) enum Change {
 
 #[derive(Serialize, Deserialize)]
 pub(super) enum Operation {
+    ApprovePairing { group: [u8; 16], id: u32, kind: MachineKind },
     Change { group: [u8; 16], change: Change },
     Locate { group: [u8; 16] },
     Prepare { roster: Box<Shared> },
@@ -436,6 +437,11 @@ impl Machines {
             return Err(NOT_A_MEMBER.into());
         }
         match operation {
+            Operation::ApprovePairing { group, id, kind } => {
+                roster.check_pairing(own, group, caller)?;
+                self.decide(Some(group), id, kind)?;
+                Ok(Outcome::Ready)
+            }
             Operation::Change { group, change } => {
                 let applied = self.commit_change(caller, group, change)?;
                 Ok(Outcome::Applied(Box::new(applied.told_to(&caller))))

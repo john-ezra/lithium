@@ -11,7 +11,7 @@ use super::presence::Snapshot;
 use super::roster::{Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, lock};
 use crate::linear;
-use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, ReleaseAction, ReleaseStatus};
+use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, PairingRequest, ReleaseAction, ReleaseStatus};
 use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +30,10 @@ const LIBRARY_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Request {
+    Pairing {
+        group: [u8; 16],
+        request: PairingRequest,
+    },
     Hub {
         operation: Box<super::hub::Operation>,
     },
@@ -80,6 +84,9 @@ impl Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Answer {
+    Pairing {
+        result: Result<MachineKind, String>,
+    },
     Hub {
         result: Result<super::hub::Outcome, String>,
     },
@@ -716,6 +723,20 @@ impl Machines {
                 return;
             }
             let answered = match request {
+                Some(Request::Pairing { group, request }) => {
+                    let waiting = async {
+                        let own = self.key()?.public();
+                        roster.check_pairing(own, group, caller)?;
+                        let result = self.wait_for_approval(Some(group), request).await?;
+                        self.roster()?.check_pairing(own, group, caller)?;
+                        Ok(result)
+                    };
+                    let mut byte = [0u8];
+                    tokio::select! {
+                        result = waiting => Ok(Answer::Pairing { result }),
+                        _ = stream.peek(&mut byte) => return,
+                    }
+                }
                 Some(Request::Hub { operation }) => Ok(Answer::Hub { result: self.hub_operation(caller, *operation) }),
                 Some(Request::Observe { since, confirmed, callbacks }) => {
                     // Only one request can be outstanding. Detect a closed subscription even while idle.
@@ -822,6 +843,7 @@ impl Connection {
         };
         // Checking can make two GitHub requests. Installing also downloads the archive.
         let within = match request {
+            Request::Pairing { .. } => super::CODE_LIFETIME + ANSWERED_WITHIN,
             Request::Observe { .. } => std::time::Duration::from_secs(45),
             Request::Library { .. } => LIBRARY_WITHIN,
             Request::Hub { operation } if matches!(**operation, super::hub::Operation::StoreLibrary { .. }) => {

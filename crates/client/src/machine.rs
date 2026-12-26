@@ -217,7 +217,7 @@ impl Machines {
     }
 
     pub(crate) fn permits(&self, machine: Machine) -> bool {
-        machine == Machine::HERE || self.read().remote_work()
+        self.read().permits_link(machine)
     }
 
     /// Of a machine that went, once nothing more is to be done for it.
@@ -365,6 +365,11 @@ impl Roster {
         let remote = self.remote_work();
         let avoided = |held: &&Named| !held.kind.is_both() || (held.machine != Machine::HERE && !remote);
         self.named.iter().filter(avoided).map(|held| held.machine).collect()
+    }
+
+    /// Whether the app may open this workspace. A Worker still follows its hub for group membership.
+    pub fn permits_link(&self, machine: Machine) -> bool {
+        machine == Machine::HERE || self.remote_work()
     }
 
     pub(crate) fn remote_work(&self) -> bool {

@@ -40,6 +40,7 @@ pub trait Asking {
     type Ticket: Copy + Eq;
 
     fn ask(&mut self, asked: Asked) -> Self::Ticket;
+    fn stop_hearing(&mut self, ticket: Self::Ticket);
     /// This machine's version and release channel.
     fn release_status(&mut self) -> Self::Ticket;
     /// Startup at login of this machine, or of the member named; read where `enabled` is `None`, else set.
@@ -75,9 +76,7 @@ impl Asked {
     fn done(&self, fit: &dyn Fit) -> Option<String> {
         match self {
             Asked::Forget(name) => Some(pairing::forgot(&fit.one_line(name))),
-            Asked::Approve(request, kind) => {
-                Some(format!("{} Retry pairing on that device.", request.approved_as(*kind)))
-            }
+            Asked::Approve(request, kind) => Some(request.approved_as(*kind)),
             Asked::Revoke(code) => Some(pairing::revoked(*code)),
             _ => None,
         }
@@ -415,7 +414,7 @@ impl<T: Copy + Eq> Default for MachinesPage<T> {
 impl<T: Copy + Eq> MachinesPage<T> {
     /// Settings opens the list. A command opens the same page at the requested step.
     pub fn open(&mut self, command: Option<Command>, asking: &mut impl Asking<Ticket = T>) {
-        self.hidden();
+        self.close(asking);
         self.from_settings = command.is_none();
         self.paired = None;
         self.said = None;
@@ -443,7 +442,23 @@ impl<T: Copy + Eq> MachinesPage<T> {
     }
 
     /// The page is put away: what it opened, and what it read of startup, go.
-    pub fn hidden(&mut self) {
+    pub fn close(&mut self, asking: &mut impl Asking<Ticket = T>) {
+        self.cancel_pairing(asking);
+        self.hidden();
+    }
+
+    fn cancel_pairing(&mut self, asking: &mut impl Asking<Ticket = T>) -> bool {
+        let Some((ticket, _)) =
+            self.waiting.take_if(|(_, asked)| matches!(asked, Asked::ConfirmPairing(plan) if plan.code.is_none()))
+        else {
+            return false;
+        };
+        asking.stop_hearing(ticket);
+        self.flow.pending = None;
+        true
+    }
+
+    fn hidden(&mut self) {
         self.opened = None;
         self.startup = None;
         self.code = None;
@@ -604,7 +619,12 @@ impl<T: Copy + Eq> MachinesPage<T> {
             }
             return;
         }
+        if let Ok(MachinesResponse::PairingPending { id }) = answer {
+            self.flow.pending = Some(id);
+            return;
+        }
         let Some((_, asked)) = self.waiting.take_if(|(waits_on, _)| *waits_on == ticket) else { return };
+        self.flow.pending = None;
         if matches!(asked, Asked::Discover | Asked::InspectPairing { .. } | Asked::ConfirmPairing(_)) {
             return self.pairing_answer(asked, answer, fit);
         }
@@ -810,6 +830,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let rows = self.rows_in_order();
         let at = self.cursor.as_ref().and_then(|cursor| rows.iter().position(|row| row == cursor)).unwrap_or(0);
         match () {
+            () if press.matches("escape") && self.cancel_pairing(asking) => {
+                self.said = Some(("Pairing canceled.".into(), false));
+            }
             () if press.matches("escape") => return self.back(),
             () if press.matches("up") => self.cursor = rows.get(at.saturating_sub(1)).cloned(),
             () if press.matches("down") => self.cursor = rows.get((at + 1).min(rows.len().saturating_sub(1))).cloned(),
@@ -1110,7 +1133,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
             ),
             Prompt::Tailnet => (
                 "Accept pairing requests on Tailscale?".to_owned(),
-                "Devices signed in as you can request pairing. You approve each device and its access here.".into(),
+                "Devices signed in as you can request pairing. Any Controller or Both in your group can approve a device and its access.".into(),
                 "Enable requests",
             ),
             Prompt::Approve(request, kind) => {
@@ -1412,6 +1435,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     pub fn notice(&self) -> Option<(String, bool)> {
         match (&self.said, self.busy()) {
             (Some((said, refusing)), _) => Some((said.clone(), *refusing)),
+            (None, true) if self.flow.pending.is_some() => None,
             (None, true) => Some(("Asking the daemon.".to_owned(), false)),
             (None, false) => None,
         }
@@ -1613,7 +1637,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         if matches!(on, Choosing::Kind(None, _))
             && self.reachable.as_ref().is_some_and(|here| here.needs_kind && here.by.is_none())
         {
-            lines.said("Setup enables listening on Tailscale if installed. You approve each request from your other devices here.", 0);
+            lines.said("Setup enables listening on Tailscale if installed. Each device needs your approval.", 0);
         }
         lines.drawn.push(Line::Gap);
         let now = self.chosen_now(on);

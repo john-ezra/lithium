@@ -1,6 +1,6 @@
 //! The group of machines: each machine and how its link stands, this machine's group as its daemon lists it, how the
 //! group reaches it, pairing, and what is set for each machine. The group's commands are asked of this machine's daemon
-//! on a connection of their own, and each is answered once.
+//! on a connection of their own, with a progress report for Tailscale pairing.
 
 use super::snapshot::{Read, moved};
 use super::{Client, Part, Snapshot, Ticket};

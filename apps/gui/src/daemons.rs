@@ -102,11 +102,14 @@ impl Daemons {
         Some(down::word(machine, outage, updating, reopen::reopens(cx)))
     }
 
-    /// Each machine whose link is down, with what is said of it, in the order of the machines.
+    /// Each permitted workspace link that is down, in the order of the machines.
     pub fn down_words(&self, cx: &App) -> Vec<(Machine, &'static str, Tone)> {
         let machines = match self.client {
             None => vec![Machine::HERE],
-            Some(_) => self.snapshot.machines().into_iter().map(|state| state.machine).collect(),
+            Some(_) => {
+                let roster = self.snapshot.roster();
+                roster.all().into_iter().filter(|machine| roster.permits_link(*machine)).collect()
+            }
         };
         let mut words: Vec<_> =
             machines.into_iter().filter_map(|machine| Some((machine, self.down_word(machine, cx)?))).collect();

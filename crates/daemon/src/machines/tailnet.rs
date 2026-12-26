@@ -149,6 +149,7 @@ impl Machines {
         name: Option<String>,
         port: u16,
         kind: Option<MachineKind>,
+        progress: Option<super::PairingProgress>,
     ) -> Result<MachinesAnswer, String> {
         let status = tailscale::status().await.map_err(|why| why.to_string())?;
         let back = lock(&self.listening)
@@ -197,20 +198,27 @@ impl Machines {
         noise::write_transport(&mut stream, &mut transport, &asked).await.map_err(super::said)?;
         let peer = Partner { key: target, naming, at: Some(address), device: found.id };
         let name = tokio::time::timeout(
-            PAIRED_WITHIN,
-            self.introduce(&mut stream, &mut transport, peer, Consent::calling(kind), false),
+            self.lifetime + PAIRED_WITHIN,
+            self.introduce(
+                &mut stream,
+                &mut transport,
+                peer,
+                Consent::Calling { kind, invitee: MachineKind::Worker, progress },
+                false,
+            ),
         )
         .await
         .map_err(|_| "Pairing interrupted.")??;
         Ok(MachinesAnswer::Paired { name, address })
     }
 
-    pub(super) async fn paired_over_tailnet(&self, stream: TcpStream) -> io::Result<()> {
-        let Some(Contact { mut stream, mut transport, mut peer }) = self.incoming(TAILNET_PAIRING, stream).await?
-        else {
-            return Ok(());
-        };
-        peer.at = match noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await?[..] {
+    pub(super) async fn accept_tailnet(&self, contact: Contact, protocol: u8) -> io::Result<()> {
+        if protocol == REVIEW {
+            return self.accept_reviewed(contact, None).await;
+        }
+        let Contact { mut stream, mut transport, mut peer } = contact;
+        let join = noise::read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME);
+        peer.at = match tokio::time::timeout(HANDSHAKE_WITHIN, join).await??[..] {
             [JOIN] => None,
             [JOIN_AT | ONLY_BACK, high, low] if u16::from_be_bytes([high, low]) != 0 => {
                 Some(SocketAddr::new(stream.peer_addr()?.ip().to_canonical(), u16::from_be_bytes([high, low])))
@@ -223,13 +231,8 @@ impl Machines {
         stream.shutdown().await
     }
 
-    pub(super) async fn reviewed_over_tailnet(&self, stream: TcpStream) -> io::Result<()> {
-        let Some(contact) = self.incoming(REVIEW, stream).await? else { return Ok(()) };
-        self.accept_reviewed(contact, None).await
-    }
-
     /// A machine refused is sent nothing.
-    async fn incoming(&self, protocol: u8, mut stream: TcpStream) -> io::Result<Option<Contact>> {
+    pub(super) async fn incoming(&self, protocol: u8, mut stream: TcpStream) -> io::Result<Option<Contact>> {
         let first = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         // The first XX message contains just the caller's ephemeral X25519 key. Wait for the
         // whole message before asking Tailscale, and for its answer before creating a local key.

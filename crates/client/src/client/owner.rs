@@ -11,6 +11,7 @@ use crate::link::{Link, Links, Outage};
 use crate::machine::{Machine, Machines, ThreadAt};
 use crate::reopen::Typed;
 use crate::response::Response;
+use crate::response::machines::MachinesResponse;
 use crate::response::thread::ThreadResponse;
 use crate::revision::Revision;
 use crate::unsent::Draft;
@@ -233,7 +234,7 @@ impl Owner {
     /// Of a command the app was given `ticket` for.
     pub(super) fn went(&mut self, ticket: Ticket, went: Went) {
         let outcome = match went {
-            // The group answers on a connection of its own, always once.
+            // The group answers on a connection of its own.
             Went::Asked(asked) if asked.link().is_none() || self.daemons.tells_more(asked) => {
                 return self.heard.entry(asked).or_default().push(ticket);
             }
@@ -297,7 +298,8 @@ impl Owner {
                 {
                     self.hold(ThreadAt::new(ticket.machine(), id));
                 }
-                let last = !self.daemons.tells_more(ticket);
+                let last = !matches!(response, Response::Machines(MachinesResponse::PairingPending { .. }))
+                    && !self.daemons.tells_more(ticket);
                 return self.answer(ticket, Outcome::Response(response), last);
             }
             daemons::Notice::Dropped { machine, disconnected, dropped } => {

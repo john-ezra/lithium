@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 
 pub(super) const CODE: u8 = 0x34;
 pub(super) const CHANGED: &str = "The machine or group changed. Review the invitation again.";
-const BUSY: &str = "A group change is already in progress.";
+pub(super) const BUSY: &str = "A group change is already in progress.";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Description {
@@ -128,10 +128,13 @@ impl Machines {
         if !shown.can_pair {
             return Ok(());
         }
-        let Some(Decision::Confirm { goal, caller, port }) = receive(&mut stream, &mut transport).await? else {
+        let confirmation = receive(&mut stream, &mut transport);
+        let Some(Decision::Confirm { goal, caller, port }) =
+            tokio::time::timeout(PAIRED_WITHIN, confirmation).await??
+        else {
             return Ok(());
         };
-        let _changing = self.lifecycle.try_lock().map_err(|_| io::Error::other(BUSY))?;
+        let _changing = code.map(|_| self.lifecycle.try_lock().map_err(|_| io::Error::other(BUSY))).transpose()?;
         if shown != self.describe(invitation).map_err(io::Error::other)? {
             return Err(io::Error::other(CHANGED));
         }
@@ -152,11 +155,16 @@ impl Machines {
         Ok(())
     }
 
-    pub(super) async fn confirm_pairing(&self, plan: &PairingPlan) -> Result<MachinesAnswer, String> {
+    pub(super) async fn confirm_pairing(
+        &self,
+        plan: &PairingPlan,
+        progress: Option<super::PairingProgress>,
+    ) -> Result<MachinesAnswer, String> {
         let _changing = self.lifecycle.try_lock().map_err(|_| BUSY)?;
-        let (answer, settings) = tokio::time::timeout(PAIRED_WITHIN, self.admit_reviewed(plan))
+        let within = if plan.code.is_none() { self.lifetime + PAIRED_WITHIN } else { PAIRED_WITHIN };
+        let (answer, settings) = tokio::time::timeout(within, self.admit_reviewed(plan, progress))
             .await
-            .map_err(|_| "Pairing did not finish within ten seconds. Check both machines.")??;
+            .map_err(|_| "Pairing timed out. Check both machines.")??;
         if let Some(settings) = settings {
             settings.apply().await.map_err(|why| {
                 format!(
@@ -167,15 +175,23 @@ impl Machines {
         Ok(answer)
     }
 
-    async fn admit_reviewed(&self, plan: &PairingPlan) -> Result<(MachinesAnswer, Option<PreparedPairing>), String> {
+    async fn admit_reviewed(
+        &self,
+        plan: &PairingPlan,
+        progress: Option<super::PairingProgress>,
+    ) -> Result<(MachinesAnswer, Option<PreparedPairing>), String> {
         let address = plan.preview.address;
         let mut contact = match &plan.code {
             Some(code) => {
                 Self::reach_code(address, &self.key()?, &pre_shared_key(code), plan.preview.name.clone(), CODE).await?
             }
-            None => self.reach_tailnet(address).await?,
+            None => tokio::time::timeout(PAIRED_WITHIN, self.reach_tailnet(address))
+                .await
+                .map_err(|_| "Pairing timed out.")??,
         };
-        let mut preview = contact.description(plan.code.is_some()).await?;
+        let mut preview = tokio::time::timeout(PAIRED_WITHIN, contact.description(plan.code.is_some()))
+            .await
+            .map_err(|_| "Pairing timed out.")??;
         let here = self.roster()?.group_preview();
         preview.local_group = here.as_ref().map(|g| g.id);
         if !preview.can_pair {
@@ -207,7 +223,7 @@ impl Machines {
             return Err("Enable listening on this network before making this machine the hub.".into());
         }
         send(&mut stream, &mut transport, &Decision::Confirm { goal: plan.goal, caller, port }).await.map_err(said)?;
-        let consent = Consent::Calling { kind: Some(plan.kind), invitee: plan.invitee };
+        let consent = Consent::Calling { kind: Some(plan.kind), invitee: plan.invitee, progress };
         let name = self.admit(&mut stream, &mut transport, peer, consent, agreement).await?;
         Ok((MachinesAnswer::Paired { name, address }, settings))
     }

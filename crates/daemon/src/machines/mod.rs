@@ -61,7 +61,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 const NOT_A_MEMBER: &str = "this machine's group has no machine by that name";
@@ -113,6 +113,14 @@ pub(crate) struct Machines {
     answered: link::Failures,
     pairing_checks: tailnet::PairingChecks,
 }
+
+enum Incoming {
+    Group(GroupConnection),
+    Tailnet(pairing::Contact, u8),
+}
+
+/// The client can withdraw the numbered request until the daemon receives a decision.
+pub(crate) type PairingProgress = oneshot::Sender<(u32, oneshot::Sender<()>)>;
 
 pub(crate) enum MachinesReply {
     Said(MachinesAnswer),
@@ -233,6 +241,7 @@ impl Machines {
     pub(crate) async fn answer(
         self: &Arc<Self>,
         request: MachinesRequest,
+        progress: Option<PairingProgress>,
         telling: impl AsyncFnOnce(&str) -> (u32, u32),
     ) -> MachinesReply {
         // Joining installs the approved role. Only a fresh service still needs its initial listener settings.
@@ -274,12 +283,12 @@ impl Machines {
             }
             MachinesRequest::Stop { offer } => self.stop(offer).await,
             MachinesRequest::Allow { name, kind } => self.allow(name, kind).await,
-            MachinesRequest::Approve { id, kind } => self.approve(id, kind),
+            MachinesRequest::Approve { id, kind } => self.approve(id, kind).await,
             MachinesRequest::Discover => self.discover().await,
             MachinesRequest::InspectPairing { name, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Inspect).await
             }
-            MachinesRequest::ConfirmPairing { plan } => self.confirm_pairing(&plan).await,
+            MachinesRequest::ConfirmPairing { plan } => self.confirm_pairing(&plan, progress).await,
             MachinesRequest::Pair { name, kind, address, alternates, code } => {
                 self.pair_code(name, address, alternates, &code, CodeUse::Pair(kind)).await
             }
@@ -302,7 +311,7 @@ impl Machines {
                 self.tailnet().await
             }
             MachinesRequest::PairTailnet { device, name, kind, port } => {
-                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), kind).await
+                self.pair_tailnet(&device, name, port.unwrap_or(SHARED_PORT), kind, progress).await
             }
             MachinesRequest::Reachability => Ok(self.reachability_answer()),
             MachinesRequest::SetReachability { by } => self.set_reachability(by).await,
@@ -471,8 +480,13 @@ impl Machines {
         let seen = lock(&self.seen);
         let roster = self.roster()?;
         let members = seen.members(&roster);
-        drop(seen);
         let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
+        let pairing_requests = match roster.hub() {
+            Some(_) if own.is_none_or(|key| !roster.full(key)) => Vec::new(),
+            Some(hub) if Some(hub) != own => seen.hub_requests(hub),
+            _ => self.requests(roster.group_id()),
+        };
+        drop(seen);
         let here = own.and_then(|own| roster.of(&own)).filter(|kept| !kept.entry.removed);
         let dialed_at = here.map_or_else(Vec::new, |kept| kept.entry.dialed_at());
         let local_name = here.map(|kept| kept.entry.name.clone()).filter(|name| !name.is_empty());
@@ -493,7 +507,7 @@ impl Machines {
             members,
             dialed_at,
             codes: self.unused(roster.group_id()),
-            pairing_requests: self.requests(roster.group_id()),
+            pairing_requests,
             preferences,
         })
     }
@@ -658,7 +672,14 @@ impl Machines {
                             drop(held);
                             let from = from.ip().to_string();
                             let failed = match heard {
-                                Ok(Ok(Some(grouped))) => return machines.serve_group(grouped).await,
+                                Ok(Ok(Some(Incoming::Group(grouped)))) => return machines.serve_group(grouped).await,
+                                Ok(Ok(Some(Incoming::Tailnet(contact, protocol)))) => {
+                                    // Authentication is over. Only the human decision may take minutes.
+                                    if let Err(error) = machines.accept_tailnet(contact, protocol).await {
+                                        machines.answered.failed(&from, format!("pairing with {from} failed: {error}"));
+                                    }
+                                    return;
+                                }
                                 Ok(Ok(None)) => return,
                                 Ok(Err(error)) => format!("a connection from {from} failed: {error}"),
                                 Err(_) => format!(
@@ -680,17 +701,18 @@ impl Machines {
         }
     }
 
-    async fn hear(self: &Arc<Self>, mut stream: TcpStream) -> io::Result<Option<GroupConnection>> {
+    async fn hear(self: &Arc<Self>, mut stream: TcpStream) -> io::Result<Option<Incoming>> {
         let first = stream.read_u8().await?;
         if self.discovery_only() && first != tailnet::REVIEW {
             return Ok(None);
         }
         match first {
             PAIRING | review::CODE => self.paired(first, stream).await?,
-            tailnet::REVIEW => self.reviewed_over_tailnet(stream).await?,
-            TAILNET_PAIRING if self.pairs_over_tailnet() => self.paired_over_tailnet(stream).await?,
+            tailnet::REVIEW | TAILNET_PAIRING if first == tailnet::REVIEW || self.pairs_over_tailnet() => {
+                return Ok(self.incoming(first, stream).await?.map(|contact| Incoming::Tailnet(contact, first)));
+            }
             LINK => self.accept_work(stream).await?,
-            GROUP => return self.grouped(stream).await,
+            GROUP => return Ok(self.grouped(stream).await?.map(Incoming::Group)),
             GROUP_BEFORE_KINDS => self.hear_outdated(stream).await?,
             _ => {}
         }
