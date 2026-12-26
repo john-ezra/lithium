@@ -100,7 +100,12 @@ impl Daemons {
             self.models.forget(machine);
         }
         let held = offered.accounts;
-        let starts = |account: &Account| Account { name: String::new(), limits: Limits::NoSource, ..account.clone() };
+        let starts = |account: &Account| Account {
+            name: String::new(),
+            limits: Limits::NoSource,
+            pooled: None,
+            ..account.clone()
+        };
         for account in accounts.iter().filter(|account| !held.iter().any(|before| starts(before) == starts(account))) {
             self.commands.stale(machine, &account.id);
         }

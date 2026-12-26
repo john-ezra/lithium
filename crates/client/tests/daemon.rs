@@ -185,7 +185,7 @@ fn refreshing_providers_replaces_the_previous_logins_models_and_limits() {
                         }
                     })
                 }),
-                asker: Some(Arc::new(move || {
+                asker: Some(Arc::new(move |_| {
                     let window = Window { minutes: limits.borrow().1.try_into().unwrap(), models: None };
                     Box::pin(async move { Some(vec![Limit::new(window, None, Some(100)).unwrap()]) })
                 })),

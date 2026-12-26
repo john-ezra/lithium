@@ -587,6 +587,7 @@ mod tests {
             name: agent.clone(),
             arguments: None,
             through: None,
+            pooled: None,
             limits: Limits::NoSource,
         };
         let projects = vec![Project { defaults, ..project(folder) }];

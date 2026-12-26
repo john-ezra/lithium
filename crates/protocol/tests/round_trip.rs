@@ -732,6 +732,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         name: text.clone(),
         arguments: Some("--add-dir \"/a b\"".to_owned()),
         through: None,
+        pooled: None,
         limits: Limits::NotYetKnown,
     };
     let other =
