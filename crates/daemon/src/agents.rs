@@ -72,6 +72,11 @@ impl RegisteredAgent {
         self.launching.as_ref().is_none_or(LaunchSetup::enabled)
     }
 
+    // The machine can require or release a proxy after this account is registered.
+    fn pooled(&self) -> bool {
+        self.launching.as_ref().is_some_and(LaunchSetup::runs_through)
+    }
+
     fn listing(&self) -> (Option<Lister>, bool, Option<LaunchSetup>) {
         (self.lister.clone(), self.live, self.launching.clone())
     }
@@ -140,9 +145,6 @@ impl Agents {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
         let ProviderParts { constructor, lister, commander, asker, sign_in, changed, live, writer } =
             (provider.agent)(launching.clone());
-        // Through a connection there is no sign-in to check, and no one account whose limits could be asked for.
-        let own = !launching.runs_through();
-        let (asker, sign_in) = (asker.filter(|_| own), sign_in.filter(|_| own));
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.first.get_or_insert_with(|| id.to_owned());
         registry.agents.insert(
@@ -152,7 +154,7 @@ impl Agents {
                 lister: Some(lister),
                 commander: Some(commander),
                 asker,
-                sign_in,
+                sign_in: sign_in.filter(|_| launching.has_login()),
                 changing: changed,
                 live,
                 launching: Some(launching),
@@ -217,6 +219,7 @@ impl Agents {
     pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
         self.read()
             .enabled()
+            .filter(|(_, entry)| !entry.pooled())
             .filter_map(|(name, entry)| entry.asker.clone().map(|asker| (name.clone(), asker)))
             .collect()
     }

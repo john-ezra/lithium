@@ -6,7 +6,8 @@ use crate::chooser::Facts;
 use crate::daemons::DaemonOffer;
 use crate::machine::Machine;
 use lithium_protocol::{
-    BranchList, DefaultModel, Defaults, NewWorktree, RememberedChoice, RuntimeMode, Selection, ThreadId,
+    BranchList, DefaultModel, Defaults, NewWorktree, ProxyConnection, RememberedChoice, RuntimeMode, Selection,
+    ThreadId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -77,10 +78,8 @@ impl NewThread {
         self.named.clone().or_else(|| Some(self.carried.as_ref()?.agent.clone()))
     }
 
-    /// The agent it would start on, with `offered` its machine's offer and `defaults` its project's. A default is one
-    /// of the machine's providers, where the agent carried is any the machine runs: the built-in test agent goes on
-    /// from its own page to the next new thread, and is never a default.
-    pub fn agent(&self, offered: Option<&DaemonOffer>, defaults: &Defaults) -> Option<String> {
+    /// The agent selection and its model come from the same account, even when the machine prefers a proxy.
+    fn source(&self, offered: Option<&DaemonOffer>, defaults: &Defaults) -> Option<String> {
         let names = offered.map_or(&[][..], |offered| &offered.agent_names[..]);
         let known = |agent: &String| names.contains(agent);
         let runs = |agent: &String| offered.is_some_and(|offered| offered.runs(agent));
@@ -93,9 +92,19 @@ impl NewThread {
             .or_else(|| names.first().cloned())
     }
 
+    /// An account chosen for this thread or project takes precedence over the machine's preference.
+    pub fn agent(&self, offered: Option<&DaemonOffer>, defaults: &Defaults) -> Option<String> {
+        let source = self.source(offered, defaults)?;
+        if self.named.is_some() || defaults.model.as_ref().is_some_and(|model| model.agent == source) {
+            return Some(source);
+        }
+        let offered = offered?;
+        Some(ProxyConnection::preferred_agent(&offered.proxies, &offered.accounts, source))
+    }
+
     /// What it would run on; `None` where its agent does not take the user's choice.
     pub fn selection(&self, offered: Option<&DaemonOffer>, defaults: &Defaults) -> Option<Selection> {
-        let agent = self.agent(offered, defaults)?;
+        let agent = self.source(offered, defaults)?;
         let carried = self.carried.as_ref().filter(|carried| carried.agent == agent);
         let carried = carried.and_then(|carried| carried.selection.as_ref());
         let starts = starts_on(offered?, &agent, defaults, carried)?;
@@ -153,4 +162,61 @@ pub(crate) fn starts_on(
     let started = own.or_else(|| carried.cloned()).or_else(remembered).unwrap_or_default();
     let plan = carried.is_some_and(|carried| carried.plan);
     Some(Selection { mode: defaults.mode.unwrap_or(offered.default_mode), plan, ..started })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lithium_protocol::{Account, Limits, OptionValue, ProxyReading, ProxyRouting};
+
+    #[test]
+    fn a_preferred_proxy_keeps_the_carried_model_and_effort_but_yields_to_an_explicit_login() {
+        let direct = Account {
+            id: "codex".into(),
+            provider: "codex".into(),
+            name: "Codex".into(),
+            enabled: true,
+            isolated: false,
+            preferences: vec![],
+            missing_programs: vec![],
+            arguments: None,
+            through: None,
+            limits: Limits::NotYetKnown,
+        };
+        let proxy = ProxyConnection {
+            id: "pool".into(),
+            name: "Pool".into(),
+            enabled: true,
+            routing: ProxyRouting::Preferred,
+            address: None,
+            reading: ProxyReading::NotYetRead,
+        };
+        let pooled = Account { id: "shared".into(), through: Some(proxy.id.clone()), ..direct.clone() };
+        let names = vec![direct.id.clone(), pooled.id.clone()];
+        let offer = DaemonOffer {
+            agent_names: names.clone(),
+            choosing: names,
+            accounts: vec![direct, pooled],
+            proxies: vec![proxy],
+            ..DaemonOffer::default()
+        };
+        let effort =
+            OptionValue { id: "high".into(), label: "High".into(), description: String::new(), default: false };
+        let selection = Selection {
+            model: Some("model".into()),
+            options: [("effort".into(), effort)].into(),
+            ..Selection::default()
+        };
+        let mut new = NewThread::carried(Some("codex".into()), Some(selection.clone()), String::new());
+        let mut defaults = Defaults::default();
+        assert_eq!(new.agent(Some(&offer), &defaults).as_deref(), Some("shared"));
+        assert_eq!(new.selection(Some(&offer), &defaults), Some(selection));
+
+        new.named = Some("codex".into());
+        assert_eq!(new.agent(Some(&offer), &defaults).as_deref(), Some("codex"));
+        new.named = None;
+        defaults.model =
+            Some(DefaultModel { agent: "codex".into(), model: "project".into(), options: Default::default() });
+        assert_eq!(new.agent(Some(&offer), &defaults).as_deref(), Some("codex"));
+    }
 }

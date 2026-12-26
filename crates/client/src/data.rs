@@ -41,6 +41,7 @@ pub use lithium_protocol::{Foreground, ProgramKind, ProgramReport, ProgramState,
 pub use lithium_protocol::{LoginScreen, LoginStatus, SignIn};
 pub use lithium_protocol::{
     PooledAccount, PooledFailure, PooledName, ProxyAddress, ProxyChange, ProxyConnection, ProxyFailure, ProxyReading,
+    ProxyRouting,
 };
 pub use lithium_protocol::{PrivatePrompt, PrivateRequest, SecretValue};
 

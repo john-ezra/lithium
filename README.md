@@ -35,12 +35,13 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 ## On one machine or several
 
 - **Provider accounts.** Add separate Claude and Codex logins and reconnect them on any linked machine from [Settings > Accounts](docs/TECHNICAL.md#choosing-providers).
+- **Proxy routing.** [Connect a proxy](docs/TECHNICAL.md#choosing-providers) on each machine. Choose it per thread, prefer it for new threads or require it for all Claude and Codex model requests.
 - **Skills & Instructions.** Share one [agent library](docs/TECHNICAL.md#agent-configuration) across machines and link it into each enabled provider's native paths.
 - **Work in parallel.** Give each conversation its own Git worktree with an optional setup command.
 - **Follow running work.** Track commands an agent is waiting on and background processes across connected machines.
 - **Watch pull requests.** Have an agent watch for failed checks and new reviews while you work on something else.
 
-Agents and terminals keep running when you close Lithium. Machines connect peer to peer without a relay, a Lithium account, or analytics. Your agents use their existing logins and talk straight to their providers.
+Agents and terminals keep running when you close Lithium. Machines connect peer to peer without a relay, a Lithium account, or analytics. Your agents talk directly to their providers unless you route them through a proxy.
 
 ## Installing
 

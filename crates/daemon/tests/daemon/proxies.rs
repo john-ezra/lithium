@@ -1,11 +1,11 @@
 //! A stand-in for CLIProxyAPI's management API answers for made-up accounts, as version 8.1.37 of the proxy and the two
 //! providers behind it were seen to answer, so that no test reaches a proxy or a provider.
 
-use crate::client::{Client, SocketPath, conversation, temp_folder};
+use crate::client::{Client, Run, SocketPath, conversation, temp_folder};
 use lithium_protocol::{
     Account, AccountChange, CommandList, ItemKind, Limit, Limits, ModelList, Models, PooledAccount, PooledFailure,
-    ProxyChange, ProxyConnection, ProxyFailure, ProxyReading, RequestId, SecretValue, Streamed, UsedPercent, Window,
-    WorkspaceUpdate, request,
+    ProxyChange, ProxyConnection, ProxyFailure, ProxyReading, ProxyRouting, RequestId, SecretValue, Streamed,
+    UsedPercent, Window, WorkspaceUpdate, request,
 };
 use lithiumd::{Agents, Codex, Commander, Lister, Provider, ProviderParts, TestAgent};
 use serde_json::{Value, json};
@@ -274,6 +274,10 @@ impl Watching {
 
     async fn start_with(path: &SocketPath, agents: Agents, on: &[&str]) -> Self {
         crate::client::start_daemon(path, agents);
+        Self::join(path, on).await
+    }
+
+    async fn join(path: &SocketPath, on: &[&str]) -> Self {
         let mut client = Client::join(&path.0).await;
         for provider in on {
             let change = AccountChange::SetProviderEnabled { provider: (*provider).to_owned(), enabled: true };
@@ -477,7 +481,12 @@ async fn standing_in(path: &SocketPath, launches: &Path) -> Watching {
         &launches.join("claude"),
         "lasts",
         CLAUDE_STARTED_WITH,
-        &[("CLAUDE_CODE_OAUTH_TOKEN", "inherited-token"), ("ANTHROPIC_API_KEY", "inherited-key")],
+        &[
+            ("CLAUDE_CODE_OAUTH_TOKEN", "inherited-token"),
+            ("ANTHROPIC_API_KEY", "inherited-key"),
+            ("ANTHROPIC_AUTH_TOKEN", "direct-token"),
+            ("ANTHROPIC_BASE_URL", "https://direct.example"),
+        ],
     );
     let codex = crate::codex::stand_in_inheriting(
         &launches.join("codex"),
@@ -516,6 +525,70 @@ async fn entry(path: &SocketPath, connection: &ProxyConnection, provider: &str) 
 fn started(launches: &Path, program: &str) -> Vec<String> {
     let written = std::fs::read_to_string(launches.join(program).with_extension("variables")).unwrap_or_default();
     written.lines().map(str::to_owned).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_direct_threads_use_a_required_proxy_and_return_to_their_logins_when_it_is_only_preferred() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    std::fs::create_dir(&launches).unwrap();
+    let proxy = StandIn::start("the-key").await;
+    proxy.take_from_clients(&["pooled"]);
+    let mut watching = standing_in(&path, &launches).await;
+    watching.connect(&proxy, "the-key").await;
+    let (connection, _) = watching.read().await;
+    let (mut first, mut second) = (Client::join(&path.0).await, Client::join(&path.0).await);
+    let mut claude = first.start("claude", &temp_folder()).await;
+    let mut codex = second.start("codex", &temp_folder()).await;
+    for routing in [ProxyRouting::Optional, ProxyRouting::Required, ProxyRouting::Preferred] {
+        if routing != ProxyRouting::Optional {
+            watching.change(ProxyChange::SetRouting { connection: connection.id.clone(), routing }).await;
+        }
+        first.exchange(&mut claude, "Hello").await;
+        second.exchange(&mut codex, "Hello").await;
+        for thread in [&claude, &codex] {
+            assert_eq!(conversation(thread).last(), Some(&(ItemKind::AssistantText, "Partial reply", false)));
+        }
+        let saved = std::fs::read_to_string(launches.join("codex.provider")).unwrap();
+        assert_eq!(saved.trim(), if routing == ProxyRouting::Required { "cliproxyapi" } else { "openai" });
+
+        let claude_run = started(&launches, "claude").pop().unwrap();
+        let codex_run = started(&launches, "codex").pop().unwrap();
+        if routing == ProxyRouting::Required {
+            assert!(claude_run.starts_with(&format!("{}|pooled||unset|", proxy.address)));
+            assert!(codex_run.starts_with("pooled|unset|"));
+            assert!(codex_run.contains("model_provider=cliproxyapi"));
+            assert!(codex_run.contains(&format!("model_providers.cliproxyapi.base_url={}/v1", proxy.address)));
+        } else {
+            assert!(claude_run.starts_with("https://direct.example|direct-token|inherited-key|inherited-token|"));
+            assert!(codex_run.starts_with("unset|inherited-key|"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_required_proxy_that_refuses_the_key_after_restart_never_starts_a_direct_program() {
+    let path = SocketPath::new();
+    let launches = path.folder().join("launches");
+    std::fs::create_dir(&launches).unwrap();
+    let proxy = StandIn::start("the-key").await;
+    proxy.take_from_clients(&["pooled"]);
+    let first = Run::start(&path, Agents::new().provide("codex", provider("Codex")));
+    let mut watching = Watching::join(&path, &["codex"]).await;
+    watching.connect(&proxy, "the-key").await;
+    let (connection, _) = watching.read().await;
+    watching.change(ProxyChange::SetRouting { connection: connection.id, routing: ProxyRouting::Required }).await;
+    drop(watching);
+    assert!(tokio::task::spawn_blocking(move || first.stop()).await.unwrap());
+
+    proxy.answer(Answers::RefusesKey);
+    let _watching = standing_in(&path, &launches).await;
+    let mut client = Client::join(&path.0).await;
+    let mut thread = client.start("codex", &temp_folder()).await;
+    client.exchange(&mut thread, "Hello").await;
+
+    assert!(started(&launches, "codex").is_empty());
+    assert_eq!(conversation(&thread).last().unwrap().0, ItemKind::Failure);
 }
 
 #[tokio::test(flavor = "multi_thread")]

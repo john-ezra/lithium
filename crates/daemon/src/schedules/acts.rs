@@ -139,6 +139,7 @@ fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<ScheduleRequest, Strin
     let agents = daemon.agents().offered();
     let project = daemon.project(new.project).ok_or_else(|| no_such_project(new.project))?;
     let own = project.defaults.model.filter(|own| agents.contains(&own.agent));
+    let implicit = new.agent.is_none() && own.is_none();
     let agent = match new.agent {
         Some(agent) if !agents.contains(&agent) => return Err(daemon.agents().none_named(&agent)),
         Some(agent) => agent,
@@ -151,6 +152,7 @@ fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<ScheduleRequest, Strin
         Some(DefaultModel { model, options, .. }) => Selection { model: Some(model), options, ..Selection::default() },
         None => daemon.remembered().choices().get(&agent).map(RememberedChoice::selection).unwrap_or_default(),
     };
+    let agent = if implicit { daemon.preferred_agent(agent) } else { agent };
     let selection = daemon.agents().chooses(&agent).then_some(Selection { mode: RuntimeMode::FullAccess, ..started });
     Ok(ScheduleRequest {
         title: new.title,
