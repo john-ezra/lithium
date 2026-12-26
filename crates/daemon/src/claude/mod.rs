@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use translate::{BetweenTurns, CallAnswer, GoalSaid, NamelessFailure, Step, Taking, Todos, Translator};
 
 const DENIED: &str = "The user denied permission to use this tool.";
@@ -89,6 +89,10 @@ const BACKGROUND_BLOCKS: &str = "Claude is still running background agents or co
 /// Startup hooks and prompts on the machine running Claude Code can block initialization indefinitely.
 const STARTS_WITHIN: Duration = Duration::from_secs(5 * 60);
 const REGISTERS_WITHIN: Duration = Duration::from_secs(90);
+
+/// Claude Code moves no command that has run for less than three seconds, and takes up to one more to end the call of
+/// one it moves.
+const MOVES_WITHIN: Duration = Duration::from_secs(5);
 
 const LAUNCHING: &str = "Starting Claude";
 const CONNECTING: &str = "Connecting to Claude";
@@ -165,6 +169,8 @@ struct OpenRequest {
     for_session: Option<Value>,
     /// Asked with Claude's question tool, rather than a request for permission.
     questions: bool,
+    /// Asked by Claude itself, whose turn waits on the answer, rather than by a subagent.
+    own: bool,
 }
 
 impl OpenRequest {
@@ -539,9 +545,14 @@ impl Session {
     /// waits on the answers, since Claude Code reads its input in order.
     fn stop_awaiting(&mut self) {
         for call in self.natives.awaited() {
-            self.calls += 1;
-            self.adapter.send(&control(self.calls, json!({"subtype": "background_tasks", "tool_use_id": call})));
+            self.move_to_background(&call);
         }
+    }
+
+    /// Names the call, as Claude Code would otherwise also move what its subagents run and wait on.
+    fn move_to_background(&mut self, call: &str) {
+        self.calls += 1;
+        self.adapter.send(&control(self.calls, json!({"subtype": "background_tasks", "tool_use_id": call})));
     }
 
     /// Claude Code keeps its queue through an interrupt and goes on to it at once, so what Claude has yet to read is
@@ -556,10 +567,23 @@ impl Session {
         self.adapter.send(&control(self.calls, json!({"subtype": "interrupt"})));
     }
 
+    /// Claude Code reads `message`, which it holds unread, once nothing the turn runs is in its way. Breaking off would
+    /// end a command and lose its work, so one is moved to the background instead, then or once it can be.
+    fn read_now(&mut self, reading: &mut TurnReader, message: String) {
+        let commands = reading.commands();
+        if commands.is_empty() {
+            return self.break_off(&message);
+        }
+        for call in &commands {
+            self.move_to_background(call);
+        }
+        reading.now = Some(ReadingNow { message, until: Instant::now() + MOVES_WITHIN });
+    }
+
     /// Claude Code breaks off what the turn runs and goes on to `message`, which it holds unread: the result that
     /// says so ends no turn, and the lines that follow answer the message in this one. It keeps the rest of its queue,
     /// as this is no stop. One too old to know the request takes it for an interrupt, and goes on to its queue the same.
-    fn read_now(&mut self, message: &str) {
+    fn break_off(&mut self, message: &str) {
         self.calls += 1;
         let asked = json!({"subtype": "interrupt", "send_now": true, "message_uuid": message});
         self.adapter.send(&control(self.calls, asked));
@@ -747,12 +771,17 @@ impl Session {
                     self.stop_task(task);
                     continue;
                 }
+                message = reading.overdue() => {
+                    self.break_off(&message);
+                    continue;
+                }
                 action = turn.from_user() => {
                     // The thread hands on an answer only for a request, and replies only for questions.
                     let line = match action {
                         // Claude is in no turn to stop, and the turn's end denies what it still asks.
                         FromUser::Interrupt if reading.over => return Next::Interrupted,
                         FromUser::Interrupt => {
+                            reading.now = None;
                             self.interrupt(reading.translator.unread());
                             if reading.translator.interrupt() {
                                 return Next::Interrupted;
@@ -766,7 +795,7 @@ impl Session {
                         FromUser::ReadNow(message) => {
                             let sent = message_uuid(turn.thread(), turn.opening(), message);
                             if reading.translator.unread().contains(&sent) {
-                                self.read_now(&sent);
+                                self.read_now(reading, sent);
                             }
                             continue;
                         }
@@ -829,6 +858,7 @@ struct TurnReader {
     asked: HashMap<ItemId, OpenRequest>,
     /// By the identifier it was sent with.
     steers: HashMap<String, ItemId>,
+    now: Option<ReadingNow>,
     /// Claude is in no turn of its own, and the turn goes on only for what it still asks the user: one a request
     /// opened, or one Claude has ended well with a request of its background work unanswered.
     over: bool,
@@ -839,6 +869,38 @@ struct TurnReader {
 impl TurnReader {
     fn settled(&self) -> bool {
         self.over && self.asked.is_empty()
+    }
+
+    /// The calls whose commands the turn waits on. It waits on the user instead while a call of Claude's own asks.
+    fn commands(&self) -> Vec<String> {
+        if self.asked.values().any(|request| request.own) {
+            return Vec::new();
+        }
+        self.translator.commands().map(str::to_owned).collect()
+    }
+
+    /// The message to be read now, once it has waited too long on what the turn runs.
+    async fn overdue(&mut self) -> String {
+        if let Some(now) = &self.now {
+            tokio::time::sleep_until(now.until).await;
+        }
+        match self.now.take() {
+            Some(now) => now.message,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// A message the user wants read now, unread while what the turn runs is moved out of its way.
+struct ReadingNow {
+    message: String,
+    /// Put off as each thing the turn runs ends or can be moved, since the next starts only then.
+    until: Instant,
+}
+
+impl ReadingNow {
+    fn put_off(&mut self) {
+        self.until = Instant::now() + MOVES_WITHIN;
     }
 }
 
@@ -1057,6 +1119,7 @@ impl ClaudeAgent {
             items: item::Open::default(),
             asked: HashMap::new(),
             steers: HashMap::new(),
+            now: None,
             // A turn Claude began by itself says so in its first line.
             over: answering.is_none(),
             then: self.goal_command.clone().flatten(),
@@ -1204,7 +1267,7 @@ impl ClaudeAgent {
             eprintln!("lithiumd: skipped a line from Claude Code, which is {error}");
             Vec::new()
         });
-        let TurnReader { translator, items, asked, steers, then, .. } = reading;
+        let TurnReader { translator, items, asked, steers, now, then, .. } = reading;
         for step in steps {
             if let Some(answer) = kept.answers(&step) {
                 kept.adapter.send(&answer);
@@ -1218,19 +1281,26 @@ impl ClaudeAgent {
                     {
                         asked.remove(&item.id());
                     }
+                    if let (item::Step::Complete { .. } | item::Step::Fail { .. }, Some(now)) = (&step, &mut *now) {
+                        now.put_off();
+                    }
                     items.apply(turn, step).await;
                 }
                 Step::Ask { key, request, text, detail, input, call, for_session, .. } => {
+                    let own = call.is_some();
                     let call = call.and_then(|call| items.get(&call));
                     let takes = AcceptedAnswers { session: for_session.is_some(), words: true };
                     let item = turn.ask(&text, call, detail.as_deref(), takes).await;
-                    asked.insert(item.id(), OpenRequest { request, input, for_session, questions: false });
+                    asked.insert(item.id(), OpenRequest { request, input, for_session, questions: false, own });
                     // Failed if Claude withdraws it, which changes nothing once it is answered.
                     items.insert(key, item);
                 }
                 Step::Questions { key, request, questions, input } => {
                     let item = turn.ask_questions(questions);
-                    asked.insert(item.id(), OpenRequest { request, input, for_session: None, questions: true });
+                    asked.insert(
+                        item.id(),
+                        OpenRequest { request, input, for_session: None, questions: true, own: true },
+                    );
                     items.insert(key, item);
                 }
                 Step::Proposed { request, plan } => {
@@ -1285,7 +1355,14 @@ impl ClaudeAgent {
                         turn.context(ContextUsage { used: *used, size: self.windows.get(model).copied() });
                     }
                 }
+                Step::Movable(call) => {
+                    if let Some(now) = &mut *now {
+                        kept.move_to_background(&call);
+                        now.put_off();
+                    }
+                }
                 Step::Steered(message) => {
+                    now.take_if(|now| now.message == message);
                     if let Some(message) = steers.remove(&message) {
                         turn.steered(message);
                     }

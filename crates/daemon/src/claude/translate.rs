@@ -19,6 +19,8 @@ pub enum Step {
     Item(item::Step<Key>),
     /// Claude took up the message sent into the turn under this identifier.
     Steered(String),
+    /// Claude Code can from now on move the command this call of Claude's own runs into the background.
+    Movable(String),
     /// Claude's last request, on `model`, filled `used` tokens of its context window.
     Used {
         model: String,
@@ -589,6 +591,8 @@ const PLAN_EXIT_TOOL: &str = "ExitPlanMode";
 
 pub const SUBAGENT_TOOL: &str = "Agent";
 
+const COMMAND_TOOL: &str = "Bash";
+
 /// Claude Code's model on a message it wrote itself, as the output of a command it runs without Claude, which names no
 /// model Claude runs on.
 pub const SYNTHETIC: &str = "<synthetic>";
@@ -624,7 +628,7 @@ pub struct Translator {
     refused: Option<String>,
     streaming: Option<StreamedMessage>,
     /// By the id their results name.
-    tools: HashMap<String, Key>,
+    tools: HashMap<String, OpenCall>,
     /// Calls of the question tool and the Agent tool, which show as their questions and subagents, by the id their
     /// results name, with what each would show as a call. A failed one shows as a call, since then nothing else shows
     /// what came of it, unless a subagent started.
@@ -639,6 +643,11 @@ pub struct Translator {
     /// Whether the turn answers `/goal`, whose output is never a reply.
     goal_command: bool,
     stop: Option<Stop>,
+}
+
+struct OpenCall {
+    key: Key,
+    command: bool,
 }
 
 /// Its whole copy is the message itself, and shows only what the stream did not.
@@ -758,6 +767,11 @@ impl Translator {
 
     pub fn unread(&self) -> &[String] {
         &self.unread
+    }
+
+    /// The calls with which Claude itself runs a shell command and waits for it, or for one ahead of it, to end.
+    pub fn commands(&self) -> impl Iterator<Item = &str> {
+        self.tools.iter().filter(|(_, call)| call.command).map(|(id, _)| id.as_str())
     }
 
     /// The turn answers `/goal`, so what Claude Code makes of it is what it says of the goal.
@@ -896,6 +910,9 @@ impl Translator {
             }
             Message::System { subtype, tool_use_id: Some(call), .. } if subtype == "task_started" => {
                 self.subagent_started(&call);
+                if self.commands().any(|command| command == call) {
+                    steps.push(Step::Movable(call));
+                }
             }
             Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
                 steps.push(Step::Background(Background::of(tasks)));
@@ -997,7 +1014,7 @@ impl Translator {
                 let (scope, for_session) = options.session_changes().unzip();
                 let detail = input.detail(scope);
                 let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
-                let call = call_id.as_ref().map(|call| self.tools[call]);
+                let call = call_id.as_ref().map(|call| self.tools[call].key);
                 self.requests.insert(id.clone(), (key, call_id));
                 let title = options.title.filter(|title| !title.trim().is_empty());
                 let text = title.unwrap_or_else(|| input.summary(tool_name));
@@ -1009,7 +1026,7 @@ impl Translator {
                     steps.push(Step::Item(item::Step::Fail { key }));
                     // Claude withdraws a request when the tool is not to run after all.
                     if let Some(call) = call.and_then(|call| self.tools.remove(&call)) {
-                        steps.push(Step::Item(item::Step::Fail { key: call }));
+                        steps.push(Step::Item(item::Step::Fail { key: call.key }));
                     }
                 }
             }
@@ -1184,12 +1201,12 @@ impl Translator {
                     continue;
                 }
                 ContentBlock::ToolUse { id, name, input } => {
-                    let key = self.keys.next();
+                    let (key, command) = (self.keys.next(), name == COMMAND_TOOL);
                     let (given, text) = (input.given(&name), input.summary(name.clone()));
                     if TODO_TOOLS.contains(&name.as_str()) {
                         self.listing.insert(id.clone(), (name, input.into_value()));
                     }
-                    self.tools.insert(id, key);
+                    self.tools.insert(id, OpenCall { key, command });
                     steps.push(Step::Item(item::Step::Start { key, kind: ItemKind::ToolCall, text }));
                     steps.push(Step::Item(item::Step::Input { key, given }));
                     continue;
@@ -1211,7 +1228,7 @@ impl Translator {
     /// Code's word to Claude about the user stopping it, and nothing of it is attached.
     fn tool_result(&mut self, id: &str, ended: Ended, content: ToolResultContent, steps: &mut Vec<Step>) {
         let key = match (self.tools.remove(id), self.unshown.remove(id)) {
-            (Some(key), _) => key,
+            (Some(call), _) => call.key,
             (None, Some(summary)) if ended == Ended::Failed => {
                 let key = self.keys.next();
                 steps.push(Step::Item(item::Step::Start { key, kind: ItemKind::ToolCall, text: summary }));
@@ -1538,7 +1555,7 @@ impl RequestOptions {
             || removal
             || reason == "This shell -c script runs rm and could not be checked"
             || reason == "A permission rule denies a command in this shell -c script";
-        (tool == "Bash" && self.matched_ask_rule.is_none() && flagged).then(|| reason.to_owned())
+        (tool == COMMAND_TOOL && self.matched_ask_rule.is_none() && flagged).then(|| reason.to_owned())
     }
 }
 
