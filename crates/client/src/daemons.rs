@@ -483,7 +483,7 @@ pub struct DaemonOffer {
     /// As [`Workspace::agents_start_fast`](lithium_protocol::Workspace::agents_start_fast).
     pub agents_start_fast: bool,
     pub accounts: Vec<Account>,
-    /// The CLIProxyAPI connections the machine keeps, each with what it last read of the accounts its proxy pools.
+    /// The proxy connections the machine keeps, each with what it last read of the accounts its proxy pools.
     pub proxies: Vec<ProxyConnection>,
     pub writer: Option<WriterOffer>,
     /// Threads without a project are known by starting in it.
@@ -575,7 +575,7 @@ impl Offers {
         self.0.borrow().of.get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
     }
 
-    /// The CLIProxyAPI connections the machine's daemon keeps, as it last listed them.
+    /// The proxy connections the machine's daemon keeps, as it last listed them.
     pub fn proxies(&self, machine: Machine) -> Vec<ProxyConnection> {
         self.0.borrow().of.get(&machine).map(|offer| offer.proxies.clone()).unwrap_or_default()
     }

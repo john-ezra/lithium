@@ -1,4 +1,4 @@
-//! A machine's CLIProxyAPI connections, as its interface manages them. A proxy is entered once, as a connection with a
+//! A machine's proxy connections, as its interface manages them. A proxy is entered once, as a connection with a
 //! name, an address and a management key, and its row says what the machine found there as soon as it has asked.
 //!
 //! The management key is typed in a [`crate::review::secret::SecretInput`], which [`ProxyAsk::masked`] asks for, and is
@@ -106,16 +106,14 @@ impl ProxyAsk {
     /// What is asked for, in a sentence to show with the question.
     pub fn about(&self) -> &'static str {
         match self {
-            Self::NewAddress { .. } | Self::Address { .. } => {
-                "Where CLIProxyAPI answers, such as http://127.0.0.1:8317."
-            }
+            Self::NewAddress { .. } | Self::Address { .. } => "Where the proxy answers, such as http://127.0.0.1:8317.",
             Self::NewKey { .. } | Self::AddressKey { .. } | Self::Key => KEY_IS_FOR,
             Self::Name => "What the connection and its accounts show by.",
         }
     }
 }
 
-const KEY_IS_FOR: &str = "The management key from CLIProxyAPI's configuration. With it Lithium lists the accounts the \
+const KEY_IS_FOR: &str = "The management key from the proxy's configuration. With it Lithium lists the accounts the \
                           proxy pools, reads their limits, and reads the API key that threads run through the proxy \
                           on. It is sent only to that address.";
 
@@ -212,9 +210,9 @@ pub enum Action {
 }
 
 /// What the page says under its first row while the machine has no connection.
-pub const NONE_YET: &str = "CLIProxyAPI pools several of your subscriptions behind one address. Connect it here to \
-                            start Claude and Codex threads through it, and to see each pooled account's limits in \
-                            /usage.";
+pub const NONE_YET: &str = "A proxy pools several of your subscriptions behind one address. Lithium connects to \
+                            CLIProxyAPI and to proxies built on it. Connect one here to start Claude and Codex \
+                            threads through it, and to see each pooled account's limits in /usage.";
 
 /// The row that connects another proxy, which is the page's first.
 pub fn connect<I>() -> Line<I> {

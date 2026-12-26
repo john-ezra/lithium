@@ -68,7 +68,7 @@ pub(super) fn limits(answer: Value) -> Vec<Limit> {
     windows(limits.five_hour, limits.seven_day, scoped.map(|scoped| (scoped.display_name, scoped.said)))
 }
 
-/// What Anthropic's usage endpoint answers for an account signed in to a plan, as a CLIProxyAPI proxy relays it: the two
+/// What Anthropic's usage endpoint answers for an account signed in to a plan, as a proxy relays it: the two
 /// windows `get_usage` gives, and each family's weekly window among its `limits`. `None` where the answer is not of
 /// that shape, as an error's is not.
 pub(crate) fn relayed(body: &str) -> Option<Vec<Limit>> {

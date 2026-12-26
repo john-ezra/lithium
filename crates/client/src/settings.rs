@@ -111,7 +111,7 @@ impl Section {
             Section::Updates => "Lithium versions and release channels across your machines",
             Section::Keybindings => "Search commands and their shortcuts",
             Section::Configuration => "Library, distribution and status across machines",
-            Section::Providers => "Providers by machine, launch options, CLIProxyAPI and text generation",
+            Section::Providers => "Providers by machine, launch options, proxies and text generation",
             Section::Accounts => "Sign in to Claude and Codex on your machines",
             Section::Threads => "Permissions and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
@@ -345,7 +345,7 @@ pub enum Choice {
     RefreshProviders(Machine),
     /// The launch options on this machine.
     Accounts(Machine),
-    /// The machine's CLIProxyAPI connections.
+    /// The machine's proxy connections.
     Proxies(Machine),
     Login(logins::Action),
     /// The model that writes titles and commit messages.

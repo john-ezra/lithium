@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 const EVERY: Duration = Duration::from_secs(5 * 60);
 
-/// When each of what is asked for its limits, an account or a CLIProxyAPI connection, was last asked.
+/// When each of what is asked for its limits, an account or a proxy connection, was last asked.
 #[derive(Default)]
 pub(crate) struct LimitsPoller {
     /// By the id of the account or the connection.
