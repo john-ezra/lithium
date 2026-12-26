@@ -2,6 +2,8 @@
 
 `api.rs` beside this file, and the readers it calls, `relayed` in `../claude/usage.rs` and in `../codex/usage.rs`, speak three protocols. What they know of each was learned from the two sources below. No code is copied from either: the requests and the reading of the answers are written for Lithium.
 
+`../proxies.rs` also knows what each provider's program must be started with to run through the proxy, which was observed from the programs themselves, as the last section says.
+
 ## T3 Code
 
 `github.com/pingdotgg/t3code` at commit `cfb8b77f1fdb48f6babaded43c1e034411747373`, under the MIT notice in `LICENSE` beside this file. T3 Code reads a CLIProxyAPI proxy's pooled limits as one of its usage sources, and these follow how it does so.
@@ -18,7 +20,9 @@
 
 ## CLIProxyAPI
 
-The shapes of the answers to `GET /v0/management/auth-files` and `POST /v0/management/api-call`, and that a wrong management key is answered 401, were observed from CLIProxyAPI 8.1.37. Nothing is taken from its source.
+The shapes of the answers to `GET /v0/management/auth-files`, `POST /v0/management/api-call` and `GET /v0/management/api-keys`, and that a wrong management key is answered 401, were observed from CLIProxyAPI 8.1.37. Nothing is taken from its source.
+
+`api-keys` answers `{"api-keys": [...]}`: the keys the proxy takes from its clients, as its configuration lists them.
 
 ## What differs from T3 Code
 
@@ -30,3 +34,11 @@ The shapes of the answers to `GET /v0/management/auth-files` and `POST /v0/manag
 - An account that is both pooled and signed in directly on the machine shows twice. T3 Code shows it once.
 - The models each account serves, `auth-files/models`, are not asked for.
 - The daemon's own HTTP proxy settings are not used to reach the proxy, so that the management key goes to the address it was typed for and nowhere else.
+- A connection is also what a thread is started on, as the next section says. Nothing of that is taken from T3 Code.
+
+## Running a provider's program through the proxy
+
+Observed on 2026-12-25 against CLIProxyAPI 8.1.37, with Claude Code 2.1.358 and Codex 0.180.0. Nothing is taken from either program's source.
+
+- Claude Code runs through the proxy with `ANTHROPIC_BASE_URL` set to the proxy's address, `ANTHROPIC_AUTH_TOKEN` set to one of the proxy's API keys, and `ANTHROPIC_API_KEY` set and empty, in a folder that has never signed in. `claude auth status` then reports a sign-in by token. With `ENABLE_PROMPT_CACHING_1H=1` its cache writes last an hour, and without it five minutes.
+- Codex runs through it with `-c model_provider=<id>`, `-c model_providers.<id>.name=<name>`, `-c model_providers.<id>.base_url=<address>/v1`, `-c model_providers.<id>.wire_api=responses` and `-c model_providers.<id>.env_key=<VARIABLE>`, and one of the proxy's API keys in that variable. `account/read` then answers `account: null, requiresOpenaiAuth: false`, and `account/rateLimits/read` answers an error.

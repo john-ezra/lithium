@@ -230,7 +230,7 @@ impl Codex {
     /// Its session begun, so the next request it is sent is numbered 1.
     async fn asking(&self) -> Result<Adapter, StartFailure> {
         let here = std::env::current_dir().map_err(|_| StartFailure::Unstarted)?;
-        let setup = self.launching.now().map_err(|_| StartFailure::Unstarted)?;
+        let setup = self.launching.now().await.map_err(|_| StartFailure::Unstarted)?;
         let mut adapter = (self.launch)(None, here, None, setup).await.map_err(|_| StartFailure::Unstarted)?;
         if call::<InitializeResponse>(&mut adapter, 0, initialize(), STARTING).await.is_err() {
             return Err(StartFailure::Refused);
@@ -681,7 +681,7 @@ impl Codex {
         let config = config(bridged.as_ref());
         let provider = self.launching.generation();
         let login = self.launching.login_generation();
-        let setup = self.launching.now()?;
+        let setup = self.launching.now().await?;
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
                 // Starting in a folder that is not there fails as a program that is not there does, or on Windows as a

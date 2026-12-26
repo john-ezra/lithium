@@ -735,11 +735,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             lithium_protocol::AccountVariable { name: "PLAIN".to_owned(), sensitive: false, value: Some(text.clone()) },
             lithium_protocol::AccountVariable { name: "SENSITIVE".to_owned(), sensitive: true, value: None },
         ],
+        through: None,
         limits: Limits::NotYetKnown,
     };
     let other =
         Account { enabled: false, missing_programs: vec!["claude".to_owned()], arguments: None, ..account.clone() };
-    let accounts = vec![account, other];
+    let through = Account { arguments: None, variables: Vec::new(), through: Some(text.clone()), ..account.clone() };
+    let accounts = vec![account, other, through];
     let id = SendId::new().unwrap();
     let pooled = |limits, failed| lithium_protocol::PooledAccount {
         id,

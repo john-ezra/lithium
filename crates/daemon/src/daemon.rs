@@ -57,7 +57,7 @@ pub(crate) struct Daemon {
     projects: Arc<Projects>,
     pub(crate) adding: Adding,
     accounts: Arc<Accounts>,
-    proxies: Proxies,
+    proxies: Arc<Proxies>,
     remembered: Arc<Remembered>,
     schedules: Schedules,
     /// Where the threads without a project are kept, and whether this daemon offers them.
@@ -278,10 +278,11 @@ impl Daemon {
             history.push(loaded);
         })?;
         let secrets = crate::secrets::Secrets::open(store.secrets())?;
-        let proxies = Proxies::open(store.proxies().to_owned(), secrets.clone(), list.clone())?;
+        let proxies = Proxies::open(store.proxies().to_owned(), secrets.clone(), list.clone(), &agents)?;
         let accounts = Accounts::open(
             store.accounts().to_owned(),
             secrets,
+            proxies.clone(),
             &agents,
             list.clone(),
             machines.standing().takes_work(),
@@ -1188,7 +1189,7 @@ impl Daemon {
         &self.accounts
     }
 
-    pub(crate) fn proxies(&self) -> &Proxies {
+    pub(crate) fn proxies(&self) -> &Arc<Proxies> {
         &self.proxies
     }
 
@@ -1598,7 +1599,7 @@ mod tests {
         with_providers(&directory, |_, daemon| {
             let agents = daemon.agents();
             assert_eq!(agents.offered(), ["claude", "claude_work"]);
-            assert_eq!(agents.launching("claude_work").now().unwrap().arguments, ["--verbose"]);
+            assert_eq!(agents.launching("claude_work").kept().unwrap().arguments, ["--verbose"]);
             let settings = std::fs::read_to_string(&path).unwrap();
             assert!(!settings.contains("old-variable") && !settings.contains("old-key"));
             #[cfg(unix)]

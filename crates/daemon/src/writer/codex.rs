@@ -20,9 +20,8 @@ const NO_REACH: [&str; 4] = ["--config", "features.shell_tool=false", "--config"
 pub fn codex(git: &Git, launching: LaunchSetup) -> WriteFn {
     let git = git.clone();
     Arc::new(move |writing| {
-        let setup = launching.now();
-        let git = git.clone();
-        Box::pin(async move { write(&git, &setup?, writing).await })
+        let (git, launching) = (git.clone(), launching.clone());
+        Box::pin(async move { write(&git, &launching.now().await?, writing).await })
     })
 }
 

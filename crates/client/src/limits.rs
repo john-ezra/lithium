@@ -212,7 +212,7 @@ fn pooled(connection: &ProxyConnection, now: u64) -> Vec<AccountLimits> {
     };
     let accounts = match &connection.reading {
         ProxyReading::NotYetRead => return alone(PROXY_NOT_YET_READ.into()),
-        ProxyReading::Failed { why } => return alone(proxy::proxy_failure(*why)),
+        ProxyReading::Failed { why } => return alone(why.said()),
         ProxyReading::Read { accounts } if accounts.is_empty() => return alone(format!("{}.", proxy::NONE_POOLED)),
         ProxyReading::Read { accounts } => accounts,
     };

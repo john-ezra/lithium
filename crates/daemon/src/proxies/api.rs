@@ -1,7 +1,7 @@
-//! CLIProxyAPI's management API, as far as reading its pooled accounts' limits takes: the list of the accounts it
-//! holds, and its relay, which sends a request to a provider with one account's token put in. So Lithium asks each
-//! provider for an account's usage without ever holding a provider's credential. `SOURCES.md` beside this file says
-//! where each shape is known from.
+//! CLIProxyAPI's management API, as far as Lithium uses it: the list of the accounts it holds, its relay, which sends
+//! a request to a provider with one account's token put in, and the keys it takes from its clients. So Lithium asks
+//! each provider for an account's usage, and runs a provider's program through the proxy, without ever holding a
+//! provider's credential. `SOURCES.md` beside this file says where each shape is known from.
 //!
 //! The management key goes only to the address it was typed for: a redirect is never followed, and the daemon's own
 //! proxy settings are not used. Each call blocks until the proxy answers or [`ANSWERED_WITHIN`] passes, so it is made
@@ -50,8 +50,10 @@ impl Provider {
         }
     }
 
+    pub(super) const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+
     fn named(name: &str) -> Option<Self> {
-        [Self::Claude, Self::Codex].into_iter().find(|provider| provider.name() == name)
+        Self::ALL.into_iter().find(|provider| provider.name() == name)
     }
 }
 
@@ -132,6 +134,15 @@ impl Proxy {
         said.ok_or(PooledFailure::Unreadable)
     }
 
+    /// The keys the proxy takes from its clients, in the order its configuration lists them. A program that Lithium
+    /// starts through the proxy is given the first, as any other client of the proxy is given one by hand.
+    pub(super) fn api_keys(&self) -> Result<Vec<String>, ProxyFailure> {
+        let listed: ApiKeys = serde_json::from_str(&self.ask("api-keys", None)?).map_err(|_| unreadable())?;
+        // What a program's environment can carry, and a request's header.
+        let usable = |key: &String| !key.is_empty() && !key.chars().any(char::is_control);
+        Ok(listed.api_keys.into_iter().filter(usable).collect())
+    }
+
     /// The body of the proxy's answer to a management call, which is a request with `body` where there is one.
     fn ask(&self, path: &str, body: Option<String>) -> Result<String, ProxyFailure> {
         let url = self.address.at(&format!("v0/management/{path}"));
@@ -195,6 +206,13 @@ struct AuthFile {
 struct IdToken {
     #[serde(default, deserialize_with = "lenient")]
     chatgpt_account_id: Option<String>,
+}
+
+/// The answer to `api-keys`.
+#[derive(Deserialize)]
+struct ApiKeys {
+    #[serde(rename = "api-keys")]
+    api_keys: Vec<String>,
 }
 
 /// The answer to `api-call`: the provider's status, and its answer as text.

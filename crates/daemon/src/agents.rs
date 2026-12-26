@@ -140,6 +140,9 @@ impl Agents {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
         let ProviderParts { constructor, lister, commander, asker, sign_in, changed, live, writer } =
             (provider.agent)(launching.clone());
+        // Through a connection there is no sign-in to check, and no one account whose limits could be asked for.
+        let own = !launching.runs_through();
+        let (asker, sign_in) = (asker.filter(|_| own), sign_in.filter(|_| own));
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.first.get_or_insert_with(|| id.to_owned());
         registry.agents.insert(
@@ -234,8 +237,11 @@ impl Agents {
     /// Why a start naming `agent` starts nothing.
     pub(crate) fn none_named(&self, agent: &str) -> String {
         let registry = self.read();
-        if registry.agents.get(agent).is_some_and(|entry| !entry.enabled()) {
-            return format!("Check the provider for \"{agent}\" in Settings > Providers on this machine.");
+        if let Some(entry) = registry.agents.get(agent).filter(|entry| !entry.enabled()) {
+            let connection = entry.launching.as_ref().and_then(LaunchSetup::not_offered);
+            return connection.unwrap_or_else(|| {
+                format!("Check the provider for \"{agent}\" in Settings > Providers on this machine.")
+            });
         }
         let known: Vec<&str> = registry.runnable().map(String::as_str).collect();
         format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", "))

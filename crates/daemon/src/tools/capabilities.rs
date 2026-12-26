@@ -128,9 +128,10 @@ fn said_of(said: &mut Value, list: Option<&ModelList>, caller: &Caller, accounts
     said["models"] = models.collect();
 }
 
-// An isolated agent id identifies one installation. The name is the user's label, not a provider identity.
+// An isolated agent id identifies one installation, and a connection's one connection. The name is the user's label,
+// not a provider identity.
 fn name_account(said: &mut Value, accounts: &[Account], agent: &str) {
-    if let Some(account) = accounts.iter().find(|a| a.id == agent && a.isolated) {
+    if let Some(account) = accounts.iter().find(|a| a.id == agent && (a.isolated || a.through.is_some())) {
         said["accountName"] = json!(account.name);
         said["provider"] = json!(account.provider);
     }
