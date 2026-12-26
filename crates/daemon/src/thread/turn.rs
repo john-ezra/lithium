@@ -345,6 +345,10 @@ impl TurnState {
     /// Not a message that is the agent's already, handed or being given by the running turn, nor one withdrawn, which
     /// is not to be given at all.
     pub(super) fn hold(&self, log: &mut Log) {
+        self.hold_while(log, |_, _| true);
+    }
+
+    fn hold_while(&self, log: &mut Log, keep: impl Fn(&WaitingMessage, &str) -> bool) {
         let pending = self.pending();
         let holds = |waiting: &&WaitingMessage| {
             !waiting.held
@@ -352,7 +356,14 @@ impl TurnState {
                 && Some(waiting.id) != self.handed
                 && !self.withdrew(waiting.id)
         };
-        let items: Vec<ItemId> = log.thread().waiting.iter().filter(holds).map(|waiting| waiting.id).collect();
+        let thread = log.thread();
+        let items: Vec<ItemId> = thread
+            .waiting
+            .iter()
+            .filter(holds)
+            .take_while(|waiting| keep(waiting, &thread.agent))
+            .map(|waiting| waiting.id)
+            .collect();
         if !items.is_empty() {
             log.publish(ThreadEvent::Held { items });
         }
@@ -371,9 +382,14 @@ impl TurnState {
         self.waits(log, message).filter(|_| !log.thread().is_wake(message))
     }
 
-    /// Whether the agent was handed the message.
+    /// Whether the agent was handed the message. One its program holds unread already it is asked to read now, as
+    /// [`FromUser::ReadNow`] says.
     pub(super) fn send_now(&self, log: &Log, message: ItemId, turn: ItemId) -> bool {
         let Some(running) = self.taking().filter(|_| log.thread().running_turn == Some(turn)) else { return false };
+        if log.thread().waits_to_be_read(message) {
+            let _ = running.to_agent.send(FromUser::ReadNow(message));
+            return false;
+        }
         let Some(waiting) = self.users_waiting(log, message) else { return false };
         log.thread().can_steer(waiting)
             && !super::is_command(&waiting.text)
@@ -382,8 +398,8 @@ impl TurnState {
 
     /// As [`super::Thread::restart_with`] says.
     pub(super) fn restart_with(&mut self, log: &mut Log, message: ItemId) -> bool {
-        let held = self.users_waiting(log, message).map(|waiting| waiting.held);
-        if held != Some(false) || !self.running() || self.interrupted() {
+        let waits = self.users_waiting(log, message).is_some_and(|waiting| !waiting.held);
+        if !(waits || log.thread().waits_to_be_read(message)) || !self.running() || self.interrupted() {
             return false;
         }
         // One the agent's program holds unread is left to a turn of its own as this turn ends, so it is passed too.
@@ -391,8 +407,8 @@ impl TurnState {
         let stays = |id: &ItemId| thread.is_wake(*id) || self.pending() == Some(*id) || self.handed == Some(*id);
         let mut ahead = thread.waiting.iter().map(|waiting| waiting.id).take_while(|id| *id != message);
         if let Some(before) = ahead.find(|id| !stays(id)) {
-            let moved = ThreadEvent::WaitingMoved { item: message, before: Some(before) };
-            if self.change_waiting(log, message, moved).is_err() {
+            // Only once the file has the move whole, as any change to what waits.
+            if log.publish_whole(ThreadEvent::WaitingMoved { item: message, before: Some(before) }).is_err() {
                 return false;
             }
         }
@@ -604,6 +620,12 @@ impl TurnRecord {
         TurnState::steered(&mut self.0.lock().log, message);
     }
 
+    /// As [`super::Thread::restart_with`] says.
+    pub(crate) fn restart_with(&self, message: ItemId) -> bool {
+        let state = &mut *self.0.lock();
+        state.turn.restart_with(&mut state.log, message)
+    }
+
     pub(crate) fn start(&self, starting: impl FnOnce(ItemId) -> ThreadEvent) -> ItemId {
         let mut state = self.0.lock();
         let item = state.log.next_id();
@@ -741,10 +763,18 @@ impl TurnRecord {
         })
     }
 
-    pub(super) fn first_to_answer(&self) -> Option<WaitingMessage> {
-        let state = self.0.peek();
-        let held = state.branch.holds_messages() || state.setup.holds_messages();
-        state.log.thread().next_waiting().filter(|_| !held).cloned()
+    pub(super) fn first_to_answer(&self, removed: bool) -> Option<WaitingMessage> {
+        let state = &mut *self.0.peek();
+        if state.branch.holds_messages() || state.setup.holds_messages() {
+            return None;
+        }
+        if removed {
+            // Keep the queue editable. Only a user's explicit switch can lead it now, even after Resume.
+            state.turn.hold_while(&mut state.log, |waiting, here| {
+                waiting.unattended || waiting.agent.as_deref().is_none_or(|agent| agent == here)
+            });
+        }
+        state.log.thread().next_waiting().cloned()
     }
 
     /// Also the number of the folder's checkpoint once they had all ended.

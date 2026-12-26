@@ -154,9 +154,9 @@ impl<I> Row<I> {
             return None;
         }
         let question = format!(
-            "Remove the connection {}? Its saved management key is deleted, and its accounts' limits no longer show. \
-             Its threads go on only with another agent, even if it is connected again, and those left on it will be \
-             unavailable after restart. To pause it instead, switch it off.",
+            "Remove the connection {}? This deletes its saved management key and hides its accounts’ limits. \
+             Its threads stay readable. To continue a thread, choose another agent, even if you reconnect the same \
+             proxy. To pause the connection, switch it off.",
             connection.name
         );
         Some((ProxyChange::Remove { connection: connection.id.clone() }, question))

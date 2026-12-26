@@ -137,9 +137,10 @@ fn forget(starting: &mut HashMap<SendId, Arc<PendingStart>>, send_id: SendId, un
 fn seating(agents: &Arc<Agents>, accounts: &Arc<Accounts>, folder: &str) -> Seating {
     let (agents, accounts, folder) = (agents.clone(), accounts.clone(), PathBuf::from(folder));
     Arc::new(move |name, conversation| {
-        let agent = agents.restore(name)?(&folder, conversation);
-        let account = accounts.of(name, agent.as_ref(), agents.launching(name));
-        Some(Seated { agent, account, chooses: agents.chooses(name) })
+        let (make, launching, chooses) = agents.restore(name)?;
+        let agent = make(&folder, conversation);
+        let account = accounts.of(name, agent.as_ref(), launching);
+        Some(Seated { agent, account, chooses })
     })
 }
 
@@ -248,8 +249,8 @@ impl ServedThread {
 }
 
 impl Daemon {
-    /// Must be called inside a Tokio runtime. A thread file that cannot be read, or whose agent is not among `agents`,
-    /// is reported on stderr and to every list, and left as it is.
+    /// Must be called inside a Tokio runtime. Leave unreadable threads and unrecognized agents untouched,
+    /// and report them on stderr and to every list.
     pub(crate) fn open(store: Store, agents: Agents, git: Git, terminals: Terminals) -> io::Result<Self> {
         let table = Arc::new(ThreadTable::default());
         let mut threads = table.lock().expect("the thread table is consistent");
@@ -301,7 +302,7 @@ impl Daemon {
         let mut stored = Vec::with_capacity(history.len());
         for loaded in history {
             let id = loaded.thread.id;
-            if agents.restore(&loaded.thread.agent).is_none() {
+            if !agents.recognizes(&loaded.thread.agent) {
                 eprintln!(
                     "lithiumd: not loading thread {}, which is left as it is: this daemon has no agent named \"{}\"",
                     id.0, loaded.thread.agent
@@ -330,7 +331,10 @@ impl Daemon {
                 }
                 (kept, _) => Conversation::kept(kept),
             };
-            let mut seated = seating(&name, conversation).expect("only a thread of an agent is loaded");
+            let mut seated = seating(&name, conversation).unwrap_or_else(|| {
+                let label = lithium_protocol::Account::label_from_id(&name).expect("only recognized agents are loaded");
+                Seated::removed(label)
+            });
             // A subagent's child shows what its provider ran, and nothing more unless the subagent runs again.
             if stored.thread.delegated_from.as_ref().is_some_and(|from| from.native) {
                 seated.agent = Box::new(Relay::default());
@@ -1607,7 +1611,7 @@ mod tests {
         with_providers(&directory, |_, daemon| {
             let agents = daemon.agents();
             assert_eq!(agents.offered(), ["claude", "claude_work"]);
-            assert_eq!(agents.launching("claude_work").kept().unwrap().arguments, ["--verbose"]);
+            assert_eq!(agents.launching("claude_work").unwrap().kept().unwrap().arguments, ["--verbose"]);
             let settings = std::fs::read_to_string(&path).unwrap();
             assert!(!settings.contains("old-variable") && !settings.contains("old-key"));
             #[cfg(unix)]

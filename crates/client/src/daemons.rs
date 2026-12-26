@@ -132,14 +132,16 @@ pub struct NextMessage {
     pub changes_settings: bool,
 }
 
-/// Send now acts on the edited message or the oldest one. Never skip ahead to a message with matching settings.
+/// Send now acts on the edited message or the oldest one the agent has yet to read. Never skip ahead to a message with
+/// matching settings.
 pub(crate) fn send_now_request(thread: &Thread, edited: Option<ItemId>) -> Option<request::SendNow> {
     let turn = thread.running_turn?;
-    let waiting = thread
-        .waiting
-        .iter()
-        .find(|waiting| edited.is_none_or(|id| waiting.id == id) && thread.users_waiting(waiting.id))?;
-    thread.can_steer(waiting).then_some(request::SendNow { thread: thread.id, item: waiting.id, turn })
+    let unread = |id| thread.users_waiting(id) || thread.waits_to_be_read(id);
+    let waiting =
+        thread.waiting.iter().find(|waiting| edited.is_none_or(|id| waiting.id == id) && unread(waiting.id))?;
+    // One the turn's agent holds already fitted the turn when it was given, and is only read sooner.
+    let takes = thread.waits_to_be_read(waiting.id) || thread.can_steer(waiting);
+    takes.then_some(request::SendNow { thread: thread.id, item: waiting.id, turn })
 }
 
 /// What a thread's next message is to run on.
@@ -533,7 +535,7 @@ impl DaemonOffer {
 
     pub fn name_of(&self, agent: &str) -> String {
         let Some(account) = self.accounts.iter().find(|account| account.id == agent) else {
-            return agent.to_owned();
+            return Account::label_from_id(agent).unwrap_or(agent).to_owned();
         };
         self.account_name(account)
     }
@@ -550,6 +552,12 @@ impl DaemonOffer {
             return format!("{} via {}", account.name, proxy.name);
         }
         account.name.clone()
+    }
+
+    /// Disabled accounts and switched-off connections still have an entry on their machine.
+    pub(crate) fn removed(&self, agent: &str) -> Option<&'static str> {
+        let name = Account::label_from_id(agent)?;
+        (!self.accounts.is_empty() && !self.accounts.iter().any(|account| account.id == agent)).then_some(name)
     }
 
     /// The entry the agent's models are starred under, as [`Favorites`] tells entries: the provider for its first
@@ -1865,7 +1873,7 @@ impl Daemons {
                 };
                 let _ = self.call_quietly(id.machine, request::RemoveWaiting { thread, item }, removed);
             }
-            EditEnd::SentNow => self.steer_waiting(id, Some(item)),
+            EditEnd::SentNow => self.send_waiting_now(id, Some(item)),
             EditEnd::Saved | EditEnd::Cancelled => {}
         }
         Some(self.unsent.draft(DraftOf::Thread(id)).text.clone())
@@ -1907,17 +1915,18 @@ impl Daemons {
         Some(EditTakenUp::InBox)
     }
 
-    /// Offer the user's oldest waiting message to the running turn. With an edit under way, save and offer that
-    /// message instead and return the draft to the box.
+    /// Send on the user's oldest message the agent has yet to read, as [`request::SendNow`] says: offer one that waits
+    /// to the running turn, and have one the turn's agent holds already read now. With an edit under way, save and
+    /// offer that message instead and return the draft to the box.
     pub fn send_now(&mut self, id: ThreadAt) -> Option<String> {
         if self.unsent.edit(id).is_some() {
             return self.end_edit(id, EditEnd::SentNow);
         }
-        self.steer_waiting(id, None);
+        self.send_waiting_now(id, None);
         None
     }
 
-    fn steer_waiting(&self, id: ThreadAt, edited: Option<ItemId>) {
+    fn send_waiting_now(&self, id: ThreadAt, edited: Option<ItemId>) {
         if let Some(request) = self.thread(id).and_then(|thread| send_now_request(&thread, edited)) {
             self.send(id.machine, request);
         }

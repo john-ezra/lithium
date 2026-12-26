@@ -22,7 +22,7 @@ use crate::worktree::WorktreeChoice;
 use lithium_client::conversation::words::outcome;
 use lithium_client::daemons::{Daemons, NextMessage, Ticket};
 use lithium_client::data::{Action, ItemId, ItemKind, TaskStatus, Thread, ThreadId, ThreadState};
-use lithium_client::down::{CATCHING_UP, Down, choose_provider};
+use lithium_client::down::{CATCHING_UP, Down, provider_notice};
 use lithium_client::goal;
 use lithium_client::group::NO_PROJECT;
 use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
@@ -940,10 +940,8 @@ impl Page {
                 Some(Note { said: down_said(app, model, facts, disconnected), tone })
             }
             None if !model.reachable() => Some(CATCHING_UP.to_owned().into()),
-            None if model.needs_provider() => {
-                Some(Note { said: choose_provider(facts.key(Command::Model).as_deref()), tone: Tone::Muted })
-            }
-            None => None,
+            None => provider_notice(model, facts.key(Command::Model).as_deref())
+                .map(|said| Note { said, tone: Tone::Muted }),
         };
         let not_listed = facts.not_listed.iter().cloned().map(Note::from);
         link.into_iter().chain(not_listed).chain(self.notes.iter().cloned()).collect()

@@ -10,7 +10,7 @@ pub mod not_taken;
 pub mod recall;
 pub mod slash;
 
-use crate::chooser::{PLAN, mode_name};
+use crate::chooser::{Facts, PLAN, mode_name};
 use crate::daemons::{self, NextMessage};
 use crate::keys::{Command, entry_of};
 use crate::search::capitalized;
@@ -54,7 +54,7 @@ pub struct Stands {
     pub holds_queue: bool,
     /// Whether a message of the user's waits.
     pub users_waiting: bool,
-    /// Whether the message Send now would take can join this turn.
+    /// Whether the message Send now would take can join this turn, or the turn's agent holds it unread.
     pub can_send_now: bool,
     /// Whether the box holds words, not only space.
     pub typed: bool,
@@ -119,18 +119,25 @@ pub enum Stopping {
 }
 
 impl Stands {
-    /// What the box's draft and `text` say, and the thread shown where the library holds it, or else the page's
-    /// `new_thread`. The rest is unset.
-    pub fn of(new_thread: bool, thread: Option<&Thread>, draft: &Draft, text: &str) -> Self {
+    /// What the page and the box's draft and `text` say. The rest is unset.
+    pub fn of(page: &impl Facts, draft: &Draft, text: &str) -> Self {
+        let new_thread = page.shown().is_none();
+        let shown = page.thread_shown();
+        let thread = shown.as_deref();
         let users_waiting = |thread: &Thread| thread.waiting.iter().any(|waiting| thread.users_waiting(waiting.id));
+        // Resume and Send now carry no choice. Switching needs a message naming the replacement.
+        let current = thread.filter(|thread| {
+            !thread.waiting.is_empty()
+                && page.offered(page.on()).is_none_or(|offer| offer.removed(&thread.agent).is_none())
+        });
         let edited = draft.edit.as_ref().map(|edit| edit.message);
         Self {
             new_thread,
             takes: new_thread || thread.is_some_and(|thread| thread.allows(Action::Send)),
             running: thread.and_then(|thread| thread.running_turn),
-            holds_queue: thread.is_some_and(Thread::holds_queue),
+            holds_queue: current.is_some_and(Thread::holds_queue),
             users_waiting: thread.is_some_and(users_waiting),
-            can_send_now: thread.is_some_and(|thread| daemons::send_now_request(thread, edited).is_some()),
+            can_send_now: current.is_some_and(|thread| daemons::send_now_request(thread, edited).is_some()),
             typed: !text.trim().is_empty(),
             carries: draft.carries(),
             editing: draft.edit.is_some(),

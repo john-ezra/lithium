@@ -10,7 +10,6 @@ use crate::keys::{self, Command};
 use crate::reopen;
 use crate::shown::Showing;
 use gpui::App;
-use lithium_client::chooser;
 use lithium_client::daemons::Page;
 use lithium_client::down::{self, CATCHING_UP, Down};
 use lithium_client::local::home;
@@ -53,8 +52,9 @@ pub fn about(side_chat: Option<ThreadAt>, updates_found: usize, cx: &App) -> Vec
         None if daemons.client().is_some() && !(snapshot.up(machine) && followed) => {
             Some((CATCHING_UP.to_owned(), Tone::Error))
         }
-        None if daemons.client().is_some() && chooser::needs_provider(&ChooserPage::of(side_chat, cx)) => {
-            Some((down::choose_provider(key(Command::Model).as_deref()), Tone::Muted))
+        None if daemons.client().is_some() => {
+            down::provider_notice(&ChooserPage::of(side_chat, cx), key(Command::Model).as_deref())
+                .map(|said| (said, Tone::Muted))
         }
         None => None,
     };

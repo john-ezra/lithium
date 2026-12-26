@@ -34,7 +34,7 @@ impl Usage {
     }
 
     pub(super) fn enabled(&self) -> bool {
-        self.account.as_ref().is_some_and(|(account, _)| *account.enabled().borrow())
+        self.account.as_ref().is_some_and(|(account, _)| account.launch_state().enabled())
     }
 
     pub(super) fn report(&self, windows: Vec<Limit>) {

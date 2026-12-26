@@ -3,14 +3,14 @@
 
 use super::{Record, fork};
 use crate::account::{Account, LimitsFollower};
-use crate::agent::{self, Agent, Conversation, EndedFuture, TurnOpener};
+use crate::accounts::LaunchState;
+use crate::agent::{self, Agent, Conversation, EndedFuture, Turn, TurnFailed, TurnFuture, TurnOpener, TurnStart};
 use crate::thread::TurnRecord;
 use crate::thread::log::Shown;
 use lithium_protocol::{Limits, Selection, WaitingMessage};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
-use tokio::sync::watch;
 
 /// One of the daemon's agents, carrying on a thread's conversation. Making one starts no program.
 pub(crate) struct Seated {
@@ -20,13 +20,28 @@ pub(crate) struct Seated {
     pub(crate) chooses: bool,
 }
 
+impl Seated {
+    /// Retain the thread's selection and identity without constructing a provider on a different login.
+    pub(crate) fn removed(name: &'static str) -> Self {
+        Self { agent: Box::new(Removed), account: Account::removed(name), chooses: true }
+    }
+}
+
+struct Removed;
+
+impl Agent for Removed {
+    fn run_turn<'a>(&'a mut self, _: TurnStart<'a>, _: &'a mut Turn) -> TurnFuture<'a> {
+        Box::pin(async { Err(TurnFailed("Choose another agent to continue.".into())) })
+    }
+}
+
 /// Makes the agent of a name to work in a thread's folder; `None` where the daemon has none.
 pub(crate) type Seating = Arc<dyn Fn(&str, Conversation) -> Option<Seated> + Send + Sync>;
 
 /// What is asked of a thread's agents from outside the task that answers its messages.
 pub(super) struct Attending {
     /// Whether the one the thread is on may run.
-    pub(super) enabled: watch::Receiver<bool>,
+    pub(super) state: LaunchState,
     /// Shows the limits of the one the thread is on; `None` once the thread is deleted.
     limits: Option<LimitsFollower>,
     /// Of each, as [`Agent::ended`] gives it.
@@ -61,7 +76,7 @@ struct Seat {
     name: String,
     agent: Box<dyn Agent>,
     account: Account,
-    enabled: watch::Receiver<bool>,
+    state: LaunchState,
     chooses: bool,
     /// An agent that panicked as it waited to wake is not asked again until it has taken a turn.
     listening: bool,
@@ -104,7 +119,7 @@ impl Seats {
     pub(super) fn new(record: TurnRecord, seated: Seated, seating: Seating) -> (Self, Attendance) {
         let (id, name) = (record.id(), record.agent());
         let attending = Attending {
-            enabled: seated.account.enabled(),
+            state: seated.account.launch_state(),
             limits: Some(follow_limits(&record.0, &seated.account)),
             ended: vec![seated.agent.ended(id)],
         };
@@ -121,13 +136,13 @@ impl Seats {
         self.seats[self.on].account.clone()
     }
 
-    pub(super) fn enabled(&self) -> &watch::Receiver<bool> {
-        &self.seats[self.on].enabled
+    pub(super) fn state(&self) -> &LaunchState {
+        &self.seats[self.on].state
     }
 
     /// Whether a turn can go to it now. One the daemon no longer has is not waited for: its turn fails.
     pub(super) fn ready(&self, wanted: Wanted) -> bool {
-        wanted.at.is_none_or(|at| *self.seats[at].enabled.borrow())
+        wanted.at.is_none_or(|at| self.seats[at].state.removed() || self.seats[at].state.enabled())
     }
 
     /// The agent the message names, or the one that delegated the tasks it tells the end of, or else the one the thread
@@ -136,8 +151,12 @@ impl Seats {
         if let Some(named) = self.record.named(message) {
             return Wanted { at: self.seat(&named), stays: true };
         }
+        // A task result cannot choose another login for a thread whose entry was removed.
+        if self.state().removed() {
+            return Wanted { at: Some(self.on), stays: false };
+        }
         let delegated = self.record.delegated_on(message.id).and_then(|agent| self.seat(&agent));
-        let at = delegated.filter(|at| *self.seats[*at].enabled.borrow()).unwrap_or(self.on);
+        let at = delegated.filter(|at| self.seats[*at].state.enabled()).unwrap_or(self.on);
         Wanted { at: Some(at), stays: false }
     }
 
@@ -155,10 +174,11 @@ impl Seats {
     pub(super) async fn heard(&mut self, works: bool) -> Heard {
         loop {
             let mut waiting: Vec<Waiting<'_>> = Vec::with_capacity(2 * self.seats.len());
-            for (at, Seat { agent, enabled, listening, .. }) in self.seats.iter_mut().enumerate() {
-                let asked = works && *listening && *enabled.borrow();
+            let listens = works && !self.state().removed();
+            for (at, Seat { agent, state, listening, .. }) in self.seats.iter_mut().enumerate() {
+                let asked = listens && *listening && state.enabled();
                 waiting.push(Box::pin(async move {
-                    match enabled.changed().await {
+                    match state.changed().await {
                         Ok(()) => Ok(()),
                         Err(_) => std::future::pending().await,
                     }
@@ -188,6 +208,7 @@ impl Seats {
     /// once the store has closed.
     pub(super) fn go_on(&mut self, wanted: Wanted, opening: &TurnOpener) -> Result<bool, String> {
         let at = wanted.at.ok_or("This daemon no longer has the provider this message was for.")?;
+        self.seats[at].state.require()?;
         if at == self.on {
             self.back = self.back.take().filter(|_| !wanted.stays);
             return Ok(true);
@@ -226,9 +247,9 @@ impl Seats {
             return false;
         }
         self.on = at;
-        let (enabled, limits) = (seat.enabled.clone(), follow_limits(&self.record.0, &seat.account));
+        let (state, limits) = (seat.state.clone(), follow_limits(&self.record.0, &seat.account));
         let mut attending = self.attendance.lock();
-        attending.enabled = enabled;
+        attending.state = state;
         // A thread deleted meanwhile follows none. Either is let go of outside the lock, as in [`Attendance::leave`].
         let unused = match attending.limits.is_some() {
             true => attending.limits.replace(limits),
@@ -252,7 +273,7 @@ impl Seats {
 
 impl Seat {
     fn new(name: String, Seated { agent, account, chooses }: Seated) -> Self {
-        Self { name, agent, enabled: account.enabled(), account, chooses, listening: true, left: None }
+        Self { name, agent, state: account.launch_state(), account, chooses, listening: true, left: None }
     }
 }
 

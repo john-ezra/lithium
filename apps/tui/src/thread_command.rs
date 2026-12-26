@@ -292,9 +292,14 @@ async fn show(daemon: Daemon<'_>, id: ThreadId, count: usize, json: bool) -> Res
         return Ok(Outcome::printed(json!({"thread": detail, "messages": messages, "error": error}).to_string()));
     }
     let model = detail["model"].as_str().map_or(String::new(), |model| format!("/{model}"));
+    let agent = if std::io::stdout().is_terminal() {
+        lithium_client::models::provider_name(&thread.agent)
+    } else {
+        &thread.agent
+    };
     let mut shown = vec![
         thread.title().into_owned(),
-        format!("{}  {}  {}{model}", id.0, detail["status"].as_str().unwrap_or_default(), thread.agent),
+        format!("{}  {}  {agent}{model}", id.0, detail["status"].as_str().unwrap_or_default()),
     ];
     if thread.worktree {
         shown.push(format!("{}  {}", detail["branch"].as_str().unwrap_or("(no branch)"), thread.folder));

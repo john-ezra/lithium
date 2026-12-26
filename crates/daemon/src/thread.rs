@@ -386,8 +386,8 @@ impl Thread {
     pub fn send(&self, sent: SentMessage) -> Result<Option<Sent>, String> {
         self.standing.borrow().require_work()?;
         // Another agent than the thread's may run where the thread's may not.
-        if sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
-            require_enabled(&self.attendance.lock().enabled)?;
+        if sent.unattended || sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
+            self.attendance.lock().state.require()?;
         }
         let SentMessage { text, send_id, agent, selection, steer, attachments, unattended } = sent;
         let (added, at, stopping, starts) = {
@@ -654,9 +654,9 @@ impl Thread {
         state.turn.send_now(&state.log, message, turn)
     }
 
-    /// Ends the running turn so that `message`, which waits, is answered next: ahead of every other message but a wake
-    /// and one the agent was handed to open a turn. False, with nothing changed, where the message is held or no turn
-    /// runs to be ended.
+    /// Ends the running turn so that `message`, which waits or which the agent's program holds unread, is answered
+    /// next: ahead of every other message but a wake and one the agent was handed to open a turn. False, with nothing
+    /// changed, where the message is held or no turn runs to be ended.
     pub(crate) fn restart_with(&self, message: ItemId) -> bool {
         let state = &mut *self.record.lock();
         state.turn.restart_with(&mut state.log, message)
@@ -693,14 +693,6 @@ impl Thread {
     }
 }
 
-fn require_enabled(enabled: &watch::Receiver<bool>) -> Result<(), String> {
-    if *enabled.borrow() {
-        Ok(())
-    } else {
-        Err("Enable this thread's provider in Settings > Providers on its machine.".to_owned())
-    }
-}
-
 struct Answering {
     standing: watch::Receiver<Standing>,
     record: TurnRecord,
@@ -724,7 +716,7 @@ async fn answer(
     loop {
         // Finish a running turn through a role or provider change, but keep queued messages on disk until work resumes.
         let works = standing.borrow_and_update().takes_work();
-        let next = record.first_to_answer().map(|message| (seats.wanted(&message), message));
+        let next = record.first_to_answer(seats.state().removed()).map(|message| (seats.wanted(&message), message));
         let ready = works && next.as_ref().is_some_and(|(wanted, _)| seats.ready(*wanted));
         let (wanted, opening) = tokio::select! {
             // A rewind comes first, since a turn would otherwise be rewound with the rest; then what an agent started
@@ -732,7 +724,7 @@ async fn answer(
             biased;
             Ok(()) = standing.changed() => continue,
             Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
-                if let Err(reason) = standing.borrow().require_work().and_then(|_| require_enabled(seats.enabled())) {
+                if let Err(reason) = standing.borrow().require_work().and_then(|_| seats.state().require()) {
                     let _ = said.send(Err(reason));
                     continue;
                 }
@@ -760,6 +752,7 @@ async fn answer(
         let gone = match seats.go_on(wanted, &opening) {
             Ok(true) => None,
             Ok(false) => return,
+            Err(_) if matches!(opening, TurnOpener::Woke(_)) => continue,
             Err(why) => Some(TurnOutcome::Failed(TurnFailed(why))),
         };
         // A fork's conversation is settled as its first message goes, so that it carries on from where the thread
@@ -1786,6 +1779,7 @@ mod tests {
                                 }
                             }
                         }
+                        FromUser::ReadNow(message) => turn.restart_with(message),
                         _ => {}
                     }
                 }
@@ -1902,6 +1896,34 @@ mod tests {
         );
         assert!(thread.subscribe().unwrap().0.waiting.is_empty());
         assert!(ended && closed && thread.stop().await);
+    }
+
+    #[tokio::test]
+    async fn a_message_the_agent_holds_unread_is_answered_next_once_sent_now_and_no_other_is_held() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, given, mut events, turn) = steering(&store).await;
+        thread.send(SentMessage::typed("Queued".to_owned())).unwrap();
+        thread.send(SentMessage { steer: Some(turn), ..SentMessage::typed(UNREAD.to_owned()) }).unwrap();
+        let unread = loop {
+            if let ThreadEvent::Steering { message } = events.recv().await.unwrap() {
+                break message;
+            }
+        };
+
+        thread.send_now(unread, turn);
+        turn_ends(&mut events).await;
+        let answered = loop {
+            if let ThreadEvent::TurnStarted { message, .. } = events.recv().await.unwrap() {
+                break message;
+            }
+        };
+        let waiting = thread.subscribe().unwrap().0.waiting;
+        assert!(thread.stop().await);
+
+        assert_eq!(answered, unread, "the message sent now was not the next answered");
+        assert_eq!(*given.lock().unwrap(), ["First", "steered Unread", UNREAD]);
+        assert!(matches!(&waiting[..], [queued] if queued.text == "Queued" && !queued.held), "{waiting:?}");
     }
 
     #[tokio::test]

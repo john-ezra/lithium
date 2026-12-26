@@ -545,6 +545,15 @@ impl Session {
         self.adapter.send(&control(self.calls, json!({"subtype": "interrupt"})));
     }
 
+    /// Claude Code breaks off what the turn runs and goes on to `message`, which it holds unread: the result that
+    /// says so ends no turn, and the lines that follow answer the message in this one. It keeps the rest of its queue,
+    /// as this is no stop. One too old to know the request takes it for an interrupt, and goes on to its queue the same.
+    fn read_now(&mut self, message: &str) {
+        self.calls += 1;
+        let asked = json!({"subtype": "interrupt", "send_now": true, "message_uuid": message});
+        self.adapter.send(&control(self.calls, asked));
+    }
+
     /// Whether the adapter still runs and has not reported its own failure in what is yet to be read.
     async fn caught_up(&mut self) -> bool {
         let Some(written) = self.adapter.written().await else { return false };
@@ -740,9 +749,16 @@ impl Session {
                             continue;
                         }
                         // Claude is in no turn to take the message into, so it waits for a turn of its own.
-                        FromUser::Steer(_) | FromUser::Notice(_) if reading.over => continue,
+                        FromUser::Steer(_) | FromUser::Notice(_) | FromUser::ReadNow(_) if reading.over => continue,
                         // Claude reads either at its next chance, between tool calls, so a notice goes as a steer.
                         FromUser::Steer(message) | FromUser::Notice(message) => return Next::Steer(message),
+                        FromUser::ReadNow(message) => {
+                            let sent = message_uuid(turn.thread(), turn.opening(), message);
+                            if reading.translator.unread().contains(&sent) {
+                                self.read_now(&sent);
+                            }
+                            continue;
+                        }
                         FromUser::Answer { request, answer } => {
                             let Some(OpenRequest { request: id, input, for_session, .. }) = reading.asked.remove(&request)
                             else {

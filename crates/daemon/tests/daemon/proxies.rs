@@ -222,6 +222,15 @@ impl StandIn {
     }
 }
 
+/// A working connection for tests that run the daemon as a separate process.
+#[cfg(unix)]
+pub(super) async fn connect(client: &mut Client) {
+    let proxy = StandIn::start("the-key").await;
+    proxy.take_from_clients(&["client-key"]);
+    let change = ProxyChange::Add { address: proxy.address, management_key: SecretValue("the-key".into()) };
+    client.call(request::ChangeProxy { change }).await.unwrap();
+}
+
 /// A provider of the name, whose agent is the test agent: one that needs no program and asks nothing of its own.
 fn provider(name: &str) -> Provider {
     Provider {
