@@ -60,8 +60,9 @@ pub(crate) fn unknown(why: &str) -> LimitsText {
     LimitsText { fuller: vec![Form(vec![(format!("limits: {why}"), Tone::Muted)])], kept: Vec::new() }
 }
 
-/// `now` is seconds since the Unix epoch.
-pub fn text(limits: &Limits, now: u64) -> LimitsText {
+/// Of one account, whichever it is: what a row says is asked of [`pool::text`](crate::pool::text). `now` is seconds
+/// since the Unix epoch.
+pub(crate) fn text(limits: &Limits, now: u64) -> LimitsText {
     let windows = match limits {
         Limits::NoSource { .. } => return unknown(NO_SOURCE),
         Limits::NotYetKnown => return unknown(NOT_YET_KNOWN),

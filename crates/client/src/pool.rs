@@ -3,7 +3,7 @@
 //! it tells for a thread or an entry, and nothing here works out what either runs through.
 
 use crate::daemons::DaemonOffer;
-use crate::data::{LimitReading, Limits, PooledAccount, ProxyConnection, Thread};
+use crate::data::{LimitReading, Limits, PooledAccount, ProxyConnection};
 use crate::limits::{self, LimitsText};
 use crate::models::provider_name;
 use crate::proxy::{self, NoAccounts};
@@ -57,10 +57,11 @@ impl<'a> Pooled<'a> {
     }
 }
 
-/// What the session row says of the thread's limits, which through a connection are the pool's.
-pub fn text(thread: &Thread, offer: Option<&DaemonOffer>, now: u64) -> LimitsText {
-    match offer.and_then(|offer| Pool::of(offer, &thread.agent, &thread.limits, now)) {
-        None => limits::text(&thread.limits, now),
+/// What a row says of the limits of a thread on `agent`, or of the agent's own entry, told as `limits`: through a
+/// connection, the pool's. Every row an app draws of limits asks here, so that none says otherwise than another.
+pub fn text(agent: &str, limits: &Limits, offer: Option<&DaemonOffer>, now: u64) -> LimitsText {
+    match offer.and_then(|offer| Pool::of(offer, agent, limits, now)) {
+        None => limits::text(limits, now),
         Some(Pool { pooled: Ok(pooled), .. }) => limits::text(&pooled.limits, now),
         Some(Pool { pooled: Err(why), .. }) => limits::unknown(&why.brief()),
     }
