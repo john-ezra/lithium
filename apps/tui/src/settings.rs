@@ -1,27 +1,37 @@
+mod adding;
 mod configuration;
+mod controls;
+mod display;
 mod environment;
+mod lists;
+mod logins;
+use logins::SigningIn;
+pub(crate) use logins::hosts;
+mod navigation;
 mod updates;
+use adding::Add;
 use configuration::AgentSettings;
 use environment::{Edit, Environment};
+pub use lists::Detail;
 use lithium_client::settings::configuration::Action as ConfigAction;
 
-use crate::chooser::{ChooserLine, draw_choices};
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;
 use crate::dialog;
-use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
+use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
 use crate::fit::{cut_end, one_line, pre_wrapped, shown_reason, wrapped};
 use crate::frame::{LANE, Room};
 use crate::home::Preferences;
+use crate::keys::press;
 use crate::keys_line::KeysLine;
 use crate::list::{List, REMOVE_DROPPED};
 use crate::notify;
-use crate::theme::{self, Themed};
+use crate::theme;
 use crate::window::Window;
 pub use configuration::Configuring;
-use lithium_client::daemons::Ticket;
-use lithium_client::data::{Account, AccountChange, Defaults, RuntimeMode, Writer};
+use lithium_client::daemons::{Ticket, WriterOffer};
+use lithium_client::data::{Account, AccountChange, RuntimeMode};
 use lithium_client::data::{PreferenceAction, Profile, Values};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::{Machine, ProjectAt};
@@ -31,7 +41,7 @@ use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 pub use lithium_client::settings::projects::ProjectHeld;
 use lithium_client::settings::projects::{self, ProjectRow};
-use lithium_client::settings::{self, Choice, Fit, General, OwnColors, Providers, SEARCH_ASKS};
+use lithium_client::settings::{self, Choice, Fit, General, OwnColors};
 pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -44,6 +54,7 @@ use updates::{Manage, Updates};
 pub enum Act {
     /// A row of a page every app draws alike.
     Chose(Choice),
+    Open(Detail),
     Notify(notify::Mode),
     StartupChecks,
     Manage(Manage),
@@ -51,6 +62,7 @@ pub enum Act {
     Project(ProjectAt),
     Setup(ProjectAt),
     Environment(Edit),
+    Adding(Add),
     /// Choose the preferred checkout for new threads.
     Home(ProjectAt),
     /// Chosen only once its question is answered.
@@ -88,6 +100,7 @@ impl From<ProjectRow> for Act {
             ProjectRow::Setup(at) => Act::Setup(at),
             ProjectRow::Environment(at) => Act::Environment(Edit::Open(at)),
             ProjectRow::Home(at) => Act::Home(at),
+            ProjectRow::Add(at) => Act::Adding(Add::Open(at)),
             ProjectRow::Remove(at) => Act::Remove(at),
             ProjectRow::MakeHome { of, to } => Act::MakeHome { of, to },
         }
@@ -100,12 +113,18 @@ impl From<Edit> for Act {
     }
 }
 
+impl From<Add> for Act {
+    fn from(add: Add) -> Self {
+        Act::Adding(add)
+    }
+}
+
 impl Act {
     fn confirmation(self) -> Option<&'static str> {
         match self {
             Self::Remove(at) => ProjectRow::Remove(at).confirmation(),
             Self::MakeHome { of, to } => ProjectRow::MakeHome { of, to }.confirmation(),
-            Self::Manage(Manage::Install(_)) => Some("Install"),
+            Self::Manage(Manage::Install(_)) => Some("Update"),
             Self::Configure(action) => action.confirmation(),
             _ => None,
         }
@@ -121,9 +140,12 @@ impl Act {
     fn does(self) -> &'static str {
         match self {
             Act::Chose(choice) => choice.does(),
-            Act::Notify(_) | Act::Configure(_) | Act::Manage(_) | Act::MakeHome { .. } => "choose",
+            Act::Manage(action) => action.verb(),
+            Act::Open(_) => "open",
+            Act::Configure(action) if action.turns_page() => "open",
+            Act::Notify(_) | Act::Configure(_) | Act::MakeHome { .. } => "choose",
             Act::StartupChecks => "toggle",
-            Act::Environment(_) | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
+            Act::Environment(_) | Act::Adding(_) | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
         }
     }
@@ -143,6 +165,7 @@ pub struct SettingsValues {
     pub on: Machine,
     pub models: Catalog,
     pub machine: Option<String>,
+    pub local: Option<String>,
     pub theme: theme::ThemeChoice,
     pub themes: Vec<theme::ThemeChoice>,
     pub notify: notify::Mode,
@@ -152,7 +175,7 @@ pub struct SettingsValues {
     pub in_force: Values,
     pub startup_checks: bool,
     pub providers: Vec<Host>,
-    pub writer: Option<Writer>,
+    pub writer: Option<WriterOffer>,
     pub mode: RuntimeMode,
     pub agents_start_fast: bool,
     pub projects: Vec<ProjectHeld>,
@@ -160,9 +183,6 @@ pub struct SettingsValues {
 
 type Mark = settings::Mark<Act>;
 type Line = settings::Line<Act>;
-
-/// The row typed in, and a blank row apart from what is listed.
-const SEARCH_ROWS: usize = 2;
 
 enum PendingProject {
     Defaults(ProjectAt),
@@ -177,9 +197,12 @@ struct Asking {
 pub struct Settings {
     pub view: View,
     title: Text,
-    /// What is typed while the sections show, which lists what it finds in their place.
-    input: Input,
-    typing: View,
+    scope: Text,
+    pub navigation: navigation::Navigation,
+    controls: Vec<controls::Control>,
+    editing: Option<Act>,
+    detail: Option<Detail>,
+    positions: Vec<(Act, usize)>,
     rows: View,
     notice: Text,
     keys: Text,
@@ -187,6 +210,7 @@ pub struct Settings {
     pub updates: Updates,
     pub configuration: AgentSettings,
     environment: Option<Environment>,
+    adding: adding::Kept,
     page: Option<Section>,
     /// The row marked while no page shows, the first row where none is.
     at: Option<Mark>,
@@ -199,13 +223,15 @@ pub struct Settings {
     marks: Vec<Mark>,
     /// Each row that cannot be chosen now, with why, as last drawn.
     refused: Vec<(Act, String)>,
-    window: Window<usize>,
+    window: Window<Mark>,
     room: Room,
     /// Whether the projects list had the keys as Settings opened, which it gives them back to.
     from_list: bool,
     /// The tickets the removals asked are answered under, with the name each project shows by.
     removals: Vec<(Ticket, String)>,
     provider_requests: Vec<(Ticket, Act)>,
+    sign_ins: settings::SignIns<Ticket>,
+    logins: settings::logins::Logins<Ticket>,
     pending_project: Option<(PendingProject, Machine)>,
     group_defaults: bool,
     preference_request: Option<Ticket>,
@@ -216,20 +242,24 @@ pub struct Settings {
 impl Settings {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
-        let input = Input::new(app).placeholder(SEARCH_ASKS).grow(1.0);
-        let typing = View::new(app).row().padding_x(1).margin_edge(Edge::Bottom, 1).child(&input);
+        let scope = Text::new(app, "").wrap(WrapMode::None);
+        let navigation = navigation::Navigation::new(app, clicks, &named);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
-        let body = View::new(app).column().child(&typing).child(&rows).child(&notice);
-        let view = dialog::content(app, &title, None, &body, &keys);
+        let body = View::new(app).column().grow(1.0).child(&rows.grow(1.0)).child(&notice);
+        let view = dialog::content(app, &title, Some(&scope), &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
             view,
             title,
-            input,
-            typing,
+            navigation,
+            scope,
+            controls: Vec::new(),
+            detail: None,
+            editing: None,
+            positions: Vec::new(),
             rows,
             notice,
             keys,
@@ -237,6 +267,7 @@ impl Settings {
             updates: Updates::default(),
             configuration: AgentSettings::default(),
             environment: None,
+            adding: Default::default(),
             page: None,
             at: None,
             cursor: None,
@@ -250,6 +281,8 @@ impl Settings {
             from_list: false,
             removals: Vec::new(),
             provider_requests: Vec::new(),
+            sign_ins: Default::default(),
+            logins: Default::default(),
             pending_project: None,
             group_defaults: false,
             preference_request: None,
@@ -258,46 +291,102 @@ impl Settings {
         }
     }
 
+    /// At the project's own rows, the mark on the first, which chooses what its new threads start on.
+    pub fn open_project(&mut self, project: ProjectAt, from_list: bool) {
+        self.open(Section::Projects, from_list);
+        self.enter(Section::Projects);
+        self.choose(Act::Project(project));
+    }
+
     pub fn open(&mut self, at: Section, from_list: bool) {
         self.from_list = from_list;
         self.refreshed.clear();
         self.pending_project = None;
         self.configuration = AgentSettings::default();
         self.environment = None;
-        (self.page, self.at, self.cursor, self.asking, self.homing) = (None, Some(Mark::Section(at)), None, None, None);
-        self.group_defaults = false;
+        self.at = Some(Mark::Section(at));
+        self.asking = None;
         self.said = None;
-        self.input.set_value("");
-        self.window.to_first();
+        self.navigation.input.set_value("");
+        self.navigation.window.to_first();
+        self.reset_page();
     }
 
     pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>) + 'static) {
-        self.input.on_change(move |cx, _| typed(cx));
+        self.navigation.input.on_change(move |cx, _| typed(cx));
     }
 
     /// What the search lists has changed, so its first row is marked.
     pub fn typed(&mut self) {
         self.at = None;
+        self.navigation.window.to_first();
+    }
+
+    pub fn disconnected(&mut self, machine: Machine) {
+        self.sign_ins.disconnected(machine);
+    }
+
+    fn reset_page(&mut self) {
+        self.sign_ins.hide();
+        self.logins = Default::default();
+        self.page = None;
+        self.detail = None;
+        self.homing = None;
+        self.cursor = None;
+        self.editing = None;
+        self.controls.clear();
+        self.positions.clear();
+        self.group_defaults = false;
         self.window.to_first();
     }
 
+    fn forward(&mut self, act: Act) {
+        self.positions.retain(|(from, _)| *from != act);
+        self.positions.push((act, self.window.start()));
+        self.window.to_first();
+        self.cursor = None;
+    }
+
+    fn return_to(&mut self, act: Act) {
+        self.cursor = Some(act);
+        if let Some(at) = self.positions.iter().position(|(from, _)| *from == act) {
+            self.window.restore(self.positions[at].1);
+            self.positions.truncate(at);
+        } else {
+            self.window.to_first();
+        }
+    }
+
     pub fn enter(&mut self, section: Section) -> Option<SettingsChoice> {
+        self.reset_page();
         self.at = Some(Mark::Section(section));
         if let Some(apart) = section.apart() {
             return Some(SettingsChoice::Show(apart));
         }
-        (self.page, self.cursor, self.homing) = (Some(section), None, None);
-        self.window.to_first();
+        self.page = Some(section);
         if section == Section::Configuration {
             return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
         }
         if section == Section::Updates {
             self.cursor = self.updates.review().map(Act::Manage);
-            if self.updates.refresh_on_entry() {
-                return Some(SettingsChoice::Act(Act::Manage(Manage::Refresh)));
-            }
+            return Some(SettingsChoice::Act(Act::Manage(Manage::Enter)));
         }
         None
+    }
+
+    pub fn navigate(&mut self, target: Option<Mark>) -> DialogOutcome {
+        self.said = None;
+        self.pending_project = None;
+        let Some(mark @ (Mark::Section(section) | Mark::Setting(section, _))) = target else {
+            self.reset_page();
+            return DialogOutcome::Took;
+        };
+        if self.page.is_some() {
+            self.navigation.input.set_value("");
+        }
+        let choice = self.enter(section);
+        self.at = Some(mark);
+        self.chose(choice)
     }
 
     pub fn choose(&mut self, act: Act) {
@@ -333,8 +422,8 @@ impl Settings {
         if key.kind == KeyEventKind::Release
             || key.kind == KeyEventKind::Repeat
                 && (self.asking.is_some()
-                    || self.page == Some(Section::Configuration) && key.matches("enter")
-                    || self.environment.is_some() && (key.matches("enter") || key.matches("ctrl+s")))
+                    || key.matches("enter")
+                    || self.environment.is_some() && key.matches("ctrl+s"))
         {
             return None;
         }
@@ -351,6 +440,14 @@ impl Settings {
                 return None;
             }
         }
+        if let Some(page) = self.adding.page_mut() {
+            if let Some(add) = page.key(&press(key), back) {
+                return Some(SettingsChoice::Act(Act::Adding(add)));
+            }
+            if page.typing() {
+                return None;
+            }
+        }
         if self.configuration.input.is_some() {
             return configuration::typed(&mut self.configuration.input, key, back);
         }
@@ -359,8 +456,7 @@ impl Settings {
             && (back || key.matches("escape"))
             && let Some(went) = self.configuration.back()
         {
-            self.window.to_first();
-            self.cursor = Some(Act::Configure(went.mark));
+            self.return_to(Act::Configure(went.mark));
             return went.reopen.then_some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
         }
         if self.page == Some(Section::Configuration)
@@ -374,6 +470,13 @@ impl Settings {
             return None;
         }
         if let Some(asking) = &mut self.asking {
+            if matches!(asking.act, Act::Manage(Manage::Install(_)))
+                && (key.matches("pageup") || key.matches("pagedown"))
+            {
+                let page = usize::from(self.room.height()).saturating_sub(2 + self.named.rows()).max(1) as isize;
+                self.window.scroll(if key.matches("pageup") { -page } else { page });
+                return None;
+            }
             let answer = asking.choice.key(key)?;
             let asking = self.asking.take()?;
             return (answer == 1).then_some(SettingsChoice::Act(asking.act));
@@ -382,19 +485,34 @@ impl Settings {
         let by = match () {
             () if back => return Some(SettingsChoice::Close),
             () if key.matches("escape") => {
+                if let Some(first) = self.editing.take() {
+                    self.return_to(first);
+                    return None;
+                }
+                if self.page == Some(Section::Updates)
+                    && let Some(action) = self.updates.back()
+                {
+                    self.return_to(Act::Manage(action));
+                    return None;
+                }
                 if let Some(project) = self.homing.take() {
-                    self.cursor = Some(Act::Home(project));
+                    self.return_to(Act::Home(project));
+                    return None;
+                }
+                if let Some(detail) = self.detail.take() {
+                    self.sign_ins.hide();
+                    self.return_to(Act::Open(detail));
                     return None;
                 }
                 return match self.page.take() {
                     // What the page alone chooses ends with it, so that a search reads each page as it opens.
                     Some(_) => {
-                        (self.cursor, self.group_defaults) = (None, false);
+                        self.reset_page();
                         None
                     }
-                    // As T3 Code's settings search does, escape first clears what is typed.
-                    None if !self.input.value().is_empty() => {
-                        self.input.set_value("");
+                    // Escape first clears what is typed.
+                    None if !self.navigation.input.value().is_empty() => {
+                        self.navigation.input.set_value("");
                         self.typed();
                         None
                     }
@@ -402,6 +520,9 @@ impl Settings {
                 };
             }
             () if key.matches("enter") => {
+                if self.marks.is_empty() {
+                    return None;
+                }
                 return match self.mark()? {
                     Mark::Section(section) => self.enter(section),
                     found @ Mark::Setting(section, _) => {
@@ -409,9 +530,28 @@ impl Settings {
                         self.at = Some(found);
                         chosen
                     }
-                    Mark::Act(Act::Home(project)) => {
-                        (self.homing, self.cursor) = (Some(project), None);
-                        self.window.to_first();
+                    Mark::Act(act) if let Some(first) = self.editing.take() => {
+                        self.return_to(first);
+                        Some(SettingsChoice::Act(act))
+                    }
+                    Mark::Act(act) if let Some(control) = self.control(act) => {
+                        if let Some(toggle) = control.toggle() {
+                            return Some(SettingsChoice::Act(toggle));
+                        }
+                        let current = control.selected;
+                        self.forward(act);
+                        self.editing = Some(act);
+                        self.cursor = Some(current);
+                        None
+                    }
+                    Mark::Act(act @ Act::Open(item)) => {
+                        self.forward(act);
+                        self.detail = Some(item);
+                        None
+                    }
+                    Mark::Act(act @ Act::Home(project)) => {
+                        self.forward(act);
+                        self.homing = Some(project);
                         None
                     }
                     Mark::Act(act) if let Some(label) = act.confirmation() => {
@@ -420,7 +560,10 @@ impl Settings {
                             Some(why) => self.tell(&why),
                             None => {
                                 match act {
-                                    Act::Manage(Manage::Install(only)) => self.updates.select(only),
+                                    Act::Manage(Manage::Install(only)) => {
+                                        self.updates.select(only);
+                                        self.window.to_first();
+                                    }
                                     Act::Configure(action) => self.configuration.asking(action),
                                     _ => {}
                                 }
@@ -430,11 +573,10 @@ impl Settings {
                         None
                     }
                     Mark::Act(act) => {
-                        if matches!(
-                            act,
-                            Act::Configure(action) if action.turns_page()
-                        ) {
-                            self.window.to_first();
+                        if matches!(act, Act::Configure(action) if action.turns_page())
+                            || matches!(act, Act::Manage(action) if action.turns_page())
+                        {
+                            self.forward(act);
                         }
                         Some(SettingsChoice::Act(act))
                     }
@@ -466,160 +608,7 @@ impl Settings {
         }
     }
 
-    /// `list` asks a removal's question, which goes unasked where it cannot be, as of a project since removed.
-    pub fn draw(&mut self, app: &App, held: &SettingsValues, list: &List) {
-        let theme = app.theme();
-        dialog::apply_theme(app, &self.title, None, &self.keys);
-        self.input.in_theme(&theme);
-        self.keep_keyboard(app);
-        let (width, height) = self.room.size();
-        let inside = usize::from(width).saturating_sub(2);
-        let asking = self.asking.as_ref().map(|asking| asking.act);
-        let asked = asking.and_then(|act| match act {
-            Act::Manage(action) => self.updates.question(action, &TerminalFit { app, inside }),
-            Act::Remove(project) if list.has_listed(project.machine) => list.removal_asked(app, project, inside),
-            Act::Configure(action) => self.configuration.question(action, &TerminalFit { app, inside }).map(|asked| {
-                let mut rows = wrapped(app, &asked.question, inside);
-                rows.extend(wrapped(app, &asked.says, inside));
-                rows
-            }),
-            Act::MakeHome { of, to } => list.home_asked(app, of, to, inside),
-            _ => None,
-        });
-        if asking.is_some() && asked.is_none() {
-            self.asking = None;
-        }
-        let standalone = asked.is_some() && matches!(asking, Some(Act::Configure(configuration::STOP_SHARING)));
-        let warning = match self.page {
-            Some(Section::Configuration) => self.said.as_ref().or(self.configuration.error.as_ref()),
-            _ => self.said.as_ref(),
-        };
-        let notice = match asked {
-            Some(mut rows) => {
-                if !standalone {
-                    rows.insert(0, String::new());
-                }
-                Some((rows, theme.foreground))
-            }
-            None => warning.map(|said| (wrapped(app, said, inside), theme.warning)),
-        };
-        let notice_rows = notice.as_ref().map_or(0, |(rows, _)| rows.len());
-        match notice {
-            Some((rows, color)) => self.notice.fg(color).set_text(rows.join("\n")).visible(true),
-            None => self.notice.visible(false),
-        };
-        if self.homing.and_then(|of| projects::homing(&held.projects, of)).is_none() {
-            self.homing = None;
-        }
-        let lines = if standalone { Vec::new() } else { self.lines(app, held, inside) };
-        self.refused = projects::refused(&held.projects).into_iter().map(|(row, why)| (Act::from(row), why)).collect();
-        self.marks = lines
-            .iter()
-            .filter_map(|line| match line {
-                Line::Choice { mark, .. } => Some(*mark),
-                _ => None,
-            })
-            .collect();
-        // A preference change must keep the cursor on the same project.
-        if let Some(Mark::Act(Act::Home(was))) = self.mark().filter(|mark| !self.marks.contains(mark)) {
-            let of_it = held.projects.iter().find(|project| project.homes.iter().any(|offered| offered.at == was));
-            if let Some(now) = of_it.and_then(ProjectHeld::chosen_by) {
-                self.cursor = Some(Act::Home(now));
-            }
-        }
-        if self.mark().is_none_or(|mark| !self.marks.contains(&mark)) {
-            // A page the search opened is opened at the setting found, which only the page says the value of.
-            let found = self.page.and(self.at).and_then(|found| settings::opens_at(found, &lines)).map(Mark::Act);
-            let chosen = lines.iter().find_map(|line| match line {
-                Line::Choice {
-                    mark: mark @ Mark::Act(Act::Chose(Choice::Provider(..)) | Act::Configure(ConfigAction::Group(_))),
-                    ..
-                } => Some(*mark),
-                Line::Choice { mark, chosen: true, .. } => Some(*mark),
-                _ => None,
-            });
-            if let Some(mark) = found.or(chosen).or(self.marks.first().copied()) {
-                self.put(mark);
-            }
-        }
-        let homing = self.homing.and_then(|of| projects::homing(&held.projects, of));
-        let title = match self.page {
-            None => "Settings".to_owned(),
-            Some(_) if let Some(editor) = &self.environment => environment::title(editor, app, held),
-            Some(_) if let Some(homing) = homing => projects::homes_title(homing),
-            Some(Section::Configuration) => self.configuration.title(&TerminalFit { app, inside }),
-            Some(section) => match &held.machine {
-                Some(machine) if section.of_the_machine() => format!("{} on {machine}", section.name()),
-                _ => section.name().to_owned(),
-            },
-        };
-        self.title.set_text(cut_end(app, &title, inside));
-        let mark = self.mark().filter(|_| !self.marks.is_empty());
-        let enter = match mark {
-            Some(Mark::Act(act)) => Some(Hint::own("enter", act.does())),
-            Some(Mark::Section(_) | Mark::Setting(..)) => Some(Hint::own("enter", "open")),
-            None => None,
-        };
-        let escape = match self.page {
-            Some(_) => Hint::own("esc", "back"),
-            None if !self.input.value().is_empty() => Hint::own("esc", "clear"),
-            None => Hint::own("esc", "close"),
-        };
-        let hints = enter.into_iter().chain([escape, Hint::own("↑↓", "move")]);
-        self.keys.set_text(match &self.asking {
-            Some(asking) => asking.choice.draw(
-                app,
-                &self.named,
-                usize::from(width),
-                usize::from(height).saturating_sub(1 + notice_rows),
-            ),
-            None if let Some(editor) = &self.environment => {
-                self.named.row(app, environment::hints(editor, self.cursor), usize::from(width))
-            }
-            None if self.configuration.input.is_some() => self.named.row(
-                app,
-                vec![Hint::own("enter", "confirm"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")],
-                usize::from(width),
-            ),
-            None => self.named.row(app, hints.collect(), usize::from(width)),
-        });
-        let drawn: Vec<ChooserLine> = lines
-            .into_iter()
-            .map(|line| match line {
-                Line::Heading(heading) | Line::Setting(heading) => ChooserLine::Heading(heading),
-                Line::Said(said) => ChooserLine::Said(said),
-                Line::Choice { mark: at, name, said, chosen } => {
-                    ChooserLine::Choice { name, description: said, chosen, on_cursor: Some(at) == mark }
-                }
-            })
-            .collect();
-        let searching = if self.page.is_none() { SEARCH_ROWS } else { 0 };
-        let room = usize::from(height).saturating_sub(1 + searching + self.named.rows() + notice_rows);
-        draw_choices(app, &self.rows, &drawn, &self.window, room, inside, &theme);
-    }
-
-    /// What is typed goes to the search while the sections show, and the search shows only then.
-    fn keep_keyboard(&self, app: &App) {
-        let searches = self.page.is_none();
-        self.typing.visible(searches);
-        if searches && !self.input.is_focused() {
-            self.input.focus();
-        } else if !searches && self.input.is_focused() {
-            app.blur();
-        }
-    }
-
-    fn lines(&self, app: &App, held: &SettingsValues, inside: usize) -> Vec<Line> {
-        let Some(page) = self.page else {
-            return settings::search(&self.input.value(), |section| self.page_lines(app, held, inside, section));
-        };
-        if let Some(editor) = &self.environment {
-            return environment::lines(editor, app, held, inside, self.cursor);
-        }
-        self.page_lines(app, held, inside, page)
-    }
-
-    fn page_lines(&self, app: &App, held: &SettingsValues, inside: usize, page: Section) -> Vec<Line> {
+    fn page_lines(&self, app: &App, held: &SettingsValues, inside: usize, page: Section, indexing: bool) -> Vec<Line> {
         let choice = |act: Act, name: &str, said: String, chosen: bool| Line::Choice {
             mark: Mark::Act(act),
             name: name.to_owned(),
@@ -631,9 +620,12 @@ impl Settings {
         match page {
             Section::General => {
                 let modes = notify::Mode::ALL.into_iter();
-                let notifications = [Line::Setting("Thread notifications".to_owned())].into_iter().chain(
-                    modes.map(|mode| choice(Act::Notify(mode), mode.label(), String::new(), held.notify == mode)),
-                );
+                let notifications = [
+                    Line::setting("Thread notifications"),
+                    Line::Said("How this terminal alerts you when a thread needs attention.".into()),
+                ]
+                .into_iter()
+                .chain(modes.map(|mode| choice(Act::Notify(mode), mode.label(), String::new(), held.notify == mode)));
                 let lane = format!("{LANE} columns. The default");
                 let page = General {
                     theme: held.theme,
@@ -649,46 +641,23 @@ impl Settings {
                 lines = settings::general(page, &fit);
             }
             Section::Configuration => {
-                let can_run = held.providers.iter().any(|host| {
-                    host.machine == self.configuration.machine() && !host.controller && host.accounts.is_some()
-                });
-                lines = self.configuration.lines(&fit, can_run);
+                lines = self.configuration.lines(&fit, &held.providers);
                 if let Some(input) = &self.configuration.input {
                     lines.extend(wrapped(app, &format!("{}▏", input.path), inside).into_iter().map(Line::Said));
                 }
             }
             Section::Updates => {
-                let confirming_all =
-                    matches!(self.asking.as_ref().map(|a| a.act), Some(Act::Manage(Manage::Install(None))));
-                lines = self.updates.lines(&fit, confirming_all, (Act::StartupChecks, held.startup_checks));
+                lines = self.updates.lines(&fit, (Act::StartupChecks, held.startup_checks));
             }
-            Section::Providers => {
-                let pending = |choice| self.provider_pending(Act::Chose(choice));
-                let model_name = |agent: &str, model: &str| held.models.name(held.on, agent, model);
-                let page = Providers {
-                    hosts: &held.providers,
-                    on: held.on,
-                    writer: held.writer.as_ref(),
-                    refreshed: &self.refreshed,
-                    pending: &pending,
-                    model_name: &model_name,
-                };
-                lines = settings::providers(&page, &fit);
-            }
+            Section::Accounts => lines = self.logins.lines(&held.providers, &self.sign_ins, &fit),
+            Section::Providers => lines = self.providers(held, &fit, indexing),
             Section::Threads => lines = settings::threads(held.mode, held.agents_start_fast),
             Section::Projects if let Some(homing) = self.homing => {
                 if let Some(project) = projects::homing(&held.projects, homing) {
                     lines = projects::homes(project);
                 }
             }
-            Section::Projects => {
-                let starts_on = |machine, defaults: &Defaults| {
-                    projects::starts_on(defaults, |model| {
-                        one_line(app, &held.models.name(machine, &model.agent, &model.model))
-                    })
-                };
-                lines = projects::projects(&held.projects, &starts_on, &fit);
-            }
+            Section::Projects => lines = self.projects(held, &fit, indexing),
             // Sections shown in a view apart never open here.
             _ => {}
         }
@@ -722,11 +691,18 @@ impl Fit for TerminalFit<'_> {
 
 impl Dialog for Settings {
     fn has_input(&self) -> bool {
-        self.configuration.input.is_some() || self.environment.as_ref().is_some_and(Environment::editing)
+        self.logins.showing()
+            || self.configuration.input.is_some()
+            || self.environment.as_ref().is_some_and(Environment::editing)
+            || self.adding.page().is_some_and(|page| page.typing())
     }
 
     fn hidden(&mut self, _: &App, around: &mut dyn DialogSurroundings) {
+        self.sign_ins.hide();
+        self.logins.close(&mut SigningIn(around));
+        self.rows.clear();
         self.close_environment(around);
+        self.close_adding(around);
     }
 
     fn view(&self) -> &View {
@@ -738,7 +714,7 @@ impl Dialog for Settings {
     }
 
     fn opened_by(&self) -> Option<Command> {
-        Some(Command::Settings)
+        self.asking.is_none().then_some(Command::Settings)
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
@@ -753,6 +729,20 @@ impl Dialog for Settings {
     }
 
     fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if self.logins.showing() {
+            if key.kind != KeyEventKind::Release {
+                if key.matches("pageup") || key.matches("pagedown") {
+                    self.window.scroll(if key.matches("pageup") { -5 } else { 5 });
+                } else {
+                    let from_chat = self.logins.from_chat();
+                    self.logins.key(&press(key), &mut SigningIn(around));
+                    if from_chat && !self.logins.showing() {
+                        return DialogOutcome::Close;
+                    }
+                }
+            }
+            return DialogOutcome::Took;
+        }
         let choice = Settings::key(self, app, key, back);
         if let Some(Act::Remove(project)) = self.asking.as_ref().map(|asking| asking.act)
             && !around.list().has_listed(project.machine)
@@ -775,8 +765,21 @@ impl Dialog for Settings {
             return DialogOutcome::Took;
         }
         match choice {
+            Some(SettingsChoice::Act(Act::Chose(Choice::Login(action)))) => {
+                self.sign_ins.hide();
+                let providers = around.held(app).providers;
+                self.logins.act(action, &providers, &mut SigningIn(around));
+                if self.logins.showing() {
+                    self.window.to_first();
+                }
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(Act::Environment(edit))) => {
                 self.edit_environment(edit, around);
+                DialogOutcome::Took
+            }
+            Some(SettingsChoice::Act(Act::Adding(add))) => {
+                self.add(app, add, around);
                 DialogOutcome::Took
             }
             Some(SettingsChoice::Act(Act::Chose(Choice::EditGroup(group)))) => {
@@ -784,7 +787,9 @@ impl Dialog for Settings {
                 DialogOutcome::Took
             }
             Some(SettingsChoice::Act(
-                act @ Act::Chose(Choice::Provider(machine, _) | Choice::RefreshProviders(machine)),
+                act @ Act::Chose(
+                    Choice::Provider(machine, _) | Choice::ShowAccounts(machine, _) | Choice::RefreshProviders(machine),
+                ),
             )) => {
                 if key.kind != KeyEventKind::Repeat && !self.provider_pending(act) {
                     self.provider_action(machine, act, around);
@@ -804,9 +809,13 @@ impl Dialog for Settings {
         }
     }
 
-    fn paste(&mut self, _app: &App, text: &str) -> DialogOutcome {
-        if let Some(editor) = &mut self.environment {
+    fn paste(&mut self, _app: &App, text: &str, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if self.logins.showing() {
+            self.logins.input(text.as_bytes().to_vec(), &mut SigningIn(around));
+        } else if let Some(editor) = &mut self.environment {
             editor.paste(text);
+        } else if let Some(page) = self.adding.page_mut() {
+            page.paste(text);
         } else if let Some(input) = &mut self.configuration.input {
             input.path.extend(text.chars().filter(|c| !c.is_control()));
         }
@@ -814,16 +823,29 @@ impl Dialog for Settings {
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        if self.asking.is_some() || self.environment.as_ref().is_some_and(Environment::typing) {
+        if self.asking.is_some()
+            || self.environment.as_ref().is_some_and(Environment::typing)
+            || self.adding.page().is_some_and(|page| page.typing())
+        {
             return None;
         }
-        let mark = self.window.pointed(row).and_then(|at| self.marks.get(at).copied())?;
+        let mark = self.window.pointed(row)?;
+        if mark == Mark::Act(Act::Chose(Choice::Login(settings::logins::Action::Browser))) {
+            return crate::keys::key_named("ctrl+o").map(PointerAction::Press);
+        }
+        if self.page.is_none() {
+            let Some(Mark::Section(section)) = self.at else { return None };
+            // Keep the controls drawn in the preview so this press opens the correct picker.
+            self.page = Some(section);
+        }
         self.put(mark);
         Some(PointerAction::enter())
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
-        Settings::draw(self, app, &around.held(app), around.list());
+        let mut held = around.held(app);
+        self.adding.follow(&mut held.projects);
+        Settings::draw(self, app, &held, around.list());
     }
 }
 
@@ -839,6 +861,13 @@ impl Settings {
 
     fn provider_action(&mut self, machine: Machine, act: Act, cx: &mut dyn DialogSurroundings) {
         let sent = match act {
+            Act::Chose(Choice::ShowAccounts(_, reveal)) => {
+                if let Some(offer) = cx.model().offered(machine).filter(|_| cx.up(machine)) {
+                    let ask = |asked| reveal_asked(cx, machine, asked);
+                    self.sign_ins.toggle(machine, reveal, &offer.accounts, &offer.proxies, ask);
+                }
+                return;
+            }
             Act::Chose(Choice::Provider(_, index)) => {
                 let account = cx
                     .model()
@@ -857,6 +886,9 @@ impl Settings {
         self.refreshed.remove(&machine);
         match sent {
             Ok(ticket) => {
+                if matches!(act, Act::Chose(Choice::RefreshProviders(_))) {
+                    self.sign_ins.refreshing(machine, ticket);
+                }
                 cx.hear(ticket);
                 self.provider_requests.push((ticket, act));
             }
@@ -875,7 +907,8 @@ impl Settings {
         if !around.list().can_prefer(of, to) {
             return self.tell("This checkout is no longer available.");
         }
-        (self.homing, self.cursor) = (None, Some(Act::Home(of)));
+        self.homing = None;
+        self.return_to(Act::Home(of));
         if let Err(why) = self.preferences.choose(to, around) {
             self.tell(why);
         }
@@ -886,7 +919,9 @@ impl Settings {
 impl Feature for Settings {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         match command {
-            Command::Defaults => matches!(model.listed(), Some(Listed::Projects(Some(_)))),
+            Command::SignIn => model.reachable() && logins::agent(model).is_some(),
+            Command::ProjectSettings => matches!(model.listed(), Some(Listed::Projects(Some(_)))),
+            Command::AddToMachine => !model.starting() && model.project_to_add().is_some(),
             _ => !model.starting(),
         }
     }
@@ -909,9 +944,14 @@ impl Feature for Settings {
         if !cx.model().has_keys() {
             return false;
         }
+        let on = cx.model().on();
+        let hosts = hosts(app, cx.daemons(), on);
+        self.sign_ins.follow(&hosts, |machine, asked| reveal_asked(cx, machine, asked));
+        if self.page == Some(Section::Accounts) {
+            self.logins.follow(&hosts, &mut SigningIn(cx));
+        }
         if self.page == Some(Section::Configuration) {
             self.configuration.follow_group(&mut Configuring { app, cx });
-            cx.daemons().connect(self.configuration.machine());
         }
         if let Some((pending, machine)) = self.pending_project.take() {
             let listed = cx.daemons().thread_list().read().listed.contains(&machine);
@@ -930,15 +970,20 @@ impl Feature for Settings {
                 }
             }
         }
-        if self.page == Some(Section::Providers) {
+        if self.detail == Some(Detail::Host(cx.model().on())) {
             let on = cx.model().on();
-            if let Some(writer) = cx.model().offered(on).and_then(|offered| offered.writer) {
-                cx.daemons().ask_models(on, writer.writer.agent);
+            if let Some(offer) = cx.model().offered(on).and_then(|offered| offered.writer)
+                && let Some(agent) = offer.agent()
+            {
+                cx.daemons().ask_models(on, agent.to_owned());
             }
-        } else if self.page == Some(Section::Projects) && self.environment.is_none() {
+        } else if let Some(Detail::Project(target)) = self.detail
+            && self.environment.is_none()
+        {
             let list = cx.daemons().thread_list().read();
             for (at, project) in &list.projects {
-                if list.listed.contains(&at.machine)
+                if *at == target
+                    && list.listed.contains(&at.machine)
                     && let Some(model) = &project.defaults.model
                 {
                     cx.daemons().ask_models(at.machine, model.agent.clone());
@@ -948,15 +993,30 @@ impl Feature for Settings {
         false
     }
 
-    fn run(&mut self, _: &App, command: Command, cx: &mut dyn Context) {
+    fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         let listed = cx.model().listed();
         match (command, listed) {
-            (Command::Defaults, Some(Listed::Projects(Some(project)))) => {
-                self.open(Section::Projects, true);
-                self.enter(Section::Projects);
-                self.choose(Act::Project(project));
+            (Command::ProjectSettings, Some(Listed::Projects(Some(project)))) => {
+                self.open_project(project, true);
                 cx.cover(DialogKind::Settings);
-                cx.queue(Ask::ChooseDefaults(project));
+            }
+            (Command::AddToMachine, _) => {
+                if let Some(project) = cx.model().project_to_add() {
+                    cx.queue(Ask::OpenDialog(DialogOpen::AddProject(project)));
+                }
+            }
+            (Command::SignIn, _) => {
+                let on = cx.model().on();
+                let Some(agent) = logins::agent(&cx.model()) else { return };
+                let Some(host) = hosts(app, cx.daemons(), on).into_iter().find(|host| host.machine == on) else {
+                    return;
+                };
+                self.open(Section::Accounts, false);
+                self.enter(Section::Accounts);
+                if let Err(reason) = self.logins.sign_in(&host, &agent, &mut SigningIn(cx)) {
+                    self.tell(reason);
+                }
+                cx.cover(DialogKind::Settings);
             }
             (Command::Settings, _) => {
                 self.open(Section::General, listed.is_some());
@@ -967,7 +1027,9 @@ impl Feature for Settings {
                 self.open(Section::Updates, listed.is_some());
                 self.enter(Section::Updates);
                 cx.cover(DialogKind::Settings);
-                if !reviewing {
+                if reviewing {
+                    self.updates.run(Manage::Enter, &mut Releasing(cx));
+                } else {
                     self.updates.look(&mut Releasing(cx));
                 }
             }
@@ -976,10 +1038,18 @@ impl Feature for Settings {
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
+        if self.logins.heard(ticket, updates::answered(&answer)) {
+            cx.keep_hearing(ticket, machine);
+            return;
+        }
+        self.sign_ins.heard(ticket, updates::answered(&answer), |on, asked| reveal_asked(cx, on, asked));
         if let Some(editor) = &mut self.environment
             && editor.waiting_for(ticket)
         {
             self.said = environment::heard(editor, app, answer);
+            return;
+        }
+        if self.heard_adding(app, ticket, machine, &answer, cx) {
             return;
         }
         if self.preference_request == Some(ticket) {
@@ -1051,6 +1121,16 @@ impl Feature for Settings {
     }
 }
 
+fn reveal_asked(cx: &mut dyn Context, machine: Machine, asked: settings::Revealed) -> Option<Ticket> {
+    let ticket = match asked {
+        settings::Revealed::SignIn(agent) => cx.daemons().provider_sign_in(machine, agent),
+        settings::Revealed::Pooled(connection) => cx.daemons().pooled_accounts(machine, connection),
+    };
+    let ticket = ticket.ok()?;
+    cx.hear(ticket);
+    Some(ticket)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::testing::*;
@@ -1063,7 +1143,7 @@ mod tests {
     #[test]
     fn the_mode_for_new_threads_reaches_the_daemon_and_shows_as_the_daemon_holds_it() {
         let (app, sent) = listing(100, 30, threads());
-        in_settings(&app, &["Threads", "Supervised"]);
+        in_settings(&app, &["Threads", "Permissions", "Supervised"]);
         app.proxy().send(WorkspaceUpdate::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None }).unwrap();
         let told = settled(&app);
 
@@ -1077,19 +1157,17 @@ mod tests {
             modes_sent,
             [ClientMessage::SetDefaultMode(request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired })]
         );
-        let chosen: Vec<_> = told.lines().filter(|line| line.contains('●')).collect();
-        assert!(matches!(&chosen[..], [line, _] if line.contains("Auto-accept edits")), "{told}");
+        assert!(told.lines().any(|line| line.contains("Permissions") && line.contains("Auto-accept edits")), "{told}");
     }
 
     /// Opened at another setting's rows, Enter would change that one instead.
     #[test]
     fn a_setting_found_by_search_opens_at_its_own_rows() {
         let (app, sent) = listing(100, 30, threads());
-        app.press("alt+,");
+        crate::testing::shortcut(&app, "s s");
         app.type_text("fast mode");
         settled(&app);
         app.press("enter");
-        app.press("down");
         app.press("enter");
         settled(&app);
 
@@ -1102,7 +1180,7 @@ mod tests {
         let empty = project("/srv/empty");
         app.proxy().send(WorkspaceUpdate::ProjectListed { project: empty.clone() }).unwrap();
         settled(&app);
-        in_settings(&app, &["Projects", "Remove project"]);
+        in_settings(&app, &["Projects", "empty", "Remove project"]);
         let asked = settled(&app);
         app.press("enter");
         let sent_early = sent.borrow().clone();
@@ -1144,7 +1222,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        in_settings(&app, &["Projects", "Remove checkout on mini"]);
+        in_settings(&app, &["Projects", "atlas", "Remove project on mini"]);
         app.press("right");
         app.press("enter");
         assert!(removals().is_empty());
@@ -1200,7 +1278,7 @@ mod tests {
             let projects = vec![ProjectRepository { project: project_of(folder), repository }];
             app.proxy().send(FromMachine { machine, said: lithium_testing::reply(request, Ok(projects)) }).unwrap();
         }
-        in_settings(&app, &["Projects", "Preferred machine", "mini"]);
+        in_settings(&app, &["Projects", "Atlas", "Preferred machine", "mini"]);
         app.press("right");
         app.press("enter");
         settled(&app);

@@ -1,4 +1,4 @@
-use lithium_protocol::machines::{CODE_LABEL, HANDSHAKE_FRAME, PROLOGUE, PairingCode, TAILNET_PAIRING};
+use lithium_protocol::machines::{CODE_LABEL, HANDSHAKE_FRAME, PROLOGUE, PairingCode};
 use snow::params::{DHChoice, HashChoice};
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 use std::fmt;
@@ -102,8 +102,8 @@ pub(super) fn known_handshake(
     .map_err(failed)
 }
 
-pub(super) fn tailnet_handshake(own: &PrivateKey, initiator: bool) -> io::Result<snow::HandshakeState> {
-    let prologue = prologue(TAILNET_PAIRING);
+pub(super) fn tailnet_handshake(first: u8, own: &PrivateKey, initiator: bool) -> io::Result<snow::HandshakeState> {
+    let prologue = prologue(first);
     let builder = snow::Builder::new(TAILNET_PATTERN.parse().expect("the pattern of a pairing over Tailscale parses"))
         .local_private_key(&own.0)
         .and_then(|builder| builder.prologue(&prologue))

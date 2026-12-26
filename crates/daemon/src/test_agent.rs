@@ -1,4 +1,4 @@
-use crate::agent::{Agent, FromUser, Lister, RewindFuture, Turn, TurnFuture, TurnStart};
+use crate::agent::{Agent, FromUser, GoesOn, Lister, RewindFuture, Turn, TurnFuture, TurnStart};
 use lithium_protocol::{ItemId, ItemKind, Model, ModelList, ModelOption, OptionValue};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -64,7 +64,7 @@ impl Agent for TestAgent {
                     }
                     action = turn.from_user() => match action {
                         FromUser::Interrupt => return Ok(()),
-                        FromUser::Steer(message) if turn.steer(message).is_some() => {
+                        FromUser::Steer(message) | FromUser::Notice(message) if turn.steer(message).is_some() => {
                             turn.steered(message);
                             let answering = turn.start_item(ItemKind::AssistantText, "");
                             turn.complete(std::mem::replace(&mut reply, answering));
@@ -86,6 +86,6 @@ impl Agent for TestAgent {
     }
 
     fn rewind(&mut self, _to: ItemId, _kept: usize) -> RewindFuture<'_> {
-        Box::pin(std::future::ready(Ok(())))
+        Box::pin(std::future::ready(Ok(GoesOn::InPlace)))
     }
 }

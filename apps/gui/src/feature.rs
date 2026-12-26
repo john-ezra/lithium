@@ -1,5 +1,5 @@
 //! What a part of the window is, and what it may ask of the shell around it: the contract every feature slice builds
-//! to. `docs/TECHNICAL.md` says the same in short.
+//! to.
 //!
 //! # Views and features
 //!
@@ -76,16 +76,20 @@
 //! widget that has it: a view takes the keys by focusing itself, and one that can be clicked focuses itself on the
 //! click, so the keys always go where the user last put them.
 //!
-//! The keys are a window's: Ctrl+C copies and Ctrl+Q quits, and Ctrl+V pastes text into a field, or an image into
-//! the message box as an attachment. Cut, select all and undo are the text field's own, which no command takes.
+//! The app has the terminal interface's keys and no others: the leader, then a thing's letter, then an action's, with
+//! the shell showing the list the keys so far have opened, and the few keys pressed on their own that move, scroll or
+//! choose. A view's own keys move, edit or choose inside it, and its hints name each command by its place under the
+//! leader. What a window adds is its text fields': copy, cut, paste, select all and undo, which no command takes, with
+//! a picture pasted into the message box attached.
 use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::shown::PaneOf;
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, Image, Keystroke, Render,
-    Subscription, Window,
+    AnyView, App, AppContext, Context, Div, Entity, EntityId, EventEmitter, FocusHandle, Image, Keystroke,
+    ParentElement, Render, StyleRefinement, Styled, Subscription, Window, div,
 };
 use lithium_client::agents::AgentGroup;
 use lithium_client::client::Notice;
+use lithium_client::daemons::Page;
 use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
 use lithium_client::listing::DraftId;
@@ -208,9 +212,9 @@ pub enum Word {
     Organize(ThreadAt, OrganizeAction),
     /// The projects list says the project, by the name it showed by, is removed.
     Removed(String),
-    /// The message box sends the `/goal` command the goal dialog made, to the page's thread or as the first message of
-    /// the new thread the page shows, where it still can.
-    Goal(String),
+    /// The box of the chat the goal dialog acted on sends the `/goal` command it made, to the chat's thread or as the
+    /// first message of its new thread, where it still can.
+    Goal(Page, String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
     /// On first use, browse the machine's folders or select one of its projects.
@@ -221,6 +225,9 @@ pub enum Word {
     /// The projects list, which has the keys, asks whether the page's new thread goes, and gives the keys back to the
     /// page once it is answered.
     DiscardDraft,
+    /// The leader was pressed: a menu a view has up over its own rows goes, for the leader's lists to act on what it
+    /// was opened for.
+    Led,
     /// A shared preference kept on this machine changed, so that what is in force may have, as
     /// [`crate::preferences::in_force`] reads it.
     Preferences,
@@ -243,10 +250,10 @@ pub enum SaidIn {
     Settings,
 }
 
-/// What a view asks the user before it does what cannot be taken back, in a dialog over everything, as T3 Code asks in
-/// its confirm dialog and the terminal interface in its own: a button for each named choice, the first of them the safe
-/// one, which backs out and is chosen as the dialog opens. The arrow keys or a click move the choice, Enter or a click
-/// on the chosen button makes it, and Escape backs out, as [`lithium_client::confirm`] has every app choose.
+/// What a view asks the user before it does what cannot be taken back, in a dialog over everything, as the terminal
+/// interface asks in its own: a button for each named choice, the first of them the safe one, which backs out and is
+/// chosen as the dialog opens. The arrow keys or a click move the choice, Enter or a click on the chosen button makes
+/// it, and Escape backs out, as [`lithium_client::confirm`] has every app choose.
 ///
 /// A choice beside going on, as deleting a thread with its worktree beside deleting it alone, is one more name:
 ///
@@ -263,6 +270,7 @@ pub struct Confirmation {
     pub question: Question,
     /// What going on costs, under the question.
     pub says: String,
+    pub updates: Option<Box<lithium_client::settings::UpdateReview>>,
     /// The word of each button, left to right: first the safe one, as "Keep", then each way on, as "Delete".
     pub choices: Vec<String>,
     /// What going on loses that no later step brings back, as a worktree's uncommitted changes, said in the warning
@@ -277,7 +285,7 @@ impl Confirmation {
         choices: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         let choices = choices.into_iter().map(Into::into).collect();
-        Self { question: question.into(), says: says.into(), choices, warns: None }
+        Self { question: question.into(), says: says.into(), choices, warns: None, updates: None }
     }
 
     pub fn warning(self, warns: Option<String>) -> Self {
@@ -318,22 +326,24 @@ impl From<&str> for Question {
 pub enum Opening {
     /// A dialog its kind says all of.
     Plain(DialogKind),
-    /// The palette, as search or open on its keys, with each command listed as it stands under the palette, and the
-    /// keys of what had them. The shell makes this of [`Opening::Plain`] with [`DialogKind::Search`] or
-    /// [`DialogKind::Keys`].
-    Palette(DialogKind, Vec<Offered>, KeysOrigin),
+    /// The palette, as the command that shows it has it: search, search among the commands alone, or the keys view.
+    /// With each command listed as it stands under the palette, and the keys of what had them. The shell makes this
+    /// of the command run, or of [`Opening::Plain`] with [`DialogKind::Search`] or [`DialogKind::Keys`].
+    Palette(Command, Vec<Offered>, KeysOrigin),
     /// The chooser, choosing what the command chooses, for the thread named or else the page's.
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
-    /// Issues, at the personal API key that connects Linear, as Settings > Source control & issues opens it.
+    /// Sign in to the account the conversation uses.
+    SignIn(Machine, String),
+    /// Issues, at the personal API key that connects Linear, as Settings > Linear opens it.
     LinearKey,
     /// First launch offers where to work. Other openings go straight to the agent picker.
     Welcome { on: Machine, first: bool },
     /// Continue where setup left off, waiting for the chosen machine if necessary.
     ResumeSetup,
     /// The machines page at adding a machine, as pairing opens it, where Settings opens it at the group's machines.
-    Pairing,
+    Pairing(Command),
     /// A private request of the thread, by its id: a secret to save, or a step of project setup to approve.
     Private(ThreadAt, SendId),
     /// The agents' view, the group shown whole, as the details column's row that counts the rest opens it.
@@ -343,9 +353,8 @@ pub enum Opening {
     Defaults(ProjectAt),
     /// Settings, open at the projects page on the project's row for its new threads.
     Project(ProjectAt),
-    /// Settings as [`Opening::Project`] opens it, choosing the project's defaults there at once, as setting a project's
-    /// defaults from the projects column does.
-    ProjectDefaults(ProjectAt),
+    /// Settings, adding the project to another machine.
+    AddProject(ProjectAt),
     /// Pictures shown large, one at a time.
     Large(Enlarged),
 }
@@ -364,11 +373,13 @@ pub struct Enlarged {
 impl Opening {
     pub fn kind(&self) -> DialogKind {
         match self {
-            Self::Plain(kind) | Self::Palette(kind, ..) => *kind,
+            Self::Plain(kind) => *kind,
+            Self::Palette(Command::Keys, ..) => DialogKind::Keys,
+            Self::Palette(..) => DialogKind::Search,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
-            Self::Settings(_) | Self::Project(_) | Self::ProjectDefaults(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::SignIn(..) | Self::Project(_) | Self::AddProject(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
-            Self::Pairing => DialogKind::Machines,
+            Self::Pairing(_) => DialogKind::Machines,
             Self::Private(..) => DialogKind::Private,
             Self::Agents(_) => DialogKind::Agents,
             Self::LinearKey => DialogKind::Issues,
@@ -392,13 +403,23 @@ pub enum Ask {
     /// The page shows the thread, opening it where the library holds no copy of it.
     Open(ThreadAt),
     /// As [`Ask::Open`], and where `find` names a message, find shows the words there.
-    Found { thread: ThreadAt, find: Option<(String, ItemId)> },
+    Found {
+        thread: ThreadAt,
+        find: Option<(String, ItemId)>,
+    },
     /// The page leaves the thread, where it still shows it, for `to` or, with none, a new thread in its project.
-    Leave { thread: ThreadAt, to: Option<ThreadAt> },
+    Leave {
+        thread: ThreadAt,
+        to: Option<ThreadAt>,
+    },
     /// A new thread's page, in the project of the page shown.
     NewHere,
     /// A new thread's page in the folder, with `text` in its box.
-    New { machine: Machine, folder: String, text: Option<String> },
+    New {
+        machine: Machine,
+        folder: String,
+        text: Option<String>,
+    },
     /// The page shows the new thread put aside, putting aside the one it showed.
     OpenDraft(DraftId),
     /// Where the page's new thread is a draft, the projects list asks whether it goes, on its row and with the keys,
@@ -406,22 +427,34 @@ pub enum Ask {
     ConfirmDiscardDraft,
     /// What the page's new thread holds goes, and so does its row, as it is no longer one the user asked for.
     DiscardDraft,
-    /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it.
-    ShowNew(Machine),
+    /// The new thread's page on the machine, showing the new thread as it stands, which was set up for it, and saying
+    /// this on it.
+    ShowNew {
+        machine: Machine,
+        said: String,
+    },
     /// The page goes to the project: its thread last shown, or its most lately active, or a new thread in it.
     Enter(ProjectAt),
     /// Where setup continues after enabling an agent or reaching a newly paired machine.
     FirstWorkspace(Machine, lithium_client::welcome::Next),
+    GroupProjects,
     /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows.
-    MoveNew { machine: Machine, folder: String },
+    MoveNew {
+        machine: Machine,
+        folder: String,
+    },
     /// The new thread the page shows starts, with `text` as its first message or else what its box holds: `alone` in
     /// no project, and with `then_new` a new thread's page follows once it has, in place of the thread it makes.
-    Start { alone: bool, then_new: bool, text: Option<String> },
+    Start {
+        alone: bool,
+        then_new: bool,
+        text: Option<String>,
+    },
     /// Said on the page, under its bar.
     Note(String),
-    /// What is said on the page goes.
-    ClearNotes,
-    /// Said of the thread: on the page where it shows, and else kept until it does.
+    /// What is said on the page, or on a side chat's, goes.
+    ClearNotes(Page),
+    /// Said of the thread: on the page where it shows, on its own where it is a side chat, and else kept until it shows.
     Tell(ThreadAt, String),
     /// The pane showing this shows beside the page, opening it.
     OpenPane(PaneOf),
@@ -450,6 +483,12 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     fn run(&mut self, _command: Command, _window: &mut Window, _cx: &mut Context<Self>) {}
 
+    /// Of the projects column: what the row the command would act on now is called, which the leader's list names
+    /// over its actions. `None` where it would act on none.
+    fn acts_on(&self, _command: Command, _cx: &App) -> Option<String> {
+        None
+    }
+
     /// A key offered to the view where the keys go down to it, the table's commands it lets through having passed it
     /// by. Says whether it took it; one no view takes goes on to what GPUI has focused, which types it.
     fn key(&mut self, _keystroke: &Keystroke, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
@@ -476,8 +515,8 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
 
     /// The keys it names, the most useful first, as the last give way where room runs short. The shell names them where
     /// the view is, while it has the keys: inside the projects column, under a dialog's panel, or on the line at the
-    /// foot of the thread's pane. A pane beside the thread names its own at its foot whether or not it has the keys, as
-    /// the terminal interface's do.
+    /// foot of the pane that shows a thread's page. Any other pane names its own at its foot whether or not it has the
+    /// keys, as the terminal interface's do.
     fn hints(&self, _cx: &App) -> Vec<Hint> {
         Vec::new()
     }
@@ -530,6 +569,12 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         None
     }
 
+    /// Of a view in a pane, whether it shows a page as the thread's own pane does, as a side chat's does: the page's bar
+    /// stands in place of the pane's, and its keys are named on the page's line while it has them.
+    fn shows_page(&self, _cx: &App) -> bool {
+        false
+    }
+
     /// Of the page: the paths of the files its replies shown name, in the order they read, which "Show in this pane"
     /// offers as the terminal interface's does. Only the page is asked, as the pane menu opens.
     fn files_named(&self, _cx: &App) -> Vec<String> {
@@ -578,6 +623,7 @@ trait Held {
     fn available(&self, command: Command, cx: &App) -> bool;
     fn title(&self, command: Command, cx: &App) -> &'static str;
     fn run(&self, command: Command, window: &mut Window, cx: &mut App);
+    fn acts_on(&self, command: Command, cx: &App) -> Option<String>;
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
     fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
     fn key_state(&self, cx: &App) -> KeyState;
@@ -590,6 +636,7 @@ trait Held {
     fn left_notes(&self, cx: &App) -> Vec<String>;
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str>;
     fn bar(&self, cx: &App) -> Option<PaneBar>;
+    fn shows_page(&self, cx: &App) -> bool;
     fn files_named(&self, cx: &App) -> Vec<String>;
     fn opened(&self, opening: &Opening, window: &mut Window, cx: &mut App);
     fn closed(&self, cx: &mut App);
@@ -607,6 +654,10 @@ impl<V: View> Held for Entity<V> {
 
     fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
         self.update(cx, |view, cx| view.run(command, window, cx));
+    }
+
+    fn acts_on(&self, command: Command, cx: &App) -> Option<String> {
+        self.read(cx).acts_on(command, cx)
     }
 
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
@@ -657,6 +708,10 @@ impl<V: View> Held for Entity<V> {
         self.read(cx).bar(cx)
     }
 
+    fn shows_page(&self, cx: &App) -> bool {
+        self.read(cx).shows_page(cx)
+    }
+
     fn files_named(&self, cx: &App) -> Vec<String> {
         self.read(cx).files_named(cx)
     }
@@ -699,6 +754,10 @@ impl Registered {
 
     pub fn run(&self, command: Command, window: &mut Window, cx: &mut App) {
         self.held.run(command, window, cx);
+    }
+
+    pub fn acts_on(&self, command: Command, cx: &App) -> Option<String> {
+        self.held.acts_on(command, cx)
     }
 
     pub fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
@@ -749,6 +808,10 @@ impl Registered {
         self.held.bar(cx)
     }
 
+    pub fn shows_page(&self, cx: &App) -> bool {
+        self.held.shows_page(cx)
+    }
+
     pub fn files_named(&self, cx: &App) -> Vec<String> {
         self.held.files_named(cx)
     }
@@ -770,7 +833,8 @@ impl Registered {
     }
 }
 
-/// Every view the shell holds, in the order added.
+/// Every view the shell holds, in the order added; or, in a side chat's pane, those of the page it shows on, which this
+/// draws and offers keys as it does the window's.
 #[derive(Default)]
 pub struct Features {
     all: Vec<Registered>,
@@ -780,6 +844,11 @@ impl Features {
     /// Makes the feature, and has the shell hear what it asks.
     pub fn add<F: Feature, S: Asked>(&mut self, window: &mut Window, cx: &mut Context<S>) {
         let feature = cx.new(|cx| F::new(window, cx));
+        self.hold(feature, window, cx);
+    }
+
+    /// Holds a feature already made, as one made for a side chat.
+    pub fn hold<F: Feature, S: Asked>(&mut self, feature: Entity<F>, window: &mut Window, cx: &mut Context<S>) {
         self.all.push(Registered::of(feature, Some(F::PLACE), window, cx));
     }
 
@@ -808,5 +877,42 @@ impl Features {
         let mut owning = self.all.iter().filter(|view| view.owns(owner));
         let first = owning.clone().next();
         owning.find(|view| view.available(command, cx)).or(first)
+    }
+
+    /// What is open on the page.
+    pub fn open(&self, cx: &App) -> ThreadPane {
+        let mut page = ThreadPane::default();
+        for view in [Place::Page, Place::Request, Place::MessageBox].into_iter().filter_map(|place| self.at(place)) {
+            let open = view.key_state(cx).page;
+            page.finding |= open.finding;
+            page.menu |= open.menu;
+            page.choosing = page.choosing.or(open.choosing);
+            page.reviewing |= open.reviewing;
+        }
+        page
+    }
+
+    /// The view that hears the page's layer: the message box its menu, its own keys and recalling what was sent, the
+    /// request its review, and the page the rest.
+    pub fn hearing(&self, layer: PageLayer) -> Option<&Registered> {
+        self.at(match layer {
+            PageLayer::Menu | PageLayer::MessageBox | PageLayer::Typing => Place::MessageBox,
+            PageLayer::Review => Place::Request,
+            PageLayer::Find | PageLayer::Choosing(_) | PageLayer::Shown => Place::Page,
+        })
+    }
+
+    /// The page's bar and conversation, in the room its pane has left.
+    pub fn page(&self) -> Div {
+        let page = self.at(Place::Page).map(|page| page.view.clone().cached(StyleRefinement::default().size_full()));
+        div().flex_1().min_h_0().children(page)
+    }
+
+    /// What stands under the conversation: the activity line, what asks, and the message box. While the user reviews
+    /// what asks, the request takes the box's place, which keeps its draft.
+    pub fn page_foot(&self, cx: &App) -> impl Iterator<Item = AnyView> {
+        let boxed = (!self.open(cx).reviewing).then_some(Place::MessageBox);
+        let places = [Some(Place::Activity), Some(Place::Request), boxed].into_iter().flatten();
+        places.filter_map(|place| Some(self.at(place)?.view.clone()))
     }
 }

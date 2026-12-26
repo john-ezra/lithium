@@ -15,7 +15,7 @@ mod named;
 pub mod offers;
 
 pub use arrangement::{Adjustment, Arrangement, NoRoom, Proposed};
-pub use commands::{Standing, new_terminal, works};
+pub use commands::{Standing, new_terminal, title, works};
 pub use focus::{Focus, focus_to};
 pub use layout::{Area, Measures, PaneLayout, Space};
 pub use named::{FileId, PullRequestId};
@@ -455,7 +455,7 @@ impl Panes {
 
     /// The pane whose room a view opened shares, and the side of it the view takes: the pane that has the keys, or the
     /// largest companion where that one is too small to share. The conversation gives up room only while nothing is to
-    /// its right, as T3 Code's panel takes room from it once however many views the panel holds.
+    /// its right.
     fn gives_room(&self, space: Space) -> (Pane, PaneDirection) {
         let laid = PaneLayout::of(&self.tree, space);
         let first = match self.keys {

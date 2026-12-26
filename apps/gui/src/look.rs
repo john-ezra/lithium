@@ -44,6 +44,8 @@ pub struct Colors {
     pub foreground: Hsla,
     pub muted: Hsla,
     pub accent: Hsla,
+    pub fill: Hsla,
+    pub on_fill: Hsla,
     pub border: Hsla,
     pub selection: Hsla,
     pub highlight: Hsla,
@@ -78,6 +80,8 @@ impl Colors {
             foreground: hsla(palette.foreground),
             muted: hsla(palette.muted),
             accent: hsla(palette.accent),
+            fill: hsla(palette.fill),
+            on_fill: hsla(palette.on_fill),
             border: hsla(palette.border),
             selection: hsla(palette.selection),
             highlight: hsla(palette.highlight),
@@ -244,8 +248,8 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, sans: SharedStrin
     kit.muted_foreground = colors.muted;
     kit.accent = colors.highlight;
     kit.accent_foreground = colors.foreground;
-    kit.primary = colors.accent;
-    kit.primary_foreground = colors.background;
+    kit.primary = colors.fill;
+    kit.primary_foreground = colors.on_fill;
     kit.secondary = colors.raised;
     kit.secondary_foreground = colors.foreground;
     kit.popover = colors.surface;

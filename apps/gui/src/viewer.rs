@@ -1,8 +1,9 @@
 //! A file a thread names, read-only, in a pane beside the thread, as the terminal interface's viewer shows it: Source,
 //! its lines numbered and colored as its language says, or a Markdown file's Preview, rendered as a reply is, at full
-//! width or a readable line length; find; and the user's own editor at the line in sight. What it shows, what each
-//! key does and every word it says are the client library's, in [`lithium_client::viewer`]. The file is read on the
-//! thread's machine, through the client, since the daemon may run on another.
+//! width or a readable line length; an image as its picture, as large as the pane allows and never larger than it is;
+//! find; and the user's own editor at the line in sight. What it shows, what each key does and every word it says are
+//! the client library's, in [`lithium_client::viewer`]. The file is read on the thread's machine, through the client,
+//! since the daemon may run on another.
 
 mod finding;
 mod preview;
@@ -16,12 +17,12 @@ use crate::selecting;
 use crate::shown::Showing;
 use finding::Find;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
-    Render, Styled, Window, div,
+    App, AppContext as _, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton,
+    ObjectFit, ParentElement, Render, RenderImage, Styled, StyledImage as _, Task, Window, div, img, relative,
 };
 use gpui_component::input::Copy;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
-use lithium_client::conversation::links::{local, within};
+use lithium_client::conversation::links::{is_picture, local, within};
 use lithium_client::daemons::NotSent;
 use lithium_client::keys::{PaneKeys, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
@@ -32,10 +33,12 @@ use lithium_client::response::files::FilesResponse;
 use lithium_client::viewer::{self, Does, FileText, Read, Scroll, Standing};
 use preview::Preview;
 use source::Source;
+use std::sync::Arc;
 
 enum State {
     Reading,
     Read(FileText),
+    Picture(Arc<RenderImage>),
     Refused(String),
 }
 
@@ -45,6 +48,8 @@ pub struct Viewer {
     state: State,
     /// The latest read, until it is answered.
     asked: Option<Ticket>,
+    /// Decodes the image last read, until it shows. Another read ends it.
+    decoding: Option<Task<()>>,
     /// The line a link named, counted from one, marked once read.
     line: Option<u32>,
     /// Source shows, where Preview is offered.
@@ -68,6 +73,7 @@ impl Viewer {
             focus,
             state: State::Reading,
             asked: None,
+            decoding: None,
             line: None,
             source: false,
             readable: None,
@@ -75,8 +81,16 @@ impl Viewer {
             rows: Source::new(cx),
             preview: None,
         };
+        cx.on_release(|viewer, cx| viewer.stand(State::Reading, cx)).detach();
         viewer.read(cx);
         viewer
+    }
+
+    /// GPUI keeps a picture it has drawn until told that it is gone.
+    fn stand(&mut self, state: State, cx: &mut App) {
+        if let State::Picture(gone) = std::mem::replace(&mut self.state, state) {
+            cx.drop_image(gone, None);
+        }
     }
 
     /// The thread its file is read through, whose machine has it: the one beside the thread shown that it is known
@@ -90,15 +104,37 @@ impl Viewer {
         let daemons = Daemons::global(cx);
         let machines = daemons.snapshot().machines();
         let up = machines.into_iter().any(|state| state.machine == thread.machine && state.down.is_none());
-        self.asked = daemons.client().filter(|_| up).map(|client| client.read_file(thread, self.id.path()));
+        let path = self.id.path();
+        self.asked = daemons.client().filter(|_| up).map(|client| match is_picture(&path) {
+            true => client.read_picture(thread, path),
+            false => client.read_file(thread, path),
+        });
+        self.decoding = None;
         if self.asked.is_none() {
             self.not_read(if up { DROPPED } else { UNREACHED }, cx);
         }
     }
 
     fn not_read(&mut self, why: &str, cx: &mut Context<Self>) {
-        self.state = State::Refused(viewer::refused(why));
+        self.stand(State::Refused(viewer::refused(why)), cx);
         cx.notify();
+    }
+
+    /// Decodes the image apart from the window, which a large one would stall.
+    fn decode(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let Some(image) = crate::pictures::image(bytes.to_vec()) else { return self.not_read(viewer::UNDRAWN, cx) };
+        let renderer = cx.svg_renderer();
+        let decoded = cx.background_spawn(async move { image.to_image_data(renderer) });
+        self.decoding = Some(cx.spawn(async move |viewer, cx| {
+            let decoded = decoded.await;
+            let _ = viewer.update(cx, |viewer, cx| match decoded {
+                Ok(picture) => {
+                    viewer.stand(State::Picture(picture), cx);
+                    cx.notify();
+                }
+                Err(_) => viewer.not_read(viewer::UNDRAWN, cx),
+            });
+        }));
     }
 
     /// Only the latest request's answer is taken. One that failed leaves no earlier read in place, since the file may be
@@ -106,6 +142,11 @@ impl Viewer {
     fn answered(&mut self, outcome: &Outcome, cx: &mut Context<Self>) {
         let said = match outcome {
             Outcome::Response(Response::Files(FilesResponse::File(read))) => read.as_deref().map_err(String::as_str),
+            Outcome::Response(Response::Files(FilesResponse::Picture(Ok(bytes)))) => {
+                self.asked = None;
+                return self.decode(&bytes.0, cx);
+            }
+            Outcome::Response(Response::Files(FilesResponse::Picture(Err(why)))) => Err(why.as_str()),
             Outcome::Dropped => Err(DROPPED),
             Outcome::NotSent(NotSent::Down) => Err(UNREACHED),
             Outcome::NotSent(_) => Err(DROPPED),
@@ -127,7 +168,7 @@ impl Viewer {
             None if file.formatted() && viewer::is_markdown(&path) => Some(Preview::new(&file, cx)),
             _ => None,
         };
-        self.state = State::Read(file);
+        self.stand(State::Read(file), cx);
         if let Some(line) = self.line {
             self.rows.bring((line as usize).saturating_sub(1));
         }
@@ -254,9 +295,9 @@ impl Viewer {
 }
 
 impl View for Viewer {
-    /// Its find is its own, as the page's is the page's.
+    /// Its find is its own, as the page's is the page's. A picture has none.
     fn available(&self, command: Command, cx: &App) -> bool {
-        command == Command::Find && Showing::global(cx).page().thread().is_some()
+        command == Command::Find && Showing::global(cx).page().thread().is_some() && !is_picture(&self.id.path())
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
@@ -298,6 +339,10 @@ impl View for Viewer {
             State::Reading => Read::Reading,
             State::Refused(_) => Read::Refused,
             State::Read(file) => Read::Lines(file.count()),
+            State::Picture(picture) => {
+                let size = picture.size(0).map(|side| u32::try_from(side.0).unwrap_or_default());
+                Read::Picture(size.width, size.height)
+            }
         };
         let status = viewer::status(read, &self.standing(cx), on.as_deref(), down);
         let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
@@ -335,6 +380,7 @@ impl Render for Viewer {
         let body = match &self.state {
             State::Reading => said(viewer::READING, colors.muted),
             State::Refused(why) => said(why.clone(), colors.error),
+            State::Picture(picture) => pictured(picture.clone()),
             State::Read(_) => match self.previewing() {
                 Some(preview) => preview.render(self.readable(cx), cx).into_any_element(),
                 None => self.rows.render(window, cx).into_any_element(),
@@ -358,6 +404,13 @@ impl Render for Viewer {
             .child(div().flex_1().min_h_0().child(body))
             .children(find)
     }
+}
+
+/// The picture in the middle of the pane. Its name keeps the place an animated one has reached.
+fn pictured(picture: Arc<RenderImage>) -> gpui::AnyElement {
+    let picture = img(picture).id("picture").max_w(relative(1.)).max_h(relative(1.)).object_fit(ObjectFit::ScaleDown);
+    let stage = div().size_full().flex().items_center().justify_center().overflow_hidden().p(MARGIN);
+    stage.child(picture).into_any_element()
 }
 
 /// What shows in the file's place while it is not read: muted while it is read, and in the error color where it

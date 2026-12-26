@@ -1,3 +1,6 @@
+mod library;
+pub(in crate::machines::configuration) use library::LibraryFiles;
+
 use super::shown;
 use lithium_protocol::configuration::SkillDifference;
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, readlinkat, statat};
@@ -17,7 +20,7 @@ enum Item {
     Link(OsString),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(in crate::machines) struct Package {
     items: BTreeMap<PathBuf, Item>,
     pub name: Option<String>,
@@ -83,6 +86,14 @@ impl Package {
 
     /// Copy only inventoried entries. A parent replaced with a link during the copy cannot redirect a read.
     pub fn copy_to(&self, source: &Path, destination: &Path) -> io::Result<()> {
+        self.copy_files(source, destination)?;
+        if !self.identical(&Self::read(destination)?) {
+            return Err(io::Error::other("The staged package differs from the reviewed version."));
+        }
+        Ok(())
+    }
+
+    fn copy_files(&self, source: &Path, destination: &Path) -> io::Result<()> {
         let root = File::options().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(source)?;
         let flags = OFlags::CLOEXEC | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         for (path, item) in &self.items {
@@ -98,7 +109,7 @@ impl Package {
                     let mut file = File::from(openat(&parent, path.file_name().unwrap(), flags, Mode::empty())?);
                     let metadata = file.metadata()?;
                     if !metadata.is_file() {
-                        return Err(io::Error::other("The source changed during import."));
+                        return Err(io::Error::other("The source changed during the copy."));
                     }
                     let mut copy = File::options().create_new(true).write(true).mode(0o600).open(to)?;
                     io::copy(&mut file, &mut copy)?;
@@ -106,9 +117,6 @@ impl Package {
                     copy.sync_all()?;
                 }
             }
-        }
-        if !self.identical(&Self::read(destination)?) {
-            return Err(io::Error::other("The staged package differs from the reviewed version."));
         }
         Ok(())
     }
@@ -118,26 +126,32 @@ impl Package {
         if let Err(error) = package.visit(directory, Path::new(""), 0) {
             package.problems.push(error.to_string());
         }
-        for (path, item) in &package.items {
-            if let Item::Link(target) = item {
-                let mut parent = path.parent().unwrap().to_owned();
-                match package.resolve(root, &mut parent, Path::new(target), &mut 40) {
-                    Err(problem) => package.problems.push(format!("{} · {problem}", shown(path))),
-                    Ok(())
-                        if path == Path::new("SKILL.md")
-                            && !matches!(package.items.get(&parent), Some(Item::File { .. })) =>
-                    {
-                        package.problems.push("SKILL.md must point to a regular file".into());
-                    }
-                    Ok(()) => {}
-                }
-            }
-        }
+        package.problems.extend(package.link_problems(root));
         if package.problems.is_empty() && !package.items.contains_key(Path::new("SKILL.md")) {
             package.problems.push("Missing SKILL.md".into());
         }
         package.problems.sort();
         package
+    }
+
+    fn link_problems(&self, root: &Path) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (path, item) in &self.items {
+            if let Item::Link(target) = item {
+                let mut parent = path.parent().unwrap().to_owned();
+                match self.resolve(root, &mut parent, Path::new(target), &mut 40) {
+                    Err(problem) => problems.push(format!("{} · {problem}", shown(path))),
+                    Ok(())
+                        if path == Path::new("SKILL.md")
+                            && !matches!(self.items.get(&parent), Some(Item::File { .. })) =>
+                    {
+                        problems.push("SKILL.md must point to a regular file".into());
+                    }
+                    Ok(()) => {}
+                }
+            }
+        }
+        problems
     }
 
     // Open each component relative to its already-open parent. A replaced directory must never redirect a read.

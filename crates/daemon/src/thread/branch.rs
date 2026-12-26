@@ -6,7 +6,11 @@ use super::log::Log;
 use lithium_protocol::{Attachment, ItemKind, ThreadEvent};
 use tokio::sync::oneshot;
 
-pub(crate) type FirstMessage = (String, Vec<Attachment>);
+pub(crate) struct FirstMessage {
+    pub agent: String,
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+}
 
 #[derive(Default)]
 pub(super) struct BranchState {

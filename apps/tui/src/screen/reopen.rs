@@ -84,7 +84,7 @@ impl Screen {
         let Left { explicit_draft, notes, typed, .. } = left;
         typed.take_up(&mut self.daemons);
         match self.shown_id() {
-            Some(id) => self.take_up_edit(app, id),
+            Some(_) => self.take_up_edit(app, Chat::Main),
             None => self.staging.explicit_draft = explicit_draft,
         }
         if self.daemons.unsent().starting()

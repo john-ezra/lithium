@@ -1,4 +1,6 @@
-use super::{AgentFolder, Harness, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, replacement, source};
+use super::{
+    AgentFolder, Harness, Links, Profiles, Settings, SkillChange, SkillPlan, SkillSelection, replacement, source,
+};
 use crate::machines::configuration::personal_skills::{Discovery, header, provider_synced};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +18,8 @@ impl Settings {
         selection: SkillSelection,
         include_instructions: bool,
     ) -> io::Result<SkillPlan> {
-        self.skill_plan_including(profiles, folder, home, harness, (selection, include_instructions), None)
+        let links = self.native_skills.get(&harness).map(|managed| &managed.primary);
+        self.skill_plan_including(profiles, folder, home, harness, (selection, include_instructions, links), None)
     }
 
     pub(super) fn skill_plan_including(
@@ -25,7 +28,7 @@ impl Settings {
         folder: &AgentFolder,
         home: &Path,
         harness: Harness,
-        (selection, include_instructions): (SkillSelection, bool),
+        (selection, include_instructions, managed): (SkillSelection, bool, Option<&Links>),
         extra: Option<(&str, &Path)>,
     ) -> io::Result<SkillPlan> {
         let library = Path::new(&folder.path);
@@ -35,7 +38,6 @@ impl Settings {
         if destination.try_exists()? && !destination.is_dir() {
             return Err(io::Error::other(format!("Expected a skill folder at {}", destination.display())));
         }
-        let managed = self.native_skills.get(&harness);
         if managed.is_some_and(|old| old.destination != destination) {
             return Err(io::Error::other(
                 "The harness location changed. Stop managing it and review the new location.",

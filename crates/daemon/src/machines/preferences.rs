@@ -1,5 +1,6 @@
 use super::hub::Change;
 use super::{Machines, MachinesAnswer, NOT_A_MEMBER, PublicKey, Roster};
+use lithium_protocol::ProviderSetting;
 use lithium_protocol::preferences::{Preference, PreferenceAction, PreferenceStatus, Profile, Values};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,10 +9,14 @@ use std::io;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Preferences {
     defaults: Values,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) providers: ProviderDefaults,
     pub(super) presets: BTreeMap<String, Values>,
     assigned: BTreeMap<PublicKey, String>,
     reported: BTreeMap<PublicKey, Report>,
 }
+
+pub(crate) type ProviderDefaults = BTreeMap<String, BTreeMap<ProviderSetting, Option<String>>>;
 
 /// A machine alone writes its overrides. Old connections can finish after newer ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +27,12 @@ pub(super) struct Report {
 }
 
 impl Preferences {
+    pub(super) fn for_worker(&mut self, worker: PublicKey) {
+        self.assigned.retain(|key, _| *key == worker);
+        self.reported.retain(|key, _| *key == worker);
+        self.presets.retain(|name, _| Some(name) == self.assigned.get(&worker));
+    }
+
     pub(super) fn forget(&mut self, key: PublicKey) {
         self.reported.remove(&key);
         self.assigned.remove(&key);
@@ -82,7 +93,7 @@ impl Preferences {
     }
 }
 
-const NO_GROUP: &str = "Create or join a group first. Local preferences are in Settings > General.";
+const NO_GROUP: &str = "Form or join a group first. Local preferences are in Settings > Interface.";
 
 impl Roster {
     fn reported_preferences(&self, own: PublicKey, target: PublicKey) -> Report {
@@ -134,6 +145,23 @@ impl Roster {
 }
 
 impl Machines {
+    #[cfg(unix)]
+    pub(crate) fn provider_defaults(&self) -> Result<Option<ProviderDefaults>, String> {
+        Ok(self.roster()?.authority.map(|group| group.preferences.providers))
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn set_provider_default(
+        &self,
+        provider: String,
+        before: &lithium_protocol::AccountPreference,
+        value: Option<String>,
+    ) -> Result<(), String> {
+        let expected = (before.source == lithium_protocol::PreferenceSource::Group)
+            .then(|| super::hub::Published { value: before.value.clone() });
+        self.administer(Change::ProviderDefault { provider, key: before.key, expected, value }).await.map(|_| ())
+    }
+
     pub(super) fn initial_preferences(&self) -> Result<Preferences, String> {
         // Deserialize only the three display flags. Pane contents and recent paths stay here.
         let state = self.directory.parent().expect("machines is inside userdata");

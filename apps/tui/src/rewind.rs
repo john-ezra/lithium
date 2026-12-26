@@ -34,7 +34,7 @@ pub struct Rewind {
     messages: Vec<(ItemId, String)>,
     cursor: usize,
     window: Window<usize>,
-    worktree: bool,
+    reverts: bool,
     confirming: Option<Confirm>,
     showing: Option<ItemId>,
     room: Room,
@@ -61,7 +61,7 @@ impl Rewind {
             messages,
             cursor: 0,
             window,
-            worktree: false,
+            reverts: false,
             confirming: None,
             showing: None,
             room: room.clone(),
@@ -72,13 +72,13 @@ impl Rewind {
         self.thread = Some(thread.id);
         self.messages = rewind::messages(thread);
         self.cursor = self.messages.len().saturating_sub(1);
-        self.worktree = thread.worktree;
+        self.reverts = rewind::reverts(thread);
         self.view.visible(true);
         self.draw(app);
     }
 
     fn choices(&self) -> Confirm {
-        let choices = rewind::choices(self.worktree);
+        let choices = rewind::choices(self.reverts);
         let confirm = Confirm::new(choices[0], choices[1]);
         match choices.get(2) {
             Some(files) => confirm.also(files),
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn rewinding_returns_the_selected_prompt_and_keeps_files_by_default() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("alt+e");
+        crate::testing::shortcut(&app, "m r");
         settled(&app);
         app.press("enter");
         app.press("enter");
@@ -291,7 +291,7 @@ mod tests {
     #[test]
     fn a_rewind_the_link_dropped_before_it_was_answered_gives_its_text_back() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("alt+e");
+        crate::testing::shortcut(&app, "m r");
         settled(&app);
         app.press("enter");
         app.press("right");
@@ -314,13 +314,13 @@ mod tests {
     #[test]
     fn a_thread_left_while_its_rewind_waits_is_let_go_once_the_rewind_is_refused() {
         let (app, sent) = showing(100, 24, two_turns());
-        app.press("alt+e");
+        crate::testing::shortcut(&app, "m r");
         settled(&app);
         app.press("enter");
         app.press("right");
         app.press("enter");
         settled(&app);
-        app.press("alt+n");
+        crate::testing::shortcut(&app, "t n");
         settled(&app);
         let held = sent.borrow().contains(&leaving(THREAD));
         let refused = Err(lithium_protocol::Failure::refused("The thread is busy."));

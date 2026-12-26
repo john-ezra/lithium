@@ -102,7 +102,7 @@ pub fn joining(group: &MachinesListed) -> bool {
 }
 
 pub fn pairing_title(group: &MachinesListed) -> &'static str {
-    if joining(group) { "Connect a machine" } else { "Add machine" }
+    if joining(group) { "Form or join a group" } else { "Add machine" }
 }
 
 /// What a new thread's page asks above its message box.
@@ -158,8 +158,7 @@ impl NewPage<'_> {
         }
     }
 
-    /// What is offered beside the headline, as T3 Code offers its project picker below the headline of a thread
-    /// without one.
+    /// What is offered beside the headline.
     pub fn aside(&self) -> Option<Aside> {
         match () {
             () if self.unplaced && self.pairing.is_some() => Some(Aside::Pair),

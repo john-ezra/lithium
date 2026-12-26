@@ -283,7 +283,7 @@ fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_n
         runtime_mode: None,
         plan: false,
     };
-    assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource));
+    assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource { pool: None }));
     let (antigravity, given) = scripted(vec![second]);
     let running = Run::start(&path, agents(&antigravity));
     let thread = running.block_on(async {
@@ -310,7 +310,7 @@ fn a_session_resumes_in_a_new_agy_after_the_daemon_restarts_and_its_history_is_n
     );
     assert_eq!(sent(&given, 0), expected, "the daemon's lines differ from the recording's");
     assert_eq!(expected[1]["method"], "session/resume");
-    assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource));
+    assert_eq!((&thread.settings, &thread.limits), (&settings, &Limits::NoSource { pool: None }));
 }
 
 /// Recorded with `agy acp` 1.5.24, which says its list of its own work only by calling its `update_steps` tool.

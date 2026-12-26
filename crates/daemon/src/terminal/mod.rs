@@ -1,10 +1,11 @@
 //! What passes through a terminal is content, as the conversation is: none of it reaches the daemon's log. Its history
-//! is kept on disk as T3 Code keeps it, readable by the user alone, so that a terminal started again after the daemon
-//! restarts shows what the last one of its number did, until it is closed, its shell exits, or its thread is archived or
-//! deleted. A follower that falls behind is sent the screen and its history as they stand instead of what it missed, so
-//! the history's bounds and the screen's size bound what it is sent however much was written.
+//! is kept on disk, readable by the user alone, so that a terminal started again after the daemon restarts shows what
+//! the last one of its number did, until it is closed, its shell exits, or its thread is archived or deleted. A
+//! follower that falls behind is sent the screen and its history as they stand instead of what it missed, so the
+//! history's bounds and the screen's size bound what it is sent however much was written.
 
 mod kept;
+mod private;
 #[cfg_attr(windows, path = "conpty.rs")]
 mod pty;
 mod screen;
@@ -13,7 +14,8 @@ mod status;
 mod threads;
 
 pub(crate) use kept::{Histories, HistoryFile};
-pub(crate) use shell::{Shell, login_shell, runs};
+pub(crate) use private::{PrivateInput, PrivateTerminal};
+pub(crate) use shell::{Shell, environment, login_shell, runs};
 pub(crate) use threads::{TerminalOpening, ThreadTerminals};
 
 use crate::child::group::Groups;
@@ -107,7 +109,8 @@ impl Terminals {
         let id = TerminalId(self.next.fetch_add(1, Ordering::Relaxed));
         let pty = pty::open(size)?;
         let wake = Arc::new(WakePipe::new()?);
-        let (master, shell) = pty::start(pty, &self.groups, thread, self.shell.command(folder))?;
+        let (master, shell) =
+            pty::start(pty, &self.groups, Some(thread), "a terminal's shell", self.shell.command(folder))?;
         let (ends, asked) = oneshot::channel::<()>();
         let live = Live {
             screen: Screen::new(size),
@@ -431,8 +434,8 @@ fn relay(shared: &Shared, master: Master, wake: &WakePipe, told: impl Fn(Update)
             break;
         }
     }
-    // As T3 Code's client closes a terminal whose shell exited, which deletes its history; one the daemon ended as it
-    // stopped keeps it, to be taken up once the daemon starts again.
+    // A terminal whose shell exited loses its history; one the daemon ended as it stopped keeps it, to be taken up once
+    // the daemon starts again.
     match groups.stopping() {
         true => keeping.write(shared, true),
         false => shared.kept.remove(),
@@ -566,7 +569,7 @@ fn read(
         let mut state = shared.lock();
         let (Stage::Running(live) | Stage::Closing(live)) = &mut state.stage else { unreachable!() };
         let mut handed = live.screen.feed(&buffer[..filled]);
-        pty::answer(master, &mut handed, &live.screen, &mut live.typed);
+        pty::answer(master, &mut handed, live.screen.cursor(), &mut live.typed);
         live.reports.observe(&mut handed, &mut live.typed);
         // As followers are, so that what is appended follows on from the screen the file was last written afresh from.
         keeping.took(&handed);

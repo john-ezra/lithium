@@ -45,7 +45,7 @@ fn a_reason_from_outside_shows_cleaned_and_never_cuts_off_what_is_said_around_it
     app.proxy().send(Disconnected { reason: reason.to_owned(), ..dropped() }).unwrap();
     let down = settled(&app);
     let (app, _) = listing(80, 24, threads());
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     app.press("down");
     app.press("enter");
     app.proxy().send(refusing(reason)).unwrap();

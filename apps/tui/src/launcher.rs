@@ -1,4 +1,4 @@
-//! A new pane, which offers what it can show, as T3 Code's empty panel offers its surfaces.
+//! A new pane, which offers what it can show.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};

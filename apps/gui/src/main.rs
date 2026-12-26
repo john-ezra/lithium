@@ -15,6 +15,8 @@ mod find_line;
 mod fonts;
 mod frame;
 mod home;
+#[cfg(target_os = "linux")]
+mod install;
 mod keys;
 mod launcher;
 mod listing;
@@ -79,6 +81,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    #[cfg(target_os = "linux")]
+    if args.is_empty()
+        && let Some(package) = install::package()
+    {
+        install::open(package);
+        return ExitCode::SUCCESS;
+    }
     if let ["launcher", rest @ ..] = &args[..] {
         return launcher(rest);
     }

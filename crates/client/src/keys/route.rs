@@ -3,7 +3,7 @@
 //! a command's owner can run it, and carries out what its layers hear; the order and the rules are all here.
 
 use super::focus::{Ahead, Column, Layer, PageLayer, PaneKeys, Reaches, Stack, runs_over_the_list};
-use super::key::{Key, KeyCode, Modifiers, Press};
+use super::key::{Key, KeyCode, Modifiers, Press, Shortcut};
 use super::table::{Command, CommandEntry, CommandPlace, DialogKind, Owner, Reach, entry_of};
 use super::{KeyContext, KeyResolution, Keys};
 
@@ -200,7 +200,8 @@ fn list<P: Copy + PartialEq>(keys: &Keys, press: &Press, app: &mut impl Hears<P>
 /// The command of a feature other than the list's that the press runs, which the projects list runs itself as it hears
 /// the key, a click on its row included.
 pub fn for_the_list<P: Copy + PartialEq>(keys: &Keys, press: &Press, shown: &impl Shown<P>) -> Option<Command> {
-    let theirs = |command| (entry_of(command).owner != Owner::List).then(|| works(command, shown));
+    let theirs =
+        |command| (entry_of(command).owner_in(CommandPlace::List) != Owner::List).then(|| works(command, shown));
     match keys.pressed(press, shown.stack().place(), theirs, &shown.context()) {
         KeyResolution::Runs(command) => Some(command),
         KeyResolution::Idle | KeyResolution::Unbound => None,
@@ -210,37 +211,87 @@ pub fn for_the_list<P: Copy + PartialEq>(keys: &Keys, press: &Press, shown: &imp
 /// The key a palette or a keys view names for the command: the latest that a press would run it with where the keys
 /// are now.
 pub fn key_shown<P: Copy + PartialEq>(keys: &Keys, command: Command, shown: &impl Shown<P>) -> Option<String> {
+    keys.effective(command, |key| key_runs(keys, key, command, shown))
+}
+
+/// Whether this particular binding reaches the command, even if it has another, preferred shortcut.
+pub fn key_runs<P: Copy + PartialEq>(keys: &Keys, key: Shortcut, command: Command, shown: &impl Shown<P>) -> bool {
     let stack = shown.stack();
-    keys.effective(command, |key| {
-        let press = &Press::of(key);
-        let is = |pressed: KeyResolution| pressed == KeyResolution::Runs(command);
-        for (layer, ahead) in stack.walk() {
-            for ahead in ahead {
-                match resolve(keys, press, shown, |entry| ahead.holds(entry)) {
-                    KeyResolution::Runs(found) => return found == command,
-                    KeyResolution::Idle if ahead.stops_idle() => return false,
-                    _ => {}
-                }
-            }
-            match layer {
-                Layer::Pane(pane) => {
-                    let Some(keys_of) = shown.pane(pane) else { return false };
-                    let reaches = Reaches::of(keys_of);
-                    return match resolve(keys, press, shown, |entry| reaches.pane(entry.command)) {
-                        KeyResolution::Runs(found) => found == command,
-                        KeyResolution::Idle if moves(keys, press, shown) => false,
-                        _ if keys_of.holds_keys => false,
-                        _ => is(resolve(keys, press, shown, |entry| reaches.thread(entry.command))),
-                    };
-                }
-                Layer::Column(Column::Threads) => return is(resolve(keys, press, shown, |_| true)),
-                Layer::Dialog(_) => return false,
-                Layer::Page(page) if page.holds_keys() => return false,
+    let is = |pressed: KeyResolution| pressed == KeyResolution::Runs(command);
+    let key = match key {
+        Shortcut::Key(key) => key,
+        // The leader explicitly addresses the app. A shell or an editor keeps its direct keys.
+        Shortcut::Led(_) => return is(keys.typed(key, stack.place(), |command| led(command, shown), &shown.context())),
+    };
+    let press = &Press::of(key);
+    for (layer, ahead) in stack.walk() {
+        for ahead in ahead {
+            match resolve(keys, press, shown, |entry| ahead.holds(entry)) {
+                KeyResolution::Runs(found) => return found == command,
+                KeyResolution::Idle if ahead.stops_idle() => return false,
                 _ => {}
             }
         }
-        false
-    })
+        match layer {
+            Layer::Pane(pane) => {
+                let Some(keys_of) = shown.pane(pane) else { return false };
+                let reaches = Reaches::of(keys_of);
+                return match resolve(keys, press, shown, |entry| reaches.pane(entry.command)) {
+                    KeyResolution::Runs(found) => found == command,
+                    KeyResolution::Idle if moves(keys, press, shown) => false,
+                    _ if keys_of.holds_keys => false,
+                    _ => is(resolve(keys, press, shown, |entry| reaches.thread(entry.command))),
+                };
+            }
+            Layer::Column(Column::Threads) => {
+                if shown.list_asks() && !runs_over_the_list(entry_of(command)) {
+                    return false;
+                }
+                return is(resolve(keys, press, shown, |_| true));
+            }
+            Layer::Column(Column::Details) if shown.details_marked() => {
+                match resolve(keys, press, shown, |entry| entry.reach.holds(Reach::DETAILS)) {
+                    KeyResolution::Runs(found) => return found == command,
+                    KeyResolution::Idle => return false,
+                    KeyResolution::Unbound => {}
+                }
+            }
+            Layer::Dialog(kind) => {
+                return shown.opened_by(kind) == Some(command)
+                    && is(keys.pressed(
+                        press,
+                        stack.place(),
+                        |cmd| (cmd == command).then_some(true),
+                        &shown.context(),
+                    ));
+            }
+            Layer::Page(page) if page.holds_keys() => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the command works now from the leader's lists, which reach it wherever it applies, over what the keys
+/// pressed on their own would go to first: `None` where the lists do not reach it.
+pub fn led<P: Copy + PartialEq>(command: Command, shown: &impl Shown<P>) -> Option<bool> {
+    let stack = shown.stack();
+    let dialog = stack.dialog();
+    if dialog.and_then(|kind| shown.opened_by(kind)) == Some(command) {
+        return Some(true);
+    }
+    let entry = entry_of(command);
+    let anywhere = Ahead::Anywhere.holds(entry);
+    if (dialog.is_some() && !anywhere)
+        || (shown.list_asks() && !runs_over_the_list(entry) && !anywhere)
+        || (command.sends() && !shown.context().composer)
+        || stack.companion().and_then(|pane| shown.pane(pane)).is_some_and(|pane| Reaches::of(pane).lacks(command))
+    {
+        return None;
+    }
+    // The leader addresses the app wherever the keys are, so what works anywhere works from a terminal too, quitting
+    // included: only a key pressed on its own is the shell's there.
+    Some(if anywhere { shown.available(command) } else { works(command, shown) })
 }
 
 /// What the press runs where the keys are now, of the commands `reaches` holds.

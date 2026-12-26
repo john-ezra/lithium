@@ -1,7 +1,7 @@
 //! Windows gives a terminal as a pseudo-console, written and read through two pipes, on which the shell is started.
 //! The pipes close before the console, which may otherwise wait for its last output to be read.
 
-use super::{Ready, Screen};
+use super::Ready;
 use crate::child::group::{Groups, RunningGroup};
 use lithium_protocol::{TerminalSize, ThreadId};
 use std::cell::Cell;
@@ -71,10 +71,11 @@ pub(crate) fn open(size: TerminalSize) -> io::Result<Pty> {
 pub(crate) fn start(
     pty: Pty,
     groups: &Groups,
-    thread: ThreadId,
+    thread: Option<ThreadId>,
+    named: &'static str,
     command: Command,
 ) -> io::Result<(Master, RunningGroup)> {
-    let shell = groups.start_terminal(thread, "a terminal's shell", || pty.master.spawn(command))?;
+    let shell = groups.start_terminal(thread, named, || pty.master.spawn(command))?;
     Ok((pty.master, shell))
 }
 
@@ -82,13 +83,12 @@ pub(crate) fn start(
 const CURSOR_ASKED: &[u8] = b"\x1b[6n";
 
 /// Answers that question from `screen` and takes it out of `bytes`, once it has come.
-pub(crate) fn answer(master: &Master, bytes: &mut Vec<u8>, screen: &Screen, typed: &mut Vec<u8>) {
+pub(crate) fn answer(master: &Master, bytes: &mut Vec<u8>, (row, col): (u16, u16), typed: &mut Vec<u8>) {
     if master.cursor_told.get() {
         return;
     }
     let Some(at) = bytes.windows(CURSOR_ASKED.len()).position(|bytes| bytes == CURSOR_ASKED) else { return };
     bytes.drain(at..at + CURSOR_ASKED.len());
-    let (row, col) = screen.cursor();
     typed.splice(0..0, format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
     master.cursor_told.set(true);
 }

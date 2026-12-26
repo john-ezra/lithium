@@ -6,9 +6,9 @@
 
 use super::Shell;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Asked, Heard, Opening, Place, Word};
+use crate::feature::{Ask, Asked, Heard, Opening, Place, SaidIn, Word};
 use crate::features::ChooserPage;
-use crate::keys::{Column, Owner};
+use crate::keys::{Column, DialogKind, Owner};
 use crate::look;
 use crate::shown::{PaneOf, Showing};
 use gpui::{App, Context, EntityId, Window};
@@ -63,18 +63,32 @@ impl Asked for Shell {
             Ask::OpenDraft(id) => self.open_draft(id, window, cx),
             Ask::ConfirmDiscardDraft => self.confirm_discard_draft(window, cx),
             Ask::DiscardDraft => self.discard_draft(window, cx),
-            Ask::ShowNew(machine) => self.turn_to(Page::New(machine), None, true, window, cx),
+            Ask::ShowNew { machine, said } => {
+                self.turn_to(Page::New(machine), None, true, window, cx);
+                self.showing(|showing| showing.note(said), window, cx);
+            }
             Ask::Enter(project) => self.enter(project, window, cx),
+            Ask::GroupProjects => {
+                if self.shows_dialog(by) {
+                    self.close(by, window, cx);
+                    if self.column != Some(Column::Threads) {
+                        self.show_threads(window, cx);
+                    }
+                }
+            }
             Ask::FirstWorkspace(on, next) => self.first_workspace(on, next, window, cx),
             Ask::MoveNew { machine, folder } => self.move_new(machine, folder, window, cx),
             Ask::Start { alone, then_new, text } => self.start(alone, then_new, text, window, cx),
             Ask::Note(note) => self.showing(|showing| showing.note(note), window, cx),
-            Ask::ClearNotes => self.showing(|showing| showing.clear_notes(), window, cx),
+            Ask::ClearNotes(of) => self.showing(|showing| showing.clear_notes(of), window, cx),
             Ask::Tell(at, said) => self.showing(|showing| showing.tell(at, said), window, cx),
             Ask::OpenPane(pane) => {
                 if Showing::global(cx).page().thread().is_some() {
                     self.open_pane(pane, window, cx);
                 }
+            }
+            Ask::Say(Word::Say(SaidIn::Settings, said)) if self.dialog != Some(DialogKind::Settings) => {
+                self.showing(|showing| showing.note(said), window, cx);
             }
             Ask::Say(word) => self.tell_all(Heard::Word(&word), window, cx),
             Ask::Reopen => self.reopen(window, cx),
@@ -198,7 +212,7 @@ impl Shell {
     }
 
     /// The page shows the thread at once where the library holds it, and else once it does. A side chat lives inside
-    /// its thread, as T3 Code opens one: its thread shows, with it beside.
+    /// its thread: its thread shows, with it beside.
     pub(super) fn open(
         &mut self,
         at: ThreadAt,
@@ -343,7 +357,7 @@ impl Shell {
         self.showing(
             |showing| {
                 showing.unask();
-                showing.clear_notes();
+                showing.clear_notes(showing.page());
             },
             window,
             cx,

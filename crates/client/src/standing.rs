@@ -2,7 +2,8 @@
 //! terminal and the commands its agent left running, as its page tells it or as a list of threads does, and the mark,
 //! the word and the color each standing shows, the mark turning for work under way, and the word for its pull requests.
 
-use crate::data::{PullRequestBadge, PullRequestStanding, Thread, ThreadState, ThreadSummary};
+use crate::agents::task_name;
+use crate::data::{PullRequestBadge, PullRequestStanding, Task, Thread, ThreadState, ThreadSummary};
 use crate::family::{Activity, ActivityKind};
 use crate::palette::Tone;
 use std::time::Duration;
@@ -153,6 +154,25 @@ const WAITING: [&str; 4] = ["⠁", "⠃", "⠇", "⠇"];
 const WAITING_HOLDS: usize = 4;
 
 pub const SPIN_EVERY: Duration = Duration::from_millis(80);
+
+pub(crate) fn awaited_agents(thread: &Thread, remote: impl Fn(&Task) -> Option<String>) -> Option<String> {
+    let first = match thread.awaited_tasks().as_slice() {
+        [] => return None,
+        [only] => *only,
+        many => return Some(format!("{} subagents", many.len())),
+    };
+    let name = task_name(first);
+    Some(match remote(first) {
+        Some(machine) => format!("{name} on {machine}"),
+        None => name.to_owned(),
+    })
+}
+
+pub(crate) fn waiting(thread: &Thread) -> Option<String> {
+    awaited_agents(thread, |task| task.machine.clone())
+        .map(|agents| format!("Waiting for {agents}"))
+        .or_else(|| thread.wait_reason())
+}
 
 /// What a pull request its agent watches holds the thread for, as `PR #12 checks`.
 pub fn watch_holds_for(thread: &Thread) -> Option<String> {

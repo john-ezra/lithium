@@ -1,7 +1,6 @@
-//! A new thread's project picker, as T3 Code's headline drops one down from the project it names: the projects a new
-//! thread could start in, the one it is in first, filtered by what is typed, and, while nothing is typed, a row that
-//! adds a project. What it lists, where its cursor goes and what a choice takes are written here once, and every app
-//! draws it.
+//! A new thread's project picker: the projects a new thread could start in, the one it is in first, filtered by what is
+//! typed, and, while nothing is typed, a row that adds a project. What it lists, where its cursor goes and what a
+//! choice takes are written here once, and every app draws it.
 
 use crate::group::{GroupKey, PickableProject};
 use crate::keys::Hint;
@@ -18,7 +17,6 @@ pub fn available(shows_thread: bool, starting: bool) -> bool {
     !shows_thread && !starting
 }
 
-/// T3 Code's picker leaves out the folder of threads without a project.
 fn choosable(project: &PickableProject) -> bool {
     project.key != GroupKey::NoProject
 }
@@ -47,7 +45,6 @@ pub enum Chosen {
     Add,
 }
 
-/// T3 Code's picker offers adding a project only while nothing is typed.
 pub fn rows(typed: &str, offered: &[PickableProject]) -> Vec<Row> {
     let query = typed.trim().to_lowercase();
     let found = offered.iter().filter(|project| choosable(project));

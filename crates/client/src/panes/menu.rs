@@ -184,10 +184,8 @@ pub fn pane_menu(facts: &Facts) -> Menu {
         }
         if matches!(old, Companion::Terminal(_)) {
             rows.push(Row::of("Hide terminal", Action::Hide(old)));
-            rows.push(command(Command::TerminalClose));
-        } else {
-            rows.push(command(Command::ClosePane));
         }
+        rows.push(command(Command::ClosePane));
     }
     Menu::new("Pane", rows)
 }

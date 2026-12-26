@@ -16,7 +16,7 @@ use lithium_protocol::{
     AcceptedAnswers, Account, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, Ended, Failure,
     GroupUpdate, Item, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, RememberedChoice, Replied,
     RequestId, ScheduleList, SendId, Sourced, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, ThreadUpdate,
-    Workspace, WorkspaceUpdate, Writer, decode,
+    Workspace, WorkspaceUpdate, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
@@ -47,9 +47,7 @@ pub(crate) fn unnamed(sent: &[ClientMessage]) -> Vec<ClientMessage> {
                 attachments,
             })
         }
-        ClientMessage::Start(request::Start { agent, folder, worktree, first, .. }) => {
-            ClientMessage::Start(request::Start { agent, folder, worktree, first, send_id: unnamed_id() })
-        }
+        ClientMessage::Start(start) => ClientMessage::Start(request::Start { send_id: unnamed_id(), ..start }),
         other => other,
     };
     sent.iter().map(unnamed).collect()
@@ -185,6 +183,7 @@ pub(crate) fn earlier() -> Thread {
         pull_requests: Vec::new(),
         branch_pull_request: None,
         watch_wakes: Vec::new(),
+        question_wakes: Vec::new(),
         items: vec![
             Item {
                 switch: None,
@@ -310,13 +309,14 @@ impl From<WholeList> for WorkspaceUpdate {
             agents,
             choosing,
             accounts,
+            proxies: Vec::new(),
             projects,
             remembered,
             threads,
             default_mode: Default::default(),
             agents_start_fast: false,
             last_agent: None,
-            writer: Writer::default(),
+            writer: None,
             writers: Vec::new(),
             scratch: None,
             not_loaded: Vec::new(),
@@ -755,7 +755,7 @@ pub(crate) fn settled(app: &TestApp) -> String {
 }
 
 pub(crate) fn in_settings(app: &TestApp, path: &[&str]) {
-    app.press("alt+,");
+    shortcut(app, "s s");
     for name in path {
         mark(app, name);
         app.press("enter");
@@ -1061,5 +1061,15 @@ impl TestDirectory {
     #[track_caller]
     pub(crate) fn socket(&self, inside: &str) -> std::path::PathBuf {
         self.1.socket(inside)
+    }
+}
+
+pub(crate) const LEADER: u8 = if cfg!(target_os = "macos") { 0x18 } else { 0 };
+
+/// Presses the leader, then each key of `after`.
+pub(crate) fn shortcut(app: &TestApp, after: &str) {
+    app.feed(&[LEADER]);
+    for key in after.split(' ') {
+        app.press(key);
     }
 }

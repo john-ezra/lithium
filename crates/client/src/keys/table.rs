@@ -4,6 +4,10 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Command {
     Palette,
+    Commands,
+    Leader,
+    RenameProject,
+    RemoveProject,
     Keys,
     Quit,
     Review,
@@ -18,31 +22,44 @@ pub enum Command {
     PreviousAgents,
     Settings,
     Pair,
+    JoinGroup,
+    FormGroup,
+    CreatePairingLink,
     Updates,
     Changes,
     PullRequest,
     Terminal,
     TerminalNew,
-    TerminalClose,
     TerminalScroll(Scroll),
     NextPane,
     PreviousPane,
-    PaneMenu,
     ChoosePane,
     SplitLeft,
     SplitUp,
     SplitRight,
     SplitDown,
     ClosePane,
+    /// The pane goes and what it showed runs on, as a terminal does.
+    HidePane,
     ZoomPane,
     ResizePane(PaneDirection),
+    /// To that edge of the panes.
+    MovePane(PaneDirection),
+    SwapPane,
+    RotateSplit,
+    EqualizePanes,
+    UndoArrangement,
+    /// Chooses a pane, then what it shows.
+    OpenIn,
+    /// Begins resizing by key, the arrows moving an edge until Enter or Escape.
+    Resize,
     /// To the pane or the column on that side.
     Focus(PaneDirection),
     Rewind,
     Fork,
     SideChat,
     Usage,
-    RenameCurrent,
+    SignIn,
     Compact,
     Handoff,
     Goal,
@@ -53,7 +70,6 @@ pub enum Command {
     Mode,
     Project,
     Host,
-    CycleHost,
     Branch,
     Image,
     OpenImage,
@@ -78,23 +94,19 @@ pub enum Command {
     /// Counted from 1.
     Jump(u8),
     NewThread,
-    NewLocal,
     NewWithoutProject,
-    ThreadActions,
-    ThreadActionsCurrent,
     Rename,
     Retitle,
     Pin,
     Settle,
-    SettleCurrent,
     Archive,
     ArchiveSettled,
-    Unread,
     TurnIntoProject,
-    Unarchive,
     Delete,
-    Defaults,
+    /// Settings at the project: what its new threads start on, its setup, its checkouts and removing it.
+    ProjectSettings,
     AddProject,
+    AddToMachine,
 }
 
 impl Command {
@@ -105,6 +117,16 @@ impl Command {
     /// Sending can submit unsent text, including an edit of a waiting message.
     pub fn sends(self) -> bool {
         matches!(self, Self::Queue | Self::SendNow | Self::SendAndNew | Self::SendInBackground)
+    }
+
+    /// What it does whatever its direction or number, for those that differ from their neighbors by that alone and
+    /// so share a row of a list.
+    pub fn together(self) -> Option<&'static str> {
+        match self {
+            Self::Focus(_) => Some("Focus pane or column"),
+            Self::Jump(_) => Some("Jump to thread"),
+            _ => None,
+        }
     }
 
     /// Run once for a key held down, its repeats doing nothing.
@@ -180,8 +202,7 @@ impl Reach {
         .and(Self::PULL_REQUEST)
         .and(Self::FILE);
     /// Every pane but the terminal's, whose keys are its shell's. A command of the app or of the workspace as a whole,
-    /// which does the same whatever has the keys, reaches these, as T3 Code runs such a shortcut wherever the focus is
-    /// but in its terminal.
+    /// which does the same whatever has the keys, reaches these.
     pub const BUT_TERMINAL: Self = Self(Self::PANES.0 & !Self::TERMINAL.0);
 
     pub const fn and(self, other: Self) -> Self {
@@ -211,16 +232,14 @@ pub struct CommandEntry {
     pub title: &'static str,
     pub keywords: &'static [&'static str],
     pub hint: &'static str,
-    /// As a keybindings file writes them, before the user's rules.
+    /// Default direct shortcuts. The [map](super::map) gives the command's place under the leader separately.
     pub(super) keys: &'static [&'static str],
-    /// The keys in an app with a window of its own, where they differ from a terminal's: a window's text fields copy
-    /// with Ctrl+C and paste with Ctrl+V, which a terminal leaves to the terminal around it.
-    pub(super) window_keys: Option<&'static [&'static str]>,
     pub place: CommandPlace,
     pub listed: bool,
-    /// Offered over a page too, where its key is typed as text and runs nothing.
-    pub from_page: bool,
     pub owner: Owner,
+    /// Done by the projects list instead while it has the keys, to the row marked there: a command of a thread's that
+    /// its owner does to the conversation with the keys.
+    pub on_row: bool,
     /// `None` for those the page's own keys do not reach in turn: those that work anywhere, the list's, and the panes'.
     pub page_order: Option<PageOrder>,
     pub placed: Placed,
@@ -228,35 +247,38 @@ pub struct CommandEntry {
 }
 
 impl CommandEntry {
-    /// Its keys in an app of the kind, as a keybindings file writes them, before the user's rules.
-    pub(super) fn keys_in(&self, host: Host) -> &'static [&'static str] {
-        match (host, self.window_keys) {
-            (Host::Window, Some(keys)) => keys,
-            _ => self.keys,
-        }
+    pub fn offered(&self, place: CommandPlace) -> bool {
+        self.listed && self.place.holds(place)
     }
 
-    pub fn offered(&self, place: CommandPlace) -> bool {
-        self.listed && (self.place.holds(place) || (self.from_page && place == CommandPlace::Page))
+    /// The feature that does it while `place` has the keys.
+    pub fn owner_in(&self, place: CommandPlace) -> Owner {
+        if self.on_row && place == CommandPlace::List { Owner::List } else { self.owner }
     }
 }
 
-/// The kind of app a key is pressed in, where a few keys mean something else.
+/// The kind of app a key is pressed in. The commands and their places under the leader are the same in both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Host {
-    /// One drawn in a terminal, which keeps Ctrl+C and Ctrl+V for the app.
+    /// One drawn in a terminal, which is sent what is pasted as text and so has a key for an image.
     #[default]
     Terminal,
-    /// One with a window of its own, whose text fields copy, cut and paste with Ctrl.
+    /// One with a window of its own, whose text fields paste with a key.
     Window,
 }
 
-#[expect(clippy::too_many_arguments, reason = "each is a column of the table")]
+impl Host {
+    /// Whether the app's text fields paste with the key, which then runs no command of the table's there unless the
+    /// user binds it: the message box of a window attaches an image pasted into it.
+    pub(super) fn pastes_with(self, key: &str) -> bool {
+        self == Self::Window && matches!(key, "ctrl+v" | "ctrl+shift+v")
+    }
+}
+
 const fn entry(
     command: Command,
     owner: Owner,
     name: &'static str,
-    keys: &'static [&'static str],
     place: CommandPlace,
     hint: &'static str,
     title: &'static str,
@@ -268,28 +290,28 @@ const fn entry(
         title,
         keywords,
         hint,
-        keys,
-        window_keys: None,
+        keys: &[],
         place,
         listed: true,
-        from_page: false,
         owner,
+        on_row: false,
         page_order: None,
         placed: Placed::Nowhere,
         reach: Reach::NOWHERE,
     }
 }
 
-const fn in_a_window(keys: &'static [&'static str], entry: CommandEntry) -> CommandEntry {
-    CommandEntry { window_keys: Some(keys), ..entry }
+const fn direct(keys: &'static [&'static str], entry: CommandEntry) -> CommandEntry {
+    CommandEntry { keys, ..entry }
+}
+
+/// Done by the projects list, to the row marked there, while it has the keys.
+const fn on_row(entry: CommandEntry) -> CommandEntry {
+    CommandEntry { on_row: true, ..entry }
 }
 
 const fn unlisted(entry: CommandEntry) -> CommandEntry {
     CommandEntry { listed: false, ..entry }
-}
-
-const fn from_page(entry: CommandEntry) -> CommandEntry {
-    CommandEntry { from_page: true, ..entry }
 }
 
 const fn first(entry: CommandEntry) -> CommandEntry {
@@ -312,118 +334,128 @@ const fn in_list(entry: CommandEntry) -> CommandEntry {
     CommandEntry { placed: Placed::List, ..entry }
 }
 
+const LEADER: &str = if cfg!(target_os = "macos") { "ctrl+x" } else { "ctrl+space" };
+
 /// In the order the palette lists them.
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
-    unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", &["alt+k"], CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[])),
-    in_a_window(&["ctrl+q"], entry(Command::Quit, Owner::Shell, "app.quit", &["ctrl+c"], CommandPlace::Anywhere, "quit", "Quit Lithium", &["quit", "exit", "close", "leave"])),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Threads, Owner::Shell, "sidebar.toggle", &["alt+l"], CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]))),
-    in_list(entry(Command::NewThread, Owner::List, "chat.new", &["n"], CommandPlace::List, "new thread", "New thread", &["new thread", "chat", "create", "draft"])),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::NewLocal, Owner::MessageBox, "chat.newLocal", &["alt+n"], CommandPlace::Page, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))),
-    in_list(entry(Command::NewWithoutProject, Owner::List, "chat.newWithoutProject", &["ctrl+alt+n"], CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
-    reaching(Reach::SIDE_CHAT, after_find(entry(Command::Review, Owner::Conversation, "thread.review", &["tab"], CommandPlace::Page, "review", "Review approval or question", &["review", "answer", "request", "permission", "approval", "question", "respond"]))),
-    reaching(Reach::SIDE_CHAT, on_button(after_find(entry(Command::Stop, Owner::Conversation, "thread.stop", &["ctrl+alt+x"], CommandPlace::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"])))),
-    reaching(Reach::SIDE_CHAT, after_find(entry(Command::Queue, Owner::MessageBox, "composer.sendAlternate", &["alt+enter"], CommandPlace::Page, "queue", "Queue message", &["queue", "send later"]))),
-    after_find(entry(Command::SendInBackground, Owner::MessageBox, "composer.sendBackground", &["ctrl+alt+enter", "alt+enter"], CommandPlace::Page, "background", "Start in background", &["background", "send", "start"])),
-    after_find(entry(Command::SendAndNew, Owner::MessageBox, "composer.sendAndNewThread", &["ctrl+alt+enter"], CommandPlace::Page, "send and new", "Send and start new thread", &["send", "new thread"])),
-    reaching(Reach::SIDE_CHAT, after_find(entry(Command::SendNow, Owner::MessageBox, "thread.steerQueuedMessage", &["alt+shift+enter"], CommandPlace::Page, "send now", "Send waiting message now", &["steer", "send now"]))),
-    reaching(Reach::SIDE_CHAT, after_find(entry(Command::EditQueued, Owner::MessageBox, "thread.editQueuedMessage", &["alt+q"], CommandPlace::PageOrList, "edit", "Edit waiting message", &["edit", "queued"]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Changes, Owner::Shell, "diff.toggle", &["alt+c"], CommandPlace::PageOrList, "changes", "Show changes", &["diff", "changes", "files"]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::PullRequest, Owner::Shell, "pullRequest.toggle", &["alt+p"], CommandPlace::PageOrList, "pull request", "Show pull request", &["pull request", "pr", "checks", "reviews"]))),
-    first(entry(Command::Rewind, Owner::Dialog(DialogKind::Rewind), "thread.rewind", &["alt+e"], CommandPlace::PageOrList, "edit from here", "Edit from here", &["rewind", "revert", "undo"])),
-    first(entry(Command::Fork, Owner::Dialog(DialogKind::Fork), "thread.fork", &["ctrl+alt+e"], CommandPlace::PageOrList, "fork", "Fork from a reply", &["fork", "branch", "copy", "conversation"])),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Usage, Owner::MessageBox, "usage.show", &["alt+u"], CommandPlace::PageOrList, "usage", "Show usage and limits", &["usage", "cost", "tokens", "quota", "rate limits"]))),
-    first(entry(Command::RenameCurrent, Owner::MessageBox, "thread.renameCurrent", &[], CommandPlace::Page, "rename", "Rename this thread", &["rename", "title", "name"])),
-    first(entry(Command::Goal, Owner::MessageBox, "thread.goal", &[], CommandPlace::Page, "goal", "Manage agent goal", &["goal", "objective", "set", "edit", "pause", "resume", "clear"])),
-    first(entry(Command::Compact, Owner::MessageBox, "thread.compact", &[], CommandPlace::Page, "compact", "Ask agent to compact context", &["compact", "summarize", "context", "tokens"])),
-    first(entry(Command::Handoff, Owner::MessageBox, "thread.handoff", &[], CommandPlace::Page, "handoff", "Ask agent for a handoff", &["handoff", "briefing", "new thread", "summary"])),
-    first(entry(Command::SideChat, Owner::MessageBox, "thread.sideChat", &["ctrl+alt+a"], CommandPlace::Page, "side chat", "Start a side chat", &["side chat", "btw", "aside", "question"])),
-    reaching(Reach::SIDE_CHAT, entry(Command::AddToChat, Owner::Pane, "sideChat.addToChat", &["ctrl+alt+a"], CommandPlace::Page, "add to chat", "Add side chat to the thread's message", &["side chat", "add to chat", "context", "reference"])),
-    reaching(Reach::SIDE_CHAT, entry(Command::DeleteSideChat, Owner::Pane, "sideChat.delete", &["ctrl+alt+d"], CommandPlace::Page, "delete", "Delete side chat", &["side chat", "delete", "remove"])),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Agents, Owner::Dialog(DialogKind::Agents), "thread.agents", &["alt+a"], CommandPlace::PageOrList, "agents", "Show agents", &["agents", "tasks", "delegated"]))),
-    first(entry(Command::PreviousAgents, Owner::Shell, "thread.previousAgents", &[], CommandPlace::PageOrList, "previous agents", "Show previous agents", &["previous agents", "ended", "finished", "subagents", "details"])),
-    reaching(Reach::SIDE_CHAT, first(entry(Command::Model, Owner::Dialog(DialogKind::Chooser), "modelPicker.toggle", &["alt+m"], CommandPlace::PageOrList, "model", "Choose model", &["model", "provider", "options", "fast"]))),
-    reaching(Reach::SIDE_CHAT, first(entry(Command::Effort, Owner::Dialog(DialogKind::Chooser), "composer.effort", &[], CommandPlace::PageOrList, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"]))),
-    reaching(Reach::SIDE_CHAT, first(entry(Command::Mode, Owner::Dialog(DialogKind::Chooser), "composer.mode", &["alt+y"], CommandPlace::PageOrList, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"]))),
-    first(entry(Command::Project, Owner::Dialog(DialogKind::Projects), "composer.project", &["ctrl+alt+k"], CommandPlace::PageOrList, "project", "Choose project", &["project", "folder", "repository", "move", "switch"])),
-    first(entry(Command::Host, Owner::Dialog(DialogKind::Chooser), "composer.host", &["alt+h"], CommandPlace::PageOrList, "machine", "Choose machine", &["machine", "host", "run on", "environment", "workspace"])),
-    first(entry(Command::CycleHost, Owner::Dialog(DialogKind::Chooser), "composer.cycleHost", &[], CommandPlace::PageOrList, "next machine", "Switch to next machine", &["machine", "host", "run on", "environment", "cycle"])),
-    first(entry(Command::Branch, Owner::Dialog(DialogKind::Branches), "composer.branch", &["alt+j"], CommandPlace::PageOrList, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"])),
-    first(entry(Command::Worktree, Owner::Dialog(DialogKind::Chooser), "composer.workspace", &["alt+w"], CommandPlace::PageOrList, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"])),
-    reaching(Reach::PANES, first(entry(Command::Terminal, Owner::Shell, "terminal.toggle", &["alt+t"], CommandPlace::PageOrList, "terminal", "Toggle terminal", &["terminal", "shell"]))),
-    reaching(Reach::LAUNCHER, entry(Command::ChoosePane, Owner::Shell, "pane.choose", &["/"], CommandPlace::Page, "search", "Search pane contents", &["search","pane","file"])),
-    reaching(Reach::PANES, first(entry(Command::PaneMenu, Owner::Shell, "pane.menu", &["alt+r"], CommandPlace::PageOrList, "panes", "Pane menu", &["panes", "layout", "move", "resize", "swap", "rotate", "equalize", "split", "replace"]))),
-    reaching(Reach::PANES, first(entry(Command::SplitLeft, Owner::Shell, "pane.splitLeft", &[], CommandPlace::PageOrList, "split left", "Split pane to the left", &["split", "pane", "left"]))),
-    reaching(Reach::PANES, first(entry(Command::SplitUp, Owner::Shell, "pane.splitUp", &[], CommandPlace::PageOrList, "split up", "Split pane above", &["split", "pane", "above", "up"]))),
-    reaching(Reach::PANES, first(entry(Command::SplitRight, Owner::Shell, "pane.splitRight", &["alt+\\"], CommandPlace::PageOrList, "split", "Split pane to the right", &["split", "pane", "new", "side by side", "vertical"]))),
-    reaching(Reach::PANES, first(entry(Command::SplitDown, Owner::Shell, "pane.splitDown", &["ctrl+alt+\\"], CommandPlace::PageOrList, "split down", "Split pane below", &["split", "pane", "new", "below", "horizontal"]))),
-    // Before the terminal's own close, which takes its key in the terminal.
-    reaching(Reach::PANES, first(entry(Command::ClosePane, Owner::Shell, "rightPanel.close", &["alt+x"], CommandPlace::PageOrList, "close pane", "Close pane", &["close", "pane"]))),
-    reaching(Reach::TERMINAL, entry(Command::TerminalNew, Owner::Shell, "terminal.new", &["alt+n"], CommandPlace::Page, "new terminal", "New terminal", &["terminal", "shell", "new", "split"])),
-    reaching(Reach::TERMINAL, entry(Command::TerminalClose, Owner::Pane, "terminal.close", &["alt+x"], CommandPlace::Page, "close terminal", "Close terminal", &["terminal", "shell", "close"])),
-    reaching(Reach::TERMINAL, entry(Command::TerminalScroll(Scroll::PageUp), Owner::Pane, "terminal.scrollPageUp", &["shift+pageup"], CommandPlace::Page, "scroll up", "Scroll terminal up a page", &["terminal", "scroll", "history"])),
-    reaching(Reach::TERMINAL, entry(Command::TerminalScroll(Scroll::PageDown), Owner::Pane, "terminal.scrollPageDown", &["shift+pagedown"], CommandPlace::Page, "scroll down", "Scroll terminal down a page", &["terminal", "scroll", "history"])),
-    reaching(Reach::TERMINAL, entry(Command::TerminalScroll(Scroll::Top), Owner::Pane, "terminal.scrollToTop", &["ctrl+shift+home"], CommandPlace::Page, "start", "Scroll terminal to its start", &["terminal", "scroll", "history", "top"])),
-    reaching(Reach::TERMINAL, entry(Command::TerminalScroll(Scroll::Bottom), Owner::Pane, "terminal.scrollToBottom", &["ctrl+shift+end"], CommandPlace::Page, "latest", "Scroll terminal to its latest output", &["terminal", "scroll", "history", "bottom"])),
-    reaching(Reach::PANES, first(entry(Command::ZoomPane, Owner::Shell, "rightPanel.toggleMaximized", &["alt+z"], CommandPlace::PageOrList, "zoom", "Zoom pane", &["zoom", "maximize", "fill", "pane"]))),
-    reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Left), Owner::Shell, "pane.resizeLeft", &["ctrl+alt+left"], CommandPlace::PageOrList, "resize", "Move pane edge left", &["resize", "pane", "edge", "narrower", "wider"]))),
-    reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Right), Owner::Shell, "pane.resizeRight", &["ctrl+alt+right"], CommandPlace::PageOrList, "resize", "Move pane edge right", &["resize", "pane", "edge", "narrower", "wider"]))),
-    reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Up), Owner::Shell, "pane.resizeUp", &["ctrl+alt+up"], CommandPlace::PageOrList, "resize", "Move pane edge up", &["resize", "pane", "edge", "shorter", "taller"]))),
-    reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Down), Owner::Shell, "pane.resizeDown", &["ctrl+alt+down"], CommandPlace::PageOrList, "resize", "Move pane edge down", &["resize", "pane", "edge", "shorter", "taller"]))),
-    reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Left), Owner::Shell, "workspace.focusLeft", &["alt+left"], CommandPlace::PageOrList, "left", "Focus left", &["focus", "pane", "column", "projects", "left", "switch", "navigation"]))),
-    reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Right), Owner::Shell, "workspace.focusRight", &["alt+right"], CommandPlace::PageOrList, "right", "Focus right", &["focus", "pane", "column", "details", "right", "switch", "navigation"]))),
-    reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Up), Owner::Shell, "workspace.focusUp", &["alt+up"], CommandPlace::PageOrList, "up", "Focus pane above", &["focus", "pane", "above", "up", "switch", "navigation"]))),
-    reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Down), Owner::Shell, "workspace.focusDown", &["alt+down"], CommandPlace::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"]))),
-    reaching(Reach::PANES, first(entry(Command::NextPane, Owner::Shell, "workspace.focusNext", &["alt+o"], CommandPlace::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]))),
-    reaching(Reach::PANES, first(entry(Command::PreviousPane, Owner::Shell, "workspace.focusPrevious", &["ctrl+alt+o"], CommandPlace::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]))),
-    reaching(Reach::CONVERSATIONS, after_find(entry(Command::Steps, Owner::Conversation, "thread.calls", &["alt+v"], CommandPlace::PageOrList, "choose", "Choose messages, steps, and images", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard", "images", "pictures", "large", "expand"]))),
-    reaching(Reach::CONVERSATIONS, after_find(entry(Command::Links, Owner::Conversation, "thread.links", &["ctrl+alt+f"], CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"]))),
-    reaching(Reach::CONVERSATIONS, first(entry(Command::CopyReference, Owner::Conversation, "thread.copyReference", &[], CommandPlace::PageOrList, "copy reference", "Copy thread reference", &["thread", "id", "link", "pull request", "clipboard"]))),
-    reaching(Reach::CONVERSATIONS, first(entry(Command::ToggleRead, Owner::Conversation, "thread.toggleRead", &[], CommandPlace::PageOrList, "mark read or unread", "Mark thread read or unread", &["read", "unread"]))),
-    reaching(Reach::CONVERSATIONS, first(entry(Command::PreviousTurn, Owner::Conversation, "thread.previousTurn", &[], CommandPlace::PageOrList, "previous turn", "Previous turn", &["previous", "message", "scroll"]))),
-    reaching(Reach::CONVERSATIONS, first(entry(Command::NextTurn, Owner::Conversation, "thread.nextTurn", &[], CommandPlace::PageOrList, "next turn", "Next turn", &["next", "message", "scroll"]))),
-    first(entry(Command::Git, Owner::Dialog(DialogKind::Actions), "git.actions", &["alt+g"], CommandPlace::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"])),
-    first(entry(Command::Issues, Owner::Dialog(DialogKind::Issues), "issues.open", &["alt+i"], CommandPlace::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"])),
-    // In a window Ctrl+V pastes, and the message box attaches an image pasted.
-    in_a_window(&[], reaching(Reach::SIDE_CHAT, after_find(entry(Command::Image, Owner::MessageBox, "composer.pasteImage", &["ctrl+v", "ctrl+shift+v"], CommandPlace::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"])))),
-    reaching(Reach::SIDE_CHAT, after_find(entry(Command::OpenImage, Owner::MessageBox, "composer.openImage", &["ctrl+alt+v"], CommandPlace::Page, "open image", "Preview or remove an attached image", &["image", "picture", "attached", "large", "expand", "preview", "view", "remove"]))),
-    reaching(Reach::FILE.and(Reach::CONVERSATIONS), first(entry(Command::Find, Owner::Conversation, "chat.find", &["ctrl+f"], CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"]))),
-    reaching(Reach::SIDE_CHAT, first(entry(Command::SettleCurrent, Owner::Conversation, "thread.settleCurrent", &["alt+s"], CommandPlace::Page, "settle", "Settle thread", &["settle", "done"]))),
-    reaching(Reach::PANES, first(entry(Command::PreviousThread, Owner::Shell, "navigation.previousThread", &["alt+pageup"], CommandPlace::PageOrList, "previous thread", "Previous thread", &["cycle", "switch", "thread", "previous"]))),
-    reaching(Reach::PANES, first(entry(Command::NextThread, Owner::Shell, "navigation.nextThread", &["alt+pagedown"], CommandPlace::PageOrList, "next thread", "Next thread", &["cycle", "switch", "thread", "next"]))),
-    reaching(Reach::PANES, first(entry(Command::PreviousProject, Owner::Shell, "navigation.previousProject", &["ctrl+alt+pageup"], CommandPlace::PageOrList, "previous project", "Previous project", &["cycle", "switch", "project", "previous"]))),
-    reaching(Reach::PANES, first(entry(Command::NextProject, Owner::Shell, "navigation.nextProject", &["ctrl+alt+pagedown"], CommandPlace::PageOrList, "next project", "Next project", &["cycle", "switch", "project", "next"]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Back, Owner::Shell, "navigation.back", &["alt+-"], CommandPlace::PageOrList, "back", "Go back", &["back", "previous", "history"]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Forward, Owner::Shell, "navigation.forward", &["alt+="], CommandPlace::PageOrList, "forward", "Go forward", &["forward", "next", "history"]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(1), Owner::Shell, "thread.jump.1", &["ctrl+1"], CommandPlace::PageOrList, "jump", "Jump to thread 1", &[]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(2), Owner::Shell, "thread.jump.2", &["ctrl+2"], CommandPlace::PageOrList, "jump", "Jump to thread 2", &[]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(3), Owner::Shell, "thread.jump.3", &["ctrl+3"], CommandPlace::PageOrList, "jump", "Jump to thread 3", &[]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(4), Owner::Shell, "thread.jump.4", &["ctrl+4"], CommandPlace::PageOrList, "jump", "Jump to thread 4", &[]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(5), Owner::Shell, "thread.jump.5", &["ctrl+5"], CommandPlace::PageOrList, "jump", "Jump to thread 5", &[]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(6), Owner::Shell, "thread.jump.6", &["ctrl+6"], CommandPlace::PageOrList, "jump", "Jump to thread 6", &[]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(7), Owner::Shell, "thread.jump.7", &["ctrl+7"], CommandPlace::PageOrList, "jump", "Jump to thread 7", &[]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(8), Owner::Shell, "thread.jump.8", &["ctrl+8"], CommandPlace::PageOrList, "jump", "Jump to thread 8", &[]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(9), Owner::Shell, "thread.jump.9", &["ctrl+9"], CommandPlace::PageOrList, "jump", "Jump to thread 9", &[]))),
-    in_list(entry(Command::ThreadActions, Owner::List, "thread.actions", &["."], CommandPlace::List, "actions", "Thread actions", &["actions", "menu"])),
-    first(entry(Command::ThreadActionsCurrent, Owner::Shell, "thread.actionsCurrent", &["alt+."], CommandPlace::Page, "actions", "Thread actions", &["actions", "menu", "rename", "pin", "archive", "delete"])),
-    in_list(entry(Command::Delete, Owner::List, "thread.delete", &["d"], CommandPlace::List, "delete", "Delete thread", &["delete", "remove"])),
-    in_list(entry(Command::Rename, Owner::List, "thread.rename", &["r"], CommandPlace::List, "rename", "Rename", &["rename", "title"])),
-    in_list(entry(Command::Retitle, Owner::List, "thread.regenerateTitle", &["g"], CommandPlace::List, "regenerate title", "Regenerate title", &["regenerate", "title"])),
-    in_list(entry(Command::Pin, Owner::List, "thread.pin", &["p"], CommandPlace::List, "pin", "Pin thread", &["pin", "unpin", "favorite"])),
-    in_list(entry(Command::Settle, Owner::List, "thread.settle", &["s"], CommandPlace::List, "settle", "Settle thread", &["settle", "done"])),
-    in_list(entry(Command::Defaults, Owner::Dialog(DialogKind::Settings), "project.defaults", &["s"], CommandPlace::List, "defaults", "Set new thread defaults", &["defaults", "project settings"])),
-    in_list(entry(Command::Archive, Owner::List, "thread.archive", &["e"], CommandPlace::List, "archive", "Archive thread", &["archive", "settled"])),
-    in_list(entry(Command::ArchiveSettled, Owner::List, "thread.archiveSettled", &["shift+e"], CommandPlace::List, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"])),
-    in_list(entry(Command::Unread, Owner::List, "thread.markUnread", &["u"], CommandPlace::List, "mark unread", "Mark unread", &["unread"])),
-    in_list(entry(Command::TurnIntoProject, Owner::List, "thread.turnIntoProject", &["m"], CommandPlace::List, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"])),
-    in_list(entry(Command::Unarchive, Owner::List, "thread.unarchive", &["u"], CommandPlace::List, "unarchive", "Unarchive thread", &["unarchive", "restore"])),
-    in_list(from_page(entry(Command::AddProject, Owner::List, "project.add", &["a"], CommandPlace::List, "add project", "Add project", &["add project", "folder", "directory", "browse"]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::ThreadsColumn, Owner::Shell, "sidebar.collapse", &["alt+;"], CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]))),
-    reaching(Reach::BUT_TERMINAL, first(entry(Command::DetailsColumn, Owner::Shell, "threadPanel.toggle", &["alt+'"], CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]))),
-    reaching(Reach::BUT_TERMINAL, in_list(first(entry(Command::Settings, Owner::Dialog(DialogKind::Settings), "settings.open", &["alt+,"], CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"])))),
-    in_list(first(entry(Command::Pair, Owner::Dialog(DialogKind::Machines), "machines.pair", &[], CommandPlace::PageOrList, "pair", "Pair a machine", &["join a group", "add machine", "connect", "pairing code", "tailscale", "tailnet"]))),
-    reaching(Reach::BUT_TERMINAL, in_list(first(entry(Command::Updates, Owner::Dialog(DialogKind::Settings), "settings.updates", &["ctrl+alt+u"], CommandPlace::PageOrList, "updates", "Check for updates", &["update", "upgrade", "version", "release", "lithium"])))),
-    entry(Command::Keys, Owner::Shell, "keybindings.toggle", &["f1", "alt+/"], CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
+    direct(&[LEADER], unlisted(entry(Command::Leader, Owner::Shell, "terminal.leader", CommandPlace::Anywhere, "shortcuts", "Show shortcuts", &["leader"]))),
+    direct(&["ctrl+k"], in_list(unlisted(entry(Command::Commands, Owner::Shell, "commandPalette.commands", CommandPlace::Anywhere, "commands", "Show commands", &["actions", "palette"])))),
+    direct(&["ctrl+p"], unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[]))),
+    entry(Command::Quit, Owner::Shell, "app.quit", CommandPlace::Anywhere, "quit", "Quit Lithium", &["quit", "exit", "close", "leave"]),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Threads, Owner::Shell, "sidebar.toggle", CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]))),
+    in_list(reaching(Reach::BUT_TERMINAL, on_row(first(entry(Command::NewThread, Owner::MessageBox, "chat.new", CommandPlace::PageOrList, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))))),
+    in_list(entry(Command::NewWithoutProject, Owner::List, "chat.newWithoutProject", CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
+    direct(&["tab"], reaching(Reach::SIDE_CHAT, after_find(entry(Command::Review, Owner::Conversation, "thread.review", CommandPlace::Page, "review", "Review approval or question", &["review", "answer", "request", "permission", "approval", "question", "respond"])))),
+    reaching(Reach::SIDE_CHAT, on_button(after_find(entry(Command::Stop, Owner::Conversation, "thread.stop", CommandPlace::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"])))),
+    reaching(Reach::SIDE_CHAT, after_find(entry(Command::Queue, Owner::MessageBox, "composer.sendAlternate", CommandPlace::Page, "queue", "Queue message", &["queue", "send later"]))),
+    after_find(entry(Command::SendInBackground, Owner::MessageBox, "composer.sendBackground", CommandPlace::Page, "background", "Start in background", &["background", "send", "start"])),
+    reaching(Reach::SIDE_CHAT, after_find(entry(Command::SendAndNew, Owner::MessageBox, "composer.sendAndNewThread", CommandPlace::Page, "send and new", "Send and start new thread", &["send", "new thread"]))),
+    reaching(Reach::SIDE_CHAT, after_find(entry(Command::SendNow, Owner::MessageBox, "thread.steerQueuedMessage", CommandPlace::Page, "send now", "Send waiting message now", &["steer", "send now"]))),
+    reaching(Reach::SIDE_CHAT, after_find(entry(Command::EditQueued, Owner::MessageBox, "thread.editQueuedMessage", CommandPlace::PageOrList, "edit", "Edit waiting message", &["edit", "queued"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Changes, Owner::Shell, "diff.toggle", CommandPlace::PageOrList, "changes", "Show changes", &["diff", "changes", "files"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::PullRequest, Owner::Shell, "pullRequest.toggle", CommandPlace::PageOrList, "pull request", "Show pull request", &["pull request", "pr", "checks", "reviews"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Rewind, Owner::Dialog(DialogKind::Rewind), "thread.rewind", CommandPlace::PageOrList, "edit from here", "Edit from here", &["rewind", "revert", "undo"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Fork, Owner::Dialog(DialogKind::Fork), "thread.fork", CommandPlace::PageOrList, "fork", "Fork from a reply", &["fork", "branch", "copy", "conversation"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::SignIn, Owner::Dialog(DialogKind::Settings), "agent.signIn", CommandPlace::Page, "sign in", "Sign in to this agent’s account", &["reconnect", "login", "account", "claude", "codex"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Usage, Owner::MessageBox, "usage.show", CommandPlace::PageOrList, "usage", "Show usage and limits", &["usage", "cost", "tokens", "quota", "rate limits"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Goal, Owner::MessageBox, "thread.goal", CommandPlace::Page, "goal", "Manage agent goal", &["goal", "objective", "set", "edit", "pause", "resume", "clear"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Compact, Owner::MessageBox, "thread.compact", CommandPlace::Page, "compact", "Ask agent to compact context", &["compact", "summarize", "context", "tokens"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Handoff, Owner::MessageBox, "thread.handoff", CommandPlace::Page, "handoff", "Ask agent for a handoff", &["handoff", "briefing", "new thread", "summary"]))),
+    first(entry(Command::SideChat, Owner::MessageBox, "thread.sideChat", CommandPlace::Page, "side chat", "Start a side chat", &["side chat", "btw", "aside", "question"])),
+    reaching(Reach::SIDE_CHAT, entry(Command::AddToChat, Owner::Pane, "sideChat.addToChat", CommandPlace::Page, "add to chat", "Add side chat to the thread's message", &["side chat", "add to chat", "context", "reference"])),
+    reaching(Reach::SIDE_CHAT, entry(Command::DeleteSideChat, Owner::Pane, "sideChat.delete", CommandPlace::Page, "delete", "Delete side chat", &["side chat", "delete", "remove"])),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Agents, Owner::Dialog(DialogKind::Agents), "thread.agents", CommandPlace::PageOrList, "agents", "Show agents", &["agents", "tasks", "delegated"]))),
+    first(entry(Command::PreviousAgents, Owner::Shell, "thread.previousAgents", CommandPlace::PageOrList, "previous agents", "Show previous agents", &["previous agents", "ended", "finished", "subagents", "details"])),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Model, Owner::Dialog(DialogKind::Chooser), "modelPicker.toggle", CommandPlace::PageOrList, "model", "Choose model", &["model", "provider", "options", "fast"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Effort, Owner::Dialog(DialogKind::Chooser), "composer.effort", CommandPlace::PageOrList, "effort", "Choose reasoning effort", &["effort", "reasoning", "thinking", "model"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Mode, Owner::Dialog(DialogKind::Chooser), "composer.mode", CommandPlace::PageOrList, "permissions", "Choose permissions", &["permissions", "mode", "access", "approval", "plan"]))),
+    first(entry(Command::Project, Owner::Dialog(DialogKind::Projects), "composer.project", CommandPlace::PageOrList, "project", "Choose project", &["project", "folder", "repository", "move", "switch"])),
+    first(entry(Command::Host, Owner::Dialog(DialogKind::Chooser), "composer.host", CommandPlace::PageOrList, "machine", "Choose machine", &["machine", "host", "run on", "environment", "workspace"])),
+    first(entry(Command::Branch, Owner::Dialog(DialogKind::Branches), "composer.branch", CommandPlace::PageOrList, "branch", "Choose branch", &["branch", "checkout", "switch", "base", "ref"])),
+    first(entry(Command::Worktree, Owner::Dialog(DialogKind::Chooser), "composer.workspace", CommandPlace::PageOrList, "worktree", "Start in a new worktree", &["worktree", "branch", "workspace"])),
+    reaching(Reach::PANES, first(entry(Command::Terminal, Owner::Shell, "terminal.toggle", CommandPlace::PageOrList, "terminal", "Toggle terminal", &["terminal", "shell"]))),
+    direct(&["/"], reaching(Reach::LAUNCHER, entry(Command::ChoosePane, Owner::Shell, "pane.choose", CommandPlace::Page, "search", "Search pane contents", &["search", "pane", "file", "change", "contents", "replace", "show"]))),
+    reaching(Reach::PANES, first(entry(Command::SplitLeft, Owner::Shell, "pane.splitLeft", CommandPlace::PageOrList, "split left", "Split pane to the left", &["split", "pane", "left"]))),
+    reaching(Reach::PANES, first(entry(Command::SplitUp, Owner::Shell, "pane.splitUp", CommandPlace::PageOrList, "split up", "Split pane above", &["split", "pane", "above", "up"]))),
+    reaching(Reach::PANES, first(entry(Command::SplitRight, Owner::Shell, "pane.splitRight", CommandPlace::PageOrList, "split", "Split pane to the right", &["split", "pane", "new", "side by side", "vertical"]))),
+    reaching(Reach::PANES, first(entry(Command::SplitDown, Owner::Shell, "pane.splitDown", CommandPlace::PageOrList, "split down", "Split pane below", &["split", "pane", "new", "below", "horizontal"]))),
+    reaching(Reach::PANES, first(entry(Command::ClosePane, Owner::Shell, "rightPanel.close", CommandPlace::PageOrList, "close pane", "Close pane", &["close", "pane"]))),
+    reaching(Reach::TERMINAL, first(entry(Command::TerminalNew, Owner::Shell, "terminal.new", CommandPlace::PageOrList, "new terminal", "New terminal", &["terminal", "shell", "new", "split"]))),
+    direct(&["shift+pageup"], reaching(Reach::TERMINAL, entry(Command::TerminalScroll(Scroll::PageUp), Owner::Pane, "terminal.scrollPageUp", CommandPlace::Page, "scroll up", "Scroll terminal up a page", &["terminal", "scroll", "history"]))),
+    direct(&["shift+pagedown"], reaching(Reach::TERMINAL, entry(Command::TerminalScroll(Scroll::PageDown), Owner::Pane, "terminal.scrollPageDown", CommandPlace::Page, "scroll down", "Scroll terminal down a page", &["terminal", "scroll", "history"]))),
+    direct(&["ctrl+shift+home"], reaching(Reach::TERMINAL, entry(Command::TerminalScroll(Scroll::Top), Owner::Pane, "terminal.scrollToTop", CommandPlace::Page, "start", "Scroll terminal to its start", &["terminal", "scroll", "history", "top"]))),
+    direct(&["ctrl+shift+end"], reaching(Reach::TERMINAL, entry(Command::TerminalScroll(Scroll::Bottom), Owner::Pane, "terminal.scrollToBottom", CommandPlace::Page, "latest", "Scroll terminal to its latest output", &["terminal", "scroll", "history", "bottom"]))),
+    reaching(Reach::PANES, first(entry(Command::ZoomPane, Owner::Shell, "rightPanel.toggleMaximized", CommandPlace::PageOrList, "zoom", "Zoom pane", &["zoom", "maximize", "fill", "pane"]))),
+    reaching(Reach::PANES, first(entry(Command::MovePane(PaneDirection::Left), Owner::Shell, "pane.moveLeft", CommandPlace::PageOrList, "move left", "Move pane to the left edge", &["move", "pane", "edge", "left"]))),
+    reaching(Reach::PANES, first(entry(Command::MovePane(PaneDirection::Right), Owner::Shell, "pane.moveRight", CommandPlace::PageOrList, "move right", "Move pane to the right edge", &["move", "pane", "edge", "right"]))),
+    reaching(Reach::PANES, first(entry(Command::MovePane(PaneDirection::Up), Owner::Shell, "pane.moveUp", CommandPlace::PageOrList, "move up", "Move pane to the top edge", &["move", "pane", "edge", "top", "up"]))),
+    reaching(Reach::PANES, first(entry(Command::MovePane(PaneDirection::Down), Owner::Shell, "pane.moveDown", CommandPlace::PageOrList, "move down", "Move pane to the bottom edge", &["move", "pane", "edge", "bottom", "down"]))),
+    reaching(Reach::PANES, first(entry(Command::SwapPane, Owner::Shell, "pane.swap", CommandPlace::PageOrList, "swap", "Swap pane with another", &["swap", "exchange", "pane", "places"]))),
+    reaching(Reach::PANES, first(entry(Command::RotateSplit, Owner::Shell, "pane.rotate", CommandPlace::PageOrList, "rotate", "Rotate split", &["rotate", "split", "pane", "turn", "side by side", "stacked"]))),
+    reaching(Reach::PANES, first(entry(Command::EqualizePanes, Owner::Shell, "pane.equalize", CommandPlace::PageOrList, "equalize", "Equalize panes", &["equalize", "even", "balance", "pane", "sizes"]))),
+    reaching(Reach::PANES, first(entry(Command::UndoArrangement, Owner::Shell, "pane.undo", CommandPlace::PageOrList, "undo", "Undo pane arrangement", &["undo", "arrangement", "layout", "pane", "restore"]))),
+    reaching(Reach::PANES, first(entry(Command::OpenIn, Owner::Shell, "pane.openIn", CommandPlace::PageOrList, "open in", "Open in a pane", &["open", "pane", "destination", "show", "contents"]))),
+    reaching(Reach::TERMINAL, first(entry(Command::HidePane, Owner::Shell, "pane.hide", CommandPlace::PageOrList, "hide", "Hide terminal", &["hide", "terminal", "pane", "keep running"]))),
+    reaching(Reach::PANES, first(entry(Command::Resize, Owner::Shell, "pane.resize", CommandPlace::PageOrList, "resize", "Resize pane", &["resize", "pane", "edge", "size", "wider", "narrower", "taller", "shorter"]))),
+    direct(&["ctrl+alt+left"], reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Left), Owner::Shell, "pane.resizeLeft", CommandPlace::PageOrList, "resize", "Move pane edge left", &["resize", "pane", "edge", "narrower", "wider"])))),
+    direct(&["ctrl+alt+right"], reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Right), Owner::Shell, "pane.resizeRight", CommandPlace::PageOrList, "resize", "Move pane edge right", &["resize", "pane", "edge", "narrower", "wider"])))),
+    direct(&["ctrl+alt+up"], reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Up), Owner::Shell, "pane.resizeUp", CommandPlace::PageOrList, "resize", "Move pane edge up", &["resize", "pane", "edge", "shorter", "taller"])))),
+    direct(&["ctrl+alt+down"], reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Down), Owner::Shell, "pane.resizeDown", CommandPlace::PageOrList, "resize", "Move pane edge down", &["resize", "pane", "edge", "shorter", "taller"])))),
+    direct(&["alt+left"], reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Left), Owner::Shell, "workspace.focusLeft", CommandPlace::PageOrList, "left", "Focus left", &["focus", "pane", "column", "projects", "left", "switch", "navigation"])))),
+    direct(&["alt+right"], reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Right), Owner::Shell, "workspace.focusRight", CommandPlace::PageOrList, "right", "Focus right", &["focus", "pane", "column", "details", "right", "switch", "navigation"])))),
+    direct(&["alt+up"], reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Up), Owner::Shell, "workspace.focusUp", CommandPlace::PageOrList, "up", "Focus pane above", &["focus", "pane", "above", "up", "switch", "navigation"])))),
+    direct(&["alt+down"], reaching(Reach::PANES.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Focus(PaneDirection::Down), Owner::Shell, "workspace.focusDown", CommandPlace::PageOrList, "down", "Focus pane below", &["focus", "pane", "below", "down", "switch", "navigation"])))),
+    reaching(Reach::PANES, first(entry(Command::NextPane, Owner::Shell, "workspace.focusNext", CommandPlace::PageOrList, "next pane", "Focus next pane", &["focus", "pane", "next", "switch", "navigation"]))),
+    reaching(Reach::PANES, first(entry(Command::PreviousPane, Owner::Shell, "workspace.focusPrevious", CommandPlace::PageOrList, "previous pane", "Focus previous pane", &["focus", "pane", "previous", "switch", "navigation"]))),
+    reaching(Reach::CONVERSATIONS, after_find(entry(Command::Steps, Owner::Conversation, "thread.calls", CommandPlace::PageOrList, "choose", "Choose messages, steps, and images", &["steps", "calls", "tools", "thinking", "messages", "code", "copy", "clipboard", "images", "pictures", "large", "expand"]))),
+    reaching(Reach::CONVERSATIONS, after_find(entry(Command::Links, Owner::Conversation, "thread.links", CommandPlace::PageOrList, "links", "Choose links", &["links", "files", "paths", "urls", "addresses", "open", "editor", "browser"]))),
+    reaching(Reach::CONVERSATIONS, first(entry(Command::CopyReference, Owner::Conversation, "thread.copyReference", CommandPlace::PageOrList, "copy reference", "Copy thread reference", &["thread", "id", "link", "pull request", "clipboard"]))),
+    reaching(Reach::CONVERSATIONS, on_row(first(entry(Command::ToggleRead, Owner::Conversation, "thread.toggleRead", CommandPlace::PageOrList, "mark read or unread", "Mark thread read or unread", &["read", "unread"])))),
+    reaching(Reach::CONVERSATIONS, first(entry(Command::PreviousTurn, Owner::Conversation, "thread.previousTurn", CommandPlace::PageOrList, "previous turn", "Previous turn", &["previous", "message", "scroll"]))),
+    reaching(Reach::CONVERSATIONS, first(entry(Command::NextTurn, Owner::Conversation, "thread.nextTurn", CommandPlace::PageOrList, "next turn", "Next turn", &["next", "message", "scroll"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Git, Owner::Dialog(DialogKind::Actions), "git.actions", CommandPlace::PageOrList, "git", "Git actions", &["git", "commit", "push", "pull request"]))),
+    reaching(Reach::SIDE_CHAT, first(entry(Command::Issues, Owner::Dialog(DialogKind::Issues), "issues.open", CommandPlace::PageOrList, "issues", "Open issues", &["issues", "issue", "bugs", "tracker", "triage"]))),
+    direct(&["ctrl+v", "ctrl+shift+v"], reaching(Reach::SIDE_CHAT, after_find(entry(Command::Image, Owner::MessageBox, "composer.pasteImage", CommandPlace::Page, "image", "Attach image from clipboard", &["image", "paste", "attach"])))),
+    reaching(Reach::SIDE_CHAT, after_find(entry(Command::OpenImage, Owner::MessageBox, "composer.openImage", CommandPlace::Page, "open image", "Preview or remove an attached image", &["image", "picture", "attached", "large", "expand", "preview", "view", "remove"]))),
+    reaching(Reach::FILE.and(Reach::CONVERSATIONS), first(entry(Command::Find, Owner::Conversation, "chat.find", CommandPlace::PageOrList, "find", "Find in current thread", &["find", "search", "messages", "plans"]))),
+    direct(&["alt+pageup", "alt+k"], reaching(Reach::PANES, first(entry(Command::PreviousThread, Owner::Shell, "navigation.previousThread", CommandPlace::PageOrList, "previous thread", "Previous thread", &["cycle", "switch", "thread", "previous"])))),
+    direct(&["alt+pagedown", "alt+j"], reaching(Reach::PANES, first(entry(Command::NextThread, Owner::Shell, "navigation.nextThread", CommandPlace::PageOrList, "next thread", "Next thread", &["cycle", "switch", "thread", "next"])))),
+    direct(&["ctrl+alt+pageup", "ctrl+alt+k"], reaching(Reach::PANES, first(entry(Command::PreviousProject, Owner::Shell, "navigation.previousProject", CommandPlace::PageOrList, "previous project", "Previous project", &["cycle", "switch", "project", "previous"])))),
+    direct(&["ctrl+alt+pagedown", "ctrl+alt+j"], reaching(Reach::PANES, first(entry(Command::NextProject, Owner::Shell, "navigation.nextProject", CommandPlace::PageOrList, "next project", "Next project", &["cycle", "switch", "project", "next"])))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Back, Owner::Shell, "navigation.back", CommandPlace::PageOrList, "back", "Go back", &["back", "previous", "history"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Forward, Owner::Shell, "navigation.forward", CommandPlace::PageOrList, "forward", "Go forward", &["forward", "next", "history"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(1), Owner::Shell, "thread.jump.1", CommandPlace::PageOrList, "jump", "Jump to thread 1", &[]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(2), Owner::Shell, "thread.jump.2", CommandPlace::PageOrList, "jump", "Jump to thread 2", &[]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(3), Owner::Shell, "thread.jump.3", CommandPlace::PageOrList, "jump", "Jump to thread 3", &[]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(4), Owner::Shell, "thread.jump.4", CommandPlace::PageOrList, "jump", "Jump to thread 4", &[]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(5), Owner::Shell, "thread.jump.5", CommandPlace::PageOrList, "jump", "Jump to thread 5", &[]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(6), Owner::Shell, "thread.jump.6", CommandPlace::PageOrList, "jump", "Jump to thread 6", &[]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(7), Owner::Shell, "thread.jump.7", CommandPlace::PageOrList, "jump", "Jump to thread 7", &[]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(8), Owner::Shell, "thread.jump.8", CommandPlace::PageOrList, "jump", "Jump to thread 8", &[]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Jump(9), Owner::Shell, "thread.jump.9", CommandPlace::PageOrList, "jump", "Jump to thread 9", &[]))),
+    first(entry(Command::Delete, Owner::List, "thread.delete", CommandPlace::PageOrList, "delete", "Delete thread", &["delete", "remove"])),
+    reaching(Reach::SIDE_CHAT, on_row(first(entry(Command::Rename, Owner::MessageBox, "thread.rename", CommandPlace::PageOrList, "rename", "Rename thread", &["rename", "title", "name"])))),
+    first(entry(Command::Retitle, Owner::List, "thread.regenerateTitle", CommandPlace::PageOrList, "regenerate title", "Regenerate title", &["regenerate", "title"])),
+    first(entry(Command::Pin, Owner::List, "thread.pin", CommandPlace::PageOrList, "pin", "Pin thread", &["pin", "unpin", "favorite"])),
+    reaching(Reach::SIDE_CHAT, on_row(first(entry(Command::Settle, Owner::Conversation, "thread.settle", CommandPlace::PageOrList, "settle", "Settle thread", &["settle", "done"])))),
+    first(entry(Command::RenameProject, Owner::List, "project.rename", CommandPlace::PageOrList, "rename project", "Rename project", &["rename", "name"])),
+    first(entry(Command::RemoveProject, Owner::List, "project.remove", CommandPlace::PageOrList, "remove project", "Remove project", &["delete", "remove"])),
+    first(entry(Command::ProjectSettings, Owner::Dialog(DialogKind::Settings), "project.settings", CommandPlace::PageOrList, "project settings", "Project settings", &["defaults", "setup", "environment", "manage"])),
+    first(entry(Command::Archive, Owner::List, "thread.archive", CommandPlace::PageOrList, "archive", "Archive thread", &["archive", "settled"])),
+    first(entry(Command::ArchiveSettled, Owner::List, "thread.archiveSettled", CommandPlace::PageOrList, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"])),
+    first(entry(Command::TurnIntoProject, Owner::List, "thread.turnIntoProject", CommandPlace::PageOrList, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"])),
+    in_list(first(entry(Command::AddProject, Owner::List, "project.add", CommandPlace::PageOrList, "add project", "Add project", &["add project", "folder", "directory", "browse"]))),
+    first(entry(Command::AddToMachine, Owner::Dialog(DialogKind::Settings), "project.addToMachine", CommandPlace::PageOrList, "add to machine", "Add project to another machine", &["add project", "machine", "clone", "copy", "set up"])),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::ThreadsColumn, Owner::Shell, "sidebar.collapse", CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::DetailsColumn, Owner::Shell, "threadPanel.toggle", CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]))),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Settings, Owner::Dialog(DialogKind::Settings), "settings.open", CommandPlace::PageOrList, "settings", "Open settings", &["settings", "preferences", "configuration", "keybindings"]))),
+    first(entry(Command::Pair, Owner::Dialog(DialogKind::Machines), "machines.pair", CommandPlace::PageOrList, "pair", "Pair a machine", &["add machine", "connect", "pairing code", "tailscale", "tailnet"])),
+    first(entry(Command::FormGroup, Owner::Dialog(DialogKind::Machines), "machines.formGroup", CommandPlace::PageOrList, "form group", "Form a group with another machine", &["pair", "start a group", "connect"])),
+    first(entry(Command::JoinGroup, Owner::Dialog(DialogKind::Machines), "machines.joinGroup", CommandPlace::PageOrList, "join group", "Join an existing group", &["pair", "join a group", "connect"])),
+    first(entry(Command::CreatePairingLink, Owner::Dialog(DialogKind::Machines), "machines.createPairingLink", CommandPlace::PageOrList, "create pairing link", "Create pairing link", &["pairing code", "local network", "invite"])),
+    reaching(Reach::BUT_TERMINAL, first(entry(Command::Updates, Owner::Dialog(DialogKind::Settings), "settings.updates", CommandPlace::PageOrList, "updates", "Check for updates", &["update", "upgrade", "version", "release", "lithium"]))),
+    entry(Command::Keys, Owner::Shell, "keybindings.toggle", CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
 ];
 
 pub fn entry_of(command: Command) -> &'static CommandEntry {
@@ -460,6 +492,8 @@ pub enum DialogKind {
     /// Shown in the palette's dialog.
     Keys,
     Accounts,
+    /// A machine's proxy connections.
+    Proxies,
     Welcome,
     Usage,
     Goal,
@@ -487,7 +521,8 @@ impl DialogKind {
             Self::Fork => Some(Self::Issues),
             Self::Issues => Some(Self::Search),
             Self::Search | Self::Keys => Some(Self::Accounts),
-            Self::Accounts => Some(Self::Welcome),
+            Self::Accounts => Some(Self::Proxies),
+            Self::Proxies => Some(Self::Welcome),
             Self::Welcome => Some(Self::Usage),
             Self::Usage => Some(Self::Goal),
             Self::Goal => Some(Self::Rename),

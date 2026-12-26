@@ -1,7 +1,7 @@
-//! What a new pane offers to show, as T3 Code's empty panel offers its surfaces, in the order every app lists it, and
-//! how the keys choose among it.
+//! What a new pane offers to show, in the order every app lists it, and how the keys choose among it.
 
 use super::{Companion, FileId, Panes, PullRequestId};
+use crate::agents::task_name;
 use crate::conversation::links;
 use crate::data::{Task, TerminalNumber, Thread};
 use crate::keys::{Key, Press};
@@ -55,8 +55,8 @@ pub struct Offering<'a> {
 }
 
 /// After the views, the terminals that run hidden, the thread's pull requests in the order linked, then its children
-/// newest first, as the agents dialog lists them, then its side chats. The pull request T3 Code's panel would open takes
-/// its letter. What already shows is not offered.
+/// newest first, as the agents dialog lists them, then its side chats. The thread's current pull request takes its
+/// letter. What already shows is not offered.
 pub fn offers(offering: &Offering) -> Vec<Offer> {
     let Offering { thread, panes, changes, terminals, next_terminal, machine, child_of, line, .. } = *offering;
     let mut offers = Vec::new();
@@ -86,7 +86,7 @@ pub fn offers(offering: &Offering) -> Vec<Offer> {
         let Some(id) = child_of(task) else { continue };
         if !offers.iter().any(|offer| offer.companion == Companion::Child(id)) {
             let companion = Companion::Child(id);
-            offers.push(Offer { companion, name: task.title.clone(), aside: Aside::Kind("agent") });
+            offers.push(Offer { companion, name: line(task_name(task)), aside: Aside::Kind("agent") });
         }
     }
     for &(id, title) in &offering.side_chats {

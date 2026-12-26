@@ -4,6 +4,25 @@ use std::time::{Duration, Instant};
 
 const HUNG: Duration = Duration::from_secs(120);
 
+#[cfg(unix)]
+#[test]
+fn doctor_distinguishes_a_busy_home_on_another_socket_from_an_idle_daemon() {
+    let folder = TestFolder::new("lithium-doctor", "/socket".len());
+    let home = folder.path().join(".lithium");
+    let mut doctor = Command::new(env!("CARGO_BIN_EXE_lithiumd"));
+    doctor
+        .arg("doctor")
+        .env_clear()
+        .env("HOME", folder.path())
+        .env("LITHIUM_HOME", &home)
+        .env("LITHIUM_SOCKET", folder.socket("socket"));
+
+    let store = lithiumd::Store::open(&home).unwrap();
+    assert_eq!(doctor.output().unwrap().status.code(), Some(1));
+    drop(store);
+    assert!(doctor.output().unwrap().status.success());
+}
+
 /// `LITHIUM_STATE_DIR` is a setting the daemon no longer reads.
 #[test]
 fn a_daemon_given_the_setting_for_the_state_directory_stops_and_makes_nothing_in_the_home_directory() {

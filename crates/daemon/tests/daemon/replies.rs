@@ -1,8 +1,9 @@
 use crate::client::{Client, SocketPath, start_daemon, temp_folder};
+use lithium_protocol::environment::CheckoutId;
 use lithium_protocol::{
-    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, ItemId, LinearAsk, MergeMethod,
-    OrganizeAction, ProjectId, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct, ScheduleId, SendId,
-    TerminalId, TerminalNumber, TerminalSize, ThreadId, Writer, request,
+    AccountChange, Answer, Bytes, ClientMessage, ContentHash, DaemonLine, GitAct, ItemId, LinearAsk, MemberId,
+    MergeMethod, OrganizeAction, ProjectId, ProxyChange, PullRequestAct, Reply, RequestId, RuntimeMode, ScheduleAct,
+    ScheduleId, SendId, TerminalId, TerminalNumber, TerminalSize, ThreadId, request,
 };
 use lithiumd::{Agents, TestAgent};
 use std::collections::HashMap;
@@ -78,12 +79,25 @@ fn kind(asked: &ClientMessage) -> usize {
         M::Handoff(_) => 59,
         M::MergeFavorites(_) => 60,
         M::RefreshProviders(_) => 61,
+        M::ProviderSignIn(_) => 67,
+        M::ProviderLoginStatus(_) => 75,
+        M::ProviderLogin(_) => 76,
+        M::ProviderLoginInput(_) => 77,
         M::Usage(_) => 62,
         M::LetAgentsStartFast(_) => 63,
+        M::AddCheckout(_) => 68,
+        M::StopCheckout(_) => 69,
+        M::ArchiveSubagents(_) => 70,
+        M::AgentSend(_) => 71,
+        M::MoveWaiting(_) => 72,
+        M::AgentInterrupt(_) => 73,
+        M::ListThreads(_) => 74,
+        M::ChangeProxy(_) => 78,
+        M::PooledAccounts(_) => 79,
     }
 }
 
-const KINDS: usize = 67;
+const KINDS: usize = 80;
 
 /// Each asks of a thread, a project, or a task the daemon does not have, or of what is harmless to ask here, so that
 /// none reaches beyond the test's folder.
@@ -96,6 +110,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
     vec![
         request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: folder(),
             worktree: None,
             first: None,
@@ -104,6 +119,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         .into(),
         request::StartTask(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: folder(),
             worktree: None,
             first: None,
@@ -112,8 +128,8 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         .into(),
         request::Open { thread }.into(),
         request::Fork { thread, reply: item, send_id: send_id() }.into(),
-        request::SideChat { thread, send_id: send_id() }.into(),
-        request::Handoff { agent: None, thread, send_id: send_id() }.into(),
+        request::SideChat { agent: None, selection: None, thread, send_id: send_id() }.into(),
+        request::Handoff { selection: None, agent: None, thread, send_id: send_id() }.into(),
         request::MergeFavorites { favorites: Default::default() }.into(),
         request::Send {
             agent: None,
@@ -125,10 +141,26 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
             steer: None,
         }
         .into(),
+        request::AgentSend {
+            send: request::Send {
+                agent: None,
+                thread,
+                text: "Hello".to_owned(),
+                send_id: send_id(),
+                selection: None,
+                attachments: Vec::new(),
+                steer: None,
+            },
+            restart: false,
+        }
+        .into(),
         request::SendNow { thread, item, turn: item }.into(),
         request::EditWaiting { thread, item, text: "Edited".to_owned() }.into(),
         request::RemoveWaiting { thread, item }.into(),
+        request::MoveWaiting { thread, item, before: None }.into(),
         request::Interrupt { thread, turn: item }.into(),
+        request::AgentInterrupt { thread, turn: item }.into(),
+        request::ListThreads { project: Some(project) }.into(),
         request::Stop { thread }.into(),
         request::StopSubagent { thread, task: 1 }.into(),
         request::Resume { thread }.into(),
@@ -140,6 +172,10 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Reply { thread, item, first: 0, replies: vec![Reply::Chose(vec![0])] }.into(),
         request::Look { thread }.into(),
         request::RefreshProviders {}.into(),
+        request::ProviderSignIn { agent: "test".to_owned() }.into(),
+        request::ProviderLoginStatus { agent: "test".to_owned() }.into(),
+        request::ProviderLogin { agent: "test".to_owned() }.into(),
+        request::ProviderLoginInput { session: send_id(), bytes: Bytes(Vec::new()) }.into(),
         request::Models { agent: "test".to_owned() }.into(),
         request::Commands { agent: "test".to_owned(), folder: folder() }.into(),
         request::Files { folder: folder(), query: "x".to_owned() }.into(),
@@ -174,6 +210,18 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::ResizeTerminal { thread, number, size }.into(),
         request::AddProject { folder: folder() }.into(),
         request::ProjectCheckout { remote: "https://example.org/team/project.git".into(), folder: None }.into(),
+        // Refused by its address before the folder is looked at.
+        request::AddCheckout {
+            assign_to: None,
+            remote: "elsewhere".to_owned(),
+            within: None,
+            folder: folder(),
+            from: CheckoutId { member: MemberId("nobody".to_owned()), project },
+            files: None,
+            setup: None,
+        }
+        .into(),
+        request::StopCheckout { folder: folder() }.into(),
         request::Browse { path: folder(), from: None }.into(),
         request::EditProject { machine: None, project, change: request::ProjectChange::Rename("Renamed".to_owned()) }
             .into(),
@@ -186,9 +234,11 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::Seen { thread, turn: item }.into(),
         request::MarkUnread { thread }.into(),
         request::Organize { thread, change: OrganizeAction::Pin }.into(),
+        request::ArchiveSubagents { threads: vec![thread] }.into(),
         request::ChangeAccount { change: AccountChange::Remove { account: "nobody".to_owned() } }.into(),
-        request::SetWriter { writer: Writer { agent: "test".to_owned(), model: None, options: Default::default() } }
-            .into(),
+        request::ChangeProxy { change: ProxyChange::Remove { connection: "none".to_owned() } }.into(),
+        request::PooledAccounts { connection: "none".to_owned() }.into(),
+        request::SetWriter { writer: None }.into(),
         request::RegenerateTitle { thread }.into(),
         request::Schedules {}.into(),
         request::Schedule { act: ScheduleAct::RunNow { task: ScheduleId(4242) } }.into(),
@@ -198,7 +248,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::GitAct { thread, act: GitAct::Pull }.into(),
         request::OpenTerminal { thread, number, size }.into(),
         request::FollowTerminal { thread, number, terminal: TerminalId(4242), size }.into(),
-        request::Workspace {}.into(),
+        request::Workspace::default().into(),
         request::Group {}.into(),
     ]
 }

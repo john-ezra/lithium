@@ -2,19 +2,18 @@
 //! terminal, and its focus reports, go as replies, which reach the programs only from the client whose room the
 //! terminal takes.
 
-use crate::click::Clicks;
+use crate::click::{Click, Clicks};
 use crate::companions::{CompanionPane, PaneDrawFacts, PaneSurroundings};
 use crate::confirm::Confirm;
 use crate::feature::{Answer, Confirmation, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys::key_named;
 use crate::keys_line::{self, Line, NamedKeys};
 use lithium_client::beside;
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
 use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize, Thread, ThreadId};
-use lithium_client::keys::{Command, Hint, Reach, Scroll};
+use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Reach, Scroll};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
@@ -232,7 +231,7 @@ impl TerminalPage {
             }
             TerminalResponse::Ended => {
                 shown.session.ended();
-                // So keys go to the app, ctrl+c among them, and none to a shell that is gone.
+                // So keys go to the app, and none to a shell that is gone.
                 if let Some(emulator) = &shown.emulator {
                     emulator.focusable(false);
                 }
@@ -294,9 +293,9 @@ impl TerminalPage {
         let name = self.name();
         let named = |plain| {
             let parts = terminal_pane::bar_parts(&word, session, down.is_some(), asking, keys, plain);
-            parts.into_iter().map(|part| (part.said(), part.key.map(|(key, _)| key))).collect::<Vec<_>>()
+            parts.into_iter().map(|part| (part.said(), part.key)).collect::<Vec<_>>()
         };
-        let said = |parts: &[(String, Option<String>)]| {
+        let said = |parts: &[(String, Option<(String, Command)>)]| {
             parts.iter().map(|(part, _)| part.as_str()).collect::<Vec<_>>().join(" · ")
         };
         let width = usize::from(self.room.width());
@@ -311,13 +310,14 @@ impl TerminalPage {
         let said = said(&parts);
         let (mut keys, mut at) = (Vec::new(), 0);
         for (part, key) in &parts {
-            keys.extend(key.as_ref().filter(|key| part.starts_with(key.as_str())).map(|key| at..at + key.len()));
+            keys.extend(key.as_ref().map(|(key, _)| at..at + key.len()));
             at += part.len() + " · ".len();
         }
         // The bar's margins.
         let status = cut_end(app, &said, width.saturating_sub(2));
         let wide = columns(app, &status);
-        let pressed = parts.iter().map(|(part, key)| (part.as_str(), key.as_deref().and_then(key_named)));
+        let pressed =
+            parts.iter().map(|(part, key)| (part.as_str(), key.as_ref().map(|(_, command)| Click::Command(*command))));
         self.named.show(vec![Line::of(app, 0, pressed, wide)]);
         // Keys are not lit on the warning's fill, where only one color reads.
         let (quiet, lit) = match asking {
@@ -442,16 +442,22 @@ impl CompanionPane for TerminalPage {
         let Some(thread) = model.thread_shown() else { return };
         let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
         // Named as they act in the terminal, whether it has the keys or not.
-        let works = |command| match command {
-            Command::TerminalClose => true,
-            command => drawing.works(command),
-        };
+        let works = |command| drawing.works(command);
         let bindings = drawing.keys.borrow();
-        let keys = BarKeys {
-            back: bindings.key_of(Command::Terminal, works),
-            close: bindings.key_of(Command::TerminalClose, works),
-            several: drawing.terminals > 1,
+        let context = KeyContext {
+            terminal_focus: true,
+            terminal_open: true,
+            turn: thread.running_turn.is_some(),
+            ..KeyContext::default()
         };
+        let key = |command| {
+            bindings.effective(command, |key| {
+                bindings.typed(key, CommandPlace::Page, |other| Some(other == command || works(other)), &context)
+                    == KeyResolution::Runs(command)
+            })
+        };
+        let keys =
+            BarKeys { back: key(Command::Terminal), close: key(Command::ClosePane), several: drawing.terminals > 1 };
         let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some(page_bar::REFRESHING));
         TerminalPage::draw(self, app, &folder, &thread, down, &keys, model.has_keys());
     }
@@ -468,10 +474,10 @@ impl Feature for TerminalPage {
 
     fn run(&mut self, _app: &App, command: Command, cx: &mut dyn Context) {
         match command {
-            Command::TerminalClose => {
+            Command::ClosePane => {
                 let model = cx.model();
                 let (on, reachable) = (model.on(), model.reachable());
-                // One that has ended closes at once, as T3 Code closes it once its shell exits.
+                // One that has ended closes at once.
                 if !self.may_run() {
                     // Its history goes with it, as the question for one that runs says.
                     if let Some(close) = self.at(on).filter(|_| reachable) {
@@ -558,7 +564,7 @@ mod tests {
 
     fn opened(height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(COVERED, height, earlier());
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
         let size = room(height);
         terminal(&app, 1, screen(size, LISTED));
         settled(&app);
@@ -579,22 +585,40 @@ mod tests {
 
     #[test]
     fn every_key_but_the_terminals_own_goes_to_the_terminal_and_its_replies_go_as_replies() {
+        // A key the user binds to quitting stays the shell's too.
+        rebind(r#"[{"key": "ctrl+c", "command": "app.quit"}]"#);
         let (app, sent) = opened(30);
 
         app.type_text("ls");
         for key in ["enter", "ctrl+c", "esc", "alt+l", "alt+c", "tab"] {
             app.press(key);
         }
+        app.feed(b"\x10\x0e\x0c\x14");
+        app.feed(&[crate::testing::LEADER; 2]);
         output(&app, b"\x1b[6n");
         // Twice: the reply is handed on as the output is taken, and reaches the screen a step after.
         settled(&app);
         settled(&app);
 
-        let expected: Vec<(Vec<u8>, bool)> = [&b"l"[..], b"s", b"\r", b"\x03", b"\x1b", b"\x1bl", b"\x1bc", b"\t"]
-            .into_iter()
-            .map(|bytes| (bytes.to_vec(), false))
-            .chain([(b"\x1b[3;3R".to_vec(), true)])
-            .collect();
+        let expected: Vec<(Vec<u8>, bool)> = [
+            &b"l"[..],
+            b"s",
+            b"\r",
+            b"\x03",
+            b"\x1b",
+            b"\x1bl",
+            b"\x1bc",
+            b"\t",
+            b"\x10",
+            b"\x0e",
+            b"\x0c",
+            b"\x14",
+            &[crate::testing::LEADER],
+        ]
+        .into_iter()
+        .map(|bytes| (bytes.to_vec(), false))
+        .chain([(b"\x1b[3;3R".to_vec(), true)])
+        .collect();
         assert_eq!(typed(&sent), expected);
         assert!(!app.is_quitting(), "ctrl+c in the terminal quit");
     }
@@ -602,7 +626,7 @@ mod tests {
     #[test]
     fn what_is_typed_goes_only_to_the_pane_that_has_the_keys() {
         let (app, sent) = showing(200, 30, earlier());
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
         let asked = sent.borrow().iter().find_map(|message| match message {
             ClientMessage::OpenTerminal(request::OpenTerminal { size, .. }) => Some(*size),
             _ => None,
@@ -611,11 +635,11 @@ mod tests {
         settled(&app);
 
         app.type_text("ls");
-        app.press("alt+o");
+        crate::testing::shortcut(&app, "w j");
         app.type_text("Half typed");
         let in_thread = settled(&app);
         let typed_before = typed(&sent);
-        app.press("ctrl+alt+o");
+        crate::testing::shortcut(&app, "w k");
         app.type_text("x");
         settled(&app);
 
@@ -716,8 +740,8 @@ mod tests {
         app.click(2, 2 + crate::page::OVER_COMPANION);
         let after = settled(&app);
         let typed_after = typed(&sent);
-        app.press("alt+t");
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
+        crate::testing::shortcut(&app, "v t");
 
         assert_eq!(rows(&after), rows(&ended));
         assert_eq!(typed_after, []);
@@ -775,9 +799,10 @@ mod tests {
 
     #[test]
     fn keys_pressed_while_the_terminal_opens_reach_it_in_order_once_it_has() {
+        rebind(r#"[{"key": "ctrl+c", "command": "app.quit"}]"#);
         let (app, sent) = showing(COVERED, 30, earlier());
 
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
         app.type_text("ls");
         for key in ["enter", "ctrl+c", "up"] {
             app.press(key);
@@ -810,7 +835,7 @@ mod tests {
         for (fails, said) in cases {
             let (app, sent) = showing(COVERED, 30, earlier());
 
-            app.press("alt+t");
+            crate::testing::shortcut(&app, "v t");
             app.type_text("ls");
             fails(&app);
             let frame = settled(&app);
@@ -828,7 +853,7 @@ mod tests {
         // Focus reporting on, as Vim, Neovim, and tmux ask for.
         let focusing = || screen(size, b"\x1b[?1004h$ ");
 
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
         terminal(&app, 1, focusing());
         settled(&app);
         settled(&app);
@@ -859,7 +884,7 @@ mod tests {
     fn pastes_made_while_the_terminal_opens_reach_it_with_the_keys_in_order() {
         let (app, sent) = showing(COVERED, 30, earlier());
 
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
         app.type_text("a");
         app.paste("one two");
         app.press("enter");
@@ -875,7 +900,7 @@ mod tests {
     #[test]
     fn a_click_that_gives_the_view_focus_is_typing_and_only_the_focus_report_a_reply() {
         let (app, sent) = showing(COVERED, 30, earlier());
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
         let size = room(30);
         terminal(&app, 1, screen(size, b"\x1b[?1000h\x1b[?1006h\x1b[?1004h$ "));
         settled(&app);
@@ -895,15 +920,14 @@ mod tests {
 
     #[test]
     fn a_terminal_is_closed_only_once_the_user_confirms_it() {
-        rebind(r#"[{"key": "f5", "command": "terminal.close"}]"#);
         let (app, sent) = opened(30);
 
-        app.press("f5");
+        crate::testing::shortcut(&app, "w x");
         app.paste("2\r");
         app.press("enter");
         settled(&app);
         let kept = sent.borrow().clone();
-        app.press("f5");
+        crate::testing::shortcut(&app, "w x");
         app.press("right");
         app.press("enter");
         settled(&app);
@@ -928,14 +952,14 @@ mod tests {
                 .unwrap();
         }
         settled(&app);
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
         settled(&app);
         let shown = sent.borrow().len();
         for (following, size) in [1, 2].into_iter().zip(sizes(&sent)) {
             terminal(&app, following, screen(size, LISTED));
         }
         settled(&app);
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
         settled(&app);
 
         let leave = |nth| ClientMessage::LeaveStream(request::LeaveStream { stream: following(nth) });
@@ -951,16 +975,16 @@ mod tests {
                 .unwrap();
         }
         settled(&app);
-        app.press("alt+t");
+        crate::testing::shortcut(&app, "v t");
         settled(&app);
         for (following, size) in [1, 2, 3].into_iter().zip(sizes(&sent)) {
             terminal(&app, following, screen(size, LISTED));
         }
         settled(&app);
         // From terminal 3 back to terminal 1, whose pane is beside the thread's.
-        app.press("ctrl+alt+o");
-        app.press("ctrl+alt+o");
-        app.press("alt+x");
+        crate::testing::shortcut(&app, "w k");
+        crate::testing::shortcut(&app, "w k");
+        crate::testing::shortcut(&app, "w x");
         app.press("right");
         app.press("enter");
         settled(&app);
@@ -981,9 +1005,7 @@ mod tests {
     #[test]
     fn replacing_a_terminal_only_ends_its_session_after_confirmation() {
         let (app, sent) = opened(30);
-        app.press("alt+r");
-        app.type_text("change contents");
-        app.press("enter");
+        crate::testing::shortcut(&app, "w c");
         app.type_text("changes");
         app.press("enter");
         app.type_text("end terminal");

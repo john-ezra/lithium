@@ -3,6 +3,7 @@
 //! with a [`crate::Failure`], whichever it is, exactly once; one that opens a stream says by
 //! [`crate::Subscription`] what the stream carries.
 
+use crate::environment::CheckoutId;
 use crate::{
     AccountChange, Bytes, ContentHash, Defaults, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
     ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, TerminalId, TerminalNumber, TerminalSize,
@@ -11,6 +12,7 @@ use crate::{
 #[cfg(doc)]
 use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, WorkspaceUpdate};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// `agent` names one of the daemon's agents, its first when absent; `folder` is absolute on the daemon's machine.
 /// Replied to once the thread is made, and then the thread's stream, as [`Open`]'s. A `send_id` whose thread the daemon
@@ -22,6 +24,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Start {
     pub agent: Option<String>,
+    /// The thread starts with this choice even if the first message never arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
     pub folder: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<NewWorktree>,
@@ -55,7 +60,7 @@ pub struct Fork {
 }
 
 /// Starts a fresh conversation in the source thread's workspace, with its links, and its agent and choices unless
-/// `agent` names another. Opens the new thread's stream as a start does. The client sends the edited briefing
+/// the client chose others. Opens the new thread's stream as a start does. The client sends the edited briefing
 /// separately.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
@@ -63,6 +68,8 @@ pub struct Handoff {
     pub send_id: SendId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
 }
 
 /// Starts a side chat beside `thread`, which may be running: a fork through the end of its last turn that ended whole,
@@ -72,11 +79,20 @@ pub struct Handoff {
 pub struct SideChat {
     pub thread: ThreadId,
     pub send_id: SendId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
 }
 
 /// Opens the workspace's stream: what the daemon lists and offers, whole, then each change to it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Workspace {}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    /// Whether the proxy connections come with their addresses. Only an interface asks, to show the machine's
+    /// connections: a daemon or an agent that reads the workspace is told none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxy_addresses: bool,
+}
 
 /// Opens the group's stream: the machines of this machine's group, then how the daemon may be reached, then each change
 /// to either. Refused over a link from another machine, whose clients have no say in this machine's group.
@@ -107,12 +123,28 @@ pub struct Send {
 
 /// Takes effect only if the turn `turn` opened runs and its agent has taken up what opened it; the message is then given
 /// to the agent as [`ThreadEvent::Steering`], and joins the turn as [`ThreadEvent::Steered`] once the agent takes it in.
-/// An agent that cannot steer, a turn that ends first, and a command such as `/compact` leave the message waiting.
+/// A message that changes the agent or its settings waits for a turn of its own. An agent that cannot steer,
+/// a turn that ends first, and a command such as `/compact` also leave the message waiting.
+///
+/// Of a message the agent was given so and has yet to take in, it asks that the agent read it now, whatever the turn is
+/// doing: the agent breaks off what it runs to take the message in, or moves it to the background, or else the turn
+/// ends, as interrupted, and the message is answered next. Either way no other message is held.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendNow {
     pub thread: ThreadId,
     pub item: ItemId,
     pub turn: ItemId,
+}
+
+/// A message the agent of a thread on another machine sends with its `thread_send` tool, which that machine's daemon
+/// passes on. Taken as [`Send`] takes one, except that no person wrote it, as [`crate::WaitingMessage::unattended`]
+/// says, and that it is answered with how it joined the thread: with nothing where the thread held it already, or was
+/// deleted meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSend {
+    pub send: Send,
+    /// Ends the turn the thread runs so that the message, where it would wait for that turn's end, is answered next.
+    pub restart: bool,
 }
 
 /// Only while the message waits and its agent has yet to be given it; otherwise it fails, and the message is as it was.
@@ -131,12 +163,30 @@ pub struct RemoveWaiting {
     pub item: ItemId,
 }
 
+/// Moves the message to wait just ahead of `before`, or last where that names none. Only while both wait and the agent
+/// has yet to be given either; otherwise it fails, and the messages wait in the order they did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoveWaiting {
+    pub thread: ThreadId,
+    pub item: ItemId,
+    pub before: Option<ItemId>,
+}
+
 /// `turn` is the item that opened the turn: the user's message or the agent's [`ItemKind::Wake`]. Changes nothing,
 /// then or later, unless that turn runs when the interrupt arrives, which includes while its message is still being
 /// given to the agent. Open permission requests end unanswered, the turn ends with an [`ItemKind::Interruption`], and
 /// waiting messages are held.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Interrupt {
+    pub thread: ThreadId,
+    pub turn: ItemId,
+}
+
+/// An interrupt the agent of a thread on another machine asks with its `thread_interrupt` tool, which that machine's
+/// daemon passes on. As [`Interrupt`], except that waiting messages are not held: no person is there to release them,
+/// so the next is answered once the turn has ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInterrupt {
     pub thread: ThreadId,
     pub turn: ItemId,
 }
@@ -230,6 +280,36 @@ pub struct Look {
 /// Recheck programs, models and usage on this machine. The reply names any unavailable readings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshProviders {}
+
+/// Inspect one active launch preset on this machine without starting a conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSignIn {
+    pub agent: String,
+}
+
+/// The provider's sign-in and any approaching expiration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLoginStatus {
+    pub agent: String,
+}
+
+/// Opens the provider's private login terminal. Leaving the stream cancels it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLogin {
+    pub agent: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderLoginInput {
+    pub session: SendId,
+    pub bytes: Bytes,
+}
+
+impl std::fmt::Debug for ProviderLoginInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderLoginInput").finish_non_exhaustive()
+    }
+}
 
 /// Providers can reuse their list until a launch change or an explicit refresh.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,18 +437,17 @@ pub struct Content {
     pub sha256: ContentHash,
 }
 
-/// A file for the user to look at, read whole as T3 Code's file viewer reads one: anywhere the user's account can read
-/// but the daemon's own state, and only text. `path` is absolute on the daemon's machine, under `~/`, or from the
-/// thread's folder.
+/// A file for the user to look at, read whole: anywhere the user's account can read but the daemon's own state, and
+/// only text. `path` is absolute on the daemon's machine, under `~/`, or from the thread's folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File {
     pub thread: ThreadId,
     pub path: String,
 }
 
-/// An image a thread's reply names, whole, as T3 Code's server gives a reply its media file: anywhere the user's
-/// account can read but the daemon's own state, and only where the file read is, by its name, a PNG, a JPEG, a WebP,
-/// or a GIF. `path` is absolute on the daemon's machine, or from the thread's folder.
+/// An image a thread's reply names, whole: anywhere the user's account can read but the daemon's own state, and only
+/// where the file read is, by its name, a PNG, a JPEG, a WebP, or a GIF. `path` is absolute on the daemon's machine, or
+/// from the thread's folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picture {
     pub thread: ThreadId,
@@ -447,6 +526,36 @@ pub struct AddProject {
 pub struct ProjectCheckout {
     pub remote: String,
     pub folder: Option<String>,
+}
+
+/// Adds a project of another machine's to this one: clones it into `folder`, as for [`AddProject`], unless that is a
+/// checkout of it already, keeps it as a project, brings its private files and runs its setup command. Opens a stream
+/// of where that stands, which completes once there is nothing left to do, or fails where there is no checkout. Runs on
+/// if the connection drops or leaves the stream, and asked again with the same folder, it follows what is under way.
+/// Only of a daemon that offers [`crate::ADD_CHECKOUT`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddCheckout {
+    /// When a Worker needs private files, the initiating full daemon approves the assignment after cloning.
+    /// Only of a daemon that offers [`crate::ASSIGN_CHECKOUT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_to: Option<crate::MemberId>,
+    /// As [`crate::environment::ProjectSource`] gives it.
+    pub remote: String,
+    pub within: Option<String>,
+    pub folder: String,
+    /// The checkout it is added from, which has the private files.
+    pub from: CheckoutId,
+    /// Takes part in the project's shared private files, with these shared from `from` as well. None takes no part.
+    pub files: Option<BTreeSet<String>>,
+    /// Run in the new checkout once its files are there.
+    pub setup: Option<String>,
+}
+
+/// Ends the adding under way for that folder, as [`AddCheckout`] named it. A clone cut short leaves nothing behind, and
+/// a checkout already made stays. Does nothing where none is under way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopCheckout {
+    pub folder: String,
 }
 
 /// `~` names the home directory on the daemon's machine, a path from `.` or `..` starts from `from`, and any other is
@@ -539,11 +648,33 @@ pub struct Organize {
     pub change: OrganizeAction,
 }
 
+/// A parent was deleted on a linked machine. Archive the completed children that are still idle here.
+/// Only of a daemon that offers [`crate::ARCHIVE_SUBAGENTS`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveSubagents {
+    pub threads: Vec<ThreadId>,
+}
+
 /// Answered once the daemon's file of accounts holds the change, which [`WorkspaceUpdate::Accounts`] tells; refused
 /// when nothing changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeAccount {
     pub change: AccountChange,
+}
+
+/// Answered once the daemon's file of proxy connections holds the change, which [`WorkspaceUpdate::Accounts`]
+/// tells; refused when nothing changes. Only of a daemon that offers [`crate::PROXIES`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeProxy {
+    pub change: crate::ProxyChange,
+}
+
+/// What the connection's proxy calls each account it pools, as it last listed them. Asked only when the user asks to
+/// see the accounts, and answered only to the interface that asked. Only of a daemon that offers
+/// [`crate::PROXIES`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PooledAccounts {
+    pub connection: String,
 }
 
 /// Merges changes with the local daemon's copy, including those heard over an outgoing link.
@@ -552,11 +683,11 @@ pub struct MergeFavorites {
     pub favorites: crate::Favorites,
 }
 
-/// Kept on the daemon's machine and told on the workspace's stream with [`WorkspaceUpdate::Writer`]. A writer whose agent
-/// cannot write is refused.
+/// Kept on the daemon's machine and told on the workspace's stream with [`WorkspaceUpdate::Writer`].
+/// `None` restores the conversation's provider. A writer whose agent cannot write is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetWriter {
-    pub writer: Writer,
+    pub writer: Option<Writer>,
 }
 
 /// Replaces any title, the user's own included, unless the user titles the thread or asks again meanwhile, as
@@ -581,3 +712,11 @@ pub struct Schedule {
 /// projects across machines as one. Asks no remote.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repositories {}
+
+/// Asked by another machine's daemon for an agent's `thread_list` tool: each thread the daemon lists and has not
+/// archived, newest first, as that tool tells of one of its own. Those of `project` alone where it names one, which
+/// fails where the daemon has no such project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListThreads {
+    pub project: Option<ProjectId>,
+}

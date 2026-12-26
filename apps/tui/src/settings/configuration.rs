@@ -71,6 +71,7 @@ impl Configures for Configuring<'_> {
     }
 
     fn draft(&mut self, machine: Machine, folder: String, text: String) {
+        self.cx.daemons().connect(machine);
         self.cx.close();
         self.cx.queue(Ask::New { machine, folder, text: Some(text) });
     }

@@ -44,11 +44,7 @@ impl Shown<PaneOf> for Seen<'_> {
     }
 
     fn opened_by(&self, dialog: DialogKind) -> Option<Command> {
-        match dialog {
-            DialogKind::Search => Some(Command::Palette),
-            DialogKind::Keys => Some(Command::Keys),
-            kind => self.shell.dialog_view(kind).and_then(|view| view.key_state(self.cx).opened_by),
-        }
+        self.shell.dialog_view(dialog).and_then(|view| view.key_state(self.cx).opened_by)
     }
 
     fn list_asks(&self) -> bool {

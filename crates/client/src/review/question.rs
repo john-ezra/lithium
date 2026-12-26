@@ -321,7 +321,7 @@ pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
 }
 
 const BACK: Hint = Hint::own("esc", "back");
-const STOP_TURN: Hint = Hint::own("ctrl+x", "stop turn");
+const STOP_TURN: Hint = Hint::own(crate::keys::DISCARD, "stop turn");
 
 /// Every set [`hints`] can give for these questions, so that room can be kept for the widest.
 pub fn hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {

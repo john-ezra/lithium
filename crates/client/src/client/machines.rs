@@ -41,8 +41,24 @@ impl Client {
         self.ask(|daemons| daemons.refresh_machines())
     }
 
-    pub fn make_pairing_code(&self, name: String) -> Ticket {
-        self.ask(move |daemons| daemons.make_pairing_code(name))
+    pub fn discover(&self) -> Ticket {
+        self.ask(|daemons| daemons.discover())
+    }
+
+    pub fn inspect_pairing(&self, name: String, link: PairingLink) -> Ticket {
+        self.ask(move |daemons| daemons.inspect_pairing(name, link))
+    }
+
+    pub fn confirm_pairing(&self, plan: Box<crate::data::PairingPlan>) -> Ticket {
+        self.ask(move |daemons| daemons.confirm_pairing(plan))
+    }
+
+    pub fn make_pairing_code(&self, name: String, kind: MachineKind) -> Ticket {
+        self.ask(move |daemons| daemons.make_pairing_code(name, kind))
+    }
+
+    pub fn approve_pairing(&self, id: u32, kind: MachineKind) -> Ticket {
+        self.ask(move |daemons| daemons.approve_pairing(id, kind))
     }
 
     pub fn revoke_pairing_code(&self, code: u64) -> Ticket {

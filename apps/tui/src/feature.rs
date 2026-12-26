@@ -12,7 +12,7 @@
 use crate::confirm::Confirm;
 use crate::dialogs::DialogOpen;
 use crate::links::Target;
-use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, Ticket};
+use lithium_client::daemons::{DaemonOffer, Daemons, MachinesListed, NextMessage, Ticket};
 use lithium_client::data::{
     BranchList, CommandList, GitStanding, ItemId, ModelList, OrganizeAction, Project, Selection, SendId, Thread,
     ThreadId,
@@ -122,19 +122,9 @@ impl<'a> Model<'a> {
         Self { standing, ..self }
     }
 
-    /// As asked of a feature acting on a thread on another machine than the page's.
-    pub fn at(self, on: Machine) -> Self {
-        Self { on, ..self }
-    }
-
-    /// An action in a side chat uses that thread's draft and choices while the page still shows its parent.
+    /// As asked of a feature acting on a thread beside the page's, whose draft and choices it then uses.
     pub fn for_thread(self, id: ThreadAt) -> Self {
         Self { on: id.machine, shown: Some(id), ..self }
-    }
-
-    /// As asked of a feature with the keys where they are.
-    pub fn keyed(self, has_keys: bool) -> Self {
-        Self { has_keys, ..self }
     }
 
     pub fn on(&self) -> Machine {
@@ -274,6 +264,22 @@ impl<'a> Model<'a> {
         self.daemons.run_on(self.on)
     }
 
+    /// The new thread's project, where another machine could be given it; nothing for a thread.
+    pub fn addable(&self) -> Option<ProjectAt> {
+        if self.shown.is_some() { None } else { self.daemons.new_addable(self.on) }
+    }
+
+    /// The project of the page's thread, or of its new thread, where another machine could be given it.
+    pub fn project_to_add(&self) -> Option<ProjectAt> {
+        if let Some(listed) = self.listed() {
+            let Listed::Projects(project) = listed else { return None };
+            return project.filter(|id| self.daemons.can_add(*id));
+        }
+        let Some(id) = self.shown else { return self.addable() };
+        let project = ProjectAt::new(id.machine, self.thread(id)?.project);
+        self.daemons.can_add(project).then_some(project)
+    }
+
     pub fn can_change_host(&self) -> bool {
         self.run_on().iter().any(|at| at.machine != self.on)
     }
@@ -293,9 +299,14 @@ impl<'a> Model<'a> {
         self.daemons.machines().several()
     }
 
+    /// The group as this machine's daemon last listed it, once it has.
+    pub fn machines_listed(&self) -> Option<&MachinesListed> {
+        self.daemons.machines_listed()
+    }
+
     /// A controller with no peers needs a machine before it can offer a project.
     pub fn controller_setup(&self) -> Option<&MachinesListed> {
-        home::controller_setup(self.daemons.machines_listed(), &self.daemons.machines().read())
+        home::controller_setup(self.machines_listed(), &self.daemons.machines().read())
     }
 
     /// The models the agent lists on the page's machine, once it has listed them.
@@ -338,6 +349,13 @@ impl<'a> Model<'a> {
     /// The branch the new thread's worktree would start from.
     pub fn new_base(&self) -> Option<String> {
         self.daemons.new_base(self.on)
+    }
+
+    pub fn runs_next(&self) -> NextMessage {
+        match self.shown {
+            Some(id) => self.daemons.runs_next(id),
+            None => NextMessage { agent: self.agent(), selection: self.selection(), changes_settings: false },
+        }
     }
 
     /// What the next message of the thread shown would run on, or what the new thread would.
@@ -397,13 +415,11 @@ pub enum Ask {
     Providers(Machine),
     AgentEnabled(Machine),
     SkipSetup,
-    Paired(String),
+    Paired(lithium_client::welcome::Setup),
     FirstProject(Machine, Option<ProjectAt>),
     PermissionsSet,
     /// The page shows the thread, opening it.
     Open(ThreadAt),
-    /// The page shows the thread, which the daemons hold a copy of.
-    Show(ThreadAt),
     /// A link chosen: shown beside the thread, or with `elsewhere` in the user's editor or browser.
     Follow {
         target: Target,
@@ -414,9 +430,9 @@ pub enum Ask {
         thread: ThreadAt,
         title: String,
     },
-    /// Said on the page, under its bar.
+    /// Said under the bar of the page it was asked from, a side chat's in its pane, or else the thread's.
     Note(String),
-    /// What the page's message box holds changed, as though typed: the conversation marks the message edited, the box's
+    /// What that page's message box holds changed, as though typed: the conversation marks the message edited, the box's
     /// menu follows what it holds, and the panes show what goes with it.
     Typed,
     /// What next comes back under the ticket goes to the feature that asked: from the daemon on the machine, or, with
@@ -427,15 +443,15 @@ pub enum Ask {
         thread: ThreadAt,
         to: Option<ThreadAt>,
     },
-    /// Said of the thread: on the page where it shows, and else kept with its draft until it does.
+    /// Said of the thread: on its page where one shows it, and else kept with its draft until one does.
     Tell(ThreadAt, String),
     /// The projects list asks the thread's daemon for the change and tells of the answer as it does of its own rows': for
     /// the thread whose conversation has the keys, on the page or in a side chat's pane.
     Organize(ThreadAt, OrganizeAction),
     /// What is kept for a thread deleted, named by the message that started it, goes: its saved panes.
     Forget(SendId),
-    /// The page goes to the project, as T3 Code's does to one just added: a new thread with something typed in it moves
-    /// there, and else the page shows the project's newest thread, or a new thread in it.
+    /// The page goes to a project just added: a new thread with something typed in it moves there, and else the
+    /// page shows the project's newest thread, or a new thread in it.
     Enter(ProjectAt),
     /// The chooser shows over what shows, choosing the project's defaults for its new threads.
     ChooseDefaults(ProjectAt),
@@ -450,7 +466,7 @@ pub enum Ask {
     },
     /// The project of the page shown is the one last used.
     UseProject,
-    /// What the page says under its bar goes.
+    /// What that page says under its bar goes.
     ClearNotes,
     /// The thread takes the title, as renaming it in the list gives it.
     Rename {
@@ -461,16 +477,16 @@ pub enum Ask {
     NewHere,
     ConfirmDiscardDraft,
     DiscardDraft,
-    /// Asked in a dialog box over everything, as T3 Code asks in its confirm dialog. [`Feature::confirmed`] hears of it
-    /// where the user goes on, and nothing does where they back out.
+    /// Asked in a dialog box over everything. [`Feature::confirmed`] hears of it where the user goes on, and nothing
+    /// does where they back out.
     Confirm(Confirmation),
     /// The new thread's worktree row shows and its branch takes the keyboard, or, with `false`, the row goes and the
     /// message box takes the keyboard.
     ShowWorktree(bool),
     /// The interface an update installed takes this one's place.
     Reopen,
-    /// The new thread the page shows moves to the folder on the machine, keeping what was typed, as T3 Code moves a draft,
-    /// and the page follows it there. Not where it is already, nor while it starts.
+    /// The new thread the page shows moves to the folder on the machine, keeping what was typed, and the page follows
+    /// it there. Not where it is already, nor while it starts.
     MoveNew {
         machine: Machine,
         folder: String,
@@ -558,10 +574,6 @@ pub trait Context {
         self.queue(Ask::Open(thread));
     }
 
-    fn show(&mut self, thread: ThreadAt) {
-        self.queue(Ask::Show(thread));
-    }
-
     fn note(&mut self, note: String) {
         self.queue(Ask::Note(note));
     }
@@ -615,21 +627,22 @@ impl Context for Lent<'_> {
     }
 }
 
-/// The context around, as it is for a thread on another machine than the page's.
-pub struct At<'c> {
+/// The context around, as it is for a thread in a pane beside the page's, which acts on that thread as the page acts on
+/// the one it shows.
+pub struct Beside<'c> {
     around: &'c mut dyn Context,
-    on: Machine,
+    thread: ThreadAt,
 }
 
-impl<'c> At<'c> {
-    pub fn new(around: &'c mut dyn Context, on: Machine) -> Self {
-        Self { around, on }
+impl<'c> Beside<'c> {
+    pub fn new(around: &'c mut dyn Context, thread: ThreadAt) -> Self {
+        Self { around, thread }
     }
 }
 
-impl Context for At<'_> {
+impl Context for Beside<'_> {
     fn model(&self) -> Model<'_> {
-        self.around.model().at(self.on)
+        self.around.model().for_thread(self.thread)
     }
 
     fn daemons(&mut self) -> &mut Daemons {

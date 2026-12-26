@@ -235,7 +235,7 @@ fn a_program_wait_survives_reconnecting_but_cannot_hold_a_task_or_create_an_appr
         let mut list = Client::join(&path.0).await;
         let listed = list.list().await;
         assert_eq!(listed[0].activity.terminals, [fresh.terminal_hint(ONE)]);
-        assert!(!fresh.listed()["activity"].to_string().contains("build"));
+        assert!(!fresh.listed().said()["activity"].to_string().contains("build"));
 
         type_in(&mut shell, thread.id, "continue\r").await;
         viewer.follow_until(&mut fresh, |t| t.terminal_hint(ONE).shell == Foreground::Exited(Some(0))).await;
@@ -640,6 +640,7 @@ impl Connection {
     fn thread(&mut self, folder: &str) -> ThreadId {
         let id = self.send(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: folder.to_owned(),
             worktree: None,
             first: None,

@@ -18,7 +18,7 @@ const WIDTH: u16 = 40;
 const SIDES: u16 = 2;
 
 /// Its line and a row clear above and below it. They are find's own, above the conversation rather than floating over
-/// it as T3 Code's bar does, so that no match is ever under the panel.
+/// it, so that no match is ever under the panel.
 pub const ROWS: u16 = 3;
 
 const FOUND: f32 = 0.3;

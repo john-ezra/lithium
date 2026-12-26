@@ -292,9 +292,14 @@ async fn show(daemon: Daemon<'_>, id: ThreadId, count: usize, json: bool) -> Res
         return Ok(Outcome::printed(json!({"thread": detail, "messages": messages, "error": error}).to_string()));
     }
     let model = detail["model"].as_str().map_or(String::new(), |model| format!("/{model}"));
+    let agent = if std::io::stdout().is_terminal() {
+        lithium_client::models::provider_name(&thread.agent)
+    } else {
+        &thread.agent
+    };
     let mut shown = vec![
         thread.title().into_owned(),
-        format!("{}  {}  {}{model}", id.0, detail["status"].as_str().unwrap_or_default(), thread.agent),
+        format!("{}  {}  {agent}{model}", id.0, detail["status"].as_str().unwrap_or_default()),
     ];
     if thread.worktree {
         shown.push(format!("{}  {}", detail["branch"].as_str().unwrap_or("(no branch)"), thread.folder));
@@ -356,8 +361,14 @@ mod tests {
         let thread = runtime.block_on(async {
             let mut link = Link::connect(&socket).await.unwrap();
             let folder = folder.into_os_string().into_string().unwrap();
-            let start =
-                request::Start { agent: None, folder, worktree: None, first: None, send_id: SendId::new().unwrap() };
+            let start = request::Start {
+                selection: None,
+                agent: None,
+                folder,
+                worktree: None,
+                first: None,
+                send_id: SendId::new().unwrap(),
+            };
             link.call(start).await.unwrap();
             link.list().await.unwrap().1[0].id
         });

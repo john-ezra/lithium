@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 /// wanted.
 const KEPT_FOR: Duration = Duration::from_secs(5 * 60);
 
-/// Why a listing was refused is shown until it is asked again, this long after, as T3 Code retries a failed scan.
+/// Why a listing was refused is shown until it is asked again, this long after.
 const REFUSED_FOR: Duration = Duration::from_secs(10);
 
 type Key = (FolderAt, String);

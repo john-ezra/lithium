@@ -64,8 +64,8 @@ pub fn title(status: Option<GoalStatus>) -> &'static str {
     }
 }
 
-/// What the page says of a goal over its message box, before the objective, as T3 Code words each state. `working` is
-/// whether the thread is at work.
+/// What the page says of a goal over its message box, before the objective. `working` is whether the thread is at
+/// work.
 pub fn standing(status: GoalStatus, working: bool) -> &'static str {
     match status {
         GoalStatus::Active if working => "Pursuing goal",

@@ -24,12 +24,22 @@ impl Machines {
                 tokio::task::spawn_blocking(move || shared.read().and_then(|s| s.peer_stamp(shared.home.path())).ok())
                     .await
                     .unwrap_or_default();
-            if last.replace(now).is_some_and(|old| old != now) {
+            if last.replace(now) != Some(now) {
+                let machines = self.clone();
+                let refresh = tokio::task::spawn_blocking(move || {
+                    let _writing = lock(&machines.writing);
+                    let roster = machines.roster()?;
+                    machines.refresh_hub_library(&roster).map_err(|e| e.to_string())
+                })
+                .await;
+                if let Ok(Err(error)) = refresh {
+                    eprintln!("lithiumd: cannot update the shared library: {error}");
+                }
                 self.list.send(ListChange::ConfigurationChanged);
                 self.library_changed();
             }
             tokio::select! {
-                _ = active.changed() => {},
+                _ = active.changed() => last = None,
                 _ = tokio::time::sleep(Duration::from_secs(3)) => {},
             }
         }

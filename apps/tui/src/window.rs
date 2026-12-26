@@ -29,6 +29,12 @@ impl<T: Clone + PartialEq> Window<T> {
     }
 
     pub fn show(&self, lines: usize, room: usize, mark: Option<(T, Range<usize>)>) -> Range<usize> {
+        self.afresh();
+        self.range(lines, room, mark)
+    }
+
+    /// For a view that keeps widgets and their click targets as rows scroll out of sight.
+    pub fn range(&self, lines: usize, room: usize, mark: Option<(T, Range<usize>)>) -> Range<usize> {
         let (mut first, mut wheeled) = self.first.get();
         let (mark, on) = mark.unzip();
         wheeled &= mark == *self.kept.borrow();
@@ -38,7 +44,6 @@ impl<T: Clone + PartialEq> Window<T> {
         first = first.min(lines.saturating_sub(room));
         self.first.set((first, wheeled));
         *self.kept.borrow_mut() = mark;
-        self.afresh();
         first..lines.min(first + room)
     }
 
@@ -84,6 +89,14 @@ impl<T: Clone + PartialEq> Window<T> {
 
     pub fn scroll(&self, by: isize) {
         self.first.set((self.first.get().0.saturating_add_signed(by), false));
+    }
+
+    pub fn start(&self) -> usize {
+        self.first.get().0
+    }
+
+    pub fn restore(&self, first: usize) {
+        self.first.set((first, false));
     }
 
     pub fn to_first(&self) {

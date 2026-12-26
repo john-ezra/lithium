@@ -31,7 +31,7 @@ body:
     id: version
     attributes:
       label: Lithium version
-      description: Check **Settings > Updates** or run `lithiumd --version`. If you built from source, include the commit if you know it.
+      description: Check **Settings > Updates** or run `lithium doctor`. If you built from source, include the commit if you know it.
   - type: input
     id: os
     attributes:

@@ -261,22 +261,22 @@ fn converse_with_the_test_agent(
     // The folder's branch shows once the daemon has listed the branches, which the first message waits for. Choosing
     // gives the message box the keyboard.
     terminal.wait_for("main", WAIT)?;
-    terminal.type_keys(ALT_W).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(WORKTREE).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("worktree on branch", WAIT)?;
-    terminal.type_keys(ALT_J).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(CHOOSE_BRANCH).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("current", WAIT)?;
     terminal.type_keys(b"\r").map_err(|error| format!("cannot type into the interface: {error}"))?;
     send(&mut terminal, MESSAGE)?;
     terminal.wait_for(reply_ends, WAIT)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 1)?;
     let heard = format!("{HEARD}{TYPED}");
-    terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(TOGGLE_TERMINAL).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(PROMPT.trim_end(), WAIT)?;
     send(&mut terminal, TYPED)?;
     terminal.wait_for(&heard, WAIT)?;
-    terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(TOGGLE_TERMINAL).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("terminal open", WAIT)?;
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(QUIT).map_err(|error| format!("cannot type into the interface: {error}"))?;
     starting.finish(connects())?;
     let (thread, kept) = file.found()?;
 
@@ -284,12 +284,11 @@ fn converse_with_the_test_agent(
     let coming_back =
         RunRecorder::new("lithium, coming back to the thread's terminal and ending its shell", coming_back, runs);
     terminal.wait_for("terminal open", WAIT)?;
-    terminal.type_keys(ALT_T).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(TOGGLE_TERMINAL).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(&heard, WAIT)?;
     send(&mut terminal, EXIT)?;
     terminal.wait_for("shell exited", WAIT)?;
-    // The shell has exited, so the terminal takes no more keys, and the interface quits on this one.
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(QUIT).map_err(|error| format!("cannot type into the interface: {error}"))?;
     coming_back.finish(connects())?;
     first.signal(libc::SIGTERM)?;
     // Each run starts `git`: the first to make the worktree, and each to read where the thread's folder stands.
@@ -315,13 +314,13 @@ fn converse_with_the_test_agent(
     for word in drawn_words(lithiumd::REPLY) {
         terminal.wait_for(&word, WAIT)?;
     }
-    terminal.type_keys(ALT_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(CHANGES).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for(LINK, WAIT)?;
     terminal.wait_for(CHANGED.trim_end(), WAIT)?;
-    terminal.type_keys(ALT_L).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(PROJECTS).map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Shows only once the daemon has listed its threads, which may come after the thread has opened.
     terminal.wait_for("› idle", WAIT)?;
-    terminal.type_keys(b"d").map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(DELETE).map_err(|error| format!("cannot type into the interface: {error}"))?;
     terminal.wait_for("enter choose", WAIT)?;
     terminal.type_keys(b"\x1b[C\r").map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Drawn only once the daemon has answered that the thread is deleted, which it does once its file is gone.
@@ -332,7 +331,7 @@ fn converse_with_the_test_agent(
     if !worktree.join(README).is_file() {
         return Err(format!("the thread's worktree at {} went with the thread", worktree.display()));
     }
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(QUIT).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     second.signal(libc::SIGTERM)?;
     second.finish(keeps())
@@ -379,7 +378,7 @@ fn converse_with_claude(
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 4)?;
     send(&mut terminal, DELEGATE)?;
     file.wait_until("the end of its turn, and of the turn the task's end woke", |thread| turns_ended(thread) == 6)?;
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(QUIT).map_err(|error| format!("cannot type into the interface: {error}"))?;
     starting.finish(connects())?;
     started.signal(libc::SIGTERM)?;
     let (thread, kept) = file.found()?;
@@ -394,7 +393,7 @@ fn converse_with_claude(
     terminal.wait_for("idle", WAIT)?;
     send(&mut terminal, MESSAGE)?;
     file.wait_until("the end of its turn", |thread| turns_ended(thread) == 7)?;
-    terminal.type_keys(CONTROL_C).map_err(|error| format!("cannot type into the interface: {error}"))?;
+    terminal.type_keys(QUIT).map_err(|error| format!("cannot type into the interface: {error}"))?;
     opening.finish(connects())?;
     resumed.signal(libc::SIGTERM)?;
     resumed.finish(expected())?;
@@ -424,14 +423,15 @@ fn woken(thread: &Thread) -> Result<String, String> {
 /// Only Claude is enabled, even though all the programs are on PATH.
 const DELEGATES_TO: &str = "This thread can delegate to: claude";
 
-const CONTROL_C: &[u8] = b"\x03";
-/// Ctrl+Alt+X, the key that stops a thread.
-const STOP: &[u8] = b"\x1b\x18";
-const ALT_C: &[u8] = b"\x1bc";
-const ALT_J: &[u8] = b"\x1bj";
-const ALT_L: &[u8] = b"\x1bl";
-const ALT_T: &[u8] = b"\x1bt";
-const ALT_W: &[u8] = b"\x1bw";
+/// The leader on Linux, then the thread's list, then its stop.
+const STOP: &[u8] = b"\0tx";
+const DELETE: &[u8] = b"\0td";
+const CHANGES: &[u8] = b"\0gc";
+const CHOOSE_BRANCH: &[u8] = b"\0gb";
+const PROJECTS: &[u8] = b"\0vl";
+const QUIT: &[u8] = b"\0sq";
+const TOGGLE_TERMINAL: &[u8] = b"\0vt";
+const WORKTREE: &[u8] = b"\0gw";
 
 fn send(terminal: &mut Terminal, message: &str) -> Result<(), String> {
     terminal.type_keys(format!("{message}\r").as_bytes()).map_err(|error| format!("cannot type: {error}"))
@@ -522,6 +522,8 @@ impl DaemonRuns {
         let (git, git_programs) = (PathBuf::new(), PathBuf::new());
         let mut runs = Self { bin, path, git, git_programs, silent, claude: None, settings, shell };
         runs.git = runs.put(&found, "git")?;
+        // The local-only conversation runs without a tailnet, even on a developer's signed-in machine.
+        runs.put(&runs.silent, "tailscale")?;
         if let Some(program) = stand_in {
             let program = std::fs::canonicalize(program).map_err(|error| format!("{}: {error}", program.display()))?;
             runs.claude = Some(runs.put(&program, "claude")?);

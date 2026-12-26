@@ -8,7 +8,7 @@ pub enum LinearAsk {
     Sync,
     /// The daemon asks Linear who the key is each time.
     Status,
-    /// Kept only once Linear says whom it signs in as, in place of any key before. The key goes only to Linear and group members,
+    /// Kept only once Linear says whom it signs in as, in place of any key before. The key goes only to Linear and full group members,
     /// and never back to a client.
     Connect {
         key: String,

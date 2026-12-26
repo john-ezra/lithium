@@ -5,8 +5,11 @@
 //! stays with the app.
 
 mod focus;
+pub mod guide;
 mod key;
+mod leader;
 pub mod line;
+pub mod map;
 mod route;
 mod table;
 mod when;
@@ -14,8 +17,9 @@ mod when;
 pub use focus::{
     Answers, Column, Layer, PageLayer, PaneKeys, Reaches, Stack, ThreadPane, returns_to_thread, takes_keys_in_panes,
 };
-pub use key::{Key, KeyCode, Modifiers, Press};
-pub use route::{Hears, Routed, Shown, can_review, for_the_list, held_enter, key_shown, route, works};
+pub use key::{Key, KeyCode, Modifiers, Press, Shortcut, Steps};
+pub use leader::Listed;
+pub use route::{Hears, Routed, Shown, can_review, for_the_list, held_enter, key_runs, key_shown, led, route, works};
 pub use table::{
     COMMANDS, Command, CommandEntry, CommandPlace, DialogKind, Host, Owner, PageOrder, PaneDirection, Placed, Reach,
     Scroll, entry_of,
@@ -30,19 +34,26 @@ use when::When;
 
 #[derive(Clone, Debug)]
 struct Binding {
-    key: Key,
+    key: Shortcut,
     command: Command,
     when: Option<(When, String)>,
+    /// A direct shortcut from the table yields to a matching user rule even if a later layer handles it.
+    fallback: bool,
 }
 
 /// The keys that run each command: the table's own, with the rules of the user's keybindings file over them.
 #[derive(Clone, Debug)]
 pub struct Keys {
     host: Host,
+    leader: Option<Key>,
     bindings: Vec<Binding>,
     /// With the file's modification time when it was last read.
     file: Option<(PathBuf, Option<SystemTime>)>,
 }
+
+/// Removes a waiting message being edited, or stops the turn that asks a question: a key of those two views' own,
+/// which each names on its keys line.
+pub const DISCARD: &str = "ctrl+g";
 
 const MOST_RULES: usize = 256;
 
@@ -69,30 +80,46 @@ impl Keys {
     }
 
     /// An app of the kind's, with the rules of `keybindings.json` in the state directory where there is one, which
-    /// [`Keys::read_again`] reads again once it changes. A rule rebinds a command in every kind of app.
+    /// [`Keys::read_again`] reads again once it changes. A rule means the same in every kind of app.
     pub fn of(host: Host, state: Option<&Path>) -> Self {
         let file = state.map(|state| (state.join("keybindings.json"), None));
-        let mut keys = Self { host, bindings: defaults(host), file };
+        let mut keys = Self { host, leader: None, bindings: Vec::new(), file };
+        keys.bind(Vec::new());
         keys.read_again();
         keys
     }
 
     /// A terminal's, as a keybindings file holding `text` would set them, read from no file.
     pub fn with_rules(text: &str) -> Self {
-        Self { host: Host::Terminal, bindings: merged(Host::Terminal, rules(text)), file: None }
+        let mut keys = Self { host: Host::Terminal, leader: None, bindings: Vec::new(), file: None };
+        keys.bind(rules(text));
+        keys
     }
 
     /// Whether the file had changed and was read.
     pub fn read_again(&mut self) -> bool {
         let Some((file, read)) = &mut self.file else { return false };
         let changed = std::fs::metadata(&*file).and_then(|metadata| metadata.modified()).ok();
-        if read.is_some() && changed == *read {
+        if changed == *read {
             return false;
         }
         *read = changed;
         let text = std::fs::read_to_string(&*file).unwrap_or_default();
-        self.bindings = merged(self.host, rules(&text));
+        self.bind(rules(&text));
         true
+    }
+
+    /// A rule takes the place of its command's default keys of its own kind: one on a key pressed on its own of those,
+    /// and one under the leader of the command's place there, so that a key added for a command leaves the leader's
+    /// lists whole.
+    fn bind(&mut self, rules: Vec<Binding>) {
+        let mut bindings = defaults(self.host);
+        let led = |binding: &Binding| !binding.key.led().is_empty();
+        bindings
+            .retain(|binding| !rules.iter().any(|rule| rule.command == binding.command && led(rule) == led(binding)));
+        bindings.extend(rules);
+        self.leader = leader::resolve(&bindings);
+        self.bindings = leader::reached(bindings, self.leader);
     }
 
     /// What the press runs where the keys are, the latest rule first. `works` says whether a command bound to the key
@@ -104,14 +131,41 @@ impl Keys {
         works: impl Fn(Command) -> Option<bool>,
         context: &KeyContext,
     ) -> KeyResolution {
+        self.resolve(|bound| matches!(bound, Shortcut::Key(key) if press.is(key)), place, works, context)
+    }
+
+    /// What the shortcut runs where the keys are, as [`Keys::pressed`] finds it for a press: its key pressed, or the
+    /// keys it names pressed after the leader.
+    pub fn typed(
+        &self,
+        shortcut: Shortcut,
+        place: CommandPlace,
+        works: impl Fn(Command) -> Option<bool>,
+        context: &KeyContext,
+    ) -> KeyResolution {
+        self.resolve(|bound| bound == shortcut, place, works, context)
+    }
+
+    fn resolve(
+        &self,
+        is: impl Fn(Shortcut) -> bool,
+        place: CommandPlace,
+        works: impl Fn(Command) -> Option<bool>,
+        context: &KeyContext,
+    ) -> KeyResolution {
         let mut bound = false;
+        let mut claimed = false;
         for binding in self.bindings.iter().rev() {
-            if !press.is(binding.key) || !entry_of(binding.command).place.holds(place) {
+            if binding.command == Command::Leader || !is(binding.key) || !entry_of(binding.command).place.holds(place) {
                 continue;
             }
             if !binding.when.as_ref().is_none_or(|(when, _)| when.holds(context)) {
                 continue;
             }
+            if claimed && binding.fallback {
+                continue;
+            }
+            claimed = true;
             match works(binding.command) {
                 Some(true) => return KeyResolution::Runs(binding.command),
                 Some(false) => bound = true,
@@ -123,23 +177,23 @@ impl Keys {
 
     /// The command's latest key that `resolves` says runs it, as a press would, including conditional rules and
     /// where the keys are.
-    pub fn effective(&self, command: Command, resolves: impl Fn(Key) -> bool) -> Option<String> {
+    pub fn effective(&self, command: Command, resolves: impl Fn(Shortcut) -> bool) -> Option<String> {
         self.bindings
             .iter()
             .rev()
             .filter(|binding| binding.command == command)
-            .find_map(|binding| resolves(binding.key).then(|| binding.key.to_string()))
+            .find_map(|binding| resolves(binding.key).then(|| self.label(binding.key)))
     }
 
     /// Each key that runs the command and that no later rule, for a command that works now where the two meet, takes
     /// from it, the latest first.
     pub fn bounds(&self, command: Command, works: impl Fn(Command) -> bool) -> Vec<BoundKey> {
         let place = entry_of(command).place;
-        let mut taken: Vec<Key> = Vec::new();
+        let mut taken: Vec<Shortcut> = Vec::new();
         let mut bounds = Vec::new();
         // Only a binding on one of the command's own keys can take that key from it, so no other is asked whether it
         // works: the answer can cost as much as building the whole thread list, and the hints ask on every keystroke.
-        let own: Vec<Key> =
+        let own: Vec<Shortcut> =
             self.bindings.iter().filter(|binding| binding.command == command).map(|binding| binding.key).collect();
         for binding in self.bindings.iter().rev().filter(|binding| own.contains(&binding.key)) {
             let other = entry_of(binding.command).place;
@@ -152,7 +206,7 @@ impl Keys {
             taken.push(binding.key);
             if binding.command == command {
                 let when = binding.when.as_ref().map(|(_, written)| written.clone());
-                bounds.push(BoundKey { key: binding.key.to_string(), when });
+                bounds.push(BoundKey { key: self.label(binding.key), when });
             }
         }
         bounds
@@ -168,7 +222,7 @@ impl Keys {
 
     pub fn hint(&self, command: Command, does: &'static str, works: impl Fn(Command) -> bool) -> Option<Hint> {
         let key = self.key_of(command, works)?;
-        Some(Hint { key: key.into(), does, command: Some(command) })
+        Some(Hint::command(command, key, does))
     }
 }
 
@@ -186,16 +240,33 @@ pub struct Hint {
     pub does: &'static str,
     /// `None` for a key of the view's own, which no command in the table runs.
     pub command: Option<Command>,
+    /// For a view's own action with a place under the leader: its key pressed on its own, which runs it, and that
+    /// place.
+    pub local_sequence: Option<(Key, Steps)>,
 }
 
 impl Hint {
+    pub const NEWLINE: Self = Self::own("shift+enter", "new line");
+
     pub const fn own(key: &'static str, does: &'static str) -> Self {
-        Self { key: Cow::Borrowed(key), does, command: None }
+        Self { key: Cow::Borrowed(key), does, command: None, local_sequence: None }
+    }
+
+    pub fn command(command: Command, key: String, does: &'static str) -> Self {
+        Self { key: key.into(), does, command: Some(command), local_sequence: None }
+    }
+
+    /// A view's own action that the leader reaches too, at `led`: a thing's letter and a letter no command of the
+    /// thing has where the view shows, as `g n`.
+    pub fn local(key: &'static str, led: &'static str, does: &'static str) -> Self {
+        let steps: Option<Vec<Key>> = led.split(' ').map(Key::parse).collect();
+        let steps = steps.and_then(|steps| Steps::new(&steps)).expect("a place under the leader");
+        Self { local_sequence: Some((Key::parse(key).expect("a local shortcut"), steps)), ..Self::own(key, does) }
     }
 
     /// The key a click on the hint presses.
     pub fn pressed(&self) -> Option<Key> {
-        Key::parse(&self.key)
+        self.local_sequence.map(|(key, _)| key).or_else(|| Key::parse(&self.key))
     }
 }
 
@@ -213,24 +284,25 @@ pub enum KeyResolution {
     Unbound,
 }
 
+/// Direct shortcuts come last so hints prefer them to the leader sequence.
 fn defaults(host: Host) -> Vec<Binding> {
+    let places = map::places();
     let bindings = COMMANDS.iter().flat_map(|entry| {
-        entry.keys_in(host).iter().map(|key| Binding {
-            key: Key::parse(key).expect("the table's keys are keys"),
+        let led = places.iter().filter(|(_, command)| *command == entry.command).map(|(keys, _)| Binding {
+            key: Shortcut::Led(Steps::new(keys).expect("the map's lists are no deeper than a shortcut's steps")),
             command: entry.command,
             when: None,
-        })
+            fallback: false,
+        });
+        let direct = entry.keys.iter().filter(|key| !host.pastes_with(key)).map(|key| Binding {
+            key: Shortcut::Key(Key::parse(key).expect("the table's keys are keys")),
+            command: entry.command,
+            when: None,
+            fallback: true,
+        });
+        led.collect::<Vec<_>>().into_iter().chain(direct)
     });
     bindings.collect()
-}
-
-fn merged(host: Host, rules: Vec<Binding>) -> Vec<Binding> {
-    let ruled = |command: Command| rules.iter().any(|rule| rule.command == command);
-    let mut bindings: Vec<Binding> = defaults(host).into_iter().filter(|binding| !ruled(binding.command)).collect();
-    bindings.extend(rules);
-    let extra = bindings.len().saturating_sub(MOST_RULES);
-    bindings.drain(..extra);
-    bindings
 }
 
 fn rules(text: &str) -> Vec<Binding> {
@@ -247,7 +319,11 @@ fn rules(text: &str) -> Vec<Binding> {
             Some(when) if when.is_empty() || when.chars().count() > WHEN_MOST => return None,
             Some(when) => Some((When::parse(when)?, when.to_owned())),
         };
-        Some(Binding { key: Key::parse(key)?, command, when })
+        let key = Shortcut::parse(key)?;
+        if command == Command::Leader && (when.is_some() || !leader::valid(key)) {
+            return None;
+        }
+        leader::placed(key).then_some(Binding { key, command, when, fallback: false })
     });
     let mut read: Vec<Binding> = read.collect();
     let extra = read.len().saturating_sub(MOST_RULES);

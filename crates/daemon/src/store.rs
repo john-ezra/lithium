@@ -12,9 +12,9 @@ use crate::usage::{self, Reporting, Usage, Used};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
-    Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId, SendId,
-    Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private, private_file, private_folder,
-    unfollowed,
+    Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId,
+    Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private,
+    private_file, private_folder, unfollowed,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -25,6 +25,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 const FORMAT: &str = "lithium-thread";
+
+pub(crate) const ACCOUNTS: &str = "accounts.json";
+pub(crate) const PROJECTS: &str = "projects.json";
+pub(crate) const SCHEDULES: &str = "schedules.json";
+pub(crate) const LAST_THREAD: &str = "last-thread";
+const LOCK: &str = "lock";
 
 /// Raise it for any change this daemon's readers would misread, including to how the protocol writes a `ThreadEvent`. A
 /// member a reader of the same version can do without raises nothing, since readers pass over what they do not know of
@@ -42,8 +48,10 @@ struct Inner {
     home: Home,
     threads: PathBuf,
     machines: PathBuf,
+    secrets: PathBuf,
     projects: PathBuf,
     accounts: PathBuf,
+    proxies: PathBuf,
     remembered: PathBuf,
     linear: PathBuf,
     defaults: PathBuf,
@@ -116,11 +124,19 @@ pub(crate) struct Origin {
     pub project: Option<ProjectId>,
 }
 
+pub(crate) struct NewThread {
+    pub agent: String,
+    pub folder: String,
+    pub origin: Origin,
+    pub send_id: SendId,
+    pub selection: Option<Selection>,
+}
+
 /// How a new thread's file begins.
-enum Kin<'a> {
+pub(crate) enum Kin<'a> {
     Alone,
-    /// The thread it was delegated from, and its first event.
-    Child(DelegatedFrom, &'a ThreadEvent),
+    /// The id reserved for it, the thread it was delegated from, and its first event.
+    Child(ThreadId, DelegatedFrom, &'a ThreadEvent),
     /// The thread it was forked from, and the number of its first own item.
     Fork(ForkedFrom, u64),
 }
@@ -283,8 +299,7 @@ impl Activity {
     }
 
     /// When the thread started or the user last sent it a message, whichever is later. A thread whose file does not
-    /// keep when the user last sent counts from whoever last did, as T3 Code counts a thread of an older server from
-    /// its latest run.
+    /// keep when the user last sent counts from whoever last did.
     pub(crate) fn sent_or_made(self) -> Option<u64> {
         self.made.max(self.sent.or(self.resumed))
     }
@@ -308,7 +323,7 @@ impl Store {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(directory.join("lock"))
+            .open(directory.join(LOCK))
             .map_err(|error| io::Error::new(error.kind(), format!("lock in it cannot be opened: {error}")))?;
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => io::Error::new(
@@ -321,17 +336,20 @@ impl Store {
         let threads = private_directory(directory, "threads")?;
         let content = private_directory(directory, "content")?;
         let machines = private_directory(directory, "machines")?;
-        let projects = directory.join("projects.json");
-        let accounts = directory.join("accounts.json");
-        let (last_thread, remembered) = (directory.join("last-thread"), directory.join("remembered"));
+        let secrets = directory.join("secrets");
+        let projects = directory.join(PROJECTS);
+        let accounts = directory.join(ACCOUNTS);
+        let proxies = directory.join("proxies.json");
+        let (last_thread, remembered) = (directory.join(LAST_THREAD), directory.join("remembered"));
         let linear = directory.join("linear.json");
         let defaults = directory.join("defaults.json");
         let writer = directory.join("writer.json");
-        let schedules = directory.join("schedules.json");
+        let schedules = directory.join(SCHEDULES);
         let used = directory.join("usage.json");
         // Left by a daemon that died as it wrote one of them.
         let _ = std::fs::remove_file(incoming(&projects));
         let _ = std::fs::remove_file(incoming(&accounts));
+        let _ = std::fs::remove_file(incoming(&proxies));
         let _ = std::fs::remove_file(incoming(&schedules));
         let _ = std::fs::remove_file(incoming(&used));
         let _ = std::fs::remove_file(incoming(&last_thread));
@@ -347,8 +365,10 @@ impl Store {
             home,
             threads,
             machines,
+            secrets,
             projects,
             accounts,
+            proxies,
             remembered,
             linear,
             defaults,
@@ -387,6 +407,12 @@ impl Store {
         for id in thread_ids(&self.0.threads)? {
             let path = self.thread_path(id);
             let read = self.read(&path);
+            // A crash during creation can leave the empty reservation and its unfinished replacement.
+            if read.as_ref().is_ok_and(Vec::is_empty) && incoming(&path).is_file() {
+                let _ = std::fs::remove_file(incoming(&path));
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
             self.0.content.note(id, read.as_deref().ok().map(content::mentions));
             let loaded = match read {
                 Ok(bytes) => Self::loaded(id, path, bytes),
@@ -407,12 +433,20 @@ impl Store {
         &self.0.machines
     }
 
+    pub(crate) fn secrets(&self) -> &Path {
+        &self.0.secrets
+    }
+
     pub(crate) fn projects(&self) -> &Path {
         &self.0.projects
     }
 
     pub(crate) fn accounts(&self) -> &Path {
         &self.0.accounts
+    }
+
+    pub(crate) fn proxies(&self) -> &Path {
+        &self.0.proxies
     }
 
     pub(crate) fn remembered(&self) -> &Path {
@@ -439,6 +473,7 @@ impl Store {
         &self.0.home
     }
 
+    #[cfg(test)]
     pub(crate) fn create(
         &self,
         agent: &str,
@@ -446,48 +481,27 @@ impl Store {
         origin: &Origin,
         send_id: SendId,
     ) -> io::Result<StoredThread> {
-        let open = self.writing()?;
-        loop {
-            match self.make(&open, self.next_id()?, agent, folder, origin, send_id, Kin::Alone) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                made => return made,
-            }
-        }
+        let new = NewThread {
+            agent: agent.to_owned(),
+            folder: folder.to_owned(),
+            origin: origin.clone(),
+            send_id,
+            selection: None,
+        };
+        self.create_thread(new, Kin::Alone)
     }
 
     pub(crate) fn reserve(&self) -> io::Result<ThreadId> {
         self.next_id()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn create_child(
-        &self,
-        id: ThreadId,
-        agent: &str,
-        folder: &str,
-        origin: &Origin,
-        send_id: SendId,
-        from: DelegatedFrom,
-        first: &ThreadEvent,
-    ) -> io::Result<StoredThread> {
+    pub(crate) fn create_thread(&self, new: NewThread, kin: Kin<'_>) -> io::Result<StoredThread> {
         let open = self.writing()?;
-        self.make(&open, id, agent, folder, origin, send_id, Kin::Child(from, first))
-    }
-
-    /// `first_item` numbers the fork's own items after those it shows of the thread it was forked from.
-    pub(crate) fn create_fork(
-        &self,
-        agent: &str,
-        folder: &str,
-        origin: &Origin,
-        send_id: SendId,
-        from: &ForkedFrom,
-        first_item: u64,
-    ) -> io::Result<StoredThread> {
-        let open = self.writing()?;
+        if let Kin::Child(id, ..) = &kin {
+            return self.make(&open, *id, &new, &kin);
+        }
         loop {
-            let kin = Kin::Fork(from.clone(), first_item);
-            match self.make(&open, self.next_id()?, agent, folder, origin, send_id, kin) {
+            match self.make(&open, self.next_id()?, &new, &kin) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 made => return made,
             }
@@ -502,23 +516,18 @@ impl Store {
         Ok(ThreadId(given.map_err(|_| io::Error::other(format!("every thread id up to {MAX_ID} is taken")))?))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn make(
         &self,
         open: &RwLockReadGuard<'_, bool>,
         id: ThreadId,
-        agent: &str,
-        folder: &str,
-        origin: &Origin,
-        send_id: SendId,
-        kin: Kin<'_>,
+        new: &NewThread,
+        kin: &Kin<'_>,
     ) -> io::Result<StoredThread> {
-        let path = self.thread_path(id);
-        let file = private_file().append(true).create_new(true).open(&path)?;
+        let NewThread { agent, folder, origin, send_id, selection } = new;
         let (delegated_from, first, forked_from, first_item) = match kin {
             Kin::Alone => (None, None, None, None),
-            Kin::Child(from, first) => (Some(from), Some(first), None, None),
-            Kin::Fork(from, first_item) => (None, None, Some(from), Some(first_item)),
+            Kin::Child(_, from, first) => (Some(from.clone()), Some(*first), None, None),
+            Kin::Fork(from, first_item) => (None, None, Some(from.clone()), Some(*first_item)),
         };
         let header = Header {
             format: FORMAT.to_owned(),
@@ -529,7 +538,7 @@ impl Store {
             visits: true,
             worktree: origin.worktree.clone(),
             started_at: origin.started_at.clone(),
-            send_id: Some(send_id),
+            send_id: Some(*send_id),
             delegated_from: delegated_from.clone(),
             forked_from: forked_from.clone(),
             first_item,
@@ -537,18 +546,17 @@ impl Store {
             made: Some(crate::projects::now()),
         };
         let activity = Activity { made: header.made, ..Activity::default() };
+        let selected = selection.clone().map(|selection| ThreadEvent::Selected { selection });
+        let initial = selected.iter().chain(first);
         let mut lines = encode(&header);
-        if let Some(first) = first {
-            lines.extend(encode(&Change::Thread(first.clone())));
+        for event in initial.clone() {
+            lines.extend(encode(&Change::Thread(event.clone())));
         }
-        if let Err(error) = (&file).write_all(&lines) {
-            // A file without its whole header is reported and left alone when the daemon starts, so this removal may
-            // fail.
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
-        }
-        // The thread is used only once its file is on disk, so that it is never recorded into a file that is lost.
-        if let Err(error) = file.sync_all().and_then(|()| sync_directory(&self.0.threads)) {
+        // Reserve the id exclusively. Publish the header and its initial events together, since replay after
+        // a crash would accept a complete header with a torn selection as a thread on Full access.
+        let path = self.thread_path(id);
+        private_file().write(true).create_new(true).open(&path)?;
+        if let Err(error) = replace(&path, &lines) {
             let _ = std::fs::remove_file(&path);
             return Err(error);
         }
@@ -556,14 +564,16 @@ impl Store {
         let file = ThreadFile { path, target: Arc::new(OnDisk), length: whole, whole };
         self.0.content.begin(id);
         let mut thread = Thread {
-            started_by: Some(send_id),
+            started_by: Some(*send_id),
             worktree: origin.worktree.is_some(),
             delegated_from,
             forked_from,
             project: origin.project.unwrap_or_default(),
             ..Thread::new(id, agent, folder)
         };
-        first.into_iter().for_each(|first| thread.apply(first));
+        for event in initial {
+            thread.apply(event);
+        }
         Ok(StoredThread {
             thread,
             next_item: first_item.unwrap_or(u64::from(first.is_some())),
@@ -740,8 +750,21 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
+/// A lock file remains after shutdown. Only the exclusive lock held by an open store counts.
+pub(crate) fn in_use(home: &Home) -> io::Result<bool> {
+    let file = match File::open(home.userdata().join(LOCK)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 /// Anything else unreadable is refused, since a guess could give a deleted thread's id to another.
-fn read_last_thread(path: &Path) -> io::Result<u64> {
+pub(crate) fn read_last_thread(path: &Path) -> io::Result<u64> {
     let why = match std::fs::read(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Ok(bytes) => match std::str::from_utf8(&bytes)
@@ -982,6 +1005,7 @@ pub(crate) mod tests {
             pull_requests: Vec::new(),
             branch_pull_request: None,
             watch_wakes: Vec::new(),
+            question_wakes: Vec::new(),
             items: vec![
                 Item {
                     switch: None,

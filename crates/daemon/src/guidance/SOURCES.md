@@ -24,6 +24,7 @@ T3 Code's sentences are kept wherever they are true of Lithium, with "T3 Code" a
 - The same block directs agents to Lithium’s issue and Linear tools when they are listed, as it and T3 Code say of the pull request tools. Lithium lists them only for a project with a team in Linear, where T3 Code always lists its own. T3 Code asks agents to link issues regardless of how they worked on them and leaves the choice of tool open.
 - T3 Code's agent feedback line and its list of a thread's other folders are left out: Lithium has no feedback tool and no thread of several folders.
 - The first orchestration section says modes go in `runtimeMode` and `interactionMode`, beside `target`, after T3 Code's own sentence that settings go in `target.options`.
+- Its last point, for a subagent or child, adds that a question it asks goes to the agent that delegated to it, and to ask only when it cannot go on without the answer. T3 Code wakes the delegating agent for such a question and tells the child nothing of it.
 - The second section:
   - names `thread_launch` alone, since Lithium has no `create_threads`;
   - says a worktree thread starts from the commit the project's folder is at, in place of T3 Code's sentences on choosing its base, which Lithium's `thread_launch` cannot;
@@ -37,5 +38,6 @@ T3 Code's sentences are kept wherever they are true of Lithium, with "T3 Code" a
   - the paragraph on deferred tools reached through `tool_search` and `tool_call`, since Lithium attaches its tool server to the session directly and holds no tool back;
   - the fallback that calls the tools through the terminal, since Lithium has no such command;
   - the browser and device sections, since Lithium has none of their tools.
+- Lithium also says a delegate that still runs is redirected with `thread_send`, which T3 Code leaves to the tool's own description: Claude Code holds Lithium's tools back until an agent loads them, so an agent that has not loaded this one would not know.
 - Lithium also asks agents to finish required commands or register a wait before handing back. Claude checks that the wait matched. Agents can explain outstanding work from the live activity reported by the tools.
 - Of the two sections T3 Code adds for Claude alone, the one on `t3_background_wait` is kept, naming a background command and not a Monitor, which Lithium's `background_wait` has not been run against. The one on `send_to_user` is left out: Lithium has no such tool.

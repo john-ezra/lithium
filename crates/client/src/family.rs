@@ -172,6 +172,7 @@ mod tests {
         parent.tasks.push(Task {
             id: 1,
             child: id,
+            child_message: None,
             machine: Some("build".into()),
             member: Some(here),
             title: "Compile".into(),

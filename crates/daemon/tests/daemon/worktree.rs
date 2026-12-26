@@ -6,8 +6,7 @@ use crate::client::{Client, HUNG, Heard, Run, SocketPath, start_daemon};
 use crate::client::{limited_git, start_daemon_with};
 use crate::repository::{empty_repository, folder_beside, git, git_in, known, repository, text};
 use lithium_protocol::{
-    Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary, UncommittedCounts, Writer,
-    request,
+    Head, ItemKind, NewWorktree, RemovableWorktree, SendId, Thread, ThreadId, ThreadSummary, UncommittedCounts, request,
 };
 use lithiumd::{Agent, Agents, Turn, TurnFuture, TurnStart, WriteFn, WriteInput};
 use std::path::{Path, PathBuf};
@@ -39,6 +38,7 @@ async fn start(client: &mut Client, folder: &Path, worktree: Option<NewWorktree>
     let folder = text(folder).to_owned();
     let asked = request::Start {
         agent: Some("where".to_owned()),
+        selection: None,
         folder,
         worktree,
         first: None,
@@ -143,8 +143,6 @@ async fn a_new_worktrees_branch_is_named_from_the_first_message_and_keeps_its_na
     start_daemon(&path, agents().writing("where", write));
     let project = repository(&path, "project");
     let mut client = Client::join(&path.0).await;
-    let writer = Writer { agent: "where".to_owned(), model: None, options: Default::default() };
-    client.send(request::SetWriter { writer }).await;
 
     let mut kept = start_in_worktree(&mut client, &project, None).await;
     client.exchange(&mut kept, "Hi").await;
@@ -652,6 +650,7 @@ async fn a_daemon_whose_environment_names_another_repository_still_makes_the_wor
     let started = client
         .send(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder,
             worktree,
             first: None,
@@ -873,6 +872,7 @@ async fn a_slow_start_holds_up_nothing_else_its_client_follows() {
     let started = client
         .send(request::Start {
             agent: Some("where".to_owned()),
+            selection: None,
             folder: text(&slow).to_owned(),
             worktree,
             first: None,
@@ -996,6 +996,7 @@ fn a_start_cut_off_by_the_daemon_stopping_takes_away_all_it_made_and_leaves_noth
         client
             .send(request::Start {
                 agent: Some("where".to_owned()),
+                selection: None,
                 folder,
                 worktree,
                 first: None,
@@ -1069,6 +1070,7 @@ fn git_has_no_terminal_to_ask_on_even_when_the_daemon_runs_in_one() {
         let started = client
             .send(request::Start {
                 agent: Some("test".to_owned()),
+                selection: None,
                 folder,
                 worktree,
                 first: None,
@@ -1124,6 +1126,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
     let started = client
         .send(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: folder.clone(),
             worktree,
             first: None,
@@ -1136,6 +1139,7 @@ async fn the_transports_the_user_allows_git_are_honoured_for_a_making_and_overri
     let started = client
         .send(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder,
             worktree: None,
             first: None,

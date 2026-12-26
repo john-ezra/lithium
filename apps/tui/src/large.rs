@@ -1,5 +1,5 @@
-//! A picture as large as the terminal allows, in its own shape, with the others of its set a key away, as T3 Code's
-//! expanded image dialog shows one. It shows the pictures it is handed, and holds none once it is put away.
+//! A picture as large as the terminal allows, in its own shape, with the others of its set a key away. It shows the
+//! pictures it is handed, and holds none once it is put away.
 
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::dialog;
@@ -63,7 +63,7 @@ impl Large {
         let header = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&steps);
         let stage = View::new(app).column().grow(1.0).align_items(Align::Center).justify(Justify::Center);
         let stage = stage.overflow(Overflow::Hidden);
-        // As T3 Code closes the image on a click beside it.
+        // A click beside the picture closes it.
         clicks.within(&stage, |_, _, _| Some(Click::Key(KeyEvent::new(KeyCode::Escape, Modifiers::NONE))));
         let keys = Text::new(app, "").wrap(WrapMode::None);
         named.clicked_in(&keys);
@@ -126,7 +126,6 @@ impl Dialog for Large {
         Some(Command::OpenImage)
     }
 
-    /// As T3 Code drops the image a thread has open when the thread is left.
     fn about_the_thread(&self) -> bool {
         true
     }
@@ -143,7 +142,7 @@ impl Dialog for Large {
         self.draft = None;
     }
 
-    /// The set goes round, as T3 Code's does.
+    /// The set goes round.
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, cx: &mut dyn DialogSurroundings) -> DialogOutcome {
         let named = ["escape", "backspace", "delete", "left", "right"].into_iter().find(|name| key.matches(*name));
         match self.large.key(if back { "escape" } else { named.unwrap_or_default() }) {

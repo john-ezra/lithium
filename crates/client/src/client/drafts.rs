@@ -51,7 +51,7 @@ impl Client {
         self.change(move |daemons| daemons.refer_to_thread(of, thread, title));
     }
 
-    /// Sends `text` as the user's message, joining the running turn `steer`, or else waiting its own.
+    /// Sends `text` as the user's message, joining `steer` if the turn still runs and its settings match.
     pub fn send(&self, at: ThreadAt, text: String, steer: Option<ItemId>) -> Ticket {
         self.ask(move |daemons| daemons.send_typed(at, text, steer))
     }

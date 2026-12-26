@@ -29,13 +29,14 @@ fn editor() -> (TestApp, ProjectEnvironment) {
         },
         candidates: vec![".env".into(), ".env.local".into(), "config/development.json".into()],
         status: [(".env".into(), "Current".into()), (".env.local".into(), "Local only".into())].into(),
+        source: None,
     };
     let machine = machines.named("Studio").unwrap();
     app.proxy()
         .send(FromMachine { machine, said: WholeList { projects: vec![project], ..Default::default() } })
         .unwrap();
     settled(&app);
-    in_settings(&app, &["Projects", "Environment"]);
+    in_settings(&app, &["Projects", "Atlas", "Environment"]);
     let (request, _) = machine_requests().pop().unwrap();
     let answer = Ok(MachinesAnswer::Environment { status: Box::new(status.clone()) });
     app.proxy().send(MachinesReply { request, answer }).unwrap();

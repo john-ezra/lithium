@@ -2,7 +2,6 @@ use super::{WRITING_LIMIT, WriteFn, WriteInput, printed_text};
 use crate::accounts::{LaunchSetup, Setup};
 use crate::git::Git;
 use crate::git::actions::Scratch;
-use lithium_protocol::ModelList;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -18,33 +17,25 @@ const NO_PLUGINS: [&str; 6] =
 /// web search to send them through. Given after the launch arguments, which could turn either back on.
 const NO_REACH: [&str; 4] = ["--config", "features.shell_tool=false", "--config", "web_search=disabled"];
 
-const EFFORT: &str = "low";
-
 pub fn codex(git: &Git, launching: LaunchSetup) -> WriteFn {
     let git = git.clone();
     Arc::new(move |writing| {
-        let setup = launching.now();
-        let git = git.clone();
-        Box::pin(async move { write(&git, &setup, writing).await })
+        let (git, launching) = (git.clone(), launching.clone());
+        Box::pin(async move { write(&git, &launching.now().await?, writing).await })
     })
 }
 
 async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value, String> {
-    let WriteInput { folder, prompt, schema, images, model, options, models, .. } = writing;
+    let WriteInput { folder, prompt, schema, images, model, options, .. } = writing;
     let scratch = Scratch::new().map_err(|error| format!("the daemon cannot make a folder to write in: {error}"))?;
     let (schema_file, answer, prompt_file) =
         (scratch.0.join("schema.json"), scratch.0.join("answer.json"), scratch.0.join("prompt.txt"));
     let cannot = |error: std::io::Error| format!("the daemon cannot hand Codex what to write: {error}");
     std::fs::write(&schema_file, schema.to_string()).map_err(cannot)?;
     std::fs::write(&prompt_file, &prompt).map_err(cannot)?;
-    // A model this account cannot run is left to Codex's own, and the options chosen for it with it.
-    let offered = match models().await {
-        ModelList::Listed { models, .. } => model.filter(|model| models.iter().any(|listed| listed.id == *model)),
-        ModelList::Unavailable { .. } => None,
-    };
-    let chosen = |id: &str| offered.as_ref().and_then(|_| options.get(id)).map(|value| value.id.clone());
-    let effort = chosen("reasoningEffort").unwrap_or_else(|| EFFORT.to_owned());
-    let tier = chosen("serviceTier").filter(|tier| tier != "default");
+    let chosen = |id: &str| options.get(id).map(|value| value.id.as_str());
+    let effort = chosen("reasoningEffort").unwrap_or(lithium_protocol::Writer::CODEX_EFFORT);
+    let tier = chosen("serviceTier").filter(|tier| *tier != "default");
     let servers = enabled_servers(git, account, &folder).await;
     let launched = shared(&account.arguments, &EXEC);
     let mut args: Vec<String> = vec!["exec".into()];
@@ -63,7 +54,7 @@ async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value,
         args.extend(["--config".into(), format!("mcp_servers.{server}.enabled=false")]);
     }
     args.extend(["--ephemeral", "--skip-git-repo-check", "-s", "read-only"].map(String::from));
-    if let Some(model) = offered {
+    if let Some(model) = model {
         args.extend(["--model".into(), model]);
     }
     args.extend(["--config".into(), format!("model_reasoning_effort=\"{effort}\"")]);
@@ -83,7 +74,8 @@ async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value,
     }
     args.push("-".into());
     let input = std::fs::File::open(&prompt_file).map_err(cannot)?;
-    let ran = git.program("codex", &folder, &args, Some(input), &[], WRITING_LIMIT).await?;
+    let ran =
+        git.program("codex", &folder, &args, Some(input), |command| account.apply(command), WRITING_LIMIT).await?;
     if !ran.status.success() {
         let said = printed_text(&ran.stderr, &ran.stdout);
         return Err(match said.is_empty() {
@@ -98,7 +90,8 @@ async fn write(git: &Git, account: &Setup, writing: WriteInput) -> Result<Value,
 async fn enabled_servers(git: &Git, account: &Setup, folder: &Path) -> Vec<String> {
     let mut args = shared(&account.arguments, &LISTING);
     args.extend(NO_PLUGINS.iter().copied().chain(["mcp", "list", "--json"]).map(String::from));
-    let Ok(listed) = git.program("codex", folder, &args, None, &[], LISTING_LIMIT).await else {
+    let Ok(listed) = git.program("codex", folder, &args, None, |command| account.apply(command), LISTING_LIMIT).await
+    else {
         return Vec::new();
     };
     let listed: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap_or_default();

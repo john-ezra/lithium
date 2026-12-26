@@ -4,6 +4,9 @@
 /// WCAG 2's contrast bar for large text and for marks that tell a state, which is what these colors draw.
 const LEGIBLE: f32 = 3.0;
 
+/// Lithium's one accent, the same on a light page as on a dark one.
+const ACCENT: Rgb = Rgb::hex(0x96c6dd);
+
 const PANEL: f32 = 0.05;
 /// How far toward the text a field, or what is raised above a surface, is stepped from what it stands on.
 pub const RAISED: f32 = 0.10;
@@ -121,8 +124,12 @@ pub struct Palette {
     pub foreground: Rgb,
     /// Secondary text: hints, descriptions, placeholders.
     pub muted: Rgb,
-    /// What has the keys, and marks that draw the eye.
+    /// What has the keys, and marks that draw the eye: lines and text, never what lies behind text.
     pub accent: Rgb,
+    /// The accent as an area: a button, a check, a bar of a chart.
+    pub fill: Rgb,
+    /// Text on [`Palette::fill`].
+    pub on_fill: Rgb,
     /// Lines between and around things.
     pub border: Rgb,
     /// Text chosen with the mouse or the keyboard, behind its own foreground.
@@ -155,7 +162,7 @@ pub struct Hues {
 struct Own {
     background: Rgb,
     foreground: Rgb,
-    focus: Rgb,
+    muted: Rgb,
     success: Rgb,
     warning: Rgb,
     error: Rgb,
@@ -164,17 +171,17 @@ struct Own {
 const fn own(mode: Mode) -> Own {
     match mode {
         Mode::Dark => Own {
-            background: Rgb::hex(0x12161c),
-            foreground: Rgb::hex(0xdbe2ea),
-            focus: Rgb::hex(0x5fb3ff),
+            background: Rgb::hex(0x0c0b0c),
+            foreground: Rgb::hex(0xeef1f2),
+            muted: Rgb::hex(0xa0a5a8),
             success: Rgb::hex(0x68d3a8),
             warning: Rgb::hex(0xf0c674),
             error: Rgb::hex(0xff6b6b),
         },
         Mode::Light => Own {
-            background: Rgb::hex(0xf7f8fa),
-            foreground: Rgb::hex(0x1f2933),
-            focus: Rgb::hex(0x1f6feb),
+            background: Rgb::hex(0xeef1f2),
+            foreground: Rgb::hex(0x181718),
+            muted: Rgb::hex(0x545b5e),
             success: Rgb::hex(0x0f8a64),
             warning: Rgb::hex(0xb7791f),
             error: Rgb::hex(0xc53030),
@@ -195,10 +202,8 @@ impl Palette {
         let mode = given.mode.or_else(|| background.map(Mode::of_background)).unwrap_or_default();
         let fixed = own(mode);
         let base = background.unwrap_or(fixed.background);
-        let text = given
-            .foreground
-            .or_else(|| slot(7).filter(|color| color.contrast(base) >= LEGIBLE))
-            .unwrap_or(fixed.foreground);
+        let foreground = given.foreground.or_else(|| slot(7).filter(|color| color.contrast(base) >= LEGIBLE));
+        let text = foreground.unwrap_or(fixed.foreground);
         let raised = base.mixed(text, RAISED);
         let track = base.mixed(text, TRACK);
         let thumb = base.mixed(text, THUMB).legible(text, track);
@@ -208,11 +213,17 @@ impl Palette {
         let has_colors = given.accent.is_some() || (RED..=CYAN).any(|index| ansi(index).is_some());
         let fallback = |default| if has_colors { text } else { default };
         let hue = |index, otherwise: Rgb| ansi(index).unwrap_or(otherwise).legible(text, base);
-        let blue = hue(BLUE, given.accent.unwrap_or_else(|| fallback(fixed.focus)));
+        // On a light page Lithium's accent is too pale to read, and a darker one would be a second accent. So there it is
+        // only an area with text on it, and what would be drawn in it takes the text's color.
+        let drawn = if ACCENT.contrast(base) >= LEGIBLE { ACCENT } else { text };
+        let blue = hue(BLUE, given.accent.unwrap_or_else(|| fallback(drawn)));
         let accent = given.accent.unwrap_or(blue).legible(text, base);
-        let highlight = raised.mixed(accent, CHOSEN);
-        // Commands and descriptions keep their muted color even on the highlighted row.
-        let muted = slot(MUTED).unwrap_or(thumb).legible(text, highlight);
+        let fill = if has_colors { accent } else { ACCENT };
+        let on_fill = if fill.contrast(base) >= LEGIBLE { base } else { text };
+        let highlight = raised.mixed(fill, CHOSEN);
+        // Derive a missing muted color from the supplied palette so it shares that palette's tint.
+        let secondary = if has_colors || foreground.is_some() || background.is_some() { thumb } else { fixed.muted };
+        let muted = slot(MUTED).unwrap_or(secondary).legible(text, highlight);
         let hues = Hues {
             muted,
             red: hue(RED, fallback(fixed.error)),
@@ -229,8 +240,10 @@ impl Palette {
             foreground: text,
             muted,
             accent,
+            fill,
+            on_fill,
             border: base.mixed(text, BORDER),
-            selection: base.mixed(accent, SELECTED).legible(base, text),
+            selection: base.mixed(fill, SELECTED).legible(base, text),
             highlight,
             raised,
             track,
@@ -250,6 +263,8 @@ pub enum Tone {
     Foreground,
     Muted,
     Accent,
+    /// The accent as an area, where [`Tone::Accent`] is a line or text.
+    Fill,
     Border,
     Track,
     Success,
@@ -265,6 +280,7 @@ impl Palette {
             Tone::Foreground => self.foreground,
             Tone::Muted => self.muted,
             Tone::Accent => self.accent,
+            Tone::Fill => self.fill,
             Tone::Border => self.border,
             Tone::Track => self.track,
             Tone::Success => self.success,

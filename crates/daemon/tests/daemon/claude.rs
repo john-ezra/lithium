@@ -212,7 +212,7 @@ struct TranscriptLine<'a> {
 }
 
 impl Recording {
-    /// In T3 Code's transcript format.
+    /// In the transcript format that `borrowed/SOURCES.md` describes.
     fn read(path: &str) -> Self {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/claude").join(path);
         let transcript = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
@@ -226,7 +226,7 @@ impl Recording {
                 ("expect_outbound", "query.open") => recording.processes.push(Vec::new()),
                 ("expect_outbound", "prompt.offer") => {
                     let mut offer: Value = serde_json::from_str(frame.unwrap()).unwrap();
-                    // An identifier T3 Code's client chose for its message, where Lithium chooses its own.
+                    // The identifier recorded with the message, where Lithium chooses its own.
                     let uuid = offer["message"].as_object_mut().unwrap().remove("uuid");
                     message_uuid = uuid.and_then(|uuid| Some(uuid.as_str()?.to_owned()));
                     recording.sent.push(offer["message"].take());
@@ -253,7 +253,7 @@ impl Recording {
                     recording.sent.push(success(&format!("ask-{requests}"), result));
                     recording.processes.last_mut().unwrap().push(Vec::new());
                 }
-                // T3 Code forks the session by a call of its own, where Lithium starts Claude with --fork-session.
+                // Lithium forks a session by starting Claude with --fork-session, which gives no such answer.
                 ("emit_inbound", "session.forked") => {}
                 ("emit_inbound", _) => {
                     let mut frame = match &message_uuid {
@@ -261,7 +261,7 @@ impl Recording {
                         None => frame.unwrap().to_owned(),
                     };
                     // Each turn answers the message just sent, but for those Claude began by itself. A result names the
-                    // message only if it was sent with an identifier, which T3 Code did not always send. A Claude Code
+                    // message only if it was sent with an identifier, which not every recorded one was. A Claude Code
                     // too old to name its turns replays as the version Lithium's recording was made with, naming the
                     // message in the line that begins the turn.
                     let woke = line.label.starts_with("result:background-wake");
@@ -364,12 +364,16 @@ impl Recording {
     }
 }
 
+/// A process of no turns is one that cannot be started.
 fn scripted(processes: Vec<Vec<Vec<String>>>, given: Arc<Mutex<Vec<Vec<Value>>>>) -> Claude {
     let processes = Mutex::new(VecDeque::from(processes));
     let launch = move |command: &Command| {
         let Some(turns) = processes.lock().unwrap().pop_front() else {
             return Err(io::Error::other("the script has no more Claude processes"));
         };
+        if turns.is_empty() {
+            return Err(io::Error::other("the script has this Claude process fail to start"));
+        }
         let (daemon_input, input) = tokio::io::duplex(1 << 16);
         let (output, daemon_output) = tokio::io::duplex(1 << 16);
         tokio::spawn(play(launch_flags(command), turns, input, output, given.clone()));
@@ -442,7 +446,7 @@ async fn write(output: &mut DuplexStream, lines: &[String], uuid: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_turns_replay_in_one_claude_session() {
-    let (thread, _, given) = Recording::read("t3code/multi_turn/claude_transcript.ndjson").replay().await;
+    let (thread, _, given) = Recording::read("borrowed/multi_turn/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread),
@@ -458,7 +462,7 @@ async fn recorded_turns_replay_in_one_claude_session() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_after_claude_exits_resumes_the_session() {
-    let (thread, _, given) = Recording::read("t3code/multi_turn_restart/claude_transcript.ndjson").replay().await;
+    let (thread, _, given) = Recording::read("borrowed/multi_turn_restart/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread),
@@ -478,7 +482,7 @@ async fn a_turn_after_claude_exits_resumes_the_session() {
 /// that conversation still, so Claude must carry on from it again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fork_from_an_earlier_reply_carries_on_from_claudes_session_cut_at_that_reply_and_does_again_once_rewound() {
-    let recording = Recording::read("t3code/thread_fork_native_prior_turn/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/thread_fork_native_prior_turn/claude_transcript.ndjson");
     let prompts = recording.prompts();
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
@@ -524,7 +528,7 @@ async fn a_fork_from_an_earlier_reply_carries_on_from_claudes_session_cut_at_tha
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_tool_calls_show_what_ran_and_complete_with_their_results() {
-    let (thread, _, _) = Recording::read("t3code/tool_call_read_only/claude_transcript.ndjson").replay().await;
+    let (thread, _, _) = Recording::read("borrowed/tool_call_read_only/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread),
@@ -553,7 +557,7 @@ async fn recorded_tool_calls_show_what_ran_and_complete_with_their_results() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_streamed_turn_replays_as_pieces_shown_once() {
     let (thread, events, _) =
-        Recording::read("t3code/command_output_streaming/claude_transcript.ndjson").replay().await;
+        Recording::read("borrowed/command_output_streaming/claude_transcript.ndjson").replay().await;
 
     assert_eq!(
         conversation(&thread)[1..],
@@ -582,15 +586,18 @@ async fn a_recorded_streamed_turn_replays_as_pieces_shown_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_that_claude_failed_says_why_and_the_next_turn_answers() {
-    let (thread, _, given) = Recording::read("t3code/claude_result_is_error/claude_transcript.ndjson").replay().await;
+    let (thread, _, given) = Recording::read("borrowed/claude_result_is_error/claude_transcript.ndjson").replay().await;
 
     let lost = "Failed to authenticate. API Error: 401 Invalid authentication credentials";
+    let said = conversation(&thread);
     assert_eq!(
-        conversation(&thread),
+        said[..2],
+        [(UserMessage, "Say hello before the credentials expire.", false), (AssistantText, lost, false)]
+    );
+    assert!(matches!(said[2], (Failure, _, false)));
+    assert_eq!(
+        said[3..],
         [
-            (UserMessage, "Say hello before the credentials expire.", false),
-            (AssistantText, lost, false),
-            (Failure, lost, false),
             (UserMessage, "Try again now that auth is back.", false),
             (AssistantText, "claude result is_error fixture recovered", false),
         ]
@@ -602,9 +609,35 @@ fn user(text: &str) -> Value {
     json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null})
 }
 
+/// The interface holds a choice only until the daemon takes the message that carries it, and sends the next message
+/// with none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_whose_first_message_claude_never_started_for_runs_the_next_on_what_the_first_chose() {
+    let path = SocketPath::new();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    start_daemon(&path, scripted(vec![Vec::new(), vec![reply("Two")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let model = Some("sample".to_owned());
+    let chosen = Selection { model, mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
+
+    // As the interface sends a new thread's first message, naming the agent the choice is of.
+    let (agent, send_id) = (Some("claude".to_owned()), SendId::new().unwrap());
+    let (text, selection, attachments) = ("First".to_owned(), Some(chosen), Vec::new());
+    client.send(request::Send { thread: thread.id, text, send_id, agent, selection, steer: None, attachments }).await;
+    for event in client.events_until_turn_completes(thread.id).await {
+        thread.apply(&event);
+    }
+    client.exchange(&mut thread, "Second").await;
+
+    let given = given.lock().unwrap().clone();
+    let [launch] = &given[..] else { panic!("Claude Code was started {} times", given.len()) };
+    assert_eq!(without_ids(&launch[1..]), [user("Second")], "the first message reached Claude Code");
+    assert_eq!((&launch[0]["permission-mode"], &launch[0]["model"]), (&json!("default"), &json!("sample")));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_resumes_the_session() {
-    let mut recording = Recording::read("t3code/turn_interrupt_mid_tool/claude_transcript.ndjson");
+    let mut recording = Recording::read("borrowed/turn_interrupt_mid_tool/claude_transcript.ndjson");
     let prompt = recording.prompts().remove(0);
     let expected = recording.sent.clone();
     recording.processes.push(vec![reply("After")]);
@@ -614,7 +647,7 @@ async fn a_recorded_interrupt_mid_tool_call_ends_the_turn_and_the_next_message_r
     let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
 
     client.say(thread.id, &prompt).await;
-    client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
+    client.follow_until(&mut thread, |thread| thread.running_turn.is_some()).await;
     client.send(request::Interrupt { thread: thread.id, turn: ItemId(0) }).await;
     client.settle(&mut thread).await;
     client.exchange(&mut thread, "Next").await;
@@ -667,7 +700,7 @@ async fn replay_answered(path: &str, answer: Answer) -> (Thread, Item, Vec<Value
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_request_the_user_allows_lets_the_call_run() {
     let (thread, asked) =
-        replay_answering("t3code/tool_call_read_only_on_request/claude_transcript.ndjson", Answer::Allow).await;
+        replay_answering("borrowed/tool_call_read_only_on_request/claude_transcript.ndjson", Answer::Allow).await;
 
     let command = "Bash printf 'codex app-server approval fixture' > .codex-probe-write-action.txt";
     let conversation = conversation(&thread);
@@ -696,7 +729,7 @@ async fn a_recorded_request_the_user_allows_lets_the_call_run() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on() {
-    let (thread, _) = replay_answering("t3code/tool_call_denied_write/claude_transcript.ndjson", Answer::Deny).await;
+    let (thread, _) = replay_answering("borrowed/tool_call_denied_write/claude_transcript.ndjson", Answer::Deny).await;
 
     let write = "Write /tmp/claude-replay-tool_call_denied_write/.claude-denied-write.txt";
     assert_eq!(
@@ -712,7 +745,7 @@ async fn a_recorded_request_the_user_denies_fails_the_call_and_claude_carries_on
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_denied_with_words_tells_claude_the_words() {
-    let path = "t3code/tool_call_denied_write/claude_transcript.ndjson";
+    let path = "borrowed/tool_call_denied_write/claude_transcript.ndjson";
     let words = "  Write it to notes.md instead\n";
     let (thread, _, sent, _) = replay_answered(path, Answer::DenyWith(words.to_owned())).await;
 
@@ -800,6 +833,41 @@ async fn choosing_approval_again_after_a_session_mode_change_restores_it() {
     let launches = given.lock().unwrap();
     let last = launches.iter().find(|lines| lines[1]["message"] == user("Ask first")["message"]).unwrap();
     assert_eq!(last[0]["permission-mode"], "default");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supervised_message_sent_during_full_access_reaches_claude_only_under_supervision() {
+    let path = SocketPath::new();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let first = vec![vec![begins().to_string(), asks_for_ls(1)], reply("One").split_off(1)];
+    start_daemon(&path, scripted(vec![first, vec![reply("Two")]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    client.say_on(thread.id, "First", Some(chosen(None, RuntimeMode::FullAccess, false))).await;
+    client.follow_until(&mut thread, |t| t.items.iter().any(|item| item.kind == PermissionRequest)).await;
+    let steer = request::Send {
+        thread: thread.id,
+        text: "Second".to_owned(),
+        send_id: SendId::new().unwrap(),
+        agent: Some("claude".to_owned()),
+        selection: crate::client::supervised(),
+        attachments: Vec::new(),
+        steer: thread.running_turn,
+    };
+    client.call(steer).await.unwrap();
+    allow_every_request(&mut client, &mut thread, 1).await;
+    client.settle(&mut thread).await;
+
+    let given = given.lock().unwrap();
+    let mut delivered = Vec::new();
+    for launch in given.iter() {
+        for line in launch {
+            if let Some(text) = line["message"]["content"].as_str() {
+                delivered.push((text, &launch[0]["permission-mode"]));
+            }
+        }
+    }
+    assert_eq!(delivered, [("First", &json!("bypassPermissions")), ("Second", &json!("default"))]);
 }
 
 fn partial() -> Vec<String> {
@@ -950,6 +1018,102 @@ async fn a_message_sent_into_the_turn_goes_to_claude_next_waiting_for_no_subagen
     assert_eq!(launches, [vec![options(None), user("First"), background, steer]]);
 }
 
+/// Sends the message into the running turn, and has it read now once Claude Code holds it unread.
+async fn send_now(client: &mut Client, thread: &mut Thread, text: &str) {
+    let steer = request::Send {
+        agent: None,
+        thread: thread.id,
+        text: text.to_owned(),
+        send_id: SendId::new().unwrap(),
+        selection: None,
+        attachments: Vec::new(),
+        steer: thread.running_turn,
+    };
+    client.send(steer).await;
+    client.follow_until(thread, |thread| thread.waiting.iter().any(|message| message.steering)).await;
+    let (item, turn) = (thread.waiting[0].id, thread.running_turn.unwrap());
+    client.send(request::SendNow { thread: thread.id, item, turn }).await;
+}
+
+/// As Claude Code 2.1.358 answered the request: it ends what the turn runs, says so in a result that names the turn's
+/// first message, and goes on to the message it held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_claude_holds_unread_is_read_now_in_the_same_turn_once_sent_now() {
+    let working = reply("Working")[..2].to_vec();
+    let broke_off = json!({
+        "type": "result", "subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_tools",
+        "user_message_uuids": [EARLIER_UUID], "session_id": "s"
+    });
+    let read = [vec![broke_off.to_string()], reply("Read")].concat();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    start_daemon(&path, scripted(vec![vec![working, Vec::new(), read]], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    let conversing = async {
+        client.say(thread.id, "First").await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.text == "Working")).await;
+        send_now(&mut client, &mut thread, "Second").await;
+        client.settle(&mut thread).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("the message was never read");
+
+    assert_eq!(
+        conversation(&thread),
+        [
+            (UserMessage, "First", false),
+            (AssistantText, "Working", false),
+            (UserMessage, "Second", false),
+            (AssistantText, "Read", false),
+        ]
+    );
+    let launches = given.lock().unwrap().clone();
+    let [launch] = &launches[..] else { panic!("Claude Code was let go: {launches:?}") };
+    let mut steer = user("Second");
+    steer["priority"] = json!("next");
+    let read_now = json!({"type": "control_request", "request": {
+        "subtype": "interrupt", "send_now": true, "message_uuid": launch[2]["uuid"]
+    }});
+    assert_eq!(without_ids(launch), [options(None), user("First"), steer, read_now]);
+}
+
+/// As Claude Code 2.1.358 does: it moves no command that has only just started, and says when it can. It then ends the
+/// command's call, leaving the command to run, and reads the message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_claude_waits_on_goes_on_in_the_background_when_a_message_is_sent_now() {
+    let mut working = reply("Working")[..2].to_vec();
+    working.push(
+        json!({"type": "assistant", "message": {"id": "msg-b", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_b",
+            "name": "Bash", "input": {"command": "cargo build"}}]}})
+        .to_string(),
+    );
+    let movable = json!({"type": "system", "subtype": "task_started", "task_id": "task-b", "tool_use_id": "toolu_b",
+        "description": "Build", "is_backgrounded": false, "task_type": "local_bash"});
+    let moved = json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result",
+        "tool_use_id": "toolu_b", "content": "Command was manually backgrounded by user with ID: task-b."}]}});
+    let read = [vec![moved.to_string()], reply("Read")].concat();
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let path = SocketPath::new();
+    let turns = vec![working, Vec::new(), vec![movable.to_string()], read];
+    start_daemon(&path, scripted(vec![turns], given.clone()));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+
+    let conversing = async {
+        client.say(thread.id, "First").await;
+        client.follow_until(&mut thread, |thread| thread.items.iter().any(|item| item.kind == ToolCall)).await;
+        send_now(&mut client, &mut thread, "Second").await;
+        client.settle(&mut thread).await;
+    };
+    tokio::time::timeout(Duration::from_secs(10), conversing).await.expect("the message was never read");
+
+    let launches = given.lock().unwrap().clone();
+    let mut steer = user("Second");
+    steer["priority"] = json!("next");
+    let moves =
+        json!({"type": "control_request", "request": {"subtype": "background_tasks", "tool_use_id": "toolu_b"}});
+    assert_eq!(without_ids(&launches[0]), [options(None), user("First"), steer, moves.clone(), moves]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claude_process_that_does_not_stop_when_interrupted_is_ended_and_the_next_message_resumes_the_session() {
     let path = SocketPath::new();
@@ -981,6 +1145,111 @@ async fn a_claude_process_that_does_not_stop_when_interrupted_is_ended_and_the_n
     let sent: Vec<Value> = sent.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert_eq!(without_ids(&sent), [user("First"), user("Second")], "not each message was sent once");
     assert_eq!(launched(&launches), ["", "session-1"]);
+}
+
+/// A shell script in `claude`'s place.
+fn shell(script: &'static str) -> Claude {
+    Claude::spawning(move || {
+        let mut command = Command::new(lithium_testing::tool("sh"));
+        command.env("PATH", lithium_testing::tools_path()).args(["-c", script]);
+        Ok(command)
+    })
+}
+
+/// Stops the turn of the message waiting, and gives what the thread says of the stop.
+async fn stopped(client: &mut Client, thread: &mut Thread, within: Duration) -> String {
+    client.follow_until(thread, |thread| !thread.waiting.is_empty()).await;
+    // Long enough for the daemon to be waiting on `claude`.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let turn = thread.waiting[0].id;
+    client.send(request::Interrupt { thread: thread.id, turn }).await;
+    let ended =
+        client.follow_until(thread, |thread| thread.turns.last() == Some(&turn) && thread.running_turn.is_none());
+    tokio::time::timeout(within, ended).await.expect("the turn went on after its stop");
+    thread.items.last().unwrap().text.clone()
+}
+
+const AT_ONCE: Duration = Duration::from_secs(4);
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_while_claude_starts_ends_at_once() {
+    let path = SocketPath::new();
+    start_daemon(&path, shell("cat > /dev/null"));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.say(thread.id, "First").await;
+    assert_eq!(stopped(&mut client, &mut thread, AT_ONCE).await, "You interrupted this turn.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_stopped_while_claude_has_yet_to_change_its_model_ends_at_once() {
+    let path = SocketPath::new();
+    start_daemon(&path, shell(ANSWERING_ALL_BUT_A_MODEL));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    let on = |model| Some(chosen(Some(model), RuntimeMode::FullAccess, false));
+    client.exchange_on(&mut thread, "First", on("sonnet")).await;
+    client.say_on(thread.id, "Second", on("opus")).await;
+    assert_eq!(stopped(&mut client, &mut thread, AT_ONCE).await, "You interrupted this turn.");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_claude_runs_in_the_background_outlives_a_stop_while_it_lists_its_skills() {
+    let path = SocketPath::new();
+    start_daemon(&path, shell(SLOW_TO_LIST_SKILLS));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.exchange(&mut thread, "Start the server").await;
+    client.say(thread.id, "Use $review").await;
+    assert_eq!(stopped(&mut client, &mut thread, AT_ONCE).await, "You interrupted this turn.");
+    client.exchange(&mut thread, "Third").await;
+    let running: Vec<_> = thread.commands.iter().map(|command| command.text.as_str()).collect();
+    assert_eq!(running, ["npm run dev"]);
+}
+
+const SLOW_TO_LIST_SKILLS: &str = r#"
+read -r _
+printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
+while read -r message; do
+    case "$message" in
+        *'"subtype":"reload_skills"'*)
+            id=${message##*'"request_id":"'}
+            sleep 1
+            printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{"skills":[]}}}\n' "${id%%'"'*}" ;;
+        *'"type":"user"'*)
+            uuid=${message##*'"uuid":"'}
+            uuid=${uuid%%'"'*}
+            printf '{"type":"system","subtype":"init","session_id":"s","user_message_uuids":["%s"]}\n' "$uuid"
+            case "$message" in *'Start the server'*)
+                printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"npm run dev"}]}'
+            esac
+            printf '{"type":"result","subtype":"success","is_error":false,"result":"Done","user_message_uuids":["%s"]}\n' "$uuid" ;;
+    esac
+done
+"#;
+
+const ANSWERING_ALL_BUT_A_MODEL: &str = r#"
+read -r _
+printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
+while read -r message; do
+    case "$message" in *'"type":"user"'*) ;; *) continue ;; esac
+    uuid=${message##*'"uuid":"'}
+    uuid=${uuid%%'"'*}
+    printf '{"type":"system","subtype":"init","session_id":"s","user_message_uuids":["%s"]}\n' "$uuid"
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"One","user_message_uuids":["%s"]}\n' "$uuid"
+done
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_that_never_stops_writing_is_ended_once_its_turn_is_stopped() {
+    let path = SocketPath::new();
+    let flooding = r#"
+read -r _
+printf '%s\n' '{"type":"control_response","response":{"request_id":"initialize","subtype":"success","response":{}}}'
+read -r _
+yes '{"type":"system","subtype":"status"}'"#;
+    start_daemon(&path, shell(flooding));
+    let (mut client, mut thread) = Client::with_thread(&path.0, "claude", &temp_folder()).await;
+    client.say(thread.id, "First").await;
+    let said = stopped(&mut client, &mut thread, Duration::from_secs(20)).await;
+    assert!(said.contains("the daemon ended the turn without it"), "{said}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1252,6 +1521,10 @@ while read -r message; do
         started "$own"
     fi
     printf '{"type":"system","subtype":"init","claude_code_version":"2.1.332","session_id":"session-1","user_message_uuids":["%s"]}\n' "$uuid"
+    if [ "$FIRST" = limited ]; then
+        printf '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"Usage limit reached","user_message_uuid":"%s"}\n' "$uuid"
+        continue
+    fi
     printf '{"type":"stream_event","parent_tool_use_id":null,"user_message_uuid":"%s","event":{"type":"message_start","message":{"id":"m"}}}\n' "$uuid"
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
     printf '%s\n' '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}}'
@@ -1617,10 +1890,10 @@ async fn a_message_sent_as_claude_starts_a_turn_by_itself_opens_its_turn_only_on
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_message_turn_ends_only_at_the_result_that_names_its_message() {
+async fn a_message_turn_ends_only_at_the_result_that_names_its_message_if_claude_names_any() {
     let plain = || json!({"type": "result", "subtype": "success", "is_error": false, "result": "Mine"}).to_string();
-    let older = |mut line: Value| {
-        line["claude_code_version"] = json!("2.1.281");
+    let older = |mut line: Value, version: &str| {
+        line["claude_code_version"] = json!(version);
         line.to_string()
     };
     let own = [
@@ -1642,13 +1915,15 @@ async fn a_message_turn_ends_only_at_the_result_that_names_its_message() {
         (UserMessage, "Third"),
         (AssistantText, "Three"),
     ];
+    let unnamed = [&own[..2], &own[4..]].concat();
     let mut reply_of_older = reply("Two");
-    reply_of_older[0] = older(init());
+    reply_of_older[0] = older(init(), "2.1.281");
     let cases = [
         ([own_turn(Some("Mine"), succeeded()), reply("Two")].concat(), &own[..]),
         (vec![init().to_string(), unnamed_reply("Mine"), plain()].into_iter().chain(reply("Two")).collect(), &own),
         (vec![unnamed_reply("Mine"), plain()].into_iter().chain(reply("Two")).collect(), &within),
-        ([vec![older(init()), unnamed_reply("Mine"), plain()], reply_of_older].concat(), &within),
+        ([vec![older(init(), "2.1.281"), unnamed_reply("Mine"), plain()], reply_of_older].concat(), &within),
+        (vec![older(init(), "2.1.245"), unnamed_reply("Two"), plain()], &unnamed),
     ];
     for (second, expected) in cases {
         let path = SocketPath::new();
@@ -1967,7 +2242,7 @@ async fn claudes_subagents_count_before_the_parent_finishes_and_only_once_afterw
         initialize(&mut lines, &mut output).await;
         let message = next(&mut lines).await;
         let uuid = message["uuid"].as_str().unwrap();
-        let recorded = Recording::read("t3code/claude_nested_subagent_model/claude_transcript.ndjson");
+        let recorded = Recording::read("borrowed/claude_nested_subagent_model/claude_transcript.ndjson");
         let (result, work) = recorded.processes[0][0].split_last().unwrap();
         write(&mut output, work, uuid).await;
 
@@ -2455,15 +2730,27 @@ fn a_line_from_claude_that_is_passed_over_is_logged_by_where_and_how_never_by_wh
 }
 
 fn stand_in(launches: &Path, first: &str) -> Claude {
+    stand_in_inheriting(launches, first, "", &[])
+}
+
+/// A stand-in whose shell runs `before` as it starts, with the launches' file as its first argument, started by a
+/// daemon whose own environment holds each of `inherited`.
+pub(crate) fn stand_in_inheriting(
+    launches: &Path,
+    first: &str,
+    before: &'static str,
+    inherited: &'static [(&'static str, &'static str)],
+) -> Claude {
     let (launches, first, sent) = (launches.to_owned(), first.to_owned(), sent_beside(launches));
     let command = move || {
         // `tool("sh")` runs Git's shell directly on Windows, without the `bin\sh.exe` wrapper that otherwise keeps
         // the pipes open and hides the shell's own process id.
         let mut command = Command::new(lithium_testing::tool("sh"));
         command
+            .envs(inherited.iter().copied())
             .env("PATH", lithium_testing::tools_path())
             .arg("-c")
-            .arg(format!("{}{STAND_IN}", lithium_testing::NAMING))
+            .arg(format!("{}{before}{STAND_IN}", lithium_testing::NAMING))
             .arg("stand-in")
             .arg(&launches)
             .arg(&first)
@@ -2471,6 +2758,88 @@ fn stand_in(launches: &Path, first: &str) -> Claude {
         Ok(command)
     };
     Claude::spawning(command)
+}
+
+/// Who a stand-in for Claude Code says is signed in to it as it starts, and how much of the week it says they have used.
+#[derive(Clone, Copy)]
+pub(crate) struct SignedIn {
+    pub(crate) address: &'static str,
+    pub(crate) when_asked: u32,
+    pub(crate) in_a_turn: u32,
+    /// How many times it has been asked for the limits.
+    pub(crate) asked: usize,
+}
+
+/// Claude as the daemon provides it, whose every program is signed in as `who` says when it starts, and goes on
+/// telling of that sign-in's use whoever signs in after.
+pub(crate) fn signed_in(who: Arc<Mutex<SignedIn>>) -> Provider {
+    let claude = Claude::new(move |_: &Command| {
+        let (daemon_input, input) = tokio::io::duplex(1 << 16);
+        let (mut output, daemon_output) = tokio::io::duplex(1 << 16);
+        let (who, mine) = (who.clone(), *who.lock().unwrap());
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(input).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let sent: Value = serde_json::from_str(&line).unwrap();
+                let answer = match sent["request"]["subtype"].as_str() {
+                    Some("initialize") => json!({"account": {"email": mine.address, "subscriptionType": "max"}}),
+                    Some("get_usage") => {
+                        who.lock().unwrap().asked += 1;
+                        json!({"rate_limits": {"seven_day": {"utilization": mine.when_asked}}})
+                    }
+                    Some(_) => json!({}),
+                    None => json!({"rateLimitType": "seven_day", "utilization": f64::from(mine.in_a_turn) / 100.0}),
+                };
+                let said = match sent["request_id"].as_str() {
+                    Some(id) => vec![success(id, answer).to_string()],
+                    None => {
+                        let mut said = reply("One");
+                        said.insert(1, json!({"type": "rate_limit_event", "rate_limit_info": answer}).to_string());
+                        said
+                    }
+                };
+                write(&mut output, &said, sent["uuid"].as_str().unwrap_or_default()).await;
+            }
+        });
+        Ok(Adapter::from_pipes(daemon_input, daemon_output, "Claude Code"))
+    });
+    Provider {
+        hears_limits: true,
+        agent: Arc::new(move |launching| {
+            let parts = (with_launch_options(claude.clone()).agent)(launching.clone());
+            ProviderParts { asker: Some(claude.on(launching).asker()), ..parts }
+        }),
+        ..with_launch_options(Claude::installed())
+    }
+}
+
+/// Claude as the daemon provides it, with accounts that have launch options, and nothing but conversations started.
+pub(crate) fn with_launch_options(claude: Claude) -> Provider {
+    Provider {
+        name: "Claude".to_owned(),
+        programs: &[],
+        hears_limits: false,
+        takes_arguments: true,
+        standard_speed: None,
+        agent: Arc::new(move |launching| {
+            let claude = claude.on(launching);
+            let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
+            let lister: Lister =
+                Arc::new(|| Box::pin(std::future::ready(ModelList::Unavailable { reason: "-".into() })));
+            let commander: Commander =
+                Arc::new(|_: &Path| Box::pin(std::future::ready(CommandList::Unavailable { reason: "-".into() })));
+            ProviderParts {
+                constructor,
+                lister,
+                commander,
+                asker: None,
+                sign_in: None,
+                changed: None,
+                live: false,
+                writer: None,
+            }
+        }),
+    }
 }
 
 fn stand_in_agents(launches: &Path) -> Agents {
@@ -2484,23 +2853,7 @@ async fn the_text_the_users_launch_arguments_add_to_claudes_prompt_reaches_claud
     let launches = path.folder().join("launches");
     let file = path.folder().join("append.md");
     std::fs::write(&file, "From the file.\n").unwrap();
-    let claude = stand_in(&launches, "lasts");
-    let provider = Provider {
-        name: "Claude".to_owned(),
-        programs: &[],
-        hears_limits: false,
-        takes_arguments: true,
-        standard_speed: None,
-        agent: Arc::new(move |launching| {
-            let claude = claude.on(launching);
-            let constructor = Arc::new(move |folder: &Path, session| Box::new(claude.agent(folder, session)) as _);
-            let lister: Lister =
-                Arc::new(|| Box::pin(std::future::ready(ModelList::Unavailable { reason: "-".into() })));
-            let commander: Commander =
-                Arc::new(|_: &Path| Box::pin(std::future::ready(CommandList::Unavailable { reason: "-".into() })));
-            ProviderParts { constructor, lister, commander, asker: None, changed: None, live: false, writer: None }
-        }),
-    };
+    let provider = with_launch_options(stand_in(&launches, "lasts"));
     crate::client::start_daemon(&path, Agents::new().provide("claude", provider));
     let mut client = Client::join(&path.0).await;
     let change = AccountChange::SetProviderEnabled { provider: "claude".to_owned(), enabled: true };
@@ -2852,11 +3205,11 @@ async fn a_model_claude_code_refuses_fails_the_turn_before_its_message_and_the_n
     exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::FullAccess, false), "First").await;
     exchange_on(&mut client, &mut thread, sonnet.clone(), "Second").await;
     let refused_on = thread.selection.clone();
-    exchange_on(&mut client, &mut thread, sonnet.clone(), "Third").await;
+    client.exchange(&mut thread, "Third").await;
 
     let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
     assert_eq!(kinds, [UserMessage, AssistantText, UserMessage, Failure, UserMessage, AssistantText]);
-    assert_eq!((refused_on, thread.selection), (Some(chosen(None, RuntimeMode::FullAccess, false)), Some(sonnet)));
+    assert_eq!((refused_on, thread.selection), (Some(sonnet.clone()), Some(sonnet)));
     let launches = given.lock().unwrap().clone();
     let sent: Vec<_> = launches.iter().flatten().filter_map(|line| line["message"]["content"].as_str()).collect();
     assert_eq!((launches.len(), sent), (1, vec!["First", "Third"]));
@@ -2876,12 +3229,14 @@ async fn a_change_of_mode_while_claude_works_in_the_background_fails_the_turn_an
     let full = chosen(None, RuntimeMode::FullAccess, false);
     exchange_on(&mut client, &mut thread, full.clone(), "First").await;
     exchange_on(&mut client, &mut thread, chosen(None, RuntimeMode::ApprovalRequired, false), "Second").await;
-    exchange_on(&mut client, &mut thread, full, "Third").await;
+    let refused_on = thread.selection.clone();
+    client.exchange(&mut thread, "Third").await;
 
     let said: Vec<_> = conversation(&thread).into_iter().map(|(kind, text, _)| (kind, text.to_owned())).collect();
     let kinds: Vec<_> = said.iter().map(|(kind, _)| *kind).collect();
     assert_eq!(kinds, [UserMessage, AssistantText, UserMessage, Failure, UserMessage, AssistantText]);
     assert_eq!((said[5].1.as_str(), given.lock().unwrap().len()), ("Kept", 1));
+    assert_eq!(refused_on, Some(full), "the thread says it runs on a mode the Claude it kept does not run on");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3108,7 +3463,7 @@ async fn the_models_offered_are_claudes_own_and_are_asked_for_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
     let path = SocketPath::new();
-    let (thread, _, _) = Recording::read("t3code/subagent/claude_transcript.ndjson").replay_at(&path).await;
+    let (thread, _, _) = Recording::read("borrowed/subagent/claude_transcript.ndjson").replay_at(&path).await;
 
     let calls: Vec<_> = conversation(&thread).into_iter().filter(|(kind, _, _)| *kind == ToolCall).collect();
     assert_eq!(calls, [], "a subagent showed as a call");
@@ -3131,7 +3486,7 @@ async fn a_subagent_of_claudes_runs_as_a_child_whose_reply_ends_its_task() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
     let path = SocketPath::new();
-    let recording = Recording::read("t3code/claude_nested_subagent_model/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_nested_subagent_model/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
     let subagents = subagents(&path, thread.id, 2).await;
@@ -3158,7 +3513,7 @@ async fn a_subagents_own_subagent_is_the_threads_and_takes_its_model() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_in_the_background_ends_as_reported_and_runs_again_when_sent_a_message() {
     let path = SocketPath::new();
-    let recording = Recording::read("t3code/claude_background_subagent_lifecycle/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_background_subagent_lifecycle/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
     let subagents = subagents(&path, thread.id, 3).await;
@@ -3375,7 +3730,7 @@ fn named_work(thread: &Thread) -> Vec<(ItemKind, &str)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_background_subagent_that_outlives_its_parents_turn_shows_all_its_work_in_its_child() {
     let path = SocketPath::new();
-    let recording = Recording::read("t3code/claude_background_subagent_after_root/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_background_subagent_after_root/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
     let subagents = subagents(&path, thread.id, 1).await;
@@ -3395,7 +3750,7 @@ async fn a_background_subagent_that_outlives_its_parents_turn_shows_all_its_work
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_claude_runs_again_from_another_process_goes_on_in_the_child_it_had() {
     let path = SocketPath::new();
-    let recording = Recording::read("t3code/claude_subagent_resume_after_restart/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_subagent_resume_after_restart/claude_transcript.ndjson");
     let (thread, _, _) = recording.replay_at(&path).await;
 
     let subagents = subagents(&path, thread.id, 2).await;
@@ -3416,7 +3771,7 @@ fn restarted_under_subagent(
     settle: bool,
     answers: Vec<Vec<String>>,
 ) -> (Run, ThreadId, Arc<Mutex<Vec<Vec<Value>>>>) {
-    let recording = Recording::read("t3code/claude_background_subagent_after_root/claude_transcript.ndjson");
+    let recording = Recording::read("borrowed/claude_background_subagent_after_root/claude_transcript.ndjson");
     let turn = &recording.processes[0][0];
     let cut = turn.iter().position(|line| line.contains("SUB_STEP_1")).unwrap() + 2;
     let begun = turn[..cut].to_vec();

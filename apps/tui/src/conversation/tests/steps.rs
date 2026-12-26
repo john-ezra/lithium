@@ -114,6 +114,7 @@ fn a_folded_turn_keeps_its_last_reply_a_task_still_running_and_the_work_of_a_tur
     let task = Task {
         id: 1,
         child: ThreadId(7),
+        child_message: None,
         machine: None,
         member: None,
         title: "Review the diff".to_owned(),
@@ -180,7 +181,8 @@ fn a_call_chosen_by_its_keys_opens_to_all_its_input_and_output_read_from_the_dae
     }
     app.render();
 
-    for key in ["alt+v", "enter", "down", "enter"] {
+    crate::testing::shortcut(&app, "m m");
+    for key in ["enter", "down", "enter"] {
         app.press(key);
     }
     let opened = app.render().text();
@@ -226,7 +228,7 @@ fn the_code_block_or_message_marked_is_what_is_copied() {
         (0..frame.height).filter(|y| marked(*y)).map(|y| frame.row(y).trim().to_owned()).collect::<Vec<_>>()
     };
 
-    app.press("alt+v");
+    crate::testing::shortcut(&app, "m m");
     let last = marked_rows();
     app.press("enter");
     // Past the reply's two pictures, which come between its code blocks.
@@ -256,7 +258,7 @@ fn enter_while_choosing_takes_what_is_marked_and_sends_nothing_the_box_holds() {
     app.type_text("/side not yet");
     sent.borrow_mut().clear();
 
-    app.press("alt+v");
+    crate::testing::shortcut(&app, "m m");
     app.press("enter");
 
     assert_eq!(copied(), ["cargo test"]);
@@ -280,7 +282,7 @@ fn each_way_to_show_tool_calls_leaves_out_what_it_says_and_no_more() {
         app.proxy().send(message).unwrap();
     }
     let choose = |mode: &str| {
-        in_settings(&app, &["General", mode]);
+        in_settings(&app, &["Interface", "Tool calls in chat", mode]);
         app.press("escape");
         app.press("escape");
         settled(&app)

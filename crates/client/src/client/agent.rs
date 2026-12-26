@@ -8,7 +8,7 @@ use crate::daemons::{DaemonOffer, Daemons, Shown};
 use crate::machine::{FolderAt, Machine};
 use crate::models;
 use crate::revision::Revision;
-use lithium_protocol::{AccountChange, CommandList, Favorites, ModelList, RuntimeMode, Writer};
+use lithium_protocol::{AccountChange, CommandList, Favorites, ModelList, ProxyChange, RuntimeMode, Writer};
 use std::collections::{BTreeMap, HashMap};
 
 /// The commands, each as [`Daemons`]' own says.
@@ -27,6 +27,22 @@ impl Client {
         self.ask(move |daemons| daemons.refresh_providers(machine))
     }
 
+    pub fn provider_sign_in(&self, machine: Machine, agent: String) -> Ticket {
+        self.ask(move |daemons| daemons.provider_sign_in(machine, agent))
+    }
+
+    pub fn provider_login_status(&self, machine: Machine, agent: String) -> Ticket {
+        self.ask(move |daemons| daemons.provider_login_status(machine, agent))
+    }
+
+    pub fn provider_login(&self, machine: Machine, agent: String) -> Ticket {
+        self.ask(move |daemons| daemons.provider_login(machine, agent))
+    }
+
+    pub fn provider_login_input(&self, machine: Machine, session: lithium_protocol::SendId, bytes: Vec<u8>) -> Ticket {
+        self.ask(move |daemons| daemons.provider_login_input(machine, session, bytes))
+    }
+
     pub fn toggle_favorite(&self, machine: Machine, agent: String, id: String) {
         self.change(move |daemons| daemons.toggle_favorite(machine, &agent, &id));
     }
@@ -40,7 +56,15 @@ impl Client {
         self.ask(move |daemons| daemons.change_account(machine, change))
     }
 
-    pub fn set_writer(&self, machine: Machine, writer: Writer) -> Ticket {
+    pub fn change_proxy(&self, machine: Machine, change: ProxyChange) -> Ticket {
+        self.ask(move |daemons| daemons.change_proxy(machine, change))
+    }
+
+    pub fn pooled_accounts(&self, machine: Machine, connection: String) -> Ticket {
+        self.ask(move |daemons| daemons.pooled_accounts(machine, connection))
+    }
+
+    pub fn set_writer(&self, machine: Machine, writer: Option<Writer>) -> Ticket {
         self.ask(move |daemons| daemons.set_writer(machine, writer))
     }
 

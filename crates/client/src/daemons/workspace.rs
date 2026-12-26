@@ -5,9 +5,9 @@
 use super::streams::Reading;
 use super::{Daemons, Gone, Notice, Outage, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
-use lithium_protocol::machines::Member;
 use lithium_protocol::{
-    Account, Favorites, GroupUpdate, Limits, RequestId, Streamed, Workspace, WorkspaceUpdate, request,
+    Account, Favorites, GroupUpdate, Limits, ProxyConnection, ProxyRouting, RequestId, Streamed, Workspace,
+    WorkspaceUpdate, request,
 };
 
 /// Folds into a copy the library holds, told under no ticket.
@@ -17,12 +17,13 @@ impl Daemons {
     /// Of a connection just up: its workspace's stream, and on this machine's own, the group's. Nothing where the link
     /// is down.
     pub(super) fn follow_workspace(&self, machine: Machine) {
-        let followed = self.subscribing(machine, request::Workspace {}, QUIET, move |daemons, _, said| {
-            if let Streamed::Item(update) = said {
-                daemons.workspace_changed(machine, update);
-            }
-            None
-        });
+        let followed =
+            self.subscribing(machine, request::Workspace { proxy_addresses: true }, QUIET, move |daemons, _, said| {
+                if let Streamed::Item(update) = said {
+                    daemons.workspace_changed(machine, update);
+                }
+                None
+            });
         self.each[&machine].workspace.set(followed.ok().map(|ticket| RequestId(ticket.request)));
         // Another machine's daemon's group is that machine's own, which this one has no say in.
         if machine == Machine::HERE {
@@ -40,18 +41,19 @@ impl Daemons {
             WorkspaceUpdate::Snapshot { workspace } => self.workspace(machine, *workspace),
             WorkspaceUpdate::LinearChanged => {
                 // A member without a listener must initiate the exchange itself.
-                if machine != Machine::HERE {
+                if machine != Machine::HERE && !self.machines.is_worker(machine) {
                     let _ = self.tell(Machine::HERE, request::Linear { ask: lithium_protocol::LinearAsk::Sync });
                 }
             }
             WorkspaceUpdate::Favorites { favorites } => self.favorites(machine, favorites),
             WorkspaceUpdate::Models { agent, models } => self.listed_models(machine, agent, models),
-            WorkspaceUpdate::Accounts { agents, choosing, accounts } => {
-                self.accounts_told(machine, &accounts);
+            WorkspaceUpdate::Accounts { agents, choosing, accounts, proxies } => {
+                self.accounts_told(machine, &accounts, &proxies);
                 self.offered_mut(machine, |offered| {
                     offered.agent_names = agents;
                     offered.choosing = choosing;
                     offered.accounts = accounts;
+                    offered.proxies = proxies;
                 });
             }
             WorkspaceUpdate::Writer { writer, writers } => {
@@ -88,9 +90,22 @@ impl Daemons {
 
     /// An account changed otherwise than in name starts its agent's program otherwise, whose commands may then differ,
     /// and the daemon tells of an agent's commands only as their files change.
-    fn accounts_told(&mut self, machine: Machine, accounts: &[Account]) {
-        let held = self.offered(machine).map(|offered| offered.accounts).unwrap_or_default();
-        let starts = |account: &Account| Account { name: String::new(), limits: Limits::NoSource, ..account.clone() };
+    fn accounts_told(&mut self, machine: Machine, accounts: &[Account], proxies: &[ProxyConnection]) {
+        let offered = self.offered(machine).unwrap_or_default();
+        let required = |connections: &[ProxyConnection]| {
+            connections.iter().find(|proxy| proxy.routing == ProxyRouting::Required).map(|proxy| proxy.id.clone())
+        };
+        if required(proxies) != required(&offered.proxies) {
+            self.commands.forget(machine);
+            self.models.forget(machine);
+        }
+        let held = offered.accounts;
+        let starts = |account: &Account| Account {
+            name: String::new(),
+            limits: Limits::NotYetKnown,
+            pooled: None,
+            ..account.clone()
+        };
         for account in accounts.iter().filter(|account| !held.iter().any(|before| starts(before) == starts(account))) {
             self.commands.stale(machine, &account.id);
         }
@@ -102,6 +117,7 @@ impl Daemons {
             agents,
             choosing,
             accounts,
+            proxies,
             projects,
             remembered,
             favorites,
@@ -116,13 +132,14 @@ impl Daemons {
         } = workspace;
         self.daemon(machine);
         self.favorites(machine, favorites);
-        self.accounts_told(machine, &accounts);
+        self.accounts_told(machine, &accounts, &proxies);
         self.list.relist(machine, &projects, &threads);
         self.offered_mut(machine, |offered| {
             offered.agent_names = agents;
             offered.choosing = choosing;
             offered.remembered = remembered;
             offered.accounts = accounts;
+            offered.proxies = proxies;
             (offered.default_mode, offered.last_agent) = (default_mode, last_agent);
             offered.agents_start_fast = agents_start_fast;
             offered.writer = Some(WriterOffer { writer, writers });
@@ -133,6 +150,9 @@ impl Daemons {
     }
 
     fn favorites(&self, machine: Machine, favorites: Favorites) {
+        if machine != Machine::HERE && self.machines.is_worker(machine) {
+            return;
+        }
         // A member without a listener hears changes over the links it opened itself.
         if self.models.merge_favorites(&favorites) && machine != Machine::HERE {
             let _ = self.tell(Machine::HERE, request::MergeFavorites { favorites });
@@ -140,6 +160,8 @@ impl Daemons {
     }
 
     fn group_changed(&mut self, update: GroupUpdate) {
+        let allowed = self.machines.read().remote_work();
+        let mut links_changed = false;
         match update {
             GroupUpdate::Machines(list) => {
                 if crate::reopen::changed(&list.installed)
@@ -149,11 +171,20 @@ impl Daemons {
                     self.told.push_back(Notice::InterfaceUpdated);
                 }
                 self.machines.member_names(&list.member_names);
-                self.update_links(&list.members);
+                // Retrying a refused link on an availability report could itself trigger another report.
+                links_changed = self.machines_listed.as_ref().is_none_or(|last| {
+                    last.members.len() != list.members.len()
+                        || last.members.iter().zip(&list.members).any(|(a, b)| {
+                            a.name != b.name || a.kind != b.kind || a.off != b.off || a.addresses != b.addresses
+                        })
+                });
                 self.group_told.0.bump();
-                self.machines_listed = Some(list);
+                self.machines_listed = Some(*list);
             }
             GroupUpdate::Catalogue { listings } => {
+                if !allowed {
+                    return;
+                }
                 self.list.change(|list| {
                     for listing in &listings {
                         let Some(machine) = self.machines.named(&listing.machine) else { continue };
@@ -170,37 +201,56 @@ impl Daemons {
                 self.group_told.1.bump();
             }
         }
+        let access_changed = allowed != self.machines.read().remote_work();
+        if links_changed || access_changed {
+            self.update_links(access_changed);
+        }
     }
 
-    fn update_links(&mut self, members: &[Member]) {
-        // An attempt can itself change availability. Retrying a refused link on that report would
-        // trigger another attempt. Manual refresh wakes the link independently.
-        if let Some(before) = &self.machines_listed
-            && before.members.len() == members.len()
-            && before
-                .members
-                .iter()
-                .zip(members)
-                .all(|(a, b)| a.name == b.name && a.kind == b.kind && a.off == b.off && a.addresses == b.addresses)
-        {
-            return;
-        }
-        let MachinesChange { came, went } = self.machines.pair_with(machine::linked_to(members));
+    fn update_links(&mut self, access_changed: bool) {
+        let MachinesChange { came, went } = self
+            .machines_listed
+            .as_ref()
+            .map_or_else(MachinesChange::default, |list| self.machines.pair_with(machine::linked_to(&list.members)));
         let gone: Vec<Gone> = went.into_iter().map(|(machine, name)| self.went(machine, &name)).collect();
-        // A change to the group can make a refused target reachable.
-        let refused = self.machines.all().into_iter().filter(|machine| {
-            *machine != Machine::HERE
-                && !gone.iter().any(|gone| gone.machine == *machine)
-                && self.down(*machine).is_some_and(|down| matches!(down.outage, Outage::Newer | Outage::Refused))
-        });
-        let refused: Vec<_> = refused.map(|machine| (machine, self.machines.name(machine))).collect();
         for (machine, _) in came {
             self.register(machine);
         }
-        for (machine, name) in refused {
-            self.transport.get_mut().link(machine, &name);
+        for machine in self.machines.all().into_iter().skip(1) {
+            if gone.iter().any(|gone| gone.machine == machine) {
+                continue;
+            }
+            if !self.machines.permits(machine) {
+                if access_changed {
+                    self.suspend(machine);
+                }
+            } else if self.down(machine).is_some_and(|down| matches!(down.outage, Outage::Newer | Outage::Refused)) {
+                self.transport.get_mut().link(machine, &self.machines.name(machine));
+                if access_changed {
+                    // A suspended link was removed. The first connection needs a fresh subscription.
+                    self.reconnected(machine);
+                    self.told.push_back(Notice::Reconnected(machine));
+                }
+            }
         }
         self.told.extend(gone.iter().map(|gone| Notice::Went(gone.machine)));
         self.went.extend(gone);
+    }
+
+    /// Losing permission keeps the member's identity and drafts. Only a previously requested link
+    /// should start again without the user opening anything.
+    fn suspend(&mut self, machine: Machine) {
+        if self.transport.get_mut().carries(machine) {
+            let gone = self.went(machine, &self.machines.name(machine));
+            self.went.push_back(gone);
+        } else {
+            self.list.change(|list| list.forget(machine));
+        }
+        self.forget_workspace(machine);
+        // A held thread carries the start identifier checked before a draft can be sent on a new connection.
+        if let Some(daemon) = self.each.get_mut(&machine) {
+            daemon.heads.clear();
+            daemon.branches.clear();
+        }
     }
 }

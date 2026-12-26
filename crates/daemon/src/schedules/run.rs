@@ -150,8 +150,8 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
         worktree: worktree.as_ref(),
         message: Some((task.prompt.clone(), sent)),
         selection: task.selection.clone(),
-        // T3 Code asks of an agent's task what it asks of the thread the task runs in, and lets the user's run the
-        // setup. A task the user made here runs in full access, without planning, so its own modes answer for both.
+        // An agent's task carries the modes of the thread that made it, and one the user made runs in full access,
+        // without planning, so the task's own modes answer for both.
         asked_by: AskedBy::agent(&task.selection.clone().unwrap_or_default()),
     };
     match daemon.launch(launch).await {

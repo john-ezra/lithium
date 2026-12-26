@@ -1,6 +1,7 @@
 //! The hub orders revisions. Only a participating checkout knows which bytes a revision names.
+mod joining;
+mod peer;
 mod sync;
-pub(in crate::machines) use sync::Transfer;
 
 use super::{Checkout, Definitions, Machines, PublicKey, Roster, files};
 use crate::git::Git;
@@ -66,7 +67,7 @@ impl Sharing {
 
 #[derive(Serialize, Deserialize)]
 pub(in crate::machines) enum Change {
-    Select { project: ProjectId, repository: Option<String>, expected: SharedFiles, plan: SharedFiles },
+    Select { source: CheckoutId, repository: Option<String>, expected: SharedFiles, plan: SharedFiles },
     Publish { project: ProjectId, file: String, expected: Option<[u8; 16]>, token: [u8; 16] },
 }
 
@@ -78,12 +79,26 @@ fn validate(files: &BTreeSet<String>) -> Result<(), String> {
 }
 
 impl Definitions {
+    pub(in crate::machines) fn for_worker(&mut self, worker: PublicKey) {
+        // A matching repository is self-reported. Only a full machine can add the checkout to the sharing plan.
+        let worker = worker.member_id();
+        self.0.retain_mut(|definition| {
+            let selected = &definition.environment.plan.participants;
+            if !selected.iter().any(|at| at.member == worker) {
+                return false;
+            }
+            definition.folders.retain(|at| selected.contains(&at.id()));
+            definition.preferred = None;
+            true
+        });
+    }
+
     pub(in crate::machines) fn change_environment(&mut self, caller: PublicKey, change: Change) -> Result<(), String> {
-        let project = match &change {
-            Change::Select { project, .. } | Change::Publish { project, .. } => *project,
+        let source = match &change {
+            Change::Select { source, .. } => source.clone(),
+            Change::Publish { project, .. } => Checkout { owner: caller, project: *project }.id(),
         };
-        let at = Checkout { owner: caller, project };
-        let definition = self.0.iter_mut().find(|d| d.folders.contains(&at)).ok_or(CHANGED)?;
+        let definition = self.0.iter_mut().find(|d| d.folders.iter().any(|at| at.id() == source)).ok_or(CHANGED)?;
         let sharing = &mut definition.environment;
         match change {
             Change::Select { repository, expected, plan, .. } => {
@@ -104,7 +119,7 @@ impl Definitions {
                 sharing.plan = plan;
             }
             Change::Publish { file, expected, token, .. } => {
-                let writer = at.id();
+                let writer = source;
                 if !sharing.plan.participants.contains(&writer)
                     || !sharing.plan.files.contains(&file)
                     || sharing.versions.get(&file).map(|held| held.token) != expected
@@ -246,7 +261,7 @@ impl Machines {
                 return Err("Choose an enabled machine that can host work.".into());
             }
             let change = Change::Select {
-                project,
+                source: here,
                 repository: view.repository.clone(),
                 expected: expected.shared,
                 plan: choices.shared,
@@ -263,7 +278,7 @@ impl Machines {
     }
 
     pub(crate) async fn environment(
-        &self,
+        self: &Arc<Self>,
         project: ProjectId,
         action: EnvironmentAction,
     ) -> Result<ProjectEnvironment, String> {
@@ -286,6 +301,7 @@ impl Machines {
         let roster = self.roster()?;
         let fresh = self.environment_view(project, &roster)?;
         let candidates = private_files::candidates(git, Path::new(&fresh.folder)).await?;
+        let source = git.source(Path::new(&fresh.folder)).await;
         Ok(ProjectEnvironment {
             here: fresh.here.id(),
             grouped: fresh.grouped,
@@ -294,17 +310,18 @@ impl Machines {
             folder: fresh.folder,
             candidates,
             status,
+            source,
         })
     }
 
     pub(crate) async fn destination_status(
-        &self,
+        self: &Arc<Self>,
         target: &EnvironmentCheckout,
         source: &ProjectEnvironment,
     ) -> Result<BTreeMap<String, String>, String> {
-        use crate::machines::exchange::{Answer, Request};
+        use peer::{Answer, Request};
         let machine = target.machine.as_deref().ok_or(CHANGED)?;
-        let (key, addresses) = self.settings_target(machine)?;
+        let (key, _) = self.settings_target(machine)?;
         let expected = self.environment_view(source.here.project, &self.roster()?)?.sharing;
         if key.member_id() != target.id.member
             || expected.plan != source.choices.shared
@@ -313,14 +330,14 @@ impl Machines {
             return Err(CHANGED.into());
         }
         let request = Request::EnvironmentStatus { project: target.id.project, expected: Box::new(expected) };
-        let Ok(Answer::EnvironmentStatus { result }) = self.ask(&key, addresses, &request).await else {
+        let Ok(Answer::EnvironmentStatus { result }) = self.ask_project(key, &request).await else {
             return Err("No reply from that checkout. Check again before running setup.".into());
         };
         result
     }
 
     pub(in crate::machines) async fn shared_status(
-        &self,
+        self: &Arc<Self>,
         project: ProjectId,
         expected: &Sharing,
     ) -> Result<BTreeMap<String, String>, String> {
@@ -376,7 +393,7 @@ impl Machines {
 
 impl Machines {
     pub(crate) async fn supply_secret(
-        &self,
+        self: &Arc<Self>,
         project: ProjectId,
         expected: EnvironmentChoices,
         file: &str,

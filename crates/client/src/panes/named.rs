@@ -91,10 +91,9 @@ impl<'de> Deserialize<'de> for PullRequestId {
     }
 }
 
-/// A file by its path, as a thread's links spell it, since T3 Code keeps one view of each path. On the machine of the
-/// thread shown the path alone says which file, whichever thread there names it, and that thread reads it. A file named
-/// by a thread beside the one shown that is on another machine is that machine's, so it is known by that thread too,
-/// and read through it.
+/// A file by its path, as a thread's links spell it. On the machine of the thread shown the path alone says which file,
+/// whichever thread there names it, and that thread reads it. A file named by a thread beside the one shown that is on
+/// another machine is that machine's, so it is known by that thread too, and read through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileId<Child = ThreadAt> {
     path: usize,

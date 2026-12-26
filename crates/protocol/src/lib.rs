@@ -35,11 +35,13 @@ mod input;
 mod linear;
 mod local;
 mod log;
+mod login;
 pub mod machines;
 pub mod matching;
 mod model_id;
 mod places;
 pub mod preferences;
+mod proxy;
 mod pull_request;
 mod reply;
 pub mod request;
@@ -52,7 +54,9 @@ mod terminal;
 pub mod tools;
 mod usage;
 
-pub use account::{Account, AccountChange};
+pub use account::{
+    Account, AccountChange, AccountPreference, PreferenceEdit, PreferenceSource, ProviderSetting, SignIn,
+};
 pub use allows::{ARCHIVING_WHILE_RUNNING, Action, SETTLING_WHILE_RUNNING};
 pub use attachment::{Attachment, ContentHash, Upload};
 pub use browse::{Folder, FolderListing};
@@ -70,10 +74,15 @@ pub use local::{
     refuse_unread_settings, started_as, temporary_path_for_sockets,
 };
 pub use log::log_panics_by_place_only;
+pub use login::{LoginScreen, LoginStatus};
 use places::{HOME, private_home};
 pub use places::{
     canonical, check_program, home, make_private, os_string, private_file, private_folder, program_in, program_named,
     share_or_device, unfollowed, unwaited,
+};
+pub use proxy::{
+    PooledAccount, PooledFailure, PooledName, ProxyAddress, ProxyChange, ProxyConnection, ProxyFailure, ProxyReading,
+    ProxyRouting,
 };
 pub use pull_request::{
     CheckRerun, CheckStatus, ChecksStanding, DiffPage, Discussion, MergeMethod, PullRequestAccess, PullRequestAct,
@@ -94,6 +103,7 @@ pub use terminal::{
 };
 pub use usage::{CachedUsage, Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, UsageReport};
 
+use environment::{CheckoutAdded, CheckoutStep};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -112,7 +122,22 @@ pub fn package_info(name: &str) -> String {
 }
 
 /// Raise on any change a peer of the previous version would misread.
-pub const PROTOCOL_VERSION: u32 = 119;
+pub const PROTOCOL_VERSION: u32 = 124;
+
+pub const PROVIDER_PROFILES: &str = "provider_profiles";
+pub const PROVIDER_PREFERENCES: &str = "provider_preferences";
+
+pub const PROVIDER_SIGN_IN: &str = "provider_sign_in";
+
+pub const PROVIDER_LOGIN: &str = "provider_login";
+
+pub const ADD_CHECKOUT: &str = "add_checkout";
+pub const ASSIGN_CHECKOUT: &str = "assign_checkout";
+
+pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
+
+pub const PROXIES: &str = "proxies";
+pub const PROXY_ROUTING: &str = "proxy_routing";
 
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +149,20 @@ pub struct Hello {
 
 impl Hello {
     pub fn current() -> Self {
-        Self { protocol: PROTOCOL_VERSION, capabilities: Vec::new() }
+        Self {
+            protocol: PROTOCOL_VERSION,
+            capabilities: vec![
+                PROVIDER_PROFILES.into(),
+                PROVIDER_PREFERENCES.into(),
+                PROVIDER_SIGN_IN.into(),
+                PROVIDER_LOGIN.into(),
+                ADD_CHECKOUT.into(),
+                ASSIGN_CHECKOUT.into(),
+                ARCHIVE_SUBAGENTS.into(),
+                PROXIES.into(),
+                PROXY_ROUTING.into(),
+            ],
+        }
     }
 
     pub fn is_compatible(&self) -> bool {
@@ -223,9 +261,12 @@ requests! {
     // Each changes what a stream carries, and its reply says where the change took effect.
     committed {
         Send => (),
+        AgentSend => Option<Delivered>,
         EditWaiting => (),
         RemoveWaiting => (),
+        MoveWaiting => (),
         Interrupt => (),
+        AgentInterrupt => (),
         Stop => (),
         Resume => (),
         Answer => (),
@@ -236,6 +277,7 @@ requests! {
         Seen => (),
         MarkUnread => (),
         Organize => (),
+        ArchiveSubagents => (),
         RegenerateTitle => Retitled,
         PullRequestAct => PullRequestActOutcome,
         PullRequest => PullRequestDetail,
@@ -252,6 +294,7 @@ requests! {
         SetWriter => (),
         MergeFavorites => (),
         ChangeAccount => (),
+        ChangeProxy => (),
         RefreshProviders => Vec<String>,
         Schedule => (),
     }
@@ -259,6 +302,10 @@ requests! {
         SendNow => (),
         Worktree => Option<RemovableWorktree>,
         Look => (),
+        ProviderSignIn => SignIn,
+        PooledAccounts => Vec<PooledName>,
+        ProviderLoginStatus => LoginStatus,
+        ProviderLoginInput => (),
         Models => ModelList,
         Commands => CommandList,
         Files => FileMatches,
@@ -276,8 +323,10 @@ requests! {
         ResizeTerminal => (),
         Browse => FolderListing,
         Repositories => Vec<ProjectRepository>,
+        ListThreads => Vec<runs::ListedThread>,
         Switch => GitStanding,
         LeaveStream => (),
+        StopCheckout => (),
     }
     // Each replied to once, then the stream it opens carries the first type, and the second is what it comes to.
     streamed {
@@ -287,14 +336,40 @@ requests! {
         Handoff => (ThreadUpdate, ()),
         Fork => (ThreadUpdate, ()),
         SideChat => (ThreadUpdate, ()),
+        ProviderLogin => (LoginScreen, LoginStatus),
         OpenTerminal => (TerminalEvent, ()),
         FollowTerminal => (TerminalEvent, ()),
         GitStatus => (GitStatus, ()),
         GitAct => (String, GitDone),
+        AddCheckout => (CheckoutStep, CheckoutAdded),
         Workspace => (WorkspaceUpdate, ()),
         Group => (GroupUpdate, ()),
         Schedules => (ScheduleList, ()),
     }
+}
+
+/// A message new to a thread, as [`request::AgentSend`] is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delivered {
+    /// The message, as [`ThreadEvent::MessageWaiting`] names it.
+    pub item: ItemId,
+    pub joined: Joined,
+}
+
+/// How a message new to a thread joined it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Joined {
+    /// No turn ran and nothing waited ahead of it, so its turn starts now.
+    Started,
+    /// It waits for a turn of its own.
+    Queued,
+    /// The running turn's agent was handed it, as [`request::Send::steer`] asked. It waits there until the agent
+    /// takes it in, and for a turn of its own if the turn ends first.
+    Steered,
+    /// It waited for a turn of its own, and the running turn was ended so that it is answered next, as
+    /// [`request::AgentSend::restart`] asked.
+    Restarted,
 }
 
 /// What came of regenerating a thread's title.
@@ -412,6 +487,9 @@ pub struct Workspace {
     pub choosing: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<Account>,
+    /// The proxy connections the machine keeps, each with what it last read of the accounts its proxy pools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxies: Vec<ProxyConnection>,
     pub projects: Vec<Project>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub remembered: BTreeMap<String, RememberedChoice>,
@@ -424,7 +502,8 @@ pub struct Workspace {
     /// The agent the user last sent a message on, if the daemon remembers one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_agent: Option<String>,
-    pub writer: Writer,
+    /// An explicit choice for this machine. With none, each conversation uses its own provider.
+    pub writer: Option<Writer>,
     /// The agents that can write.
     pub writers: Vec<String>,
     /// A project with this folder holds the threads without a project, whatever its title, and a start in it starts
@@ -463,12 +542,14 @@ pub enum WorkspaceUpdate {
         agent: String,
         remembered: RememberedChoice,
     },
-    /// Replaces the agents, those choosing, and the accounts, whenever an account changes or its provider tells of its
-    /// limits.
+    /// Replaces the agents, those choosing, the accounts and the proxy connections, whenever an account or a
+    /// connection changes or limits are told of either.
     Accounts {
         agents: Vec<String>,
         choosing: Vec<String>,
         accounts: Vec<Account>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proxies: Vec<ProxyConnection>,
     },
     /// As [`Workspace::default_mode`] and [`Workspace::last_agent`].
     NewThreads {
@@ -481,7 +562,7 @@ pub enum WorkspaceUpdate {
         allowed: bool,
     },
     Writer {
-        writer: Writer,
+        writer: Option<Writer>,
         writers: Vec<String>,
     },
     /// Replaces any summary of the thread the client's list holds.
@@ -535,6 +616,8 @@ pub struct MachinesListed {
     #[serde(default)]
     pub is_hub: bool,
     #[serde(default)]
+    pub trust: machines::GroupTrust,
+    #[serde(default)]
     pub can_create_group: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<String>,
@@ -546,6 +629,8 @@ pub struct MachinesListed {
     pub dialed_at: Vec<std::net::SocketAddr>,
     /// Still good and unused, oldest first.
     pub codes: Vec<machines::UnusedCode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairing_requests: Vec<machines::PairingRequest>,
 }
 
 /// A member's last listing. It can identify an open request but carries no request text or authority to act.
@@ -570,7 +655,7 @@ pub enum GroupUpdate {
     /// Whenever a member comes, goes, or changes, a known link in the group starts or ends, or a code is made, used, or
     /// revoked. A code running out sends nothing: `codes` says when each does. A roster the daemon cannot read is
     /// not sent, and the next change sends it.
-    Machines(MachinesListed),
+    Machines(Box<MachinesListed>),
     Catalogue {
         listings: Vec<CachedListing>,
     },
@@ -653,8 +738,8 @@ pub struct Project {
     pub checkout: bool,
 }
 
-/// A command the user keeps with a project, run in a thread's folder. As T3 Code's project scripts, of which Lithium so
-/// far runs only the first set to run on a worktree's creation.
+/// A command the user keeps with a project, run in a thread's folder. Lithium so far runs only the first set to run
+/// on a worktree's creation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectAction {
     /// Unique within the project, and kept as the action changes.
@@ -1035,8 +1120,8 @@ pub enum ThreadEvent {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lines: Vec<String>,
     },
-    /// Sent when the agent is handed a message to run on it, or when an agent launched the thread, with no message, to
-    /// run on it.
+    /// Sent when the agent is handed a message to run on it, or as that message's turn ends with the agent never
+    /// handed it, or when an agent launched the thread, with no message, to run on it.
     Selected {
         selection: Selection,
     },
@@ -1089,6 +1174,10 @@ pub enum ThreadEvent {
         tasks: Vec<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         news: Option<String>,
+        /// The task whose child asks the question this tells of, as [`QuestionWake::task`]. The task has yet to end,
+        /// so it is not among `tasks`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<u32>,
         /// It waits held, as [`WaitingMessage::held`] says.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         held: bool,
@@ -1259,6 +1348,11 @@ pub struct Task {
     pub id: u32,
     /// A thread of this daemon's, or of the daemon of `machine`.
     pub child: ThreadId,
+    /// The message `child` was sent that the task began with, as [`Item::send_id`] names it there: the task's part of
+    /// the child's conversation is that message and all that follows it. `None` for a subagent its provider runs, and
+    /// for a task kept before tasks named theirs, whose part is the whole of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_message: Option<SendId>,
     /// The local name, or the group name on a live link. `None` for a child of this daemon's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
@@ -1273,7 +1367,8 @@ pub struct Task {
     /// What the agent named the delegating call by, so that the call made again is answered with this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
-    /// The thread's latest item as the task started, after which the task shows; `None` in a thread without items.
+    /// The latest item of the thread that delegated it as the task started, after which the task shows there; `None`
+    /// in a thread without items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<ItemId>,
     /// Set once the child settles: no turn running, no message waiting, no task of its own unended or untold, and no
@@ -1516,6 +1611,9 @@ pub struct Thread {
     /// In the order they came.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watch_wakes: Vec<WatchWake>,
+    /// In the order they came.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub question_wakes: Vec<QuestionWake>,
     /// Its agent can take the conversation back to before one of its turns. Not kept: the daemon says so as it serves
     /// the thread.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1535,6 +1633,13 @@ pub struct WatchWake {
     pub item: ItemId,
     /// In a line for the user, as `#7: checks failed, new comments`.
     pub summary: String,
+}
+
+/// The daemon's message that told the agent of a question a delegated task's child asked while the task ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionWake {
+    pub item: ItemId,
+    pub task: u32,
 }
 
 /// `repository` is `owner/name`; it and `host` are lowercase.
@@ -1649,7 +1754,8 @@ pub struct PullRequestWatch {
     /// Whether the checks that gate a merge had all passed; `passed_checks` names them.
     pub passed: bool,
     pub passed_checks: Vec<String>,
-    /// Still running when the others passed or failed; owed one wake once every check has finished.
+    /// Any here owe one wake once every check has finished: the optional ones that had not passed when the required ones
+    /// did, or that failed and ran again since, or every failed one while a failure keeps the required ones from passing.
     pub owed_checks: Vec<String>,
     /// Whether the agent was told that checks of the head wait for a maintainer's approval.
     pub approval_told: bool,
@@ -1926,20 +2032,59 @@ pub struct ContextUsage {
     pub size: Option<u64>,
 }
 
-/// They are the account's, so every thread of the same agent holds the same.
+/// They are the account's, so every thread of the same agent holds the same, but for [`Pool::account`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Limits {
-    NoSource,
+    /// The provider's program tells of none.
+    NoSource {
+        /// Where it runs through a proxy connection of the machine's. A peer that does not know of this reads no source
+        /// alone.
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        pool: Option<Pool>,
+    },
     /// The provider has said nothing of them since the daemon started, and has yet to be asked.
     NotYetKnown,
     /// Asked, the provider's program said none: it is not installed or not signed in, it signs in with an API key,
     /// which no plan's limits apply to, or it did not answer.
     Unavailable,
     /// In the order first heard, each as last heard.
-    Heard {
-        windows: Vec<LimitReading>,
-    },
+    Heard { windows: Vec<LimitReading> },
+}
+
+impl Limits {
+    pub fn pool(&self) -> Option<&Pool> {
+        if let Self::NoSource { pool } = self { pool.as_ref() } else { None }
+    }
+}
+
+/// The accounts a connection's proxy pools, which are what runs through it has. Their limits are told with the
+/// [`ProxyConnection`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pool {
+    /// The connection's id.
+    #[serde(rename = "pool")]
+    pub connection: String,
+    /// Of a thread alone, the [`PooledAccount::id`] of the account its conversation is on. `None` where the proxy does
+    /// not say, as many cannot. A peer that does not know of this reads the pool alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<SendId>,
+    /// Only for the thread whose turn stopped on a limit. Like the limits, never saved with its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<PoolRecovery>,
+}
+
+impl Pool {
+    pub fn of(connection: impl Into<String>) -> Self {
+        Self { connection: connection.into(), account: None, recovery: None }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolRecovery {
+    pub failure: ItemId,
+    /// When the first account can serve the thread again, in seconds since the Unix epoch.
+    pub at: u64,
 }
 
 /// Says at least one of how much is used and when it resets, since a window said with neither tells nothing; so it is
@@ -2397,6 +2542,7 @@ impl Thread {
             pull_requests: Vec::new(),
             branch_pull_request: None,
             watch_wakes: Vec::new(),
+            question_wakes: Vec::new(),
             rewinds: false,
         }
     }
@@ -2545,12 +2691,12 @@ impl Thread {
             ThreadEvent::Commands { commands } => self.commands.clone_from(commands),
             ThreadEvent::SetupPrinted { lines } => self.setup_printed.clone_from(lines),
             ThreadEvent::Selected { selection } => {
-                // A runtime mode the program said it moved into belongs to the previous choice, so a new mode or plan
-                // drops it until the program says again. Its words for its mode stay, since it may say them before the
-                // thread records what it was asked to run on.
+                // A runtime mode or planning the program said it was in belongs to the previous choice, so a new mode
+                // or plan drops both until the program says again. Its words for its mode stay, since it may say them
+                // before the thread records what it was asked to run on.
                 let held = self.selection.as_ref();
                 if held.is_none_or(|held| (held.mode, held.plan) != (selection.mode, selection.plan)) {
-                    self.settings.runtime_mode = None;
+                    (self.settings.runtime_mode, self.settings.plan) = (None, false);
                 }
                 self.selection = Some(selection.clone());
             }
@@ -2576,9 +2722,12 @@ impl Thread {
                     task.delivered.get_or_insert(Delivery::Read);
                 }
             }
-            ThreadEvent::WakeWaiting { item, text, tasks, news, held } => {
+            ThreadEvent::WakeWaiting { item, text, tasks, news, question, held } => {
                 if let Some(summary) = news {
                     self.watch_wakes.push(WatchWake { item: *item, summary: summary.clone() });
+                }
+                if let Some(task) = question {
+                    self.question_wakes.push(QuestionWake { item: *item, task: *task });
                 }
                 let text = text.clone();
                 self.waiting.push(WaitingMessage {
@@ -2711,6 +2860,22 @@ impl Thread {
         }
     }
 
+    /// Steering sends only the message. A fresh choice must match both the thread's choice and the permissions
+    /// the program reports, which can change during a turn, for example after a session grant.
+    pub fn can_steer_with(&self, agent: Option<&str>, selection: Option<&Selection>) -> bool {
+        if agent.is_some_and(|agent| agent != self.agent) {
+            return false;
+        }
+        let Some(chosen) = selection else { return true };
+        self.selection.as_ref() == Some(chosen)
+            && self.settings.runtime_mode.is_none_or(|mode| mode == chosen.mode && !chosen.plan)
+            && (!self.settings.plan || chosen.plan)
+    }
+
+    pub fn can_steer(&self, message: &WaitingMessage) -> bool {
+        self.can_steer_with(message.agent.as_deref(), message.selection.as_ref())
+    }
+
     pub fn next_waiting(&self) -> Option<&WaitingMessage> {
         self.waiting.iter().find(|waiting| !waiting.held)
     }
@@ -2736,6 +2901,12 @@ impl Thread {
         self.waiting.iter().any(|waiting| waiting.id == message && !waiting.steering) && !self.is_wake(message)
     }
 
+    /// One of the user's that the agent's program has, sent into the running turn, and has yet to take in. It is no
+    /// longer theirs to change or remove, and can only be read sooner, as [`request::SendNow`] says.
+    pub fn waits_to_be_read(&self, message: ItemId) -> bool {
+        self.waiting.iter().any(|waiting| waiting.id == message && waiting.steering) && !self.is_wake(message)
+    }
+
     /// A child thread's first message, the task its parent's agent gave it. Its project's setup may come before it.
     pub fn parent_task(&self) -> Option<ItemId> {
         self.delegated_from.as_ref()?;
@@ -2743,7 +2914,9 @@ impl Thread {
     }
 
     pub fn is_wake(&self, message: ItemId) -> bool {
-        self.woken_by(message).next().is_some() || self.watch_wake(message).is_some()
+        self.woken_by(message).next().is_some()
+            || self.watch_wake(message).is_some()
+            || self.asked_by(message).is_some()
     }
 
     pub fn watch_wake(&self, message: ItemId) -> Option<&WatchWake> {
@@ -2812,6 +2985,12 @@ impl Thread {
 
     pub fn woken_by(&self, message: ItemId) -> impl Iterator<Item = &Task> {
         self.tasks.iter().filter(move |task| task.delivered == Some(Delivery::Wake(message)))
+    }
+
+    /// The task whose child asked the question `message` told the agent of.
+    pub fn asked_by(&self, message: ItemId) -> Option<&Task> {
+        let wake = self.question_wakes.iter().find(|wake| wake.item == message)?;
+        self.task(wake.task)
     }
 
     fn item_mut(&mut self, id: ItemId) -> Option<&mut Item> {
@@ -2984,6 +3163,29 @@ mod tests {
             takes: AcceptedAnswers::default(),
             at: None,
         }
+    }
+
+    #[test]
+    fn a_waiting_delegation_names_its_own_task_when_a_parallel_one_starts_beside_it() {
+        let mut parent = thread(&[waits(0, "Check both apps"), turn(0), started(1, ItemKind::ToolCall)]);
+        let call = &mut parent.items[1];
+        call.text = "lithium-direct/delegate_task".into();
+        let input = Attachment::Inline {
+            media_type: "application/json".into(),
+            text: r#"{"mode":"wait","task":"Check the desktop app"}"#.into(),
+        };
+        call.input = Some(Input::Tool { input });
+        // Both tasks can start after the same item. Their position is where to draw their cards.
+        parent.tasks = decode(
+            r#"[
+            {"id":1,"child":2,"title":"Check the desktop app","agent":"test","after":1},
+            {"id":2,"child":3,"title":"Check the terminal","agent":"test","after":1}
+        ]"#,
+        )
+        .unwrap();
+
+        let awaited: Vec<_> = parent.awaited_tasks().iter().map(|task| task.child).collect();
+        assert_eq!(awaited, [ThreadId(2)]);
     }
 
     #[test]

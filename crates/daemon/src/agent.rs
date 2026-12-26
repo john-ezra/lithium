@@ -1,4 +1,4 @@
-use crate::account::Account;
+use crate::account::{Account, Subscription};
 use crate::attachments::Attached;
 use crate::store::Store;
 use crate::subagents::Subagents;
@@ -57,6 +57,14 @@ pub trait Agent: Send + 'static {
     /// conversation. One whose program runs nothing in the background lets the program go.
     fn rest(&mut self) {}
 
+    /// The thread is to run on `chosen` from its next message, though the turn of the message that chose it ends with
+    /// the agent never handed that message. `false` where the agent keeps a program that cannot come to run on it,
+    /// when the thread stays on what that program runs on. An agent that tells its program what to run on with every
+    /// message keeps none such.
+    fn takes(&mut self, _chosen: &Selection) -> bool {
+        true
+    }
+
     fn rewinds(&self) -> bool {
         false
     }
@@ -78,7 +86,16 @@ pub type WakeFuture<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
 
 pub type EndedFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<(), NotRewound>> + Send + 'a>>;
+pub type RewindFuture<'a> = Pin<Box<dyn Future<Output = Result<GoesOn, NotRewound>> + Send + 'a>>;
+
+/// Which of its provider's conversations a rewound agent takes its next turn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoesOn {
+    /// The one it last kept.
+    InPlace,
+    /// Another, which it keeps in turn.
+    Afresh,
+}
 
 /// In words for the user.
 #[derive(Debug)]
@@ -92,11 +109,33 @@ pub type Lister = Arc<dyn Fn() -> ListFuture + Send + Sync>;
 
 pub type ListFuture = Pin<Box<dyn Future<Output = ModelList> + Send>>;
 
-/// `None` where the program says none: one not signed in, one signed in with an API key, which no plan's limits apply
-/// to, or one that does not start or answer.
-pub type Asker = Arc<dyn Fn() -> AskFuture + Send + Sync>;
+/// Has the provider's program say who is signed in to it, where it can, and then its limits, where [`Who`] says to ask
+/// for them. `None` where it is not to be asked, or says none: one not signed in, one signed in with an API key, which
+/// no plan's limits apply to, or one that does not start or answer.
+pub type Asker = Arc<dyn Fn(Who) -> AskFuture + Send + Sync>;
+
+/// Told of the subscription signed in to, or `None` for any other answer. Never called where there is no answer.
+pub type Who = Box<dyn FnOnce(Option<Subscription>) -> bool + Send>;
 
 pub type AskFuture = Pin<Box<dyn Future<Output = Option<Vec<Limit>>> + Send>>;
+
+pub type SignInCheck = Arc<dyn Fn() -> SignInFuture + Send + Sync>;
+
+pub type SignInFuture = Pin<Box<dyn Future<Output = lithium_protocol::SignIn> + Send>>;
+
+/// Only an address can be shown verbatim. In particular, a CLI's status line can also name keys and projects.
+pub(crate) fn email(value: &str) -> Option<lithium_protocol::SignIn> {
+    let value = value.trim();
+    let (user, domain) = value.split_once('@')?;
+    if user.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(lithium_protocol::SignIn::Email(value.to_owned()))
+}
 
 /// The folder is an absolute path.
 pub type Commander = Arc<dyn Fn(&Path) -> CommandsFuture + Send + Sync>;
@@ -256,7 +295,7 @@ pub(crate) async fn wake(agent: &mut dyn Agent) -> Option<String> {
     caught(move || agent.wake()).await.ok()
 }
 
-pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<(), NotRewound> {
+pub(crate) async fn rewind(agent: &mut dyn Agent, to: ItemId, kept: usize) -> Result<GoesOn, NotRewound> {
     caught(move || agent.rewind(to, kept)).await.unwrap_or_else(|panic| Err(NotRewound::Failed(panicked(panic).0)))
 }
 
@@ -318,10 +357,14 @@ pub struct Turn {
     from_user: mpsc::UnboundedReceiver<FromUser>,
     opening: ItemId,
     chose: Option<Selection>,
+    /// Whether [`Self::handing_over`] has let the agent give the message, when the thread took what it chose.
+    handed: bool,
     /// What the thread has said on other agents that this one has yet to hear, in words for it.
     handoff: Option<String>,
     attached: Vec<Attached>,
     set_aside: bool,
+    /// The route that ran out of usage, if the provider gave no reset time.
+    limited: Option<Arc<dyn crate::accounts::Through>>,
     /// The turn's [`ItemKind::Todos`] item, once the agent has said its list, with the list as it last said it.
     todos: Option<(ItemId, Vec<Todo>)>,
 }
@@ -373,6 +416,14 @@ pub enum FromUser {
     /// An agent that can give the message to its program as part of the running turn takes it with [`Turn::steer`]; one
     /// that cannot passes over this, and the message waits for a turn of its own.
     Steer(ItemId),
+    /// As [`Self::Steer`], of a message of the daemon's own, for which no work is worth cutting short: an agent takes
+    /// it only where its program reads it between tool calls and leaves what runs alone. One whose program would end
+    /// what it runs to read it passes over this.
+    Notice(ItemId),
+    /// The user wants a message read now that the agent's program holds unread, given with [`Turn::steer`] in this
+    /// turn. An agent whose program can break off what it runs to take the message in, or move it to the background,
+    /// asks that of it, and the turn goes on. Any other ends the turn with [`Turn::restart_with`].
+    ReadNow(ItemId),
 }
 
 pub(crate) enum TurnOpener {
@@ -428,23 +479,63 @@ impl Turn {
             TurnOpener::Woke(_) => Vec::new(),
         };
         let (opening, from_user, interrupted, chose) = record.begin(opening)?;
-        let (set_aside, todos) = (false, None);
-        let turn = Self { record, store, account, from_user, opening, chose, handoff, attached, set_aside, todos };
+        let turn = Self {
+            record,
+            store,
+            account,
+            from_user,
+            opening,
+            chose,
+            handed: false,
+            handoff,
+            attached,
+            set_aside: false,
+            limited: None,
+            todos: None,
+        };
         Some((turn, interrupted))
     }
 
     pub(crate) fn left_running(record: TurnRecord, store: Store, account: Account) -> Option<Self> {
         let opening = record.running_turn()?;
         let from_user = mpsc::unbounded_channel().1;
-        let (chose, handoff, attached, set_aside, todos) = (None, None, Vec::new(), false, None);
-        Some(Self { record, store, account, from_user, opening, chose, handoff, attached, set_aside, todos })
+        Some(Self {
+            record,
+            store,
+            account,
+            from_user,
+            opening,
+            chose: None,
+            handed: false,
+            handoff: None,
+            attached: Vec::new(),
+            set_aside: false,
+            limited: None,
+            todos: None,
+        })
     }
 
     /// The agent may give the message to its program only once this returns: a daemon that stops before the message is
     /// taken up then never gives it again. The error says why the message must not be given. From then on the thread
     /// runs on what the message was sent to run on.
     pub fn handing_over(&mut self) -> Result<(), TurnFailed> {
-        self.record.hand_over(self.chose.as_ref())
+        self.record.hand_over(self.chose.as_ref())?;
+        self.handed = true;
+        Ok(())
+    }
+
+    /// As the turn ends with `agent` never handed its message, as when its program would not start or the message was
+    /// answered here: the thread runs on what the message was sent to run on all the same, where [`Agent::takes`] lets
+    /// it, since the message leaves the queue and the client that sent it holds its choice no longer. Not a message
+    /// withdrawn, which is not given at all. Before [`Self::finish`], which takes the message up: a daemon that stops
+    /// between the two finds a message nothing took up waiting still, with its choice.
+    pub(crate) fn choose_unhanded(&mut self, agent: &mut dyn Agent) {
+        if let Some(chose) = self.chose.as_ref().filter(|_| !self.handed)
+            && !self.record.withdrew(self.opening)
+            && agent.takes(chose)
+        {
+            self.record.select(chose.clone());
+        }
     }
 
     /// Does nothing for a turn already open.
@@ -501,11 +592,14 @@ impl Turn {
 
     /// Returns the message as it stands, edits and all, once the thread's file records that the agent has it; only then
     /// may the agent give it to its program, and never again in this turn. `None`: the user removed it or interrupted
-    /// the turn, or the file cannot be written.
+    /// the turn, the daemon took back one of its own, the settings no longer match, or the file cannot be written.
     ///
     /// Until the agent says with [`Self::steered`] that its program took the message in, it waits. A turn that ends
     /// before that leaves it to a turn of its own, so a program that could still take it in then must be let go.
     pub fn steer(&mut self, message: ItemId) -> Option<WaitingMessage> {
+        if self.account.launch_state().removed() {
+            return None;
+        }
         self.record.steer(message)
     }
 
@@ -513,6 +607,12 @@ impl Turn {
     /// taken in already.
     pub fn steered(&mut self, message: ItemId) {
         self.record.steered(message);
+    }
+
+    /// Ends the turn as interrupted, which [`Self::from_user`] then reports, so that `message` is answered next. For
+    /// an agent whose program cannot be made to read at once what [`Self::steer`] gave it.
+    pub fn restart_with(&mut self, message: ItemId) {
+        self.record.restart_with(message);
     }
 
     pub fn attached(&self, attachments: &[Attachment]) -> Vec<Attached> {
@@ -664,9 +764,36 @@ impl Turn {
         self.record.settle(settings);
     }
 
-    /// Said unasked. The daemon keeps them only while it runs.
+    /// Said unasked, by a program that does not say who is signed in to it. The daemon keeps them only while it runs.
     pub fn limits(&mut self, limits: Vec<Limit>) {
         self.account.hear(limits);
+    }
+
+    /// Only the provider's terminal error, never streamed text or a request it will retry. Either program can
+    /// put the limit or its reset in the error's words alone.
+    pub(crate) fn provider_failure(&mut self, reason: &str, limited: bool) {
+        let Some(route) = self.account.route() else { return };
+        let reason = reason.to_ascii_lowercase().replace(['_', '-'], " ");
+        let says_limit = [
+            "usage limit",
+            "hit your limit",
+            "rate limit exceeded",
+            "rate limit reached",
+            "rate limit error",
+            "429 too many requests",
+            "api error: 429",
+        ];
+        if !limited && !says_limit.iter().any(|word| reason.contains(word)) {
+            return;
+        }
+        let timed = ["reset", "try again", "retry after", "retry at", "retry in"].iter().any(|word| {
+            reason.split_once(word).is_some_and(|(_, after)| {
+                after.split(['.', '\n']).next().is_some_and(|time| time.contains(|c: char| c.is_ascii_digit()))
+            })
+        });
+        if !timed {
+            self.limited = Some(route);
+        }
     }
 
     /// For an agent that asks its program for the limits after the turn, whose answer may come once the turn has ended.
@@ -722,6 +849,11 @@ impl Turn {
         if let Some((kind, why)) = why {
             let item = self.record.start(|item| ThreadEvent::ItemStarted { item, kind, text: why, at: None });
             self.record.publish(ThreadEvent::ItemCompleted { item, at: None });
+            if kind == ItemKind::Failure
+                && let Some(route) = self.limited
+            {
+                route.limited(self.record.limit_stop(item));
+            }
         }
         self.record.end_turn();
     }

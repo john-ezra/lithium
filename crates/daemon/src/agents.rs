@@ -2,11 +2,11 @@
 //! whether it writes text for the user.
 
 use crate::accounts::{LaunchSetup, Provider, ProviderParts, StandardSpeed};
-use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, ListFuture, Lister};
+use crate::agent::{Agent, Asker, Commander, Constructor, Conversation, Lister, SignInCheck};
 use crate::thread::{ListChange, ListSender, WeakListSender};
 use crate::tools::Tools;
 use crate::writer::{WriteFn, Writer};
-use lithium_protocol::{Account, CommandList, ModelList};
+use lithium_protocol::{Account, CommandList, ModelList, SignIn};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
@@ -42,13 +42,14 @@ struct RegisteredAgent {
     commander: Option<Commander>,
     /// Only the accounts whose provider can be asked outside any turn.
     asker: Option<Asker>,
+    sign_in: Option<SignInCheck>,
     /// For an agent whose provider says when its commands change, the folders they changed in.
     changing: Option<broadcast::Receiver<PathBuf>>,
     /// Its provider learns the models it offers as it goes, so its list is not held.
     live: bool,
     /// Only the agents that are the user's accounts.
     launching: Option<LaunchSetup>,
-    /// With its provider's name.
+    /// With the provider ID, which can differ from the agent's launch preset ID.
     writer: Option<(String, WriteFn)>,
 }
 
@@ -69,6 +70,11 @@ impl Registry {
 impl RegisteredAgent {
     fn enabled(&self) -> bool {
         self.launching.as_ref().is_none_or(LaunchSetup::enabled)
+    }
+
+    // The machine can require or release a proxy after this account is registered.
+    fn pooled(&self) -> bool {
+        self.launching.as_ref().is_some_and(LaunchSetup::runs_through)
     }
 
     fn listing(&self) -> (Option<Lister>, bool, Option<LaunchSetup>) {
@@ -137,7 +143,7 @@ impl Agents {
 
     pub(crate) fn add(&self, id: &str, kind: &str, launching: LaunchSetup) {
         let Some((_, provider, _)) = self.providers.iter().find(|(named, ..)| named == kind) else { return };
-        let ProviderParts { constructor, lister, commander, asker, changed, live, writer } =
+        let ProviderParts { constructor, lister, commander, asker, sign_in, changed, live, writer } =
             (provider.agent)(launching.clone());
         let mut registry = self.registry.write().expect("the agents are consistent");
         registry.first.get_or_insert_with(|| id.to_owned());
@@ -148,16 +154,23 @@ impl Agents {
                 lister: Some(lister),
                 commander: Some(commander),
                 asker,
+                sign_in: sign_in.filter(|_| launching.has_login()),
                 changing: changed,
                 live,
                 launching: Some(launching),
-                writer: writer.map(|write| (provider.name.clone(), write)),
+                writer: writer.map(|write| (kind.to_owned(), write)),
             },
         );
     }
 
     pub(crate) fn remove(&self, id: &str) {
-        self.registry.write().expect("the agents are consistent").agents.remove(id);
+        let mut registry = self.registry.write().expect("the agents are consistent");
+        if let Some(entry) = registry.agents.remove(id)
+            && let Some(launching) = entry.launching
+            && let Some(name) = Account::label_from_id(id)
+        {
+            launching.remove(name);
+        }
     }
 
     /// Tells the list of each change in the commands of an agent added since this was last called, until the daemon
@@ -186,20 +199,39 @@ impl Agents {
         self.constructor(name).map(drop).ok_or_else(|| self.none_named(name))
     }
 
-    /// Disabled providers still own their history. Restoring a thread starts no program.
-    pub(crate) fn restore(&self, name: &str) -> Option<Constructor> {
-        self.read().agents.get(name)?.constructor.clone()
+    /// A disabled provider still owns its history. A removed, permanently identified entry leaves readable history.
+    pub(crate) fn recognizes(&self, name: &str) -> bool {
+        self.read().agents.get(name).is_some_and(|entry| entry.constructor.is_some())
+            || Account::label_from_id(name).is_some()
     }
 
-    pub(crate) fn launching(&self, name: &str) -> LaunchSetup {
-        self.read().agents.get(name).and_then(|entry| entry.launching.clone()).unwrap_or_default()
+    /// Take the constructor and its launch setup together, before the entry can be removed.
+    pub(crate) fn restore(&self, name: &str) -> Option<(Constructor, LaunchSetup, bool)> {
+        let registry = self.read();
+        let entry = registry.agents.get(name)?;
+        Some((entry.constructor.clone()?, entry.launching.clone().unwrap_or_default(), entry.lister.is_some()))
+    }
+
+    pub(crate) fn launching(&self, name: &str) -> Option<LaunchSetup> {
+        self.read().agents.get(name)?.launching.clone()
     }
 
     pub(crate) fn askers(&self) -> Vec<(String, Asker)> {
         self.read()
             .enabled()
+            .filter(|(_, entry)| !entry.pooled())
             .filter_map(|(name, entry)| entry.asker.clone().map(|asker| (name.clone(), asker)))
             .collect()
+    }
+
+    pub(crate) async fn sign_in(&self, name: &str) -> SignIn {
+        let check = self
+            .read()
+            .active(name)
+            .and_then(|entry| Some((entry.sign_in.clone()?, entry.launching.as_ref()?.generation())));
+        let Some((check, since)) = check else { return SignIn::Unavailable };
+        let account = check().await;
+        if since.current() { account } else { SignIn::Unavailable }
     }
 
     pub(crate) fn chooses(&self, name: &str) -> bool {
@@ -222,8 +254,14 @@ impl Agents {
     /// Why a start naming `agent` starts nothing.
     pub(crate) fn none_named(&self, agent: &str) -> String {
         let registry = self.read();
-        if registry.agents.get(agent).is_some_and(|entry| !entry.enabled()) {
-            return format!("Check the provider for \"{agent}\" in Settings > Providers on this machine.");
+        if let Some(entry) = registry.agents.get(agent).filter(|entry| !entry.enabled()) {
+            let connection = entry.launching.as_ref().and_then(LaunchSetup::not_offered);
+            return connection.unwrap_or_else(|| {
+                format!("Check the provider for \"{agent}\" in Settings > Providers on this machine.")
+            });
+        }
+        if let Some(name) = Account::label_from_id(agent) {
+            return format!("The {name} was removed. Choose another agent.");
         }
         let known: Vec<&str> = registry.runnable().map(String::as_str).collect();
         format!("this daemon has no agent named \"{agent}\"; it has {}", known.join(", "))
@@ -237,17 +275,18 @@ impl Agents {
         self.read().enabled().filter(|(_, entry)| entry.writer.is_some()).map(|(name, _)| name.clone()).collect()
     }
 
-    /// Writes as `chosen` says, with the models its agent offers.
-    pub(crate) fn writer(&self, chosen: lithium_protocol::Writer) -> Writer {
-        let (writer, (lister, live, launching)) =
-            self.read().active(&chosen.agent).map(|entry| (entry.writer.clone(), entry.listing())).unwrap_or_default();
-        let (provider, write) = writer.unzip();
-        let (agent, models) = (chosen.agent.clone(), Arc::clone(&self.models));
-        let checking = launching.clone();
-        let listing = Arc::new(move || -> ListFuture {
-            Box::pin(held_or_listed(agent.clone(), lister.clone(), live, checking.clone(), Arc::clone(&models)))
+    pub(crate) fn writer(&self, conversation: &str, chosen: Option<lithium_protocol::Writer>) -> Writer {
+        let agent = chosen.as_ref().map_or(conversation, |writer| writer.agent.as_str());
+        let registry = self.read();
+        let entry = registry.active(agent);
+        let writer = entry.and_then(|entry| entry.writer.as_ref());
+        let automatic = chosen.is_none();
+        let chosen = chosen.unwrap_or_else(|| {
+            let provider = writer.map_or(conversation, |(provider, _)| provider.as_str());
+            lithium_protocol::Writer::for_provider(provider, conversation)
         });
-        Writer::new(chosen.clone(), provider.unwrap_or(chosen.agent), write, listing).for_provider(launching)
+        Writer::new(chosen, automatic, writer.map(|(_, write)| write.clone()))
+            .for_provider(entry.and_then(|entry| entry.launching.clone()))
     }
 
     pub(crate) fn models(&self, agent: String) -> impl Future<Output = ModelList> + Send + 'static + use<> {
@@ -270,7 +309,9 @@ impl Agents {
     pub(crate) fn forget_models(&self, agent: &str) {
         let setup = self.launching(agent);
         let mut models = self.models.lock().expect("the models are consistent");
-        setup.invalidate();
+        if let Some(setup) = setup {
+            setup.invalidate();
+        }
         models.remove(agent);
     }
 

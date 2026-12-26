@@ -1,5 +1,7 @@
 use super::{Action, AgentSettings, Configures, Fit, Line, Question, choice, shown_reason, status};
-use crate::data::{Availability, Configuration, Configure, DistributionChange, MemberId, SkillDistribution};
+use crate::data::{
+    Availability, Configuration, Configure, DistributionChange, LibraryReport, MemberId, SkillDistribution,
+};
 use crate::local::{folder_as_shown, home};
 use crate::machine::Machine;
 use crate::models::provider_name;
@@ -94,7 +96,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
             _ => self.target.name(),
         };
         match name {
-            Some(name) => format!("{} · Skills & Instructions", fit.one_line(name)),
+            Some(name) => format!("Skills & Instructions / {}", fit.one_line(name)),
             None => "Skills & Instructions".into(),
         }
     }
@@ -305,24 +307,23 @@ impl<T: Copy + Eq> Group<T> {
         self.rows.iter().find(|r| r.target.machine == Some(machine))
     }
 
-    fn plan(&self) -> Option<&SkillDistribution> {
-        self.find(Machine::HERE)?.status.as_ref()?.report.as_ref()?.distribution.as_ref()
+    fn report(&self) -> Option<&LibraryReport> {
+        self.find(Machine::HERE)?.status.as_ref()?.report.as_deref()
     }
 
     fn review_enabled(&mut self) {
-        if let Some(expected) = self.plan() {
-            self.page = Page::Review(DistributionChange { expected: expected.clone(), desired: expected.clone() });
+        if let Some(change) = self.report().and_then(LibraryReport::review_distribution) {
+            self.page = Page::Review(change);
         }
     }
 
     fn review(&mut self, machine: Machine) -> bool {
-        let Some(plan) = self.plan() else { return false };
+        let Some(mut change) = self.report().and_then(LibraryReport::review_distribution) else { return false };
         let Some(source) = self.find(machine) else { return false };
         let Some(id) = source.target.id.clone() else { return false };
         if source.target.worker || source.folder().is_none() {
             return false;
         }
-        let mut change = DistributionChange { expected: plan.clone(), desired: plan.clone() };
         if change.expected.source.is_none() {
             for row in &self.rows {
                 if row.status.as_ref().and_then(|s| s.report.as_ref()).is_some_and(|r| !r.providers.is_empty())
@@ -343,7 +344,7 @@ impl<T: Copy + Eq> Group<T> {
     }
 
     pub(super) fn lines<A: From<Action>>(&self, fit: &dyn Fit, lines: &mut Vec<Line<A>>) {
-        let plan = self.plan();
+        let plan = self.report().and_then(|report| report.distribution.as_ref());
         let source = self.source(plan.and_then(|p| p.source.as_ref()));
         let catalogue = source
             .or_else(|| self.rows.iter().find(|r| r.folder().is_some() && !r.target.worker))
@@ -363,10 +364,10 @@ impl<T: Copy + Eq> Group<T> {
                     {
                         lines.push(choice(Action::Select(machine), "Open library", &name, false));
                     } else {
-                        say(fit, lines, &name);
+                        lines.push(Line::Status { name: "Source".into(), said: name });
                     }
                     if let Some(folder) = source.folder() {
-                        say(fit, lines, &folder.path);
+                        lines.push(Line::Status { name: "Folder".into(), said: fit.one_line(&folder.path) });
                     }
                     lines.push(row(
                         Edit::Enabled,
@@ -400,9 +401,10 @@ impl<T: Copy + Eq> Group<T> {
                     if let Some(machine) = r.configurable() {
                         lines.push(row(Edit::Status(machine), &name, &fit.one_line(&description), false));
                     } else {
-                        say(fit, lines, &format!("{name} · {description}"));
+                        lines.push(Line::Status { name, said: fit.one_line(&description) });
                     }
                 }
+                lines.push(Line::Heading("Actions".into()));
                 lines.push(choice(Action::Open, "Refresh", "Check all machines", false));
             }
             Page::Folders => {
@@ -420,7 +422,7 @@ impl<T: Copy + Eq> Group<T> {
                             false,
                         ));
                     } else {
-                        say(fit, lines, &format!("{name} · {}", r.description(catalogue, false)));
+                        lines.push(Line::Status { name, said: fit.one_line(&r.description(catalogue, false)) });
                     }
                 }
                 lines.push(row(Edit::Back, "Back", "", false));
@@ -488,7 +490,7 @@ impl<T: Copy + Eq> Group<T> {
             say(
                 fit,
                 lines,
-                "Edit skills, instructions and docs on the library machine. Lithium sends current and future skills to enabled machines and adds missing links. Existing files stay in place.",
+                "Edit skills, instructions and docs on the library machine. The hub keeps a copy even when its switch is off. Enabled machines get current and future skills and missing links. Existing files stay in place.",
             );
         }
         lines.push(row(Edit::Back, "Cancel", "", false));

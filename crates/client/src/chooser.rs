@@ -14,8 +14,8 @@ use crate::models::Catalog;
 use crate::new_thread::NewThread;
 use crate::revision::Revision;
 use lithium_protocol::{
-    Action, BranchList, DefaultModel, Defaults, GitStanding, Head, Model, ModelList, ModelOption, OptionValue, Options,
-    RememberedChoice, RuntimeMode, Selection, Thread,
+    Account, Action, BranchList, DefaultModel, Defaults, GitStanding, Head, Model, ModelList, ModelOption, OptionValue,
+    Options, RememberedChoice, RuntimeMode, Selection, Thread,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -100,6 +100,8 @@ pub trait Facts {
     fn thread_shown(&self) -> Option<Arc<Thread>>;
     /// Where the new thread the page shows could run, with its folder on each machine; nothing for a thread.
     fn run_on(&self) -> Vec<FolderAt>;
+    /// The project of the new thread the page shows, where another machine could be given it; nothing for a thread.
+    fn addable(&self) -> Option<ProjectAt>;
     /// Whether the page shows a new thread that can start in a new worktree.
     fn offers_worktree(&self) -> bool;
     /// The machines no new thread starts on unless the user picks them.
@@ -127,6 +129,22 @@ pub fn needs_provider(facts: &impl Facts) -> bool {
         && facts.agent().is_none_or(|agent| offer.accounts.iter().any(|account| account.id == agent))
 }
 
+/// What used to run the thread, and whether the machine offers a replacement.
+pub struct RemovedAgent {
+    pub name: &'static str,
+    pub can_choose: bool,
+}
+
+/// The next message's agent, so picking another one clears the notice before sending.
+pub fn removed_agent(facts: &impl Facts) -> Option<RemovedAgent> {
+    facts.shown()?;
+    let agent = facts.agent()?;
+    Account::label_from_id(&agent)?;
+    let offer = facts.offered(facts.on())?;
+    let name = offer.removed(&agent)?;
+    Some(RemovedAgent { name, can_choose: offer.accounts.iter().any(Account::active) })
+}
+
 /// Whether the page's machine says it does not run the new thread's agent. Starting is then the daemon's to refuse,
 /// which says what to check, so a new installation's permissions are not asked for a thread that cannot start.
 pub fn refuses_agent(facts: &impl Facts) -> bool {
@@ -139,7 +157,7 @@ pub fn available(facts: &impl Facts, command: Command) -> bool {
     match command {
         Command::Model | Command::Effort | Command::Mode => can_choose(facts, command),
         Command::Worktree => !facts.starting() && facts.offers_worktree(),
-        Command::Host | Command::CycleHost => !facts.starting() && can_change_host(facts),
+        Command::Host => !facts.starting() && can_choose_host(facts),
         _ => false,
     }
 }
@@ -159,20 +177,18 @@ pub fn can_choose(facts: &impl Facts, command: Command) -> bool {
             && (facts.shown().is_none() || facts.thread_shown().is_some_and(|thread| thread.allows(Action::Send))))
 }
 
-pub(crate) fn can_change_host(facts: &impl Facts) -> bool {
+fn can_change_host(facts: &impl Facts) -> bool {
     facts.run_on().iter().any(|at| at.machine != facts.on())
+}
+
+/// Whether there is a machine to choose for the new thread: one with its project, or one that could be given it.
+pub(crate) fn can_choose_host(facts: &impl Facts) -> bool {
+    can_change_host(facts) || facts.addable().is_some()
 }
 
 /// Whether the new thread the page shows is to start in a new worktree.
 pub fn wants_worktree(facts: &impl Facts) -> bool {
     facts.shown().is_none() && facts.new_thread().worktree
-}
-
-/// The machine after the page's among those the new thread could run on, with its folder there.
-pub fn next_host(facts: &impl Facts) -> Option<FolderAt> {
-    let machines = facts.run_on();
-    let next = machines.iter().position(|at| at.machine == facts.on()).map_or(0, |at| at + 1);
-    machines.into_iter().cycle().nth(next)
 }
 
 /// What the page's thread, or its new thread, runs on, and its agent, while it can be chosen.
@@ -182,10 +198,11 @@ fn choosing(facts: &impl Facts, command: Command) -> Option<(Selection, String)>
     }
     let agent = facts.agent()?;
     if let Some(offered) = facts.offered(facts.on())
-        && offered.accounts.iter().any(|account| account.id == agent && !account.active())
+        && (offered.removed(&agent).is_some()
+            || offered.accounts.iter().any(|account| account.id == agent && !account.active()))
     {
         // Let the user redirect an unsent draft or a thread explicitly, without silently switching where it goes.
-        if command != Command::Model || !offered.accounts.iter().any(|account| account.active()) {
+        if command != Command::Model || !offered.accounts.iter().any(Account::active) {
             return None;
         }
         let new = facts.new_thread();
@@ -234,11 +251,12 @@ pub enum Subject {
         defaults: Defaults,
         mode: RuntimeMode,
     },
-    /// `worktree` is `None` where the folder offers no workspace.
+    /// `worktree` is `None` where the folder offers no workspace, and `addable` is as [`Facts::addable`] says.
     RunOn {
         machines: Vec<(Machine, String)>,
         on: Machine,
         worktree: Option<bool>,
+        addable: Option<ProjectAt>,
     },
 }
 
@@ -259,6 +277,8 @@ pub enum Taken {
     /// The project's defaults, as now chosen.
     Defaults(ProjectAt, Defaults),
     Machine(Machine),
+    /// Another machine is to be given the project, on the page Settings has for it.
+    Add(ProjectAt),
     /// `true` for a new worktree, `false` for the folder's own checkout.
     Worktree(bool),
 }
@@ -287,6 +307,7 @@ enum Shows {
         machines: Vec<(Machine, String)>,
         on: Machine,
         worktree: Option<bool>,
+        addable: Option<ProjectAt>,
     },
 }
 
@@ -301,6 +322,8 @@ pub enum Choice {
     NoModel,
     NoMode,
     Machine(Machine),
+    /// Another machine for the project, by its checkout here.
+    Add(ProjectAt),
     /// `true` for a new worktree, `false` for the folder's own checkout.
     Worktree(bool),
 }
@@ -381,7 +404,7 @@ impl Chooser {
             (Command::Host, _) => {
                 let machines = checkouts(facts);
                 let worktree = (facts.reachable() && facts.offers_worktree()).then(|| wants_worktree(facts));
-                Subject::RunOn { machines, on, worktree }
+                Subject::RunOn { machines, on, worktree, addable: facts.addable() }
             }
             (_, None) => return false,
             (Command::Mode, Some((selection, agent))) => Subject::Mode { agent, selection },
@@ -438,12 +461,12 @@ impl Chooser {
                 (self.agents, self.agent, self.selection, self.reported) = (agents, agent, selection, None);
                 self.shows = Shows::Defaults { title, own: defaults.mode, all: mode };
             }
-            Subject::RunOn { machines, on, worktree } => {
+            Subject::RunOn { machines, on, worktree, addable } => {
                 let current = machines.iter().find(|(machine, _)| *machine == on).or_else(|| machines.first());
                 (self.cursor, self.placed) = (current.map(|(machine, _)| Choice::Machine(*machine)), true);
                 (self.agents, self.agent, self.selection, self.reported) =
                     (Vec::new(), None, Selection::default(), None);
-                self.shows = Shows::RunOn { machines, on, worktree };
+                self.shows = Shows::RunOn { machines, on, worktree, addable };
             }
         }
     }
@@ -525,6 +548,8 @@ impl Chooser {
             && let Some(listed) = self.listed_models(models, &agent).into_iter().find(|listed| listed.id == model)
         {
             self.cursor = Some(Choice::Model(agent, listed));
+        } else if self.replacing_agent() {
+            self.cursor = self.choices(models).into_iter().next();
         }
     }
 
@@ -588,6 +613,7 @@ impl Chooser {
                 *own = None;
             }
             Choice::Machine(machine) => return Some(Taken::Machine(*machine)),
+            Choice::Add(project) => return Some(Taken::Add(*project)),
             Choice::Worktree(worktree) => return Some(Taken::Worktree(*worktree)),
         }
         let Shows::Defaults { own, .. } = &self.shows else {
@@ -694,9 +720,10 @@ impl Chooser {
                 rows.extend([heading(), Row::Choice(Choice::NoMode)]);
                 rows.extend(modes(Choice::Mode));
             }
-            Shows::RunOn { machines, worktree, .. } => {
+            Shows::RunOn { machines, worktree, addable, .. } => {
                 rows.push(Row::Heading("Run on".to_owned()));
                 rows.extend(machines.iter().map(|(machine, _)| Row::Choice(Choice::Machine(*machine))));
+                rows.extend(addable.map(|project| Row::Choice(Choice::Add(project))));
                 if worktree.is_some() {
                     rows.push(Row::Heading("Workspace".to_owned()));
                     rows.extend([false, true].map(|worktree| Row::Choice(Choice::Worktree(worktree))));
@@ -711,6 +738,15 @@ impl Chooser {
             rows.push(Row::Heading(option.label.clone()));
             rows.extend(option.values.iter().map(|value| Row::Choice(Choice::Value(option.id.clone(), value.clone()))));
         }
+    }
+
+    fn replacing_agent(&self) -> bool {
+        self.agent.as_ref().is_some_and(|agent| !self.agents.contains(agent))
+    }
+
+    /// Even a single replacement needs a name when choosing it will switch accounts.
+    fn show_agent(&self) -> bool {
+        self.agents.len() > 1 || self.replacing_agent()
     }
 
     fn model_rows(&self, models: &impl Models, rows: &mut Vec<Row>) {
@@ -732,7 +768,7 @@ impl Chooser {
                     None
                 }
             };
-            if self.agents.len() > 1 && (said.is_some() || !listed.is_empty()) {
+            if self.show_agent() && (said.is_some() || !listed.is_empty()) {
                 others.push(Row::Agent(self.names.get(agent).unwrap_or(agent).clone()));
             }
             others.extend(said.map(Row::Said));
@@ -779,6 +815,7 @@ impl Chooser {
             Choice::Plan => self.selection.plan,
             Choice::NoModel => self.agent.is_none(),
             Choice::NoMode => matches!(self.shows, Shows::Defaults { own: None, .. }),
+            Choice::Add(_) => false,
             Choice::Machine(machine) => matches!(self.shows, Shows::RunOn { on, .. } if on == *machine),
             Choice::Worktree(chosen) => {
                 matches!(self.shows, Shows::RunOn { worktree: Some(worktree), .. } if worktree == *chosen)
@@ -798,7 +835,7 @@ impl Chooser {
                 let mut name = model.name.clone();
                 if self.favorite(models, agent, model) {
                     name = format!("★ {name}");
-                    if self.agents.len() > 1 {
+                    if self.show_agent() {
                         name.push_str(&format!(" · {}", self.names.get(agent).unwrap_or(agent)));
                     }
                 }
@@ -819,6 +856,9 @@ impl Chooser {
                 let Shows::RunOn { machines, .. } = &self.shows else { return Default::default() };
                 let name = machines.iter().find(|(listed, _)| listed == machine).map(|(_, name)| name.clone());
                 (name.unwrap_or_default(), String::new())
+            }
+            Choice::Add(_) => {
+                ("Add to another machine".to_owned(), "Clone the project there and set it up.".to_owned())
             }
             Choice::Worktree(false) => (CURRENT_CHECKOUT.to_owned(), "Work in the folder as it is.".to_owned()),
             Choice::Worktree(true) => {

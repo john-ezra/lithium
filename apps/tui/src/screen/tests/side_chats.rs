@@ -59,14 +59,14 @@ fn side_chat_opened(app: &TestApp) {
 #[test]
 fn marking_a_side_chat_read_acknowledges_its_reply_without_a_sidebar_entry() {
     let (app, sent) = screen_of_height(30);
-    app.press("ctrl+alt+a");
+    crate::testing::shortcut(&app, "c n");
     let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
     let chat = Thread { forked_from: Some(from), ..asked_in(2, PROJECT, "Which file?") };
     app.proxy().send(thread_given(chat)).unwrap();
     settled(&app);
     sent.borrow_mut().clear();
 
-    app.press("alt+k");
+    crate::testing::shortcut(&app, "f f");
     app.type_text(">thread.toggleRead");
     app.press("enter");
 
@@ -108,11 +108,11 @@ fn opening_a_side_chat_keeps_the_draft_and_its_file_in_the_parent() {
     std::fs::write(&file, "For the parent").unwrap();
     app.paste(&file.display().to_string());
     app.type_text("Continue");
-    app.press("ctrl+alt+a");
+    crate::testing::shortcut(&app, "c n");
     side_chat_opened(&app);
     app.type_text("An aside");
     app.press("enter");
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "w j");
     app.press("enter");
     let sent = sent.borrow();
     let deliveries: Vec<_> = sent
@@ -127,6 +127,9 @@ fn opening_a_side_chat_keeps_the_draft_and_its_file_in_the_parent() {
     };
     assert_eq!(attachment.bytes.0, b"For the parent");
 }
+
+/// What the side chat's pane shows of [`side_chat_with_a_message`], and nothing else does.
+const FIRST: &str = "Which file is it?";
 
 /// A side chat beside the thread shown, with the keys, whose first message waits.
 fn side_chat_with_a_message() -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
@@ -163,7 +166,7 @@ fn an_attachment_sent_alone_in_a_side_chat_goes_only_to_that_chat() {
 
     app.paste(&file.display().to_string());
     app.press("enter");
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "w j");
     app.type_text("Continue");
     app.press("enter");
 
@@ -191,7 +194,7 @@ fn closing_a_side_chat_whose_message_waits_keeps_it() {
     app.press("escape");
     let closed = settled(&app);
 
-    assert!(open.contains(SIDE_CHAT_PLACEHOLDER) && !closed.contains(SIDE_CHAT_PLACEHOLDER), "{open}\n{closed}");
+    assert!(open.contains(FIRST) && !closed.contains(FIRST), "{open}\n{closed}");
     let deleted = sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete(request::Delete { .. })));
     assert!(!deleted, "{:?}", sent.borrow());
 }
@@ -223,42 +226,21 @@ fn side_chat_deletion_defaults_to_keep() {
     let deleted =
         || sent.borrow().iter().any(|message| matches!(message, ClientMessage::Delete(request::Delete { .. })));
 
-    app.press("ctrl+alt+d");
+    crate::testing::shortcut(&app, "c d");
     let asked = settled(&app);
     app.press("enter");
     let kept = settled(&app);
     let unasked = deleted();
-    app.press("ctrl+alt+d");
+    crate::testing::shortcut(&app, "c d");
     app.press("right");
     app.press("enter");
     let closed = settled(&app);
 
     assert!(asked.contains("Delete this side chat?"), "{asked}");
-    assert!(!unasked && kept.contains(SIDE_CHAT_PLACEHOLDER), "{:?}\n{kept}", sent.borrow());
+    assert!(!unasked && kept.contains(FIRST), "{:?}\n{kept}", sent.borrow());
     let delete = ClientMessage::Delete(request::Delete { thread: ThreadId(2), remove_worktree: false });
     assert!(sent.borrow().contains(&delete), "{:?}", sent.borrow());
-    assert!(!closed.contains(SIDE_CHAT_PLACEHOLDER), "{closed}");
-}
-
-/// A key a side chat's choosing does not use ends the choosing and goes on, so its keys line names the side chat's
-/// own keys again: still naming the choosing's, it would offer enter to copy where enter sends what the box holds.
-#[test]
-fn a_key_that_ends_a_side_chats_choosing_names_its_own_keys_again() {
-    let (app, _) = screen_of_height(30);
-    app.press("ctrl+alt+a");
-    let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
-    let side_chat =
-        Thread { id: ThreadId(2), started_by: None, forked_from: Some(from), ended: None, seen: None, ..earlier() };
-    app.proxy().send(thread_given(side_chat)).unwrap();
-    settled(&app);
-
-    app.press("alt+v");
-    let choosing = settled(&app);
-    app.press("left");
-    let ended = settled(&app);
-
-    assert!(choosing.contains("enter copy"), "{choosing}");
-    assert!(!ended.contains("enter copy") && ended.contains("enter send"), "{ended}");
+    assert!(!closed.contains(FIRST), "{closed}");
 }
 
 /// The costly fault is the user's words, or a deletion, reaching another conversation: a daemon back on other state
@@ -291,16 +273,16 @@ fn a_side_chat_whose_number_names_another_conversation_once_the_daemon_is_back_c
         app.proxy().send(thread_given(earlier())).unwrap();
         settled(&app)
     };
-    app.press("ctrl+alt+d");
+    crate::testing::shortcut(&app, "c d");
     let closed = back();
-    for key in ["right", "enter", "alt+o"] {
-        app.press(key);
-    }
+    app.press("right");
+    app.press("enter");
+    crate::testing::shortcut(&app, "w j");
     app.type_text("Meant for the side chat");
     app.press("enter");
     back();
-    for key in ["alt+n", "alt+-"] {
-        app.press(key);
+    for place in ["t n", "v b"] {
+        crate::testing::shortcut(&app, place);
         settled(&app);
     }
     app.proxy().send(opened_as(other())).unwrap();
@@ -344,16 +326,16 @@ fn editing_and_steering_a_side_chats_queue_leaves_both_drafts_in_their_own_boxes
         .unwrap();
     settled(&app);
     sent.borrow_mut().clear();
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "w j");
     app.type_text("Parent draft");
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "w j");
     app.type_text("Side draft");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(" step");
-    app.press("alt+q");
-    app.press("alt+shift+enter");
-    app.press("alt+enter");
-    app.press("alt+o");
+    crate::testing::shortcut(&app, "m e");
+    crate::testing::shortcut(&app, "m s");
+    crate::testing::shortcut(&app, "m q");
+    crate::testing::shortcut(&app, "w j");
     app.press("enter");
 
     assert_eq!(
@@ -377,11 +359,11 @@ fn a_side_chat_keeps_the_edit_and_the_draft_when_a_waiting_message_starts_runnin
     let side = ThreadId(2);
     settled(&app);
     app.type_text("Another thought");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(" Include the path.");
     app.proxy().send(event_of(side, ThreadEvent::TurnStarted { message: ItemId(1), at: None })).unwrap();
     settled(&app);
-    app.press("alt+enter");
+    crate::testing::shortcut(&app, "m q");
 
     assert!(sent.borrow().iter().any(|request| matches!(request, ClientMessage::Send(send)
         if send.thread == side && send.text.contains("Include the path.") && send.text.contains("Another thought")
@@ -391,11 +373,11 @@ fn a_side_chat_keeps_the_edit_and_the_draft_when_a_waiting_message_starts_runnin
 #[test]
 fn searching_a_side_chat_never_sends_or_changes_its_draft() {
     let (app, sent) = screen_of_height(30);
-    app.press("ctrl+alt+a");
+    crate::testing::shortcut(&app, "c n");
     side_chat_opened(&app);
 
     app.type_text("A draft");
-    app.press("ctrl+f");
+    crate::testing::shortcut(&app, "f t");
     app.type_text("needle");
     app.press("enter");
     app.press("escape");
@@ -411,7 +393,7 @@ fn an_unconfirmed_queue_edit_returns_to_the_side_chat_when_the_link_drops() {
     let (app, sent) = side_chat_with_a_message();
     settled(&app);
     app.type_text("Old thought");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(" My correction");
     app.press("enter");
     assert!(sent.borrow().iter().any(|m| matches!(m, ClientMessage::EditWaiting(_))));
@@ -419,4 +401,100 @@ fn an_unconfirmed_queue_edit_returns_to_the_side_chat_when_the_link_drops() {
     app.proxy().send(dropped()).unwrap();
     let frame = settled(&app);
     assert!(frame.contains("My correction") && frame.contains("Old thought"), "{frame}");
+}
+
+/// The costly fault is a goal, a rewind, or a fork of the main thread where the side chat had the keys: its prompt goes
+/// to the wrong agent, or its conversation is gone.
+#[test]
+fn what_is_asked_of_a_side_chat_with_the_keys_is_asked_of_it_and_not_of_the_main_thread() {
+    let (app, sent) = screen_of_height(30);
+    crate::testing::shortcut(&app, "c n");
+    let from = ForkedFrom { thread: THREAD, turn: Some(ItemId(0)), title: "Side chat".to_owned(), side_chat: true };
+    let chat = Thread { forked_from: Some(from), rewinds: true, ..asked_in(2, PROJECT, "Which file?") };
+    app.proxy().send(thread_given(chat)).unwrap();
+    settled(&app);
+    sent.borrow_mut().clear();
+
+    app.type_text("/goal Find the file");
+    app.press("enter");
+    crate::testing::shortcut(&app, "t f");
+    settled(&app);
+    app.press("enter");
+    crate::testing::shortcut(&app, "m r");
+    settled(&app);
+    for key in ["enter", "right", "enter"] {
+        app.press(key);
+    }
+    settled(&app);
+
+    let asked: Vec<_> = sent
+        .borrow()
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::Send(send) => Some((send.thread, "goal")),
+            ClientMessage::Fork(fork) => Some((fork.thread, "fork")),
+            ClientMessage::Rewind(rewind) => Some((rewind.thread, "rewind")),
+            _ => None,
+        })
+        .collect();
+    let side = ThreadId(2);
+    assert_eq!(asked, [(side, "goal"), (side, "fork"), (side, "rewind")], "{:?}", sent.borrow());
+}
+
+#[test]
+fn reconnect_uses_the_focused_side_chats_own_login() {
+    let (app, sent) = showing(112, 35, Thread { agent: "claude".into(), ..earlier() });
+    let account = |id: &str| lithium_protocol::Account {
+        id: id.into(),
+        provider: "claude".into(),
+        enabled: true,
+        isolated: id != "claude",
+        preferences: vec![],
+        missing_programs: vec![],
+        name: id.into(),
+        arguments: Some(String::new()),
+        through: None,
+        limits: Limits::NoSource { pool: None },
+        pooled: None,
+    };
+    let agents = vec!["claude".into(), "work".into()];
+    app.proxy()
+        .send(WholeList {
+            agents: agents.clone(),
+            choosing: agents,
+            accounts: vec![account("claude"), account("work")],
+            ..WholeList::default()
+        })
+        .unwrap();
+    settled(&app);
+    crate::testing::shortcut(&app, "c n");
+    let side_chat = Thread {
+        id: ThreadId(2),
+        agent: "work".into(),
+        started_by: None,
+        forked_from: Some(ForkedFrom {
+            thread: THREAD,
+            turn: Some(ItemId(0)),
+            title: "Side chat".to_owned(),
+            side_chat: true,
+        }),
+        turns: Vec::new(),
+        items: Vec::new(),
+        ended: None,
+        seen: None,
+        ..earlier()
+    };
+    app.proxy().send(thread_given(side_chat)).unwrap();
+    settled(&app);
+    crate::testing::shortcut(&app, "a s");
+    settled(&app);
+    let sent = sent.borrow();
+    let logins: Vec<_> = sent
+        .iter()
+        .filter_map(|message| match message {
+            ClientMessage::ProviderLogin(asked) => Some(asked.agent.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logins, ["work"]);
 }

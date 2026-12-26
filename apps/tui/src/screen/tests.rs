@@ -30,7 +30,7 @@ mod status;
 
 fn palette_open(app: &TestApp, title: &str, thread: u64) {
     use lithium_protocol::FoundThread;
-    app.press("alt+k");
+    crate::testing::shortcut(app, "f f");
     app.type_text(title);
     app.advance(search::PAUSE);
     let request = searched().pop().expect("nothing was searched for");
@@ -146,11 +146,6 @@ fn notes(id: u64) -> Thread {
     thread
 }
 
-fn above_box(frame: &str) -> &str {
-    let rows: Vec<&str> = frame.lines().collect();
-    rows[box_top(frame).unwrap() - 1].trim()
-}
-
 fn new_thread(agent: Option<&str>, folder: &str) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     starting(80, 24, StartPage::New { agent: agent.map(str::to_owned), folder: folder.to_owned() })
 }
@@ -158,6 +153,7 @@ fn new_thread(agent: Option<&str>, folder: &str) -> (TestApp, Rc<RefCell<Vec<Cli
 fn start(agent: Option<&str>, folder: &str) -> ClientMessage {
     ClientMessage::Start(request::Start {
         agent: agent.map(str::to_owned),
+        selection: None,
         folder: folder.to_owned(),
         worktree: None,
         first: None,
@@ -181,6 +177,7 @@ fn delegating() -> (Thread, Thread, WholeList) {
     parent.tasks.push(lithium_protocol::Task {
         id: 1,
         child: ThreadId(5),
+        child_message: None,
         machine: None,
         member: None,
         title: "Write the notes".to_owned(),

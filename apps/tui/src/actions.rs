@@ -11,6 +11,7 @@ use crate::keys::{key_named, press};
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
 use crate::window::Window;
+use lithium_client::agents::thread_title;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::GitAct;
 use lithium_client::git_actions::{self, GitActions, Outcome, Pending, Read, Said};
@@ -55,8 +56,7 @@ impl Actions {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
-        let message =
-            Textarea::new(app).bind("shift+enter", EditorAction::Newline).bind("alt+enter", EditorAction::Newline);
+        let message = crate::keys::multiline(app).bind("alt+enter", EditorAction::Newline);
         message.placeholder(git_actions::MESSAGE_ASKS);
         let message_box = View::new(app)
             .border(BorderStyle::Rounded)
@@ -464,7 +464,7 @@ impl Dialog for Actions {
     }
 
     fn opened_by(&self) -> Option<Command> {
-        Some(Command::Git)
+        (self.confirming.is_none() && !self.actions.reviewing()).then_some(Command::Git)
     }
 
     fn about_the_thread(&self) -> bool {
@@ -523,7 +523,7 @@ impl Dialog for Actions {
         let Some(thread) = around.thread() else { return };
         let folder = one_line(app, &folder_as_shown(&thread.folder, around.home()));
         let (down, reachable) = (around.down(), around.reachable());
-        Actions::draw(self, app, &thread.title(), &folder, down, reachable);
+        Actions::draw(self, app, &thread_title(&thread), &folder, down, reachable);
     }
 }
 
@@ -578,7 +578,7 @@ mod tests {
 
     fn on_default_branch(width: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
         let (app, sent) = showing(width, 24, earlier());
-        app.press("alt+g");
+        crate::testing::shortcut(&app, "g g");
         let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };
@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn the_file_left_out_of_a_commit_is_the_one_marked_on_screen() {
         let (app, sent) = showing(100, 24, earlier());
-        app.press("alt+g");
+        crate::testing::shortcut(&app, "g g");
         let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };
@@ -660,7 +660,7 @@ mod tests {
     #[test]
     fn a_reading_answered_again_after_a_fetch_is_the_one_acted_on() {
         let (app, sent) = showing(100, 24, earlier());
-        app.press("alt+g");
+        crate::testing::shortcut(&app, "g g");
         let ClientMessage::GitStatus(request::GitStatus { .. }) = last(&sent) else {
             panic!("not asked: {:?}", last(&sent))
         };

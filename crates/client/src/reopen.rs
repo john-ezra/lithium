@@ -1,8 +1,7 @@
-//! An update replaces an app with the one it installed, as T3 Code's desktop app opens itself again after one. The new
-//! program opens on the page the user was on, with what was typed and no daemon has taken. That passes through a file
-//! of the leaving program's own in the state directory, which the new program removes once it has it, so that a
-//! program that cannot open loses nothing. Every app writes and reads the same file, so either can take up what the
-//! other left.
+//! An update replaces an app with the one it installed. The new program opens on the page the user was on, with what
+//! was typed and no daemon has taken. That passes through a file of the leaving program's own in the state directory,
+//! which the new program removes once it has it, so that a program that cannot open loses nothing. Every app writes and
+//! reads the same file, so either can take up what the other left.
 
 use crate::daemons::{Daemons, Untaken};
 use crate::files::write_whole;

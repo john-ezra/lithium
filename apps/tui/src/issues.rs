@@ -53,6 +53,10 @@ impl Fit for TerminalFit<'_> {
 }
 
 impl Issues {
+    pub fn shows_key(&self) -> bool {
+        self.state.shows_key()
+    }
+
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let status = Text::new(app, "").wrap(WrapMode::None);
@@ -70,7 +74,7 @@ impl Issues {
         self.view.visible(true);
     }
 
-    /// At the key that connects Linear, of the daemon on `on`.
+    /// Key entry uses the local daemon, including on a page from another machine.
     pub fn show_key(&mut self, on: Machine) {
         self.state.open(on, true);
         self.view.visible(true);
@@ -226,7 +230,11 @@ impl Dialog for Issues {
         let here = Here { thread, linked: &linked, project, starts: !around.starting() };
         let asked = match back && self.state.stage() == Stage::Issues {
             true => Some(Request::Back),
-            false => self.state.key(&press(key), &here, around.reachable()),
+            false => self.state.key(
+                &press(key),
+                &here,
+                if self.state.shows_key() { around.up(self.state.on()) } else { around.reachable() },
+            ),
         };
         self.asked(asked, around)
     }
@@ -246,7 +254,7 @@ impl Dialog for Issues {
         Some(PointerAction::Marked)
     }
 
-    fn paste(&mut self, _: &App, text: &str) -> DialogOutcome {
+    fn paste(&mut self, _: &App, text: &str, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         self.state.paste(text);
         DialogOutcome::Took
     }
@@ -256,7 +264,13 @@ impl Dialog for Issues {
         let project = project.as_ref().map(|(id, title)| (*id, title.as_str()));
         let here = Here { thread, linked: &linked, project, starts: !around.starting() };
         let machine = around.machine_named(app, self.state.on());
-        Issues::draw(self, app, &here, machine.as_deref(), around.down(), around.reachable());
+        let (down, reachable) = if self.state.shows_key() {
+            let up = around.up(self.state.on());
+            ((!up).then_some("offline"), up)
+        } else {
+            (around.down(), around.reachable())
+        };
+        Issues::draw(self, app, &here, machine.as_deref(), down, reachable);
     }
 }
 
@@ -318,7 +332,7 @@ mod tests {
     #[test]
     fn the_key_shows_only_as_dots_and_an_issue_chosen_links_to_the_thread_shown() {
         let (app, sent) = listing(100, 24, threads());
-        in_settings(&app, &["Source control & issues"]);
+        in_settings(&app, &["Linear"]);
         assert_eq!(asked(&sent), LinearAsk::Status);
         answer(&app, &sent, LinearAnswer::Status { status: LinearStatus::default() });
         app.paste(KEY);
@@ -327,7 +341,7 @@ mod tests {
         app.press("enter");
         assert_eq!(asked(&sent), LinearAsk::Connect { key: KEY.to_owned() });
         (0..2).for_each(|_| app.press("escape"));
-        app.press("alt+i");
+        crate::testing::shortcut(&app, "p i");
         settled(&app);
         assert_eq!(asked(&sent), LinearAsk::Status);
         let project = project_of(PROJECT);

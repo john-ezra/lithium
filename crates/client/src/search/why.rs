@@ -29,11 +29,7 @@ pub struct Standing {
 pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str> {
     let entry = entry_of(command);
     if !entry.offered(standing.place) {
-        return Some(if entry.place == CommandPlace::List {
-            "Open the projects list"
-        } else {
-            "Focus the conversation"
-        });
+        return Some("Focus the conversation");
     }
     if entry.place != CommandPlace::Anywhere && standing.covered {
         return Some("Close the current dialog first");
@@ -54,25 +50,32 @@ pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str
         return Some(own);
     }
     Some(match command {
+        Command::FormGroup | Command::JoinGroup if standing.reachable => "This machine already belongs to a group",
+        Command::AddToMachine => "No other machine can take this project",
         Command::Back | Command::Forward => "No further history",
         Command::PreviousThread | Command::NextThread => "No other thread to open",
         Command::PreviousProject | Command::NextProject => "No other project to open",
         Command::Focus(_) => "No pane in that direction",
         Command::NextPane | Command::PreviousPane | Command::ZoomPane | Command::ResizePane(_) => "Open another pane",
+        Command::MovePane(_) | Command::SwapPane | Command::RotateSplit | Command::EqualizePanes | Command::Resize => {
+            "Open another pane"
+        }
+        Command::UndoArrangement => "No arrangement to undo",
+        Command::ChoosePane if standing.thread => "Focus a pane beside the conversation",
         Command::Jump(_) => "No thread in this position",
-        Command::SendNow => "Needs a waiting message and a running turn",
+        Command::SendNow => "Needs a waiting message that matches the running turn’s settings",
         Command::EditQueued => "No waiting message",
         Command::Queue | Command::SendAndNew | Command::SendInBackground => "Write a message first",
         Command::OpenImage => "Attach an image first",
         Command::AddToChat | Command::DeleteSideChat => "Focus a side chat",
-        Command::TerminalNew | Command::TerminalClose | Command::TerminalScroll(_) => "Focus a terminal",
+        Command::TerminalNew | Command::TerminalScroll(_) | Command::HidePane => "Focus a terminal",
         Command::PullRequest => "No pull request here",
         Command::Review => "No approval or question waiting",
         Command::Stop => "No running turn",
         Command::PreviousTurn => "No previous turn",
         Command::NextTurn => "No next turn",
         Command::Rewind | Command::Fork => "Needs a previous turn",
-        _ if entry.owner == Owner::List => "Choose a suitable row in Projects",
+        _ if entry.owner_in(standing.place) == Owner::List => "Choose a suitable row in Projects",
         _ if entry.owner == Owner::Pane => "Focus the matching pane",
         _ if !standing.thread => "Open a thread first",
         _ if !standing.reachable => "Reconnect to the machine",
@@ -84,5 +87,7 @@ pub fn unavailable(command: Command, standing: &Standing) -> Option<&'static str
 /// Whether search names the page's thread as what the command acts on, where nothing nearer to it is its target: a
 /// command that works anywhere acts on no thread, and the usage and pairing dialogs on none either.
 pub fn acts_on_page(command: Command) -> bool {
-    entry_of(command).place != CommandPlace::Anywhere && !matches!(command, Command::Usage | Command::Pair)
+    entry_of(command).place != CommandPlace::Anywhere
+        && command != Command::Usage
+        && entry_of(command).owner != Owner::Dialog(crate::keys::DialogKind::Machines)
 }

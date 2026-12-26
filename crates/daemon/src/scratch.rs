@@ -34,7 +34,8 @@ impl Scratch {
                     eprintln!("lithiumd: threads without a project are off, as its home is inside a Git repository");
                     Some(Some(top))
                 }
-                WorkTree::Outside => Some(None),
+                // With no Git installed, nothing shows a thread's folder as part of the repository around it.
+                WorkTree::Outside | WorkTree::Unread => Some(None),
                 // No answer, as from a Git that overran its limit, is asked for again the next time.
                 WorkTree::Unsaid => return Err(unavailable()),
             };
@@ -44,7 +45,7 @@ impl Scratch {
             return Err(format!(
                 "threads without a project are off because Lithium's home {home} is inside the Git repository \
                  {top}. If that repository was made by mistake, move {top}/.git out of the way; otherwise point \
-                 LITHIUM_HOME at a folder outside it. Then restart lithiumd."
+                 LITHIUM_HOME at a folder outside it. Then restart the daemon."
             ));
         }
         resolved(&self.home.scratch()).into_os_string().into_string().map_err(|_| unavailable())

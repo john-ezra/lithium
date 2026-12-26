@@ -46,7 +46,7 @@ impl Installer {
         let Self::Mise { tool, .. } = self else { return Ok(()) };
         Err(format!(
             "mise installed this copy of Lithium, as {tool}, and removes its programs: use mise unuse or mise \
-             uninstall. lithiumd service uninstall removes the login service."
+             uninstall. lithium service uninstall removes the login service."
         ))
     }
 
@@ -66,11 +66,6 @@ impl Installer {
     pub fn home(&self) -> Option<&Path> {
         let Self::Script { versions, .. } = self else { return None };
         versions.parent()
-    }
-
-    /// What the install script is told so that it sets up this owner again. Its own folders need nothing said.
-    pub fn option(&self) -> Option<&'static str> {
-        matches!(self, Self::MisePackages { .. }).then_some("--mise")
     }
 
     /// The install script's links to this installation's programs, for each of `programs` in each of `folders`. mise

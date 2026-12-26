@@ -76,8 +76,8 @@ impl Agent for Asking {
             let answer = loop {
                 match turn.from_user().await {
                     FromUser::Answer { request: answered, answer } if answered == request.id() => break answer,
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => {}
                     FromUser::Interrupt => return Ok(()),
+                    _ => {}
                 }
             };
             let reply = turn.start_item(ItemKind::AssistantText, &format!("{answer:?}"));
@@ -123,7 +123,7 @@ fn a_rejoining_viewer_cannot_report_an_approval_answered_while_it_was_away() {
         asking(&mut client, &mut thread).await;
         for (path, name) in [(&owner, "Owner"), (&viewer, "Viewer")] {
             let (code, address) = crate::client::code_from(&hub, name).await;
-            let pair = MachinesRequest::Pair { name: "Hub".into(), address, alternates: vec![], code };
+            let pair = MachinesRequest::Pair { kind: None, name: "Hub".into(), address, alternates: vec![], code };
             assert_eq!(Client::ask_machines(&path.0, &pair).await, MachinesAnswer::Done);
         }
         (client, thread)
@@ -318,7 +318,13 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
 
 fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
     let (started_by, project, rewinds) = (started.started_by, started.project, started.rewinds);
-    Thread { started_by, project, limits: Limits::NoSource, rewinds, ..Thread::new(started.id, agent, folder) }
+    Thread {
+        started_by,
+        project,
+        limits: Limits::NoSource { pool: None },
+        rewinds,
+        ..Thread::new(started.id, agent, folder)
+    }
 }
 
 fn said(id: u64, text: &str, send_id: SendId) -> Item {
@@ -667,6 +673,7 @@ async fn a_start_that_names_no_agent_starts_the_thread_on_the_first_one_register
     let started = client
         .opened(request::Start {
             agent: None,
+            selection: None,
             folder: temp_folder(),
             worktree: None,
             first: None,
@@ -707,6 +714,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
     for message in [
         ClientMessage::Start(request::Start {
             agent: Some("codex".to_owned()),
+            selection: None,
             folder: temp_folder(),
             worktree: None,
             first: None,
@@ -714,6 +722,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
         }),
         ClientMessage::Start(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: "relative/path".to_owned(),
             worktree: None,
             first: None,
@@ -721,6 +730,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
         }),
         ClientMessage::Start(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: MISSING.to_owned(),
             worktree: None,
             first: None,
@@ -728,6 +738,7 @@ async fn a_start_or_open_the_daemon_cannot_carry_out_is_refused_and_the_connecti
         }),
         ClientMessage::Start(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: file.to_str().unwrap().to_owned(),
             worktree: None,
             first: None,
@@ -1125,8 +1136,8 @@ impl Agent for Waking {
                         turn.complete(reply);
                         return Ok(());
                     }
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => {}
                     FromUser::Interrupt => return Ok(()),
+                    _ => {}
                 }
             }
         })

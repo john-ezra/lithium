@@ -16,6 +16,7 @@ pub use login::take_login_environment;
 use crate::machines::Own;
 use lithium_protocol::machines::{MachineKind, ReachableBy, SHARED_PORT};
 use lithium_protocol::{canonical, started_as};
+use lithium_update::command_name;
 use manager::Manager;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -25,8 +26,10 @@ pub const COMMAND: &str = "service";
 
 pub const LOGIN: &str = "--login";
 
-const HELP: &str = "\
-Usage: lithiumd service <command>
+fn help(lithium: &str) -> String {
+    format!(
+        "\
+Usage: {lithium} service <command>
 
   install [--kind <kind>]  Start the daemon now and at login
   install --keep-settings  Take over the installed service, settings kept
@@ -34,8 +37,8 @@ Usage: lithiumd service <command>
   uninstall                Stop and remove the service
 
 Kinds: controller (send), worker (receive), both
-A fresh service starts locally. Choosing a kind on a new machine lets
-your own Tailscale devices pair without a code when Tailscale is installed.
+Your Tailscale devices can discover a fresh service. Giving --kind on a
+new machine lets them request pairing. Approve requests with lithiumd pair.
 After a reboot, you may need to sign in before connecting remotely.
 
 install sets the service's LITHIUM_LISTEN, LITHIUM_HOME and LITHIUM_SOCKET
@@ -44,7 +47,9 @@ ones the installed service has, for an installation that takes it over. A
 service turned off at login stays off, and is not started.
 
 Installing again restarts the service. A restart ends running turns and
-processes in thread terminals.";
+processes in thread terminals."
+    )
+}
 
 const KEEP_SETTINGS: &str = "--keep-settings";
 
@@ -54,10 +59,11 @@ const SETTINGS: [&str; 4] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET",
 const PATHS: [&str; 2] = ["LITHIUM_HOME", "LITHIUM_SOCKET"];
 
 pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
+    let lithium = command_name();
     let args: Vec<_> = args.collect();
     let words: Vec<_> = args.iter().map(|word| word.to_str().unwrap_or_default()).collect();
     if words.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-        println!("{HELP}");
+        println!("{}", help(lithium));
         return ExitCode::SUCCESS;
     }
     let done = match words[..] {
@@ -78,7 +84,7 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
                 ["install" | "restart" | "uninstall", ..] => "unexpected service argument",
                 _ => "unknown service command",
             };
-            eprintln!("lithiumd: {reason}\n\nRun 'lithiumd service --help' for usage.");
+            eprintln!("{lithium}: {reason}\n\nRun '{lithium} service --help' for usage.");
             return ExitCode::FAILURE;
         }
     };
@@ -88,7 +94,7 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("lithiumd: {error}");
+            eprintln!("{lithium}: {error}");
             ExitCode::FAILURE
         }
     }
@@ -160,7 +166,7 @@ pub(crate) fn require_restartable() -> Result<(), String> {
         return Ok(());
     }
     if !running_as_service() {
-        return Err("Finish active work, stop the foreground daemon and start lithiumd again after updating.".into());
+        return Err("Finish active work, stop the foreground daemon and start it again after updating.".into());
     }
     service()?.installed()
 }
@@ -232,6 +238,74 @@ pub(crate) fn service() -> Result<Service, String> {
 }
 
 impl Service {
+    pub(crate) fn log(&self) -> String {
+        self.manager.log(&self.home, &self.name)
+    }
+
+    pub(crate) async fn check_startup(&self) -> Result<bool, String> {
+        if !self.file.try_exists().map_err(|error| format!("Cannot check the login service ({error})"))? {
+            return Ok(false);
+        }
+        let mut command = tokio::process::Command::from(self.manager.query(&self.name));
+        let output = command
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|error| format!("Cannot check startup at login ({error})"))?;
+        self.manager.startup_state(&self.name, output)
+    }
+
+    /// An enabled service starts with its saved paths, even when a shell points the apps elsewhere.
+    #[cfg(unix)]
+    pub(crate) fn check_paths(&self, home: &Path, socket: &Path) -> Result<(), (String, String)> {
+        let lithium = command_name();
+        let review = || {
+            format!(
+                "Review the service file. To replace it, run '{lithium} service install' with all desired settings \
+                 when idle."
+            )
+        };
+        let text = std::fs::read_to_string(&self.file)
+            .map_err(|error| (format!("Cannot read the service file ({error})"), review()))?;
+        let program =
+            self.manager.program(&text).ok_or_else(|| ("Cannot identify the service's lithiumd.".into(), review()))?;
+        let settings = self
+            .manager
+            .settings(text.as_bytes())
+            .map_err(|_| ("Cannot read the login service settings.".into(), review()))?;
+        let same = |a: &Path, b: &Path| a == b || matches!((canonical(a), canonical(b)), (Ok(a), Ok(b)) if a == b);
+        if !std::env::current_exe().is_ok_and(|daemon| same(&program, &daemon)) {
+            return Err((
+                format!("The login service starts a different or missing daemon at {}", program.display()),
+                format!(
+                    "To use this installation, finish active work and run '{lithium} service install {KEEP_SETTINGS}' \
+                     from your terminal."
+                ),
+            ));
+        }
+        let saved = |key| settings.iter().find(|(name, _)| *name == key).map(|(_, value)| PathBuf::from(value));
+        let kept = saved("LITHIUM_HOME").unwrap_or_else(|| self.home.join(".lithium"));
+        if !same(&kept, home) {
+            return Err((
+                format!("The service uses a different LITHIUM_HOME ({})", kept.display()),
+                "Set LITHIUM_HOME in this shell to the service's data folder and check again.".into(),
+            ));
+        }
+        let kept = saved("LITHIUM_SOCKET").unwrap_or_else(lithium_local::usual_socket_path);
+        if !same(&kept, socket) {
+            return Err((
+                format!("The service uses a different LITHIUM_SOCKET ({})", kept.display()),
+                "Use the service's socket in this shell and check again.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn log_file(&self) -> Option<PathBuf> {
+        matches!(self.manager, Manager::Launchd).then(|| self.manager.log_file(&self.home, &self.name))
+    }
+
     fn configure(&self, program: &Path, kind: Option<MachineKind>) -> Result<String, String> {
         // Read as the daemon reads it, so that no service is written whose daemon would refuse to start.
         crate::machines::listen_addresses()?;
@@ -269,9 +343,9 @@ impl Service {
             Ok(had) => had,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(format!(
-                    "the service {} is not installed, so it has no settings to keep: lithiumd service install \
-                     installs it",
-                    self.name
+                    "the service {} is not installed, so it has no settings to keep: {} service install installs it",
+                    self.name,
+                    command_name()
                 ));
             }
             Err(error) => return Err(format!("cannot read {}: {error}", self.file.display())),
@@ -279,9 +353,10 @@ impl Service {
         let settings = self.manager.settings(&had).map_err(|why| {
             format!(
                 "cannot keep the settings of the service {}, written in {}: {why}. Nothing was changed. To write the \
-                 service anew, run lithiumd service install with every setting it should have.",
+                 service anew, run {} service install with every setting it should have.",
                 self.name,
-                self.file.display()
+                self.file.display(),
+                command_name()
             )
         })?;
         let at_login = self.manager.enabled(&self.name).map_err(|why| {
@@ -302,7 +377,7 @@ impl Service {
              the daemon starts when an interface opens. Its log: {}\nOnce turned on, it runs with {kept}",
             self.name,
             program.display(),
-            self.manager.log(&self.home, &self.name)
+            self.log()
         ))
     }
 
@@ -312,7 +387,7 @@ impl Service {
             "The service {} starts {} now and at login. Its log: {}\n{}",
             self.name,
             program.display(),
-            self.manager.log(&self.home, &self.name),
+            self.log(),
             settings
         ))
     }
@@ -344,9 +419,11 @@ impl Service {
     fn installed(&self) -> Result<(), String> {
         match self.file.try_exists() {
             Ok(true) => Ok(()),
-            Ok(false) => {
-                Err(format!("the service {} is not installed: lithiumd service install installs it", self.name))
-            }
+            Ok(false) => Err(format!(
+                "the service {} is not installed: {} service install installs it",
+                self.name,
+                command_name()
+            )),
             Err(error) => Err(format!("cannot tell whether {} is there: {error}", self.file.display())),
         }
     }
@@ -355,7 +432,11 @@ impl Service {
 fn settings() -> Result<Vec<(&'static str, String)>, String> {
     let mut settings = Vec::new();
     for variable in SETTINGS {
-        let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) else { continue };
+        // An explicit empty address list opts out of automatic Tailscale discovery.
+        let Some(value) = std::env::var_os(variable).filter(|value| variable == "LITHIUM_LISTEN" || !value.is_empty())
+        else {
+            continue;
+        };
         let value = if PATHS.contains(&variable) {
             std::path::absolute(&value)
                 .map_err(|error| format!("cannot name {variable} from the root: {error}"))?
@@ -374,7 +455,7 @@ fn settings() -> Result<Vec<(&'static str, String)>, String> {
 
 /// Tells the user what the service runs with, so that a setting dropped by leaving it out is seen.
 fn given(settings: &[(&str, String)], on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
-    let named = settings.iter().any(|(variable, _)| *variable == "LITHIUM_LISTEN");
+    let named = settings.iter().any(|(variable, value)| *variable == "LITHIUM_LISTEN" && !value.is_empty());
     format!(
         "It runs with {}. Each install sets these anew, from its own environment only: to change one, run it \
          again with every one the service should have. {}",
@@ -394,12 +475,14 @@ fn shown(settings: &[(&str, String)]) -> String {
 fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -> String {
     let tailnet = format!("this machine's Tailscale address, port {SHARED_PORT}");
     let defaulted = "Tailscale is installed here and LITHIUM_LISTEN is not set";
+    let discovery = "Your Tailscale devices can discover this machine. Pairing is disabled.";
     let own = match stored {
         Err(why) => {
             return format!("It cannot read this machine's kind, so it listens nowhere. {why}");
         }
         Ok(None) if on_tailnet || !named => {
-            return "This machine is local only. Choose Connect a machine when you want to share work.".to_owned();
+            let state = if on_tailnet { discovery } else { "This machine is local only." };
+            return format!("{state} Choose Form or join a group to share work.");
         }
         Ok(own) => own.unwrap_or_default(),
     };
@@ -413,9 +496,7 @@ fn reached(named: bool, on_tailnet: bool, stored: Result<Option<Own>, String>) -
     }
     let Some(by) = own.by else {
         return match (on_tailnet, named) {
-            (true, _) if own.lan == Some(false) => {
-                "This machine is local only. Choose Connect a machine to share work.".to_owned()
-            }
+            (true, _) if own.lan == Some(false) => discovery.to_owned(),
             (true, _) => format!(
                 "{defaulted}: it listens for other machines at {tailnet}. To have it listen elsewhere, install it with \
                  LITHIUM_LISTEN set; lithium pair --reachable-by sets how a machine pairs with it, and holds over \

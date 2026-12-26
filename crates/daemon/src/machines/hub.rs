@@ -1,13 +1,13 @@
 //! The existing roster file is the commit point for group administration. Moving the
 //! hub first freezes changes here, then retires this writer before notifying the next.
-use super::exchange::{Answer, Request};
+use super::exchange::{Answer, Request, ask_direct};
 use super::noise::{PublicKey, random_id};
 use super::preferences::Preferences;
 use super::projects::Definitions;
 use super::roster::{MemberName, Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, files, lock, named, said};
-use lithium_protocol::configuration::{DistributionChange, SkillDistribution};
-use lithium_protocol::machines::{HubAction, MachineKind, MachinesAnswer};
+use lithium_protocol::configuration::{DistributionChange, Publication, SkillDistribution};
+use lithium_protocol::machines::{GroupPreview, HubAction, MachineKind, MachinesAnswer};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -21,6 +21,9 @@ pub(super) struct Authority {
     pub group: [u8; 16],
     pub hub: PublicKey,
     pub revision: u64,
+    // The revision that chose this source. Existing groups keep their original history at zero.
+    #[serde(default)]
+    pub publication: u64,
     pub succession: super::succession::Succession,
     pub preferences: Preferences,
     pub projects: Definitions,
@@ -28,18 +31,62 @@ pub(super) struct Authority {
     pub distribution: SkillDistribution,
 }
 
+impl Authority {
+    pub(super) fn publication(&self) -> Publication {
+        Publication { group: self.group, number: self.publication }
+    }
+}
+
 fn unselected(distribution: &SkillDistribution) -> bool {
     distribution.source.is_none() && distribution.enabled.is_empty()
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct Candidate {
+    pub key: PublicKey,
+    pub kind: MachineKind,
+    pub name: String,
+    pub address: Option<SocketAddr>,
+    pub device: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Published {
+    pub value: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) enum Change {
     Distribute(Box<DistributionChange>),
+    ProviderDefault {
+        provider: String,
+        key: lithium_protocol::ProviderSetting,
+        expected: Option<Published>,
+        value: Option<String>,
+    },
     Environment(Box<super::projects::environment::Change>),
-    Project { owner: PublicKey, project: lithium_protocol::ProjectId, change: lithium_protocol::request::ProjectChange },
-    Preferences { target: PublicKey, action: lithium_protocol::preferences::PreferenceAction },
-    Admit { key: PublicKey, name: String, address: Option<SocketAddr>, device: Option<String> },
-    Remove { key: PublicKey },
+    Project {
+        owner: PublicKey,
+        project: lithium_protocol::ProjectId,
+        change: lithium_protocol::request::ProjectChange,
+    },
+    Preferences {
+        target: PublicKey,
+        action: lithium_protocol::preferences::PreferenceAction,
+    },
+    Admit(Candidate),
+    // A hub predating review must refuse the request instead of ignoring a condition on Admit.
+    Approve {
+        candidate: Candidate,
+        expected: GroupPreview,
+    },
+    Kind {
+        key: PublicKey,
+        kind: MachineKind,
+    },
+    Remove {
+        key: PublicKey,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +96,8 @@ pub(super) enum Operation {
     Prepare { roster: Box<Shared> },
     // Earlier hubs would accept the move but discard the unknown distribution field.
     PrepareWithSkills { roster: Box<Shared> },
+    PrepareWithProviderDefaults { roster: Box<Shared> },
+    StoreLibrary { packet: Box<super::library::Packet> },
     Transfer { roster: Box<Shared> },
 }
 
@@ -110,7 +159,12 @@ impl Roster {
         Ok(())
     }
 
-    fn accept_change(&mut self, own: PublicKey, caller: PublicKey, change: Change) -> Result<(), String> {
+    pub(super) fn accept_change(&mut self, own: PublicKey, caller: PublicKey, change: Change) -> Result<(), String> {
+        if let Change::Approve { expected, .. } = &change
+            && self.group_preview().as_ref() != Some(expected)
+        {
+            return Err(super::review::CHANGED.into());
+        }
         if let Change::Preferences { target, .. } = &change
             && *target != own
             && !self.is_member(target)
@@ -121,25 +175,56 @@ impl Roster {
         let authority = self.authority_mut(own)?;
         match change {
             Change::Distribute(change) => {
-                if authority.distribution != change.expected {
+                if authority.distribution != change.expected || !authority.publication().accepts(change.publication) {
                     return Err("Skill distribution changed. Refresh and review the machines again.".into());
                 }
                 authority.distribution = change.desired;
+            }
+            Change::ProviderDefault { provider, key, expected, value } => {
+                if !matches!(provider.as_str(), "claude" | "codex")
+                    || value.as_ref().is_some_and(|v| !key.accepts(&provider, v))
+                {
+                    return Err("Choose a supported provider preference.".into());
+                }
+                let defaults = authority.preferences.providers.entry(provider).or_default();
+                if defaults.get(&key) != expected.as_ref().map(|e| &e.value) {
+                    return Err("The group default changed. Review it and try again.".into());
+                }
+                defaults.insert(key, value);
             }
             Change::Environment(change) => authority.projects.change_environment(caller, *change)?,
             Change::Preferences { target, action } => {
                 authority.preferences.publish(target, action, |key| key == own || members.contains(&key))?
             }
             Change::Project { owner, project, change } => authority.projects.edit(owner, project, change)?,
-            Change::Admit { key, name, address, device } => {
+            Change::Admit(candidate) | Change::Approve { candidate, .. } => {
+                let Candidate { key, kind, name, address, device } = candidate;
                 named(&name)?;
                 if key == own {
                     return Err("The hub is already in this group.".into());
                 }
+                let existing = self.is_member(&key);
                 self.join(key, MemberName::Found(name), address)?;
+                if !existing {
+                    self.is_kind(key, kind);
+                }
                 if let Some(id) = device {
                     self.identify(key, &id);
                 }
+            }
+            Change::Kind { key, kind } => {
+                if key != own && !members.contains(&key) {
+                    return Err(NOT_A_MEMBER.into());
+                }
+                if kind == MachineKind::Worker {
+                    if key == own {
+                        return Err("Move the hub before making it a Worker.".into());
+                    }
+                    if authority.distribution.source.as_ref() == Some(&key.member_id()) {
+                        authority.distribution = SkillDistribution::default();
+                    }
+                }
+                self.is_kind(key, kind);
             }
             Change::Remove { key } => {
                 if key == own {
@@ -175,7 +260,7 @@ impl Machines {
     }
 
     pub(super) fn require_listener(&self) -> Result<(), String> {
-        if lock(&self.listening).is_empty() {
+        if self.discovery_only() || lock(&self.listening).is_empty() {
             return Err("Enable listening on this machine before making it the hub.".into());
         }
         Ok(())
@@ -188,6 +273,7 @@ impl Machines {
             succession: self.succession(&group)?,
             hub: own,
             revision: 1,
+            publication: 1,
             preferences: self.initial_preferences()?,
             projects: Definitions::default(),
             distribution: SkillDistribution::default(),
@@ -203,16 +289,24 @@ impl Machines {
         let summary = match action {
             HubAction::Status => {
                 let own = files::read_key(&self.directory).map_err(said)?.map(|k| k.public());
-                format!("Hub · {}", self.roster()?.hub_name(own))
+                let roster = self.roster()?;
+                let mut lines = vec![format!("Hub · {}", roster.hub_name(own))];
+                lines.extend(self.group_trust(&roster, own).notices());
+                lines.join("\n")
             }
             HubAction::Create => {
                 self.require_listener()?;
+                if self.standing().kind == MachineKind::Worker {
+                    return Err("A Worker cannot be the hub. Set this machine to Both or Controller first.".into());
+                }
                 let own = self.key()?.public();
                 self.change(|roster| {
                     if roster.hub().is_some() {
                         return Err("This machine already belongs to a group.".into());
                     }
                     roster.authority = Some(self.new_group(own)?);
+                    roster.identify_self(own, "");
+                    roster.is_kind(own, self.standing().kind);
                     Ok(())
                 })?;
                 "Created a group with this machine as hub.".into()
@@ -222,6 +316,9 @@ impl Machines {
                 self.require_listener()?;
                 let own = self.key()?.public();
                 self.change(|roster| {
+                    if !roster.full(own) {
+                        return Err(super::kind::DENIED.into());
+                    }
                     let mut authority = roster.authority.clone().ok_or("No synchronized group to recover.")?;
                     if authority.hub == own {
                         return Err("This machine is already the hub.".into());
@@ -230,17 +327,20 @@ impl Machines {
                     authority.succession = self.succession(&authority.group)?;
                     authority.hub = own;
                     authority.revision = 1;
+                    authority.publication = 1;
                     // Joining the replacement group cannot grant access to the previous group's library.
                     authority.distribution = SkillDistribution::default();
                     roster.leave_for_replacement();
                     roster.authority = Some(authority);
+                    roster.identify_self(own, "");
+                    roster.is_kind(own, self.standing().kind);
                     Ok(())
                 })?;
                 lock(&self.codes).clear();
                 "Recovered the last confirmed settings into a new group. Have each returning machine join with a new code.".into()
             }
             HubAction::Rejoin { name, address, alternates, code } => {
-                self.pair_code(name, address, alternates, &code, true).await?;
+                self.pair_code(name, address, alternates, &code, super::CodeUse::Replace).await?;
                 "Joined the replacement group. Local files and threads stayed here.".into()
             }
         };
@@ -255,7 +355,7 @@ impl Machines {
     pub(super) async fn administer(&self, change: Change) -> Result<Roster, String> {
         let own = self.key()?.public();
         let roster = self.roster()?;
-        let &Authority { hub, group, .. } = roster.authority.as_ref().ok_or("Create or join a group first.")?;
+        let &Authority { hub, group, .. } = roster.authority.as_ref().ok_or("Form or join a group first.")?;
         if hub == own {
             return self.commit_change(own, group, change);
         }
@@ -264,10 +364,15 @@ impl Machines {
             return Err(UNAVAILABLE.into());
         }
         let addresses = roster.of(&hub).ok_or(UNAVAILABLE)?.entry.dialed_at();
+        let unavailable = if matches!(change, Change::Approve { .. }) {
+            "The hub did not approve the invitation. Check that it is online and running an up-to-date version of Lithium."
+        } else {
+            UNAVAILABLE
+        };
         let answer =
             self.ask(&hub, addresses, &Request::Hub { operation: Box::new(Operation::Change { group, change }) }).await;
-        let Ok(Answer::Hub { result }) = answer else { return Err(UNAVAILABLE.into()) };
-        let Outcome::Applied(shared) = result? else { return Err(UNAVAILABLE.into()) };
+        let Ok(Answer::Hub { result }) = answer else { return Err(unavailable.into()) };
+        let Outcome::Applied(shared) = result? else { return Err(unavailable.into()) };
         self.take(hub, *shared)
     }
 
@@ -285,6 +390,11 @@ impl Machines {
         let taken = self.rewrite(|roster| {
             if roster.group_id() != Some(group) || !(caller == own || roster.enabled(caller)) {
                 return Err(NOT_A_MEMBER.into());
+            }
+            // A Worker changes nothing in the group but its own membership, which it may end.
+            let leaving = matches!(change, Change::Remove { key } if key == caller);
+            if !roster.full(caller) && !leaving {
+                return Err(super::kind::DENIED.into());
             }
             if let Change::Distribute(change) = &change {
                 roster.check_distribution(own, self.standing().kind, &change.desired)?;
@@ -336,9 +446,12 @@ impl Machines {
                 }
                 Ok(Outcome::Applied(Box::new(roster.told_to(&caller))))
             }
-            Operation::Prepare { roster: shared } | Operation::PrepareWithSkills { roster: shared } => {
+            Operation::Prepare { roster: shared }
+            | Operation::PrepareWithSkills { roster: shared }
+            | Operation::PrepareWithProviderDefaults { roster: shared } => {
                 self.require_listener()?;
-                if roster.hub() != Some(caller)
+                if !roster.full(own)
+                    || roster.hub() != Some(caller)
                     || shared.authority.as_ref().is_none_or(|a| a.hub != caller || Some(a.group) != roster.group_id())
                 {
                     return Err("The current hub changed.".into());
@@ -350,6 +463,10 @@ impl Machines {
                 }
                 received.require_transfer_members()?;
                 Ok(Outcome::Prepared(self.verifier(&received.group_id().ok_or("Missing group information.")?)?))
+            }
+            Operation::StoreLibrary { packet } => {
+                self.store_library(caller, *packet)?;
+                Ok(Outcome::Ready)
             }
             Operation::Transfer { roster: shared } => {
                 if shared.authority.as_ref().is_none_or(|a| a.hub != own || Some(a.group) != roster.group_id()) {
@@ -374,7 +491,7 @@ impl Machines {
         operation: Operation,
     ) -> Result<Outcome, String> {
         let request = Request::Hub { operation: Box::new(operation) };
-        match self.ask_direct(&key, addresses, &request).await {
+        match ask_direct(&self.key()?, &key, addresses, &request).await {
             Ok(Answer::Hub { result }) => result,
             _ => Err("Machine unavailable. Update and connect it before continuing.".into()),
         }
@@ -385,6 +502,9 @@ impl Machines {
         let own = self.key()?.public();
         let frozen = self
             .rewrite(|roster| {
+                if !roster.full(next) || !roster.full(own) {
+                    return Err("Only a full machine can become the hub.".into());
+                }
                 if let Some(target) = roster.moving {
                     if target != next {
                         return Err("Resume the move to the chosen machine first.".into());
@@ -400,7 +520,9 @@ impl Machines {
         if frozen.hub() == Some(own) {
             let prepare = async {
                 let roster = Box::new(frozen.shared());
-                let request = if roster.authority.as_ref().is_some_and(|a| !unselected(&a.distribution)) {
+                let request = if roster.authority.as_ref().is_some_and(|a| !a.preferences.providers.is_empty()) {
+                    Operation::PrepareWithProviderDefaults { roster }
+                } else if roster.authority.as_ref().is_some_and(|a| !unselected(&a.distribution)) {
                     Operation::PrepareWithSkills { roster }
                 } else {
                     Operation::Prepare { roster }
@@ -409,6 +531,7 @@ impl Machines {
                     return Err("Could not verify the next hub.".to_owned());
                 };
                 self.sync_catalogue(next).await?;
+                self.transfer_library(next, &addresses).await?;
                 Ok(verifier)
             };
             let verifier = match prepare.await {

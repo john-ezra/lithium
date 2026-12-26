@@ -16,7 +16,7 @@ fn an_empty_pane_offers_the_agent_and_the_pull_request_its_thread_gains_while_it
     let (app, _) = showing(140, 24, Thread { tasks: Vec::new(), ..parent });
     app.proxy().send(list).unwrap();
     settled(&app);
-    app.press("alt+\\");
+    crate::testing::shortcut(&app, "w s right");
     settled(&app);
     let link = Box::new(PullRequestLink {
         host: "github.com".to_owned(),
@@ -39,8 +39,8 @@ fn an_empty_pane_offers_the_agent_and_the_pull_request_its_thread_gains_while_it
 fn a_pane_cannot_submit_a_draft_while_the_user_is_reading_changes() {
     let (app, sent) = showing(140, 25, earlier());
     app.type_text("unsent draft");
-    app.press("alt+c");
+    crate::testing::shortcut(&app, "g c");
     settled(&app);
-    app.press("alt+enter");
+    crate::testing::shortcut(&app, "m q");
     assert!(!sent.borrow().iter().any(|request| matches!(request, ClientMessage::Send(_))));
 }

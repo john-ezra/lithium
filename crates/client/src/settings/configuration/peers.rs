@@ -32,6 +32,7 @@ pub(super) fn start<A: From<Action>>(peers: &PeerUpdates) -> Line<A> {
 
 fn names<'a>(folder: &'a AgentFolder, peers: &'a PeerUpdates, draft: &'a PeerPlan) -> Vec<&'a String> {
     let mut names: BTreeSet<_> = folder.skills.iter().collect();
+    names.extend(&peers.shared_skills);
     for member in &peers.machines {
         names.extend(&member.available);
     }
@@ -152,11 +153,11 @@ pub(super) fn lines<A: From<Action>>(
         say(
             lines,
             &format!(
-                "The group sees your choices and skill names. Participating machines exchange {shared} over encrypted links."
+                "The group sees your choices and skill names. The hub keeps a copy of {shared}, even when it uses none of them. Updates travel through the hub over encrypted links."
             ),
         );
         if peers.worker {
-            say(lines, "Workers receive and forward accepted updates. They keep their own edits private.");
+            say(lines, "Workers receive updates through the hub and keep their own edits private.");
         } else {
             lines.push(row(
                 Edit::Access,

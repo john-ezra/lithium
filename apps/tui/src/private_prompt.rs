@@ -120,7 +120,7 @@ impl Dialog for PrivateDialog {
         None
     }
 
-    fn paste(&mut self, _: &App, text: &str) -> DialogOutcome {
+    fn paste(&mut self, _: &App, text: &str, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         if self.accepts_secret {
             self.input.paste(text);
         }

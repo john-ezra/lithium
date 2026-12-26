@@ -1,10 +1,9 @@
-//! An update replaces the app with the one it installed, as the terminal interface replaces itself and T3 Code's
-//! desktop app opens itself again. Once this machine is updated from Settings, or its daemon runs a newer Lithium, or
-//! the user asks for it in Settings, the shell waits until nothing the user has begun would be cut short, this finds
-//! the program the installer now has, the shell leaves what was typed and not sent with the page it was on in a file
-//! of its own and ends the app, and `main` then runs that program with `--resume` and the file, which takes it all up
-//! as it links. Finding that program, what the file holds, and the words said where this cannot be done, are the
-//! client library's ([`lithium_client::reopen`]).
+//! An update replaces the app with the one it installed, as the terminal interface replaces itself. Once this machine
+//! is updated from Settings, or its daemon runs a newer Lithium, or the user asks for it in Settings, the shell waits
+//! until nothing the user has begun would be cut short, this finds the program the installer now has, the shell leaves
+//! what was typed and not sent with the page it was on in a file of its own and ends the app, and `main` then runs that
+//! program with `--resume` and the file, which takes it all up as it links. Finding that program, what the file holds,
+//! and the words said where this cannot be done, are the client library's ([`lithium_client::reopen`]).
 
 use crate::Places;
 use gpui::{App, AppContext, Global, Task};

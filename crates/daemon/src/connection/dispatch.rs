@@ -1,17 +1,20 @@
 use super::follows::{GroupFeed, ScheduleFeed, WorkspaceFeed};
-use super::threads::{Start, StartKind, Starting};
+use super::threads::Starting;
 use super::{Connection, Replying};
-use crate::daemon::no_such_thread;
+use crate::daemon::{Daemon, Start, no_such_thread};
 use crate::github::Target;
+use crate::projects::no_such_project;
 use crate::pull_requests;
+use crate::setup::AskedBy;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::request;
 use lithium_protocol::{
-    At, Call, ClientMessage, Deleted, Ended, Failure, FileMatches, Found, Replies, RequestId, Source, Streamed,
-    Subscription,
+    At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, Replies, RequestId, Source,
+    Streamed, Subscription,
 };
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,8 +25,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             return Replying::Now(reply.reply(Err(Failure::refused(why))));
         }
         let streamer = asked.streamer(request);
-        let request::Start { agent, folder, worktree, first, send_id } = asked;
-        let start = Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } };
+        let start = Start::Thread(asked, AskedBy::User);
         Replying::Start(Starting { reply, streamer, start })
     }
 
@@ -37,19 +39,19 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Fork(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Fork { thread, reply: at, send_id } = asked;
-                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Reply(at) } };
+                let start = Start::Fork { send_id, thread, at: ForkAt::Reply(at) };
                 Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::Handoff(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
-                let request::Handoff { thread, send_id, agent } = asked;
-                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Handoff(agent) } };
+                let request::Handoff { thread, send_id, agent, selection } = asked;
+                let start = Start::Fork { send_id, thread, at: ForkAt::Handoff { agent, selection } };
                 Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::SideChat(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
-                let request::SideChat { thread, send_id } = asked;
-                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::SideChat } };
+                let request::SideChat { thread, send_id, agent, selection } = asked;
+                let start = Start::Fork { send_id, thread, at: ForkAt::SideChat { agent, selection } };
                 Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::Delete(asked) => {
@@ -71,6 +73,19 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 }
                 let daemon = daemon.clone();
                 Replying::run(reply, async move { listed(daemon.projects().checkout(daemon.git(), asked).await) })
+            }
+            ClientMessage::AddCheckout(asked) => {
+                let (reply, streamer) = (asked.replier(request), asked.streamer(request));
+                if self.linked && asked.assign_to.is_some() {
+                    return Ok(Replying::Now(
+                        reply.reply(Err(Failure::refused("Add a Worker checkout through your local daemon."))),
+                    ));
+                }
+                Replying::Now(self.open_stream(reply, streamer, Ok(crate::adding::begin(daemon, asked))))
+            }
+            ClientMessage::StopCheckout(asked) => {
+                daemon.adding.stop(&asked.folder);
+                Replying::Now(asked.replier(request).reply(Ok(())))
             }
             ClientMessage::NoProject(asked) => {
                 let (reply, daemon) = (asked.replier(request), daemon.clone());
@@ -108,12 +123,13 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
 
             ClientMessage::Open(asked) => {
                 let id = asked.thread;
-                let opened = daemon.open_thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
-                let source = opened.and_then(|thread| self.thread_feed(thread));
+                let thread = daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
+                let source = thread.and_then(|thread| self.thread_feed(thread));
+                daemon.opened(id);
                 Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
             }
             ClientMessage::Workspace(asked) => {
-                let source = Ok(WorkspaceFeed::of(daemon.clone(), self.linked));
+                let source = Ok(WorkspaceFeed::of(daemon.clone(), self.linked, asked.proxy_addresses));
                 Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
             }
             // Another machine's client has no say in this machine's group.
@@ -168,49 +184,24 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 Replying::Now(reply.reply(resized))
             }
 
-            // A client may name a thread another client has just deleted.
             ClientMessage::Send(asked) => {
                 let reply = asked.replier(request);
-                let request::Send { thread: id, text, send_id, agent, selection, steer, attachments } = asked;
-                let Some(thread) = daemon.thread(id) else {
-                    return Ok(Replying::Now(reply.reply(done(Err(Failure::not_found(no_such_thread(id)))))));
-                };
-                // Kept before the message is sent, since the message refers to them.
-                let kept = crate::attachments::keep(daemon.store(), id, attachments).await;
-                let sent = kept.and_then(|kept| {
-                    let message = SentMessage {
-                        text,
-                        send_id,
-                        agent: agent.clone(),
-                        selection: selection.clone(),
-                        steer,
-                        attachments: kept,
-                        unattended: false,
-                    };
-                    let sent = crate::delegation::send(daemon, &thread, message, None)?;
-                    // A message sent again after a dropped link is answered as before, at the thread as it stands, and
-                    // starts nothing.
-                    let Some(taken) = sent else { return Ok(thread.at()) };
-                    let listed =
-                        |count: Option<u64>| count.map_or_else(At::default, |count| At::of(Source::Workspace, count));
-                    let on = agent.unwrap_or_else(|| thread.runs_on().0);
-                    let remembered =
-                        selection.as_ref().and_then(|selection| daemon.remembered().remember(&on, selection));
-                    let touched = daemon.projects().touch(thread.project());
-                    let titling = crate::naming::title_first(daemon, &thread, send_id);
-                    Ok(taken.at.and(listed(remembered)).and(listed(touched)).and(titling))
-                });
-                Replying::Now(reply.reply(done(sent.map_err(Failure::failed).map(|at| ((), at)))))
+                let sent = take_message(daemon, asked, Sender::Person).await;
+                Replying::Now(reply.reply(done(sent.map(|(_, at)| ((), at)))))
+            }
+            ClientMessage::AgentSend(asked) => {
+                let reply = asked.replier(request);
+                let from = Sender::Agent { restart: asked.restart };
+                Replying::Now(reply.reply(done(take_message(daemon, asked.send, from).await)))
             }
             ClientMessage::SendNow(asked) => {
                 let reply = asked.replier(request);
                 let request::SendNow { thread, item, turn } = asked;
-                let sent = daemon
-                    .machines
-                    .standing()
-                    .require_work()
-                    .map_err(Failure::refused)
-                    .and_then(|()| self.with_thread(thread, |thread| thread.send_now(item, turn)));
+                let sent = daemon.machines.standing().require_work().map_err(Failure::refused).and_then(|()| {
+                    self.with_thread(thread, |thread| {
+                        thread.send_now(item, turn);
+                    })
+                });
                 Replying::Now(reply.reply(sent))
             }
             ClientMessage::EditWaiting(asked) => {
@@ -225,10 +216,21 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let removed = self.with_thread(thread, |thread| thread.remove_waiting(item));
                 Replying::Now(reply.reply(done_at(removed.and_then(|removed| removed.map_err(Failure::refused)))))
             }
+            ClientMessage::MoveWaiting(asked) => {
+                let reply = asked.replier(request);
+                let request::MoveWaiting { thread, item, before } = asked;
+                let moved = self.with_thread(thread, |thread| thread.move_waiting(item, before));
+                Replying::Now(reply.reply(done_at(moved.and_then(|moved| moved.map_err(Failure::refused)))))
+            }
             ClientMessage::Interrupt(asked) => {
                 let reply = asked.replier(request);
                 let request::Interrupt { thread, turn } = asked;
                 Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.interrupt_holding(turn)))))
+            }
+            ClientMessage::AgentInterrupt(asked) => {
+                let reply = asked.replier(request);
+                let request::AgentInterrupt { thread, turn } = asked;
+                Replying::Now(reply.reply(done_at(self.with_thread(thread, |thread| thread.interrupt(turn)))))
             }
             ClientMessage::Stop(asked) => {
                 let reply = asked.replier(request);
@@ -277,11 +279,8 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::SetWriter(asked) => {
                 let reply = asked.replier(request);
-                let agent = asked.writer.agent.clone();
                 let set = daemon.remembered().set_writer(asked.writer, daemon.agents());
-                Replying::Now(
-                    reply.reply(listed(set.map(|at| ((), at)).ok_or_else(|| format!("{agent} does not write")))),
-                )
+                Replying::Now(reply.reply(listed(set.map(|at| ((), at)))))
             }
             ClientMessage::SetDefaultMode(asked) => {
                 let set = daemon.remembered().set_default_mode(asked.mode);
@@ -291,10 +290,34 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let set = daemon.remembered().let_agents_start_fast(asked.allowed);
                 Replying::Now(asked.replier(request).reply(listed(set.map(|at| ((), at)))))
             }
+            ClientMessage::ArchiveSubagents(asked) => {
+                let reply = asked.replier(request);
+                if !self.linked {
+                    return Ok(Replying::Now(reply.reply(done_at(Err(Failure::refused("Only for linked machines."))))));
+                }
+                let daemon = daemon.clone();
+                Replying::run(reply, async move {
+                    let archiving = tokio::task::spawn_blocking(move || daemon.archive_subagents(asked.threads));
+                    done_at(archiving.await.map_err(|_| Failure::failed("Could not archive subagents.")))
+                })
+            }
             ClientMessage::Organize(asked) => {
                 let reply = asked.replier(request);
                 let request::Organize { thread, change } = asked;
                 Replying::Now(reply.reply(done_at(daemon.organize(thread, change).map_err(Failure::refused))))
+            }
+            ClientMessage::ProviderSignIn(asked) => {
+                let daemon = daemon.clone();
+                Replying::read(asked.replier(request), async move { Ok(daemon.agents().sign_in(&asked.agent).await) })
+            }
+            ClientMessage::ProviderLoginStatus(asked) => {
+                let daemon = daemon.clone();
+                Replying::read(asked.replier(request), async move { super::login::status(&daemon, &asked.agent).await })
+            }
+            ClientMessage::ProviderLogin(asked) => self.login(request, asked),
+            ClientMessage::ProviderLoginInput(asked) => {
+                let reply = asked.replier(request);
+                Replying::Now(reply.reply(self.type_in(asked)))
             }
             ClientMessage::RefreshProviders(asked) => {
                 let daemon = daemon.clone();
@@ -304,8 +327,29 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::ChangeAccount(asked) => {
                 let reply = asked.replier(request);
-                let changed = daemon.accounts().change(daemon.agents(), daemon.remembered(), asked.change);
-                Replying::Now(reply.reply(listed(changed.map(|(_, at)| ((), at)))))
+                let daemon = daemon.clone();
+                Replying::run(reply, async move {
+                    #[cfg(unix)]
+                    if let lithium_protocol::AccountChange::SetPreference { account, before, edit } = asked.change {
+                        return listed(crate::provider_preferences::edit(daemon, account, before, edit).await);
+                    }
+                    let changing = tokio::task::spawn_blocking(move || daemon.accounts().change(&daemon, asked.change));
+                    let changed = changing.await.unwrap_or_else(|_| Err("Account change interrupted.".into()));
+                    listed(changed.map(|(_, at)| ((), at)))
+                })
+            }
+
+            ClientMessage::ChangeProxy(asked) => {
+                let (reply, daemon) = (asked.replier(request), daemon.clone());
+                Replying::run(reply, async move {
+                    let changing = tokio::task::spawn_blocking(move || daemon.proxies().change(&daemon, asked.change));
+                    let changed = changing.await.unwrap_or_else(|_| Err("Connection change interrupted.".into()));
+                    listed(changed.map(|at| ((), at)))
+                })
+            }
+            ClientMessage::PooledAccounts(asked) => {
+                let named = daemon.proxies().names(&asked.connection).map_err(Failure::refused);
+                Replying::Now(asked.replier(request).reply(named))
             }
 
             ClientMessage::StopSubagent(asked) => {
@@ -326,6 +370,17 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Worktree(asked) => {
                 let (reply, removable) = (asked.replier(request), daemon.removable(asked.thread));
                 Replying::read(reply, async move { Ok(removable.await) })
+            }
+            ClientMessage::ListThreads(asked) => {
+                let (reply, daemon, linked) = (asked.replier(request), daemon.clone(), self.linked);
+                Replying::read(reply, async move {
+                    let no_project = || Failure::not_found(no_such_project(asked.project.unwrap_or_default()));
+                    let mut listed = daemon.listed(asked.project).ok_or_else(no_project)?;
+                    for thread in listed.iter_mut().filter(|_| linked) {
+                        daemon.machines.linked_activity(&mut thread.activity);
+                    }
+                    Ok(listed)
+                })
             }
             ClientMessage::Repositories(asked) => {
                 let machines = daemon.machines.clone();
@@ -547,6 +602,53 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         let thread = self.daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
         Ok(act(&thread))
     }
+}
+
+/// Who wrote a message a client sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sender {
+    Person,
+    /// An agent of the client's machine, as [`request::AgentSend`] says.
+    Agent {
+        restart: bool,
+    },
+}
+
+/// The message as the thread took it, with where that took effect. A message sent again after a dropped link is
+/// answered as before, at the thread as it stands, and starts nothing. A client may name a thread another client
+/// has just deleted.
+async fn take_message(
+    daemon: &Arc<Daemon>,
+    asked: request::Send,
+    from: Sender,
+) -> Result<(Option<Delivered>, At), Failure> {
+    let request::Send { thread: id, text, send_id, agent, selection, steer, attachments } = asked;
+    let thread = daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
+    // Kept before the message is sent, since the message refers to them.
+    let kept = crate::attachments::keep(daemon.store(), id, attachments).await.map_err(Failure::failed)?;
+    let message = SentMessage {
+        text,
+        send_id,
+        agent: agent.clone(),
+        selection: selection.clone(),
+        steer,
+        attachments: kept,
+        unattended: from != Sender::Person,
+    };
+    let author = match from {
+        Sender::Person => crate::delegation::Author::User,
+        Sender::Agent { .. } => crate::delegation::Author::AgentElsewhere,
+    };
+    let sent = crate::delegation::send(daemon, &thread, message, author).map_err(Failure::failed)?;
+    let Some(taken) = sent else { return Ok((None, thread.at())) };
+    let taken = if from == (Sender::Agent { restart: true }) { taken.restarting(&thread) } else { taken };
+    let listed = |count: Option<u64>| count.map_or_else(At::default, |count| At::of(Source::Workspace, count));
+    let on = agent.unwrap_or_else(|| thread.runs_on().0);
+    let remembered = selection.as_ref().and_then(|selection| daemon.remembered().remember(&on, selection));
+    let touched = daemon.projects().touch(thread.project());
+    let titling = crate::naming::title_first(daemon, &thread, send_id, &on);
+    let at = taken.at.and(listed(remembered)).and(listed(touched)).and(titling);
+    Ok((Some(Delivered { item: taken.message, joined: taken.joined }), at))
 }
 
 /// The outcome of a request that changed what it was asked to, or nothing.

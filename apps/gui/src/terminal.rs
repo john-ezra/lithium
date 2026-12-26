@@ -388,7 +388,7 @@ impl View for Terminal {
 
     fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
         match command {
-            Command::TerminalClose => {
+            Command::ClosePane => {
                 let closing = match &self.session {
                     Some(session) => session.closing(self.reachable(cx)),
                     None => Closing::Now { tell: false },
@@ -489,11 +489,11 @@ impl View for Terminal {
         let asking = beside::asking(&thread, down.is_some());
         let word = terminal_pane::bar_word(self.session.as_ref(), down, asking, thread.terminal_hint(self.number));
         let bindings = keys::bindings(cx);
-        let works = |command| matches!(command, Command::Terminal | Command::TerminalClose);
+        let works = |command| matches!(command, Command::Terminal | Command::ClosePane);
         let terminals = Showing::global(cx).panes().companions().into_iter();
         let keys = BarKeys {
             back: bindings.key_of(Command::Terminal, works),
-            close: bindings.key_of(Command::TerminalClose, works),
+            close: bindings.key_of(Command::ClosePane, works),
             several: terminals.filter(|pane| matches!(pane, PaneOf::Terminal(_))).count() > 1,
         };
         let session = self.session.as_ref();

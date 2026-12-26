@@ -431,6 +431,7 @@ async fn start(
     let begun = parent.tasks().start(Some(&call), |id, _| Task {
         id,
         child,
+        child_message: None,
         machine: None,
         member: None,
         title,

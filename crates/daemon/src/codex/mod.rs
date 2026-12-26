@@ -7,12 +7,14 @@ mod options;
 mod protocol;
 mod subagents;
 mod translate;
+pub(crate) mod usage;
 
+use crate::account::Subscription;
 use crate::accounts::{LaunchSetup, ProviderGeneration, Setup, StandardSpeed};
 use crate::agent::item;
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, OpenItem,
-    RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, GoesOn, Lister, Meter, NotRewound,
+    OpenItem, RewindFuture, SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, Who, email,
 };
 use crate::attachments::{self, Attached};
 use crate::child::group::Groups;
@@ -20,13 +22,14 @@ use crate::child::{ANSWER_WITHIN, Adapter, DeliveryFailure, LineWait, OwedAnswer
 use crate::goal::{self, Command as GoalCommand};
 use crate::guidance::{Guidance, Tools};
 use crate::handoff;
+use crate::proxies::CODEX_PROVIDER;
 use crate::subagents::Subagents;
 use crate::tools::{self, Bridge, ToolToken};
 use ask::{Question, RequestKind, UserPrompt};
 use lithium_protocol::DecodeError;
 use lithium_protocol::{
     Answer, BackgroundCommand, Goal, ItemId, ItemKind, Limit, Model, ModelList, RuntimeMode, Selection, Settings,
-    ThreadId,
+    SignIn, ThreadId,
 };
 use meter::Totals;
 use options::{EFFORT, SERVICE_TIER, model_options};
@@ -37,7 +40,8 @@ use protocol::{
     ModeKind, ModelListParams, ModelListResponse, Notification, NotificationMethod, PROTOCOL_ERRORS, Place,
     RateLimitsReadParams, RateLimitsResponse, RequestId, RequestMethod, RpcError, SCHEMA_OF, SandboxPolicy,
     SkillsListParams, SkillsListResponse, ThreadForkParams, ThreadResponse, ThreadResumeParams, ThreadRevertParams,
-    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread, UserInput,
+    ThreadStartParams, TurnConfig, TurnInterruptParams, TurnStartParams, TurnStartResponse, TurnSteerParams, Unread,
+    UserInput, WorkspaceWrite,
 };
 use protocol::{GoalClearResponse, GoalResponse, GoalStatus, ThreadGoalSetParams, ThreadParams};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -53,13 +57,15 @@ use subagents::Natives;
 use tokio::process::Command;
 use translate::{Step, Translator};
 
-fn policy(mode: RuntimeMode) -> (AskForApproval, ApprovalsReviewer, SandboxPolicy) {
+fn policy(mode: RuntimeMode, writes: WorkspaceWrite) -> (AskForApproval, ApprovalsReviewer, SandboxPolicy) {
     match mode {
         RuntimeMode::ApprovalRequired => (AskForApproval::Untrusted, ApprovalsReviewer::User, SandboxPolicy::ReadOnly),
         RuntimeMode::AutoAcceptEdits => {
-            (AskForApproval::OnRequest, ApprovalsReviewer::User, SandboxPolicy::WorkspaceWrite)
+            (AskForApproval::OnRequest, ApprovalsReviewer::User, SandboxPolicy::WorkspaceWrite(writes))
         }
-        RuntimeMode::Auto => (AskForApproval::OnRequest, ApprovalsReviewer::AutoReview, SandboxPolicy::WorkspaceWrite),
+        RuntimeMode::Auto => {
+            (AskForApproval::OnRequest, ApprovalsReviewer::AutoReview, SandboxPolicy::WorkspaceWrite(writes))
+        }
         // `never` would also turn away what Codex asks of the user's apps and tools before the user could see it.
         RuntimeMode::FullAccess => {
             let granular = Granular {
@@ -132,6 +138,7 @@ impl Codex {
             move |thread, folder: PathBuf, issued, setup: Setup| -> Pin<Box<dyn Future<Output = _> + Send>> {
                 let (mut command, groups) = (command(), groups.clone());
                 command.env_clear().envs(environment.iter().cloned());
+                setup.apply(&mut command);
                 command.args(&setup.arguments).current_dir(folder);
                 Box::pin(
                     async move { Adapter::spawn(&mut command, "Codex's app-server", thread, &groups, issued).await },
@@ -179,17 +186,42 @@ impl Codex {
     /// Only a ChatGPT account has a plan's limits, so no other is asked for them.
     pub fn asker(&self) -> Asker {
         let codex = self.clone();
-        Arc::new(move || {
+        Arc::new(move |who| {
             let codex = codex.clone();
-            Box::pin(async move { codex.limits().await })
+            Box::pin(async move { codex.limits(who).await })
         })
     }
 
-    async fn limits(&self) -> Option<Vec<Limit>> {
-        let mut adapter = self.asking().await.ok()?;
+    pub fn sign_in(&self) -> SignInCheck {
+        let codex = self.clone();
+        Arc::new(move || {
+            let codex = codex.clone();
+            Box::pin(async move {
+                let Some((_, who)) = codex.account().await else { return SignIn::Unavailable };
+                match who.account {
+                    Some(protocol::Account::Chatgpt { email: address, .. }) => {
+                        address.as_deref().and_then(email).unwrap_or(SignIn::SignedIn)
+                    }
+                    Some(protocol::Account::ApiKey) => SignIn::ApiKey,
+                    Some(protocol::Account::AmazonBedrock) => SignIn::AmazonBedrock,
+                    Some(protocol::Account::Gcp) => SignIn::GoogleCloud,
+                    None if who.requires_openai_auth => SignIn::SignedOut,
+                    None => SignIn::NotRequired,
+                }
+            })
+        })
+    }
+
+    async fn account(&self) -> Option<(Adapter, AccountResponse)> {
+        let mut adapter = self.asking(self.launching.kept()).await.ok()?;
         let who = ClientRequest::AccountRead(AccountReadParams { refresh_token: false });
         let signed_in = call::<AccountResponse>(&mut adapter, 1, who, STARTING).await.ok()?;
-        if !matches!(signed_in.account, Some(protocol::Account::Chatgpt { .. })) {
+        Some((adapter, signed_in))
+    }
+
+    async fn limits(&self, who: Who) -> Option<Vec<Limit>> {
+        let (mut adapter, signed_in) = self.account().await?;
+        if !who(signed_in.subscription()) || !matches!(signed_in.account, Some(protocol::Account::Chatgpt { .. })) {
             return None;
         }
         let read = ClientRequest::RateLimitsRead(RateLimitsReadParams { exclude_reset_credit_details: true });
@@ -198,9 +230,9 @@ impl Codex {
     }
 
     /// Its session begun, so the next request it is sent is numbered 1.
-    async fn asking(&self) -> Result<Adapter, StartFailure> {
+    async fn asking(&self, setup: Result<Setup, String>) -> Result<Adapter, StartFailure> {
         let here = std::env::current_dir().map_err(|_| StartFailure::Unstarted)?;
-        let setup = self.launching.now();
+        let setup = setup.map_err(|_| StartFailure::Unstarted)?;
         let mut adapter = (self.launch)(None, here, None, setup).await.map_err(|_| StartFailure::Unstarted)?;
         if call::<InitializeResponse>(&mut adapter, 0, initialize(), STARTING).await.is_err() {
             return Err(StartFailure::Refused);
@@ -211,7 +243,7 @@ impl Codex {
 
     async fn models(&self) -> ModelList {
         let unlisted = |reason: &str| ModelList::Unavailable { reason: reason.to_owned() };
-        let mut adapter = match self.asking().await {
+        let mut adapter = match self.asking(self.launching.now().await).await {
             Ok(adapter) => adapter,
             Err(StartFailure::Unstarted) => {
                 return unlisted("Codex's app-server would not start to say which models Codex offers.");
@@ -251,7 +283,7 @@ impl Codex {
             Box::pin(async move {
                 let skills =
                     ClientRequest::SkillsList(SkillsListParams { cwds: vec![folder.clone()], force_reload: true });
-                let listed = match codex.asking().await {
+                let listed = match codex.asking(codex.launching.now().await).await {
                     Ok(mut adapter) => call::<SkillsListResponse>(&mut adapter, 1, skills, STARTING).await.ok(),
                     Err(_) => None,
                 };
@@ -304,7 +336,12 @@ pub struct CodexAgent {
 
 struct Server {
     adapter: Adapter,
+    /// Who is signed in to it, whose limits it tells of.
+    signed_in: Option<Subscription>,
     provider: ProviderGeneration,
+    login: ProviderGeneration,
+    /// A native subagent can outlive its parent's turn and keep using this server.
+    working: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     conversation: String,
     /// From Codex's user agent.
     version: Option<String>,
@@ -364,6 +401,8 @@ impl Commands {
 enum ConversationStart<'a> {
     New,
     Resume(&'a str),
+    /// Rewind must edit the saved session in place. Only taking a turn records a new session.
+    Rewind(&'a str),
     /// Through the turn named, or to the end.
     Fork(&'a str, Option<&'a str>),
 }
@@ -380,6 +419,10 @@ enum TurnInput<'a> {
 const GOAL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Server {
+    fn background(&self) -> bool {
+        !self.commands.running.is_empty() || self.natives.run()
+    }
+
     fn next_id(&mut self) -> i64 {
         self.next += 1;
         self.next - 1
@@ -389,7 +432,7 @@ impl Server {
         &mut self,
         turn: &mut Turn,
         begin: TurnInput<'_>,
-        summary: String,
+        config: TurnConfig,
     ) -> Result<(RequestId, OwedAnswer), TurnFailed> {
         let input = match begin {
             TurnInput::Message(text) => input(text, turn.attachments()).await?,
@@ -404,7 +447,8 @@ impl Server {
         };
         turn.handing_over()?;
         let Selection { model, mode, plan, mut options } = turn.selection();
-        let (approval_policy, approvals_reviewer, sandbox_policy) = policy(mode);
+        let (approval_policy, approvals_reviewer, sandbox_policy) =
+            policy(mode, config.sandbox_workspace_write.unwrap_or_default());
         let mut chosen = |option: &str| options.remove(option).map(|value| value.id);
         let (effort, service_tier) = (chosen(EFFORT), chosen(SERVICE_TIER));
         // Sent with every turn, so that a turn after Plan leaves it. Its effort would take over from the turn's own.
@@ -417,7 +461,7 @@ impl Server {
         let guidance = Guidance { harness: "Codex", model: runs_on, effort: effort.as_deref(), tools };
         let additional_context = additional_context(&guidance);
         let params = TurnStartParams {
-            summary,
+            summary: config.model_reasoning_summary.unwrap_or_else(|| "auto".to_owned()),
             thread_id: self.conversation.clone(),
             input,
             model,
@@ -620,9 +664,6 @@ async fn call_hearing<T: DeserializeOwned>(
 
 const STARTING: &str = "as it started";
 
-const NOBODY_SIGNED_IN: &str =
-    "Nobody is signed in to Codex: sign in by running `codex`, then send this message again.";
-
 fn unsent(why: impl std::fmt::Display) -> TurnFailed {
     TurnFailed(format!("This message did not reach Codex. {why}"))
 }
@@ -647,7 +688,12 @@ impl Codex {
         let (bridged, held) = issued.map_err(|error| format!("Codex would not start: {error}"))?.unzip();
         let config = config(bridged.as_ref());
         let provider = self.launching.generation();
-        let setup = self.launching.now();
+        let login = self.launching.login_generation();
+        let proxied = self.launching.runs_through();
+        let setup = self.launching.now().await?;
+        if !login.current() {
+            return Err("The sign-in or proxy changed while Codex was starting. Try again.".to_owned());
+        }
         let mut adapter =
             (self.launch)(Some(thread), folder.to_owned(), held, setup).await.map_err(|error| match error.kind() {
                 // Starting in a folder that is not there fails as a program that is not there does, or on Windows as a
@@ -686,17 +732,43 @@ impl Codex {
                 CallFailure::Stopped(why) => why,
             })?;
         if !account.signed_in() {
-            return Err(NOBODY_SIGNED_IN.to_owned());
+            return Err(crate::accounts::sign_in_again("Codex"));
         }
-        let resumed = matches!(opening, ConversationStart::Resume(_));
+        let signed_in = account.subscription();
+        // Codex resumes on the saved provider even when launched with a different one. Only a native fork
+        // can carry the history to another provider. Check before sending the message, in both directions.
+        let mut id = 2;
+        let mut opening = opening;
+        let mut rerouting = false;
+        if let ConversationStart::Resume(conversation) | ConversationStart::Rewind(conversation) = opening {
+            let read = ClientRequest::ThreadRead(ThreadParams { thread_id: conversation.to_owned() });
+            let saved: protocol::ThreadReadResponse = call(&mut adapter, id, read, STARTING)
+                .await
+                .map_err(|_| "Codex could not verify the model provider of this conversation.".to_owned())?;
+            id += 1;
+            if (saved.thread.model_provider == CODEX_PROVIDER) != proxied {
+                if matches!(opening, ConversationStart::Rewind(_)) {
+                    return Err(REWIND_ROUTE.to_owned());
+                }
+                rerouting = true;
+                opening = ConversationStart::Fork(conversation, None);
+            }
+        }
+        let resumed = matches!(opening, ConversationStart::Resume(_) | ConversationStart::Rewind(_));
         let (request, doing) = match opening {
-            ConversationStart::Resume(id) => {
+            ConversationStart::Resume(id) | ConversationStart::Rewind(id) => {
                 let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true, config };
                 (ClientRequest::ThreadResume(params), "resume this thread's conversation")
             }
             ConversationStart::Fork(id, last_turn) => {
                 let last_turn_id = last_turn.map(str::to_owned);
-                let params = ThreadForkParams { thread_id: id.to_owned(), last_turn_id, exclude_turns: true, config };
+                let params = ThreadForkParams {
+                    thread_id: id.to_owned(),
+                    last_turn_id,
+                    defer_goal_continuation: rerouting,
+                    exclude_turns: true,
+                    config,
+                };
                 (ClientRequest::ThreadFork(params), "fork the conversation")
             }
             ConversationStart::New => {
@@ -705,7 +777,7 @@ impl Codex {
             }
         };
         let loaded: ThreadResponse =
-            call(&mut adapter, 2, request, STARTING).await.map_err(|unanswered| match unanswered {
+            call(&mut adapter, id, request, STARTING).await.map_err(|unanswered| match unanswered {
                 CallFailure::Refused(error) if PROTOCOL_ERRORS.contains(&error.code) => {
                     format!("Codex could not {doing}: {} {}", error.message, versions(version.as_deref()))
                 }
@@ -715,6 +787,9 @@ impl Codex {
                 }
                 CallFailure::Stopped(why) => why,
             })?;
+        if proxied && loaded.model_provider.as_deref() != Some(CODEX_PROVIDER) {
+            return Err("Codex did not confirm the proxy for this conversation. No message was sent.".to_owned());
+        }
         let settings = translate::settings(&loaded);
         let model = loaded.model.clone();
         let tools = bridged.is_some();
@@ -723,12 +798,15 @@ impl Codex {
         let (conversation, commands) = (loaded.thread.id, Commands::default());
         let server = Server {
             adapter,
+            signed_in,
             provider,
+            login,
+            working: None,
             conversation,
             version,
             model,
             tools,
-            next: 3,
+            next: id + 1,
             goal: None,
             natives,
             commands,
@@ -777,15 +855,24 @@ struct Delivered {
 }
 
 impl CodexAgent {
+    /// Only between turns. Dropping a server also ends the work it still runs.
+    async fn reusable(&mut self) -> Result<Option<Server>, &'static str> {
+        let Some(server) = &mut self.server else { return Ok(None) };
+        if server.adapter.written().await.is_none() {
+            self.server = None;
+        } else if !server.login.current() {
+            if server.background() {
+                return Err(crate::accounts::PREVIOUS_LOGIN_BUSY);
+            }
+            self.server = None;
+        }
+        Ok(self.server.take())
+    }
+
     /// `None` if the user interrupts first, letting go of the app-server, which has not read all of the message.
     /// Writing the message counts toward the time Codex has to answer it.
     async fn deliver(&mut self, turn: &mut Turn, begin: TurnInput<'_>) -> Result<Option<Delivered>, TurnFailed> {
-        let mut kept = self.server.take();
-        if let Some(server) = &mut kept
-            && server.adapter.written().await.is_none()
-        {
-            kept = None;
-        }
+        let mut kept = self.reusable().await.map_err(unsent)?;
         loop {
             let (mut server, reused) = match kept.take() {
                 Some(server) => (server, true),
@@ -794,20 +881,21 @@ impl CodexAgent {
                     None => return Ok(None),
                 },
             };
-            // Some models default to no summaries. An explicit choice in the project's config wins on every turn.
-            let mut summary = None;
+            // Some models default to no summaries, and a sandbox sent bare allows only what Codex does by default. An
+            // explicit choice in the project's config wins on every turn.
+            let mut config = TurnConfig::default();
             if !matches!(begin, TurnInput::Compact) {
                 let cwd = self.folder.to_str().expect("a thread's folder is valid UTF-8").to_owned();
                 let read = ClientRequest::ConfigRead(protocol::ConfigReadParams { cwd, include_layers: false });
                 match until_interrupted(turn, server.call::<protocol::ConfigReadResponse>(read)).await {
                     None => return Ok(None),
-                    Some(Ok(answer)) => summary = answer.config.model_reasoning_summary,
+                    Some(Ok(answer)) => config = answer.config,
                     Some(Err(CallFailure::Stopped(_))) if reused => continue,
                     Some(Err(CallFailure::Stopped(why))) => return Err(unsent(why)),
                     Some(Err(CallFailure::Refused(_) | CallFailure::Unreadable)) => {}
                 }
             }
-            let (started, owed) = match server.start(turn, begin, summary.unwrap_or_else(|| "auto".to_owned())).await {
+            let (started, owed) = match server.start(turn, begin, config).await {
                 Ok(started) => started,
                 Err(failed) => {
                     if reused {
@@ -844,14 +932,15 @@ impl CodexAgent {
             return Ok(None);
         };
         let (server, settings) = connected.map_err(unsent)?;
+        if server.provider.current() {
+            turn.account().run_as(server.signed_in.clone());
+        }
         turn.settings(settings);
         Ok(Some(server))
     }
 
     async fn ready(&mut self, turn: &mut Turn) -> Result<Option<Server>, TurnFailed> {
-        if let Some(mut server) = self.server.take()
-            && server.adapter.written().await.is_some()
-        {
+        if let Some(server) = self.reusable().await.map_err(unsent)? {
             return Ok(Some(server));
         }
         self.connect(turn).await
@@ -943,22 +1032,20 @@ impl CodexAgent {
             self.turns.truncate(at);
             return Ok(());
         };
-        let mut kept = self.server.take();
-        if let Some(server) = &mut kept
-            && server.adapter.written().await.is_none()
-        {
-            kept = None;
-        }
-        let mut server = match kept {
+        let mut server = match self.reusable().await.map_err(|why| NotRewound::Failed(why.to_owned()))? {
             Some(server) => server,
             None => {
+                let saved = self.conversation.as_deref().ok_or_else(|| NotRewound::Cannot(NOT_RUN_HERE.to_owned()))?;
                 self.codex
-                    .connect(thread, &self.folder, self.opening(), self.subagents.clone())
+                    .connect(thread, &self.folder, ConversationStart::Rewind(saved), self.subagents.clone())
                     .await
                     .map_err(NotRewound::Failed)?
                     .0
             }
         };
+        if self.conversation.as_ref() != Some(&server.conversation) {
+            return Err(NotRewound::Cannot(REWIND_ROUTE.to_owned()));
+        }
         let (id, params) =
             (server.next_id(), ThreadRevertParams { thread_id: server.conversation.clone(), before_turn_id: before });
         let reverted =
@@ -986,6 +1073,8 @@ impl CodexAgent {
         Err(NotRewound::Failed(failed))
     }
 }
+
+const REWIND_ROUTE: &str = "Restore the previous proxy routing to rewind this conversation.";
 
 const REVERTING: &str = "as it was asked to take the conversation back";
 
@@ -1323,7 +1412,8 @@ impl Following<'_> {
     fn hear(&mut self, kind: NotificationMethod, message: &Unread) {
         match kind.read(message) {
             Ok(Notification::RateLimitsUpdated(updated)) if self.server.provider.current() => {
-                self.turn.limits(translate::limits(updated.rate_limits));
+                let limits = translate::limits(updated.rate_limits);
+                self.turn.account().hear_as(self.server.signed_in.as_ref(), limits);
             }
             Ok(_) => {}
             Err(error) => eprintln!("lithiumd: skipped what Codex said of its account, which is {error}"),
@@ -1432,7 +1522,10 @@ impl Following<'_> {
                     self.server.adapter.send(&protocol::answer(&id, &result));
                 }
             }
-            FromUser::Steer(message) => {
+            // Codex cannot be asked to break off for what it holds, so the turn ends for the message.
+            FromUser::ReadNow(message) => self.turn.restart_with(message),
+            // Codex takes either in without ending what the turn runs, so a notice goes as a steer.
+            FromUser::Steer(message) | FromUser::Notice(message) => {
                 let turn = self.translator.as_ref()?.turn().to_owned();
                 if !self.interrupted
                     && self.ended.is_none()
@@ -1479,6 +1572,11 @@ impl Following<'_> {
             }
             Step::Ended(outcome) => {
                 if let Some(translator) = &self.translator {
+                    if let Err(why) = &outcome
+                        && self.server.login.current()
+                    {
+                        self.turn.provider_failure(why, translator.limited());
+                    }
                     self.server.commands.left(translator.running_commands());
                 }
                 // Codex has resolved every request of the turn by now; any still open is denied all the same, so
@@ -1566,20 +1664,26 @@ impl Agent for CodexAgent {
             let TurnStart::Message(text) = start else {
                 return Ok(());
             };
+            let working = self.codex.launching.activity.clone().read_owned().await;
             self.thread = Some(turn.thread());
             self.subagents = Some(turn.subagents());
             self.turns.push((turn.opening(), None));
             let bare = turn.attachments().is_empty();
-            if let Some(command) = goal::command(text).filter(|_| bare) {
-                return self.goal(command, turn).await;
-            }
-            let text = turn.prompt(text, self.history.as_deref())?;
-            let begin = if lithium_protocol::is_compact_command(&text, turn.attachments()) {
-                TurnInput::Compact
+            let result = if let Some(command) = goal::command(text).filter(|_| bare) {
+                self.goal(command, turn).await
             } else {
-                TurnInput::Message(&text)
+                let text = turn.prompt(text, self.history.as_deref())?;
+                let begin = if lithium_protocol::is_compact_command(&text, turn.attachments()) {
+                    TurnInput::Compact
+                } else {
+                    TurnInput::Message(&text)
+                };
+                self.run(turn, begin, false).await
             };
-            self.run(turn, begin, false).await
+            if let Some(server) = &mut self.server {
+                server.working = server.natives.run().then_some(working);
+            }
+            result
         })
     }
 
@@ -1589,6 +1693,9 @@ impl Agent for CodexAgent {
                 let Some(server) = &mut self.server else {
                     return std::future::pending().await;
                 };
+                if !server.natives.run() {
+                    server.working = None;
+                }
                 let line = match server.adapter.line().await {
                     Ok(Some(line)) => line,
                     Ok(None) | Err(_) => {
@@ -1614,7 +1721,7 @@ impl Agent for CodexAgent {
     }
 
     fn rest(&mut self) {
-        self.server = self.server.take().filter(|server| !server.commands.running.is_empty() || server.natives.run());
+        self.server = self.server.take().filter(Server::background);
     }
 
     /// Codex drops a conversation's history from any turn on.
@@ -1623,7 +1730,7 @@ impl Agent for CodexAgent {
     }
 
     fn rewind(&mut self, to: ItemId, _kept: usize) -> RewindFuture<'_> {
-        Box::pin(self.revert(to))
+        Box::pin(async move { self.revert(to).await.map(|()| GoesOn::InPlace) })
     }
 }
 
@@ -1729,7 +1836,16 @@ mod tests {
             vec![[naming(4, "turn"), completed("turn")].concat(), line(&json!({"id":5,"result":{"config":{}}}))],
         ]
         .concat();
-        let resumed = [answers(4), vec![[naming(4, "third"), completed("third")].concat()]].concat();
+        let resumed = [
+            answers(2),
+            vec![
+                line(&json!({"id":2,"result":{"thread":{"modelProvider":"openai"}}})),
+                line(&json!({"id":3,"result":{"thread":{"id":"conversation"}}})),
+                line(&json!({"id":4,"result":{"config":{}}})),
+                [naming(5, "third"), completed("third")].concat(),
+            ],
+        ]
+        .concat();
         let scripts = vec![Script { writes: first, closing: false }, Script { writes: resumed, closing: false }];
         let (sent, let_go) = (Arc::default(), Arc::default());
         let agent = codex(scripts, &sent, &let_go);
@@ -1749,9 +1865,9 @@ mod tests {
         let second: Vec<_> = requests(1).collect();
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_eq!(first[4..], ["config/read", "turn/start", "config/read", "turn/start"].map(str::to_owned));
-        assert_eq!(second[3..], ["thread/resume", "config/read", "turn/start"].map(str::to_owned));
-        let resume: Value = lines(1).nth(3).unwrap();
-        let third: Value = lines(1).nth(5).unwrap();
+        assert_eq!(second[4..], ["thread/resume", "config/read", "turn/start"].map(str::to_owned));
+        let resume: Value = lines(1).nth(4).unwrap();
+        let third: Value = lines(1).nth(6).unwrap();
         assert_eq!(
             (&resume["params"]["threadId"], &third["params"]["input"][0]["text"]),
             (&json!("conversation"), &json!("Third"))
@@ -1852,7 +1968,7 @@ mod tests {
             command
         };
         let codex = Codex::spawning(printing, environment.clone());
-        let setup = Setup { arguments: vec!["-c".to_owned(), "model=\"a b\"".to_owned()] };
+        let setup = Setup { arguments: vec!["-c".to_owned(), "model=\"a b\"".to_owned()], ..Setup::default() };
 
         let mut server = (codex.launch)(Some(ThreadId(1)), std::env::temp_dir(), None, setup).await.unwrap();
         let mut given = Vec::new();

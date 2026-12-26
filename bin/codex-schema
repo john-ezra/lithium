@@ -1,9 +1,9 @@
 #!/bin/sh
 # Makes crates/daemon/src/codex/schema/schema.json again from the codex on PATH: the part of the schema that
 # `codex app-server generate-json-schema --experimental` prints which Lithium speaks, against which a test holds the
-# daemon's types for Codex's protocol. Lithium opts into Codex's experimental API, as T3 Code does, for the
-# collaboration mode that puts a turn in Plan, so the schema is printed with the experimental fields. Then run the daemon's tests,
-# and set SCHEMA_OF in crates/daemon/src/codex/protocol.rs to the version this names.
+# daemon's types for Codex's protocol. Lithium opts into Codex's experimental API for the collaboration mode that puts
+# a turn in Plan, so the schema is printed with the experimental fields. Then run the daemon's tests, and set SCHEMA_OF
+# in crates/daemon/src/codex/protocol.rs to the version this names.
 #
 # With --check it writes nothing, and its last line says how the daemon's types compare with what this codex prints:
 # it prints the schema they were checked against, or a different one they still match, and it exits 0; they no

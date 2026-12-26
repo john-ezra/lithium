@@ -104,11 +104,8 @@ impl Git {
         remote: Option<&str>,
         default: Option<&str>,
     ) -> Option<String> {
-        let mut recorded = Vec::new();
-        for key in ["t3-merge-base", "gh-merge-base"] {
-            recorded.extend(self.setting(folder, &format!("branch.{branch}.{key}")).await);
-        }
-        let candidates = recorded.iter().map(String::as_str).chain(default).chain(DEFAULT_BRANCHES);
+        let recorded = self.setting(folder, &format!("branch.{branch}.gh-merge-base")).await;
+        let candidates = recorded.as_deref().into_iter().chain(default).chain(DEFAULT_BRANCHES);
         for candidate in candidates.filter(|candidate| *candidate != branch) {
             let tracking = remote.map(|remote| format!("refs/remotes/{remote}/{candidate}"));
             for reference in tracking.into_iter().chain([format!("refs/heads/{candidate}")]) {
@@ -360,8 +357,25 @@ impl Git {
         if self.top(&directory).await.as_deref() == Some(folder) {
             return true;
         }
+        self.lists_worktree(&directory, folder).await
+    }
+
+    /// Where Git keeps a linked checkout's index and HEAD. A copied `.git` file alone does not count.
+    #[cfg(unix)]
+    pub(crate) async fn worktree_registration(&self, folder: &Path) -> Option<PathBuf> {
+        let directories = ["rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir"];
+        let read = self.run(folder, Purpose::Read, PRINTED, directories).await.ok()?;
+        let (common, directory) = read.value().split_once('\n')?;
+        let directory = Path::new(directory);
+        if read.code != Some(0) || directory.parent()? != Path::new(common).join("worktrees") {
+            return None;
+        }
+        self.lists_worktree(directory, folder).await.then(|| directory.to_owned())
+    }
+
+    async fn lists_worktree(&self, directory: &Path, folder: &Path) -> bool {
         let list = ["worktree", "list", "--porcelain", "-z"];
-        let Ok(listed) = self.run(&directory, Purpose::Read, PRINTED, list).await else { return false };
+        let Ok(listed) = self.run(directory, Purpose::Read, PRINTED, list).await else { return false };
         listed.code == Some(0)
             && listed
                 .stdout
@@ -485,15 +499,15 @@ impl Git {
         command
     }
 
-    /// In a session of its own, ended as the daemon stops, as Git's own are, or with the thread's others by
-    /// [`Self::end_all_of`].
+    /// In a session of its own, ended as the daemon stops, as Git's own are, or, of a thread, with the thread's others
+    /// by [`Self::end_all_of`].
     pub(crate) fn start_own(
         &self,
-        thread: ThreadId,
+        thread: Option<ThreadId>,
         named: &'static str,
         command: &mut tokio::process::Command,
     ) -> io::Result<RunningGroup> {
-        self.groups.start_session_of(Some(thread), named, command)
+        self.groups.start_session_of(thread, named, command)
     }
 
     pub(crate) async fn end_all_of(&self, thread: ThreadId) {
@@ -506,10 +520,10 @@ impl Git {
         folder: &Path,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         input: Option<std::fs::File>,
-        given: &[(&str, &OsStr)],
+        configure: impl FnOnce(&mut tokio::process::Command),
         limit: Duration,
     ) -> Result<CapturedOutput, String> {
-        self.program_keeping(program, folder, args, input, given, limit, PROGRAM_PRINTED).await
+        self.program_keeping(program, folder, args, input, configure, limit, PROGRAM_PRINTED).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -519,7 +533,7 @@ impl Git {
         folder: &Path,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         input: Option<std::fs::File>,
-        given: &[(&str, &OsStr)],
+        configure: impl FnOnce(&mut tokio::process::Command),
         limit: Duration,
         kept: usize,
     ) -> Result<CapturedOutput, String> {
@@ -527,7 +541,8 @@ impl Git {
         let mut command =
             self.own_program(lithium_protocol::program_named(program, own.map(|(_, path)| path.as_os_str())));
         command.current_dir(folder).args(args);
-        command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT).envs(given.iter().copied());
+        command.env_remove(super::ASKS_WITH).envs(super::ENVIRONMENT);
+        configure(&mut command);
         let input = input.map_or_else(Stdio::null, Stdio::from);
         command.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
         let started = self.groups.start_session(program, &mut command).map_err(|error| match error.kind() {

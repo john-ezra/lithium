@@ -308,7 +308,8 @@ impl List {
             .collect();
         let titles = entries.iter().map(|(_, title, _)| columns(app, title)).max().unwrap_or(0);
         let keys = entries.iter().map(|(_, _, key)| columns(app, key)).max().unwrap_or(0);
-        let (width, height) = (usize::from(self.room.width()), usize::from(self.room.height()));
+        // The menu is as wide as its rows, over the page beside a narrow column, as the pane's menu is.
+        let (width, height) = (usize::from(app.size().0), usize::from(self.room.height()));
         let left = usize::from(GUTTER);
         let wide = (MENU_SIDES + titles + 2 + keys).min(width.saturating_sub(left + 1));
         // Under the bar, and the margins around it in the column.

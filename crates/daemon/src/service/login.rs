@@ -50,7 +50,9 @@ pub fn take_login_environment() {
 
 fn merged(first: &OsString, then: &OsString) -> Vec<std::path::PathBuf> {
     let mut folders = Vec::new();
-    for folder in std::env::split_paths(first).chain(std::env::split_paths(then)) {
+    // The agents' own installers make this folder, which many shells name only if it is there as they start.
+    let installed = lithium_protocol::home().map(|home| home.join(".local/bin"));
+    for folder in std::env::split_paths(first).chain(std::env::split_paths(then)).chain(installed) {
         if !folder.as_os_str().is_empty() && !folders.contains(&folder) {
             folders.push(folder);
         }
@@ -137,4 +139,19 @@ fn values(printed: &[u8]) -> Option<Vec<Option<OsString>>> {
         (!value.is_empty()).then(|| OsString::from_vec(value.to_vec()))
     };
     Some(parts[first..parts.len() - 1].iter().map(value).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_can_be_installed_after_the_daemon_starts() {
+        let installed = lithium_protocol::home().unwrap().join(".local/bin");
+        let [login, own] = ["/usr/bin:/bin", "/bin:/opt/own"].map(OsString::from);
+        let expected = [Path::new("/usr/bin"), Path::new("/bin"), Path::new("/opt/own"), &installed];
+        assert_eq!(merged(&login, &own), expected);
+        let named = std::env::join_paths([&installed, Path::new("/bin")]).unwrap();
+        assert_eq!(merged(&named, &own), [&installed, Path::new("/bin"), Path::new("/opt/own")]);
+    }
 }

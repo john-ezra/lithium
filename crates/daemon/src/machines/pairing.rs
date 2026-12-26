@@ -1,10 +1,12 @@
 //! After both machines have proved their identities, exactly one side asks its hub
 //! to admit the other. The invitation is sent over that same authenticated channel.
+use super::approval::{Invitation, Request};
 use super::exchange::{receive, send};
-use super::hub::Change;
+use super::hub::{Candidate, Change};
 use super::noise::PublicKey;
 use super::roster::{MemberName, Shared};
-use super::{Machines, named, said};
+use super::{Machines, named, review, said};
+use lithium_protocol::machines::{GroupPreview, MachineKind};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -36,8 +38,27 @@ pub(super) fn no_reply(address: SocketAddr, check: &str) -> String {
 #[derive(Serialize, Deserialize)]
 struct Offer {
     group: Option<[u8; 16]>,
+    kind: Option<MachineKind>,
+    invitee: MachineKind,
     name: String,
     address: Option<SocketAddr>,
+}
+
+pub(super) enum Consent {
+    Calling { kind: Option<MachineKind>, invitee: MachineKind },
+    Accepting(Option<Invitation>),
+}
+
+impl Consent {
+    pub(super) fn calling(kind: Option<MachineKind>) -> Self {
+        Self::Calling { kind, invitee: MachineKind::Worker }
+    }
+}
+
+pub(super) struct Contact {
+    pub stream: TcpStream,
+    pub transport: snow::TransportState,
+    pub peer: Partner,
 }
 
 pub(super) struct Partner {
@@ -47,21 +68,53 @@ pub(super) struct Partner {
     pub device: Option<String>,
 }
 
+pub(super) enum Agreement {
+    Automatic {
+        replace: bool,
+    },
+    /// A new hub has no prior roster. A member inviting through a hub passes on the reviewed roster.
+    Invite(Option<GroupPreview>),
+    Join(Option<[u8; 16]>),
+}
+
 impl Machines {
     pub(super) async fn introduce(
         &self,
         stream: &mut TcpStream,
         transport: &mut snow::TransportState,
         peer: Partner,
-        outgoing: bool,
+        consent: Consent,
         replace: bool,
     ) -> Result<String, String> {
+        self.admit(stream, transport, peer, consent, Agreement::Automatic { replace }).await
+    }
+
+    pub(super) async fn admit(
+        &self,
+        stream: &mut TcpStream,
+        transport: &mut snow::TransportState,
+        peer: Partner,
+        consent: Consent,
+        agreement: Agreement,
+    ) -> Result<String, String> {
+        let replace = matches!(agreement, Agreement::Automatic { replace: true, .. });
         let Partner { key, naming, at, device } = peer;
         let own = self.key()?.public();
         let prior = self.roster()?;
         let name = prior.pairing_name(key, naming)?;
         let group = if replace { None } else { prior.group_id() };
-        let offer = Offer { group, name: name.clone(), address: at };
+        let (kind, invitee) = match consent {
+            Consent::Calling { kind, invitee } if group.is_some() => {
+                let current = prior.kind_of(own).ok_or(review::CHANGED)?;
+                if kind.is_some_and(|requested| requested != current) {
+                    return Err("Pairing cannot change this machine's current group role.".into());
+                }
+                (Some(current), invitee)
+            }
+            Consent::Calling { kind, invitee } => (kind, invitee),
+            Consent::Accepting(_) => (Some(self.standing().kind), MachineKind::Worker),
+        };
+        let offer = Offer { group, kind, invitee, name: name.clone(), address: at };
         send(stream, transport, &offer).await.map_err(said)?;
         let other =
             receive::<Offer>(stream, transport).await.map_err(said)?.ok_or("Update Lithium on both machines.")?;
@@ -72,25 +125,79 @@ impl Machines {
         if replace && (other.group.is_none() || other.group == prior.group_id()) {
             return Err("A replacement group must have a different identity.".into());
         }
-        let host = match (group, other.group) {
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            _ => !outgoing,
+        let host = match &agreement {
+            Agreement::Automatic { .. } => match (group, other.group) {
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                _ => matches!(consent, Consent::Accepting(_)),
+            },
+            Agreement::Invite(expected) if other.group.is_none() && prior.group_preview() == *expected => true,
+            Agreement::Join(expected) if group.is_none() && other.group == *expected => false,
+            _ => return Err(review::CHANGED.into()),
+        };
+        // The caller may be the host. Both machines must wait for the accepting user's
+        // decision before either one creates a group or asks its hub to admit a member.
+        let approved = match consent {
+            Consent::Accepting(invitation) => {
+                let request = Request {
+                    key,
+                    device: device.clone(),
+                    name: name.clone(),
+                    here: group,
+                    there: other.group,
+                    joining_as: (!host).then_some(other.invitee),
+                    requested: other.kind,
+                };
+                let decision = self.authorize(request, invitation);
+                send(stream, transport, &decision).await.map_err(said)?;
+                decision?
+            }
+            Consent::Calling { .. } => {
+                let approved = receive::<Result<MachineKind, String>>(stream, transport)
+                    .await
+                    .map_err(said)?
+                    .ok_or("Pairing interrupted.")??;
+                let expected = if host { Some(invitee) } else { kind };
+                if expected.is_some_and(|expected| expected != approved) {
+                    return Err(review::CHANGED.into());
+                }
+                approved
+            }
         };
         if host {
-            if group.is_none() || (prior.hub() == Some(own) && prior.of(&own).is_none()) {
-                self.change(|roster| {
+            let kind = kind.ok_or(review::CHANGED)?;
+            if !prior.can_approve(own) || kind == MachineKind::Worker {
+                return Err("Only a Controller or Both can invite another machine.".into());
+            }
+            let candidate = Candidate { key, kind: approved, name: name.clone(), address: at, device };
+            let result = if group.is_none()
+                || (prior.hub() == Some(own) && prior.of(&own).is_none_or(|m| m.entry.name.is_empty()))
+            {
+                // Creating the group and admitting its first member share one write, on the selected hub.
+                self.rewrite(|roster| {
+                    if roster.group_id() != group {
+                        return Err(review::CHANGED.into());
+                    }
                     if roster.hub().is_none() {
                         roster.authority = Some(self.new_group(own)?);
                     }
                     roster.identify_self(own, &other.name);
+                    if group.is_none() {
+                        roster.is_kind(own, kind);
+                    }
                     if let Some(address) = other.address {
                         roster.found_at(own, address);
                     }
-                    Ok(())
-                })?;
-            }
-            let result = self.administer(Change::Admit { key, name: name.clone(), address: at, device }).await;
+                    roster.accept_change(own, own, Change::Admit(candidate))
+                })
+                .map(|saved| saved.roster)
+            } else {
+                let change = match agreement {
+                    Agreement::Invite(Some(expected)) => Change::Approve { candidate, expected },
+                    _ => Change::Admit(candidate),
+                };
+                self.administer(change).await
+            };
             let result = result.map(|roster| roster.told_to(&key));
             send(stream, transport, &result).await.map_err(said)?;
             result?;
@@ -102,6 +209,12 @@ impl Machines {
                 .map_err(said)?
                 .ok_or("Pairing interrupted.")??;
             let result = self.change(|roster| {
+                if group.is_none() {
+                    let authority = shared.authority.as_ref().ok_or(review::CHANGED)?;
+                    if other.group.map_or(authority.hub != key, |expected| authority.group != expected) {
+                        return Err(review::CHANGED.into());
+                    }
+                }
                 if prior.group_id() != roster.group_id() {
                     return Err("The group changed while pairing.".into());
                 }
@@ -115,6 +228,12 @@ impl Machines {
                     roster.receive(shared, own, key)?;
                 } else {
                     roster.install(shared, own)?;
+                    if roster.of(&own).is_none_or(|m| m.entry.kind() != approved)
+                        || !roster.full(key)
+                        || roster.of(&key).is_none_or(|m| Some(m.entry.kind()) != other.kind)
+                    {
+                        return Err(review::CHANGED.into());
+                    }
                 }
                 if let Some(address) = at {
                     roster.found_at(key, address);

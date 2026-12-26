@@ -8,6 +8,7 @@ use crate::daemons::Daemons;
 use crate::look::one_line;
 use crate::shown::{PaneOf, Showing};
 use gpui::{App, Context, Window};
+use lithium_client::agents::thread_title;
 use lithium_client::client::Notice;
 use lithium_client::daemons::{NotReopened, Page};
 use lithium_client::data::Thread;
@@ -78,7 +79,7 @@ impl Shell {
             self.turn_to(Page::New(at.machine), None, false, window, cx);
             self.showing(|showing| showing.note(gone::on_page(&why)), window, cx);
         } else if showing.panes().companions().contains(&PaneOf::Child(at)) {
-            let title = last.map(|thread| one_line(&thread.title())).unwrap_or_default();
+            let title = last.map(|thread| one_line(&thread_title(thread))).unwrap_or_default();
             self.close_pane(PaneOf::Child(at), window, cx);
             self.showing(|showing| showing.note(gone::of_pane(&title, &why)), window, cx);
         }

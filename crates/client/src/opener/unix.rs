@@ -24,8 +24,8 @@ pub(super) fn setting(editor: &str) -> Command {
     command
 }
 
-/// In a process group of its own, as T3 Code starts an editor detached, so that what ends the app's group, such as
-/// Ctrl+C in the terminal it was started from, leaves the editor open.
+/// In a process group of its own, so that what ends the app's group, such as Ctrl+C in the terminal it was started
+/// from, leaves the editor open.
 pub(super) fn apart(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);

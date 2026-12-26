@@ -1,7 +1,6 @@
 //! One of the thread's pull requests beside it, as the client library's [`PullRequestState`] knows it: what was read,
-//! what it asks, what each key does and every word it says. Here it is drawn in two faces, as T3 Code's pull request
-//! panel has its summary and its code tabs: the pull request summarized, and its changes as GitHub gives them, drawn as
-//! the changes pane draws a thread's.
+//! what it asks, what each key does and every word it says. Here it is drawn in two faces: the pull request summarized,
+//! and its changes as GitHub gives them, drawn as the changes pane draws a thread's.
 
 use crate::actions::Line as Row;
 use crate::click::{Clicks, PointerAction, RowClick};
@@ -123,13 +122,13 @@ impl PullRequestPane {
             View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).height(1).child(&title).child(&status);
         let column = View::new(app).column().gap(1).padding_x(1);
         let scroll = ScrollBox::new(app).grow(1.0).focusable(false);
+        clicks.selecting.scroll_box(&scroll);
         scroll.add(&column);
         let room = Room::new(0, 0);
         let changes = DiffView::new(app, &room, &named, clicks);
         changes.view.visible(false);
         let ask = View::new(app).column().padding_x(1).visible(false);
-        let writing =
-            Textarea::new(app).bind("shift+enter", EditorAction::Newline).bind("alt+enter", EditorAction::Newline);
+        let writing = crate::keys::multiline(app).bind("alt+enter", EditorAction::Newline);
         let writing_box = View::new(app)
             .border(BorderStyle::Rounded)
             .padding_x(1)
@@ -293,7 +292,7 @@ impl PullRequestPane {
                 None
             }
             Some(Request::Act(act)) => {
-                // As T3 Code locks its box while posting, since a post clears it.
+                // The box loses the keyboard while it posts, since a post clears it.
                 if matches!(act, PullRequestAct::Comment { .. } | PullRequestAct::Reply { .. }) {
                     app.blur();
                 }
@@ -573,7 +572,7 @@ impl Pen<'_> {
     }
 
     /// Its standing, who opened it, when it last changed, where it merges, and how much it changes. A click on that
-    /// last shows the changes, which T3 Code's panel has a tab to click for.
+    /// last shows the changes.
     fn head(&self, read: &PullRequestDetail) -> View {
         let theme = self.theme;
         let first = self.spans(words::head(read, self.now, &self.line()));
@@ -588,7 +587,7 @@ impl Pen<'_> {
         View::new(self.app).column().child(&said).child(&sized)
     }
 
-    /// The checks as one, the reviewers, and the labels, as T3 Code's summary lists them under its head.
+    /// The checks as one, the reviewers, and the labels.
     fn facts(&self, read: &PullRequestDetail) -> Vec<Line> {
         let fact = |(name, said): (&str, Vec<Run>)| {
             [format!("{name:<10} ").fg(self.theme.muted)].into_iter().chain(self.spans(said)).collect()
@@ -612,7 +611,7 @@ impl Pen<'_> {
         read.checks.iter().map(row).collect()
     }
 
-    /// Newest first, leaving out what T3 Code's filter leaves out until asked for `all`.
+    /// Newest first, leaving out bots' remarks that give no verdict and what is finished until asked for `all`.
     fn comments(&self, read: &PullRequestDetail, all: bool, threads: &mut Vec<(String, View)>) -> View {
         let theme = self.theme;
         let said = words::comments(read, all);
@@ -833,7 +832,7 @@ impl PullRequestPane {
         }
     }
 
-    /// As T3 Code's refresh reads its code tab again once it has shown.
+    /// Its changes are read again too, once they have shown.
     fn read_again(&mut self, app: &App, cx: &mut dyn Context) {
         let changes = self.state.reads_changes();
         self.read(app, cx);
@@ -929,7 +928,7 @@ impl PullRequestPane {
         }
     }
 
-    /// Among the panes, it reads again, as T3 Code does after an action; kept closed, it does once it opens.
+    /// Among the panes, it reads again after the act; kept closed, it does once it opens.
     fn acted_heard(
         &mut self,
         app: &App,
@@ -1061,7 +1060,7 @@ mod tests {
             let (host, repository) = ("github.com".to_owned(), "someone/project".to_owned());
             give(said_of_thread(event(ThreadEvent::PullRequestSynced { host, repository, number: 7, snapshot })))
         };
-        app.press("alt+p");
+        crate::testing::shortcut(&app, "g p");
         read(1000);
         app.press("c");
         settled(&app);
@@ -1111,7 +1110,7 @@ mod tests {
     fn opened(read: PullRequestDetail) -> TestApp {
         // Wide enough that the pane is beside the page, as it is in use.
         let (app, _) = showing(170, 30, linked());
-        app.press("alt+p");
+        crate::testing::shortcut(&app, "g p");
         let request = *asked(false).last().expect("the pull request was asked for");
         app.proxy().send(self::read(request, read)).unwrap();
         settled(&app);
@@ -1183,8 +1182,8 @@ mod tests {
         let (request, reply) = act();
         let reason = "HTTP 403".to_owned();
         app.proxy().send(lithium_testing::reply::<()>(request, Err(Failure::failed(reason)))).unwrap();
-        app.press("alt+p");
-        app.press("alt+p");
+        crate::testing::shortcut(&app, "g p");
+        crate::testing::shortcut(&app, "g p");
         let again = *asked(false).last().unwrap();
         app.proxy().send(self::read(again, read)).unwrap();
         let frame = settled(&app);

@@ -5,7 +5,7 @@
 use crate::data::{Action, ItemId, Thread};
 use crate::keys::Hint;
 
-/// T3 Code's question, but for the files a message attached, which do not return with its prompt here.
+/// What is asked. The files a message attached do not return with its prompt.
 pub const TITLE: &str = "Edit from here?";
 pub const SAID: &str = "Rewind chat to before this message. Your prompt returns to the composer. “Revert files too” \
                         also undoes your own edits.";
@@ -25,11 +25,16 @@ pub fn messages(thread: &Thread) -> Vec<(ItemId, String)> {
     thread.rewind_points().map(|item| (item.id, crate::comments::typed(&item.text))).collect()
 }
 
-/// The choices, the first backing out: the files are offered only in a worktree of the thread's own, whose edits are
-/// the thread's.
-pub fn choices(worktree: bool) -> Vec<&'static str> {
+/// Whether the thread's edits can be undone with it: in a worktree of its own, whose edits are the thread's. A side chat
+/// works in that of the thread it is beside.
+pub fn reverts(thread: &Thread) -> bool {
+    thread.worktree && thread.side_chat_of().is_none()
+}
+
+/// The choices, the first backing out, with the files where the thread [`reverts`] them.
+pub fn choices(reverts: bool) -> Vec<&'static str> {
     let mut choices = vec!["Cancel", "Rewind chat"];
-    if worktree {
+    if reverts {
         choices.push("Revert files too");
     }
     choices

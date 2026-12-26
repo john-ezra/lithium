@@ -31,8 +31,8 @@ pub fn command(text: &str) -> Option<Command> {
 }
 
 impl Command {
-    /// Whether it ends the turn running as it is sent, as T3 Code's does, so that it takes effect then and not once the
-    /// goal's work is done.
+    /// Whether it ends the turn running as it is sent, so that it takes effect then and not once the goal's work is
+    /// done.
     pub fn stops(&self, shown: Option<&Goal>) -> bool {
         match self {
             Command::Set(_) | Command::Resume => true,

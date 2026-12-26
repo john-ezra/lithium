@@ -2,6 +2,7 @@
 //! offered. Where a key goes is the library's to say.
 
 use super::Screen;
+use super::chats::Chat;
 use crate::details;
 use crate::feature;
 use crate::focus::{Layer, Stack, pane_keys};
@@ -108,11 +109,11 @@ impl Hears<Companion> for Hearing<'_> {
             Layer::Column(Column::Details) => screen.details_key(app, key),
             Layer::Pane(companion) => screen.pane_key(app, companion, key),
             Layer::Page(layer) => {
-                let keyed = screen.page_acts(app, |page, around| page.key(app, layer, key, around));
-                if keyed.changed() {
+                let keyed = screen.page_acts(app, Chat::Main, |page, around| page.key(app, layer, key, around));
+                if keyed.is_some_and(feature::Keyed::changed) {
                     screen.marks.page(app);
                 }
-                matches!(keyed, feature::Keyed::Took)
+                keyed.is_some_and(feature::Keyed::took)
             }
         }
     }

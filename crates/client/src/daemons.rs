@@ -10,7 +10,7 @@ use crate::change::ThreadChange;
 use crate::chooser;
 use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
-use crate::group::{GroupKey, Grouping};
+use crate::group::{self, GroupKey, Grouping};
 use crate::inbox::Inbox;
 use crate::link::{Disconnected, Heard, MachinesReply, Outage, Transport, next_request};
 use crate::listing::DraftId;
@@ -20,13 +20,15 @@ use crate::new_thread::{self, NewThread};
 use crate::response::{self, Response};
 use crate::revision::Revision;
 use crate::schedules::Schedules;
+use crate::settings::adding;
 use crate::thread_list::ListCopy;
 use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
     Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
-    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, RememberedChoice, Replied, RequestId,
-    RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadId, Upload, Writer, request,
+    Favorites, GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
+    RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadEvent, ThreadId,
+    Upload, Writer, request,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -120,6 +122,26 @@ struct Daemon {
     not_kept: HashMap<(ThreadId, SendId), String>,
     /// Why the daemon last did not edit or remove each message waiting.
     not_changed: HashMap<(ThreadId, ItemId), NotChanged>,
+}
+
+/// The settings the message box shows, including whether the next message needs a new turn to use them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NextMessage {
+    pub agent: Option<String>,
+    pub selection: Option<Selection>,
+    pub changes_settings: bool,
+}
+
+/// Send now acts on the edited message or the oldest one the agent has yet to read. Never skip ahead to a message with
+/// matching settings.
+pub(crate) fn send_now_request(thread: &Thread, edited: Option<ItemId>) -> Option<request::SendNow> {
+    let turn = thread.running_turn?;
+    let unread = |id| thread.users_waiting(id) || thread.waits_to_be_read(id);
+    let waiting =
+        thread.waiting.iter().find(|waiting| edited.is_none_or(|id| waiting.id == id) && unread(waiting.id))?;
+    // One the turn's agent holds already fitted the turn when it was given, and is only read sooner.
+    let takes = thread.waits_to_be_read(waiting.id) || thread.can_steer(waiting);
+    takes.then_some(request::SendNow { thread: thread.id, item: waiting.id, turn })
 }
 
 /// What a thread's next message is to run on.
@@ -403,9 +425,10 @@ impl ThreadCopy {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
-    fn change(&self, hint: ThreadChange, change: impl FnOnce(&mut Thread)) {
+    fn apply(&self, event: &ThreadEvent) {
         let mut held = self.0.borrow_mut();
-        change(Arc::make_mut(&mut held.thread));
+        let hint = ThreadChange::of(event, &held.thread);
+        Arc::make_mut(&mut held.thread).apply(event);
         held.revision.bump();
         let at = held.revision;
         if held.hints.len() == HINTS {
@@ -481,6 +504,8 @@ pub struct DaemonOffer {
     /// As [`Workspace::agents_start_fast`](lithium_protocol::Workspace::agents_start_fast).
     pub agents_start_fast: bool,
     pub accounts: Vec<Account>,
+    /// The proxy connections the machine keeps, each with what it last read of the accounts its proxy pools.
+    pub proxies: Vec<ProxyConnection>,
     pub writer: Option<WriterOffer>,
     /// Threads without a project are known by starting in it.
     pub scratch: Option<String>,
@@ -489,8 +514,17 @@ pub struct DaemonOffer {
 /// The writer the daemon uses, and the agents it offers to write with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriterOffer {
-    pub writer: Writer,
+    /// No override means a light model from each conversation's provider.
+    pub writer: Option<Writer>,
     pub writers: Vec<String>,
+}
+
+impl WriterOffer {
+    /// Only a fixed, available writer needs its model list.
+    pub fn agent(&self) -> Option<&str> {
+        let writer = self.writer.as_ref()?;
+        self.writers.contains(&writer.agent).then_some(&writer.agent)
+    }
 }
 
 impl DaemonOffer {
@@ -501,18 +535,48 @@ impl DaemonOffer {
     }
 
     pub fn name_of(&self, agent: &str) -> String {
-        let account = self.accounts.iter().find(|account| account.id == agent);
-        account.map_or(agent, |account| account.name.as_str()).to_owned()
+        let Some(account) = self.accounts.iter().find(|account| account.id == agent) else {
+            return Account::label_from_id(agent).unwrap_or(agent).to_owned();
+        };
+        self.account_name(account)
     }
 
-    /// The provider of the agent's account, or the agent itself where it has none listed.
-    pub fn provider_of(&self, agent: &str) -> String {
-        let account = self.accounts.iter().find(|account| account.id == agent);
-        account.map_or(agent, |account| account.provider.as_str()).to_owned()
+    /// A required connection changes where messages go, even on an existing thread that keeps its own login.
+    fn account_name(&self, account: &Account) -> String {
+        if let Some(proxy) = self.proxies.iter().find(|proxy| proxy.routing == ProxyRouting::Required)
+            && account.through.as_ref() != Some(&proxy.id)
+            && self
+                .accounts
+                .iter()
+                .any(|other| other.provider == account.provider && other.through.as_ref() == Some(&proxy.id))
+        {
+            return format!("{} via {}", account.name, proxy.name);
+        }
+        account.name.clone()
+    }
+
+    /// Disabled accounts and switched-off connections still have an entry on their machine.
+    pub(crate) fn removed(&self, agent: &str) -> Option<&'static str> {
+        let name = Account::label_from_id(agent)?;
+        (!self.accounts.is_empty() && !self.accounts.iter().any(|account| account.id == agent)).then_some(name)
+    }
+
+    /// The entry the agent's models are starred under, as [`Favorites`] tells entries: the provider for its first
+    /// account, and otherwise the provider with the user's name for the entry, which for one that runs through a
+    /// connection is the connection's. The agent itself where it has no account listed.
+    pub fn starred_under(&self, agent: &str) -> String {
+        let Some(account) = self.accounts.iter().find(|account| account.id == agent) else {
+            return agent.to_owned();
+        };
+        if account.is_first() {
+            return account.provider.clone();
+        }
+        let connection = account.through.as_ref().and_then(|id| self.proxies.iter().find(|proxy| proxy.id == *id));
+        Favorites::named(&account.provider, connection.map_or(&account.name, |connection| &connection.name))
     }
 
     /// The accounts of the agent's provider, the agent's own among them.
-    pub fn provider_accounts(&self, agent: &str) -> Vec<Account> {
+    pub(crate) fn provider_accounts(&self, agent: &str) -> Vec<Account> {
         let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
         self.accounts
             .iter()
@@ -529,7 +593,7 @@ impl DaemonOffer {
     }
 
     pub fn names(&self) -> BTreeMap<String, String> {
-        self.accounts.iter().map(|account| (account.id.clone(), account.name.clone())).collect()
+        self.accounts.iter().map(|account| (account.id.clone(), self.account_name(account))).collect()
     }
 }
 
@@ -552,6 +616,11 @@ impl Offers {
     /// Of the machine's daemon, as it last listed them.
     pub fn accounts(&self, machine: Machine) -> Vec<Account> {
         self.0.borrow().of.get(&machine).map(|offer| offer.accounts.clone()).unwrap_or_default()
+    }
+
+    /// The proxy connections the machine's daemon keeps, as it last listed them.
+    pub fn proxies(&self, machine: Machine) -> Vec<ProxyConnection> {
+        self.0.borrow().of.get(&machine).map(|offer| offer.proxies.clone()).unwrap_or_default()
     }
 
     /// Whether `folder` is the machine's daemon's scratch folder, the project of threads without one.
@@ -715,6 +784,9 @@ impl Daemons {
 
     /// The id its reply or every answer to it carries, once handed to the link.
     fn sent(&self, machine: Machine, message: ClientMessage) -> Option<RequestId> {
+        if !self.machines.permits(machine) {
+            return None;
+        }
         self.connect(machine);
         let id = next_request();
         self.transport.borrow_mut().send(machine, ClientLine { id, message }).then_some(id)
@@ -756,7 +828,7 @@ impl Daemons {
             let (machine, heard) = self.inbox.take()?;
             self.revision.bump();
             // Heard of a link that ended as its machine was forgotten.
-            if !self.machines.has(machine) {
+            if !self.machines.has(machine) || !self.machines.permits(machine) {
                 continue;
             }
             return Some(match heard {
@@ -770,10 +842,6 @@ impl Daemons {
                 }
                 Heard::Reconnected => {
                     self.reconnected(machine);
-                    let first = self.shown.page.thread().filter(|shown| shown.machine == machine).map(|shown| shown.id);
-                    self.follow_again(machine, first);
-                    self.ask_start(machine);
-                    self.follow_schedules_again(machine);
                     Notice::Reconnected(machine)
                 }
                 Heard::Machines(MachinesReply { request, answer }) => {
@@ -880,7 +948,15 @@ impl Daemons {
             }
             Awaited::Head(folder) => {
                 let standing: GitStanding = replied.read().ok()?;
-                self.daemon(machine).heads.insert(folder, standing);
+                let daemon = self.daemon(machine);
+                let said = matches!(standing, GitStanding::At(_));
+                let before = daemon.heads.insert(folder.clone(), standing);
+                // A list refused while Git could not say where the folder stands, as with none installed, is asked for
+                // again now that it can.
+                let refused = matches!(daemon.branches.get(&folder), Some(BranchList::Unsaid { .. }));
+                if said && refused && !matches!(before, Some(GitStanding::At(_))) {
+                    daemon.branches.remove(&folder);
+                }
                 self.git_revision.bump();
                 None
             }
@@ -1143,19 +1219,24 @@ impl Daemons {
         match start.choice.handoff {
             Some(thread) => {
                 let (send_id, agent) = (start.send_id, start.choice.agent.clone());
-                self.ask_starting(machine, request::Handoff { thread, send_id, agent });
+                let selection = start.choice.selection.clone();
+                self.ask_starting(machine, request::Handoff { thread, send_id, agent, selection });
             }
             None => self.ask_starting(machine, start.message()),
         }
     }
 
-    /// The new connection follows the workspace.
+    /// The new connection follows the workspace and whatever the app was following before.
     fn reconnected(&mut self, machine: Machine) {
         self.transport.get_mut().reconnected(machine);
         if let Some(daemon) = self.each.get_mut(&machine) {
             daemon.down = None;
         }
         self.follow_workspace(machine);
+        let first = self.shown.page.thread().filter(|shown| shown.machine == machine).map(|shown| shown.id);
+        self.follow_again(machine, first);
+        self.ask_start(machine);
+        self.follow_schedules_again(machine);
     }
 
     /// As [`ThreadCopy::read`].
@@ -1233,8 +1314,8 @@ impl Daemons {
         self.call_quietly(id.machine, message, kept).is_ok()
     }
 
-    /// What the thread's box holds, sent as a message that joins `steer` while that turn runs, and otherwise waits
-    /// for its own. The box keeps an edit of a waiting message under way.
+    /// What the thread's box holds, offered to `steer` if its settings fit that turn, and otherwise queued.
+    /// The box keeps an edit of a waiting message under way.
     pub fn send_draft(&mut self, id: ThreadAt, steer: Option<ItemId>) -> Result<(), NotSent> {
         self.submit(id, None, steer).map(|_| ())
     }
@@ -1249,6 +1330,10 @@ impl Daemons {
         let command = action.is_some();
         let Draft { text, files, contexts, .. } = self.outgoing(DraftOf::Thread(id), action);
         let (agent, selection) = self.next_choice(id);
+        // An older daemon can accept steering without checking the settings the message carries.
+        let steer = steer.filter(|_| {
+            self.thread(id).is_some_and(|thread| thread.can_steer_with(agent.as_deref(), selection.as_ref()))
+        });
         self.hand(
             id,
             SubmittedMessage { send_id, text, files, contexts, agent, selection, steer, command, handed: false },
@@ -1338,6 +1423,25 @@ impl Daemons {
         machines
     }
 
+    /// The project of the new thread on `machine`, where another machine could be given it as [`Self::can_add`] says.
+    pub fn new_addable(&self, machine: Machine) -> Option<ProjectAt> {
+        let new = self.unsent.new_thread();
+        if new.handoff.is_some() {
+            return None;
+        }
+        let at = ProjectAt::new(machine, self.list.read().project_in(machine, &new.folder)?.id);
+        self.can_add(at).then_some(at)
+    }
+
+    /// Whether another machine could be given the project, as [`adding::targets`] has it.
+    pub fn can_add(&self, at: ProjectAt) -> bool {
+        let list = self.list.read();
+        let key_of = |at, project: &Project| self.grouping.key_of(at, &project.folder);
+        let Some(project) = list.projects.get(&at) else { return false };
+        let group = group::group(&list.projects, key_of, key_of(at, project));
+        group.is_some_and(|group| adding::targets(&group, &self.machines.read(), &|on| self.up(on)).is_some())
+    }
+
     /// One folder per machine, preferring the project's chosen checkout where there are several.
     fn group_folders(&self, machine: Machine, folder: &str) -> Vec<FolderAt> {
         let list = self.list.read();
@@ -1360,12 +1464,12 @@ impl Daemons {
 
     /// What the thread's next message would run on, as [`Self::runs_next`] says; `None` where its agent takes no choice.
     pub fn selection(&self, id: ThreadAt) -> Option<Selection> {
-        self.runs_next(id)?.1
+        self.runs_next(id).selection
     }
 
     /// The agent the thread's next message would run on, as [`Self::runs_next`] says.
     pub fn agent(&self, id: ThreadAt) -> Option<String> {
-        Some(self.runs_next(id)?.0)
+        self.runs_next(id).agent
     }
 
     /// What was chosen for the thread's next message here, or else what the last message waiting was sent to run on. The
@@ -1382,15 +1486,17 @@ impl Daemons {
     }
 
     /// As [`Self::next_choice`] says, or else what the thread is on.
-    fn runs_next(&self, id: ThreadAt) -> Option<(String, Option<Selection>)> {
-        let thread = self.thread(id)?;
+    pub fn runs_next(&self, id: ThreadAt) -> NextMessage {
+        let Some(thread) = self.thread(id) else { return NextMessage::default() };
         let (agent, selection) = self.next_choice(id);
-        let another = agent.filter(|agent| *agent != thread.agent);
-        let held = thread.selection.clone();
-        Some(match another {
-            Some(agent) => (agent, selection.or(held)),
-            None => (thread.agent.clone(), held.map(|held| selection.unwrap_or(held))),
-        })
+        let changes_settings = !thread.can_steer_with(agent.as_deref(), selection.as_ref());
+        let agent = agent.unwrap_or_else(|| thread.agent.clone());
+        let selection = if agent == thread.agent && thread.selection.is_none() {
+            None
+        } else {
+            selection.or_else(|| thread.selection.clone())
+        };
+        NextMessage { agent: Some(agent), selection, changes_settings }
     }
 
     /// Whether the new thread on `machine` can start in a new worktree: it has a folder, in a project, which the daemon
@@ -1441,12 +1547,21 @@ impl Daemons {
     fn start_with(&mut self, machine: Machine, alone: bool, action: Option<String>) -> Result<(), NotSent> {
         let (send_id, first_id) = (SendId::new()?, SendId::new()?);
         let (new, defaults) = (self.unsent.new_thread(), self.new_defaults(machine));
+        // A draft can reach a machine before its first provider listing. Keep any permissions already chosen.
+        let mut selection = self.new_selection(machine);
+        if selection.is_none()
+            && !self.list.read().listed.contains(&machine)
+            && let Some(mode) = new.mode.or(defaults.mode)
+        {
+            let chosen = new.choice.clone().unwrap_or_default();
+            selection = Some(Selection { mode, plan: new.plan.unwrap_or(chosen.plan), ..chosen });
+        }
         // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
         let choice = StartChoice {
             handoff: new.handoff.as_ref().map(|from| from.source),
             folder: new.folder.clone(),
             agent: self.new_agent(machine),
-            selection: self.new_selection(machine),
+            selection,
             worktree: new.worktree(self.branches(machine, &new.folder).as_ref()),
             alone,
         };
@@ -1468,7 +1583,8 @@ impl Daemons {
             return;
         };
         let offered = self.offered(id.machine);
-        let agent = self.thread(id).map(|thread| thread.agent.clone());
+        // A repeated start can reopen a thread another client has already switched to a different agent.
+        let agent = choice.agent.or_else(|| self.thread(id).map(|thread| thread.agent.clone()));
         let starts = || new_thread::starts_on(offered.as_ref()?, agent.as_ref()?, &defaults, None);
         if let Some(selection) = choice.selection.or_else(starts)
             && let Some(agent) = agent.clone()
@@ -1495,7 +1611,7 @@ impl Daemons {
 
     /// Open a side chat without sending anything from the parent.
     pub fn open_side_chat(&mut self, parent: ThreadAt) -> Result<Option<Ticket>, NotSent> {
-        let request = request::SideChat { thread: parent.id, send_id: SendId::new()? };
+        let request = request::SideChat { thread: parent.id, send_id: SendId::new()?, agent: None, selection: None };
         Ok(self.ask_side_chat(parent, request, None))
     }
 
@@ -1508,7 +1624,9 @@ impl Daemons {
         let editing = self.unsent.edit(parent).is_some();
         let Draft { files, contexts, .. } = Arc::unwrap_or_clone(self.unsent.draft(of));
         let words = !editing && (!text.trim().is_empty() || !files.is_empty() || !contexts.is_empty());
-        let (agent, selection) = self.next_choice(parent);
+        let (agent, selection) = if words { self.next_choice(parent) } else { (None, None) };
+        let side_chat =
+            request::SideChat { thread: parent.id, send_id, agent: agent.clone(), selection: selection.clone() };
         let first = words.then(|| SubmittedMessage {
             send_id: first_id,
             text: text.to_owned(),
@@ -1520,7 +1638,6 @@ impl Daemons {
             command: false,
             handed: false,
         });
-        let side_chat = request::SideChat { thread: parent.id, send_id };
         let Some(ticket) = self.ask_side_chat(parent, side_chat, first) else {
             return Ok(None);
         };
@@ -1618,8 +1735,7 @@ impl Daemons {
         self.unsent.type_in(of, &text);
     }
 
-    /// `text` goes to the thread as the user's message, joining the turn `steer` while it runs, with what the thread's
-    /// box carries; the box empties.
+    /// Send `text` with what the box carries, as [`Self::send_draft`] does. The box empties.
     pub fn send_typed(&mut self, id: ThreadAt, text: String, steer: Option<ItemId>) -> Result<(), NotSent> {
         self.unsent.type_in(DraftOf::Thread(id), &text);
         self.send_draft(id, steer)
@@ -1750,7 +1866,6 @@ impl Daemons {
     /// message where it changed; the box then holds again the text returned, which it held before the edit. `None`
     /// where no edit was under way.
     pub fn end_edit(&mut self, id: ThreadAt, how: EditEnd) -> Option<String> {
-        let running = self.thread(id).and_then(|thread| thread.running_turn);
         let Edit { message: item, original, typed } = self.unsent.set_edit(id, None)?;
         let thread = id.id;
         // The contexts it was sent with stay with it.
@@ -1771,11 +1886,7 @@ impl Daemons {
                 };
                 let _ = self.call_quietly(id.machine, request::RemoveWaiting { thread, item }, removed);
             }
-            EditEnd::SentNow => {
-                if let Some(turn) = running {
-                    self.send(id.machine, request::SendNow { thread, item, turn });
-                }
-            }
+            EditEnd::SentNow => self.send_waiting_now(id, Some(item)),
             EditEnd::Saved | EditEnd::Cancelled => {}
         }
         Some(self.unsent.draft(DraftOf::Thread(id)).text.clone())
@@ -1817,17 +1928,21 @@ impl Daemons {
         Some(EditTakenUp::InBox)
     }
 
-    /// The user's oldest waiting message joins the running turn; with an edit of a waiting message under way, that
-    /// message does, as the edit is saved, and the box holds again the text returned.
+    /// Send on the user's oldest message the agent has yet to read, as [`request::SendNow`] says: offer one that waits
+    /// to the running turn, and have one the turn's agent holds already read now. With an edit under way, save and
+    /// offer that message instead and return the draft to the box.
     pub fn send_now(&mut self, id: ThreadAt) -> Option<String> {
         if self.unsent.edit(id).is_some() {
             return self.end_edit(id, EditEnd::SentNow);
         }
-        let first = self.users_waiting(id).first().map(|(message, _)| *message);
-        if let (Some(item), Some(turn)) = (first, self.thread(id).and_then(|thread| thread.running_turn)) {
-            self.send(id.machine, request::SendNow { thread: id.id, item, turn });
-        }
+        self.send_waiting_now(id, None);
         None
+    }
+
+    fn send_waiting_now(&self, id: ThreadAt, edited: Option<ItemId>) {
+        if let Some(request) = self.thread(id).and_then(|thread| send_now_request(&thread, edited)) {
+            self.send(id.machine, request);
+        }
     }
 
     /// The agent and what it is to run on, as chosen here and not yet taken.
@@ -1877,18 +1992,22 @@ impl Daemons {
     /// again.
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
-        self.grouping.forget(machine);
         self.each.remove(&machine);
+        self.forget_workspace(machine);
+        self.machines.forget(machine);
+    }
+
+    fn forget_workspace(&mut self, machine: Machine) {
+        self.grouping.forget(machine);
         self.git_revision.bump();
         self.offers.forget(machine);
         self.models.forget(machine);
         self.commands.forget(machine);
         self.schedules.forget(machine);
-        self.machines.forget(machine);
     }
 
     pub fn up(&self, machine: Machine) -> bool {
-        self.each.get(&machine).is_none_or(|daemon| daemon.down.is_none())
+        self.machines.permits(machine) && self.each.get(&machine).is_none_or(|daemon| daemon.down.is_none())
     }
 
     /// Whether no attempt to reach the machine has ended yet: it may be reachable, and has had no chance to say so.
@@ -1918,6 +2037,12 @@ impl Daemons {
     }
 
     pub fn down(&self, machine: Machine) -> Option<Disconnected> {
+        if !self.machines.permits(machine) {
+            return Some(Disconnected {
+                reason: "This machine cannot open work on other members.".into(),
+                outage: Outage::Refused,
+            });
+        }
         self.each.get(&machine)?.down.clone()
     }
 

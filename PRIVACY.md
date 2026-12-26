@@ -1,8 +1,8 @@
 # Lithium Privacy Policy
 
-Pre-release draft · December 21, 2026
+Pre-release draft · December 26, 2026
 
-Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
+Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers unless you route them through a proxy. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
 
 Lithium collects no telemetry or analytics and sends us no usage or crash reports. It never tracks or fingerprints you, sells your data or uses your work for advertising or model training.
 
@@ -12,9 +12,15 @@ You choose which providers to enable on each machine. Lithium runs Claude Code f
 
 Providers can receive messages, images, instructions, code and command output. Agents can read threads in other projects. Switching providers, forking a thread or delegating work can pass earlier messages or results to another provider. Scheduled tasks can run while the interface is closed.
 
-**A second provider can receive your first message.** Lithium defaults to Codex for automatic titles. If you enable Codex and start a conversation with Claude, Lithium can send Codex your first message, attached images and project name to write the title. Asking for a new title can send later messages and images too.
+**Titles and Git text.** By default, a lightweight model from the conversation’s current provider writes this text. If you choose a model in **Settings > Providers > Text generation model**, its provider receives this work for every conversation on that machine, even when you chat with another provider. Select **Same as conversation** to restore the default. If writing fails, Lithium never tries another provider.
 
-Choose the model in **Settings > Providers > Text generation model**. It can also receive your first message and images to name a branch. Generating commit messages and pull requests can send code changes, commit history and conversation excerpts.
+The provider writing a title can receive your first message, attached images and project name. Asking for a new title can send later messages and images too. Naming a branch can send your first message and images. Generating commit messages and pull request text can send code changes, commit history and repository instructions. Pull request text can also draw on recent messages and replies.
+
+**Proxies.** If you connect a proxy that pools your Claude and Codex accounts, such as CLIProxyAPI, in **Settings > Providers > Proxies**, the machine you connect it on contacts that proxy at the address you gave. It sends your management key to that address to list the Claude and Codex accounts the proxy pools, then asks the proxy to pass one usage request per account to Anthropic or OpenAI. The proxy adds each account’s sign-in itself, so Lithium never holds it. The request to Anthropic names Claude Code as its sender, and the request to OpenAI names Codex’s desktop app as its sender. Both are sent that way because that is how these requests are known to be accepted. From each answer Lithium reads the limits and nothing else. It asks when you add or change a connection, on the same schedule as other limits while an interface is open, and when you refresh providers. If a turn through the proxy stops on a usage limit without a reset time, Lithium checks that proxy again right away to see when you can retry. It never follows a redirect from the proxy, and it skips accounts of a provider you turned off on that machine. While a conversation that runs through the proxy is open, or a delegated task is running in it, the machine also sends the proxy that conversation’s id, to ask which of the pooled accounts it is on. It does not ask about conversations of a provider you turned off on that machine. The proxy usually has the id already, from the provider’s program. If the conversation last ran without the proxy, such as before you required one, the proxy can receive the id this way first. Lithium sends it nowhere else.
+
+A proxy can pool a subscription that you also sign in to directly on that machine. To show it once, the machine compares the address and workspace that Claude Code or Codex gives for its own sign-in with those the proxy lists. The comparison stays on that machine, in memory. The address is never saved or logged, and it is sent nowhere for this. While the proxy reports that subscription’s limits, Lithium does not also ask the provider for them. The machine still starts the provider’s program to check who is signed in, on the same schedule as other limits.
+
+You can choose a proxy for one thread, prefer it for new threads or require it for all Claude and Codex model requests on that machine. Requiring it also sends existing conversations, delegated and scheduled work, and text generation through that proxy starting with the next turn or request. When Lithium starts Claude Code or Codex through a proxy, the machine sends the management key to the proxy once more, to read the API keys the proxy takes from its clients. It gives the provider’s program the first of them and the proxy’s address, so that the program sends your conversation to your proxy, which passes it to Anthropic or OpenAI under an account it picks. Lithium holds that API key only while it starts the program and never saves it. The provider’s program holds it while it runs, as it holds any key it is given. If the selected or required proxy cannot serve a request, Lithium never retries it with your own sign-in or another proxy.
 
 Turning off a provider stops new work and usage checks. A running turn can finish. Check the terms and settings of each provider for what it keeps and whether it uses your data for training.
 
@@ -24,6 +30,8 @@ The machine running a thread saves messages, attachments and tool results so you
 
 Lithium reads files to show their contents and changes. Local Git snapshots for diffs and rewinds include untracked files unless Git ignores them.
 
+A proxy connection’s name, address and routing choice are saved with the settings of the machine you connected it on. Its management key is saved in a file of its own that only your user can read, and goes only to that connection’s address. Changing the address or removing the connection deletes the saved key. The limits read through the proxy stay in memory, and nothing the proxy or a provider answered is written to a log.
+
 Lithium keeps conversations out of diagnostic logs. Terminal history can include secrets printed on screen. Lithium clears that history when you end the terminal, its shell exits or you archive or delete the thread.
 
 ## What deletion removes
@@ -32,15 +40,33 @@ Archiving keeps the conversation. Editing or rewinding can leave earlier text on
 
 Hourly token counts and costs remain without message text or thread IDs. Deleting a thread leaves forks, remote subagent threads, results in other conversations and copies providers keep. Project and scratch folders stay on disk. You can choose to remove a worktree. Uninstalling the background service leaves your data in place.
 
+A full `lithium uninstall` keeps local data by default. Its optional cleanup deletes this machine’s saved conversations, attachments, settings, usage records and pairing keys. It can also remove the background server log on macOS. You can export your agent library, leave it in place or delete it. Scratch projects and Git worktrees are kept unless selected for deletion. Cleanup leaves other machines, providers’ copies and project folders elsewhere alone.
+
 ## What paired machines share
 
-Pair only machines you trust. Members connect directly over encrypted links. They can manage each other and open conversations, files and terminals across the group. Each keeps project paths, thread titles, linked work and usage totals. Titles can include your first line.
+Pair only your own machines. A full member (Controller or Both) can manage the group, open conversations, files and terminals on other machines, and run agents with the accounts signed in there. The hub knows which machines ask to connect. Conversations, terminals and private project files travel directly between the machines using them over encrypted connections. Full members keep project paths, thread titles, linked work and usage totals across the group. Titles can include your first line. A compromised full member can expose the whole group.
 
-Members exchange addresses, public keys and available Tailscale device IDs. If you allow your Tailscale devices, devices signed in to the same Tailscale account can pair without a code. You can require a code instead.
+A Worker can receive delegated tasks. It sees the task, its context and the files and tools available where it runs. A full machine can follow and stop the task. Workers cannot open work on other machines, read the group’s catalogue, publish skills or instructions, change membership or manage other machines. Treat the contents of a task and any files, instructions or credentials you give a Worker as visible to that machine.
 
-Lithium starts locally. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can use it within five minutes, so share it privately. Copying a link places it on your clipboard.
+Your hub decides each machine’s kind and passes along a full member’s requests for remote updates, startup at login and library settings. It can read the requests and replies it forwards over encrypted links. These can include installed versions, skill names, file paths and configuration choices. When the hub forwards a library conflict review between other machines, the owner leaves out the file excerpts. Each machine downloads its own updates.
 
-You choose where to share skills, instructions and private project files. Turning off sharing leaves existing copies in place. If you delete a shared skill, each machine that had it keeps a recovery copy for 30 days.
+In **Settings > Accounts**, each reachable machine checks the status of its enabled Claude and Codex logins. **Show addresses** there and **Show accounts** in **Settings > Providers** ask for identities on the selected machine. Only the requesting interface receives the results. Lithium does not save them. Labels you give separate accounts are visible to linked interfaces and agents choosing where to run work.
+
+An interface managing a machine sees the names and addresses of its proxy connections. Other machines receive each connection’s name, routing choice and pooled accounts’ limits, with every account told as a provider and a number, and which of the machine’s own accounts is the same subscription as one of them. An interface with a conversation open is also told which pooled account it is on. **Show accounts** also asks the selected machine what the proxy calls each pooled account, which is usually an email address. The management key and the proxy’s API keys are never sent to an interface, another machine or an agent.
+
+Connecting an account starts the provider’s own sign-in program on the machine you choose. Its private terminal sends the screen directly to your interface and returns your input over the same connection. A sign-in link you open goes to your local browser. Lithium keeps this interaction out of conversations, terminal history and diagnostic logs. Each provider stores its credentials on the machine running its program. Removing an account from Lithium leaves that sign-in and its folder in place.
+
+In versions with group discovery, choosing Tailscale checks your own online devices for a running copy of Lithium. A daemon on Tailscale can answer these requests before you enable pairing. Both devices must be signed in as the same Tailscale user. Shared and tagged devices are excluded. The encrypted preview includes the machine’s name, public key, kind and pairing availability. For a group it also includes the group ID, hub and member names. It grants no access to projects or conversations.
+
+When you add a separate account, Lithium reads that provider’s native settings on the machine running it and updates shared preferences there. Linked interfaces can see the model, effort, theme and whether attribution is off. Editing a group default shares that preference with the hub and other members. Each machine keeps a local record of inherited values and overrides. Custom attribution text, commands, environment variables, permissions and credentials stay out of this exchange.
+
+Members exchange addresses, public keys and available Tailscale device IDs. If you enable Tailscale pairing requests, a device signed in to the same Tailscale account can ask to pair without a code. It joins only after you approve it on the accepting machine. You can require a code instead.
+
+Lithium never broadcasts its presence or scans for devices on a local network. If you enable local network connections, it remembers that choice and also listens on future networks. Turn off **Local network** in this machine’s settings to stop. Pairing links contain addresses and a one-use code. Anyone with the link and a route to your machine can inspect the invitation and pair within five minutes, so share it privately. Copying a link places it on your clipboard. You can revoke unused links on the machine that issued them.
+
+The hub keeps a copy of every skill, instruction file and supporting document you share with the group, even if its own agents use none of them. It sends updates to machines that select them. Moving the hub copies the shared library to the new hub. Local-only skills stay on your machine. Stopping group sharing leaves existing files and links in place. If you start sharing again, only the files from the folder you approve enter the new shared library. The hub records a new publication number so machines that were offline can recognize the change. If you delete a shared skill, each machine that had it keeps a recovery copy for 30 days.
+
+You choose which checkouts receive private project files. They exchange those files directly.
 
 The masked secret field saves the value in a file Git ignores and keeps it out of chat. Agents and commands with file access can read it. Selected files also go to new worktrees.
 
@@ -50,7 +76,7 @@ Git uses your settings to fetch changes and push commits to your remotes. Lithiu
 
 Update checks can tell [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) your installed version. Startup checks are off by default. Downloads identify the release and platform.
 
-Connecting Linear gives every group member a copy of your API key. Each sends queries and changes directly to Linear. Disconnecting clears the key as members reconnect. To invalidate copies on removed machines, revoke the key in Linear.
+Connecting Linear shares your API key with full members. Workers do not receive the key. A full member can include issue details in a task it sends to a Worker. Earlier versions shared the key with every member. Disconnecting clears the key on participating machines as they reconnect. When upgrading an older group, removing a member or changing a full member to Worker, revoke the old key in Linear and connect a new one. An offline or former member may still have a copy.
 
 ## When you visit lithium.space
 

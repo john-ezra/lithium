@@ -10,7 +10,8 @@ mod rows;
 #[cfg(test)]
 mod tests;
 
-use crate::click::{Clicks, PointerAction, RowClick};
+use crate::click::{Click, Clicks, PointerAction, RowClick};
+use crate::composer;
 use crate::dialog::{self, AnchoredPopup, Layer};
 use crate::feature::{Answer, Ask, Context, Feature, Model, Tone, down_word};
 use crate::fit::{one_line, shown_reason, wrapped, wrapped_within};
@@ -21,7 +22,7 @@ use crate::not_loaded;
 use crate::window::Window;
 pub use display::{StandingWord, branch_shown, standing_word};
 use lithium_client::daemons::{Daemons, Ticket};
-use lithium_client::data::{OrganizeAction, Thread, ThreadId};
+use lithium_client::data::{OrganizeAction, Thread};
 pub use lithium_client::group::PickableProject;
 use lithium_client::group::{GroupKey, Grouping};
 use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Keys};
@@ -66,9 +67,9 @@ enum Awaiting {
     Organize {
         thread: ThreadAt,
         change: OrganizeAction,
-        /// As T3 Code's does, the page leaves a thread settled or archived while it shows: for a thread settled, for
-        /// the first open thread of those listed after it as they stood when it was asked, since it then leaves its
-        /// row, and for a thread archived, for none.
+        /// The page leaves a thread settled or archived while it shows: for a thread settled, for the first open thread
+        /// of those listed after it as they stood when it was asked, since it then leaves its row, and for a thread
+        /// archived, for none.
         leaving: Option<Vec<ThreadAt>>,
     },
     Prompt(prompts::Request),
@@ -112,6 +113,7 @@ pub struct List {
     notice: Text,
     keys: Text,
     keys_margin: View,
+    buttons: composer::Row,
     pub named: KeysLine,
     foot_rows: usize,
     /// Whether `named` and `foot_rows` were last worked out with the keyboard, as they stay while the list asks.
@@ -164,6 +166,12 @@ const GUTTER: u16 = 3;
 
 const TITLE_LEAST: usize = 12;
 
+/// The height from which the buttons show, which leaves rows for threads over every key the column names.
+const BUTTONS_FROM: u16 = 20;
+
+/// Their own and a blank one, which parts them from what is above.
+const BUTTON_ROWS: u16 = 2;
+
 pub struct PageContext<'a> {
     pub draft: bool,
     /// The new threads put aside, which the list shows under their projects.
@@ -199,7 +207,7 @@ impl Presentation {
             (true, false) => 4,
             (true, true) => 5,
         };
-        usize::from(list.room.height()).saturating_sub(head)
+        usize::from(list.room.height()).saturating_sub(head + usize::from(list.button_rows()))
     }
 
     fn key_rows(self, list: &List) -> usize {
@@ -250,7 +258,9 @@ impl List {
         let popup = Layer::new(app, clicks, dialog::QUESTION);
         let question = Question::new(app, clicks, &popup, &named);
         let menu = AnchoredPopup::new(app, clicks);
-        let view = View::new(app).column().shrink(0.0).child(&bar).child(&body).child(&foot);
+        let buttons = composer::Row::new(app, clicks);
+        buttons.view.shrink(0.0).padding_edge(Edge::Top, BUTTON_ROWS - 1);
+        let view = View::new(app).column().shrink(0.0).child(&bar).child(&body).child(&foot).child(&buttons.view);
         view.visible(false);
         let window = Window::over(clicks, &view);
         let mut list = Self {
@@ -276,6 +286,7 @@ impl List {
             notice,
             keys,
             keys_margin,
+            buttons,
             copy: daemons.thread_list(),
             rows: Rows::default(),
             grouping: daemons.grouping(),
@@ -305,6 +316,7 @@ impl List {
         self.bar.padding_edge(Edge::Left, left);
         self.notice.padding_edge(Edge::Left, left);
         self.keys_margin.padding_edge(Edge::Left, left - 1);
+        self.buttons.view.padding_edge(Edge::Left, left);
     }
 
     fn margin(&self) -> u16 {
@@ -347,11 +359,7 @@ impl List {
     /// Named as a page or a pane's bar names it, with the thread it is for where it is a child: of a thread on the
     /// machine of the page shown.
     pub fn titled(&self, on: Machine, thread: &Thread) -> String {
-        self.titled_for(on, &thread.title(), thread.delegated_from.as_ref().map(|from| from.thread))
-    }
-
-    pub fn titled_for(&self, on: Machine, title: &str, parent: Option<ThreadId>) -> String {
-        self.copy.read().titled(on, title, parent)
+        self.copy.read().titled(on, thread)
     }
 
     pub fn show(&mut self, here: &PageContext) {
@@ -362,6 +370,7 @@ impl List {
 
     pub fn hide(&mut self) {
         self.keyboard = false;
+        self.unsay();
         self.first_project = false;
         self.left_list();
         self.removal.hide();
@@ -379,6 +388,15 @@ impl List {
     pub fn shown_again(&mut self) {
         self.covered = false;
         self.removal.shown_again();
+    }
+
+    pub fn dismiss_actions(&mut self) -> bool {
+        if matches!(self.asking, Some(ListPrompt::Actions(_))) {
+            self.asking = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn asks_the_user(&self) -> bool {
@@ -466,6 +484,11 @@ impl List {
         self.said = None;
     }
 
+    /// A passive list draws no status line. Return a command's result to the page that can show it.
+    pub fn page_notice(&mut self) -> Option<String> {
+        if self.keyboard { None } else { self.said.take().map(|line| line.text) }
+    }
+
     /// `elsewhere` is the command of another feature's that the key runs, if one does, which the list gives it to run.
     pub fn key(
         &mut self,
@@ -537,18 +560,35 @@ impl List {
 
     /// Of its own commands that act on the row chosen, whether one would while the list has the keys.
     fn offers(&self, app: &App, command: Command) -> bool {
+        self.offers_at(command, self.chosen(app))
+    }
+
+    /// The row the command acts on, of the row chosen. A project's own commands act on the project a thread's row is
+    /// under, and renaming or deleting a thread leaves a project's row to them.
+    pub fn acted_on(&self, command: Command, chosen: Option<Spot>) -> Option<Spot> {
+        match (command, chosen?) {
+            (Command::RenameProject | Command::RemoveProject, spot) => self.project_row(spot).map(Spot::Project),
+            (Command::Rename | Command::Delete, Spot::Project(_)) => None,
+            (_, spot) => Some(spot),
+        }
+    }
+
+    pub fn offers_at(&self, command: Command, spot: Option<Spot>) -> bool {
         let list = self.copy.read();
-        let mut chosen = self.chosen_for(app, &list);
+        let mut chosen = self.chosen_for(self.acted_on(command, spot), &list);
         // Ordering every row to count the shelf is left to the one command that needs it.
         chosen.shelf = command == Command::ArchiveSettled && !self.on_shelf().is_empty();
         listing::offers(command, &chosen)
     }
 
     /// The row chosen, as its commands act on it.
-    fn chosen_for<'a>(&self, app: &App, list: &'a ThreadList) -> Chosen<'a> {
-        let thread = self.chosen_thread(app, list);
+    fn chosen_for<'a>(&self, spot: Option<Spot>, list: &'a ThreadList) -> Chosen<'a> {
+        let thread = match spot {
+            Some(Spot::Thread(id)) => list.threads.get(&id).map(|thread| (id, thread)),
+            _ => None,
+        };
         Chosen {
-            spot: self.chosen(app),
+            spot,
             thread: thread.map(|(_, thread)| thread),
             alone: thread.is_some_and(|(at, _)| self.alone(at)),
             archive: self.shows_archive(),
@@ -558,11 +598,19 @@ impl List {
     }
 
     pub fn title(&self, app: &App, command: Command) -> &'static str {
-        listing::title(command, &self.chosen_for(app, &self.copy.read()))
+        self.title_at(command, self.chosen(app))
+    }
+
+    pub fn title_at(&self, command: Command, spot: Option<Spot>) -> &'static str {
+        listing::title(command, &self.chosen_for(self.acted_on(command, spot), &self.copy.read()))
     }
 
     fn inside(&self) -> usize {
         usize::from(self.room.width().saturating_sub(self.margin() + 1))
+    }
+
+    fn button_rows(&self) -> u16 {
+        if self.room.height() < BUTTONS_FROM { 0 } else { BUTTON_ROWS }
     }
 
     fn live(&self) -> Presentation {
@@ -602,6 +650,7 @@ impl List {
         self.status.fg(theme.foreground);
         self.keys.fg(theme.muted);
         self.draw_foot(app, named, model, presentation);
+        self.draw_buttons(app);
         self.draw_question(app, presentation, model);
         self.menu.view.visible(false);
         let marked = self.draw_rows(app, model, presentation);
@@ -626,7 +675,7 @@ impl List {
     /// The word its keys line names one of its own commands by, where it would act on the row chosen.
     fn word(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         let list = self.copy.read();
-        let mut chosen = self.chosen_for(app, &list);
+        let mut chosen = self.chosen_for(self.chosen(app), &list);
         // Its project's row names its commands whether or not a row fits.
         chosen.spot = self.cursor().filter(|cursor| matches!(cursor, Spot::Project(_))).or(chosen.spot);
         listing::hint(command, &chosen, self.lists_projects(), self.works(app, command, model))
@@ -663,6 +712,19 @@ impl List {
         self.notice.set_text(said.join("\n"));
         let rows = presentation.key_rows(self);
         self.keys.height(rows as u16).visible(rows > 0).set_text(if asks { Vec::new() } else { named });
+    }
+
+    fn draw_buttons(&self, app: &App) {
+        self.buttons.view.visible(self.button_rows() > 0);
+        let style = Style::new().fg(app.theme().muted);
+        let buttons = listing::BUTTONS.map(|(name, command)| composer::Label {
+            text: name.to_owned(),
+            style,
+            lead: " · ",
+            click: Some(Click::Command(command)),
+            gives_way: 0,
+        });
+        self.buttons.show(app, buttons.into(), Vec::new(), self.inside());
     }
 }
 
@@ -745,7 +807,7 @@ impl List {
                 }
                 return self.sent(asked.is_ok(), "Not regenerated");
             }
-            Command::Unread => {
+            Command::ToggleRead => {
                 let sent = cx.daemons().mark_unread(id).is_ok();
                 return self.sent(sent, "Not marked unread");
             }
@@ -777,9 +839,55 @@ impl List {
             cx.queue(Ask::Tell(thread, said));
         }
     }
+
+    /// Opens the menu of what can be done to the row chosen, as a right click on it does.
+    pub fn open_actions(&mut self, app: &App) {
+        self.said = None;
+        let has_actions = |row| listing::has_actions(&self.chosen_for(Some(row), &self.copy.read()));
+        if let Some(row) = self.chosen(app).filter(|&row| has_actions(row)) {
+            self.open_menu(app, row);
+        }
+    }
+
+    pub fn run_at(&mut self, app: &App, command: Command, spot: Option<Spot>, cx: &mut dyn Context) {
+        self.said = None;
+        match (command, self.acted_on(command, spot)) {
+            (Command::NewWithoutProject, _) => {
+                let Some(machine) = cx.model().starts_alone() else { return };
+                if let Ok(ticket) = cx.daemons().open_scratch_project(machine) {
+                    cx.hear(ticket);
+                    self.awaiting.insert(ticket, Awaiting::NoProject);
+                }
+            }
+            _ if !self.offers_at(command, spot) => {}
+            (Command::NewThread, chosen) => {
+                let (on, avoided) = (cx.model().on(), cx.model().avoided());
+                let Some((machine, folder)) = self.starts_in(chosen, on, &avoided) else { return };
+                cx.queue(Ask::New { machine, folder, text: None });
+            }
+            (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
+            (Command::AddProject, _) if cx.model().controller_setup().is_some() => cx.queue(Ask::Run(Command::Pair)),
+            (Command::AddProject, _) => self.ask_to_add(),
+            (Command::RenameProject, Some(Spot::Project(key))) => {
+                let list = self.copy.read();
+                let Some(group) = self.group(&list, key) else { return };
+                let (id, project) = group.acts_on(cx.model().on());
+                let title = project.title.clone();
+                self.ask_rename(Target::Project(id), &title);
+            }
+            (Command::Delete, Some(Spot::Draft(id))) => self.ask_delete(app, Target::Draft(id), cx),
+            (Command::RemoveProject, Some(Spot::Project(key))) => {
+                let list = self.copy.read();
+                let Some(group) = self.group(&list, key) else { return };
+                let (id, _) = group.acts_on(cx.model().on());
+                self.ask_delete(app, Target::Project(id), cx);
+            }
+            (command, Some(Spot::Thread(id))) => self.act_on(app, id, command, cx),
+            _ => {}
+        }
+    }
 }
 
-/// Its commands act on the row chosen, so only while it has the keys, but for starting a thread without a project.
 impl Feature for List {
     fn available(&self, app: &App, command: Command, model: &Model) -> bool {
         match command {
@@ -797,41 +905,7 @@ impl Feature for List {
     }
 
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
-        match (command, self.chosen(app)) {
-            (Command::NewWithoutProject, _) => {
-                let Some(machine) = cx.model().starts_alone() else { return };
-                if let Ok(ticket) = cx.daemons().open_scratch_project(machine) {
-                    cx.hear(ticket);
-                    self.awaiting.insert(ticket, Awaiting::NoProject);
-                }
-            }
-            _ if !self.offers(app, command) => {}
-            (Command::NewThread, chosen) => {
-                let (on, avoided) = (cx.model().on(), cx.model().avoided());
-                let Some((machine, folder)) = self.starts_in(chosen, on, &avoided) else { return };
-                cx.queue(Ask::New { machine, folder, text: None });
-            }
-            (Command::ArchiveSettled, _) => self.archive_settled(app, cx),
-            (Command::AddProject, _) if cx.model().controller_setup().is_some() => cx.queue(Ask::Run(Command::Pair)),
-            (Command::AddProject, _) => self.ask_to_add(),
-            (Command::Rename, Some(Spot::Project(key))) => {
-                let list = self.copy.read();
-                let Some(group) = self.group(&list, key) else { return };
-                let (id, project) = group.acts_on(cx.model().on());
-                let title = project.title.clone();
-                self.ask_rename(Target::Project(id), &title);
-            }
-            (Command::ThreadActions, Some(row)) => self.open_menu(app, row),
-            (Command::Delete, Some(Spot::Draft(id))) => self.ask_delete(app, Target::Draft(id), cx),
-            (Command::Delete, Some(Spot::Project(key))) => {
-                let list = self.copy.read();
-                let Some(group) = self.group(&list, key) else { return };
-                let (id, _) = group.acts_on(cx.model().on());
-                self.ask_delete(app, Target::Project(id), cx);
-            }
-            (command, Some(Spot::Thread(id))) => self.act_on(app, id, command, cx),
-            _ => {}
-        }
+        self.run_at(app, command, self.chosen(app), cx);
     }
 
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {

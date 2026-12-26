@@ -187,6 +187,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     };
     let start = request::Start {
         agent: Some(agent.to_owned()),
+        selection: None,
         folder: folder.to_owned(),
         worktree: None,
         first: None,

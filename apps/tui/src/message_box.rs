@@ -1,10 +1,11 @@
-//! The page's message box: the box itself and what shows with it, the `/` and `@` menu that completes it, and the
+//! A page's message box: the box itself and what shows with it, the `/` and `@` menu that completes it, and the
 //! prompts it recalls. What is typed in it, and in every other box, is the client library's: the box tells the library
 //! of each change, and shows what the library holds as a box comes on screen or as the library changes it.
 
 use crate::attach;
 use crate::click::{Clicks, RowClick};
 use crate::conversation::Conversation;
+use crate::dialogs::DialogOpen;
 use crate::feature::{Answer, Ask, Context, Feature, Model};
 use crate::fit::{cut_end, shown_reason};
 use crate::frame::Room;
@@ -142,6 +143,11 @@ impl MessageBox {
             }
         };
         on_edge && view.selection().ok().flatten().is_none_or(|(start, end)| start == end)
+    }
+
+    /// Whether the answer under the ticket is to something the box asked.
+    pub fn awaits(&self, ticket: Ticket) -> bool {
+        self.menu.rules.files_asked() == Some(ticket) || self.side_chats.iter().any(|(asked, _)| *asked == ticket)
     }
 
     pub fn forget_machine(&mut self, machine: Machine) {
@@ -310,6 +316,14 @@ impl MessageBox {
             (Sending::Resume, Some(id)) => _ = cx.daemons().resume_thread(id),
             (Sending::Save, _) => self.end_edit(EditEnd::Saved, cx),
             (Sending::Send { steer, then_new }, Some(id)) => {
+                if let Some(removed) = lithium_client::chooser::removed_agent(&cx.model()) {
+                    let ask = if removed.can_choose {
+                        Ask::OpenDialog(DialogOpen::Chooser(Command::Model, Some(id)))
+                    } else {
+                        Ask::Providers(id.machine)
+                    };
+                    return cx.queue(ask);
+                }
                 if send_typed(id, &text, steer, cx) {
                     self.message.set_text("");
                     cx.queue(Ask::UseProject);
@@ -335,7 +349,7 @@ impl MessageBox {
             Typed::Sent => {}
             Typed::Refused(name) => cx.note(format!("Lithium has no /{name} command")),
             Typed::Unavailable(why) => cx.note(why.to_owned()),
-            Typed::Carried(Command::RenameCurrent, title) if !title.is_empty() => {
+            Typed::Carried(Command::Rename, title) if !title.is_empty() => {
                 let Some(thread) = cx.model().shown() else { return true };
                 cx.queue(Ask::Rename { thread, title: title.to_owned() });
                 self.hold(String::new(), cx);
@@ -417,11 +431,6 @@ impl MessageBox {
     }
 }
 
-/// A side chat and the thread's box share the queue commands. The box and the queue must belong to the same thread.
-pub fn queue_available(command: Command, model: &Model, message: &Textarea) -> bool {
-    stands(model, &message.text()).available(command)
-}
-
 /// How the page stands for the box holding `text`, as the library reads it.
 pub fn stands(model: &Model, text: &str) -> Stands {
     let new_thread = model.shown().is_none();
@@ -430,7 +439,8 @@ pub fn stands(model: &Model, text: &str) -> Stands {
         starting: model.unsent().starting(),
         unplaced: new_thread && model.unsent().new_thread().folder.is_empty(),
         rewinding: model.shown().is_some_and(|shown| model.rewinding(shown)),
-        ..Stands::of(new_thread, model.thread_shown().as_deref(), &model.draft(), text)
+        changes_settings: model.runs_next().changes_settings,
+        ..Stands::of(model, &model.draft(), text)
     }
 }
 
@@ -454,6 +464,11 @@ impl Feature for MessageBox {
                 if !seen =>
             {
                 false
+            }
+            Command::NewThread => {
+                !model.starting()
+                    && (model.shown().is_some()
+                        || (!model.unsent().new_thread().folder.is_empty() && !model.draft().is_empty()))
             }
             Command::Image => self.attaching(editing()),
             Command::OpenImage => pictures::opens(&model.draft()),
@@ -479,17 +494,17 @@ impl Feature for MessageBox {
             }
             Command::Image => attach::clip(app, cx.model().page()),
             Command::OpenImage => self.tray.enlarge(app, cx.model().page(), None, cx),
-            Command::NewLocal => cx.queue(Ask::NewHere),
+            Command::NewThread => cx.queue(Ask::NewHere),
             Command::SideChat => self.side_chat(None, cx),
             Command::Usage => cx.cover(DialogKind::Usage),
-            Command::RenameCurrent => cx.cover(DialogKind::Rename),
+            Command::Rename => cx.cover(DialogKind::Rename),
             Command::Goal => cx.cover(DialogKind::Goal),
             Command::Compact | Command::Handoff => Self::directive(command, "", false, cx),
             _ => {}
         }
     }
 
-    /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
+    /// A side chat opens beside the thread it was asked from, where that thread still shows.
     fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, cx: &mut dyn Context) {
         let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
             if let Answer::Response(Response::Files(FilesResponse::Files { entries, .. })) = answer {
@@ -567,7 +582,7 @@ mod tests {
             replying(asked, Ok(CommandList::Listed { commands: Vec::new(), skills }))
         };
         let move_to = |project: &str| {
-            app.press("ctrl+alt+k");
+            crate::testing::shortcut(&app, "p p");
             app.type_text(project);
             app.press("enter");
         };

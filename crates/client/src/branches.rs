@@ -66,11 +66,12 @@ pub fn folder(facts: &impl Facts) -> Option<String> {
     (facts.shown().is_none() && !new.folder.is_empty()).then(|| new.folder.clone())
 }
 
-/// While the new thread the page shows is in a repository whose folder is not moving to another branch.
+/// While the new thread the page shows is in a repository whose folder is not moving to another branch. One whose
+/// branch Git could not say counts, as the list says why.
 pub fn available(facts: &impl Facts) -> bool {
     let Some(folder) = folder(facts).filter(|_| facts.reachable() && !facts.starting()) else { return false };
     let at = crate::machine::FolderAt { machine: facts.on(), folder: folder.clone() };
-    let in_repository = matches!(facts.head(&at), Some(GitStanding::At(_)));
+    let in_repository = matches!(facts.head(&at), Some(GitStanding::At(_) | GitStanding::Unsaid));
     facts.offers_worktree() && in_repository && facts.switching(&folder).is_none()
 }
 

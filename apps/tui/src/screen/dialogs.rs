@@ -30,6 +30,8 @@ fn redrawn(screen: &Rc<RefCell<Screen>>, typed: impl Fn(&mut Dialogs) + 'static)
 
 struct DialogContext<'a> {
     screen: &'a mut Screen,
+    /// The chat the dialog acts on.
+    chat: Chat,
     queued: Vec<Ask>,
     removal_asked: bool,
 }
@@ -43,7 +45,8 @@ impl Screen {
     ) -> R {
         let (made, asks, removal_asked) = {
             let dialogs = Rc::clone(&self.dialogs);
-            let mut around = DialogContext { screen: self, queued: Vec::new(), removal_asked: false };
+            let chat = self.chat_under(kind);
+            let mut around = DialogContext { screen: self, chat, queued: Vec::new(), removal_asked: false };
             let made = lent(&mut dialogs.borrow_mut(), &mut around);
             (made, around.queued, around.removal_asked)
         };
@@ -73,6 +76,9 @@ impl Screen {
     fn done(&mut self, app: &App, kind: DialogKind, done: DialogOutcome) {
         match done {
             DialogOutcome::Passed | DialogOutcome::Took => {}
+            DialogOutcome::Close if kind == DialogKind::Machines && self.pairing_from_welcome() => {
+                self.cover(app, DialogKind::Welcome);
+            }
             DialogOutcome::Close => self.put_away(app),
             DialogOutcome::Settings(said) => {
                 self.back_to_settings(app);
@@ -149,7 +155,7 @@ impl Screen {
             self.dialogs.borrow_mut().agents.not_stopped(task, reason);
             self.marks.over(app);
         } else {
-            self.tell(id, &agents::not_stopped(reason));
+            self.tell(app, id, &agents::not_stopped(reason));
         }
     }
 
@@ -174,31 +180,13 @@ impl Screen {
 
     fn settings_values(&self, app: &App) -> settings::SettingsValues {
         let offered = self.offered(self.on);
-        let mut machines = self.machines.all();
-        machines.sort_by_key(|machine| *machine != self.on);
-        let providers = machines
-            .into_iter()
-            .map(|machine| settings::Host {
-                machine,
-                name: if machine == Machine::HERE {
-                    "This machine".to_owned()
-                } else {
-                    one_line(app, &self.machines.name(machine))
-                },
-                controller: self.machines.is_controller(machine),
-                dormant: self.daemons.dormant(machine),
-                up: self.up(machine),
-                accounts: self
-                    .offered(machine)
-                    .filter(|_| self.up(machine) && (machine == Machine::HERE || self.list.has_listed(machine)))
-                    .map(|offer| offer.accounts),
-            })
-            .collect();
+        let providers = settings::hosts(app, &self.daemons, self.on);
         let group = self.daemons.machines_listed();
         settings::SettingsValues {
             on: self.on,
             models: self.daemons.models().clone(),
             machine: self.machine_named(app, self.on),
+            local: group.and_then(|g| g.local_name.as_deref()).map(|name| one_line(app, name)),
             theme: self.look.choice(),
             themes: self.look.offered(),
             notify: self.notifications.mode(),
@@ -212,7 +200,7 @@ impl Screen {
             startup_checks: self.interface.checks_updates_on_startup(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             agents_start_fast: offered.as_ref().is_some_and(|offered| offered.agents_start_fast),
-            writer: offered.as_ref().and_then(|offered| offered.writer.clone()).map(|offer| offer.writer),
+            writer: offered.and_then(|offered| offered.writer),
             providers,
             projects: self.list.in_settings(app, &|machine| self.up(machine)),
         }
@@ -227,14 +215,14 @@ impl Screen {
 
     fn show_apart(&mut self, app: &App, apart: Apart) {
         match apart {
-            Apart::Keys => self.show_search(app, DialogKind::Keys),
+            Apart::Keys => self.show_search(app, Command::Keys),
             Apart::Schedules => self.cover(app, DialogKind::Schedules),
             Apart::Linear => {
                 self.dialogs.borrow_mut().issues.show_key(self.on);
                 self.cover(app, DialogKind::Issues);
             }
             Apart::Machines => {
-                self.lend(app, DialogKind::Machines, |dialogs, around| dialogs.machines.open(false, around));
+                self.lend(app, DialogKind::Machines, |dialogs, around| dialogs.machines.open(app, None, around));
             }
             Apart::Archived => {
                 self.show_list(app);
@@ -314,18 +302,29 @@ impl Screen {
                 self.list_changed(app);
             }
             Act::Chose(Choice::Connect(machine)) => self.daemons.connect(machine),
-            Act::Chose(Choice::Accounts) => self.cover(app, DialogKind::Accounts),
+            Act::Chose(Choice::Accounts(machine)) => {
+                self.dialogs.borrow_mut().accounts.on_machine(machine);
+                self.cover(app, DialogKind::Accounts);
+            }
+            Act::Chose(Choice::Proxies(machine)) => {
+                self.dialogs.borrow_mut().proxies.on_machine(machine);
+                self.cover(app, DialogKind::Proxies);
+            }
             Act::Chose(Choice::Writer) => self.cover(app, DialogKind::Writer),
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
-            Act::Chose(Choice::EditGroup(_))
+            Act::Open(_)
+            | Act::Chose(Choice::EditGroup(_))
             | Act::Chose(Choice::FollowPreset(_))
             | Act::Chose(Choice::ResetPreference(_))
             | Act::Chose(Choice::Provider(..))
+            | Act::Chose(Choice::ShowAccounts(..))
             | Act::Chose(Choice::RefreshProviders(_))
+            | Act::Chose(Choice::Login(_))
             | Act::Remove(_)
             | Act::Environment(_)
+            | Act::Adding(_)
             | Act::Home(_)
             | Act::MakeHome { .. } => {}
         }
@@ -361,28 +360,19 @@ impl Screen {
             Some(offered) => (offered.offered_to_choose(own), offered.default_mode),
             None => Default::default(),
         };
-        self.cover_with_chooser(app, Some(id), ChooserSubject::Defaults { title, agents, defaults, mode });
-    }
-
-    /// `defaults` is the project whose defaults it chooses.
-    fn cover_with_chooser(&mut self, app: &App, defaults: Option<ProjectAt>, choosing: ChooserSubject) {
-        let on = defaults.map_or(self.on, |project| project.machine);
+        let choosing = ChooserSubject::Defaults { title, agents, defaults, mode };
+        let offered = self.offered(id.machine);
+        self.dialogs.borrow_mut().chooser.prepare_defaults(id, choosing, offered.as_ref());
         self.cover(app, DialogKind::Chooser);
-        let offered = self.offered(on);
-        let agents = {
-            let mut dialogs = self.dialogs.borrow_mut();
-            dialogs.chooser.show(app, on, defaults, choosing, offered.as_ref());
-            dialogs.chooser.agents().to_vec()
-        };
-        for agent in agents {
-            let _ = self.daemons.refresh_models(on, agent);
+        for agent in self.dialogs.borrow().chooser.agents().to_vec() {
+            let _ = self.daemons.refresh_models(id.machine, agent);
         }
     }
 }
 
 impl Context for DialogContext<'_> {
     fn model(&self) -> Model<'_> {
-        self.screen.model()
+        self.screen.model_of(self.chat)
     }
 
     fn daemons(&mut self) -> &mut Daemons {
@@ -411,7 +401,7 @@ impl DialogSurroundings for DialogContext<'_> {
     }
 
     fn reachable(&self) -> bool {
-        self.screen.reachable()
+        self.model().reachable()
     }
 
     fn up(&self, machine: Machine) -> bool {
@@ -439,7 +429,7 @@ impl DialogSurroundings for DialogContext<'_> {
     }
 
     fn thread(&self) -> Option<Arc<Thread>> {
-        self.screen.daemons.thread(self.screen.shown_id()?)
+        self.model().thread_shown()
     }
 
     fn here(&self) -> (String, Option<String>, Option<ProjectAt>) {
@@ -475,7 +465,7 @@ impl DialogSurroundings for DialogContext<'_> {
     }
 
     fn rewind(&mut self, id: ThreadAt, message: ItemId, files: bool, prompt: String) {
-        if !self.screen.reachable() {
+        if !self.reachable() {
             return;
         }
         if let Some(ticket) = self.screen.daemons.rewind(id, message, files) {

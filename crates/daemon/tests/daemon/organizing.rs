@@ -1,5 +1,5 @@
 use crate::client::{Client, Run, SocketPath, temp_folder};
-use lithium_protocol::{OrganizeAction, Retitled, SendId, ThreadId, ThreadState, Writer, request};
+use lithium_protocol::{OrganizeAction, Retitled, SendId, ThreadId, ThreadState, request};
 use lithiumd::{Agents, TestAgent, WriteFn, WriteInput};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -98,8 +98,6 @@ fn a_new_thread_is_titled_from_its_first_message_and_from_no_later_one() {
     let run = Run::start(&path, agents().writing("test", write));
     let thread = run.block_on(async {
         let mut client = Client::join(&path.0).await;
-        let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
-        client.send(request::SetWriter { writer }).await;
         let mut thread = client.start("test", &temp_folder()).await;
         client.exchange(&mut thread, "Fix the flaky test in CI").await;
         client.follow_until(&mut thread, |thread| thread.titled.is_some() && !thread.titling).await;
@@ -122,14 +120,14 @@ fn a_thread_titled_again_takes_the_title_written_from_its_conversation_over_the_
         asking.lock().unwrap().push(writing.prompt);
         Box::pin(async { Ok(json!({ "title": "Release Checklist" })) })
     });
-    let run = Run::start(&path, agents().writing("test", write));
+    let run = Run::start(&path, agents().writing("other", write));
     let (retitled, listed) = run.block_on(async {
         let mut client = Client::join(&path.0).await;
         let mut thread = client.start("test", &temp_folder()).await;
         client.exchange(&mut thread, "Plan the release").await;
         organize(&mut client, thread.id, OrganizeAction::Rename("Release".to_owned())).await.unwrap();
-        let writer = Writer { agent: "test".to_owned(), model: None, options: Default::default() };
-        client.send(request::SetWriter { writer }).await;
+        let writer = lithium_protocol::Writer::for_provider("other", "other");
+        client.call(request::SetWriter { writer: Some(writer) }).await.unwrap();
         let retitled = client.call(request::RegenerateTitle { thread: thread.id }).await;
         (retitled, Client::join(&path.0).await.list().await)
     });

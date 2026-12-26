@@ -274,9 +274,26 @@ impl List {
     }
 
     /// The project whose row is chosen, on the page's machine where it has one there.
+    /// The project the row chosen is of: its own row's, or the one a thread's row is under.
     pub fn chosen_project(&self) -> Option<ProjectAt> {
-        let Spot::Project(key) = self.rows.cursor? else { return None };
-        Some(self.group(&self.copy.read(), key)?.acts_on(self.page.machine).0)
+        self.project_in_group(self.project_row(self.rows.cursor?)?, self.page.machine)
+    }
+
+    /// The project's row that the row is, or is under: none for a thread without a project, a draft or the shelf.
+    pub(super) fn project_row(&self, spot: Spot) -> Option<GroupKey> {
+        match spot {
+            Spot::Project(key) => Some(key),
+            Spot::Thread(id) => {
+                let project =
+                    self.copy.read().threads.get(&id).map(|thread| ProjectAt::new(id.machine, thread.project));
+                self.key_of(project?).filter(|&key| key != GroupKey::NoProject)
+            }
+            Spot::Draft(_) | Spot::Settled => None,
+        }
+    }
+
+    pub fn project_in_group(&self, key: GroupKey, machine: Machine) -> Option<ProjectAt> {
+        Some(self.group(&self.copy.read(), key)?.acts_on(machine).0)
     }
 
     pub fn shows_archive(&self) -> bool {
@@ -365,16 +382,11 @@ impl List {
     }
 
     pub fn has_row(&self, thread: ThreadAt) -> bool {
-        !self.rows.archive && self.rows(&self.copy.read()).iter().any(|row| row.spot() == Spot::Thread(thread))
-    }
-
-    /// Puts the mark on the thread's own row, which a thread shown under another's row does not have.
-    pub fn mark(&mut self, thread: ThreadAt) -> bool {
-        let marks = self.has_row(thread) && !self.asks_the_user();
-        if marks {
-            self.rows.cursor = Some(Spot::Thread(thread));
-        }
-        marks
+        let list = self.copy.read();
+        let Some(summary) = list.threads.get(&thread) else { return false };
+        !self.rows.archive
+            && list.projects.contains_key(&ProjectAt::new(thread.machine, summary.project))
+            && self.family().lists(thread, summary)
     }
 
     /// None where no row fits, since none is drawn.
@@ -390,13 +402,6 @@ impl List {
             Spot::Draft(_) => "New thread".to_owned(),
             Spot::Settled => "Settled".to_owned(),
         })
-    }
-
-    pub(super) fn chosen_thread<'a>(&self, app: &App, list: &'a ThreadList) -> Option<(ThreadAt, &'a ThreadSummary)> {
-        match self.chosen(app)? {
-            Spot::Thread(id) => Some((id, list.threads.get(&id)?)),
-            _ => None,
-        }
     }
 
     pub(super) fn step(&mut self, by: isize) {

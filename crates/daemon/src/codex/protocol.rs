@@ -5,6 +5,7 @@
 //! `Other`, so that a newer Codex is still followed; but every member of a request put to the user is read, since what
 //! it asks beyond what Lithium knows must not go unseen.
 
+use crate::account::Subscription;
 use crate::jsonrpc::{self, Message};
 use lithium_protocol::{DecodeError, decode};
 use serde::de::DeserializeOwned;
@@ -180,6 +181,8 @@ pub enum ClientRequest {
     ModelList(ModelListParams),
     #[serde(rename = "thread/start")]
     ThreadStart(ThreadStartParams),
+    #[serde(rename = "thread/read")]
+    ThreadRead(ThreadParams),
     #[serde(rename = "thread/resume")]
     ThreadResume(ThreadResumeParams),
     #[serde(rename = "thread/fork")]
@@ -297,13 +300,23 @@ pub enum ApprovalsReviewer {
     AutoReview,
 }
 
-/// Each kind as Codex takes it unless told more.
-#[derive(Clone, Copy, Debug, Serialize)]
+/// The others as Codex takes them unless told more.
+#[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum SandboxPolicy {
     ReadOnly,
-    WorkspaceWrite,
+    WorkspaceWrite(WorkspaceWrite),
     DangerFullAccess,
+}
+
+/// Read from the user's settings and sent with each turn, which names the same members in its own case.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all(serialize = "camelCase"))]
+pub struct WorkspaceWrite {
+    pub writable_roots: Vec<String>,
+    pub network_access: bool,
+    pub exclude_slash_tmp: bool,
+    pub exclude_tmpdir_env_var: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -353,6 +366,9 @@ pub struct ThreadForkParams {
     /// The turns after it are left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_turn_id: Option<String>,
+    /// Keep the goal when the same Lithium conversation moves to a different model provider.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub defer_goal_continuation: bool,
     pub exclude_turns: bool,
     pub config: Config,
 }
@@ -367,13 +383,14 @@ pub struct ConfigReadParams {
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct ConfigReadResponse {
-    pub config: SummarySettings,
+    pub config: TurnConfig,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-pub struct SummarySettings {
+pub struct TurnConfig {
     pub model_reasoning_summary: Option<String>,
+    pub sandbox_workspace_write: Option<WorkspaceWrite>,
 }
 
 /// Each named by its dotted path in Codex's settings, set over the user's for this thread alone.
@@ -450,7 +467,7 @@ pub struct TurnInterruptParams {
     pub turn_id: String,
 }
 
-/// Definitions `v2/ThreadCompactStartParams`, `v2/ThreadGoalGetParams`, and `v2/ThreadGoalClearParams`.
+/// Definitions `v2/ThreadReadParams` (without turns), `v2/ThreadCompactStartParams`, `v2/ThreadGoalGetParams`, and `v2/ThreadGoalClearParams`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadParams {
@@ -622,6 +639,16 @@ pub struct AccountResponse {
     pub account: Option<Account>,
     /// Whether the model provider Codex is set up for needs a sign-in to OpenAI.
     pub requires_openai_auth: bool,
+    #[serde(default, deserialize_with = "lenient")]
+    pub workspace_routing: Option<WorkspaceRouting>,
+}
+
+/// The ChatGPT workspace signed in to.
+#[derive(Debug, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRouting {
+    pub chatgpt_account_id: String,
 }
 
 /// Read only as far as to know it is one of the schema's ways of signing in, so that anything else is not taken for a
@@ -631,10 +658,10 @@ pub struct AccountResponse {
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Account {
     ApiKey,
-    /// The schema always gives an email, null or not, and a plan; Lithium reads neither, but for their being there.
+    /// Both fields are required, even where the email is null.
     Chatgpt {
-        #[serde(rename = "email", deserialize_with = "nullable")]
-        _email: Option<String>,
+        #[serde(deserialize_with = "nullable")]
+        email: Option<String>,
         #[serde(rename = "planType")]
         _plan_type: String,
     },
@@ -651,6 +678,27 @@ impl AccountResponse {
     pub fn signed_in(&self) -> bool {
         self.account.is_some() || !self.requires_openai_auth
     }
+
+    /// `None` unless signed in with ChatGPT, whose plan alone has limits.
+    pub fn subscription(&self) -> Option<Subscription> {
+        let Some(Account::Chatgpt { email: Some(address), .. }) = &self.account else { return None };
+        let workspace = self.workspace_routing.as_ref().map(|routing| routing.chatgpt_account_id.clone());
+        Some(Subscription::new("codex", address, workspace))
+    }
+}
+
+/// Codex binds each saved thread to the model provider that created it.
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+pub struct ThreadReadResponse {
+    pub thread: SavedThread,
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
+pub struct SavedThread {
+    pub model_provider: String,
 }
 
 /// Definitions `v2/ThreadStartResponse`, `v2/ThreadResumeResponse`, and `v2/ThreadForkResponse`, which agree in what
@@ -661,6 +709,7 @@ impl AccountResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ThreadResponse {
     pub thread: ThreadRef,
+    pub model_provider: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub model: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -813,8 +862,8 @@ pub struct QuestionsParams {
 }
 
 /// Definition `ToolRequestUserInputQuestion`. Codex's own interface offers an answer in the user's words where
-/// `isOther` says so, and hides what is typed where `isSecret` does; Lithium, as T3 Code, takes words for every question
-/// and shows them as typed.
+/// `isOther` says so, and hides what is typed where `isSecret` does; Lithium takes words for every question and shows
+/// them as typed.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
 pub struct AskedQuestion {
@@ -1285,8 +1334,20 @@ pub enum TurnStatus {
 
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
+#[serde(rename_all = "camelCase")]
 pub struct TurnError {
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_error_info: Option<Value>,
+}
+
+impl TurnError {
+    pub fn limited(&self) -> bool {
+        let Some(info) = &self.codex_error_info else { return false };
+        // A custom endpoint can surface as an HTTP failure after Codex has exhausted its retries.
+        matches!(info.as_str(), Some("usageLimitExceeded" | "rateLimitExceeded"))
+            || info.as_object().is_some_and(|kinds| kinds.values().any(|details| details["httpStatusCode"] == 429))
+    }
 }
 
 /// Definitions `v2/ItemStartedNotification` and `v2/ItemCompletedNotification`.
@@ -1861,6 +1922,7 @@ mod tests {
             ClientRequest::ModelList(ModelListParams { cursor: None }),
             ClientRequest::ModelList(ModelListParams { cursor: Some("page".to_owned()) }),
             ClientRequest::ThreadStart(ThreadStartParams { cwd: "/work".to_owned(), config: config() }),
+            ClientRequest::ThreadRead(ThreadParams { thread_id: thread() }),
             ClientRequest::ThreadResume(ThreadResumeParams {
                 thread_id: thread(),
                 exclude_turns: true,
@@ -1869,12 +1931,14 @@ mod tests {
             ClientRequest::ThreadFork(ThreadForkParams {
                 thread_id: thread(),
                 last_turn_id: Some("turn".to_owned()),
+                defer_goal_continuation: false,
                 exclude_turns: true,
                 config: config(),
             }),
             ClientRequest::ThreadFork(ThreadForkParams {
                 thread_id: thread(),
                 last_turn_id: None,
+                defer_goal_continuation: true,
                 exclude_turns: true,
                 config: config(),
             }),
@@ -1913,7 +1977,10 @@ mod tests {
             (
                 AskForApproval::OnRequest,
                 ApprovalsReviewer::AutoReview,
-                SandboxPolicy::WorkspaceWrite,
+                SandboxPolicy::WorkspaceWrite(WorkspaceWrite {
+                    writable_roots: vec!["/work/out".to_owned()],
+                    ..WorkspaceWrite::default()
+                }),
                 ModeKind::Default,
             ),
             (
@@ -2084,9 +2151,17 @@ mod tests {
         let mut read: Vec<(&str, Value, Reader)> = vec![
             ("InitializeResponse", value(InitializeResponse { user_agent }), typed::<InitializeResponse>),
             (
+                "v2/ThreadReadResponse",
+                value(ThreadReadResponse { thread: SavedThread { model_provider: "openai".to_owned() } }),
+                typed::<ThreadReadResponse>,
+            ),
+            (
                 "v2/ConfigReadResponse",
                 value(ConfigReadResponse {
-                    config: SummarySettings { model_reasoning_summary: Some("none".to_owned()) },
+                    config: TurnConfig {
+                        model_reasoning_summary: Some("none".to_owned()),
+                        sandbox_workspace_write: None,
+                    },
                 }),
                 typed::<ConfigReadResponse>,
             ),
@@ -2153,9 +2228,10 @@ mod tests {
             value(GoalClearResponse { cleared: true }),
             typed::<GoalClearResponse>,
         ));
-        let chatgpt = Account::Chatgpt { _email: Some("user@example.com".to_owned()), _plan_type: "plus".to_owned() };
+        let chatgpt = Account::Chatgpt { email: Some("user@example.com".to_owned()), _plan_type: "plus".to_owned() };
         for account in [Account::ApiKey, chatgpt, Account::AmazonBedrock, Account::Gcp] {
-            let answer = AccountResponse { account: Some(account), requires_openai_auth: true };
+            let answer =
+                AccountResponse { account: Some(account), requires_openai_auth: true, workspace_routing: None };
             read.push(("v2/GetAccountResponse", value(answer), typed::<AccountResponse>));
         }
         let snapshot = || RateLimitSnapshot {
@@ -2190,6 +2266,7 @@ mod tests {
             for name in ["v2/ThreadStartResponse", "v2/ThreadResumeResponse", "v2/ThreadForkResponse"] {
                 let response = ThreadResponse {
                     thread: ThreadRef { id: "thread".to_owned() },
+                    model_provider: Some("openai".to_owned()),
                     model: Some("gpt-6.2-sol".to_owned()),
                     service_tier: Some("priority".to_owned()),
                     approval_policy: policy(),
@@ -2376,7 +2453,7 @@ mod tests {
                 arguments: Some(json!({"q": "rust"})),
                 status: *status,
                 result: Some(McpResult { content: vec![json!({"type": "text", "text": "Found"})] }),
-                error: Some(TurnError { message: "Failed".to_owned() }),
+                error: Some(TurnError { message: "Failed".to_owned(), codex_error_info: None }),
             });
         }
         let mut notifications = Vec::new();
@@ -2387,7 +2464,8 @@ mod tests {
             notifications.extend([started, completed]);
         }
         for status in [TurnStatus::Completed, TurnStatus::Interrupted, TurnStatus::Failed, TurnStatus::InProgress] {
-            let error = Some(TurnError { message: "Failed".to_owned() });
+            let error =
+                Some(TurnError { message: "Failed".to_owned(), codex_error_info: Some(json!("usageLimitExceeded")) });
             notifications.push(value(Notification::TurnCompleted(TurnNotification { turn: Turn { status, error } })));
         }
         notifications.push(value(Notification::TurnStarted));
@@ -2400,7 +2478,7 @@ mod tests {
                 summary_index: 1,
             })),
             value(Notification::Error(ErrorNotification {
-                error: TurnError { message: "Failed".to_owned() },
+                error: TurnError { message: "Failed".to_owned(), codex_error_info: Some(json!("rateLimitExceeded")) },
                 will_retry: false,
             })),
         ]);

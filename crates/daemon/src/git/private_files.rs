@@ -9,6 +9,7 @@ mod tests;
 mod platform;
 
 use super::{Git, PRINTED, Purpose};
+use lithium_protocol::environment::suggested_file;
 use platform::{contents, directory, install, parent, shareable, stamped};
 use std::fs::File;
 use std::io;
@@ -40,10 +41,6 @@ pub(crate) fn validate(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn suggested(path: &str) -> bool {
-    dotenv::destination(path) || path.rsplit('/').next() == Some(".envrc")
-}
-
 pub(crate) async fn candidates(git: &Git, root: &Path) -> Result<Vec<String>, String> {
     let _reading = git.reading.acquire().await.expect("the reads are never closed");
     let args = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"];
@@ -60,7 +57,7 @@ pub(crate) async fn candidates(git: &Git, root: &Path) -> Result<Vec<String>, St
             .split_inclusive(|b| *b == 0)
             .filter_map(|record| std::str::from_utf8(record.strip_suffix(&[0])?).ok())
             .filter(|path| !path.ends_with('/'));
-        let common = |path: &&str| suggested(path);
+        let common = |path: &&str| suggested_file(path);
         Ok(paths
             .clone()
             .filter(common)

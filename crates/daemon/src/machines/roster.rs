@@ -1,10 +1,11 @@
-//! The hub publishes membership. Each machine reports its own addresses and kind,
+//! The hub publishes membership and each member's kind. Each machine reports its own addresses,
 //! and keeps its own names and switches when it receives the hub's list.
 
 use super::hub::Authority;
 use super::noise::PublicKey;
 use super::{Machines, files, lock, since_epoch};
-use lithium_protocol::machines::{MachineKind, RECOVERED_REMOVAL, latest_group_time};
+use lithium_protocol::activity::ThreadActivity;
+use lithium_protocol::machines::{GroupPreview, MachineKind, RECOVERED_REMOVAL, latest_group_time};
 use lithium_protocol::{Favorites, MemberId, Task, ThreadSummary};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -46,16 +47,6 @@ struct TailnetId {
 pub(super) struct Kind {
     pub is: MachineKind,
     pub stamp: u64,
-}
-
-impl Kind {
-    /// Ties on the stamp go to the controller, then to the worker, so that every member takes the same.
-    fn take(&mut self, theirs: Self) {
-        let ranked = |kind: &Self| (kind.stamp, kind.is == MachineKind::Controller, kind.is == MachineKind::Worker);
-        if ranked(&theirs) > ranked(self) {
-            *self = theirs;
-        }
-    }
 }
 
 /// Of stamp 0 until first written.
@@ -162,6 +153,9 @@ pub(super) const TAKEN: &str =
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Roster {
+    /// The Linear key a machine held when it lost full access, until that key is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_key: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_preferences: Option<super::preferences::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +210,23 @@ impl ChildOwners {
         *name = "another machine".into();
         MemberId(String::new())
     }
+
+    /// The machine each task is on, as the client's machine knows it.
+    fn name_tasks(&self, activity: &mut ThreadActivity) {
+        for (index, task) in activity.tasks.iter_mut().enumerate() {
+            let Some(name) = &mut task.environment_id else { continue };
+            let before = name.clone();
+            self.identify(name, None);
+            // The first running task can also name its machine in the wait reason.
+            if index == 0
+                && before != *name
+                && let Some(waiting) = &mut activity.waiting_on
+                && let Some(base) = waiting.strip_suffix(&format!(" on {before}"))
+            {
+                *waiting = format!("{base} on {name}");
+            }
+        }
+    }
 }
 
 impl Machines {
@@ -236,19 +247,13 @@ impl Machines {
         for child in &mut summary.remote_children {
             child.member = Some(owners.identify(&mut child.machine, child.member.as_ref()));
         }
-        let activity = &mut summary.activity;
-        for (index, task) in activity.tasks.iter_mut().enumerate() {
-            let Some(name) = &mut task.environment_id else { continue };
-            let before = name.clone();
-            owners.identify(name, None);
-            // The first running task can also name its machine in the wait reason.
-            if index == 0
-                && before != *name
-                && let Some(waiting) = &mut activity.waiting_on
-                && let Some(base) = waiting.strip_suffix(&format!(" on {before}"))
-            {
-                *waiting = format!("{base} on {name}");
-            }
+        owners.name_tasks(&mut summary.activity);
+    }
+
+    /// As [`Self::linked_summary`] does of a summary's.
+    pub(crate) fn linked_activity(&self, activity: &mut ThreadActivity) {
+        if let Some(owners) = lock(&self.child_owners).as_ref() {
+            owners.name_tasks(activity);
         }
     }
 }
@@ -272,6 +277,16 @@ impl Roster {
 
     pub fn group_id(&self) -> Option<[u8; 16]> {
         Some(self.authority.as_ref()?.group)
+    }
+
+    /// The group's names, never aliases private to the machine answering a review.
+    pub(super) fn group_preview(&self) -> Option<GroupPreview> {
+        let authority = self.authority.as_ref()?;
+        let hub = self.of(&authority.hub).map(|m| m.entry.name.clone()).unwrap_or_default();
+        let mut members: Vec<_> =
+            self.members.iter().filter(|m| !m.entry.removed).map(|m| m.entry.name.clone()).collect();
+        members.sort();
+        Some(GroupPreview { id: authority.group, hub, members })
     }
 
     pub fn authority_mut(&mut self, own: PublicKey) -> Result<&mut Authority, String> {
@@ -305,18 +320,20 @@ impl Roster {
     }
 
     pub fn reset_members(&mut self) {
+        self.replace_key = None;
         self.members.clear();
         self.authority = None;
         self.moving = None;
     }
 
-    /// A roster from the authenticated hub replaces membership. Names, switches and the
-    /// machine's own newer address and kind survive. A member can only report its own details.
-    pub fn receive(&mut self, mut incoming: Shared, own: PublicKey, peer: PublicKey) -> Result<(), String> {
+    /// A roster from the authenticated hub replaces membership and every kind. Names, switches and the
+    /// machine's own newer address survive. A member can only report its own details, and never its kind.
+    /// `true` where this hub learned from a full member that it holds an older group than they do.
+    pub fn receive(&mut self, mut incoming: Shared, own: PublicKey, peer: PublicKey) -> Result<bool, String> {
         if !self.enabled(peer) {
-            return Ok(());
+            return Ok(false);
         }
-        let Some(authority) = &self.authority else { return Ok(()) };
+        let Some(authority) = &self.authority else { return Ok(false) };
         check_stamps(incoming.members.iter_mut(), &incoming.favorites)?;
         if authority.hub == peer && incoming.members.iter().any(|entry| entry.key == own && entry.removed) {
             // An old notice may arrive after this machine has joined again.
@@ -325,33 +342,42 @@ impl Roster {
             if !superseded {
                 self.reset_members();
             }
-            return Ok(());
+            return Ok(false);
         }
-        let Some(other) = &incoming.authority else { return Ok(()) };
+        let Some(other) = &incoming.authority else { return Ok(false) };
         if other.group != authority.group {
-            return Ok(());
+            return Ok(false);
         }
         if authority.hub == peer || (other.hub == peer && other.succeeds(authority)) {
             if other.revision < authority.revision {
-                return Ok(());
+                return Ok(false);
             }
-            return self.install(incoming, own);
+            return self.install(incoming, own).map(|()| false);
         }
+        let full = self.full(peer);
+        // Only a hub that lost its newer copy, as one restored from a backup, is behind a member. Members ignore an
+        // older group, so its next one must count as newer than theirs.
+        let behind = (authority.hub == own && other.hub == own && other.revision > authority.revision && full)
+            .then_some(other.revision);
         if let Some(report) = incoming.members.into_iter().find(|e| e.key == peer && !e.removed) {
             let entry = self.entry_mut(peer);
             entry.listens.take(report.listens);
-            entry.kind.take(report.kind);
-            if report.device > entry.device {
+            if full && report.device > entry.device {
                 entry.device = report.device;
             }
         }
         if self.hub() == Some(own) {
-            self.favorites.merge(&incoming.favorites);
+            if full {
+                self.favorites.merge(&incoming.favorites);
+            }
             if let Some(report) = incoming.report {
                 self.accept_preferences(own, peer, report);
             }
         }
-        Ok(())
+        if let (Some(revision), Some(authority)) = (behind, &mut self.authority) {
+            authority.revision = revision;
+        }
+        Ok(behind.is_some())
     }
 
     /// Called only with an authenticated hub snapshot, or during an approved join.
@@ -372,7 +398,6 @@ impl Roster {
             if key == own
                 && let Some(kept) = self.of(&own)
             {
-                entry.kind.take(kept.entry.kind);
                 entry.listens.take(kept.entry.listens.clone());
             }
             let local = if key == own || entry.removed {
@@ -427,6 +452,15 @@ impl Roster {
         check_stamps(self.members.iter_mut().map(|member| &mut member.entry), &self.favorites)
     }
 
+    /// What a Worker keeps of the group is what the hub would tell it.
+    pub(super) fn restrict_data(&mut self, own: PublicKey) {
+        if self.worker(own)
+            && let Some(authority) = &mut self.authority
+        {
+            authority.for_worker(own);
+        }
+    }
+
     pub fn shared(&self) -> Shared {
         let members = self.members.iter().map(|kept| kept.entry.clone()).collect();
         Shared { authority: self.authority.clone(), members, favorites: self.favorites.clone(), ..Shared::default() }
@@ -436,6 +470,12 @@ impl Roster {
     pub fn told_to(&self, key: &PublicKey) -> Shared {
         if self.is_member(key) {
             let mut shared = self.shared();
+            if !self.full(*key) {
+                shared.favorites = Favorites::default();
+                if let Some(authority) = &mut shared.authority {
+                    authority.for_worker(*key);
+                }
+            }
             if self.hub() == Some(*key) {
                 shared.report = self.local_preferences;
             }
@@ -600,6 +640,20 @@ impl Roster {
     fn set_local(&mut self, key: PublicKey, local: Option<Local>) {
         if let Some(kept) = self.members.iter_mut().find(|kept| kept.entry.key == key) {
             kept.here = local;
+        }
+    }
+}
+
+impl Authority {
+    /// Its own projects and preferences, and the library only where it receives one.
+    fn for_worker(&mut self, worker: PublicKey) {
+        self.projects.for_worker(worker);
+        self.preferences.for_worker(worker);
+        let id = worker.member_id();
+        if self.distribution.enabled.contains(&id) && self.distribution.source.as_ref() != Some(&id) {
+            self.distribution.enabled.retain(|key| key == &id || Some(key) == self.distribution.source.as_ref());
+        } else {
+            self.distribution = Default::default();
         }
     }
 }

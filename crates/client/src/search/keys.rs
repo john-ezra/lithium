@@ -60,11 +60,10 @@ impl Here {
     }
 }
 
-const PLACES: [(CommandPlace, &str); 4] = [
-    (CommandPlace::Anywhere, "Anywhere but the terminal"),
+const PLACES: [(CommandPlace, &str); 3] = [
+    (CommandPlace::Anywhere, "General"),
     (CommandPlace::Page, "On a thread's page"),
-    (CommandPlace::PageOrList, "On the page and in the list"),
-    (CommandPlace::List, "In the projects list"),
+    (CommandPlace::PageOrList, "Workspace"),
 ];
 
 pub fn capitalized(text: &str) -> String {

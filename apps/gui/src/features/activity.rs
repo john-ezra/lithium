@@ -2,7 +2,7 @@
 //! thinking while a turn runs and nothing of it shows yet, compacting context, or what the thread waits on between
 //! turns, led by the thread's turning mark and followed by how long the turn has run. It keeps its row when there is
 //! nothing to say, so that the message box never moves. Under Zen, which hides the work, the opening of what the agent
-//! last thought or said shows above it.
+//! last thought or said shows above it. A side chat's pane has a line of its own, made by [`Activity::of`].
 
 use crate::conversation::{now_ms, tool_calls};
 use crate::daemons::Daemons;
@@ -10,14 +10,17 @@ use crate::feature::{Ask, Feature, Heard, Place, View, Word};
 use crate::look::{LINE, Look, MARGIN, UNIT};
 use crate::preferences;
 use crate::shown::Showing;
-use gpui::{Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Task, Window, div};
+use gpui::{App, Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Task, Window, div};
 use lithium_client::client::{Notice, Part};
 use lithium_client::conversation::activity::{self, Activity as Now, Seen};
 use lithium_client::conversation::steps;
 use lithium_client::conversation::words::elapsed;
+use lithium_client::machine::ThreadAt;
 use lithium_client::standing::SPIN_EVERY;
 
 pub struct Activity {
+    /// The side chat it is of, or else the page's thread.
+    of: Option<ThreadAt>,
     now: Option<Now>,
     /// Of the turning mark, counted from when it began to turn.
     turn: usize,
@@ -28,10 +31,24 @@ pub struct Activity {
 impl EventEmitter<Ask> for Activity {}
 
 impl Activity {
-    /// What the line says of the page's thread now.
+    /// A side chat's, in its pane.
+    pub fn of(at: ThreadAt, cx: &mut Context<Self>) -> Self {
+        Self::following(Some(at), cx)
+    }
+
+    fn following(of: Option<ThreadAt>, cx: &mut Context<Self>) -> Self {
+        let mut activity = Self { of, now: None, turn: 0, ticking: None };
+        activity.follow(cx);
+        activity
+    }
+
+    fn thread(&self, cx: &App) -> Option<ThreadAt> {
+        self.of.or_else(|| Showing::global(cx).page().thread())
+    }
+
+    /// What the line says of its thread now.
     fn follow(&mut self, cx: &mut Context<Self>) {
-        let at = Showing::global(cx).page().thread();
-        let of = at.and_then(|at| Daemons::global(cx).snapshot().thread(at));
+        let of = self.thread(cx).and_then(|at| Daemons::global(cx).snapshot().thread(at));
         let now = of.and_then(|of| {
             let thread = of.thread();
             let visibility = tool_calls(cx);
@@ -75,7 +92,7 @@ impl Activity {
 impl View for Activity {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
-            Heard::Notice(Notice::Thread(at)) if Showing::global(cx).page().thread() == Some(*at) => self.follow(cx),
+            Heard::Notice(Notice::Thread(at)) if self.thread(cx) == Some(*at) => self.follow(cx),
             Heard::Notice(Notice::Changed(Part::Machines | Part::Group))
             | Heard::Word(Word::Preferences)
             | Heard::Shown
@@ -89,9 +106,7 @@ impl Feature for Activity {
     const PLACE: Place = Place::Activity;
 
     fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut activity = Self { now: None, turn: 0, ticking: None };
-        activity.follow(cx);
-        activity
+        Self::following(None, cx)
     }
 }
 

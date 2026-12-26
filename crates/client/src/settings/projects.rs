@@ -3,6 +3,7 @@
 //! checkouts with the way to remove it; and the page that chooses the preferred machine. What the projects are is read
 //! from the list as [`held`] gathers it; an app draws the rows and does what a chosen row says.
 
+use super::adding::{self, Offer};
 use super::{Fit, Line, Mark};
 use crate::chooser::mode_name;
 use crate::data::{DefaultModel, Defaults, Project, ProjectAction};
@@ -21,12 +22,32 @@ pub struct ProjectHeld {
     pub checkouts: Vec<CheckoutHeld>,
     /// An empty list means there is no choice to make.
     pub homes: Vec<HomeOffered>,
+    /// None where there is no machine to add it to.
+    pub offer: Option<Offer>,
+    /// The row back to the page adding it, while [`adding::Kept::follow`] says one is kept.
+    pub adding: Option<(ProjectAt, String)>,
 }
 
 impl ProjectHeld {
     /// What [`ProjectRow::Home`] names it by.
     pub fn chosen_by(&self) -> Option<ProjectAt> {
         self.home.as_ref().map(|(at, _)| *at).or_else(|| self.homes.first().map(|offered| offered.at))
+    }
+
+    /// Even a project whose only checkout is on a worker has an environment and can be removed.
+    pub fn anchor(&self) -> Option<ProjectAt> {
+        self.chosen_by().or_else(|| self.checkouts.first().map(|checkout| checkout.at))
+    }
+
+    pub fn summary(&self) -> String {
+        match self.checkouts.as_slice() {
+            [only] if only.at.machine == Machine::HERE => only.folder.clone(),
+            [only] => format!("{} · {}", only.machine, only.folder),
+            many => {
+                let machines = many.iter().map(|checkout| checkout.machine.as_str()).collect::<Vec<_>>();
+                format!("{} checkouts · {}", many.len(), machines.join(", "))
+            }
+        }
     }
 }
 
@@ -46,6 +67,8 @@ pub struct CheckoutHeld {
     pub at: ProjectAt,
     pub machine: String,
     pub folder: String,
+    /// The daemon distinguishes removing this checkout from removing the project.
+    pub checkout: bool,
 }
 
 /// What choosing a row of the projects page does.
@@ -59,6 +82,8 @@ pub enum ProjectRow {
     Environment(ProjectAt),
     /// Choose the preferred checkout for new threads, on a page of its own.
     Home(ProjectAt),
+    /// Add the project to another machine, on a page of its own.
+    Add(ProjectAt),
     /// Chosen only once its question is answered.
     Remove(ProjectAt),
     /// As [`ProjectRow::Home`] names the project, with the folder on the machine chosen. Chosen only once its question
@@ -70,7 +95,11 @@ impl ProjectRow {
     /// What Enter does to the row, for the keys line.
     pub fn does(self) -> &'static str {
         match self {
-            ProjectRow::Defaults(_) | ProjectRow::Setup(_) | ProjectRow::Environment(_) | ProjectRow::Home(_) => "open",
+            ProjectRow::Defaults(_)
+            | ProjectRow::Setup(_)
+            | ProjectRow::Environment(_)
+            | ProjectRow::Home(_)
+            | ProjectRow::Add(_) => "open",
             ProjectRow::Remove(_) => "remove",
             ProjectRow::MakeHome { .. } => "choose",
         }
@@ -108,10 +137,12 @@ pub fn held(
                     at,
                     machine: fit.one_line(&roster.name(at.machine)),
                     folder: fit.one_line(&folder_as_shown(&project.folder, home)),
+                    checkout: project.checkout,
                 })
                 .collect();
             let homes = homes_offered(group, preferred, roster, home, up, fit);
-            ProjectHeld { name: fit.one_line(group.title()), home: home_held, checkouts, homes }
+            let offer = adding::offer(group, roster, up, fit);
+            ProjectHeld { name: fit.one_line(group.title()), home: home_held, checkouts, homes, offer, adding: None }
         })
         .collect()
 }
@@ -145,7 +176,7 @@ fn homes_offered(
 }
 
 /// A machine's name where it begins a row or a sentence: only this machine's is in words of Lithium's own.
-fn beginning(name: &str) -> String {
+pub(super) fn beginning(name: &str) -> String {
     if name == "this machine" { crate::search::capitalized(name) } else { name.to_owned() }
 }
 
@@ -165,36 +196,57 @@ pub fn projects<A: From<ProjectRow>>(
         lines.push(Line::Said("No projects yet.".to_owned()));
     }
     for project in held {
-        let ProjectHeld { name, home, checkouts, homes } = project;
-        lines.push(Line::Heading(name.clone()));
-        if let Some((at, project)) = home {
+        lines.push(Line::Heading(project.name.clone()));
+        lines.extend(project.settings(starts_on, fit));
+        lines.extend(project.places());
+    }
+    lines
+}
+
+impl ProjectHeld {
+    pub fn settings<A: From<ProjectRow>>(
+        &self,
+        starts_on: &dyn Fn(Machine, &Defaults) -> String,
+        fit: &dyn Fit,
+    ) -> Vec<Line<A>> {
+        let mut lines = Vec::new();
+        if let Some((at, project)) = &self.home {
             lines.push(row(ProjectRow::Defaults(*at), "New threads", starts_on(at.machine, &project.defaults), false));
             let setup = project.setup().map_or_else(|| "None".to_owned(), |setup| fit.one_line(&setup.command));
             lines.push(row(ProjectRow::Setup(*at), "Setup command", setup, false));
         }
-        if let Some(at) = project.chosen_by().or_else(|| checkouts.first().map(|checkout| checkout.at)) {
+        if let Some(at) = self.anchor() {
             lines.push(row(ProjectRow::Environment(at), "Environment", "Private files and secrets".into(), false));
         }
-        if let Some(of) = project.chosen_by().filter(|_| !homes.is_empty()) {
-            let on: Vec<&str> = homes.iter().filter(|offered| offered.is_home).map(|home| &*home.machine).collect();
+        if let Some(of) = self.chosen_by().filter(|_| !self.homes.is_empty()) {
+            let on: Vec<&str> =
+                self.homes.iter().filter(|offered| offered.is_home).map(|home| &*home.machine).collect();
             let said = match on[..] {
                 [] => "Choose a checkout".to_owned(),
                 _ => on.join(", "),
             };
             lines.push(row(ProjectRow::Home(of), "Preferred machine", said, false));
         }
-        lines.extend(checkouts.iter().map(|CheckoutHeld { at, machine, folder }| {
-            let label = if home.as_ref().is_none_or(|(first, _)| first != at) {
-                format!("Checkout on {machine}")
-            } else if at.machine == Machine::HERE {
-                "Remove project here".to_owned()
-            } else {
-                format!("Remove checkout on {machine}")
+        lines
+    }
+
+    /// Where it is: the way to add it to another machine, and to remove each checkout.
+    pub fn places<A: From<ProjectRow>>(&self) -> impl Iterator<Item = Line<A>> {
+        let offered = self.offer.as_ref().map(|offer| {
+            let machines: Vec<_> = offer.targets.iter().map(|target| beginning(&target.name)).collect();
+            (offer.from, machines.join(", "))
+        });
+        let add = self.adding.clone().or(offered);
+        let add = add.map(|(from, said)| row(ProjectRow::Add(from), "Add to another machine", said, false));
+        add.into_iter().chain(self.checkouts.iter().map(|CheckoutHeld { at, machine, folder, checkout }| {
+            let label = match (*checkout, at.machine) {
+                (true, _) => format!("Remove checkout on {machine}"),
+                (false, Machine::HERE) => "Remove project here".to_owned(),
+                (false, _) => format!("Remove project on {machine}"),
             };
             row(ProjectRow::Remove(*at), &label, folder.clone(), false)
-        }));
+        }))
     }
-    lines
 }
 
 /// The checkout whose defaults [`ProjectRow::Defaults`] of `at` sets: `at` where its machine is up, and else a checkout
@@ -260,8 +312,9 @@ pub fn starts_on(defaults: &Defaults, named: impl Fn(&DefaultModel) -> String) -
 }
 
 /// What the setup command is, under its page's title.
-pub const SETUP_SAID: &str = "Runs in each new worktree made for a thread of this project, with LITHIUM_PROJECT_ROOT and \
-                              LITHIUM_WORKTREE_PATH set. Leave it empty to run nothing.";
+pub const SETUP_SAID: &str = "Runs in each new worktree made for a thread of this project, and in the project when it \
+                              is added to another machine, with LITHIUM_PROJECT_ROOT and LITHIUM_WORKTREE_PATH set. \
+                              Leave it empty to run nothing.";
 
 /// The setting beside the command.
 pub const SETUP_WAITS: &str = "Wait for it to finish before the agent starts";
@@ -286,12 +339,11 @@ pub fn setup_title(name: &str) -> String {
     format!("Setup command · {name}")
 }
 
-/// The name T3 Code gives the script it makes for this.
 const SETUP_NAMED: &str = "Setup";
 
 /// The project's actions as they are to be kept, `kept` as the project held them, with the setup command typed: it
-/// keeps its id and whatever else the project's record says of it, a new one is named as T3 Code names it, and an
-/// empty one goes.
+/// keeps its id and whatever else the project's record says of it, a new one is named "Setup", and an empty one
+/// goes.
 pub fn setup_actions(kept: &[ProjectAction], command: &str, waits: bool) -> Vec<ProjectAction> {
     let command = command.trim().to_owned();
     let mut actions = kept.to_vec();

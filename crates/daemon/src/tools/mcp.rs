@@ -49,6 +49,12 @@ pub(super) struct Failure {
     pub message: String,
 }
 
+impl From<crate::delegation::Refusal> for Failure {
+    fn from(refusal: crate::delegation::Refusal) -> Self {
+        Self { code: refusal.code, message: refusal.message }
+    }
+}
+
 /// In the order they are listed.
 const TOOLS: &[Tool] = &[
     capabilities::TOOL,

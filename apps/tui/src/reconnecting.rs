@@ -236,7 +236,7 @@ impl Interface {
     }
 
     fn list(&self, titles: &[&str]) -> String {
-        self.app.press("alt+l");
+        crate::testing::shortcut(&self.app, "v l");
         self.once(&format!("the list of {titles:?}"), |frame| {
             lists(frame) && titles.iter().all(|title| frame.contains(title))
         })
@@ -250,7 +250,7 @@ impl Interface {
     /// Narrowed so the terminal covers the thread and its rows read on their own.
     fn open_terminal(&self) {
         self.app.resize(COVERED, 60);
-        self.app.press("alt+t");
+        crate::testing::shortcut(&self.app, "v t");
     }
 }
 
@@ -526,7 +526,7 @@ impl Client {
 
     /// The workspace, read whole from its stream, past every line before it.
     async fn workspace(&mut self) -> Workspace {
-        let stream = self.send(request::Workspace {}).await;
+        let stream = self.send(request::Workspace::default()).await;
         loop {
             if let DaemonLine::Stream { stream: of, line } = self.line().await
                 && of == stream
@@ -541,6 +541,7 @@ impl Client {
         let send_id = SendId::new().unwrap();
         let start = request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: places.folder(),
             worktree: None,
             first: None,
@@ -874,7 +875,7 @@ fn a_threads_terminal_outlives_the_interface_and_shows_again_once_it_is_back() {
     interface.app.type_text("exit");
     interface.app.press("enter");
     let ended = interface.once("the shell exited", |frame| frame.contains("shell exited"));
-    interface.app.press("alt+t");
+    crate::testing::shortcut(&interface.app, "v t");
     let after = interface.once("the thread", |frame| says(frame, "idle"));
     daemon.stop();
 

@@ -1,7 +1,7 @@
-//! Programs outside Lithium that the user chose to run, as T3 Code runs them: the desktop's own opener for a web
-//! address, and the user's editor for a file on this machine. A terminal lends the editor the user set, `VISUAL` or
-//! `EDITOR`, the terminal until it ends; a window has none to lend, and opens the file as [`edit_apart`] says. Each
-//! says what these say of how it ended.
+//! Programs outside Lithium that the user chose to run: the desktop's own opener for a web address, and the user's
+//! editor for a file on this machine. A terminal lends the editor the user set, `VISUAL` or `EDITOR`, the terminal
+//! until it ends; a window has none to lend, and opens the file as [`edit_apart`] says. Each says what these say of how
+//! it ended.
 
 #[cfg_attr(unix, path = "opener/unix.rs")]
 #[cfg_attr(windows, path = "opener/windows.rs")]
@@ -14,8 +14,7 @@ use platform::{DEFAULT_EDITOR, NOT_FOUND, OPENER};
 use std::io;
 use std::process::{Command, ExitStatus, Stdio};
 
-/// Said where the user asks to edit a file on another machine. T3 Code reaches another machine's through an editor's
-/// own remote opening, which Lithium does not have.
+/// Said where the user asks to edit a file on another machine, which Lithium has no way to open in an editor here.
 pub const ELSEWHERE: &str = "This file is on another machine, so it opens in an editor only there.";
 
 /// With the desktop's own opener, `open` on macOS, `explorer.exe` on Windows, and `xdg-open` elsewhere, apart from the

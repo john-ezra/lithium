@@ -125,6 +125,10 @@ impl Facts for Page<'_> {
         self.snapshot.new_thread().run_on
     }
 
+    fn addable(&self) -> Option<ProjectAt> {
+        if self.shown.is_some() { None } else { self.snapshot.new_thread().addable }
+    }
+
     fn offers_worktree(&self) -> bool {
         self.shown.is_none() && self.snapshot.new_thread().offers_worktree
     }
@@ -202,6 +206,7 @@ impl Chooser {
                     cx.emit(Ask::MoveNew { machine, folder });
                 }
             }
+            Taken::Add(project) => cx.emit(Ask::PutUp(Opening::AddProject(project))),
             Taken::Worktree(worktree) => {
                 cx.emit(Ask::Close);
                 let page = Page::of(None, cx);
@@ -274,11 +279,6 @@ impl View for Chooser {
                 cx.emit(Ask::PutUp(Opening::Welcome { on: page.on(), first: false }));
             }
             Command::Worktree => Self::want_worktree(!chooser::wants_worktree(&page), cx),
-            Command::CycleHost => {
-                if let Some(FolderAt { machine, folder }) = chooser::next_host(&page) {
-                    cx.emit(Ask::MoveNew { machine, folder });
-                }
-            }
             Command::Host | Command::Model | Command::Effort | Command::Mode => {
                 cx.emit(Ask::PutUp(Opening::Chooser(command, page.shown)));
             }

@@ -32,7 +32,7 @@ impl Target {
             return (command == Command::Goal).then(|| Self::New(model.on(), model.unsent().new_thread()));
         };
         let thread = model.thread(id)?;
-        Some(if command == Command::RenameCurrent {
+        Some(if command == Command::Rename {
             Self::Title(id, thread.title().into_owned())
         } else {
             Self::Goal(id, thread.goal.clone())
@@ -178,7 +178,7 @@ impl Dialog for ThreadEdit {
         self.view.visible(true);
         self.input.set_value(text);
         self.select(app, Row::Input);
-        if self.command == Command::RenameCurrent {
+        if self.command == Command::Rename {
             self.input.perform(EditorAction::SelectAll);
         }
         self.draw(app, around);
@@ -228,7 +228,7 @@ impl Dialog for ThreadEdit {
         dialog::apply_theme(app, &self.title, None, &self.keys);
         self.input.in_theme(&theme);
         let status = self.status();
-        let rename = self.command == Command::RenameCurrent;
+        let rename = self.command == Command::Rename;
         self.title.set_text(if rename { "Rename thread" } else { goal::title(status) });
         let mark = |row| if self.row == row { "› " } else { "  " };
         self.mark.set_text(mark(Row::Input)).fg(theme.foreground);

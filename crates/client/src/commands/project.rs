@@ -5,7 +5,7 @@ use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::response::project::ProjectResponse;
 use crate::response::{self, Response};
 use lithium_protocol::request::ProjectChange;
-use lithium_protocol::{Call, Defaults, ProjectAction, ProjectId, request};
+use lithium_protocol::{Call, Defaults, Ended, ProjectAction, ProjectId, Streamed, request};
 
 impl Daemons {
     /// `~` names the home directory on the daemon's machine; any other path is absolute. A missing folder is made with
@@ -39,6 +39,35 @@ impl Daemons {
         self.call(machine, request::Browse { path, from }, |_, _, listed| {
             Some(response::read(listed, |listed| Response::Project(ProjectResponse::Browsed(listed))))
         })
+    }
+
+    /// Adds a project of another machine's to `machine`. Answered with where that stands each time it moves, and then
+    /// with how it ended. It runs on if the link drops, and asked again with the same folder, it is followed again.
+    pub fn add_checkout(&self, machine: Machine, mut asked: request::AddCheckout) -> Result<Ticket, NotSent> {
+        let route = if self.machines().is_worker(machine) && asked.files.is_some() {
+            let name = self.machines().paired_name(machine).ok_or(NotSent::Down)?;
+            let group = self.machines_listed().ok_or(NotSent::Down)?;
+            let (destination, _) =
+                group.member_names.iter().find(|(_, alias)| alias.as_ref() == Some(&name)).ok_or(NotSent::Down)?;
+            asked.assign_to = Some(destination.clone());
+            Machine::HERE
+        } else {
+            machine
+        };
+        self.subscribe(route, asked, |_, _, read| {
+            let read = match read {
+                Streamed::Item(step) => ProjectResponse::Adding(step),
+                Streamed::End(Ended::Completed(added)) => ProjectResponse::Added(Ok(added)),
+                Streamed::End(Ended::Failed(failure)) => ProjectResponse::Added(Err(failure.message)),
+                Streamed::End(Ended::Left | Ended::Deleted) => return None,
+            };
+            Some(Response::Project(read))
+        })
+    }
+
+    /// Ends the adding under way on `machine` for that folder, which [`Self::add_checkout`]'s ticket then hears.
+    pub fn stop_checkout(&self, machine: Machine, folder: String) -> bool {
+        self.send(machine, request::StopCheckout { folder })
     }
 
     /// Overrides, for the project's new threads, the daemon's defaults and what it remembers. Answered once the list

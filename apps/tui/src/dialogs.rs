@@ -18,6 +18,7 @@ use crate::list::List;
 use crate::machines_page::MachinesPage;
 use crate::private_prompt::PrivateDialog;
 use crate::projects::ProjectPicker;
+use crate::proxies::Proxies;
 use crate::rewind::Rewind;
 use crate::schedules::Schedules;
 use crate::search::Search;
@@ -45,6 +46,8 @@ pub enum DialogOpen {
     FirstPermissions,
     /// At the section.
     Settings(Section),
+    /// Settings, at adding the project to another machine.
+    AddProject(ProjectAt),
     Private(ThreadAt, SendId),
     Large(large::Set, Option<DraftImages>),
 }
@@ -53,7 +56,7 @@ impl DialogOpen {
     pub fn kind(&self) -> DialogKind {
         match self {
             Self::Chooser(..) | Self::FirstPermissions => DialogKind::Chooser,
-            Self::Settings(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::AddProject(_) => DialogKind::Settings,
             Self::Private(..) => DialogKind::Private,
             Self::Large(..) => DialogKind::Large,
         }
@@ -98,7 +101,7 @@ pub trait Dialog: Feature {
 
     fn point(&mut self, app: &App, row: RowClick) -> Option<PointerAction>;
 
-    fn paste(&mut self, _app: &App, _text: &str) -> DialogOutcome {
+    fn paste(&mut self, _app: &App, _text: &str, _: &mut dyn DialogSurroundings) -> DialogOutcome {
         DialogOutcome::Passed
     }
 
@@ -172,6 +175,7 @@ pub struct Dialogs {
     pub agents: Agents,
     pub actions: Actions,
     pub accounts: Accounts,
+    pub proxies: Proxies,
     pub welcome: Welcome,
     pub usage: Usage,
     goal: ThreadEdit,
@@ -216,15 +220,17 @@ impl Dialogs {
         let issues = mounted(layer, Issues::new(app, room, named(), clicks));
         let accounts =
             mounted(layer, Accounts::new(app, room, named(), clicks, Box::new(move || now()), offers.clone()));
+        let proxies = mounted(layer, Proxies::new(app, room, named(), clicks, offers.clone()));
         let welcome = mounted(layer, Welcome::new(app, room, named(), clicks));
         let usage = mounted(layer, Usage::new(app, room, named(), clicks));
         let goal = mounted(layer, ThreadEdit::new(app, room, named(), clicks, Command::Goal));
-        let rename = mounted(layer, ThreadEdit::new(app, room, named(), clicks, Command::RenameCurrent));
+        let rename = mounted(layer, ThreadEdit::new(app, room, named(), clicks, Command::Rename));
         let schedules = mounted(layer, Schedules::new(app, room, named(), clicks));
         let writer = mounted(layer, WriterPage::new(app, room, named(), clicks, offers.clone(), models.clone()));
         let setup = mounted(layer, SetupPage::new(app, room, named(), clicks));
         let machines = mounted(layer, MachinesPage::new(app, room, named(), clicks));
         let settings = mounted(layer, Settings::new(app, room, named(), clicks));
+        layer.add(&settings.navigation.view);
         let private = mounted(layer, PrivateDialog::new(app, room, named()));
         let large = mounted(layer, Large::new(app, room, named(), clicks));
         Self {
@@ -234,6 +240,7 @@ impl Dialogs {
             agents,
             actions,
             accounts,
+            proxies,
             welcome,
             usage,
             goal,
@@ -261,8 +268,26 @@ impl Dialogs {
                 let chosen = self.settings.enter(section);
                 self.settings.chose(chosen)
             }
+            DialogOpen::AddProject(project) => {
+                self.settings.open_adding(app, project, around);
+                DialogOutcome::Took
+            }
             DialogOpen::Large(set, draft) => self.large.open(set, draft),
             DialogOpen::Private(thread, id) => self.private.open(thread, id),
+        }
+    }
+
+    /// The editors that return to Settings share its frame. The same views reached directly stand alone.
+    pub fn settings_section(&self, kind: DialogKind, under_search: Option<DialogKind>) -> Option<Section> {
+        match kind {
+            DialogKind::Machines if self.machines.opened_from_settings() => Some(Section::Environments),
+            DialogKind::Issues if self.issues.shows_key() => Some(Section::SourceControl),
+            DialogKind::Keys if under_search == Some(DialogKind::Settings) => Some(Section::Keybindings),
+            DialogKind::Schedules => Some(Section::ScheduledTasks),
+            DialogKind::Writer | DialogKind::Accounts | DialogKind::Proxies => Some(Section::Providers),
+            DialogKind::Setup => Some(Section::Projects),
+            DialogKind::Chooser if self.chooser.in_project() => Some(Section::Projects),
+            _ => None,
         }
     }
 
@@ -278,6 +303,7 @@ impl Dialogs {
             DialogKind::Issues => &self.issues,
             DialogKind::Search | DialogKind::Keys => &self.search,
             DialogKind::Accounts => &self.accounts,
+            DialogKind::Proxies => &self.proxies,
             DialogKind::Welcome => &self.welcome,
             DialogKind::Usage => &self.usage,
             DialogKind::Goal => &self.goal,
@@ -304,6 +330,7 @@ impl Dialogs {
             DialogKind::Issues => &mut self.issues,
             DialogKind::Search | DialogKind::Keys => &mut self.search,
             DialogKind::Accounts => &mut self.accounts,
+            DialogKind::Proxies => &mut self.proxies,
             DialogKind::Welcome => &mut self.welcome,
             DialogKind::Usage => &mut self.usage,
             DialogKind::Goal => &mut self.goal,

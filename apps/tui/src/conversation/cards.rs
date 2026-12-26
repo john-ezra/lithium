@@ -1,5 +1,6 @@
 //! Cards can arrive before their delegating call finishes. The call's eventual result may join two groups.
 use super::*;
+use lithium_client::agents::task_name;
 
 pub(super) struct Cards {
     by_task: HashMap<u32, Card>,
@@ -138,7 +139,7 @@ impl Conversation {
         let model = task.selection.as_ref().and_then(|_| self.cards.children.model(task));
         let runs_on = words::runs_on(task, model, self.cards.children.remote_name(task).as_deref(), line);
         card.standing.set_text(words::card_standing(task, self.now_ms()));
-        card.heading.set_text([one_line(app, &task.title), runs_on].join("\n"));
+        card.heading.set_text([line(task_name(task)), runs_on].join("\n"));
         let opening: Vec<String> = words::card_detail(task, line).iter().map(|line| printable(line)).collect();
         card.result.set_text(opening.join("\n")).visible(!opening.is_empty());
         if let Some(group) = self.cards.groups.iter().position(|group| group.tasks.contains(&id)) {

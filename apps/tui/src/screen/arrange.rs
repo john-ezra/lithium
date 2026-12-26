@@ -108,7 +108,7 @@ impl Screen {
 
     /// What the menu is made from as the screen stands, given to `made`.
     fn menu_facts<R>(&self, app: &App, made: impl FnOnce(&Facts) -> R) -> R {
-        let command = |command| {
+        let command = |command: Command| {
             let key = self.keys.borrow().key_of(command, |_| true);
             Row { label: self.command_title(app, command).to_owned(), key, action: Action::Run(command) }
         };
@@ -141,7 +141,7 @@ impl Screen {
         self.controls.draw(app, area);
     }
 
-    fn pane_action(&mut self, app: &App, action: Action) {
+    pub(super) fn pane_action(&mut self, app: &App, action: Action) {
         self.controls.dismiss();
         self.give_keys(app);
         let then = self.menu_facts(app, |facts| menu::then(action, facts));
@@ -168,12 +168,9 @@ impl Screen {
 
     pub(super) fn control_key(&mut self, app: &App, key: &KeyEvent) {
         let press = crate::keys::press(key);
-        let menu_key = self.pressed(key, |cmd| (cmd == Command::PaneMenu).then_some(true))
-            == KeyResolution::Runs(Command::PaneMenu);
         match &mut self.controls.mode {
             Mode::Off => return,
             Mode::Resize => match menu::resizing(&press) {
-                _ if menu_key => return self.end_resize(app, false),
                 Some(Resizing::Done) => return self.end_resize(app, true),
                 Some(Resizing::Cancel) => return self.end_resize(app, false),
                 Some(Resizing::Step(toward, steps)) => {
@@ -186,7 +183,7 @@ impl Screen {
                 }
                 None => {}
             },
-            Mode::List(menu) => match if menu_key { Pressed::Back } else { menu.pressed(&press) } {
+            Mode::List(menu) => match menu.pressed(&press) {
                 Pressed::Back => {
                     self.controls.dismiss();
                     return self.give_keys(app);

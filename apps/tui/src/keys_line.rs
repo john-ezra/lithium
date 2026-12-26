@@ -5,7 +5,6 @@ use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys;
 use lithium_client::keys::{Hint, Keys, line};
-use opentui::input::KeyEvent;
 use opentui::prelude::{App, Color, Theme, Widget};
 use opentui::style::{Span, Stylize};
 use std::cell::RefCell;
@@ -34,13 +33,13 @@ impl Line {
     pub fn of<'a>(
         app: &App,
         from: usize,
-        parts: impl IntoIterator<Item = (&'a str, Option<KeyEvent>)>,
+        parts: impl IntoIterator<Item = (&'a str, Option<Click>)>,
         wide: usize,
     ) -> Self {
         let (mut clicks, mut from) = (Vec::new(), from);
         for (part, key) in parts {
             let to = (from + columns(app, part)).min(wide);
-            clicks.extend(key.map(|key| (from..to, Click::Key(key))));
+            clicks.extend(key.map(|key| (from..to, key)));
             from = to + 3;
         }
         Self { clicks }
@@ -51,9 +50,16 @@ impl Line {
     }
 
     pub fn naming(app: &App, from: usize, hints: &[&Hint], wide: usize) -> Self {
-        let named: Vec<(String, Option<KeyEvent>)> =
-            hints.iter().map(|hint| (hint.to_string(), hint.pressed().map(keys::event))).collect();
-        Self::of(app, from, named.iter().map(|(text, key)| (text.as_str(), *key)), wide)
+        let named: Vec<(String, Option<Click>)> = hints
+            .iter()
+            .map(|hint| {
+                (
+                    hint.to_string(),
+                    hint.command.map(Click::Command).or_else(|| hint.pressed().map(|key| Click::Key(keys::event(key)))),
+                )
+            })
+            .collect();
+        Self::of(app, from, named.iter().map(|(text, key)| (text.as_str(), key.clone())), wide)
     }
 }
 
@@ -81,12 +87,24 @@ impl NamedKeys {
     }
 }
 
+/// A terminal cannot tell Shift and Enter from Enter, so its new line is Ctrl+J.
+fn terminal_hints(hints: Vec<Hint>, bindings: &Keys) -> Vec<Hint> {
+    let mut hints = line::named(hints, bindings);
+    for hint in &mut hints {
+        if *hint == Hint::NEWLINE {
+            hint.key = "ctrl+j".into();
+        }
+    }
+    hints
+}
+
 impl KeysLine {
     pub fn new(bindings: &Rc<RefCell<Keys>>, clicks: &Clicks) -> Self {
         Self { bindings: bindings.clone(), named: Rc::default(), shown: NamedKeys::new(clicks) }
     }
 
     pub fn row(&self, app: &App, hints: Vec<Hint>, room: usize) -> Vec<Span<'static>> {
+        let hints = terminal_hints(hints, &self.bindings.borrow());
         let named = line::row(&hints, &self.bindings.borrow());
         let lines = self.wrapped(app, &named, room);
         *self.named.borrow_mut() = hints;
@@ -94,8 +112,9 @@ impl KeysLine {
     }
 
     pub fn asked(&self, app: &App, hints: &[Hint], room: usize) -> Vec<Span<'static>> {
-        let lines = self.wrapped(app, hints, room);
-        *self.named.borrow_mut() = hints.to_vec();
+        let hints = terminal_hints(hints.to_vec(), &self.bindings.borrow());
+        let lines = self.wrapped(app, &hints, room);
+        *self.named.borrow_mut() = hints;
         lines
     }
 

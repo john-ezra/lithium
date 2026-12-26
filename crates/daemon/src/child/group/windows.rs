@@ -127,7 +127,7 @@ impl Groups {
     /// `start` starts the shell on its console, which Tokio cannot.
     pub(crate) fn start_terminal(
         &self,
-        thread: ThreadId,
+        thread: Option<ThreadId>,
         named: &'static str,
         start: impl FnOnce() -> io::Result<OwnedHandle>,
     ) -> io::Result<RunningGroup> {
@@ -139,7 +139,7 @@ impl Groups {
         let raw = process.as_raw_handle();
         let (child, handle) = held(Process::Console(process), raw, (None, None, None))?;
         let ends = Ends::Session;
-        let entry = state.insert(Group { handle, thread: Some(thread), named, stage: Stage::Running, ends });
+        let entry = state.insert(Group { handle, thread, named, stage: Stage::Running, ends });
         Ok(RunningGroup { groups: self.clone(), entry, handle, child: Some(child) })
     }
 

@@ -9,21 +9,24 @@ use super::Shell;
 use super::controls::Controls;
 use super::dividers::Grip;
 use crate::daemons::Daemons;
-use crate::feature::{BarPart, Place, Registered};
+use crate::feature::Registered;
 use crate::keys::{Column, Command, PaneDirection};
 use crate::look::{HAIRLINE, Look, SMALL, TEXT, UNIT};
 use crate::panes;
 use crate::shown::{PaneOf, Showing};
 use gpui::{
-    AnyElement, App, Context, EntityId, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    StyleRefinement, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
+    AnyElement, App, Context, EntityId, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, SharedString, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
 use lithium_client::machine::Machine;
 use lithium_client::panes::kept::{self, Layouts};
 use lithium_client::panes::layout::{self, PaneLayout};
-use lithium_client::panes::{Arrangement, Axis, Focus, Measures, Pane, Panes, PullRequestId, Space, Standing, menu};
+use lithium_client::panes::menu::{self, Action};
+use lithium_client::panes::{
+    Adjustment, Arrangement, Axis, Focus, Measures, Pane, Panes, PullRequestId, Space, Standing,
+};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -33,6 +36,9 @@ const MEASURES: Measures = Measures { thread: (360, 220), companion: (360, 220),
 
 /// The height of a pane's bar.
 const BAR: Pixels = px(28.);
+
+/// How far down a page its bar reaches.
+const PAGE_BAR: Pixels = px(40.);
 
 /// What shows of the thread's pane above a pane shown alone, as the terminal keeps the thread's bar in view: the
 /// page's bar, which says what the thread is.
@@ -81,6 +87,17 @@ impl Workspace {
     /// A key or a click takes away what was said of a change refused.
     pub(super) fn touched(&mut self) -> bool {
         self.refused.take().is_some()
+    }
+}
+
+/// The view of a pane that is gone lets go of what it held, and what was said on a side chat's page goes with it, as
+/// what was said on the window's goes when the page turns.
+fn put_away(pane: PaneOf, view: &Registered, window: &mut Window, cx: &mut App) {
+    view.put_away(window, cx);
+    if let PaneOf::Child(at) = pane
+        && view.shows_page(cx)
+    {
+        cx.global_mut::<Showing>().clear_notes(Page::Thread(at));
     }
 }
 
@@ -152,15 +169,15 @@ impl Shell {
         let (page, shown) = (showing.page(), showing.panes().companions());
         if self.workspace.page != page {
             self.workspace.page = page;
-            for (_, held) in self.workspace.views.drain() {
-                held.view.put_away(window, cx);
+            for (pane, held) in std::mem::take(&mut self.workspace.views) {
+                put_away(pane, &held.view, window, cx);
             }
             self.reset_controls();
         }
         let closed: Vec<PaneOf> = self.workspace.views.keys().filter(|pane| !shown.contains(pane)).copied().collect();
         for pane in closed {
             if let Some(held) = self.workspace.views.remove(&pane) {
-                held.view.put_away(window, cx);
+                put_away(pane, &held.view, window, cx);
                 held.view.closed(cx);
             }
         }
@@ -270,28 +287,6 @@ impl Shell {
         lithium_client::panes::works(command, &standing)
     }
 
-    /// The commands of the panes the desktop app carries out.
-    pub(super) fn runs_pane(command: Command) -> bool {
-        matches!(
-            command,
-            Command::NextPane
-                | Command::PreviousPane
-                | Command::ZoomPane
-                | Command::SplitLeft
-                | Command::SplitUp
-                | Command::SplitRight
-                | Command::SplitDown
-                | Command::ResizePane(_)
-                | Command::ClosePane
-                | Command::PaneMenu
-                | Command::ChoosePane
-                | Command::Changes
-                | Command::Terminal
-                | Command::TerminalNew
-                | Command::PullRequest
-        )
-    }
-
     pub(super) fn run_pane(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         let keyed = self.stack(cx).keyed_companion();
         match command {
@@ -300,7 +295,6 @@ impl Shell {
                 self.arrange(|panes, _| panes.step(back), window, cx);
             }
             Command::ZoomPane => self.arrange(|panes, _| panes.zoom(), window, cx),
-            Command::PaneMenu => self.pane_menu(window, cx),
             Command::ChoosePane => self.choose_contents(window, cx),
             Command::SplitLeft => self.split(PaneDirection::Left, window, cx),
             Command::SplitUp => self.split(PaneDirection::Up, window, cx),
@@ -309,11 +303,28 @@ impl Shell {
             Command::ResizePane(toward) => {
                 self.arrange(|panes, space| panes.resize(toward, menu::RESIZE_STEP, space), window, cx);
             }
-            Command::ClosePane => {
-                if let Some(pane) = keyed {
-                    self.close_pane(pane, window, cx);
+            Command::ClosePane => match keyed {
+                // A terminal's pane ends its shell as it closes, which its view asks about first.
+                Some(pane @ PaneOf::Terminal(_)) => {
+                    if let Some(terminal) = self.workspace.view(pane) {
+                        terminal.run(command, window, cx);
+                    }
+                }
+                Some(pane) => self.close_pane(pane, window, cx),
+                None => {}
+            },
+            Command::HidePane => {
+                if let Some(terminal) = keyed {
+                    self.pane_action(Action::Hide(terminal), window, cx);
                 }
             }
+            Command::MovePane(toward) => self.pane_action(Action::Arrange(Adjustment::Edge(toward)), window, cx),
+            Command::SwapPane => self.pane_action(Action::Swap, window, cx),
+            Command::RotateSplit => self.pane_action(Action::Arrange(Adjustment::Rotate), window, cx),
+            Command::EqualizePanes => self.pane_action(Action::Arrange(Adjustment::Equalize), window, cx),
+            Command::UndoArrangement => self.pane_action(Action::Undo, window, cx),
+            Command::OpenIn => self.pane_action(Action::Choose, window, cx),
+            Command::Resize => self.pane_action(Action::Resize, window, cx),
             Command::Changes => self.toggle_pane(PaneOf::Changes, window, cx),
             Command::Terminal => self.toggle_terminals(window, cx),
             Command::TerminalNew => self.open_pane(PaneOf::Terminal(new_terminal(cx)), window, cx),
@@ -364,8 +375,7 @@ impl Shell {
         }
     }
 
-    /// As T3 Code's drawer: every terminal the thread has, or else its first; or, where any shows, none, the terminals
-    /// running on.
+    /// Shows every terminal the thread has, or else its first; or, where any shows, none, the terminals running on.
     fn toggle_terminals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open =
             Showing::global(cx).panes().companions().into_iter().filter(|pane| matches!(pane, PaneOf::Terminal(_)));
@@ -416,14 +426,9 @@ impl Shell {
         let keyed = self.stack(cx).companion();
         let colors = Look::global(cx).colors;
         let thread_over = laid.alone && matches!(Showing::global(cx).panes().keys(), Pane::Companion(_));
-        // While the user reviews what asks, the request takes the message box's place, which keeps its draft.
-        let reviewing = self.stack(cx).thread.reviewing;
-        // The page's keys line sits at the foot of the thread's pane, as the terminal draws it in the page; when the
-        // thread's pane is not shown, at the foot of the one pane that is.
-        let footed = match laid.area(Pane::Thread) {
-            Some(_) => Pane::Thread,
-            None => Showing::global(cx).panes().keys(),
-        };
+        // The page's keys line sits at the foot of the thread's pane, as the terminal draws it in the page; where only
+        // that pane's bar shows, at the foot of the one pane under it.
+        let footed = if thread_over { Showing::global(cx).panes().keys() } else { Pane::Thread };
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
@@ -441,27 +446,32 @@ impl Shell {
                 let foot = self.pane_keys(*pane, *pane == footed, area, window, cx);
                 let at = match pane {
                     Pane::Thread => {
-                        let page = self
-                            .features
-                            .at(Place::Page)
-                            .map(|page| page.view.clone().cached(StyleRefinement::default().size_full()));
-                        let at = at.child(div().flex_1().min_h_0().children(page));
-                        match thread_over {
-                            true => at,
-                            false => at
-                                .children(self.at(Place::Activity))
-                                .children(self.at(Place::Request))
-                                .children(self.at(Place::MessageBox).filter(|_| !reviewing)),
-                        }
+                        let at = at.child(self.features.page());
+                        if thread_over { at } else { at.children(self.features.page_foot(cx)) }
                     }
                     Pane::Companion(companion) => {
-                        let view = self.workspace.view(*companion).map(|held| held.view.clone());
                         let width = px(f32::from(area.width));
-                        at.child(self.bar(*companion, keyed == Some(*companion), width, window, cx))
-                            .child(div().flex_1().min_h_0().children(view))
+                        let bar = (!self.shows_page(*pane, cx))
+                            .then(|| self.bar(*companion, keyed == Some(*companion), width, window, cx));
+                        let view = self.workspace.view(*companion).map(|held| held.view.clone());
+                        at.children(bar).child(div().flex_1().min_h_0().children(view))
                     }
                 };
-                let pane = *pane;
+                let (pane, top) = (*pane, px(f32::from(area.y)));
+                // A page's bar takes a right click as any other pane's does, and as the terminal's does.
+                let at = at.when(self.shows_page(pane, cx), |at| {
+                    at.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |shell, event: &MouseDownEvent, window, cx| {
+                            let showing = Showing::global(cx);
+                            let offers = showing.views(cx) || showing.panes().has_companions();
+                            if event.position.y < top + PAGE_BAR && offers {
+                                shell.keys_to(pane, window, cx);
+                                shell.pane_menu(window, cx);
+                            }
+                        }),
+                    )
+                });
                 at.children(foot)
                     .capture_any_mouse_down(cx.listener(move |shell, _, window, cx| shell.clicked_in(pane, window, cx)))
                     .into_any_element()
@@ -499,6 +509,14 @@ impl Shell {
             .children(self.controls(&laid, cx))
     }
 
+    /// Whether the pane shows a page: the thread's own, or a side chat's.
+    pub(super) fn shows_page(&self, pane: Pane, cx: &App) -> bool {
+        match pane {
+            Pane::Thread => true,
+            Pane::Companion(companion) => self.workspace.view(companion).is_some_and(|view| view.shows_page(cx)),
+        }
+    }
+
     /// The pane's name along its top, filled while the pane has the keys, as the terminal marks the pane with them,
     /// and what its view says there beyond its name. A click on it gives the pane the keys, and on a key does what the
     /// key does; a right click opens its pane menu.
@@ -512,16 +530,22 @@ impl Shell {
             (false, false) => (colors.surface, colors.muted),
         };
         let title = said.title.clone().unwrap_or_else(|| Pane::Companion(pane).name());
-        let measure = |text: String, size: Pixels| {
-            let run = TextRun { len: text.len(), font: font(sans.clone()), color: ink, ..TextRun::default() };
-            window.text_system().shape_line(text.into(), size, &[run], None).width
+        let measure = |text: &str, face: &SharedString, size: Pixels| {
+            let run = TextRun { len: text.len(), font: font(face.clone()), color: ink, ..TextRun::default() };
+            window.text_system().shape_line(text.to_owned().into(), size, &[run], None).width
         };
-        let spoken = |part: &BarPart, short: bool| {
-            let words = if short { &part.short } else { &part.words };
-            part.key.as_ref().map_or_else(|| words.clone(), |(key, _)| format!("{key} {words}"))
-        };
-        let full = said.parts.iter().map(|part| spoken(part, false)).collect::<Vec<_>>().join(" · ");
-        let short = measure(full, SMALL) + measure(title.clone(), TEXT) + UNIT * 8. > width;
+        // As the parts are drawn below: a key in the keys' face, and a gap between any two things on the line.
+        let full: Pixels = said
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(at, part)| {
+                let key = part.key.as_ref().map_or(px(0.), |(key, _)| measure(key, &mono, SMALL) + UNIT);
+                let between = if at > 0 { measure("·", &sans, SMALL) + UNIT * 2. } else { px(0.) };
+                between + key + measure(&part.words, &sans, SMALL)
+            })
+            .sum();
+        let short = full + measure(&title, &sans, TEXT) + UNIT * 8. > width;
         let parts = said.parts.iter().enumerate().map(|(at, part)| {
             let words = if short { part.short.clone() } else { part.words.clone() };
             let shown = div().id(("bar", at)).flex().gap(UNIT).when(at > 0, |shown| shown.child("·"));
@@ -550,9 +574,10 @@ impl Shell {
             .map(|title| if by_path { title.text_ellipsis_start() } else { title.text_ellipsis() })
             .when(said.detail.is_some(), |title| title.flex_none())
             .child(title);
-        let named = div().min_w_0().flex().gap(UNIT).child(title).when_some(said.detail, |named, detail| {
-            named.child(div().flex_none().child("·")).child(div().min_w_0().text_ellipsis_start().child(detail))
-        });
+        let named =
+            div().min_w_0().overflow_hidden().flex().gap(UNIT).child(title).when_some(said.detail, |named, detail| {
+                named.child(div().flex_none().child("·")).child(div().min_w_0().text_ellipsis_start().child(detail))
+            });
         // Keys are lit among quiet words, as the keys line lights them, but on the warning's fill, where only one color
         // reads.
         let quiet = if said.asking { ink } else { colors.muted };
@@ -567,7 +592,20 @@ impl Shell {
             .text_color(ink)
             .child(named)
             .child(div().flex_1())
-            .child(div().flex_none().flex().gap(UNIT).text_size(SMALL).text_color(quiet).children(parts))
+            // Where even the short words are too many, they are cut at their end and the name gives way, as in the
+            // terminal.
+            .child(
+                div()
+                    .flex_none()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .flex()
+                    .gap(UNIT)
+                    .text_size(SMALL)
+                    .text_color(quiet)
+                    .children(parts),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),
@@ -594,7 +632,7 @@ fn new_terminal(cx: &App) -> TerminalNumber {
     lithium_client::panes::new_terminal(running.unwrap_or_default().into_iter().chain(open))
 }
 
-/// The pull request of the page's thread a pane would show, as T3 Code's panel opens it.
+/// The pull request of the page's thread a pane would show.
 fn current_pull_request(cx: &App) -> Option<PullRequestId> {
     let at = Showing::global(cx).page().thread()?;
     let of = Daemons::global(cx).snapshot().thread(at)?;

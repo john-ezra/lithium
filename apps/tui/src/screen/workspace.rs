@@ -6,11 +6,8 @@ use crate::companions::{self, PaneDrawFacts};
 use crate::launcher::Offer;
 use lithium_client::beside;
 use lithium_client::data::TerminalNumber;
-use lithium_client::keys::Hint;
+use lithium_client::panes::menu::Action;
 use lithium_client::panes::{Adjustment, Arrangement, Axis, NoRoom, Panes, kept, menu, offers};
-
-/// T3 Code's placeholder for a side chat's composer, whose own words ask anything.
-pub(super) const SIDE_CHAT_PLACEHOLDER: &str = beside::PLACEHOLDER;
 
 pub(super) struct Layout {
     pub(super) current: Arrangement,
@@ -92,17 +89,33 @@ impl Screen {
             Command::NextPane | Command::PreviousPane => self.step_pane(app, command == Command::PreviousPane),
             Command::ZoomPane => self.zoom_pane(app),
             Command::ChoosePane => self.choose_contents(app),
-            Command::PaneMenu => self.pane_menu(app),
             Command::SplitLeft => self.split(app, PaneDirection::Left),
             Command::SplitUp => self.split(app, PaneDirection::Up),
             Command::SplitRight => self.split(app, PaneDirection::Right),
             Command::SplitDown => self.split(app, PaneDirection::Down),
-            Command::ClosePane => {
-                if let Some(companion) = self.stack().companion() {
-                    self.close_companion(app, companion);
+            Command::ClosePane => match self.stack().companion() {
+                // A terminal's pane ends its shell as it closes, which its view asks about first.
+                Some(pane @ Companion::Terminal(_)) => {
+                    if let Some(instance) = self.companions.opened(pane).map(Instance::Pane) {
+                        self.act_in(app, &instance, |terminal, cx| terminal.run(app, command, cx));
+                    }
+                }
+                Some(companion) => self.close_companion(app, companion),
+                None => {}
+            },
+            Command::ResizePane(toward) => self.resize_pane(app, toward),
+            Command::MovePane(toward) => self.pane_action(app, Action::Arrange(Adjustment::Edge(toward))),
+            Command::SwapPane => self.pane_action(app, Action::Swap),
+            Command::RotateSplit => self.pane_action(app, Action::Arrange(Adjustment::Rotate)),
+            Command::EqualizePanes => self.pane_action(app, Action::Arrange(Adjustment::Equalize)),
+            Command::UndoArrangement => self.pane_action(app, Action::Undo),
+            Command::OpenIn => self.pane_action(app, Action::Choose),
+            Command::Resize => self.pane_action(app, Action::Resize),
+            Command::HidePane => {
+                if let Some(terminal) = self.stack().companion() {
+                    self.pane_action(app, Action::Hide(terminal));
                 }
             }
-            Command::ResizePane(toward) => self.resize_pane(app, toward),
             Command::Changes if self.panes.shows(Companion::Changes) => self.close_companion(app, Companion::Changes),
             Command::Changes => self.open_pane(app, Companion::Changes),
             Command::PullRequest => self.toggle_pull_request(app, had_keys),
@@ -244,7 +257,6 @@ impl Screen {
         }
     }
 
-    /// As T3 Code opens a subagent in its panel unless asked for its main view.
     pub(super) fn open_beside(&mut self, app: &App, id: ThreadAt) {
         let companion = Companion::Child(id);
         if self.panes.shows(companion) {
@@ -283,7 +295,7 @@ impl Screen {
         }
     }
 
-    /// As T3 Code's drawer shows every terminal the thread has, or else starts its first.
+    /// Shows every terminal the thread has, or else starts its first.
     fn show_terminals(&mut self, app: &App) {
         let PageContents::Thread(conversation) = &*self.page.shown else { return };
         let running = conversation.borrow().thread().terminals.clone();
@@ -298,7 +310,7 @@ impl Screen {
         self.open_companions(app, shown);
     }
 
-    /// They run on, as they do behind T3 Code's drawer hidden.
+    /// They run on while hidden.
     fn hide_terminals(&mut self, app: &App) {
         let terminals = self.companions.terminals().keys();
         let shown: Vec<Companion> = terminals.map(|number| Companion::Terminal(*number)).collect();
@@ -326,7 +338,7 @@ impl Screen {
         panes::new_terminal(running.into_iter().chain(open))
     }
 
-    /// As T3 Code opens the one its panel is asked for: beside the thread, or given the keys where it shows.
+    /// It opens beside the thread, or is given the keys where it shows.
     pub(super) fn open_pull_request(&mut self, app: &App, id: PullRequestId) {
         let companion = Companion::PullRequest(id);
         if self.panes.shows(companion) {
@@ -343,8 +355,7 @@ impl Screen {
         conversation.borrow().thread().current_pull_request().map(PullRequestId::of)
     }
 
-    /// As T3 Code opens a file its panel is asked for: in a pane of its own beside the thread, or given the keys where
-    /// it shows, at the line asked for.
+    /// It opens in a pane of its own beside the thread, or is given the keys where it shows, at the line asked for.
     pub(super) fn open_file(&mut self, app: &App, id: FileId, line: Option<u32>) {
         let companion = Companion::File(id);
         let shows = self.panes.shows(companion);
@@ -386,13 +397,12 @@ impl Screen {
         }
         self.with_panes(app, |companions, around| companions.engage(app, companion, around));
         if let Companion::Child(id) = companion {
-            self.listen_to_side_chat(id);
             self.open_child(app, id);
         }
     }
 
-    /// A pane closing itself gives the keys as T3 Code does: a terminal to the terminal after it among those open, or
-    /// else to the one before, and any other to the pane beside it.
+    /// A pane closing itself hands its keys on: a terminal to the terminal after it among those open, or else to the
+    /// one before, and any other to the pane beside it.
     pub(super) fn close_itself(&mut self, app: &App, companion: Companion) {
         let Companion::Terminal(number) = companion else { return self.close_companion(app, companion) };
         let terminal = |companion| match companion {
@@ -449,10 +459,6 @@ impl Screen {
         kept::may_be_side_chat_of(id, parent, &self.list.read(), self.daemons.thread(id).as_deref())
     }
 
-    pub(super) fn is_side_chat_pane(&self, id: ThreadAt) -> bool {
-        self.companions.children().get(&id).is_some_and(ChildPane::is_side_chat)
-    }
-
     /// Of a side chat, whose deletion the list neither asked for nor tells of.
     fn ask_to_delete(&mut self, id: ThreadAt) -> bool {
         let asked = self.up(id.machine).then(|| self.daemons.delete_thread(id, false).ok()).flatten();
@@ -479,6 +485,9 @@ impl Screen {
     }
 
     fn release_companion(&mut self, app: &App, companion: Companion) {
+        if let Companion::Child(id) = companion {
+            self.end_side_chat(id);
+        }
         self.with_panes(app, |companions, around| companions.release(companion, around));
     }
 
@@ -571,21 +580,6 @@ impl Screen {
         self.companions.conversations()
     }
 
-    fn listen_to_side_chat(&self, id: ThreadAt) {
-        let Some(pane) = self.companions.children().get(&id) else { return };
-        let this = self.this.clone();
-        self.listen_for_paste(&pane.writing, Some(id));
-        pane.writing.on_change(move |cx, _| {
-            if let Some(screen) = this.upgrade()
-                && let Ok(mut screen) = screen.try_borrow_mut()
-            {
-                let Some(typed) = screen.companions.children().get(&id).map(|pane| pane.writing.text()) else { return };
-                screen.daemons.type_into(DraftOf::Thread(id), typed);
-                screen.marks.pane(cx.app(), Companion::Child(id));
-            }
-        });
-    }
-
     fn open_child(&mut self, app: &App, id: ThreadAt) {
         if self.daemons.thread(id).is_some() {
             self.show_child(app, id);
@@ -607,31 +601,9 @@ impl Screen {
 
     pub(super) fn show_child(&mut self, app: &App, id: ThreadAt) {
         let reachable = self.up(id.machine) && self.daemons.follows(id);
-        let has_keys = self.stack().companion() == Some(Companion::Child(id));
         let Some(thread) = self.daemons.copy(id) else { return };
-        let side_chat = thread.read().side_chat_of().is_some();
-        let takes = side_chat && self.companions.children().get(&id).is_some_and(|pane| !pane.is_side_chat());
-        // As the page's box takes the draft of the thread it shows.
-        let draft = takes.then(|| {
-            if self.daemons.take_up_edit(id) == Some(EditTakenUp::InBox) {
-                self.note(EDIT_IN_BOX.to_owned());
-            }
-            (self.daemons.unsent().draft(DraftOf::Thread(id)).shown(), self.page.message_box.take_notes(id))
-        });
+        let had_page = self.companions.side_chat(id).is_some();
         let Some(pane) = self.companions.child_mut(id) else { return };
-        if let Some((text, notes)) = draft {
-            pane.take_messages(SIDE_CHAT_PLACEHOLDER);
-            pane.writing.set_text(text);
-            if has_keys {
-                app.blur();
-                pane.writing.focus();
-            }
-            for note in notes {
-                if !self.page.notes.contains(&note) {
-                    self.page.notes.push(note);
-                }
-            }
-        }
         match pane.conversation() {
             Some(conversation) => {
                 let mut conversation = conversation.borrow_mut();
@@ -654,8 +626,11 @@ impl Screen {
                     clipboard,
                     self.visibility.chosen(),
                 );
-                pane.show(shown);
+                pane.show(app, shown);
             }
+        }
+        if !had_page && self.companions.side_chat(id).is_some() {
+            self.begin_side_chat(app, id);
         }
         self.tell_showing(app);
         self.find_waiting(app);
@@ -665,7 +640,7 @@ impl Screen {
 
     pub(super) fn unopened(&mut self, app: &App, id: ThreadAt, reason: &str) {
         if let Some(pane) = self.companions.child_mut(id) {
-            pane.unopened(beside::not_opened(&shown_reason(app, reason)));
+            pane.unopened(app, beside::not_opened(&shown_reason(app, reason)));
             self.marks.pane(app, Companion::Child(id));
         }
     }
@@ -799,17 +774,15 @@ impl Screen {
         let takes = keys::COMMANDS.iter().filter(|entry| keys::takes_keys_in_panes(entry));
         let works = takes.map(|entry| entry.command).filter(|command| self.works(app, *command));
         PaneDrawFacts {
-            review: self.action_key(app, Command::Review).map(|key| Hint {
-                key: key.into(),
-                command: Some(Command::Review),
-                ..Hint::own("", "review")
-            }),
             keys: self.keys.clone(),
             works: works.collect(),
             offers: if self.panes.vacant().is_some() { self.offers(app) } else { Vec::new() },
             terminals: self.companions.terminals().len(),
             readable: self.interface.keeps_readable(),
             named: self.companions.children().iter().map(|(id, pane)| (*id, pane.named(&self.list, self.on))).collect(),
+            side_chats: (self.companions.side_chats())
+                .map(|(id, _)| (id, self.page_facts(app, Chat::Side(id))))
+                .collect(),
         }
     }
 }

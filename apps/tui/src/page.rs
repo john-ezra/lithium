@@ -4,14 +4,15 @@
 
 use crate::click::{Click, Clicks, PointerAction, RowClick};
 use crate::composer::{self, Label};
-use crate::feature::{self, Ask, Context, Lent, Model, Tone};
+use crate::conversation::Conversation;
+use crate::feature::{self, Answer, Ask, Context, Feature, Model, Tone};
 use crate::find;
 use crate::fit::{Columns, columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::{Lane, Room};
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
 use crate::limits;
-use crate::list::{ThreadStanding, branch_shown};
+use crate::list::branch_shown;
 use crate::menu::{self, Then};
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::shown::{LeavePermit, PageContents, Shown};
@@ -19,14 +20,13 @@ use crate::theme::{self, BAR, BLOCK_SIDES, LEFT, RIGHT, toned};
 use crate::tray::Tray;
 use crate::worktree::WorktreeChoice;
 use lithium_client::conversation::words::outcome;
-use lithium_client::daemons::Daemons;
-use lithium_client::data::{Action, ItemId, ItemKind, Selection, TaskStatus, Thread, ThreadId, ThreadState};
-use lithium_client::down::{CATCHING_UP, Down, choose_provider};
+use lithium_client::daemons::{Daemons, NextMessage, Ticket};
+use lithium_client::data::{Action, ItemId, ItemKind, TaskStatus, Thread, ThreadId, ThreadState};
+use lithium_client::down::{CATCHING_UP, Down, provider_notice};
 use lithium_client::goal;
 use lithium_client::group::NO_PROJECT;
 use lithium_client::home::{BUILD, BUILD_IN, Headline, NewPage};
-use lithium_client::keys::PageLayer;
-use lithium_client::keys::{Command, Hint};
+use lithium_client::keys::{Command, Hint, Owner, PageLayer, ThreadPane, entry_of};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::message_box::recall::Direction;
@@ -34,6 +34,7 @@ use lithium_client::message_box::{Primary, RunSettings, Stands};
 use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
 use lithium_client::placement;
+use lithium_client::pool;
 use lithium_client::settings::{found, keeps_lane};
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
@@ -174,7 +175,8 @@ impl Left {
 
 /// The page: the thread shown with its conversation, or a new thread with the question that starts it, under a bar
 /// and the session row, over the message box and the rows around it. It holds what it shows and the box, draws all of
-/// it from the model and from the facts the shell works out once per draw, and shares out its own rows.
+/// it from the model and from the facts the shell works out once per draw, and shares out its own rows. A side chat
+/// shows on one of its own, in a pane beside the thread's.
 pub struct Page {
     pub shown: Shown,
     pub message_box: MessageBox,
@@ -184,7 +186,7 @@ pub struct Page {
     /// The keys the page names, which the keys view lists too.
     pub named: KeysLine,
     pub view: View,
-    /// The thread's pane.
+    /// The pane it shows in.
     pub room: Room,
     /// What the conversation, the message box, and the rows around them keep to.
     pub lane: Lane,
@@ -231,10 +233,11 @@ pub struct PageFacts {
     /// The key of each command [`Page::named_commands`] gives and of [`Self::halts`], where the command works and its
     /// key is its own.
     pub keys: HashMap<Command, String>,
+    pub leader: Option<lithium_client::keys::Key>,
     /// The command the table puts on the send button that stands in for sending now, as stopping a turn does.
     pub halts: Option<Command>,
     pub keyed: Keyed,
-    /// Whether the thread's pane is the one the panes give the keys to, which lights the box's edge.
+    /// Whether the page's pane is the one the panes give the keys to, which lights the box's edge.
     pub lit: bool,
     /// Whether a pane beside covers the thread's, which then keeps only its bar and session row.
     pub covered: bool,
@@ -245,7 +248,7 @@ pub struct PageFacts {
     /// Whether the page waits to learn whether there is a project, before asking for one.
     pub awaiting_projects: bool,
     pub asking: Asking,
-    pub child: Option<(Machine, String)>,
+    pub activity: page_bar::Activity,
     /// The link to the page's daemon, while it is down.
     pub down: Option<Disconnected>,
     /// What the projects list says of each machine it could not list.
@@ -255,18 +258,13 @@ pub struct PageFacts {
     pub detailed: bool,
 }
 
-fn activity_word(app: &App, model: &Model, facts: &PageFacts, thread: &Thread) -> String {
-    let name = |machine| model.machine_name(machine);
-    one_line(app, &page_bar::activity(thread, facts.child.as_ref(), model.on(), name))
-}
-
 impl PageFacts {
     fn key(&self, command: Command) -> Option<String> {
         self.keys.get(&command).cloned()
     }
 
     fn hint(&self, command: Command, does: &'static str) -> Option<Hint> {
-        Some(Hint { key: self.key(command)?.into(), does, command: Some(command) })
+        Some(Hint::command(command, self.key(command)?, does))
     }
 }
 
@@ -318,14 +316,14 @@ pub enum Part {
 /// Lent to the page as it acts: the context each of its features acts through in turn, which keeps what each asked,
 /// in the order asked.
 pub struct Around<'a> {
-    lent: Lent<'a>,
+    cx: &'a mut dyn Context,
     part: Part,
     asked: Vec<(Part, Vec<Ask>)>,
 }
 
 impl<'a> Around<'a> {
-    pub fn new(lent: Lent<'a>) -> Self {
-        Self { lent, part: Part::MessageBox, asked: Vec::new() }
+    pub fn new(cx: &'a mut dyn Context) -> Self {
+        Self { cx, part: Part::MessageBox, asked: Vec::new() }
     }
 
     fn by(&mut self, part: Part) -> &mut dyn Context {
@@ -341,11 +339,11 @@ impl<'a> Around<'a> {
 
 impl Context for Around<'_> {
     fn model(&self) -> Model<'_> {
-        self.lent.model()
+        self.cx.model()
     }
 
     fn daemons(&mut self) -> &mut Daemons {
-        self.lent.daemons()
+        self.cx.daemons()
     }
 
     fn queue(&mut self, ask: Ask) {
@@ -364,7 +362,7 @@ struct Unmarked {
     draft: Arc<Draft>,
     new: Option<Arc<NewThread>>,
     switching: Option<String>,
-    runs_on: Option<(String, Option<Selection>)>,
+    runs_on: Option<NextMessage>,
     rewinding: bool,
 }
 
@@ -394,7 +392,7 @@ const STRIP_LEAD: &str = " │ ";
 type SessionLine = Vec<Span<'static>>;
 
 impl Page {
-    /// `room` is the thread's pane, and `lane` what `shown`'s conversation was made in and the box keeps to.
+    /// `room` is the page's pane, and `lane` what `shown`'s conversation was made in and the box keeps to.
     pub fn new(
         app: &App,
         shown: PageContents,
@@ -417,10 +415,7 @@ impl Page {
         let refusal_row = margins(View::new(app).column()).child(&refusal).child(&updates).visible(false);
         // Alt+Enter is unbound so that it does nothing where neither the queue nor background sends work, rather than
         // OpenTUI's default of submitting.
-        let message = Textarea::new(app)
-            .bind("enter", EditorAction::Submit)
-            .bind("shift+enter", EditorAction::Newline)
-            .unbind("alt+enter");
+        let message = crate::keys::multiline(app).bind("enter", EditorAction::Submit).unbind("alt+enter");
         let subagent_lead = Text::new(app, "").wrap(WrapMode::None);
         let runs_alone = Text::new(app, RUNS_ALONE).wrap(WrapMode::None);
         let subagent_bar =
@@ -578,6 +573,42 @@ impl Page {
         }
     }
 
+    pub fn conversation(&self) -> Option<&Rc<RefCell<Conversation>>> {
+        match &*self.shown {
+            PageContents::Thread(conversation) => Some(conversation),
+            PageContents::New(_) => None,
+        }
+    }
+
+    /// What is open on it, whose layers its keys are offered down.
+    pub fn open(&self) -> ThreadPane {
+        let menu = self.message_box.menu_shown().is_some();
+        let Some(conversation) = self.conversation() else { return ThreadPane { menu, ..ThreadPane::default() } };
+        let conversation = conversation.borrow();
+        ThreadPane {
+            finding: conversation.finding(),
+            menu,
+            choosing: conversation.ending(),
+            reviewing: conversation.holds_keys(),
+        }
+    }
+
+    /// The keyboard goes to find's line while it is open, and else to the message box.
+    pub fn focus(&self) {
+        match self.conversation().filter(|conversation| conversation.borrow().finding()) {
+            Some(conversation) => conversation.borrow().focus_find(),
+            None => self.message_box.focus(),
+        }
+    }
+
+    /// Said under the bar once, however often it is told.
+    pub fn note(&mut self, note: impl Into<Note>) {
+        let note = note.into();
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
     /// The branch the new thread's folder was switching to when the page was last drawn.
     pub fn switching_drawn(&self) -> Option<&str> {
         self.unmarked.switching.as_deref()
@@ -595,7 +626,7 @@ impl Page {
             draft: unsent.draft(self.draft_of(model.on())),
             switching: new.as_ref().and_then(|new| model.switching(new.working_folder())),
             new,
-            runs_on: model.shown().and_then(|_| Some((model.agent()?, model.selection()))),
+            runs_on: model.shown().map(|_| model.runs_next()),
             rewinding: self.rewinding(model),
         }
     }
@@ -606,23 +637,20 @@ impl Page {
         let on = model.on();
         let width = usize::from(self.room.width());
         let rewinding = self.rewinding(model);
-        let (title, project, branch, agent, state, (scrolls, away), editing) = match &*self.shown {
+        let (title, project, branch, agent, (scrolls, away), editing) = match &*self.shown {
             PageContents::Thread(conversation) => {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
-                let state =
-                    if rewinding { page_bar::REWINDING.to_owned() } else { activity_word(app, model, facts, &thread) };
                 let (project, agent) = (facts.project.clone(), thread.agent.clone());
                 let (title, branch) = (facts.title.clone(), branch_shown(app, thread.head.as_ref(), thread.worktree));
                 let branch = one_line(app, &page_bar::branch(branch, &thread.issues));
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
-                (title, project, branch, agent, state, scrolled, conversation.editing().is_some())
+                (title, project, branch, agent, scrolled, conversation.editing().is_some())
             }
-            PageContents::New(new) => {
-                let state = page_bar::new_thread_state(new.starting()).to_owned();
+            PageContents::New(_) => {
                 let agent = model.agent().unwrap_or_default();
                 let nothing = (false, false);
-                (String::new(), facts.project.clone(), String::new(), agent, state, nothing, false)
+                (String::new(), facts.project.clone(), String::new(), agent, nothing, false)
             }
         };
         let alone = model.alone();
@@ -639,23 +667,17 @@ impl Page {
             PageContents::New(_) => None,
         };
         let catching_up = model.shown().is_some_and(|at| !model.follows(at));
-        let standing = match &*self.shown {
-            PageContents::Thread(conversation) if !rewinding => {
-                Some(ThreadStanding::of(&conversation.borrow().thread()))
-            }
-            _ => None,
-        };
         let machine = model.several_machines().then(|| one_line(app, &model.machine_name(on)));
         let status = page_bar::Status {
             down: model.down(on),
             catching_up,
-            state: &state,
+            activity: if rewinding { &page_bar::Activity::Rewinding } else { &facts.activity },
             commands,
             machine: machine.as_deref(),
         };
-        let status_color = toned(&theme, status.tone(standing));
+        let status_color = toned(&theme, status.tone());
         let margins = usize::from(LEFT + RIGHT);
-        let status = status.fitted(width.saturating_sub(margins), &Columns(app));
+        let status = status.fitted(width.saturating_sub(margins), &Columns(app), |s| one_line(app, s));
         let agent = model.offered(on).map_or_else(|| agent.clone(), |offered| offered.name_of(&agent).to_owned());
         let (title, agent) = (one_line(app, &title), one_line(app, &agent));
         let title = if title.is_empty() { page_bar::NEW_THREAD } else { &title };
@@ -698,10 +720,10 @@ impl Page {
         // The page names no command's key here: the keys view lists every command's, and the cue its own.
         let hints = [
             enter.filter(|_| !steers),
-            (reachable && editing).then(|| Hint::own("ctrl+x", "remove")),
+            (reachable && editing).then(|| Hint::own(lithium_client::keys::DISCARD, "remove")),
             away.then(|| Hint::own("ctrl+end", "latest")),
             self.unattaches(unsent, on).then(|| Hint::own("backspace", "unattach")),
-            (!naming && !subagent).then(|| Hint::own("shift+enter", "new line")),
+            (!naming && !subagent).then(|| Hint::own("ctrl+j", "new line")),
             scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
         ];
         let asking = self.asking(model, facts, None);
@@ -710,8 +732,8 @@ impl Page {
             Some(command) => facts.hint(command, aside.words()),
         });
         let headline_key = match asking.as_ref().and_then(NewPage::chooses) {
-            Some(Command::Pair) => key_named("enter"),
-            _ => facts.key(Command::Project).and_then(|key| key_named(&key)),
+            Some(Command::Pair) => key_named("enter").map(Click::Key),
+            _ => facts.key(Command::Project).map(|_| Click::Command(Command::Project)),
         };
         let menu = self.message_box.menu_shown();
         let untaken = |hint: &Hint| menu.is_none_or(|menu| !menu.rules.takes(&hint.key));
@@ -737,7 +759,7 @@ impl Page {
         let room = width.saturating_sub(margins);
         let (asks, chooses) = self.asks(app, model, facts, room);
         self.asks.set_text(asks);
-        let chooses = chooses.zip(headline_key.map(Click::Key));
+        let chooses = chooses.zip(headline_key);
         self.asks_keys.show(vec![keys_line::Line::clickable(chooses.into_iter().collect())]);
         self.aside.set_text(self.aside_keys.beside(app, &Vec::from_iter(aside), room));
         // The box's sides, which the strip's words keep to as well.
@@ -812,7 +834,7 @@ impl Page {
         let thread = conversation.thread();
         let theme = app.theme();
         let said = lithium_client::limits::with_context(
-            lithium_client::limits::text(&thread.limits, model.now()),
+            pool::text(&thread.agent, &thread.limits, model.offered(model.on()).as_ref(), model.now()),
             thread.context,
         );
         said.fitting(width.saturating_sub(usize::from(LEFT + RIGHT)), &Columns(app))
@@ -842,20 +864,20 @@ impl Page {
     /// The footer, the strip, and the details all take it from here, so they cannot differ.
     pub fn runs_on(&self, app: &App, model: &Model) -> Option<RunSettings> {
         let shown = |part: &str| cut_end(app, &one_line(app, part), SETTING_MOST);
-        let agent = model.agent();
-        let listed = agent.as_deref().and_then(|agent| model.models(agent));
+        let next = model.runs_next();
+        let listed = next.agent.as_deref().and_then(|agent| model.models(agent));
         let thread = match &*self.shown {
             PageContents::Thread(conversation) => Some(conversation.borrow().thread()),
             PageContents::New(_) => None,
         };
-        let runs = RunSettings::of(thread.as_deref(), agent.as_deref(), model.selection(), listed.as_ref())?;
+        let runs = RunSettings::of(thread.as_deref(), next, listed.as_ref())?;
         let options = runs.options.iter().map(|option| shown(option)).filter(|option| !option.is_empty()).collect();
         Some(RunSettings { model: shown(&runs.model), options, mode: shown(&runs.mode) })
     }
 
     fn say_composer(&self, app: &App, model: &Model, facts: &PageFacts, primary: Primary, room: usize) {
         let runs_on = self.runs_on(app, model);
-        let key = |command| facts.key(command).and_then(|key| key_named(&key)).map(Click::Key);
+        let key = |command| facts.key(command).map(|_| Click::Command(command));
         let label = |text: &str, color, lead, click, gives_way| {
             let style = Style::new().fg(color);
             (!text.is_empty()).then(|| Label { text: one_line(app, text), style, lead, click, gives_way })
@@ -871,15 +893,28 @@ impl Page {
                 left.extend(label(mode, theme.muted, " · ", key(Command::Mode), 3));
             }
         }
+        if let Some(leader) = facts.leader {
+            left.extend(label(
+                &format!("{leader} shortcuts"),
+                theme.muted,
+                STRIP_LEAD,
+                Some(Click::Key(crate::keys::event(leader))),
+                4,
+            ));
+        }
         let pressed = match primary {
             Primary::Halt(command) => key(command),
             Primary::Idle => None,
-            Primary::Save | Primary::Resume | Primary::Steer | Primary::Send => key_named("enter").map(Click::Key),
+            Primary::Save | Primary::Resume | Primary::Queue | Primary::Steer | Primary::Send => {
+                key_named("enter").map(Click::Key)
+            }
         };
-        let fill = if matches!(primary, Primary::Halt(_)) { theme.error } else { theme.accent };
-        // The theme keeps the accent and the error color legible on the page, so the page's color is legible on them.
-        let ink = theme::painted(&theme).background;
-        // A send that cannot go yet is the same button faded into the box, at the opacity T3 Code gives it.
+        let theme::Fill { ground: fill, ink } = match primary {
+            // The theme keeps the error color legible on the page, so the page's color is legible on it.
+            Primary::Halt(_) => theme::Fill { ground: theme.error, ink: theme::painted(&theme).background },
+            _ => theme::fill(),
+        };
+        // A send that cannot go yet is the same button faded into the box.
         let shown = |color| {
             if primary == Primary::Idle { theme::mixed(theme.input_bg, color, IDLE_BUTTON) } else { color }
         };
@@ -906,10 +941,8 @@ impl Page {
                 Some(Note { said: down_said(app, model, facts, disconnected), tone })
             }
             None if !model.reachable() => Some(CATCHING_UP.to_owned().into()),
-            None if model.needs_provider() => {
-                Some(Note { said: choose_provider(facts.key(Command::Model).as_deref()), tone: Tone::Muted })
-            }
-            None => None,
+            None => provider_notice(model, facts.key(Command::Model).as_deref())
+                .map(|said| Note { said, tone: Tone::Muted }),
         };
         let not_listed = facts.not_listed.iter().cloned().map(Note::from);
         link.into_iter().chain(not_listed).chain(self.notes.iter().cloned()).collect()
@@ -1123,7 +1156,7 @@ impl Page {
         match () {
             () if key.matches("enter") => self.message_box.send(SendMode::Queued, cx),
             () if key.matches("escape") => self.message_box.end_edit(EditEnd::Cancelled, cx),
-            () if key.matches("ctrl+x") => self.message_box.end_edit(EditEnd::Removed, cx),
+            () if key.matches(lithium_client::keys::DISCARD) => self.message_box.end_edit(EditEnd::Removed, cx),
             () => return feature::Keyed::Passed,
         }
         feature::Keyed::Took
@@ -1193,6 +1226,53 @@ impl Page {
                 took.then_some(PointerAction::Marked)
             }
             _ => None,
+        }
+    }
+
+    /// What `ask` learns of the feature of its own that does the command: its conversation, or its message box. `None`
+    /// where the command is a conversation's and it shows none.
+    pub fn feature<R>(&self, command: Command, ask: impl FnOnce(&dyn Feature) -> R) -> Option<R> {
+        match entry_of(command).owner {
+            Owner::Conversation => Some(ask(&*self.conversation()?.borrow())),
+            _ => Some(ask(&self.message_box)),
+        }
+    }
+
+    pub fn run(&mut self, app: &App, command: Command, around: &mut Around) {
+        match (entry_of(command).owner, self.conversation()) {
+            (Owner::Conversation, Some(conversation)) => {
+                conversation.borrow_mut().run(app, command, around.by(Part::Conversation));
+            }
+            (Owner::Conversation, None) => {}
+            _ => self.message_box.run(app, command, around.by(Part::MessageBox)),
+        }
+    }
+
+    pub fn refresh(&mut self, app: &App, around: &mut Around) -> bool {
+        let moved = self
+            .conversation()
+            .is_some_and(|conversation| conversation.borrow_mut().refresh(app, around.by(Part::Conversation)));
+        moved | self.message_box.refresh(app, around.by(Part::MessageBox))
+    }
+
+    /// The answer goes to the feature of its own that asked.
+    pub fn heard(&mut self, app: &App, ticket: Ticket, machine: Machine, answer: Answer, around: &mut Around) {
+        if self.message_box.awaits(ticket) {
+            self.message_box.heard(app, ticket, machine, answer, around.by(Part::MessageBox));
+        } else if let Some(conversation) = self.conversation() {
+            conversation.borrow_mut().heard(app, ticket, machine, answer, around.by(Part::Conversation));
+        }
+    }
+
+    pub fn send(&mut self, how: SendMode, around: &mut Around) {
+        self.message_box.send(how, around.by(Part::MessageBox));
+    }
+
+    /// The conversation marks the waiting message its box edits, if it edits one.
+    pub fn mark_editing(&self, app: &App, unsent: &Unsent, on: Machine) {
+        let editing = self.draft(unsent, on).edit.as_ref().map(|edit| edit.message);
+        if let Some(conversation) = self.conversation() {
+            conversation.borrow_mut().set_editing(app, editing);
         }
     }
 

@@ -7,7 +7,7 @@ use gpui::{App, Global};
 use lithium_client::daemons::{Page, Shown};
 use lithium_client::data::ItemId;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::panes::{Arrangement, Companion, Panes};
+use lithium_client::panes::{Arrangement, Companion, Pane, Panes, kept};
 use std::collections::HashMap;
 
 /// What a pane beside the thread's own shows, by which it is opened, found and closed: a pane showing the same is the
@@ -25,7 +25,8 @@ pub struct Showing {
     notes: Vec<String>,
     /// What find shows in the page's thread, at the message named.
     find: Option<(String, ItemId)>,
-    /// Said of a thread that does not show, kept until it does.
+    /// Said of a thread that is not the page's: on a side chat's own page in its pane, and else kept until the thread
+    /// shows.
     kept: HashMap<ThreadAt, Vec<String>>,
     /// Whether the user asked for the page's new thread, whose row then shows and which is put aside as the page leaves
     /// it, even holding nothing.
@@ -56,6 +57,18 @@ impl Showing {
         self.page
     }
 
+    /// The chat the user is in, which a dialog about a conversation acts on: the side chat whose pane the panes give
+    /// the keys to, and else the page's thread or new thread.
+    pub fn chat(&self, cx: &App) -> Page {
+        let Pane::Companion(PaneOf::Child(at)) = self.panes.keys() else { return self.page };
+        let snapshot = Daemons::global(cx).snapshot();
+        let held = snapshot.thread(at).map(|of| of.thread());
+        match kept::side_chat_parent(at, &snapshot.list(), held.as_deref()) {
+            Some(_) => Page::Thread(at),
+            None => self.page,
+        }
+    }
+
     /// The machine of the page: its thread's, or the one its new thread would start on.
     pub fn machine(&self) -> Machine {
         self.page.machine()
@@ -83,8 +96,13 @@ impl Showing {
         self.views(cx) && self.page.thread().is_some_and(in_project)
     }
 
-    pub fn notes(&self) -> &[String] {
-        &self.notes
+    /// What is said under the bar of the page, or of a side chat's page.
+    pub fn notes(&self, of: Page) -> &[String] {
+        match of {
+            of if of == self.page => &self.notes,
+            Page::Thread(at) => self.kept.get(&at).map(Vec::as_slice).unwrap_or_default(),
+            Page::New(_) => &[],
+        }
     }
 
     pub fn find(&self) -> Option<&(String, ItemId)> {
@@ -128,14 +146,17 @@ impl Showing {
         self.asked = false;
     }
 
-    pub(crate) fn clear_notes(&mut self) {
-        self.notes.clear();
+    pub(crate) fn clear_notes(&mut self, of: Page) {
+        match of {
+            of if of == self.page => self.notes.clear(),
+            Page::Thread(at) => _ = self.kept.remove(&at),
+            Page::New(_) => {}
+        }
     }
 
-    /// On the page where the thread shows on it or in a pane beside it, as its box is on screen, and else kept until the
-    /// page shows it.
+    /// On the page that shows the thread, the window's or a side chat's in its pane, and else kept until one does.
     pub(crate) fn tell(&mut self, at: ThreadAt, said: String) {
-        match self.page == Page::Thread(at) || self.panes.companions().contains(&PaneOf::Child(at)) {
+        match self.page == Page::Thread(at) {
             true => self.notes.push(said),
             false => self.kept.entry(at).or_default().push(said),
         }

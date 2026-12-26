@@ -7,14 +7,16 @@ mod meter;
 mod options;
 mod subagents;
 mod translate;
-mod usage;
+pub(crate) mod usage;
 
-use crate::account::Account;
+pub(crate) use options::requested_model;
+
+use crate::account::{Account, Subscription};
 use crate::accounts::{LaunchSetup, ProviderGeneration, StandardSpeed, required_program};
 use crate::agent::item::{self, Key};
 use crate::agent::{
-    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, Lister, Meter, NotRewound, RewindFuture,
-    Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
+    Agent, Asker, Background, Commander, Conversation, EndedFuture, FromUser, GoesOn, Lister, Meter, NotRewound,
+    RewindFuture, SignInCheck, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture, email,
 };
 use crate::attachments;
 use crate::child::group::Groups;
@@ -25,7 +27,7 @@ use crate::subagents::Subagents;
 use crate::tools::{Bridge, Server};
 use lithium_protocol::{
     AcceptedAnswers, Answer, CommandList, ContextUsage, Goal, GoalStatus, ItemId, ItemKind, ModelList, RuntimeMode,
-    Selection, ThreadId,
+    Selection, SignIn, ThreadId,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -35,7 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use translate::{BetweenTurns, CallAnswer, GoalSaid, NamelessFailure, Step, Taking, Todos, Translator};
 
 const DENIED: &str = "The user denied permission to use this tool.";
@@ -88,11 +90,17 @@ const BACKGROUND_BLOCKS: &str = "Claude is still running background agents or co
 const STARTS_WITHIN: Duration = Duration::from_secs(5 * 60);
 const REGISTERS_WITHIN: Duration = Duration::from_secs(90);
 
+/// Claude Code moves no command that has run for less than three seconds, and takes up to one more to end the call of
+/// one it moves.
+const MOVES_WITHIN: Duration = Duration::from_secs(5);
+
 const LAUNCHING: &str = "Starting Claude";
 const CONNECTING: &str = "Connecting to Claude";
 
 const NOT_STARTED: &str =
     "Claude timed out while starting up. Retry the turn; if it keeps failing, check Claude and the server logs.";
+
+const INTERRUPTED: &str = "Interrupted before Claude had the message.";
 
 const NOT_BYPASSING: &str =
     "Lithium could not confirm Claude bypass permissions here, so Full access is running with approval checks.";
@@ -161,6 +169,8 @@ struct OpenRequest {
     for_session: Option<Value>,
     /// Asked with Claude's question tool, rather than a request for permission.
     questions: bool,
+    /// Asked by Claude itself, whose turn waits on the answer, rather than by a subagent.
+    own: bool,
 }
 
 impl OpenRequest {
@@ -240,7 +250,7 @@ impl Claude {
         Arc::new(move || {
             let claude = claude.clone();
             Box::pin(async move {
-                match claude.inspect(None, false).await {
+                match claude.inspect(None, Purpose::Catalog).await {
                     Ok((_, mut init)) => options::models(init.get_mut("models").map(Value::take).unwrap_or_default())
                         .unwrap_or_else(|| ModelList::Unavailable {
                             reason: "Claude did not say which models it offers.".to_owned(),
@@ -251,13 +261,29 @@ impl Claude {
         })
     }
 
-    /// A limits query starts no conversation, user hooks or tool servers.
-    pub fn asker(&self) -> Asker {
+    pub fn sign_in(&self) -> SignInCheck {
         let claude = self.clone();
         Arc::new(move || {
             let claude = claude.clone();
             Box::pin(async move {
-                let (mut kept, _) = claude.inspect(None, true).await.ok()?;
+                match claude.inspect(None, Purpose::Account).await {
+                    Ok((_, init)) => sign_in(&init["account"]),
+                    Err(_) => SignIn::Unavailable,
+                }
+            })
+        })
+    }
+
+    /// A limits query starts no conversation, user hooks or tool servers.
+    pub fn asker(&self) -> Asker {
+        let claude = self.clone();
+        Arc::new(move |who| {
+            let claude = claude.clone();
+            Box::pin(async move {
+                let (mut kept, init) = claude.inspect(None, Purpose::Account).await.ok()?;
+                if !who(subscription(&init)) {
+                    return None;
+                }
                 match kept.call(usage::request()).await? {
                     CallAnswer::With(answer) => Some(usage::limits(answer)).filter(|windows| !windows.is_empty()),
                     CallAnswer::Refused => None,
@@ -271,7 +297,7 @@ impl Claude {
         Arc::new(move |folder: &Path| {
             let (claude, folder) = (claude.clone(), folder.to_owned());
             Box::pin(async move {
-                match claude.inspect(Some(folder), false).await {
+                match claude.inspect(Some(folder), Purpose::Catalog).await {
                     Ok((mut kept, mut init)) => {
                         commands::listed(init.get_mut("commands").map(Value::take), kept.skills().await)
                     }
@@ -281,10 +307,9 @@ impl Claude {
         })
     }
 
-    async fn inspect(&self, folder: Option<PathBuf>, limits: bool) -> Result<(Session, Value), String> {
+    async fn inspect(&self, folder: Option<PathBuf>, purpose: Purpose<'_>) -> Result<(Session, Value), String> {
         let folder = folder.map_or_else(std::env::current_dir, Ok).map_err(|error| error.to_string())?;
         let on = SessionSettings { mode: "default", ..SessionSettings::default() };
-        let purpose = if limits { Purpose::Limits } else { Purpose::Catalog };
         self.agent(&folder, Conversation::New).start(on, purpose).await.map_err(|err| err.0)
     }
 
@@ -359,7 +384,36 @@ pub struct ClaudeAgent {
 enum Purpose<'a> {
     Conversation(&'a mut Turn),
     Catalog,
-    Limits,
+    Account,
+}
+
+/// Whose limits Claude Code tells of, as it answers that it has initialized.
+fn subscription(init: &Value) -> Option<Subscription> {
+    let SignIn::Email(address) = sign_in(&init["account"]) else { return None };
+    Some(Subscription::new("claude", &address, None))
+}
+
+fn sign_in(account: &Value) -> SignIn {
+    let field = |name: &str| account[name].as_str().map(str::trim).filter(|v| !v.is_empty());
+    match field("apiProvider") {
+        Some("bedrock") => return SignIn::AmazonBedrock,
+        Some("vertex") => return SignIn::GoogleCloud,
+        Some("firstParty") | None => {}
+        Some(_) => return SignIn::CloudProvider,
+    }
+    // Claude can report tokenSource "none" while using an API key.
+    if field("apiKeySource").is_some_and(|source| source != "none") {
+        return SignIn::ApiKey;
+    }
+    if let Some(address) = field("email").and_then(email) {
+        return address;
+    }
+    match field("tokenSource") {
+        _ if field("subscriptionType").is_some() => SignIn::SignedIn,
+        Some("none") => SignIn::SignedOut,
+        Some(_) => SignIn::SignedIn,
+        None => SignIn::Unavailable,
+    }
 }
 
 struct TurnHandles {
@@ -372,6 +426,7 @@ struct TurnHandles {
 /// What it wrote that is still to be read goes with it.
 struct Session {
     adapter: Adapter,
+    login: ProviderGeneration,
     /// What it was started on, or set to since.
     on: SessionSettings,
     /// If it has said since the adapter started.
@@ -384,6 +439,8 @@ struct Session {
     /// In words for the user, since Claude last began a turn: why the next turn began, if Claude began it by itself.
     notified: Vec<String>,
     background: bool,
+    /// Held between turns while this process can wake itself or still has a message to answer.
+    working: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     /// Goes with the adapter, whose program runs the commands, and they with it.
     commands: Option<Background>,
     natives: subagents::Natives,
@@ -420,7 +477,7 @@ impl StartPhase {
 }
 
 impl Session {
-    fn new(adapter: Adapter, on: SessionSettings, told: Option<TurnHandles>) -> Self {
+    fn new(adapter: Adapter, login: ProviderGeneration, on: SessionSettings, told: Option<TurnHandles>) -> Self {
         let (stops, stopping) = mpsc::unbounded_channel();
         let (subagents, account, commands, meter) = match told {
             Some(TurnHandles { subagents, account, commands, meter }) => {
@@ -431,12 +488,14 @@ impl Session {
         let natives = subagents::Natives::new(subagents, stops);
         Self {
             adapter,
+            login,
             on,
             said: None,
             calls: 0,
             held: VecDeque::new(),
             notified: Vec::new(),
             background: false,
+            working: None,
             commands,
             natives,
             usage: usage::Usage::new(account),
@@ -482,13 +541,18 @@ impl Session {
         self.adapter.send(&control(self.calls, json!({"subtype": "stop_task", "task_id": task})));
     }
 
-    /// The subagents Claude waits for go on in the background, so that it can take up a message sent to it, as T3 Code
-    /// has them do. Nothing waits on the answers, since Claude Code reads its input in order.
+    /// The subagents Claude waits for go on in the background, so that it can take up a message sent to it. Nothing
+    /// waits on the answers, since Claude Code reads its input in order.
     fn stop_awaiting(&mut self) {
         for call in self.natives.awaited() {
-            self.calls += 1;
-            self.adapter.send(&control(self.calls, json!({"subtype": "background_tasks", "tool_use_id": call})));
+            self.move_to_background(&call);
         }
+    }
+
+    /// Names the call, as Claude Code would otherwise also move what its subagents run and wait on.
+    fn move_to_background(&mut self, call: &str) {
+        self.calls += 1;
+        self.adapter.send(&control(self.calls, json!({"subtype": "background_tasks", "tool_use_id": call})));
     }
 
     /// Claude Code keeps its queue through an interrupt and goes on to it at once, so what Claude has yet to read is
@@ -501,6 +565,28 @@ impl Session {
         }
         self.calls += 1;
         self.adapter.send(&control(self.calls, json!({"subtype": "interrupt"})));
+    }
+
+    /// Claude Code reads `message`, which it holds unread, once nothing the turn runs is in its way. Breaking off would
+    /// end a command and lose its work, so one is moved to the background instead, then or once it can be.
+    fn read_now(&mut self, reading: &mut TurnReader, message: String) {
+        let commands = reading.commands();
+        if commands.is_empty() {
+            return self.break_off(&message);
+        }
+        for call in &commands {
+            self.move_to_background(call);
+        }
+        reading.now = Some(ReadingNow { message, until: Instant::now() + MOVES_WITHIN });
+    }
+
+    /// Claude Code breaks off what the turn runs and goes on to `message`, which it holds unread: the result that
+    /// says so ends no turn, and the lines that follow answer the message in this one. It keeps the rest of its queue,
+    /// as this is no stop. One too old to know the request takes it for an interrupt, and goes on to its queue the same.
+    fn break_off(&mut self, message: &str) {
+        self.calls += 1;
+        let asked = json!({"subtype": "interrupt", "send_now": true, "message_uuid": message});
+        self.adapter.send(&control(self.calls, asked));
     }
 
     /// Whether the adapter still runs and has not reported its own failure in what is yet to be read.
@@ -652,9 +738,12 @@ impl Session {
                 Some(denial(request, &removal_denied(warning)))
             }
             Step::Decline(id) => Some(response(id, json!({"action":"decline"}))),
-            Step::Unsupported(id) => Some(json!({"type":"control_response","response":{
-                "subtype":"error","request_id":id,"error":"Unsupported Claude Code control request"
-            }})),
+            Step::Unsupported(id) => {
+                eprintln!("lithiumd: refused a request from Claude Code of a subtype the daemon does not know");
+                Some(json!({"type":"control_response","response":{
+                    "subtype":"error","request_id":id,"error":"Unsupported Claude Code control request"
+                }}))
+            }
             Step::Refuse { request, why } => {
                 eprintln!("lithiumd: refused a request from Claude Code that it could not put to the user");
                 Some(denial(request, why))
@@ -682,12 +771,17 @@ impl Session {
                     self.stop_task(task);
                     continue;
                 }
+                message = reading.overdue() => {
+                    self.break_off(&message);
+                    continue;
+                }
                 action = turn.from_user() => {
                     // The thread hands on an answer only for a request, and replies only for questions.
                     let line = match action {
                         // Claude is in no turn to stop, and the turn's end denies what it still asks.
                         FromUser::Interrupt if reading.over => return Next::Interrupted,
                         FromUser::Interrupt => {
+                            reading.now = None;
                             self.interrupt(reading.translator.unread());
                             if reading.translator.interrupt() {
                                 return Next::Interrupted;
@@ -695,8 +789,16 @@ impl Session {
                             continue;
                         }
                         // Claude is in no turn to take the message into, so it waits for a turn of its own.
-                        FromUser::Steer(_) if reading.over => continue,
-                        FromUser::Steer(message) => return Next::Steer(message),
+                        FromUser::Steer(_) | FromUser::Notice(_) | FromUser::ReadNow(_) if reading.over => continue,
+                        // Claude reads either at its next chance, between tool calls, so a notice goes as a steer.
+                        FromUser::Steer(message) | FromUser::Notice(message) => return Next::Steer(message),
+                        FromUser::ReadNow(message) => {
+                            let sent = message_uuid(turn.thread(), turn.opening(), message);
+                            if reading.translator.unread().contains(&sent) {
+                                self.read_now(reading, sent);
+                            }
+                            continue;
+                        }
                         FromUser::Answer { request, answer } => {
                             let Some(OpenRequest { request: id, input, for_session, .. }) = reading.asked.remove(&request)
                             else {
@@ -756,6 +858,7 @@ struct TurnReader {
     asked: HashMap<ItemId, OpenRequest>,
     /// By the identifier it was sent with.
     steers: HashMap<String, ItemId>,
+    now: Option<ReadingNow>,
     /// Claude is in no turn of its own, and the turn goes on only for what it still asks the user: one a request
     /// opened, or one Claude has ended well with a request of its background work unanswered.
     over: bool,
@@ -766,6 +869,38 @@ struct TurnReader {
 impl TurnReader {
     fn settled(&self) -> bool {
         self.over && self.asked.is_empty()
+    }
+
+    /// The calls whose commands the turn waits on. It waits on the user instead while a call of Claude's own asks.
+    fn commands(&self) -> Vec<String> {
+        if self.asked.values().any(|request| request.own) {
+            return Vec::new();
+        }
+        self.translator.commands().map(str::to_owned).collect()
+    }
+
+    /// The message to be read now, once it has waited too long on what the turn runs.
+    async fn overdue(&mut self) -> String {
+        if let Some(now) = &self.now {
+            tokio::time::sleep_until(now.until).await;
+        }
+        match self.now.take() {
+            Some(now) => now.message,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// A message the user wants read now, unread while what the turn runs is moved out of its way.
+struct ReadingNow {
+    message: String,
+    /// Put off as each thing the turn runs ends or can be moved, since the next starts only then.
+    until: Instant,
+}
+
+impl ReadingNow {
+    fn put_off(&mut self) {
+        self.until = Instant::now() + MOVES_WITHIN;
     }
 }
 
@@ -820,21 +955,32 @@ impl ClaudeAgent {
     /// Only initialization and tool registration can be retried. No user message has reached the process yet.
     async fn start(&mut self, on: SessionSettings, purpose: Purpose<'_>) -> Result<(Session, Value), TurnFailed> {
         let provider = self.claude.launching.generation();
+        let login = self.claude.launching.login_generation();
         let mut command = (self.claude.command)().map_err(|error| TurnFailed(error.to_string()))?;
-        let arguments = self.claude.launching.now().arguments;
+        let setup = match purpose {
+            Purpose::Account => self.claude.launching.kept(),
+            _ => self.claude.launching.now().await,
+        }
+        .map_err(TurnFailed)?;
+        setup.apply(&mut command);
+        let arguments = setup.arguments;
         let _settings = launch::configure(&mut command, self, &on, &arguments, &purpose).map_err(TurnFailed)?;
         let mut turn = match purpose {
             Purpose::Conversation(turn) => Some(turn),
-            Purpose::Catalog | Purpose::Limits => None,
+            Purpose::Catalog | Purpose::Account => None,
         };
         let thread = turn.as_ref().map(|turn| turn.thread());
         let would_not_start = |error: io::Error| TurnFailed(format!("Claude Code would not start: {error}"));
         let bridge = thread.zip(self.claude.bridge.as_ref());
-        let tools = if bridge.is_some() { Tools::Deferred } else { Tools::Absent };
-        let mut guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools }.text();
-        if let Some(text) = launch::appended(&arguments, &self.folder).map_err(TurnFailed)? {
-            guidance.push_str("\n\n");
-            guidance.push_str(&text);
+        let mut initialize = json!({"subtype":"initialize"});
+        if turn.is_some() {
+            let tools = if bridge.is_some() { Tools::Deferred } else { Tools::Absent };
+            let mut guidance = Guidance { harness: "Claude Code", model: None, effort: None, tools }.text();
+            if let Some(text) = launch::appended(&arguments, &self.folder).map_err(TurnFailed)? {
+                guidance.push_str("\n\n");
+                guidance.push_str(&text);
+            }
+            initialize["appendSystemPrompt"] = Value::String(guidance);
         }
         if bridge.is_some() {
             let reading: Vec<String> = crate::tools::reading().map(|tool| format!("mcp__lithium__{tool}")).collect();
@@ -854,13 +1000,13 @@ impl ClaudeAgent {
                 None => Adapter::spawn(&mut command, "Claude Code", thread, &self.claude.groups, token).await,
             }
             .map_err(would_not_start)?;
-            let mut kept = Session::new(adapter, on.clone(), told);
+            let mut kept = Session::new(adapter, login.clone(), on.clone(), told);
             if let Some(turn) = turn.as_mut() {
                 turn.starting(Some(LAUNCHING));
             }
             let within = if thread.is_some() { self.claude.starts_within } else { ANSWER_WITHIN };
-            let initialize = json!({"subtype":"initialize", "appendSystemPrompt":guidance});
-            let result = timeout(within, kept.exchange("initialize", initialize)).await;
+            let initialized = timeout(within, kept.exchange("initialize", initialize.clone()));
+            let result = unless_stopped(turn.as_deref_mut(), initialized).await?;
             let init = match result {
                 Ok(Ok(CallAnswer::With(init))) => init,
                 // Automatic lookups can become tool results on another machine. Keep Claude's diagnostics local.
@@ -870,6 +1016,7 @@ impl ClaudeAgent {
                 Err(_) if attempt == 0 && thread.is_some() => continue,
                 Err(_) => break,
             };
+            kept.usage.run_as(subscription(&init));
             if let Some(Server { command, args, env }) = server {
                 if let Some(turn) = turn.as_mut() {
                     turn.starting(Some("Connecting Lithium's tools"));
@@ -878,7 +1025,8 @@ impl ClaudeAgent {
                 let env: std::collections::BTreeMap<_, _> = env.into_iter().collect();
                 let server = json!({"type":"stdio","command":command,"args":args,"env":env});
                 let register = json!({"subtype":"mcp_set_servers","servers":{"lithium":server}});
-                match timeout(REGISTERS_WITHIN, kept.exchange("tools", register)).await {
+                let registered = timeout(REGISTERS_WITHIN, kept.exchange("tools", register));
+                match unless_stopped(turn.as_deref_mut(), registered).await? {
                     Ok(Ok(CallAnswer::With(reply))) if reply["errors"].as_object().is_some_and(|e| e.is_empty()) => {}
                     Ok(Ok(_)) => eprintln!("lithiumd: Claude Code could not connect to Lithium's tools"),
                     Ok(Err(error)) => return Err(error),
@@ -901,16 +1049,24 @@ impl ClaudeAgent {
             && kept.caught_up().await
         {
             // Replacing the program would end what it runs in the background.
-            let reuse = kept.runs(&on, turn.has_selection());
+            let same_login = kept.login.current();
+            let reuse = same_login && kept.runs(&on, turn.has_selection());
             if !reuse && kept.background {
                 self.kept = Some(kept);
-                return Err(TurnFailed(BACKGROUND_BLOCKS.to_owned()));
+                let why = if same_login {
+                    BACKGROUND_BLOCKS.to_owned()
+                } else {
+                    format!("This message was not sent to Claude. {}", crate::accounts::PREVIOUS_LOGIN_BUSY)
+                };
+                return Err(TurnFailed(why));
             }
-            if reuse
-                && let Some(model) = kept.set_model(&on.model).await
-                && let Some(flags) = kept.set_flags(&on).await
-            {
-                let content = kept.content(prompt).await;
+            // Letting go of this Claude would end what it runs in the background.
+            let stoppable = (!kept.background).then_some(&mut *turn);
+            let readying = async {
+                let (model, flags) = (kept.set_model(&on.model).await?, kept.set_flags(&on).await?);
+                Some((model, flags, kept.content(prompt).await))
+            };
+            if reuse && let Some((model, flags, content)) = unless_stopped(stoppable, readying).await? {
                 let content = match attach::content(content, turn.attachments(), &mut self.sent).await {
                     Ok(content) => content,
                     Err(failed) => {
@@ -939,7 +1095,7 @@ impl ClaudeAgent {
             kept.calls += 1;
             kept.adapter.send(&kept.totals.resume(kept.calls));
         }
-        let content = kept.content(prompt).await;
+        let content = unless_stopped(Some(&mut *turn), kept.content(prompt)).await?;
         let message = message(attach::content(content, turn.attachments(), &mut self.sent).await.map_err(TurnFailed)?);
         turn.handing_over()?;
         kept.adapter.send(&message);
@@ -959,10 +1115,11 @@ impl ClaudeAgent {
         answering: Option<String>,
     ) -> Result<(), Unfinished> {
         let mut reading = TurnReader {
-            translator: Translator::answering(answering.clone()),
+            translator: Translator::answering(answering.clone()).through(self.claude.launching.refused_through()),
             items: item::Open::default(),
             asked: HashMap::new(),
             steers: HashMap::new(),
+            now: None,
             // A turn Claude began by itself says so in its first line.
             over: answering.is_none(),
             then: self.goal_command.clone().flatten(),
@@ -1045,13 +1202,24 @@ impl ClaudeAgent {
             for line in lines {
                 match self.read(&mut reading, &mut kept, turn, &line).await {
                     Read::On => {}
-                    // What Claude's background work asked stays open for the user, as T3 Code leaves it, and the turn
-                    // with it.
+                    // What Claude's background work asked stays open for the user, and the turn with it.
                     Read::Ended(Ok(())) if !reading.asked.is_empty() && !reading.translator.interrupted() => {
                         reading.over = true;
                         reading.translator.outlast();
                     }
-                    Read::Ended(outcome) => return self.ended(kept, reading, outcome),
+                    Read::Ended(outcome) => {
+                        if let Err(why) = &outcome
+                            && !reading.translator.reset
+                            && kept.login.current()
+                        {
+                            turn.provider_failure(why, reading.translator.limited);
+                        }
+                        if outcome.is_err() && reading.translator.refused() {
+                            // The next program asks the proxy for its key again.
+                            self.claude.launching.restart_programs();
+                        }
+                        return self.ended(kept, reading, outcome);
+                    }
                 }
             }
             if ended {
@@ -1105,7 +1273,7 @@ impl ClaudeAgent {
             eprintln!("lithiumd: skipped a line from Claude Code, which is {error}");
             Vec::new()
         });
-        let TurnReader { translator, items, asked, steers, then, .. } = reading;
+        let TurnReader { translator, items, asked, steers, now, then, .. } = reading;
         for step in steps {
             if let Some(answer) = kept.answers(&step) {
                 kept.adapter.send(&answer);
@@ -1119,19 +1287,26 @@ impl ClaudeAgent {
                     {
                         asked.remove(&item.id());
                     }
+                    if let (item::Step::Complete { .. } | item::Step::Fail { .. }, Some(now)) = (&step, &mut *now) {
+                        now.put_off();
+                    }
                     items.apply(turn, step).await;
                 }
                 Step::Ask { key, request, text, detail, input, call, for_session, .. } => {
+                    let own = call.is_some();
                     let call = call.and_then(|call| items.get(&call));
                     let takes = AcceptedAnswers { session: for_session.is_some(), words: true };
                     let item = turn.ask(&text, call, detail.as_deref(), takes).await;
-                    asked.insert(item.id(), OpenRequest { request, input, for_session, questions: false });
+                    asked.insert(item.id(), OpenRequest { request, input, for_session, questions: false, own });
                     // Failed if Claude withdraws it, which changes nothing once it is answered.
                     items.insert(key, item);
                 }
                 Step::Questions { key, request, questions, input } => {
                     let item = turn.ask_questions(questions);
-                    asked.insert(item.id(), OpenRequest { request, input, for_session: None, questions: true });
+                    asked.insert(
+                        item.id(),
+                        OpenRequest { request, input, for_session: None, questions: true, own: true },
+                    );
                     items.insert(key, item);
                 }
                 Step::Proposed { request, plan } => {
@@ -1186,7 +1361,14 @@ impl ClaudeAgent {
                         turn.context(ContextUsage { used: *used, size: self.windows.get(model).copied() });
                     }
                 }
+                Step::Movable(call) => {
+                    if let Some(now) = &mut *now {
+                        kept.move_to_background(&call);
+                        now.put_off();
+                    }
+                }
                 Step::Steered(message) => {
+                    now.take_if(|now| now.message == message);
                     if let Some(message) = steers.remove(&message) {
                         turn.steered(message);
                     }
@@ -1269,6 +1451,54 @@ impl Unfinished {
     }
 }
 
+impl ClaudeAgent {
+    async fn answer(&mut self, start: TurnStart<'_>, turn: &mut Turn) -> Result<(), TurnFailed> {
+        self.turns.push((turn.opening(), None));
+        self.goal_command = None;
+        let TurnStart::Message(prompt) = start else {
+            // A turn Claude started by itself is read from the adapter that started it, which is kept.
+            let Some(kept) = self.kept.take() else {
+                return Ok(());
+            };
+            return self.follow(kept, turn, None).await.map_err(Unfinished::why);
+        };
+        let pursuing;
+        let commanded = goal::command(prompt).filter(|_| turn.attachments().is_empty());
+        let prompt = match commanded.map(|command| goal::plan(command, turn.goal())) {
+            None => prompt,
+            Some(Plan::Pursue(objective)) => {
+                self.goal_command = Some(None);
+                pursuing = goal::pursuing(&objective);
+                &pursuing
+            }
+            Some(Plan::Drop(then)) => {
+                self.goal_command = Some(then);
+                CLEAR_GOAL
+            }
+            Some(answered) => {
+                match answered {
+                    Plan::Show(goal) => turn.set_goal(goal),
+                    Plan::Say(notice) => turn.say(ItemKind::Notice, notice),
+                    _ => {}
+                }
+                self.answered_here();
+                return Ok(());
+            }
+        };
+        let uuid = message_uuid(turn.thread(), turn.opening(), turn.opening());
+        let kept = match self.handed.take() {
+            // Claude began a turn of its own before taking the message up, and has the message still, unless its
+            // adapter has stopped since.
+            Some(handed) if handed == uuid => match self.kept.take() {
+                Some(kept) => kept,
+                None => return Err(TurnFailed(STOPPED.to_owned())),
+            },
+            _ => self.deliver(turn, prompt, &uuid).await?,
+        };
+        self.follow(kept, turn, Some(uuid)).await.map_err(Unfinished::reason)
+    }
+}
+
 impl Agent for ClaudeAgent {
     /// Claude Code tells of a claude.ai plan's limits in its turns, and when asked after each.
     fn hears_limits(&self) -> bool {
@@ -1282,49 +1512,12 @@ impl Agent for ClaudeAgent {
 
     fn run_turn<'a>(&'a mut self, start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
         Box::pin(async move {
-            self.turns.push((turn.opening(), None));
-            self.goal_command = None;
-            let TurnStart::Message(prompt) = start else {
-                // A turn Claude started by itself is read from the adapter that started it, which is kept.
-                let Some(kept) = self.kept.take() else {
-                    return Ok(());
-                };
-                return self.follow(kept, turn, None).await.map_err(Unfinished::why);
-            };
-            let pursuing;
-            let commanded = goal::command(prompt).filter(|_| turn.attachments().is_empty());
-            let prompt = match commanded.map(|command| goal::plan(command, turn.goal())) {
-                None => prompt,
-                Some(Plan::Pursue(objective)) => {
-                    self.goal_command = Some(None);
-                    pursuing = goal::pursuing(&objective);
-                    &pursuing
-                }
-                Some(Plan::Drop(then)) => {
-                    self.goal_command = Some(then);
-                    CLEAR_GOAL
-                }
-                Some(answered) => {
-                    match answered {
-                        Plan::Show(goal) => turn.set_goal(goal),
-                        Plan::Say(notice) => turn.say(ItemKind::Notice, notice),
-                        _ => {}
-                    }
-                    self.answered_here();
-                    return Ok(());
-                }
-            };
-            let uuid = message_uuid(turn.thread(), turn.opening(), turn.opening());
-            let kept = match self.handed.take() {
-                // Claude began a turn of its own before taking the message up, and has the message still, unless its
-                // adapter has stopped since.
-                Some(handed) if handed == uuid => match self.kept.take() {
-                    Some(kept) => kept,
-                    None => return Err(TurnFailed(STOPPED.to_owned())),
-                },
-                _ => self.deliver(turn, prompt, &uuid).await?,
-            };
-            self.follow(kept, turn, Some(uuid)).await.map_err(Unfinished::reason)
+            let working = self.claude.launching.activity.clone().read_owned().await;
+            let result = self.answer(start, turn).await;
+            if let Some(kept) = &mut self.kept {
+                kept.working = (kept.background || self.handed.is_some()).then_some(working);
+            }
+            result
         })
     }
 
@@ -1350,7 +1543,11 @@ impl Agent for ClaudeAgent {
                 if self.handed.is_some() {
                     return std::future::pending().await;
                 }
+                if !kept.background {
+                    kept.working = None;
+                }
                 let between = tokio::select! {
+                    () = kept.login.rerouted(), if !kept.background => BetweenTurns::Failed,
                     peeked = kept.adapter.peek() => match peeked {
                         Ok(Some(line)) => translate::between(line),
                         Ok(None) | Err(_) => BetweenTurns::Failed,
@@ -1399,6 +1596,19 @@ impl Agent for ClaudeAgent {
         }
     }
 
+    /// A permission mode is taken only as a query starts, so a Claude kept on another is let go, and the next message
+    /// starts one on it. Not one that runs something in the background, which that would end: it may wake by itself,
+    /// on what it was started on.
+    fn takes(&mut self, chosen: &Selection) -> bool {
+        let on = SessionSettings::of(chosen.clone());
+        match &self.kept {
+            Some(kept) if kept.runs(&on, true) => {}
+            Some(kept) if kept.background => return false,
+            _ => self.kept = None,
+        }
+        true
+    }
+
     /// Claude Code resumes a session at any message of Claude's own in its transcript.
     fn rewinds(&self) -> bool {
         true
@@ -1417,13 +1627,17 @@ impl Agent for ClaudeAgent {
                 },
                 _ => return Err(NotRewound::Cannot(NO_CURSOR.to_owned())),
             };
-            if resume_at.is_none() {
-                self.session = None;
-            }
+            let goes_on = match resume_at {
+                Some(_) => GoesOn::InPlace,
+                None => {
+                    self.session = None;
+                    GoesOn::Afresh
+                }
+            };
             self.resume_at = resume_at;
             (self.kept, self.handed) = (None, None);
             self.turns.truncate(at.unwrap_or(0));
-            Ok(())
+            Ok(goes_on)
         })
     }
 }
@@ -1431,9 +1645,33 @@ impl Agent for ClaudeAgent {
 const NO_CURSOR: &str = "no message of Claude's was recorded for the turn before that message, as there is none for a \
                          turn before the daemon started";
 
+/// Until Claude has the turn's message, an interrupt is all the user can send, and Claude Code is not told of it.
+async fn unless_stopped<T>(turn: Option<&mut Turn>, readying: impl Future<Output = T>) -> Result<T, TurnFailed> {
+    let Some(turn) = turn else { return Ok(readying.await) };
+    tokio::select! {
+        // A Claude ready at once is kept, since the message is refused as it is handed over.
+        biased;
+        ready = readying => Ok(ready),
+        _ = turn.from_user() => Err(TurnFailed(INTERRUPTED.to_owned())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn claude_is_started_without_the_shells_debug_switch_and_reports_no_crashes() {
+        let agent = Claude::installed().agent(Path::new("/"), Conversation::New);
+        let mut command = Command::new("claude");
+        command.env("DEBUG", "1");
+        launch::configure(&mut command, &agent, &SessionSettings::default(), &[], &Purpose::Catalog).unwrap();
+
+        let given: HashMap<_, _> = command.as_std().get_envs().collect();
+        let value = |name: &str| given[OsStr::new(name)];
+        assert_eq!((value("DEBUG"), value("BUN_ENABLE_CRASH_REPORTING")), (None, Some(OsStr::new("0"))));
+    }
 
     #[test]
     fn a_message_is_sent_with_a_uuid_of_version_8_made_of_its_thread_its_turn_and_its_own_id() {

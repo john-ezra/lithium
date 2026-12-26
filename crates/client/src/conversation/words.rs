@@ -2,6 +2,7 @@
 //! cards of the tasks it delegated. A name or title from elsewhere goes through `line`, which each app gives to say how
 //! it fits outside text on one line.
 
+use crate::agents::task_name;
 use crate::data::{Attachment, BackgroundCommand, Item, ItemId, ItemKind, Switch, Task, TaskStatus, Thread};
 use crate::models::provider_name;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
@@ -33,8 +34,8 @@ pub fn size_in_words(bytes: u64) -> String {
     format!("{size:.1} TB")
 }
 
-/// A note's words, as T3 Code marks where a new provider session started, where the thread went on with another, and
-/// where its context was compacted; `None` for a note that says its own text.
+/// A note's words, which mark where a new provider session started, where the thread went on with another, and where
+/// its context was compacted; `None` for a note that says its own text.
 pub fn note(item: &Item, line: impl Fn(&str) -> String) -> Option<String> {
     match (&item.switch, item.kind) {
         (Some(Switch { from, to }), _) => {
@@ -49,14 +50,28 @@ pub fn note(item: &Item, line: impl Fn(&str) -> String) -> Option<String> {
 /// What a message that asks for compaction says, sent or waiting.
 pub const COMPACTION: &str = "Context compaction";
 
-pub fn failure(text: &str) -> String {
-    format!("Turn failed: {text}")
+pub fn failure(thread: &Thread, item: &Item) -> String {
+    let mut said = format!("Turn failed: {}", item.text);
+    if let Some(recovery) = thread.limits.pool().and_then(|pool| pool.recovery)
+        && recovery.failure == item.id
+    {
+        let mut time = crate::amounts::clock(recovery.at);
+        if !recovery.at.is_multiple_of(60) {
+            time.push_str(&format!(":{:02}", recovery.at % 60));
+        }
+        said.push_str(&format!("\nNext proxy account available at {time}."));
+    }
+    said
 }
 
-/// What woke the agent for `message`: a pull request it watches, or tasks it delegated that ended.
+/// What woke the agent for `message`: a pull request it watches, a question a task it delegated asks, or tasks it
+/// delegated that ended.
 pub fn wake(thread: &Thread, message: ItemId, line: impl Fn(&str) -> String) -> Option<String> {
     if let Some(wake) = thread.watch_wake(message) {
         return Some(format!("Lithium PR watch · {}", line(&wake.summary)));
+    }
+    if let Some(task) = thread.asked_by(message) {
+        return Some(format!("Delegated task \"{}\" asked a question", line(task_name(task))));
     }
     let tasks: Vec<&Task> = thread.woken_by(message).collect();
     let statuses = || tasks.iter().filter_map(|task| task.ended.as_ref().map(|ended| ended.status));
@@ -71,9 +86,9 @@ pub fn wake(thread: &Thread, message: ItemId, line: impl Fn(&str) -> String) -> 
     };
     match &tasks[..] {
         [] => None,
-        [task] => Some(format!("{one} \"{}\" {verb}", line(&task.title))),
+        [task] => Some(format!("{one} \"{}\" {verb}", line(task_name(task)))),
         tasks => {
-            let titles: Vec<String> = tasks.iter().map(|task| line(&task.title)).collect();
+            let titles: Vec<String> = tasks.iter().map(|task| line(task_name(task))).collect();
             Some(format!("{} {many} {verb}: {}", tasks.len(), titles.join(", ")))
         }
     }
@@ -208,7 +223,7 @@ pub fn preview(markdown: &str) -> String {
 pub struct CodeBlock {
     /// Where it is written in the reply, its fences included.
     pub written: Range<usize>,
-    /// Without the line break that ends its last line, as T3 Code copies it.
+    /// Without the line break that ends its last line.
     pub code: String,
 }
 

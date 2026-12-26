@@ -2,10 +2,11 @@
 //! resets and how old the reading is, in the words and the [`Tone`] every app shows them in. An app draws the meters.
 
 use crate::amounts::tokens;
-use crate::data::{Account, ContextUsage, LimitReading, Limits, Models};
+use crate::data::{Account, ContextUsage, LimitReading, Limits, Models, ProxyConnection};
 use crate::measure::Measure;
 use crate::models::provider_name;
 use crate::palette::Tone;
+use crate::proxy;
 use std::cmp::Reverse;
 
 const OLD_AFTER: u64 = 15 * 60;
@@ -17,7 +18,7 @@ pub const NOT_YET_KNOWN: &str = "not yet known";
 
 const NO_SOURCE: &str = "no source";
 
-const NOT_AVAILABLE: &str = "not available";
+pub(crate) const NOT_AVAILABLE: &str = "not available";
 
 /// Each list runs fullest first, each form saying no more than the one before it.
 pub struct LimitsText {
@@ -54,13 +55,18 @@ impl LimitsText {
     }
 }
 
-/// `now` is seconds since the Unix epoch.
-pub fn text(limits: &Limits, now: u64) -> LimitsText {
-    let words = |text: &str| LimitsText { fuller: vec![Form(vec![(text.to_owned(), Tone::Muted)])], kept: Vec::new() };
+/// Where there are none to say, `why`.
+pub(crate) fn unknown(why: &str) -> LimitsText {
+    LimitsText { fuller: vec![Form(vec![(format!("limits: {why}"), Tone::Muted)])], kept: Vec::new() }
+}
+
+/// Of one account, whichever it is: what a row says is asked of [`pool::text`](crate::pool::text). `now` is seconds
+/// since the Unix epoch.
+pub(crate) fn text(limits: &Limits, now: u64) -> LimitsText {
     let windows = match limits {
-        Limits::NoSource => return words(&format!("limits: {NO_SOURCE}")),
-        Limits::NotYetKnown => return words(&format!("limits: {NOT_YET_KNOWN}")),
-        Limits::Unavailable => return words(&format!("limits: {NOT_AVAILABLE}")),
+        Limits::NoSource { .. } => return unknown(NO_SOURCE),
+        Limits::NotYetKnown => return unknown(NOT_YET_KNOWN),
+        Limits::Unavailable => return unknown(NOT_AVAILABLE),
         Limits::Heard { windows } => windows,
     };
     let windows: Vec<Window> = windows.iter().map(|heard| Window::of(heard, now)).collect();
@@ -94,8 +100,18 @@ pub enum LimitGauges {
 
 /// `now` is seconds since the Unix epoch.
 pub fn gauges(limits: &Limits, now: u64) -> LimitGauges {
+    gauges_resetting(limits, now, Window::reset)
+}
+
+/// As [`gauges`], of what several accounts have as one. A window's reset is then the soonest of theirs, when only that
+/// account's share of what is used comes back, so it is said as the first of them.
+pub fn averaged_gauges(limits: &Limits, now: u64) -> LimitGauges {
+    gauges_resetting(limits, now, Window::first_reset)
+}
+
+fn gauges_resetting(limits: &Limits, now: u64, reset: fn(&Window) -> Option<String>) -> LimitGauges {
     let windows = match limits {
-        Limits::NoSource => return LimitGauges::Unknown(NO_SOURCE),
+        Limits::NoSource { .. } => return LimitGauges::Unknown(NO_SOURCE),
         Limits::NotYetKnown => return LimitGauges::Unknown(NOT_YET_KNOWN),
         Limits::Unavailable => return LimitGauges::Unknown(NOT_AVAILABLE),
         Limits::Heard { windows } => windows,
@@ -104,7 +120,7 @@ pub fn gauges(limits: &Limits, now: u64) -> LimitGauges {
     let age = age(&windows.iter().collect::<Vec<_>>(), now);
     let gauge = |window: Window| Gauge {
         used: window.used.map(|used| (used, tone(Some(used)))),
-        reset: window.reset(),
+        reset: reset(&window),
         name: window.name,
     };
     LimitGauges::Heard { windows: windows.into_iter().map(gauge).collect(), age }
@@ -151,17 +167,21 @@ pub fn with_context(mut said: LimitsText, context: Option<ContextUsage>) -> Limi
     said
 }
 
-/// The limits of one provider's account, as the usage dialog shows each.
+/// The limits of one provider's account, as the usage dialog shows each: an account of the machine's own, or one a
+/// proxy pools.
 pub struct AccountLimits {
     /// The provider, the account where it is not the provider's own, and how old the readings are once that matters.
+    /// An account a proxy pools is named after its connection.
     pub heading: String,
+    /// Why the proxy's latest reading failed, where what shows is not from that one.
+    pub note: Option<String>,
     pub shows: AccountShows,
 }
 
 pub enum AccountShows {
     Gauges(Vec<Gauge>),
     /// Why there are none, in a sentence.
-    Said(&'static str),
+    Said(String),
 }
 
 const LIMITS_NOT_YET_KNOWN: &str = "Not yet known. They show once the provider has said them.";
@@ -171,32 +191,68 @@ const NONE_REPORTED: &str = "The provider reported none.";
 /// Said where no account on the machine follows its limits.
 pub const NO_LIMITS_HERE: &str = "No usage limits available on this machine.";
 
-/// Of every account that is on and has a source of limits, each provider's together, its first account first.
+/// Of every account that is on and has a source of limits, each provider's together, its first account first, and
+/// then of every account the machine's proxy connections that are on pool, each connection's together. An account that
+/// is one with a pooled account is left to its connection, so that a subscription shows once.
 /// `now` is seconds since the Unix epoch.
-pub fn of_accounts(accounts: Vec<Account>, now: u64) -> Vec<AccountLimits> {
-    let follows = |account: &Account| account.active() && account.limits != Limits::NoSource;
+pub fn of_accounts(accounts: Vec<Account>, proxies: &[ProxyConnection], now: u64) -> Vec<AccountLimits> {
+    let lists = |connection: &ProxyConnection, id| {
+        proxy::accounts(connection).is_ok_and(|accounts| accounts.iter().any(|pooled| pooled.id == id))
+    };
+    let by_proxy = |account: &Account| account.pooled.is_some_and(|id| proxies.iter().any(|proxy| lists(proxy, id)));
+    let told = |account: &Account| !matches!(account.limits, Limits::NoSource { .. });
+    let follows = |account: &Account| account.active() && told(account) && !by_proxy(account);
     let shown = by_provider(accounts).into_iter().filter(follows);
-    shown
-        .map(|account| {
-            let (shows, age) = match gauges(&account.limits, now) {
-                LimitGauges::Heard { windows, age } if !windows.is_empty() => (AccountShows::Gauges(windows), age),
-                LimitGauges::Heard { .. } => (AccountShows::Said(NONE_REPORTED), None),
-                LimitGauges::Unknown(_) if account.limits == Limits::NotYetKnown => {
-                    (AccountShows::Said(LIMITS_NOT_YET_KNOWN), None)
-                }
-                LimitGauges::Unknown(_) => (AccountShows::Said(LIMITS_NOT_AVAILABLE), None),
-            };
-            let provider = provider_name(&account.provider);
-            let mut heading = provider.to_owned();
-            if account.name != provider {
-                heading.push_str(&format!(" · {}", account.name));
+    let own = shown.map(|account| {
+        let (shows, age) = match gauges(&account.limits, now) {
+            LimitGauges::Heard { windows, age } if !windows.is_empty() => (AccountShows::Gauges(windows), age),
+            LimitGauges::Heard { .. } => (AccountShows::Said(NONE_REPORTED.into()), None),
+            LimitGauges::Unknown(_) if account.limits == Limits::NotYetKnown => {
+                (AccountShows::Said(LIMITS_NOT_YET_KNOWN.into()), None)
             }
-            if let Some(age) = age {
-                heading.push_str(&format!(" · {age}"));
-            }
-            AccountLimits { heading, shows }
-        })
+            LimitGauges::Unknown(_) => (AccountShows::Said(LIMITS_NOT_AVAILABLE.into()), None),
+        };
+        let provider = provider_name(&account.provider);
+        let mut heading = provider.to_owned();
+        if account.name != provider {
+            heading.push_str(&format!(" · {}", account.name));
+        }
+        if let Some(age) = age {
+            heading.push_str(&format!(" · {age}"));
+        }
+        AccountLimits { heading, note: None, shows }
+    });
+    own.chain(proxies.iter().filter(|connection| connection.enabled).flat_map(|connection| pooled(connection, now)))
         .collect()
+}
+
+/// A proxy that failed, or is yet to be read, shows once, with why it shows no account.
+fn pooled(connection: &ProxyConnection, now: u64) -> Vec<AccountLimits> {
+    let accounts = match proxy::accounts(connection) {
+        Ok(accounts) => accounts,
+        Err(why) => {
+            let (heading, shows) = (connection.name.clone(), AccountShows::Said(why.said()));
+            return vec![AccountLimits { heading, note: None, shows }];
+        }
+    };
+    let shown = accounts.iter().map(|account| {
+        let failed = account.failed.map(proxy::pooled_failure);
+        let (shows, age, note) = match gauges(&account.limits, now) {
+            LimitGauges::Heard { windows, age } if !windows.is_empty() => (AccountShows::Gauges(windows), age, failed),
+            LimitGauges::Heard { .. } => {
+                (AccountShows::Said(failed.unwrap_or_else(|| NONE_REPORTED.into())), None, None)
+            }
+            LimitGauges::Unknown(_) => {
+                (AccountShows::Said(failed.unwrap_or_else(|| LIMITS_NOT_YET_KNOWN.into())), None, None)
+            }
+        };
+        let mut heading = format!("{} · {}", connection.name, proxy::pooled_name(accounts, account));
+        if let Some(age) = age {
+            heading.push_str(&format!(" · {age}"));
+        }
+        AccountLimits { heading, note, shows }
+    });
+    shown.collect()
 }
 
 /// Each provider's together, its first account first, so that a view heads each provider once.
@@ -284,6 +340,13 @@ impl Window {
             Reset::Unknown => None,
             Reset::In(left) => Some(format!("resets in {}", duration(left))),
             Reset::Passed => Some("has reset".to_owned()),
+        }
+    }
+
+    fn first_reset(&self) -> Option<String> {
+        match self.resets {
+            Reset::In(left) => Some(format!("first reset in {}", duration(left))),
+            Reset::Unknown | Reset::Passed => self.reset(),
         }
     }
 

@@ -2,7 +2,7 @@
 use crate::account::Account;
 #[cfg(test)]
 use crate::agent::Agent;
-use crate::agent::{self, CANNOT_REWIND, NotRewound, Turn, TurnFailed, TurnOpener, TurnOutcome, TurnStart};
+use crate::agent::{self, CANNOT_REWIND, GoesOn, NotRewound, Turn, TurnFailed, TurnOpener, TurnOutcome, TurnStart};
 use crate::checkpoint::Checkpoints;
 use crate::goal;
 use crate::machines::Standing;
@@ -10,9 +10,9 @@ use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
 use lithium_protocol::{
-    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, OrganizeAction,
-    Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection, SendId, Settings,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, Writer,
+    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined,
+    OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
+    SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, Writer,
 };
 use std::io;
 use std::ops::{Deref, DerefMut};
@@ -49,8 +49,8 @@ use setup::{Setup, SetupState};
 pub(crate) use tasks::{TaskStart, Tasks};
 use terminals::{Terminals, TerminalsState};
 use titling::{Titling, TitlingState};
-pub(crate) use turn::TurnRecord;
 use turn::TurnState;
+pub(crate) use turn::{LimitStop, TurnRecord};
 
 /// Where each change to the workspace goes, before the thread's own clients hear of it. It counts them, so that each
 /// has the same number on every connection's stream of the workspace, known as it is made. Its clones share it; a
@@ -192,7 +192,7 @@ pub(crate) enum ListChange {
     AgentsStartFast(bool),
     Accounts,
     Models(String, lithium_protocol::ModelList),
-    Writer(Writer),
+    Writer(Option<Writer>),
     LinearChanged,
     Favorites(lithium_protocol::Favorites),
 }
@@ -246,6 +246,25 @@ pub struct SentMessage {
     /// Already kept by the store.
     pub attachments: Vec<Attachment>,
     pub unattended: bool,
+}
+
+/// What a proxy knows a thread's conversation by.
+#[derive(Clone)]
+pub(crate) struct Proxied {
+    /// The id of the connection the thread runs through.
+    pub(crate) connection: String,
+    /// The provider's own id for the conversation, which its program sends with each request.
+    pub(crate) conversation: String,
+    /// What the program last said it runs on.
+    pub(crate) model: Option<String>,
+}
+
+/// A message new to the thread.
+pub(crate) struct Sent {
+    /// Where it took effect.
+    pub at: At,
+    pub message: ItemId,
+    pub joined: Joined,
 }
 
 #[cfg(test)]
@@ -374,16 +393,15 @@ impl Thread {
     /// A message whose `send_id` the thread holds already is one sent again, and changes nothing, whatever its text.
     /// The message is taken only once the thread's file has it, before anyone is told it waits; on error, in words for
     /// the user, nothing of it is in the thread. A thread deleted, or whose daemon is stopping, takes nothing and says
-    /// nothing here, as its clients are told of that otherwise. Returns, of a message new to the thread, where it took
-    /// effect.
-    pub fn send(&self, sent: SentMessage) -> Result<Option<At>, String> {
+    /// nothing here, as its clients are told of that otherwise. Returns, of a message new to the thread, how it joined.
+    pub fn send(&self, sent: SentMessage) -> Result<Option<Sent>, String> {
         self.standing.borrow().require_work()?;
         // Another agent than the thread's may run where the thread's may not.
-        if sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
-            require_enabled(&self.attendance.lock().enabled)?;
+        if sent.unattended || sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
+            self.attendance.lock().state.require()?;
         }
         let SentMessage { text, send_id, agent, selection, steer, attachments, unattended } = sent;
-        let (added, at, stopping) = {
+        let (added, at, stopping, starts) = {
             let mut state = self.record.lock();
             let thread = state.log.thread();
             let command = goal::command(&text).filter(|_| attachments.is_empty());
@@ -393,16 +411,20 @@ impl Thread {
             let Some(added) = state.wait(text, send_id, agent, selection, attachments, unattended)? else {
                 return Ok(None);
             };
-            (added, state.log.at(), stopping)
+            let next = state.log.thread().next_waiting().map(|next| next.id);
+            (added, state.log.at(), stopping, !state.turn.running() && next == Some(added))
         };
         self.wake_answering();
-        if let Some(turn) = steer {
-            self.send_now(added, turn);
-        }
+        let steered = steer.is_some_and(|turn| self.send_now(added, turn));
         if let Some(turn) = stopping {
             self.interrupt(turn);
         }
-        Ok(Some(at))
+        let joined = match (steered, starts) {
+            (true, _) => Joined::Steered,
+            (false, true) => Joined::Started,
+            (false, false) => Joined::Queued,
+        };
+        Ok(Some(Sent { at, message: added, joined }))
     }
 
     pub fn resume(&self) -> At {
@@ -563,6 +585,27 @@ impl Thread {
         }
     }
 
+    /// `None` while no one follows the thread, and for one whose agent may not run, that runs through no proxy
+    /// connection, or whose conversation has yet to start.
+    pub(crate) fn proxied(&self) -> Option<Proxied> {
+        if !self.attendance.lock().state.enabled() {
+            return None;
+        }
+        let state = self.record.peek();
+        let thread = state.log.live().filter(|_| state.log.followed())?;
+        Some(Proxied {
+            connection: thread.limits.pool()?.connection.clone(),
+            conversation: state.log.kept(&thread.agent)?.clone(),
+            model: thread.settings.model.as_ref().map(|model| model.to_string()),
+        })
+    }
+
+    /// Not recorded in the thread's file: which of its accounts a conversation is on is the proxy's to say.
+    pub(crate) fn set_pooled_account(&self, asked: Proxied, account: Option<SendId>) {
+        self.record.peek().log.heard_account(asked, account);
+    }
+
+    #[cfg(test)]
     pub(crate) fn select(&self, selection: Selection) {
         self.record.select(selection);
     }
@@ -637,10 +680,18 @@ impl Thread {
         state.log.at()
     }
 
-    /// Changes nothing now: the agent's turn takes the message up later, if at all.
-    pub(crate) fn send_now(&self, message: ItemId, turn: ItemId) {
+    /// Changes nothing now: the agent's turn takes the message up later, if at all. Whether the agent was handed it.
+    pub(crate) fn send_now(&self, message: ItemId, turn: ItemId) -> bool {
         let state = self.record.peek();
-        state.turn.send_now(&state.log, message, turn);
+        state.turn.send_now(&state.log, message, turn)
+    }
+
+    /// Ends the running turn so that `message`, which waits or which the agent's program holds unread, is answered
+    /// next: ahead of every other message but a wake and one the agent was handed to open a turn. False, with nothing
+    /// changed, where the message is held or no turn runs to be ended.
+    pub(crate) fn restart_with(&self, message: ItemId) -> bool {
+        let state = &mut *self.record.lock();
+        state.turn.restart_with(&mut state.log, message)
     }
 
     pub fn hold_waiting(&self) {
@@ -667,17 +718,10 @@ impl Thread {
         Ok(state.log.at())
     }
 
-    pub(crate) fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> Result<(), String> {
+    pub(crate) fn move_waiting(&self, message: ItemId, before: Option<ItemId>) -> Result<At, String> {
         let state = &mut *self.record.peek();
-        state.turn.move_waiting(&mut state.log, message, before)
-    }
-}
-
-fn require_enabled(enabled: &watch::Receiver<bool>) -> Result<(), String> {
-    if *enabled.borrow() {
-        Ok(())
-    } else {
-        Err("Enable this thread's provider in Settings > Providers on its machine.".to_owned())
+        state.turn.move_waiting(&mut state.log, message, before)?;
+        Ok(state.log.at())
     }
 }
 
@@ -704,7 +748,7 @@ async fn answer(
     loop {
         // Finish a running turn through a role or provider change, but keep queued messages on disk until work resumes.
         let works = standing.borrow_and_update().takes_work();
-        let next = record.first_to_answer().map(|message| (seats.wanted(&message), message));
+        let next = record.first_to_answer(seats.state().removed()).map(|message| (seats.wanted(&message), message));
         let ready = works && next.as_ref().is_some_and(|(wanted, _)| seats.ready(*wanted));
         let (wanted, opening) = tokio::select! {
             // A rewind comes first, since a turn would otherwise be rewound with the rest; then what an agent started
@@ -712,7 +756,7 @@ async fn answer(
             biased;
             Ok(()) = standing.changed() => continue,
             Some(RewindRequest { rewind: asked, said }) = rewinds.recv() => {
-                if let Err(reason) = standing.borrow().require_work().and_then(|_| require_enabled(seats.enabled())) {
+                if let Err(reason) = standing.borrow().require_work().and_then(|_| seats.state().require()) {
                     let _ = said.send(Err(reason));
                     continue;
                 }
@@ -740,10 +784,11 @@ async fn answer(
         let gone = match seats.go_on(wanted, &opening) {
             Ok(true) => None,
             Ok(false) => return,
+            Err(_) if matches!(opening, TurnOpener::Woke(_)) => continue,
             Err(why) => Some(TurnOutcome::Failed(TurnFailed(why))),
         };
-        // As T3 Code settles a fork's conversation as its first message goes, so that it carries on from where the
-        // thread forked from stands then, and a side chat hears all that thread has done since its starting point.
+        // A fork's conversation is settled as its first message goes, so that it carries on from where the thread
+        // forked from stands then, and a side chat hears all that thread has done since its starting point.
         if turns == 0 && matches!(opening, TurnOpener::Message(_)) {
             seats.refork();
         }
@@ -766,6 +811,7 @@ async fn answer(
         if turn.is_set_aside() {
             continue;
         }
+        turn.choose_unhanded(seats.agent());
         turn.finish(ending);
         if !seats.come_back() {
             return;
@@ -798,17 +844,17 @@ async fn rewind(
     // its first turn of its own is again one yet to take it, and carries on from where it was forked, not from a
     // conversation of its own cut back to nothing.
     let rolled_back = match kept == 0 && seats.refork() {
-        true => Ok(()),
+        true => Ok(GoesOn::Afresh),
         false => agent::rewind(seats.agent(), message, conversed).await,
     };
-    if let Err(not) = rolled_back {
+    let goes_on = rolled_back.map_err(|not| {
         let (why, advice) = match not {
             NotRewound::Failed(why) => (why, " Try again; if it keeps failing, check the provider."),
             NotRewound::Cannot(why) => (why, ""),
         };
         let why = why.trim_end_matches('.');
-        return Err(format!("The provider could not roll back this conversation: {why}.{advice}"));
-    }
+        format!("The provider could not roll back this conversation: {why}.{advice}")
+    })?;
     if let Some(checkpoints) = restoring
         && let Err(why) = checkpoints.restore(folder, kept).await
     {
@@ -818,7 +864,7 @@ async fn rewind(
              rewound: {why}."
         ));
     }
-    let Some(at) = record.rewound(message) else {
+    let Some(at) = record.rewound(message, goes_on) else {
         let undone = match restoring {
             Some(checkpoints) => checkpoints.undo_restore(folder).await,
             None => Ok(()),
@@ -856,6 +902,15 @@ async fn run(
             // interrupted it is seen as interrupted, by this coming first.
             biased;
             Ok(()) = &mut interrupted, if deadline.is_none() => deadline = Some(Instant::now() + STOP_WITHIN),
+            // Before the agent, which one that never stops writing would keep from ever being ended.
+            () = stopped => {
+                // The agent ends as its future is dropped, which for one with a program of its own takes time.
+                return TurnOutcome::Interrupted(format!(
+                    "You interrupted this turn. The agent had not stopped {} seconds after being asked, so the daemon \
+                     ended the turn without it, and is stopping the agent.",
+                    STOP_WITHIN.as_secs()
+                ));
+            }
             outcome = &mut running => {
                 // An agent that ended on hearing the interrupt heard it after the signal was sent, though this may have
                 // looked for the signal, in the same poll, before it was.
@@ -865,14 +920,6 @@ async fn run(
                     (false, Ok(())) => TurnOutcome::Completed,
                     (false, Err(failed)) => TurnOutcome::Failed(failed),
                 };
-            }
-            () = stopped => {
-                // The agent ends as its future is dropped, which for one with a program of its own takes time.
-                return TurnOutcome::Interrupted(format!(
-                    "You interrupted this turn. The agent had not stopped {} seconds after being asked, so the daemon \
-                     ended the turn without it, and is stopping the agent.",
-                    STOP_WITHIN.as_secs()
-                ));
             }
         }
     }
@@ -1042,7 +1089,12 @@ impl State {
         let another = agent.as_ref().is_some_and(|agent| *agent != thread.agent);
         let selection = selection.filter(|_| another || thread.selection.is_some());
         let (item, held, send_id) = (self.log.upcoming_id(), self.turn.arrives_held(&self.log), Some(send_id));
-        let first = self.branch.wants_first().then(|| (text.clone(), attachments.clone()));
+        // A first message can select a different provider before its turn starts.
+        let first = self.branch.wants_first().then(|| FirstMessage {
+            agent: agent.as_ref().unwrap_or(&thread.agent).clone(),
+            text: text.clone(),
+            attachments: attachments.clone(),
+        });
         let waiting =
             ThreadEvent::MessageWaiting { item, text, send_id, agent, selection, attachments, held, unattended };
         match self.log.publish_whole(waiting) {
@@ -1195,7 +1247,8 @@ mod tests {
     use crate::store::tests::TestDirectory;
     use crate::store::{Origin, Store, Worktree};
     use lithium_protocol::{
-        AcceptedAnswers, ItemKind, ItemState, Limit, Limits, Question, Setting, TerminalNumber, UsedPercent, Window,
+        AcceptedAnswers, ItemKind, ItemState, Limit, Limits, Pool, Question, Setting, TerminalNumber, UsedPercent,
+        Window,
     };
 
     fn unlisted() -> ListSender {
@@ -1240,12 +1293,12 @@ mod tests {
     }
 
     /// Keeps a conversation of its provider's, as every agent that carries one on natively does, and answers at once.
-    struct Keeps;
+    struct Keeps(&'static str);
 
     impl Agent for Keeps {
         fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
             Box::pin(async move {
-                turn.keep("kept");
+                turn.keep(self.0);
                 let reply = turn.start_item(ItemKind::AssistantText, "Answered");
                 turn.complete(reply);
                 Ok(())
@@ -1260,15 +1313,21 @@ mod tests {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
         let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
-        let source = Thread::start(stored, store.clone(), Box::new(Keeps), unlisted(), Account::new(false));
+        let source = Thread::start(stored, store.clone(), Box::new(Keeps("kept")), unlisted(), Account::new(false));
         exchange(&source, "Before the fork").await;
         let reply = source.subscribe().unwrap().0.items[1].id;
         let point = source.fork().point(ForkAt::Reply(reply)).unwrap();
-        let stored = store
-            .create_fork("test", "/", &Origin::default(), SendId::new().unwrap(), &point.from, point.first_item())
-            .unwrap();
+        let new = crate::store::NewThread {
+            agent: "test".to_owned(),
+            folder: "/".to_owned(),
+            origin: Origin::default(),
+            send_id: SendId::new().unwrap(),
+            selection: None,
+        };
+        let kin = crate::store::Kin::Fork(point.from.clone(), point.first_item());
+        let stored = store.create_thread(new, kin).unwrap();
         let given = Arc::new(Mutex::new(None));
-        let seated = || Seated { agent: Box::new(Keeps), account: Account::new(false), chooses: false };
+        let seated = || Seated { agent: Box::new(Keeps("kept")), account: Account::new(false), chooses: false };
         let seating: Seating = Arc::new({
             let given = given.clone();
             move |_, conversation| {
@@ -1759,6 +1818,7 @@ mod tests {
                                 }
                             }
                         }
+                        FromUser::ReadNow(message) => turn.restart_with(message),
                         _ => {}
                     }
                 }
@@ -1875,6 +1935,34 @@ mod tests {
         );
         assert!(thread.subscribe().unwrap().0.waiting.is_empty());
         assert!(ended && closed && thread.stop().await);
+    }
+
+    #[tokio::test]
+    async fn a_message_the_agent_holds_unread_is_answered_next_once_sent_now_and_no_other_is_held() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (thread, given, mut events, turn) = steering(&store).await;
+        thread.send(SentMessage::typed("Queued".to_owned())).unwrap();
+        thread.send(SentMessage { steer: Some(turn), ..SentMessage::typed(UNREAD.to_owned()) }).unwrap();
+        let unread = loop {
+            if let ThreadEvent::Steering { message } = events.recv().await.unwrap() {
+                break message;
+            }
+        };
+
+        thread.send_now(unread, turn);
+        turn_ends(&mut events).await;
+        let answered = loop {
+            if let ThreadEvent::TurnStarted { message, .. } = events.recv().await.unwrap() {
+                break message;
+            }
+        };
+        let waiting = thread.subscribe().unwrap().0.waiting;
+        assert!(thread.stop().await);
+
+        assert_eq!(answered, unread, "the message sent now was not the next answered");
+        assert_eq!(*given.lock().unwrap(), ["First", "steered Unread", UNREAD]);
+        assert!(matches!(&waiting[..], [queued] if queued.text == "Queued" && !queued.held), "{waiting:?}");
     }
 
     #[tokio::test]
@@ -2640,6 +2728,41 @@ mod tests {
         assert_eq!(account.followers(), 1, "the account still holds a thread that went");
         drop(kept);
         until(&|| account.followers() == 0).await;
+    }
+
+    /// Beside another conversation of the thread's, an account looks as right as its own would, and its limits are not
+    /// the ones the next message meets.
+    #[tokio::test]
+    async fn a_pooled_account_is_shown_only_beside_the_conversation_a_proxy_said_it_of() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let subscriptions = Arc::<crate::account::Subscriptions>::default();
+        let seated = move |name: &str, conversation| {
+            let account = subscriptions.account(name, Limits::NoSource { pool: Some(Pool::of("proxy")) });
+            Seated { agent: Box::new(Keeps(conversation)), account, chooses: false }
+        };
+        let stored = store.create("one", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let first = seated("one", "first");
+        let seating: Seating = Arc::new(move |name, _| Some(seated(name, "second")));
+        let thread = Thread::seated(stored, store, first, seating, unlisted());
+        let _following = thread.events().unwrap();
+        let on = || thread.subscribe().unwrap().0.limits.pool().unwrap().account;
+        let [ada, grace] = [(); 2].map(|()| Some(SendId::new().unwrap()));
+
+        exchange(&thread, "To the first").await;
+        let about_first = thread.proxied().unwrap();
+        thread.set_pooled_account(about_first.clone(), ada);
+        assert_eq!(on(), ada);
+
+        let mut events = thread.events().unwrap();
+        let to_second = SentMessage { agent: Some("two".to_owned()), ..SentMessage::typed("To the second") };
+        thread.send(to_second).unwrap();
+        while !matches!(events.recv().await.unwrap(), ThreadEvent::TurnCompleted { .. }) {}
+        assert_eq!(on(), None, "the first conversation's account was shown beside the second");
+        thread.set_pooled_account(about_first, ada);
+        assert_eq!(on(), None, "a late answer about the first conversation was shown beside the second");
+        thread.set_pooled_account(thread.proxied().unwrap(), grace);
+        assert_eq!(on(), grace);
     }
 
     #[test]

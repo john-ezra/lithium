@@ -19,6 +19,8 @@ pub enum Step {
     Item(item::Step<Key>),
     /// Claude took up the message sent into the turn under this identifier.
     Steered(String),
+    /// Claude Code can from now on move the command this call of Claude's own runs into the background.
+    Movable(String),
     /// Claude's last request, on `model`, filled `used` tokens of its context window.
     Used {
         model: String,
@@ -589,6 +591,8 @@ const PLAN_EXIT_TOOL: &str = "ExitPlanMode";
 
 pub const SUBAGENT_TOOL: &str = "Agent";
 
+const COMMAND_TOOL: &str = "Bash";
+
 /// Claude Code's model on a message it wrote itself, as the output of a command it runs without Claude, which names no
 /// model Claude runs on.
 pub const SYNTHETIC: &str = "<synthetic>";
@@ -615,9 +619,19 @@ pub struct Translator {
     interrupted: bool,
     /// In a result that names no message, since the last line that named the turn.
     nameless_failure: Option<NamelessFailure>,
+    /// Whether this Claude Code is too old to name the message in every result, so that one naming none ends the turn.
+    leaves_results_unnamed: bool,
+    /// Whether Claude's last message is its own account of having no sign-in it can use.
+    signed_out: bool,
+    pub(super) limited: bool,
+    /// A rejected request can have a reset even without the utilization a meter needs.
+    pub(super) reset: bool,
+    /// Why Claude Code would say so of a turn that runs through a proxy connection, where the provider's own
+    /// sign-in is not what it lacks.
+    refused: Option<String>,
     streaming: Option<StreamedMessage>,
     /// By the id their results name.
-    tools: HashMap<String, Key>,
+    tools: HashMap<String, OpenCall>,
     /// Calls of the question tool and the Agent tool, which show as their questions and subagents, by the id their
     /// results name, with what each would show as a call. A failed one shows as a call, since then nothing else shows
     /// what came of it, unless a subagent started.
@@ -632,6 +646,11 @@ pub struct Translator {
     /// Whether the turn answers `/goal`, whose output is never a reply.
     goal_command: bool,
     stop: Option<Stop>,
+}
+
+struct OpenCall {
+    key: Key,
+    command: bool,
 }
 
 /// Its whole copy is the message itself, and shows only what the stream did not.
@@ -714,6 +733,18 @@ impl Translator {
         Self { answers: message.map(|message| vec![message]), ..Self::default() }
     }
 
+    /// For a turn that runs through a proxy connection, which is refused as `refused` says where one on an
+    /// account of the provider's would be told to sign in.
+    pub fn through(mut self, refused: Option<String>) -> Self {
+        self.refused = refused;
+        self
+    }
+
+    /// Whether the proxy the turn runs through has refused it, as a key it no longer takes would be.
+    pub fn refused(&self) -> bool {
+        self.signed_out && self.refused.is_some()
+    }
+
     /// Such as a refusal to start or a crashed worker. It is no turn's own end, but why the turn failed if the adapter
     /// stops before that, unless a line naming the turn has come since.
     pub fn nameless_failure(&self) -> Option<&NamelessFailure> {
@@ -739,6 +770,11 @@ impl Translator {
 
     pub fn unread(&self) -> &[String] {
         &self.unread
+    }
+
+    /// The calls with which Claude itself runs a shell command and waits for it, or for one ahead of it, to end.
+    pub fn commands(&self) -> impl Iterator<Item = &str> {
+        self.tools.iter().filter(|(_, call)| call.command).map(|(id, _)| id.as_str())
     }
 
     /// The turn answers `/goal`, so what Claude Code makes of it is what it says of the goal.
@@ -845,6 +881,10 @@ impl Translator {
                 return Ok(steps);
             }
         };
+        if let Some(version) = &parsed.claude_code_version {
+            self.leaves_results_unnamed =
+                dotted(version).is_some_and(|numbers| Some(numbers) < dotted(NAMES_EVERY_RESULT));
+        }
         self.hear_compaction(&message, &mut steps);
         self.measure(&message, &mut steps);
         match message {
@@ -873,6 +913,9 @@ impl Translator {
             }
             Message::System { subtype, tool_use_id: Some(call), .. } if subtype == "task_started" => {
                 self.subagent_started(&call);
+                if self.commands().any(|command| command == call) {
+                    steps.push(Step::Movable(call));
+                }
             }
             Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
                 steps.push(Step::Background(Background::of(tasks)));
@@ -883,7 +926,7 @@ impl Translator {
                 steps.push(Step::Goal(GoalSaid::Nothing));
             }
             Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
-            Message::Assistant { message, parent_tool_use_id: None, uuid }
+            Message::Assistant { message, parent_tool_use_id: None, uuid, .. }
                 if self.goal_command && message.model.as_deref() == Some(SYNTHETIC) =>
             {
                 let blocks = read(message.content, "block", "an assistant message", &mut steps);
@@ -894,10 +937,14 @@ impl Translator {
                 steps.push(Step::Goal(GoalSaid::of(&texts.collect::<String>())));
                 steps.extend(uuid.map(Step::Cursor));
             }
-            Message::Assistant { message, parent_tool_use_id: None, uuid } => {
+            Message::Assistant { message, parent_tool_use_id: None, uuid, error } => {
+                self.signed_out = error.as_deref() == Some("authentication_failed");
                 if message.model.as_deref() != Some(SYNTHETIC) {
                     self.stop = Some(Stop::Replied);
+                    self.limited = false;
+                    self.reset = false;
                 }
+                self.limited |= error.as_deref() == Some("rate_limit");
                 self.whole(message, &mut steps);
                 steps.extend(uuid.map(Step::Cursor));
             }
@@ -910,7 +957,7 @@ impl Translator {
             // A result that names no message ends no turn that answers one: it may be Claude Code's account of its
             // own failure, which is why the turn failed should the adapter stop before the turn's own result.
             Message::Result { subtype, is_error, result, errors, startup_failure_reason, .. }
-                if unnamed && self.answers.is_some() =>
+                if unnamed && !self.leaves_results_unnamed && self.answers.is_some() =>
             {
                 if let Err(reason) = outcome(&subtype, is_error, result, errors) {
                     let refused = startup_failure_reason.is_some();
@@ -928,9 +975,18 @@ impl Translator {
                     self.cut_off(&mut steps);
                 }
             }
-            Message::Result { subtype, is_error, result, errors, .. } => {
+            Message::Result { subtype, is_error, result, errors, api_error_status, .. } => {
                 self.steered = false;
-                let outcome = outcome(&subtype, is_error, result, errors);
+                if let Some(status) = api_error_status {
+                    self.limited = status == 429;
+                }
+                // Claude Code accounts for a 403 in the same way, and signing in cannot grant the access it lacks.
+                let signed_out = self.signed_out && api_error_status != Some(403);
+                let outcome = outcome(&subtype, is_error, result, errors).map_err(|why| match &self.refused {
+                    _ if !signed_out => why,
+                    Some(refused) => refused.clone(),
+                    None => crate::accounts::sign_in_again("Claude"),
+                });
                 // A result that names no message, as one of a turn Claude started by itself, does not say by that alone
                 // that the message sent into the turn will be answered next.
                 match !self.interrupted && !self.unread.is_empty() && (self.queued || !unnamed) {
@@ -967,7 +1023,7 @@ impl Translator {
                 let (scope, for_session) = options.session_changes().unzip();
                 let detail = input.detail(scope);
                 let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
-                let call = call_id.as_ref().map(|call| self.tools[call]);
+                let call = call_id.as_ref().map(|call| self.tools[call].key);
                 self.requests.insert(id.clone(), (key, call_id));
                 let title = options.title.filter(|title| !title.trim().is_empty());
                 let text = title.unwrap_or_else(|| input.summary(tool_name));
@@ -979,7 +1035,7 @@ impl Translator {
                     steps.push(Step::Item(item::Step::Fail { key }));
                     // Claude withdraws a request when the tool is not to run after all.
                     if let Some(call) = call.and_then(|call| self.tools.remove(&call)) {
-                        steps.push(Step::Item(item::Step::Fail { key: call }));
+                        steps.push(Step::Item(item::Step::Fail { key: call.key }));
                     }
                 }
             }
@@ -990,6 +1046,10 @@ impl Translator {
                 steps.push(Step::Unsupported(request_id))
             }
             Message::RateLimitEvent { rate_limit_info: Some(info) } => {
+                if info.status.as_deref() == Some("rejected") {
+                    self.limited = true;
+                    self.reset = info.resets_at.is_some_and(|at| at > crate::account::now());
+                }
                 if let Some(limit) = info.limit() {
                     steps.push(Step::Limits(vec![limit]));
                 }
@@ -1154,12 +1214,12 @@ impl Translator {
                     continue;
                 }
                 ContentBlock::ToolUse { id, name, input } => {
-                    let key = self.keys.next();
+                    let (key, command) = (self.keys.next(), name == COMMAND_TOOL);
                     let (given, text) = (input.given(&name), input.summary(name.clone()));
                     if TODO_TOOLS.contains(&name.as_str()) {
                         self.listing.insert(id.clone(), (name, input.into_value()));
                     }
-                    self.tools.insert(id, key);
+                    self.tools.insert(id, OpenCall { key, command });
                     steps.push(Step::Item(item::Step::Start { key, kind: ItemKind::ToolCall, text }));
                     steps.push(Step::Item(item::Step::Input { key, given }));
                     continue;
@@ -1181,7 +1241,7 @@ impl Translator {
     /// Code's word to Claude about the user stopping it, and nothing of it is attached.
     fn tool_result(&mut self, id: &str, ended: Ended, content: ToolResultContent, steps: &mut Vec<Step>) {
         let key = match (self.tools.remove(id), self.unshown.remove(id)) {
-            (Some(key), _) => key,
+            (Some(call), _) => call.key,
             (None, Some(summary)) if ended == Ended::Failed => {
                 let key = self.keys.next();
                 steps.push(Step::Item(item::Step::Start { key, kind: ItemKind::ToolCall, text: summary }));
@@ -1274,6 +1334,9 @@ enum Message {
         parent_tool_use_id: Option<String>,
         #[serde(default)]
         uuid: Option<String>,
+        /// Why Claude Code wrote the message itself, in place of a reply.
+        #[serde(default, deserialize_with = "lenient")]
+        error: Option<String>,
     },
     User {
         message: UserMessage,
@@ -1296,6 +1359,8 @@ enum Message {
         startup_failure_reason: Option<String>,
         #[serde(default, deserialize_with = "lenient")]
         terminal_reason: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        api_error_status: Option<u16>,
         #[serde(default, rename = "modelUsage", deserialize_with = "lenient")]
         model_usage: Option<HashMap<String, ModelUsage>>,
     },
@@ -1352,6 +1417,9 @@ fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<St
 /// The first Claude Code seen to name, in the first reply of each turn, the message the turn answers, as the Agent SDK
 /// declares it does: 2.1.282 and 2.1.332 were recorded doing so.
 const NAMES_ITS_FIRST_REPLY: &str = "2.1.282";
+
+/// The Agent SDK that came with it is the first to declare that a result of any outcome does.
+const NAMES_EVERY_RESULT: &str = "2.1.246";
 
 fn names_its_first_reply(version: &str) -> bool {
     let needed = dotted(NAMES_ITS_FIRST_REPLY).expect("the version needed is dotted numbers");
@@ -1500,7 +1568,7 @@ impl RequestOptions {
             || removal
             || reason == "This shell -c script runs rm and could not be checked"
             || reason == "A permission rule denies a command in this shell -c script";
-        (tool == "Bash" && self.matched_ask_rule.is_none() && flagged).then(|| reason.to_owned())
+        (tool == COMMAND_TOOL && self.matched_ask_rule.is_none() && flagged).then(|| reason.to_owned())
     }
 }
 
@@ -1555,6 +1623,8 @@ fn strip_controls(text: &str) -> String {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RateLimitInfo {
+    #[serde(default, deserialize_with = "lenient")]
+    status: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     rate_limit_type: Option<String>,
     /// A fraction of the window: the SDK's types do not say, and Claude Code 2.1.332 was seen to send 0.77 of a window

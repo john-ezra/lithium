@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub(in crate::machines) struct Profiles {
     pub home: PathBuf,
     pub codex: PathBuf,

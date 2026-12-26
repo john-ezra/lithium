@@ -1,8 +1,6 @@
+use super::peer::{Answer, Request};
 use super::{CHANGED, Change, Checkout, Machines, PublicKey, Revision, View, files, hub, private_files, said};
-use crate::machines::{
-    exchange::{Answer, Request},
-    noise::random_id,
-};
+use crate::machines::noise::random_id;
 use lithium_protocol::{Bytes, ProjectId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,6 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// What the checkout holds is what the group has, already or as of now.
+pub(super) const CURRENT: &str = "Current";
+pub(super) const PUBLISHED: &str = "Published";
+pub(super) const CONFLICT: &str = "Conflict. Local changes preserved. Keep local or reconcile the copies.";
 
 // Save the proposed mark before contacting the hub. Losing the reply cannot turn a successful publication
 // into an unknown revision or make the next local edit look like a concurrent one.
@@ -52,7 +55,8 @@ impl Machines {
         }
         let view = self.environment_view(request.from, &roster)?;
         let to = Checkout { owner: caller, project: request.to };
-        if (view.here.owner != caller && !roster.enabled(caller))
+        if !roster.full(view.here.owner)
+            || (view.here.owner != caller && !roster.enabled(caller))
             || !view.shares(&request.file)
             || !view.sharing.plan.participants.contains(&to.id())
             || view.sharing.versions.get(&request.file).map(|r| r.token) != Some(request.token)
@@ -80,7 +84,7 @@ impl Machines {
     }
 
     async fn fetch_private(
-        &self,
+        self: &Arc<Self>,
         view: &View,
         file: &str,
         revision: &Revision,
@@ -91,7 +95,11 @@ impl Machines {
         let mut sources = view.folders.clone();
         sources.sort_by_key(|at| at.id() != revision.writer);
         for at in sources {
-            if at == view.here || offline.contains(&at.owner) || !view.sharing.plan.participants.contains(&at.id()) {
+            if at == view.here
+                || !roster.full(at.owner)
+                || offline.contains(&at.owner)
+                || !view.sharing.plan.participants.contains(&at.id())
+            {
                 continue;
             }
             let request =
@@ -99,9 +107,11 @@ impl Machines {
             let bytes = if at.owner == view.here.owner {
                 self.private_file(at.owner, request).await.ok()
             } else {
-                let Some(entry) = roster.of(&at.owner).filter(|_| roster.enabled(at.owner)) else { continue };
+                if !roster.enabled(at.owner) {
+                    continue;
+                }
                 let ask = Request::PrivateFile { request: Box::new(request) };
-                match self.ask(&at.owner, entry.entry.dialed_at(), &ask).await {
+                match self.ask_project(at.owner, &ask).await {
                     Ok(Answer::PrivateFile { bytes }) => bytes,
                     _ => {
                         offline.insert(at.owner);
@@ -112,7 +122,8 @@ impl Machines {
             if let Some(Bytes(bytes)) = bytes {
                 let roster = self.roster()?;
                 let now = self.environment_view(view.here.project, &roster)?;
-                if (at.owner != view.here.owner && !roster.enabled(at.owner))
+                if !roster.full(at.owner)
+                    || (at.owner != view.here.owner && !roster.enabled(at.owner))
                     || !now.shares(file)
                     || !now.sharing.plan.participants.contains(&at.id())
                     || now.sharing.versions.get(file) != Some(revision)
@@ -145,7 +156,7 @@ impl Machines {
     }
 
     pub(super) async fn reconcile_file(
-        &self,
+        self: &Arc<Self>,
         view: &mut View,
         file: &str,
         offline: &mut BTreeSet<PublicKey>,
@@ -171,11 +182,11 @@ impl Machines {
         let known = revision.and_then(|r| copy?.at(r.token));
         if let Some(hash) = local {
             if known.is_some_and(|mark| mark.digest == hash) {
-                return Ok(("Current", None));
+                return Ok((CURRENT, None));
             }
-            if revision.is_none() || known.is_some() {
+            if (revision.is_none() || known.is_some()) && self.roster()?.full(view.here.owner) {
                 self.publish_file(view, file, hash, token).await?;
-                return Ok(("Published", None));
+                return Ok((PUBLISHED, None));
             }
         }
         let revision = revision.ok_or("Missing. Waiting for the first copy.")?;
@@ -184,7 +195,7 @@ impl Machines {
         if bytes.as_ref() != Some(&incoming) {
             if local.is_some_and(|hash| copy.and_then(|held| held.base.as_ref()).is_none_or(|base| base.digest != hash))
             {
-                return Ok(("Conflict. Local changes preserved. Keep local or reconcile the copies.", None));
+                return Ok((CONFLICT, None));
             }
             view.verify(git).await?;
             written = Some(private_files::write(git, root, file, bytes.as_deref(), &incoming).await?);
@@ -192,10 +203,14 @@ impl Machines {
         let base = Mark { token: revision.token, digest: digest(&incoming) };
         view.local.copies.insert(file.into(), Copy { base: Some(base), pending: None });
         view.local.save(&self.directory, view.here.project)?;
-        Ok(("Current", written))
+        Ok((CURRENT, written))
     }
 
-    pub(super) async fn reconcile(&self, view: &mut View, paths: BTreeSet<String>) -> BTreeMap<String, String> {
+    pub(super) async fn reconcile(
+        self: &Arc<Self>,
+        view: &mut View,
+        paths: BTreeSet<String>,
+    ) -> BTreeMap<String, String> {
         let mut offline = BTreeSet::new();
         let mut status = BTreeMap::new();
         for file in paths {
@@ -261,7 +276,7 @@ impl Machines {
 
     // The idle pass checks metadata only. Recheck the current sharing choices under the project lock before I/O.
     async fn sync_changes(
-        &self,
+        self: &Arc<Self>,
         id: ProjectId,
         watch: Arc<Watch>,
         before: &mut BTreeMap<String, Observed>,

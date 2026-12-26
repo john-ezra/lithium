@@ -1,6 +1,7 @@
 //! Folders and IDs stay where the files are. Once the group has registered a folder, the shared
 //! settings overlay its local record. Detaching from the group restores that record unchanged.
 
+use crate::child::watched::Stopping;
 use crate::git::Git;
 use crate::git::checkout::Remote;
 use crate::machines::Standing;
@@ -30,7 +31,7 @@ pub(crate) struct Projects {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct ProjectsFile {
+pub(crate) struct ProjectsFile {
     version: u32,
     /// The id the next project takes, above every project's there has been, so that a client holding a removed one's
     /// id never acts on another by it.
@@ -85,15 +86,23 @@ pub(crate) struct SharedProject {
     pub(crate) preferred: bool,
 }
 
-impl Projects {
-    /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
-    /// holds.
-    pub(crate) fn open(path: PathBuf, list: ListSender, standing: watch::Receiver<Standing>) -> io::Result<Self> {
-        let held = match std::fs::read(&path) {
+/// A project in a checkout of its repository.
+pub(crate) struct Cloned {
+    pub(crate) at: ProjectFolder,
+    /// The repository's top.
+    pub(crate) top: String,
+    /// Cloned just now.
+    pub(crate) new: bool,
+    listed: u64,
+}
+
+impl ProjectsFile {
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        match std::fs::read(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                ProjectsFile { version: VERSION, next: 1, ..ProjectsFile::default() }
+                Ok(ProjectsFile { version: VERSION, next: 1, ..ProjectsFile::default() })
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
             Ok(bytes) => {
                 let unreadable = |why: String| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("projects.json cannot be read: {why}"))
@@ -105,9 +114,17 @@ impl Projects {
                         format!("it is of version {}, and this lithiumd reads only version {VERSION}", held.version);
                     return Err(unreadable(why));
                 }
-                held
+                Ok(held)
             }
-        };
+        }
+    }
+}
+
+impl Projects {
+    /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
+    /// holds.
+    pub(crate) fn open(path: PathBuf, list: ListSender, standing: watch::Receiver<Standing>) -> io::Result<Self> {
+        let held = ProjectsFile::read(&path)?;
         Ok(Self { path, held: Mutex::new(held), registration: Mutex::new(()), list, standing })
     }
 
@@ -264,10 +281,8 @@ impl Projects {
         asked: ProjectCheckout,
     ) -> Result<(Vec<ProjectFolder>, u64), String> {
         self.standing.borrow().require_work()?;
-        let remote = Remote::parse(&asked.remote)
-            .filter(|remote| remote.url == asked.remote)
-            .ok_or("This project needs a supported Git remote.")?;
         let Some(folder) = asked.folder else {
+            let remote = given_remote(&asked.remote)?;
             let matches = self.repositories(git).await.into_iter().filter_map(|entry| {
                 if entry.repository.as_ref() != Some(&remote.repository) {
                     return None;
@@ -277,12 +292,39 @@ impl Projects {
             });
             return Ok((matches.collect(), self.list.count()));
         };
-        let folder = self.off("opening the folder", move |_| made_folder(&folder)).await?;
-        git.checkout(&folder, &remote).await?;
+        let cloned = self.clone_from(git, &asked.remote, None, folder, &Stopping::never(), &|_| {}).await?;
+        Ok((vec![cloned.at], cloned.listed))
+    }
+
+    /// Makes the project of `within` the repository, or of its top: in a checkout of it at `folder`, cloned there where
+    /// the folder is empty or not there yet.
+    pub(crate) async fn clone_from(
+        self: &Arc<Self>,
+        git: &Git,
+        remote: &str,
+        within: Option<&str>,
+        folder: String,
+        stop: &Stopping,
+        say: &(dyn Fn(String) + Sync),
+    ) -> Result<Cloned, String> {
+        self.standing.borrow().require_work()?;
+        let remote = given_remote(remote)?;
+        let top = self.off("opening the folder", move |_| made_folder(&folder)).await?;
+        let new = git.checkout(&top, &remote, stop, say).await?;
+        let within = within.map(str::to_owned);
         self.off("registering the checkout", move |projects| {
             projects.standing.borrow().require_work()?;
-            let (project, at) = projects.register(&folder)?;
-            Ok((vec![ProjectFolder { project, folder }], at))
+            let folder = match within {
+                None => top.clone(),
+                Some(within) => resolve_folder(&format!("{top}/{within}"))
+                    .ok()
+                    .filter(|folder| Path::new(folder).starts_with(&top))
+                    .ok_or_else(|| {
+                        format!("The repository is in {top}, but its default branch has no {within} folder.")
+                    })?,
+            };
+            let (project, listed) = projects.register(&folder)?;
+            Ok(Cloned { at: ProjectFolder { project, folder }, top, new, listed })
         })
         .await
     }
@@ -381,6 +423,11 @@ pub(crate) fn now() -> u64 {
 
 pub(crate) fn no_such_project(id: ProjectId) -> String {
     format!("this daemon has no project {}", id.0)
+}
+
+fn given_remote(url: &str) -> Result<Remote, String> {
+    let remote = Remote::parse(url).filter(|remote| remote.url == url);
+    remote.ok_or_else(|| "This project needs a supported Git remote.".to_owned())
 }
 
 /// Made, with those above it, if it is not there. `~` names the home directory.

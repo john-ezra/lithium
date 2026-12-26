@@ -5,8 +5,9 @@ use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::theme::toned;
 use lithium_client::data::{Head, PullRequestStanding, ThreadSummary};
 use lithium_client::family::Activity;
-use lithium_client::listing::{self, NO_ARCHIVED, NO_PROJECTS, NO_THREADS, Row};
+use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row};
 use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::models::provider_name;
 use lithium_client::palette::Tone;
 use lithium_client::standing::{self, ThreadStanding, running_badge};
 use lithium_client::thread_list::{ThreadList, branch_named};
@@ -101,7 +102,9 @@ impl List {
         let Visible { rows, open, marked: cursor } = self.visible(&list, &family, presentation.keyboard());
         let empty = match () {
             () if self.shows_archive() && rows.is_empty() => Some(&NO_ARCHIVED[..]),
-            () if list.projects.is_empty() && !self.shows_archive() => Some(&[NO_PROJECTS][..]),
+            () if list.projects.is_empty() && !self.shows_archive() => {
+                Some(listing::empty_projects(model.machines_listed()))
+            }
             () if rows.is_empty() => Some(&[NO_THREADS][..]),
             () => None,
         };
@@ -208,7 +211,8 @@ impl List {
                     if shows_running {
                         room -= 2 + columns(app, &running);
                     }
-                    let (title, agent_name) = (one_line(app, &thread.title), one_line(app, &thread.agent));
+                    let agent = provider_name(&thread.agent);
+                    let (title, agent_name) = (one_line(app, &thread.title), one_line(app, agent));
                     let least = if narrow { columns(app, &title).max(TITLE_LEAST) } else { TITLE_LEAST };
                     let mut shows = |name: &str| {
                         let wants = 2 + columns(app, name);

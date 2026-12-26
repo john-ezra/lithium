@@ -1,11 +1,21 @@
 //! A message to a child whose every task has ended, from the user or from its parent, starts a new task of the
-//! parent's. A message from any other thread is the child's alone.
+//! parent's. A message from any other agent, of this machine or another, is the child's alone.
 
 use super::follow;
 use crate::daemon::Daemon;
-use crate::thread::{SentMessage, TaskStart, Thread};
-use lithium_protocol::{Action, At, Selection, Task, ThreadId};
+use crate::thread::{Sent, SentMessage, TaskStart, Thread};
+use lithium_protocol::{Action, At, ItemId, Joined, Selection, SendId, Task, ThreadId};
 use std::sync::Arc;
+
+/// Who wrote a message a thread is sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Author {
+    User,
+    /// The agent of a thread of this machine.
+    Thread(ThreadId),
+    /// An agent of another machine, which no thread here has for its parent.
+    AgentElsewhere,
+}
 
 /// A message the thread took.
 pub(crate) struct Taken {
@@ -13,6 +23,20 @@ pub(crate) struct Taken {
     pub(crate) task: Option<u32>,
     /// Where it took effect, and where the task it began did.
     pub(crate) at: At,
+    pub(crate) message: ItemId,
+    pub(crate) joined: Joined,
+}
+
+impl Taken {
+    /// Ends the turn `thread` runs so that the message, where it waits for that turn's end, is answered next.
+    #[must_use]
+    pub(crate) fn restarting(mut self, thread: &Thread) -> Self {
+        if self.joined == Joined::Queued && thread.restart_with(self.message) {
+            self.joined = Joined::Restarted;
+            self.at = self.at.and(thread.at());
+        }
+        self
+    }
 }
 
 /// `None` where the thread held the message already, as one sent again.
@@ -20,7 +44,7 @@ pub(crate) fn send(
     daemon: &Daemon,
     thread: &Arc<Thread>,
     sent: SentMessage,
-    sender: Option<ThreadId>,
+    author: Author,
 ) -> Result<Option<Taken>, String> {
     // One the thread holds already was taken, whatever it allows now, and is answered as before.
     let judged = thread.read(|held| match held.holds(sent.send_id) {
@@ -34,43 +58,53 @@ pub(crate) fn send(
     if let Some(agent) = &another {
         daemon.agents().require(agent)?;
     }
-    let selection = sent.selection.clone();
-    let Some(at) = thread.send(sent)? else {
+    let (selection, send_id) = (sent.selection.clone(), sent.send_id);
+    let Some(Sent { at, message, joined }) = thread.send(sent)? else {
         return Ok(None);
     };
-    Ok(Some(match task_of(daemon, thread, another, selection, sender) {
-        Some((task, begun)) => Taken { task: Some(task), at: at.and(begun) },
-        None => Taken { task: None, at },
-    }))
+    let (task, at) = match task_of(daemon, thread, send_id, another, selection, author) {
+        Some((task, begun)) => (Some(task), at.and(begun)),
+        None => (None, at),
+    };
+    Ok(Some(Taken { task, at, message, joined }))
 }
 
-/// With where the parent took a task it began. `another` is the agent the thread goes on with, where the message names
-/// one it is not on.
+/// The task the message `thread` took as `send_id` is part of, with where the parent took a task it began. `another`
+/// is the agent the thread goes on with, where the message names one it is not on.
 fn task_of(
     daemon: &Daemon,
     thread: &Arc<Thread>,
+    send_id: SendId,
     another: Option<String>,
     selection: Option<Selection>,
-    sender: Option<ThreadId>,
+    author: Author,
 ) -> Option<(u32, At)> {
     let from = thread.delegated_from()?;
-    if sender.is_some_and(|sender| sender != from.thread) {
+    let begins = match author {
+        Author::User => true,
+        Author::Thread(sender) => sender == from.thread,
+        Author::AgentElsewhere => false,
+    };
+    if !begins {
         return None;
     }
     let parent = daemon.thread(from.thread)?;
-    if let Some(open) = parent.tasks().open_of(thread.id()) {
+    if let Some(open) = parent.tasks().open_of(None, thread.id()) {
         return Some((open, At::default()));
     }
     let (agent, selection) = match another {
         Some(agent) => (agent, selection),
         None => (thread.runs_on().0, thread.selection().map(|held| selection.unwrap_or(held))),
     };
+    // Titled as the thread is by now: as it was delegated, unless renamed since.
+    let title = thread.title();
     let begun = parent.tasks().start(None, |id, after| Task {
         id,
         child: thread.id(),
+        child_message: Some(send_id),
         machine: None,
         member: None,
-        title: from.title,
+        title,
         agent,
         selection,
         request: None,

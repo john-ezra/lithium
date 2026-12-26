@@ -115,7 +115,6 @@ impl Screen {
         }
     }
 
-    /// As T3 Code's does, for a thread settled or archived while it shows.
     pub(super) fn go_on(&mut self, app: &App, left: ThreadAt, next: Option<ThreadAt>) {
         if self.shown_id() != Some(left) {
             return;
@@ -150,7 +149,7 @@ impl Screen {
     /// A thread the connection does not follow yet is not asked to look, as the daemon may no longer have it; opening
     /// it looks for itself.
     fn open_page(&mut self, app: &App, id: ThreadAt) {
-        // A side chat lives inside its thread, as T3 Code opens one: its thread shows, with it beside.
+        // A side chat lives inside its thread: its thread shows, with it beside.
         if let Some(parent) = self.side_chat_parent(id) {
             if self.shown_id() == Some(parent) {
                 return self.open_beside(app, id);
@@ -258,13 +257,13 @@ impl Screen {
         let text = match showing {
             Some(id) => {
                 self.page.notes = self.page.message_box.take_notes(id);
-                self.take_up_edit(app, id);
+                self.take_up_edit(app, Chat::Main);
                 self.daemons.unsent().draft(DraftOf::Thread(id)).shown()
             }
             None => self.daemons.unsent().draft(DraftOf::New).text.clone(),
         };
         self.page.message_box.message.set_text(text);
-        self.follow_menu(app, false);
+        self.follow_box(app, Chat::Main);
         self.ask_head();
         if self.navigation.onward == Some(Onward(showing)) && self.stack().column() == Some(Column::Threads) {
             // Hiding and reopening the list would lose its scroll position and dismiss any prompt.
@@ -337,22 +336,6 @@ impl Screen {
         }
     }
 
-    /// The edit of a waiting message the thread's box held as it left the page goes on, or ends, as the page shows
-    /// the thread again.
-    pub(super) fn take_up_edit(&mut self, app: &App, id: ThreadAt) {
-        match self.daemons.take_up_edit(id) {
-            Some(EditTakenUp::Editing(message)) => {
-                if let PageContents::Thread(conversation) = &*self.page.shown {
-                    conversation.borrow_mut().set_editing(app, Some(message));
-                }
-            }
-            Some(EditTakenUp::InBox) => {
-                self.note(EDIT_IN_BOX.to_owned());
-            }
-            Some(EditTakenUp::Ended) | None => {}
-        }
-    }
-
     /// Of a thread deleted.
     pub(super) fn forget(&mut self, started_by: SendId) {
         self.interface.keep_panes(started_by, None);
@@ -376,7 +359,6 @@ impl Screen {
             // the daemon may hold under it now. The daemon closes it, not the user, so what is over the page, and an
             // open on its way, stay.
             None => {
-                self.page.message_box.take_notes(id);
                 self.navigation.find_after.take_if(|(waits, ..)| *waits == id);
                 if let Some(pane) = self.companions.children().get(&id) {
                     let (title, _) = pane.named(&self.list, self.on);
@@ -389,6 +371,7 @@ impl Screen {
                     }
                     self.note(said);
                 }
+                self.page.message_box.take_notes(id);
             }
         }
         self.marks.page(app);
@@ -415,7 +398,9 @@ impl Screen {
                 conversation.borrow_mut().open_find(app, Some(&query), Some(item));
                 return self.marks.page(app);
             }
-            if let Some(conversation) = self.child(thread).filter(|_| self.is_side_chat_pane(thread)).cloned() {
+            if let Some(conversation) =
+                self.child(thread).filter(|_| self.companions.side_chat(thread).is_some()).cloned()
+            {
                 let pane = Companion::Child(thread);
                 self.keys_to(app, Pane::Companion(pane));
                 conversation.borrow_mut().open_find(app, Some(&query), Some(item));

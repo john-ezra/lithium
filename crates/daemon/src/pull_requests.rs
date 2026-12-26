@@ -168,9 +168,8 @@ pub(crate) enum NotWatched {
     NotKept(&'static str),
 }
 
-/// As T3 Code's one `setWatching` serves its agents' tools and its user alike, so do this and [`unwatch`].
-/// `until_merged`, when given, says how long the watch holds its thread working; a new watch otherwise holds it until
-/// checks finish.
+/// This and [`unwatch`] serve the agents' tools and the user alike. `until_merged`, when given, says how long the watch
+/// holds its thread working; a new watch otherwise holds it until checks finish.
 pub(crate) async fn watch(
     daemon: &Daemon,
     thread: &Thread,

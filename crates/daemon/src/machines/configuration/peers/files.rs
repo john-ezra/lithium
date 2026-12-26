@@ -3,18 +3,16 @@
 
 use super::{Settings, noise, source};
 use crate::machines::configuration::personal_skills;
+use crate::machines::library::package::{LIMIT, component, invalid, local_link, relative, too_large, valid_unit};
 use crate::machines::library::{INSTRUCTIONS, Item, Package, SKILL};
-use lithium_protocol::{Bytes, ContentHash, configuration::ConflictFile, encode};
+use lithium_protocol::{Bytes, ContentHash, configuration::ConflictFile};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
-use std::path::{Component, Path, PathBuf};
-
-const LIMIT: usize = 16 * 1024 * 1024;
-const COUNT: usize = 4096;
+use std::path::{Path, PathBuf};
 
 pub(super) struct Working {
     pub package: Package,
@@ -33,26 +31,6 @@ impl Working {
     }
 }
 
-fn invalid() -> io::Error {
-    io::Error::other("Check the file types and relative paths in the library.")
-}
-
-fn too_large() -> io::Error {
-    io::Error::other("Keep each skill or document under 16 MiB and 4,096 entries.")
-}
-
-fn component(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !matches!(name, "." | "..")
-        && !name.eq_ignore_ascii_case(".git")
-        && !name.contains(char::is_control)
-}
-
-fn relative(name: &str) -> bool {
-    name.split('/').all(component)
-}
-
 // A rename keeps the same history. A different library at the old path starts its own.
 // Include creation time where available because filesystems can reuse inode numbers.
 pub(super) fn library_id(root: &Path) -> io::Result<String> {
@@ -63,16 +41,11 @@ pub(super) fn library_id(root: &Path) -> io::Result<String> {
 
 impl Settings {
     pub(super) fn permits(&self, unit: &str) -> bool {
-        match unit {
-            INSTRUCTIONS => self.instructions.is_some(),
-            _ if let Some(name) = unit.strip_prefix(SKILL) => {
-                component(name)
-                    && !name.starts_with('.')
-                    && !personal_skills::provider_synced(name)
-                    && self.includes_skill(name)
+        valid_unit(unit)
+            && match unit {
+                INSTRUCTIONS => self.instructions.is_some(),
+                _ => unit.strip_prefix(SKILL).is_none_or(|name| self.includes_skill(name)),
             }
-            _ => unit.starts_with("docs/") && relative(unit) && !unit.contains("/."),
-        }
     }
 
     pub(super) fn local_name<'a>(&'a self, unit: &'a str) -> &'a str {
@@ -139,24 +112,6 @@ impl Settings {
         }
         Ok(ContentHash(hash.finalize().into()))
     }
-}
-
-// Never follow a link to decide what it points at. Relative links that stay inside the
-// package can only refer to other included entries, all subject to the same check.
-fn local_link(name: &str, target: &str) -> bool {
-    let mut depth = name.split('/').count() - 1;
-    // Once a normal component may itself be a link, ".." is no longer
-    // guaranteed to refer to its lexical parent.
-    let mut nested = false;
-    for part in Path::new(target).components() {
-        match part {
-            Component::ParentDir if depth > 0 && !nested => depth -= 1,
-            Component::Normal(c) if !c.eq_ignore_ascii_case(".git") => nested = true,
-            Component::CurDir => {}
-            _ => return false,
-        }
-    }
-    true
 }
 
 fn parent(root: &Path, name: &str, create: bool) -> io::Result<PathBuf> {
@@ -260,51 +215,8 @@ impl Package {
         self.0.keys().map(Path::new)
     }
 
-    // A document always has one entry, even when empty. A skill has at least
-    // its manifest. Only an explicitly confirmed deletion carries no files.
-    pub(super) fn deleted(&self) -> bool {
-        self.0.is_empty()
-    }
-
     pub(super) fn blank(&self) -> bool {
         matches!(self.0.get(""),Some(Item::File{bytes,..}) if bytes.0.is_empty())
-    }
-
-    pub(super) fn digest(&self) -> ContentHash {
-        ContentHash(Sha256::digest(encode(self)).into())
-    }
-
-    pub(super) fn check(&self, skill: bool) -> io::Result<()> {
-        if self.0.len() > COUNT {
-            return Err(too_large());
-        }
-        if skill && !matches!(self.0.get("SKILL.md"), Some(Item::File { .. })) {
-            return Err(io::Error::other("Missing SKILL.md."));
-        }
-        let mut remaining = LIMIT;
-        for (name, item) in &self.0 {
-            if skill {
-                if !relative(name) {
-                    return Err(invalid());
-                }
-                if let Some((folder, _)) = name.rsplit_once('/')
-                    && !matches!(self.0.get(folder), Some(Item::Folder))
-                {
-                    return Err(invalid());
-                }
-            } else if !name.is_empty() || !matches!(item, Item::File { .. }) {
-                return Err(invalid());
-            }
-            match item {
-                Item::Link(target) if !local_link(name, target) => return Err(invalid()),
-                Item::File { bytes, .. } => remaining = remaining.checked_sub(bytes.0.len()).ok_or_else(too_large)?,
-                _ => {}
-            }
-        }
-        if self.0.is_empty() {
-            return Err(invalid());
-        }
-        Ok(())
     }
 
     fn write(&self, path: &Path, skill: bool) -> io::Result<()> {

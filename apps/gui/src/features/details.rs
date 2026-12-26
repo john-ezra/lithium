@@ -17,17 +17,17 @@ use crate::shown::{PaneOf, Showing};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Context, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, Keystroke, ParentElement,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
+    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
+    px,
 };
 use lithium_client::agents::{self, Agent, AgentGroup, Lineage};
 use lithium_client::client::{Notice, OfThread, Part};
 use lithium_client::conversation::skills::Loaded;
 use lithium_client::conversation::todos;
-use lithium_client::daemons::Page;
 use lithium_client::data::{Thread, Todo};
 use lithium_client::details::{
     self, AccountLimits, Choice, Context as ContextSaid, Cost, Facts, Issue, Listed, PaneRow, PullRequest, Running,
-    RunsOn, Section, Skill, Terminal, Workspace,
+    RunsOn, Section, Skill, Terminal, UnderPool, Workspace,
 };
 use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
@@ -40,6 +40,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// How often what it says of time is said again: how old the limits are, and when each window resets, which the
 /// library says in minutes at the finest.
 const AGAIN: Duration = Duration::from_secs(30);
+
+/// Of a pooled account's window, whose meter takes the room between its name and its percentage.
+const POOLED_WINDOW: Pixels = px(72.);
+const POOLED_PERCENT: Pixels = px(48.);
 
 pub struct Details {
     focus: FocusHandle,
@@ -150,17 +154,17 @@ impl Details {
         let runs_on = super::message_box::runs_on(page, cx)
             .map(|runs| RunsOn { model: runs.model_and_options(), mode: runs.mode });
         let skills = skills.filter(|_| preferences::in_force(cx).loaded_skills.unwrap_or(true));
-        let accounts = match page {
-            Page::Thread(_) => Vec::new(),
-            Page::New(machine) => snapshot
-                .new_thread()
-                .agent
-                .zip(snapshot.offer(machine))
-                .map(|(agent, offered)| offered.provider_accounts(&agent))
-                .unwrap_or_default(),
-        };
         let workspace = showing.views(cx).then(|| Workspace { panes: showing.panes(), changes: showing.changes(cx) });
-        Facts { thread, current, runs_on, accounts, now: now(), skills, workspace }
+        Facts {
+            thread,
+            current,
+            runs_on,
+            offer: snapshot.offer(showing.machine()),
+            starts_on: snapshot.new_thread().agent,
+            now: now(),
+            skills,
+            workspace,
+        }
     }
 }
 
@@ -399,6 +403,14 @@ impl Pen<'_, '_> {
                 self.head(head(age.map(|age| (age, Tone::Muted))));
                 self.row(false, self.gauges(windows), None);
             }
+            Section::PoolLimits { pool, under } => {
+                self.head(head(None));
+                self.row(false, self.account(pool), None);
+                match under {
+                    UnderPool::On(account) => self.row(false, self.account(account), None),
+                    UnderPool::Any(accounts) => self.listed(accounts, |pen, account| (pen.pooled(account), None)),
+                }
+            }
             Section::AccountLimits(accounts) => {
                 self.head(head(None));
                 for account in accounts {
@@ -577,20 +589,42 @@ impl Pen<'_, '_> {
         div().children(windows.into_iter().map(gauge))
     }
 
-    fn account(&self, AccountLimits { name, shows }: AccountLimits) -> Div {
+    fn account(&self, AccountLimits { name, beside, windows, why }: AccountLimits) -> Div {
+        let why = why.map(|why| div().line_height(LINE).text_color(self.colors().muted).child(why));
+        self.account_name(name, beside).child(self.gauges(windows)).children(why)
+    }
+
+    /// An account under its pool: each window on one line, a meter between its name and how much of it is used.
+    fn pooled(&self, AccountLimits { name, beside, windows, .. }: AccountLimits) -> Div {
         let muted = self.colors().muted;
-        let (beside, windows) = match shows {
-            Ok((windows, age)) => (age.map(SharedString::from), Some(windows)),
-            Err(why) => (Some(why.into()), None),
+        let window = |Gauge { name, used, reset }: Gauge| {
+            let Some((used, tone)) = used else {
+                return spread(name, reset).text_color(muted);
+            };
+            let percent = div().w(POOLED_PERCENT).flex_none().text_right().text_color(look::tone(tone, self.cx));
+            div()
+                .flex()
+                .items_center()
+                .line_height(LINE)
+                .child(div().w(POOLED_WINDOW).flex_none().truncate().text_color(muted).child(name))
+                .child(div().flex_1().child(look::meter(used, tone, self.cx)))
+                .child(percent.child(format!("{used}%")))
         };
-        let beside = beside.map(|said| div().text_color(muted).child(said));
-        div().child(spread(name, beside)).children(windows.map(|windows| self.gauges(windows)))
+        self.account_name(name, beside).children(windows.into_iter().map(window))
+    }
+
+    fn account_name(&self, name: String, beside: Option<String>) -> Div {
+        let beside = beside.map(|said| div().text_color(self.colors().muted).child(said));
+        div().child(spread(name, beside))
     }
 
     /// Lit where what it opens shows, with its key at the right.
     fn pane(&self, PaneRow { name, command, open }: PaneRow, key: Option<String>) -> (Div, Option<Choice>) {
         let colors = self.colors();
-        let name = div().text_color(if open { colors.accent } else { colors.foreground }).child(name);
+        let name = match open {
+            true => div().text_color(colors.accent).font_weight(FontWeight::SEMIBOLD).child(name),
+            false => div().text_color(colors.foreground).child(name),
+        };
         let key = key.map(|key| div().text_color(colors.muted).child(key));
         (spread(name, key), Some(Choice::Run(command)))
     }

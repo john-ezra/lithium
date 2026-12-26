@@ -43,10 +43,10 @@ fn opening_lands_in_the_project_last_used_or_else_the_most_recent_of_every_machi
     }
 }
 
-/// A controller is where the user sits and a worker takes only what agents send it: a thread started on either
-/// unasked would run an agent on a machine the user set to start none, and starting `lithium` asks for no machine.
+/// A controller needs another machine to host the thread. A worker can neither start one here nor
+/// use the last project to start one on another machine.
 #[test]
-fn lithium_opens_in_another_machines_project_though_one_on_a_controller_or_a_worker_was_used_last() {
+fn opening_uses_a_project_only_where_this_machine_can_start_a_thread() {
     let list = |folder: &str, active| {
         let (agents, choosing, remembered) = (vec!["test".to_owned()], Vec::new(), Default::default());
         let projects = vec![Project { active: Some(active), ..project(folder) }];
@@ -85,8 +85,12 @@ fn lithium_opens_in_another_machines_project_though_one_on_a_controller_or_a_wor
             ClientMessage::Start(request::Start { folder, .. }) => Some((*machine, folder.clone())),
             _ => None,
         });
-        let wanted = if kind == both { (Machine::HERE, here) } else { (mini, there) };
-        assert_eq!(started, Some((wanted.0, wanted.1.to_owned())), "{kind:?}, with mini {mini_is:?}");
+        let wanted = match kind {
+            MachineKind::Both => Some((Machine::HERE, here.to_owned())),
+            MachineKind::Controller => Some((mini, there.to_owned())),
+            MachineKind::Worker => None,
+        };
+        assert_eq!(started, wanted, "{kind:?}, with mini {mini_is:?}");
     }
 }
 
@@ -98,8 +102,8 @@ fn a_project_removed_from_the_list_while_the_page_drafts_in_it_leaves_the_page_o
     let listed = WholeList { agents, choosing, accounts: Vec::new(), remembered, projects, threads: vec![] };
     app.proxy().send(listed).unwrap();
     settled(&app);
-    app.press("alt+l");
-    app.press("d");
+    crate::testing::shortcut(&app, "v l");
+    crate::testing::shortcut(&app, "p d");
     app.press("right");
     app.press("enter");
     app.press("escape");
@@ -172,13 +176,13 @@ fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or
     };
     app.proxy().send(list("Sort the photos").with_scratch(SCRATCH)).unwrap();
     app.proxy().send(FromMachine { machine: mini, said: list("Read the paper").with_scratch(SCRATCH) }).unwrap();
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     let grouped = settled(&app);
     choose(&app, "Read the paper");
-    app.press("g");
+    crate::testing::shortcut(&app, "t g");
     let retitled = sent.borrow().last().cloned();
     choose(&app, "No project");
-    app.press("d");
+    crate::testing::shortcut(&app, "p d");
     app.press("right");
     app.press("enter");
     let removed = sent.borrow().last().cloned();
@@ -186,9 +190,9 @@ fn what_is_done_in_the_one_no_project_group_goes_to_the_machine_of_the_thread_or
     app.press("enter");
     app.proxy().send(FromMachine { machine: mini, said: thread_given(alone) }).unwrap();
     settled(&app);
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     choose(&app, "No project");
-    app.press("r");
+    crate::testing::shortcut(&app, "p r");
     app.type_text(" of mine");
     app.press("enter");
 
@@ -229,7 +233,7 @@ fn the_projects_of_one_repository_on_two_machines_show_as_one_group_and_one_with
         project: project_of(folder),
         repository: repository.map(str::to_owned),
     };
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     for (machine, request) in repositories_asked() {
         let home = if machine == mini { "/Users/someone" } else { "/home/someone" };
         let projects = vec![
@@ -270,7 +274,7 @@ fn a_project_shows_once_by_its_home_with_a_workers_folder_as_its_checkout_and_a_
         vec![summary(1, checkout, "Port the app", ThreadState::Idle)],
     );
     app.proxy().send(FromMachine { machine: mini, said: far }).unwrap();
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     for (machine, request) in repositories_asked() {
         let folder = if machine == mini { checkout } else { home };
         let repository = Some("github.com/someone/atlas".to_owned());
@@ -278,12 +282,13 @@ fn a_project_shows_once_by_its_home_with_a_workers_folder_as_its_checkout_and_a_
         app.proxy().send(FromMachine { machine, said: lithium_testing::reply(request, Ok(projects)) }).unwrap();
     }
     let grouped = settled(&app);
-    in_settings(&app, &["Projects"]);
+    in_settings(&app, &["Projects", "Atlas"]);
     let settings = settled(&app);
     app.press("escape");
     app.press("escape");
+    app.press("escape");
     choose(&app, "Port the app");
-    app.press("n");
+    crate::testing::shortcut(&app, "t n");
     app.type_text("hello");
     app.press("enter");
     let started = sent.borrow().iter().find_map(|(machine, message)| match message {
@@ -298,7 +303,7 @@ fn a_project_shows_once_by_its_home_with_a_workers_folder_as_its_checkout_and_a_
     assert!(grouped.contains("Fix the list") && grouped.contains("Port the app"), "{grouped}");
     assert_eq!(started, Some((Machine::HERE, home.to_owned())), "{:?}", sent.borrow());
     let entries = settings.lines().filter(|line| line.contains("Remove project")).count();
-    let beside = settings.lines().any(|line| line.contains("Checkout on mini") && line.contains(checkout));
+    let beside = settings.lines().any(|line| line.contains("checkout on mini") && line.contains(checkout));
     assert!(entries == 1 && beside, "{settings}");
 }
 
@@ -319,7 +324,7 @@ fn choosing_another_checkout_pins_the_new_thread_to_its_folder_when_the_preferre
     let local = Project { checkout: true, ..project(here) };
     app.proxy().send(list(local, vec![summary(1, here, "Fix the list", ThreadState::Idle)])).unwrap();
     app.proxy().send(FromMachine { machine: mini, said: list(project(there), vec![]) }).unwrap();
-    app.press("alt+l");
+    crate::testing::shortcut(&app, "v l");
     for (machine, request) in repositories_asked() {
         let folder = if machine == mini { there } else { here };
         let repository = Some("github.com/someone/atlas".to_owned());
@@ -329,7 +334,7 @@ fn choosing_another_checkout_pins_the_new_thread_to_its_folder_when_the_preferre
     settled(&app);
     app.proxy().send(FromMachine { machine: mini, said: dropped() }).unwrap();
     settled(&app);
-    app.press("n");
+    crate::testing::shortcut(&app, "t n");
     let alternatives = settled(&app);
     app.press("enter");
     app.type_text("Check the setup");

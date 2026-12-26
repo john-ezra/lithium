@@ -8,6 +8,7 @@ use std::time::Duration;
 async fn start_alone(client: &mut Client, scratch: &str, first: &str) -> Thread {
     let start = request::Start {
         agent: None,
+        selection: None,
         folder: scratch.to_owned(),
         worktree: None,
         first: Some(first.to_owned()),

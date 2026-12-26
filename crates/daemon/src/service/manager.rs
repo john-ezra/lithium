@@ -17,7 +17,7 @@ pub(super) enum Manager {
 
 const LAUNCHD_ENVIRONMENT: &str = "<key>EnvironmentVariables</key>";
 
-const WRITTEN_BY: &str = "Written by `lithiumd service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, LITHIUM_SERVICE and \
+const WRITTEN_BY: &str = "Written by Lithium's `service install`, with each of LITHIUM_LISTEN, LITHIUM_HOME, LITHIUM_SERVICE and \
                           LITHIUM_SOCKET that was set where it ran, and LITHIUM_LISTEN=tailscale-after-kind where that was not \
                           set and Tailscale is installed, or with --keep-settings those of the service it replaced: to \
                           change them, run it again with every one the service should have. The daemon takes PATH from \
@@ -261,7 +261,7 @@ impl Manager {
         let written = self.environment(&settings);
         let mut written = written.lines();
         match had.iter().find(|line| Some(**line) != written.next()) {
-            Some(line) => Err(format!("{line:?} is not as lithiumd service install writes a setting")),
+            Some(line) => Err(format!("{line:?} is not as Lithium's service install writes a setting")),
             None => Ok(settings),
         }
     }
@@ -277,6 +277,11 @@ impl Manager {
     }
 
     pub(super) fn enabled(self, name: &str) -> Result<bool, String> {
+        let output = self.query(name).output().map_err(|e| format!("Cannot check startup at login: {e}"))?;
+        self.startup_state(name, output)
+    }
+
+    pub(super) fn query(self, name: &str) -> Command {
         let mut command = match self {
             Self::Systemd => {
                 let mut command = Command::new("systemctl");
@@ -294,8 +299,11 @@ impl Manager {
                 command
             }
         };
-        let output =
-            command.stdin(Stdio::null()).output().map_err(|e| format!("Cannot check startup at login: {e}"))?;
+        command.stdin(Stdio::null());
+        command
+    }
+
+    pub(super) fn startup_state(self, name: &str, output: std::process::Output) -> Result<bool, String> {
         let text = String::from_utf8_lossy(&output.stdout);
         match self {
             Self::Systemd => match text.trim() {
@@ -511,7 +519,7 @@ impl Manager {
 
     /// launchd keeps no journal, and this is where macOS keeps a user's logs, as Console shows them. The Task Scheduler
     /// keeps none either, so the daemon's goes beside its task.
-    fn log_file(self, home: &Path, name: &str) -> PathBuf {
+    pub(super) fn log_file(self, home: &Path, name: &str) -> PathBuf {
         match self {
             Self::TaskScheduler => home.join(r"AppData\Local\Lithium").join(format!("{name}.log")),
             Self::Systemd | Self::Launchd => home.join("Library").join("Logs").join(format!("{name}.log")),

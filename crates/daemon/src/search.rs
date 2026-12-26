@@ -1,4 +1,4 @@
-//! Where T3 Code lifts a thread the user has used lately or opened often, Lithium takes the newer thread: it records no
+//! Of threads that match alike the newer comes first, not the one used lately or opened often: the daemon records no
 //! opens, and has the times of a thread's messages only since it began to keep them.
 
 use crate::thread::Thread;

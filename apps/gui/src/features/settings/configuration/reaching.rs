@@ -69,6 +69,7 @@ impl Configures for Reaching<'_> {
     }
 
     fn draft(&mut self, machine: Machine, folder: String, text: String) {
+        self.client.connect(machine);
         self.drafted = Some(Draft { machine, folder, text });
     }
 }

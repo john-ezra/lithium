@@ -1,5 +1,5 @@
-//! A project's setup command, set as T3 Code sets the script that runs when a worktree is made: the command, and
-//! whether the agent waits for it to finish.
+//! A project's setup command, which runs in each new worktree: the command, and whether the agent waits for it to
+//! finish.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;

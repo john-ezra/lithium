@@ -1,5 +1,4 @@
-//! The text is T3 Code's, with Lithium's name and tools in place of its own and what Lithium lacks left out, as
-//! `SOURCES.md` beside this file records.
+//! `SOURCES.md` beside this file records where the text comes from and what was changed in it.
 
 /// `model` and `effort` only where the program takes them from Lithium for each turn rather than choosing them itself.
 pub(crate) struct Guidance<'a> {
@@ -93,20 +92,23 @@ const ORCHESTRATION: [&str; 2] = [
      delegate, or to run fewer, `task_cancel` the extras. Start no replacement.\n\
      - Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). \
      Stop a delegate run you replace or no longer need with `task_cancel`, never `thread_interrupt` on a \
-     `childThreadId`.\n\
+     `childThreadId`. Redirect one that still runs with `thread_send` to its `childThreadId`, which steers its \
+     turn.\n\
      - Before handing back, finish any command whose result the task needs or explicitly register the wait if \
      supported. Servers left running independently do not hold a task open. If asked what is still happening, use \
      the current activity in thread_read or task_status. Distinguish awaited work from other commands.\n\
-     - As a subagent or child, do the work yourself. Start no subagents unless your task says to.",
+     - As a subagent or child, do the work yourself. Start no subagents unless your task says to. A question you \
+     ask goes to the agent that delegated to you: ask only when you cannot go on without the answer.",
     "- `thread_launch` makes new top-level threads, only when the user asks for a new thread. \"Subagent\", \
      \"delegate\", and \"parallel\" never mean one. Worktree thread: set `workspaceStrategy`; it starts from the \
      commit the project's folder is at. Shell worktrees don't bind it, and no checkout setup in its prompt. No \
      `workspaceStrategy`: project root, not your worktree.\n\
      - Given a thread id, `thread_read` it before you answer about it.\n\
      - Another machine: `environment_links` lists linked ones. Pass its `environmentId` to \
-     `orchestrator_capabilities`, to `delegate_task` as `target.environmentId`, and with that machine's `threadId` to \
-     `thread_read`. For setup, use `project_checkout` with that `environmentId` to find this project there. Add a \
-     `folder` to clone or register it. Pass the returned `projectId` as `target.projectId` to `delegate_task`.\n\
+     `orchestrator_capabilities`, to `delegate_task` as `target.environmentId`, to `thread_list`, and with that \
+     machine's `threadId` to `thread_read`, `thread_send`, `thread_wait`, `thread_interrupt`, `queue` and \
+     `pending_request`. For setup, use `project_checkout` with that `environmentId` to find this project there. Add \
+     a `folder` to clone or register it. Pass the returned `projectId` as `target.projectId` to `delegate_task`.\n\
      - Unlinked (\"delegate this to my vps\"): say the user pairs it with `lithium pair`, never ask for a pairing \
      code in chat.\n\
      - For project setup, inspect project_environment for ignored file names and shared choices. Propose the \

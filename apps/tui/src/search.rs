@@ -11,13 +11,12 @@ use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::MarkedSpan;
-use lithium_client::keys::{Command, Hint, Keys};
-use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::keys::{Command, Hint};
+use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::search::SearchResponse;
 use lithium_client::search::{
-    self as searching, Choice, ChoiceKey, Chosen, KeyEntry, KeysOrigin, Offered, Palette, UNASSIGNED, beside,
-    described, field, whose,
+    self as searching, Choice, ChoiceKey, Chosen, KeyEntry, Palette, UNASSIGNED, beside, described, field, whose,
 };
 use opentui::input::KeyEvent;
 use opentui::layout::Length;
@@ -89,12 +88,6 @@ impl Search {
         }
     }
 
-    pub fn show(&mut self, shown: Option<ThreadAt>, offered: Vec<Offered>, settings: bool) {
-        let pages = if settings { settings::Section::searched() } else { Vec::new() };
-        self.palette = Palette::search(offered, pages, shown);
-        self.shown_anew();
-    }
-
     pub fn compact_availability(&mut self, unavailable: Option<&'static str>) -> bool {
         let offered = self.palette.offered_mut();
         let Some(compact) = offered.iter_mut().find(|row| row.command == Command::Compact) else { return false };
@@ -102,14 +95,11 @@ impl Search {
             && std::mem::replace(&mut compact.unavailable, unavailable) != unavailable
     }
 
-    pub fn show_keys(&mut self, from: KeysOrigin, bindings: &Keys) {
-        self.palette = Palette::keys(from, bindings);
-        self.shown_anew();
-    }
-
-    fn shown_anew(&mut self) {
+    pub fn show(&mut self, palette: Palette) {
+        self.palette = palette;
         self.input.placeholder(self.palette.asks());
-        self.input.set_value("");
+        self.input.set_value(self.palette.typed_text());
+        self.typed += 1;
         self.asked = None;
         self.window.to_first();
         self.view.visible(true);
@@ -140,7 +130,7 @@ impl Search {
         }
         // Looking up provider commands can launch the adapter. Only do it for a matching search.
         if !self.palette.is_keys()
-            && !self.palette.typed_text().trim().is_empty()
+            && !self.palette.typed_text().trim_start_matches(searching::ACTIONS_ONLY).trim().is_empty()
             && let Some(at) = self
                 .palette
                 .offered()
@@ -194,7 +184,7 @@ impl Search {
         self.input.in_theme(&theme);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        let title = self.palette.title();
+        let title = if self.opened_by() == Some(Command::Commands) { "Commands" } else { self.palette.title() };
         self.title.set_text(cut_end(app, title, inside));
         let sections = self.palette.sections(list);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect();
@@ -429,7 +419,13 @@ impl Dialog for Search {
     }
 
     fn opened_by(&self) -> Option<Command> {
-        Some(if self.palette.is_keys() { Command::Keys } else { Command::Palette })
+        Some(if self.palette.is_keys() {
+            Command::Keys
+        } else if self.palette.typed_text().starts_with(searching::ACTIONS_ONLY) {
+            Command::Commands
+        } else {
+            Command::Palette
+        })
     }
 
     fn hide(&mut self) {

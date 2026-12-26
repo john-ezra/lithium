@@ -13,10 +13,10 @@ mod write;
 use crate::accounts::{LaunchSetup, ProviderGeneration};
 use crate::agent::item::{self, Key};
 use crate::agent::{
-    Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, Turn, TurnFailed, TurnFuture, TurnStart,
-    WakeFuture,
+    Agent, Asker, Commander, Conversation, EndedFuture, FromUser, Lister, SignInCheck, Turn, TurnFailed, TurnFuture,
+    TurnStart, WakeFuture, email,
 };
-use crate::child::group::{Groups, OutputLimits};
+use crate::child::group::{CapturedOutput, Groups, OutputLimits};
 use crate::child::{ANSWER_WITHIN, Adapter, LineWait};
 use crate::goal::{self, Plan};
 use crate::guidance::{Guidance, Tools};
@@ -32,7 +32,7 @@ use agent_client_protocol_schema::v1::{
 };
 use lithium_protocol::{
     AcceptedAnswers, Answer, CommandList, Goal, GoalStatus, ItemId, ItemKind, Limit, Model, ModelList, Selection,
-    TaskStatus, ThreadId,
+    SignIn, TaskStatus, ThreadId,
 };
 use rpc::{Calls, Incoming, Refusal, Unreadable};
 use serde::Serialize;
@@ -66,8 +66,8 @@ pub struct Antigravity {
     asking: Arc<tokio::sync::Mutex<Option<ModelsFailure>>>,
     offered: Arc<Mutex<CommandsByFolder>>,
     launching: LaunchSetup,
-    /// Run as `agy usage --json`; `None` where this `agy` cannot be asked.
-    usage: Option<&'static str>,
+    /// Standalone queries are available only with the installed CLI.
+    program: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -105,20 +105,46 @@ impl CommandsByFolder {
     }
 }
 
-const USAGE_WITHIN: Duration = Duration::from_secs(30);
-
-const USAGE_MOST: usize = 64 * 1024;
-
-async fn limits(program: &'static str, groups: Groups) -> Option<Vec<Limit>> {
+async fn query(program: &'static str, groups: Groups, args: [&str; 2]) -> Option<CapturedOutput> {
     let mut command = Command::new(lithium_protocol::program_named(program, None));
-    command.args(["usage", "--json"]).current_dir(std::env::current_dir().ok()?);
+    command.args(args).current_dir(std::env::current_dir().ok()?);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Asked in the background, it is never to update itself.
     command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-    let started = groups.start_alone("Antigravity's agy usage", &mut command).ok()?;
-    let kept = OutputLimits { stdout: USAGE_MOST, stderr: 0 };
-    let written = started.output_when(tokio::time::sleep(USAGE_WITHIN), kept).await.ok()?;
-    (written.status.success() && !written.cut).then(|| usage::limits(&written.stdout))?
+    let started = groups.start_alone("Antigravity's agy", &mut command).ok()?;
+    let kept = OutputLimits { stdout: 64 * 1024, stderr: 2048 };
+    let written = started.output_when(tokio::time::sleep(Duration::from_secs(30)), kept).await.ok()?;
+    (!written.cut).then_some(written)
+}
+
+async fn limits(program: &'static str, groups: Groups) -> Option<Vec<Limit>> {
+    let written = query(program, groups, ["usage", "--json"]).await?;
+    written.status.success().then(|| usage::limits(&written.stdout))?
+}
+
+async fn sign_in(program: &'static str, groups: Groups) -> SignIn {
+    let Some(written) = query(program, groups, ["login", "--status"]).await else { return SignIn::Unavailable };
+    let stdout = String::from_utf8_lossy(&written.stdout);
+    let stderr = String::from_utf8_lossy(&written.stderr);
+    let mut lines = stdout.lines().chain(stderr.lines()).map(str::trim);
+    if !written.status.success() {
+        // Older programs can reject --status. Only an explicit answer means signed out.
+        return if written.status.code() == Some(1) && lines.any(|line| line.starts_with("Error: not signed in")) {
+            SignIn::SignedOut
+        } else {
+            SignIn::Unavailable
+        };
+    }
+    for line in lines {
+        if let Some(who) = line.strip_prefix("Signed in as ") {
+            let address = who.split_once(" (").map_or_else(|| who.trim_end_matches('.'), |(address, _)| address);
+            return email(address).unwrap_or(SignIn::SignedIn);
+        }
+        if line.starts_with("Signed in via Gemini API key") || line.starts_with("Signed in (Gemini API key") {
+            return SignIn::ApiKey;
+        }
+    }
+    SignIn::SignedIn
 }
 
 const NOT_SIGNED_IN: &str = "Antigravity is not signed in, so it did not say which models it offers. Run `agy` in a \
@@ -165,7 +191,7 @@ impl Antigravity {
             asking: Arc::default(),
             offered: Arc::default(),
             launching: LaunchSetup::default(),
-            usage: None,
+            program: None,
         }
     }
 
@@ -192,7 +218,7 @@ impl Antigravity {
             asking: Arc::default(),
             offered: Arc::default(),
             launching: LaunchSetup::default(),
-            usage: None,
+            program: None,
         }
     }
 
@@ -267,8 +293,8 @@ impl Antigravity {
         Ok(said)
     }
 
-    /// Its skills are the prompts a session offers as commands. T3 Code lists none, finding skills only by reading
-    /// Antigravity's own files, which Lithium does not.
+    /// Its skills are the prompts a session offers as commands. Lithium does not read Antigravity's own files to
+    /// find any.
     pub fn commander(&self) -> Commander {
         let offered = Arc::clone(&self.offered);
         Arc::new(move |folder| {
@@ -288,12 +314,17 @@ impl Antigravity {
             agy.arg("acp");
             agy
         });
-        Self { usage: Some("agy"), ..agy }
+        Self { program: Some("agy"), ..agy }
     }
 
     pub fn asker(&self) -> Option<Asker> {
-        let (program, groups) = (self.usage?, self.groups.clone());
-        Some(Arc::new(move || Box::pin(limits(program, groups.clone()))))
+        let (program, groups) = (self.program?, self.groups.clone());
+        Some(Arc::new(move |_| Box::pin(limits(program, groups.clone()))))
+    }
+
+    pub fn sign_in(&self) -> Option<SignInCheck> {
+        let (program, groups) = (self.program?, self.groups.clone());
+        Some(Arc::new(move || Box::pin(sign_in(program, groups.clone()))))
     }
 
     pub async fn stop(&self) {
@@ -388,7 +419,13 @@ impl Connection {
                 awaited = self.adapter.awaiting(Some(&owed)) => awaited,
                 action = turn.from_user() => match action {
                     FromUser::Interrupt => return Err(CallFailure::Interrupted),
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
+                    FromUser::Answer { .. }
+                    | FromUser::Reply { .. }
+                    | FromUser::Steer(_)
+                    | FromUser::Notice(_)
+                    | FromUser::ReadNow(_) => {
+                        continue;
+                    }
                 },
             };
             let line = match awaited {
@@ -514,7 +551,13 @@ impl Connection {
                     FromUser::Interrupt => return Err(TurnFailed(INTERRUPTED.to_owned())),
                     // The turn has asked nothing yet, so no answer or reply comes; were one to, the wait goes on. Nor
                     // has it taken up the message, so no message is sent into it.
-                    FromUser::Answer { .. } | FromUser::Reply { .. } | FromUser::Steer(_) => continue,
+                    FromUser::Answer { .. }
+                    | FromUser::Reply { .. }
+                    | FromUser::Steer(_)
+                    | FromUser::Notice(_)
+                    | FromUser::ReadNow(_) => {
+                        continue;
+                    }
                 },
             };
             return Ok(written.ok().map(|()| id));
@@ -530,9 +573,8 @@ fn mcp_server(tools: &Server) -> McpServer {
 
 const TOOL_SERVER: &str = "lithium";
 
-/// All of Lithium's guidance goes in the session's prompt, where it stays through a compaction; T3 Code adds only how
-/// to link pull requests there and sends the rest with the user's message. It names no model: the prompt is set as the
-/// session opens, and the user may change the model after.
+/// All of Lithium's guidance goes in the session's prompt, where it stays through a compaction. It names no model: the
+/// prompt is set as the session opens, and the user may change the model after.
 fn appending(tools: Tools) -> Meta {
     let guidance = Guidance { harness: "Antigravity", model: None, effort: None, tools }.text();
     Meta::from_iter([("antigravity".to_owned(), serde_json::json!({"systemPrompt": {"append": guidance}}))])
@@ -825,8 +867,10 @@ impl AntigravityAgent {
                                 prompts.push_back((id, Some(message)));
                             }
                         }
-                        // One this `agy` would not take into the turn waits for a turn of its own.
-                        FromUser::Steer(_) => {}
+                        FromUser::ReadNow(message) => turn.restart_with(message),
+                        // One this `agy` would not take into the turn waits for a turn of its own. So does every
+                        // notice: the prompt that would carry it ends the one that runs, which is the user's to do.
+                        FromUser::Steer(_) | FromUser::Notice(_) => {}
                     }
                     continue;
                 }
@@ -1009,7 +1053,7 @@ async fn apply(
 impl Agent for AntigravityAgent {
     /// Only as `agy usage` is asked, outside any turn.
     fn hears_limits(&self) -> bool {
-        self.antigravity.usage.is_some()
+        self.antigravity.program.is_some()
     }
 
     fn ended(&self, thread: ThreadId) -> EndedFuture {

@@ -1,5 +1,6 @@
 //! Every read goes through the user's own `gh`. What a watch has told is kept with the link, so each change is told
-//! once, across the daemon's restarts too.
+//! once, across the daemon's restarts too. News that comes during a turn waits for the turn's end, when the pull request
+//! is read again and told as it then stands, so that the agent hears nothing its own turn overtook.
 
 use crate::daemon::Daemon;
 use crate::github::Target;
@@ -90,7 +91,6 @@ fn evaluate(watch: &PullRequestWatch, read: &PullRequestDetails, now: u64) -> Re
     let kept = |list: &Vec<String>| if head_moved { Vec::new() } else { list.clone() };
     let (mut failed_checks, mut passed_checks, mut owed_checks) =
         (kept(&watch.failed_checks), kept(&watch.passed_checks), kept(&watch.owed_checks));
-    let owed_before = owed_checks.clone();
     let (mut passed, mut approval_told) = (!head_moved && watch.passed, !head_moved && watch.approval_told);
     let pending_at_start = watch.checks_pending == Some(true);
     let mut checks_pending = !head_moved && watch.checks_pending.unwrap_or(watch.checks_awaited_since.is_some());
@@ -126,47 +126,42 @@ fn evaluate(watch: &PullRequestWatch, read: &PullRequestDetails, now: u64) -> Re
         // Required checks can finish between reads, so new names are news; with none required, more advisory checks
         // are not.
         let gate_grew = !required.is_empty() && gate_names.iter().any(|name| !told.contains(name));
-        // Other checks still running when the required ones passed are owed one wake once all settle.
-        let owed: Vec<String> = match passed_now && passed {
-            true => checks
-                .iter()
-                .filter(|check| check.required != Some(true) && owed_checks.contains(&check.name))
-                .map(|check| check.name.clone())
-                .collect(),
-            false => Vec::new(),
+        let gate_failed = gate.iter().any(|check| check.failed());
+        let newly_passed = passed_now && (!passed || gate_grew);
+        let finished = awaiting.is_empty() && checks.iter().all(|check| check.status != "pending");
+        // Checks running as the watch began that have since finished are news; what had finished by then is not.
+        let news = !baseline || (pending_at_start && finished);
+        if newly_passed && news {
+            changes.push(Change::ChecksPassed { count: gate.len(), required: !required.is_empty() });
+        }
+        // A failed check that ran again is waited on, as one still running is.
+        let reran = |name: &String| failed_before.contains(name) && !failed_checks.contains(name);
+        let owed = |check: &&Check| match newly_passed {
+            true => check.status == "pending" || check.failed(),
+            false => check.required != Some(true) && (owed_checks.contains(&check.name) || reran(&check.name)),
         };
-        let settled = failed.is_empty() && awaiting.is_empty() && checks.iter().all(|check| check.status != "pending");
-        owed_checks.clone_from(&owed);
-        if passed_now && (!passed || gate_grew) {
-            // Checks running as the watch began that have since passed are news; a gate already passed then is not.
-            if !baseline || (pending_at_start && settled) {
-                changes.push(Change::ChecksPassed { count: gate.len(), required: !required.is_empty() });
+        owed_checks = if passed_now {
+            names(&checks.iter().copied().filter(owed).collect::<Vec<_>>())
+        } else if gate_failed {
+            // A failed gate never sends the passed wake, so a new failure owes this one, unless the failed wake
+            // already names every check.
+            let untold = !newly_failed.is_empty() && newly_failed.len() < checks.len();
+            let owes = untold || !owed_checks.is_empty() || failed_before.iter().any(reran);
+            if owes { failed_checks.clone() } else { Vec::new() }
+        } else {
+            Vec::new()
+        };
+        if finished {
+            if news && !owed_checks.is_empty() {
+                changes.push(match failed.is_empty() {
+                    true => Change::ChecksPassed { count: checks.len(), required: false },
+                    false => Change::ChecksFinished {
+                        passed: checks.iter().filter(|check| check.status == "success").count(),
+                        failing: failed.iter().map(|check| (*check).clone()).collect(),
+                    },
+                });
             }
-            owed_checks = match required.is_empty() {
-                true => Vec::new(),
-                false => checks
-                    .iter()
-                    .filter(|check| check.required != Some(true) && check.status == "pending")
-                    .map(|check| check.name.clone())
-                    .collect(),
-            };
-        } else if settled && !owed.is_empty() {
-            changes.push(Change::ChecksPassed { count: checks.len(), required: false });
-            owed_checks = Vec::new();
-        } else if gate.iter().any(|check| check.failed()) {
-            // A failed gate never sends the passed wake. A failure seen while other checks still run, or a failed
-            // check that ran again, owes one wake once every check has finished.
-            let rerun = failed_before.iter().any(|name| !failed_checks.contains(name));
-            let running = checks.iter().any(|check| matches!(check.status, "pending" | "action-required"));
-            if running {
-                if !owed_before.is_empty() || rerun || !newly_failed.is_empty() {
-                    owed_checks.clone_from(&failed_checks);
-                }
-            } else if !owed_before.is_empty() || rerun {
-                let passed = checks.iter().filter(|check| check.status == "success").count();
-                let failing = failed.iter().map(|check| (*check).clone()).collect();
-                changes.push(Change::ChecksFinished { passed, failing });
-            }
+            owed_checks.clear();
         }
         passed = passed_now;
         passed_checks = if passed_now { gate_names } else { Vec::new() };
@@ -538,17 +533,31 @@ struct ActiveWatch {
     watch: PullRequestWatch,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scope {
+    All,
+    /// Those yet to be read, or whose news a turn kept from being told.
+    Owed,
+}
+
+fn key(host: &str, repository: &str, number: u64) -> String {
+    format!("{host}/{repository}#{number}")
+}
+
 pub(crate) async fn run(daemon: Arc<Daemon>) {
     let mut memory = Memory::default();
     let mut sweeps = tokio::time::interval(SWEEP);
     sweeps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        sweeps.tick().await;
-        look(&daemon, &mut memory, now()).await;
+        let scope = tokio::select! {
+            _ = sweeps.tick() => Scope::All,
+            () = daemon.syncing().watcher_free.notified() => Scope::Owed,
+        };
+        look(&daemon, &mut memory, scope, now()).await;
     }
 }
 
-pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
+pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now: u64) {
     let mut groups: Vec<(String, Target, Vec<ActiveWatch>)> = Vec::new();
     for thread in daemon.threads() {
         for link in thread.pull_requests().links() {
@@ -560,7 +569,7 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
                 continue;
             }
             let Some(target) = target_of(&link) else { continue };
-            let key = format!("{}/{}#{}", link.host, link.repository, link.number);
+            let key = key(&link.host, &link.repository, link.number);
             let watched = ActiveWatch { thread: thread.clone(), link, watch };
             match groups.iter_mut().find(|(held, ..)| *held == key) {
                 Some((.., members)) => members.push(watched),
@@ -588,6 +597,9 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
     };
     for (key, target, members) in groups {
         let kept = memory.0.entry(key).or_default();
+        if scope == Scope::Owed && kept.read_at.is_some() {
+            continue;
+        }
         let git = daemon.git();
         let folders: Vec<_> = members.iter().map(|member| PathBuf::from(member.thread.folder())).collect();
         let folder = target.folder_for_link(git, folders).await;
@@ -646,7 +658,11 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, now: u64) {
         }
     }
     for (thread, reads) in found {
-        thread.pull_requests().read_watches(reads);
+        for (host, repository, number) in thread.pull_requests().read_watches(reads) {
+            if let Some(kept) = memory.0.get_mut(&key(&host, &repository, number)) {
+                kept.read_at = None;
+            }
+        }
     }
 }
 

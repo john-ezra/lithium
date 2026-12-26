@@ -1,108 +1,92 @@
-//! Launch options, shown in Settings in place of the providers' page as the terminal interface shows its accounts
-//! dialog over Settings: each provider's presets of this machine's daemon, with their launch arguments, renamed, added,
-//! edited and removed as the daemon takes the change, each account's row saying how much of its limits is used. Lithium
-//! offers no sign-in: each provider's own program signs in.
+//! Launch options stay on the selected machine as conversations and connections change.
 
+use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED, titled};
 use super::{Act, Line, Mark, Settings};
 use crate::conversation::now_ms;
 use crate::daemons::Daemons;
+use crate::dialog;
 use crate::feature::Confirmation;
 use crate::keys::Hint;
 use crate::look::{self, UNIT};
 use crate::measure::Shaped;
 use gpui::{
-    App, AppContext, Context, Div, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle, Keystroke,
-    ParentElement, Pixels, Styled, StyledText, Window, canvas, div, px,
+    App, Context, Div, FocusHandle, FontWeight, HighlightStyle, Keystroke, ParentElement, Pixels, Styled, StyledText,
+    Window, canvas, div, px,
 };
-use gpui_component::input::InputState;
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::limits::{self, Form};
 use lithium_client::machine::Machine;
 use lithium_client::models::provider_name;
+use lithium_client::pool;
 use lithium_client::response::Response;
-use lithium_client::settings::{LaunchAsk, removal_question};
+use lithium_client::settings::Choice;
+use lithium_client::settings::launch::{self, Action, LaunchAsk};
+use std::cell::Cell;
+use std::rc::Rc;
 
-/// A row of the page: an account, or its launch arguments, by the account's place as listed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Row {
-    Account(usize),
-    Arguments(usize),
-}
+pub type Row = launch::Row<usize>;
 
 pub struct Accounts {
+    machine: Machine,
+    options: launch::Options,
     /// What is asked, and of which account by its id, or of which provider for a new preset.
     asking: Option<(LaunchAsk, String)>,
-    /// The field the answer is typed in.
-    field: Entity<InputState>,
+    typing: Typing,
     /// The changes asked, by ticket.
     changing: Vec<Ticket>,
     said: Option<String>,
-    /// The account a removal was asked to confirm, by id.
-    removing: Option<String>,
+    /// The removal asked to be confirmed.
+    removing: Option<AccountChange>,
     /// How wide an account's row has for its name and its limits, as last laid out.
-    room: Pixels,
+    room: Rc<Cell<Pixels>>,
 }
 
 /// This machine's accounts, in the order shown.
-fn accounts(cx: &App) -> Vec<Account> {
-    let offer = Daemons::global(cx).snapshot().offer(Machine::HERE);
+fn accounts(machine: Machine, cx: &App) -> Vec<Account> {
+    let offer = Daemons::global(cx).snapshot().offer(machine);
     limits::by_provider(offer.map(|offer| offer.accounts).unwrap_or_default())
 }
 
-impl Accounts {
-    pub fn new(window: &mut Window, cx: &mut App) -> Self {
-        let field = cx.new(|cx| InputState::new(window, cx));
-        Self { asking: None, field, changing: Vec::new(), said: None, removing: None, room: px(0.) }
+/// The row marked, where it is one of the launch options.
+fn row_of(marked: Option<Act>) -> Option<Row> {
+    match marked {
+        Some(Act::Account(row)) => Some(row),
+        _ => None,
     }
+}
 
-    pub fn lines(&self, cx: &App) -> Vec<Line> {
-        let mut lines = Vec::new();
-        let mut provider = None;
-        for (at, account) in accounts(cx).iter().enumerate() {
-            if provider != Some(account.provider.clone()) {
-                provider = Some(account.provider.clone());
-                lines.push(Line::Heading(provider_name(&account.provider).to_owned()));
-            }
-            let row = |row, name: &str, said: String| Line::Choice {
-                mark: Mark::Act(Act::Account(row)),
-                name: name.to_owned(),
-                said,
-                chosen: false,
-            };
-            lines.push(row(Row::Account(at), &account.name, String::new()));
-            if let Some(arguments) = &account.arguments {
-                let said = if arguments.is_empty() { "none".to_owned() } else { arguments.clone() };
-                lines.push(row(Row::Arguments(at), "Launch arguments", said));
-            }
+impl Accounts {
+    pub fn new(machine: Machine, window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            machine,
+            options: launch::Options::default(),
+            asking: None,
+            typing: Typing::new(window, cx),
+            changing: Vec::new(),
+            said: None,
+            removing: None,
+            room: Rc::new(Cell::new(px(0.))),
         }
-        if lines.is_empty() {
-            lines.push(Line::Said("No presets yet.".to_owned()));
-        }
-        lines
     }
 
     /// The row of the account listed `at`, named `name`: as much of how much of its limits is used as fits beside its
     /// whole name, at the row's right, in the client library's order of forms, as the terminal interface's row says it.
-    pub fn account(&self, at: usize, name: &str, window: &Window, cx: &Context<Settings>) -> Div {
+    fn account(&self, at: usize, name: &str, window: &Window, cx: &Context<Settings>) -> Div {
         let gap = UNIT * 4.;
         let measure = Shaped::new(FontWeight::NORMAL, window, cx);
-        let room = f32::from(self.room - gap).max(0.) as usize;
+        let room = f32::from(self.room.get() - gap).max(0.) as usize;
         let name = look::one_line(name);
-        let said = accounts(cx).get(at).map(|account| limits::text(&account.limits, now_ms() / 1000));
+        let offer = Daemons::global(cx).snapshot().offer(self.machine);
+        let said = accounts(self.machine, cx)
+            .get(at)
+            .map(|account| pool::text(&account.id, &account.limits, offer.as_ref(), now_ms() / 1000));
         let form = said.as_ref().and_then(|said| said.beside(&name, room, &measure));
-        let settings = cx.entity().downgrade();
+        let (held, settings) = (self.room.clone(), cx.entity().downgrade());
         // Measured as the window draws, when a notice to draw again goes unheard, so it is sent once the frame is done.
         let measured = canvas(
             move |bounds, _, cx| {
-                let moved = settings.update(cx, |settings, _| match &mut settings.accounts {
-                    Some(accounts) if accounts.room != bounds.size.width => {
-                        accounts.room = bounds.size.width;
-                        true
-                    }
-                    _ => false,
-                });
-                if moved.unwrap_or(false) {
+                if held.replace(bounds.size.width) != bounds.size.width {
                     cx.defer(move |cx| _ = settings.update(cx, |_, cx| cx.notify()));
                 }
             },
@@ -124,148 +108,182 @@ impl Accounts {
         div().w_full().flex().gap(UNIT * 2.).child(div().w(UNIT * 3.).flex_none()).child(row)
     }
 
-    pub fn typing(&self) -> bool {
-        self.asking.is_some()
-    }
-
-    /// Whether something is typed where a launch option is asked.
-    pub fn has_input(&self, cx: &App) -> bool {
-        self.asking.is_some() && !self.field.read(cx).value().is_empty()
-    }
-
-    pub fn take_said(&mut self) -> Option<String> {
-        self.said.take()
-    }
-
-    /// What is asked, and the field its answer is typed in, which has the keys while it is asked.
-    pub fn prompt(&self, cx: &App) -> Option<(String, &Entity<InputState>)> {
-        let (asking, id) = self.asking.as_ref()?;
-        let accounts = accounts(cx);
-        let account = accounts.iter().find(|account| account.id == *id);
-        let of = match asking {
-            LaunchAsk::NewName => provider_name(account.map_or(id.as_str(), |account| &account.provider)).to_owned(),
-            _ => account.map_or_else(String::new, |account| account.name.clone()),
-        };
-        Some((asking.question(&of), &self.field))
-    }
-
-    /// The field's focus, while something is asked.
-    pub fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
-        self.asking.as_ref().map(|_| self.field.read(cx).focus_handle(cx))
-    }
-
-    /// Asks it, with the answer as it stands typed in the field, which takes the keys.
+    /// Asks it, with the answer as it stands typed in the field.
     fn ask(&mut self, asking: LaunchAsk, of: String, typed: String, window: &mut Window, cx: &mut App) {
         self.asking = Some((asking, of));
-        self.field.update(cx, |field, cx| field.set_value(typed, window, cx));
-        window.focus(&self.field.focus_handle(cx), cx);
+        self.typing.start(typed, window, cx);
     }
 
-    /// Enter on a row: its arguments are edited.
-    pub fn chose(&mut self, row: Row, window: &mut Window, cx: &mut App) {
-        if let Row::Arguments(at) = row
-            && let Some(account) = accounts(cx).get(at).cloned()
-        {
-            let typed = account.arguments.unwrap_or_default();
-            self.ask(LaunchAsk::Arguments, account.id, typed, window, cx);
+    fn choose(&mut self, row: Row, inherit: bool, window: &mut Window, cx: &mut App) {
+        let accounts = accounts(self.machine, cx);
+        let Some(account) = accounts.get(*row.account()) else { return };
+        match self.options.choose(&row, account, inherit) {
+            Some(Action::Ask(ask, target, text)) => self.ask(ask, target, text, window, cx),
+            Some(Action::Change(change)) => self.change(change, cx),
+            None => {}
+        }
+    }
+
+    fn change(&mut self, change: AccountChange, cx: &App) {
+        let daemons = Daemons::global(cx);
+        let up = daemons.snapshot().machines().iter().any(|host| host.machine == self.machine && host.down.is_none());
+        match daemons.client().filter(|_| up) {
+            Some(client) => self.changing.push(client.change_account(self.machine, change)),
+            None => self.said = Some(UNREACHED.to_owned()),
+        }
+    }
+}
+
+impl MachinePage for Accounts {
+    fn opened_by(&self) -> Choice {
+        Choice::Accounts(self.machine)
+    }
+
+    fn title(&self, cx: &App) -> String {
+        titled("Launch options", self.machine, cx)
+    }
+
+    fn lines(&self, cx: &App) -> Vec<Line> {
+        let mut lines = Vec::new();
+        let mut provider = None;
+        for (at, account) in accounts(self.machine, cx).iter().enumerate() {
+            if provider != Some(account.provider.clone()) {
+                provider = Some(account.provider.clone());
+                lines.push(Line::Heading(provider_name(&account.provider).to_owned()));
+            }
+            lines.extend(self.options.lines(account, at).into_iter().map(|launch::Line { row, name, said }| {
+                Line::Choice { mark: Mark::Act(Act::Account(row)), name, said, chosen: false }
+            }));
+        }
+        if lines.is_empty() {
+            lines.push(Line::Said("No presets yet.".to_owned()));
+        }
+        lines
+    }
+
+    fn row(&self, act: Act, name: &str, said: &str, window: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>) {
+        let name = match act {
+            Act::Account(Row::Account(of)) => self.account(of, name, window, cx),
+            Act::Account(row) => {
+                dialog::valued(false, name.to_owned(), said.to_owned(), cx).pl(UNIT * 5. * f32::from(row.depth()))
+            }
+            _ => dialog::valued(false, name.to_owned(), said.to_owned(), cx),
+        };
+        (name, Vec::new())
+    }
+
+    fn chose(&mut self, act: Act, window: &mut Window, cx: &mut App) {
+        if let Act::Account(row) = act {
+            self.choose(row, false, window, cx);
         }
     }
 
     /// A letter on the row marked: `a` adds a preset of its provider, `r` renames it, `d` removes it, as confirmed.
-    /// While something is asked, Enter answers it and Escape lets it go, and the field types every other key. Says
-    /// whether it took the key, and what to confirm.
-    pub fn key(
+    fn key(
         &mut self,
         keystroke: &Keystroke,
-        row: Option<Row>,
+        marked: Option<Act>,
         window: &mut Window,
         cx: &mut App,
     ) -> (bool, Option<Confirmation>) {
-        if let Some((asking, of)) = &self.asking {
-            let plain = !keystroke.modifiers.modified();
-            match keystroke.key.as_str() {
-                "escape" if plain => self.asking = None,
-                "enter" if plain => {
-                    let (of, typed) = (of.clone(), self.field.read(cx).value().to_string());
-                    let change = match asking {
-                        LaunchAsk::NewName => AccountChange::Add { provider: of, name: typed },
-                        LaunchAsk::Rename => AccountChange::Rename { account: of, name: typed },
-                        LaunchAsk::Arguments => AccountChange::SetArguments { account: of, arguments: typed },
-                    };
-                    self.asking = None;
-                    self.change(change, cx);
+        if let Some((asking, of)) = self.asking.take() {
+            // Nothing this page asks is a secret.
+            match self.typing.key(keystroke, false, cx) {
+                Keyed::LetGo => {}
+                Keyed::Given(typed) => match asking.change(of.clone(), typed) {
+                    Ok(change) => self.change(change, cx),
+                    Err(why) => (self.said, self.asking) = (Some(why), Some((asking, of))),
+                },
+                Keyed::Masked(_) | Keyed::Field => {
+                    self.asking = Some((asking, of));
+                    return (false, None);
                 }
-                _ => return (false, None),
             }
             return (true, None);
         }
-        let Some(Row::Account(at)) = row else { return (false, None) };
-        let Some(account) = accounts(cx).get(at).cloned() else { return (false, None) };
-        match keystroke.key.as_str() {
-            "a" if account.arguments.is_some() => {
+        let row = row_of(marked);
+        if let Some(row @ Row::Preference(..)) = row
+            && keystroke.key == "r"
+            && !keystroke.modifiers.modified()
+        {
+            self.choose(row, true, window, cx);
+            return (true, None);
+        }
+        let Some(row) = row else { return (false, None) };
+        let Some(account) = accounts(self.machine, cx).get(*row.account()).cloned() else { return (false, None) };
+        match (row, keystroke.key.as_str()) {
+            (Row::Account(_), "a") if account.arguments.is_some() => {
                 self.ask(LaunchAsk::NewName, account.provider, String::new(), window, cx);
             }
-            "r" => self.ask(LaunchAsk::Rename, account.id, account.name, window, cx),
-            "d" if !account.is_first() => {
-                self.removing = Some(account.id.clone());
-                let provider = provider_name(&account.provider);
-                let question = removal_question(provider, &account.name);
-                let confirmation = Confirmation::new(question, "", ["Keep", "Remove"]);
-                return (true, Some(confirmation));
+            (row, "r") if row.renames(&account) => {
+                self.ask(LaunchAsk::Rename, account.id, account.name, window, cx);
+            }
+            (_, "d") => {
+                let Some((change, question)) = row.removal(&account) else { return (false, None) };
+                self.removing = Some(change);
+                return (true, Some(Confirmation::new(question, "", ["Keep", "Remove"])));
             }
             _ => return (false, None),
         }
         (true, None)
     }
 
-    /// The removal asked was confirmed.
-    pub fn forget_asked(&mut self) {
+    fn hints(&self, marked: Option<Act>, cx: &App) -> Vec<Hint> {
+        if let Some((ask, _)) = &self.asking {
+            let blank = self.typing.is_blank(false, cx);
+            return vec![Hint::own("enter", ask.submit(blank)), Hint::own("esc", "cancel")];
+        }
+        let Some(row) = row_of(marked) else { return Vec::new() };
+        accounts(self.machine, cx).get(*row.account()).map(|account| row.hints(account)).unwrap_or_default()
+    }
+
+    fn asks(&self) -> bool {
+        self.asking.is_some()
+    }
+
+    fn prompt(&self, cx: &App) -> Option<Prompt<'_>> {
+        let (asking, id) = self.asking.as_ref()?;
+        let accounts = accounts(self.machine, cx);
+        let account = accounts.iter().find(|account| account.id == *id);
+        let of = match asking {
+            LaunchAsk::NewName | LaunchAsk::NewAccount => {
+                provider_name(account.map_or(id.as_str(), |account| &account.provider)).to_owned()
+            }
+            _ => account.map_or_else(String::new, |account| account.name.clone()),
+        };
+        Some(Prompt { question: asking.question(&of), typed: self.typing.shown(false), about: None })
+    }
+
+    fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
+        self.asking.as_ref().map(|_| self.typing.focus(cx))
+    }
+
+    fn has_input(&self, cx: &App) -> bool {
+        self.asking.is_some() && self.typing.has_input(cx)
+    }
+
+    fn take_said(&mut self) -> Option<String> {
+        self.said.take()
+    }
+
+    fn forget_asked(&mut self) {
         self.removing = None;
     }
 
-    pub fn confirmed(&mut self, cx: &App) {
-        if let Some(account) = self.removing.take() {
-            self.change(AccountChange::Remove { account }, cx);
+    fn confirmed(&mut self, cx: &App) {
+        if let Some(change) = self.removing.take() {
+            self.change(change, cx);
         }
     }
 
-    fn change(&mut self, change: AccountChange, cx: &App) {
-        let daemons = Daemons::global(cx);
-        let up = daemons.snapshot().machines().first().is_some_and(|here| here.down.is_none());
-        match daemons.client().filter(|_| up) {
-            Some(client) => self.changing.push(client.change_account(Machine::HERE, change)),
-            None => self.said = Some("Cannot change it: the daemon could not be reached.".to_owned()),
-        }
-    }
-
-    pub fn answered(&mut self, ticket: Ticket, outcome: &Outcome) -> Option<String> {
+    fn answered(&mut self, ticket: Ticket, outcome: &Outcome) -> Option<String> {
         let at = self.changing.iter().position(|asked| *asked == ticket)?;
         self.changing.remove(at);
         match outcome {
             Outcome::Response(Response::Refused(why)) => Some(format!("Cannot change it: {why}")),
-            Outcome::Dropped | Outcome::NotSent(_) => {
-                Some("Cannot change it: the connection dropped before the daemon answered.".to_owned())
-            }
+            Outcome::Dropped | Outcome::NotSent(_) => Some(DROPPED.to_owned()),
             _ => None,
         }
-    }
-
-    /// The keys of the row marked, or of what is asked.
-    pub fn hints(&self, row: Option<Row>, cx: &App) -> Vec<Hint> {
-        if self.asking.is_some() {
-            return vec![Hint::own("enter", "save"), Hint::own("esc", "cancel")];
-        }
-        let Some(Row::Account(at)) = row else { return Vec::new() };
-        let Some(account) = accounts(cx).get(at).cloned() else { return Vec::new() };
-        let mut keys = Vec::new();
-        if account.arguments.is_some() {
-            keys.push(Hint::own("a", "add preset"));
-        }
-        keys.push(Hint::own("r", "rename"));
-        if !account.is_first() {
-            keys.push(Hint::own("d", "remove"));
-        }
-        keys
     }
 }
 

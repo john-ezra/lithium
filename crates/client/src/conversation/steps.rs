@@ -37,7 +37,6 @@ fn asked_about(thread: &Thread) -> HashSet<ItemId> {
     open.filter_map(|item| item.request.as_ref()?.call).collect()
 }
 
-/// T3 Code's `timelineRowEntries`. Its kinds of tool call that a mode can hide are all [`ItemKind::ToolCall`] here.
 fn left_out(thread: &Thread, visibility: Visibility, opens: &HashSet<ItemId>) -> HashSet<ItemId> {
     let asked_about = asked_about(thread);
     let answers = if visibility == Visibility::Zen { answers(thread, opens) } else { HashSet::new() };
@@ -66,7 +65,7 @@ fn left_out(thread: &Thread, visibility: Visibility, opens: &HashSet<ItemId>) ->
 }
 
 /// The replies Zen shows: the last of each turn that has ended, and the first reply to a message sent into a turn
-/// where the next thing the agent said was another reply, as T3 Code's `deriveInFlightSteerAnswerIds` keeps it.
+/// where the next thing the agent said was another reply.
 fn answers(thread: &Thread, opens: &HashSet<ItemId>) -> HashSet<ItemId> {
     let mut answers = HashSet::new();
     let (mut last, mut running) = (None, false);
@@ -106,7 +105,7 @@ pub fn thinking(thread: &Thread, left_out: &HashSet<ItemId>) -> bool {
 }
 
 /// One line of what the agent last thought or said in the running turn, which Zen shows while the turn's answer is
-/// still to come, as T3 Code's `liveAnswerPreview`.
+/// still to come.
 pub fn live_answer(thread: &Thread) -> Option<String> {
     let opener = thread.running_turn?;
     let turn = thread.items.iter().rev().take_while(|item| item.id != opener);
@@ -253,7 +252,7 @@ fn turn_folds(
         _ if left_out.contains(&item.id) => false,
         _ if item.kind.asks_the_user() && item.state == ItemState::Open => false,
         _ if item.questions.as_ref().is_some_and(|questions| !questions.replies.is_empty()) => false,
-        // A setup that failed reads in place, as T3 Code warns of one beside the thread.
+        // A setup that failed reads in place.
         ItemKind::Setup if item.state == ItemState::Failed => false,
         ItemKind::Compaction => Some(at) != compaction,
         _ => before_reply(at) || item.state == ItemState::Complete,

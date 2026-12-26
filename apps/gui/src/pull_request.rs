@@ -1,7 +1,7 @@
 //! The pull request pane: one of the page's thread's pull requests, as the terminal interface's pane shows it. What it
 //! knows, what its keys do and every word it says are the client library's [`PullRequestState`]; this draws it, reads
 //! it and sends what it asks through the client, asks the shell to confirm a merge or a close, and reads it again by
-//! itself as often as the library says while the window is in front, as T3 Code reads only while its window shows.
+//! itself as often as the library says while the window is in front.
 //!
 //! Under the shell's bar it says what the pull request is and how it stands, then its summary, which scrolls: its head,
 //! its facts, its description, its checks and its comments, the prose drawn as the conversation draws a reply. Under
@@ -102,7 +102,7 @@ impl PullRequest {
                 pane.state.typed(&field.read(cx).value());
             }
         });
-        // As T3 Code, what was read a while before is read again as the user comes back to the window.
+        // What was read a while before is read again as the user comes back to the window.
         let returning = cx.observe_window_activation(window, |pane: &mut Self, window, cx| {
             if window.is_window_active() && pane.state.stale(now()) {
                 pane.read(cx);
@@ -219,7 +219,7 @@ impl PullRequest {
         cx.notify();
     }
 
-    /// Each part takes only the answer to its own latest request; after an act it reads again, as T3 Code does.
+    /// Each part takes only the answer to its own latest request; after an act it reads again.
     fn answered(&mut self, ticket: Ticket, outcome: &Outcome, window: &mut Window, cx: &mut Context<Self>) {
         let response = match outcome {
             Outcome::Response(Response::PullRequest(response)) => Some(response),

@@ -1,9 +1,8 @@
-//! A terminal's history on disk, kept as T3 Code keeps its own: what the shell printed, appended at most every
-//! [`EVERY`] while it prints, and the file written afresh from the screen and its history once an append would take it
-//! past [`FILE_BYTES`]. It is also written afresh once the terminal changes size, so that all of it was written at the
-//! one size it names first, and is drawn again as it was. A terminal started where a file is takes it up. The file goes
-//! when its terminal is closed or its shell exits, and with every other of its thread when the thread is archived or
-//! deleted.
+//! A terminal's history on disk: what the shell printed, appended at most every [`EVERY`] while it prints, and the file
+//! written afresh from the screen and its history once an append would take it past [`FILE_BYTES`]. It is also written
+//! afresh once the terminal changes size, so that all of it was written at the one size it names first, and is drawn
+//! again as it was. A terminal started where a file is takes it up. The file goes when its terminal is closed or its
+//! shell exits, and with every other of its thread when the thread is archived or deleted.
 
 use crate::store::{incoming, replace};
 use lithium_protocol::{TerminalNumber, TerminalSize, ThreadId, unfollowed};
@@ -13,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// T3 Code's wait before it writes what a terminal printed, which gathers what comes meanwhile into one write.
+/// The wait before what a terminal printed is written, which gathers what comes meanwhile into one write.
 pub(crate) const EVERY: Duration = Duration::from_millis(250);
 
-/// T3 Code's bound on its file, twice what it keeps of a terminal's history, so that each time the file is written
-/// afresh at least as much again is appended before the next.
+/// Twice what is kept of a terminal's history, so that each time the file is written afresh at least as much again is
+/// appended before the next.
 pub(crate) const FILE_BYTES: usize = 2 * super::screen::HISTORY_BYTES;
 
 /// `userdata/terminals`, which holds a folder for each thread whose terminals have history, and in it a file for each

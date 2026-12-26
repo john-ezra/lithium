@@ -8,9 +8,8 @@
 //! it, with the line down its left that shows it has the keys, the menu above it and what it carries, are Lithium's own. It copies,
 //! cuts, pastes, selects and undoes with the keys every text field in the desktop does, and a pasted image attaches.
 //!
-//! A side chat's pane has a box of its own, made by [`MessageBox::of`] for its thread, as T3 Code's side chat has its
-//! own composer: it writes to the side chat as the page's writes to the page's thread, and of Lithium's commands runs
-//! only those that reach a side chat.
+//! A side chat's pane has a box of its own, made by [`MessageBox::of`] for its thread: it writes to the side chat as
+//! the page's writes to the page's thread.
 
 mod handoff;
 mod placement;
@@ -18,7 +17,7 @@ mod placement;
 use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
-use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
+use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane};
 use crate::look::{LINE, Look, MARGIN, SMALL, UNIT};
 use crate::pictures::Standing;
 use crate::preferences;
@@ -31,13 +30,11 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
-use lithium_client::beside;
 use lithium_client::chooser;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
-use lithium_client::daemons::Page;
+use lithium_client::daemons::{NextMessage, Page};
 use lithium_client::data::{CommandList, OrganizeAction, ThreadId, ThreadState, Upload};
 use lithium_client::goal;
-use lithium_client::keys::Reach;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{FolderAt, Machine, ThreadAt};
 use lithium_client::message_box::menu::{MOST_SHOWN, Menu, MenuContext, MenuKey, MenuKeyOutcome, Then};
@@ -62,7 +59,7 @@ const REMOVE: Pixels = px(16.);
 /// The count of a draft's images before those its strip shows, which keeps room for four figures.
 const COUNT: Pixels = px(32.);
 
-/// A send that cannot go yet is the button faded into the box, at the opacity T3 Code gives it.
+/// A send that cannot go yet is the button faded into the box.
 const IDLE: f32 = 0.64;
 
 pub struct MessageBox {
@@ -85,7 +82,6 @@ pub struct MessageBox {
     recalled: Option<(ThreadAt, recall::Position)>,
     /// Side chats asked for, each beside the thread it was asked from.
     side_chats: Vec<(Ticket, ThreadAt)>,
-    handoffs: handoff::Handoffs,
     /// The draft's images as drawn, each by its name and size, made once; none where it cannot be shown.
     pictures: Vec<Thumbnail>,
     /// How wide what the draft carries is laid out, as last drawn, by which the strip of its images shows as many as fit.
@@ -102,12 +98,11 @@ impl EventEmitter<Ask> for MessageBox {}
 impl MessageBox {
     /// A side chat's box, in its pane, which writes to it.
     pub fn of(at: ThreadAt, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::writing(Some(at), beside::PLACEHOLDER, window, cx)
+        Self::writing(Some(at), window, cx)
     }
 
-    fn writing(thread: Option<ThreadAt>, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let placeholder = placeholder.to_owned();
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder).auto_grow(2, 12));
+    fn writing(thread: Option<ThreadAt>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder(PLACEHOLDER).auto_grow(2, 12));
         let typing = cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, _, cx| {
             if let InputEvent::Change = event {
                 this.typed(cx);
@@ -125,7 +120,6 @@ impl MessageBox {
             menu_at: Default::default(),
             recalled: None,
             side_chats: Vec::new(),
-            handoffs: handoff::Handoffs::default(),
             pictures: Vec::new(),
             tray_wide: px(0.),
             _typing: typing,
@@ -149,22 +143,11 @@ impl MessageBox {
         self.thread.map_or_else(|| Showing::global(cx).page(), Page::Thread)
     }
 
-    /// Whether a command of Lithium's typed in the box runs where it is: in a side chat's, only those that reach it.
-    fn reaches(&self, command: Command) -> bool {
-        self.thread.is_none() || entry_of(command).reach.holds(Reach::SIDE_CHAT)
-    }
-
-    /// Whether Backspace takes off what goes with the message: nothing is typed, and the box does not edit.
-    pub fn unattaches(&self, cx: &App) -> bool {
-        self.draft.edit.is_none() && self.draft.carries() && self.input.read(cx).value().is_empty()
-    }
-
     /// How the page stands for the box, as the library reads it.
-    pub fn stands(&self, cx: &App) -> Stands {
+    fn stands(&self, cx: &App) -> Stands {
         let (daemons, page) = (Daemons::global(cx), self.page(cx));
         let snapshot = daemons.snapshot();
         let of = page.thread().and_then(|at| snapshot.thread(at));
-        let thread = of.as_ref().map(|of| of.thread());
         let new = snapshot.new_thread();
         let new_thread = matches!(page, Page::New(_));
         let machine = page.machine();
@@ -174,7 +157,8 @@ impl MessageBox {
             starting: new.starting,
             unplaced: new_thread && new.choices.folder.is_empty(),
             rewinding: of.as_ref().is_some_and(|of| of.rewinding()),
-            ..Stands::of(new_thread, thread.as_deref(), &self.draft, &self.input.read(cx).value())
+            changes_settings: of.as_ref().is_some_and(|of| of.runs_next().changes_settings),
+            ..Stands::of(&ChooserPage::of(self.thread, cx), &self.draft, &self.input.read(cx).value())
         }
     }
 
@@ -232,13 +216,19 @@ impl MessageBox {
                 self.replaced(cx);
             }
             (Sending::Send { steer, then_new }, Page::Thread(at)) => {
-                client.send_draft(at, steer);
-                if self.thread.is_none() {
-                    crate::preferences::use_page_project(cx);
+                if let Some(removed) = chooser::removed_agent(&ChooserPage::of(self.thread, cx)) {
+                    let opening = if removed.can_choose {
+                        Opening::Chooser(Command::Model, Some(at))
+                    } else {
+                        Opening::Welcome { on: at.machine, first: false }
+                    };
+                    return cx.emit(Ask::PutUp(opening));
                 }
+                client.send_draft(at, steer);
+                crate::preferences::use_page_project(cx);
                 self.clear(window, cx);
                 cx.emit(Ask::Say(Word::Typed));
-                cx.emit(Ask::ClearNotes);
+                cx.emit(Ask::ClearNotes(page));
                 if then_new {
                     cx.emit(Ask::NewHere);
                 }
@@ -364,9 +354,7 @@ impl MessageBox {
             }
             None => (new.choices.working_folder().to_owned(), new.agent),
         };
-        let commands = self.here(cx, slash::allowed);
-        let commands = commands.into_iter().filter(|&command| self.reaches(command)).collect();
-        MenuContext { machine: page.machine(), agent, folder, commands }
+        MenuContext { machine: page.machine(), agent, folder, commands: self.here(cx, slash::allowed) }
     }
 
     /// The menu as the box's text and cursor stand, opening where they were `edited` onto a mark.
@@ -437,14 +425,14 @@ impl MessageBox {
         if !typed.taken() {
             return false;
         }
-        cx.emit(Ask::ClearNotes);
-        let at = self.page(cx).thread();
+        let page = self.page(cx);
+        cx.emit(Ask::ClearNotes(page));
+        let at = page.thread();
         match typed {
             Typed::Sent => {}
             Typed::Refused(name) => cx.emit(Ask::Note(format!("Lithium has no /{name} command"))),
             Typed::Unavailable(why) => cx.emit(Ask::Note(why.to_owned())),
-            Typed::Carried(command, _) if !self.reaches(command) => cx.emit(Ask::Note(beside::NEEDS_THREAD.to_owned())),
-            Typed::Carried(Command::RenameCurrent, title) if !title.is_empty() => {
+            Typed::Carried(Command::Rename, title) if !title.is_empty() => {
                 let Some(at) = at else { return true };
                 cx.emit(Ask::Say(Word::Organize(at, OrganizeAction::Rename(title.to_owned()))));
                 self.hold(String::new(), 0, window, cx);
@@ -475,14 +463,13 @@ impl MessageBox {
     /// A command sent to the page's thread as a message of its own, compacting it or asking for a handoff's
     /// briefing. Whether it went.
     fn direct(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
-        let (Some(at), Some(client)) = (self.page(cx).thread(), Daemons::global(cx).client()) else {
-            return false;
-        };
+        let Some(at) = self.page(cx).thread() else { return false };
         match command {
-            Command::Handoff => self.handoffs.ask(at, client),
-            _ => _ = client.send_command(at, "/compact".to_owned()),
+            Command::Handoff => handoff::ask(at, cx),
+            _ => {
+                Daemons::global(cx).client().map(|client| _ = client.send_command(at, "/compact".to_owned())).is_some()
+            }
         }
-        true
     }
 
     /// A `/goal` command, sent to the page's thread or starting the page's new thread, where it still can. Whether it
@@ -518,9 +505,9 @@ impl MessageBox {
         }
     }
 
-    /// As T3 Code opens a side chat beside the thread it was asked from, where that thread still shows.
+    /// A side chat opens beside the thread it was asked from, where that thread still shows.
     fn answered(&mut self, ticket: Ticket, outcome: &Outcome, window: &mut Window, cx: &mut Context<Self>) {
-        if self.handoffs.answered(ticket, outcome) {
+        if handoff::answered(ticket, outcome, cx) {
             return;
         }
         let Some(at) = self.side_chats.iter().position(|(asked, _)| *asked == ticket) else {
@@ -604,7 +591,9 @@ impl MessageBox {
         match keystroke.key.as_str() {
             "enter" if plain => self.send(SendMode::Queued, window, cx),
             "escape" if plain => self.end_edit(EditEnd::Cancelled, cx),
-            "x" if held.control && held.number_of_modifiers() == 1 => self.end_edit(EditEnd::Removed, cx),
+            _ if keys::press(keystroke, false).is_some_and(|press| press.matches(keys::DISCARD)) => {
+                self.end_edit(EditEnd::Removed, cx)
+            }
             _ => return false,
         }
         true
@@ -854,7 +843,10 @@ impl MessageBox {
     /// Sends, steers, resumes or saves, or stops the turn while nothing is typed; faded while sending cannot go.
     fn button(&self, primary: Primary, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
-        let fill = if matches!(primary, Primary::Halt(_)) { colors.error } else { colors.accent };
+        let (fill, ink) = match primary {
+            Primary::Halt(_) => (colors.error, colors.background),
+            _ => (colors.fill, colors.on_fill),
+        };
         let button = div()
             .id("send")
             .flex_none()
@@ -863,7 +855,7 @@ impl MessageBox {
             .flex()
             .items_center()
             .bg(fill)
-            .text_color(colors.background)
+            .text_color(ink)
             .child(primary.word());
         match primary {
             Primary::Idle => button.opacity(IDLE),
@@ -947,18 +939,18 @@ fn pictures(files: &[Upload], mut before: Vec<Thumbnail>, cx: &mut App) -> Vec<T
 pub(super) fn runs_on(page: Page, cx: &App) -> Option<RunSettings> {
     let snapshot = Daemons::global(cx).snapshot();
     let machine = page.machine();
-    let (thread, agent, selection) = match page {
+    let (thread, next) = match page {
         Page::Thread(at) => {
             let of = snapshot.thread(at)?;
-            (Some(of.thread()), of.agent(), of.selection())
+            (Some(of.thread()), of.runs_next().clone())
         }
         Page::New(_) => {
             let new = snapshot.new_thread();
-            (None, new.agent, new.selection)
+            (None, NextMessage { agent: new.agent, selection: new.selection, changes_settings: false })
         }
     };
-    let listed = agent.clone().and_then(|agent| snapshot.models(machine, agent));
-    RunSettings::of(thread.as_deref(), agent.as_deref(), selection, listed.as_ref())
+    let listed = next.agent.clone().and_then(|agent| snapshot.models(machine, agent));
+    RunSettings::of(thread.as_deref(), next, listed.as_ref())
 }
 
 impl View for MessageBox {
@@ -992,9 +984,9 @@ impl View for MessageBox {
                 self.replaced(cx);
             }
             Command::OpenImage => self.enlarge(None, cx),
-            Command::NewLocal => cx.emit(Ask::NewHere),
+            Command::NewThread => cx.emit(Ask::NewHere),
             Command::Usage => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Usage))),
-            Command::RenameCurrent => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
+            Command::Rename => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Rename))),
             Command::Goal if self.ready(cx) => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Goal))),
             Command::SideChat => self.side_chat(None, cx),
             Command::Compact | Command::Handoff => _ = self.direct(command, cx),
@@ -1052,9 +1044,11 @@ impl View for MessageBox {
             hints.push(Hint::own("enter", "save"));
         }
         if stands.reachable && stands.editing {
-            hints.extend([Hint::own("esc", "cancel"), Hint::own("ctrl+x", "remove")]);
+            hints.extend([Hint::own("esc", "cancel"), Hint::own(keys::DISCARD, "remove")]);
         }
         hints.push(Hint::own("shift+enter", "new line"));
+        // As the terminal's message box names it: the key that reaches every command.
+        hints.extend(keys::bindings(cx).hint(Command::Leader, "shortcuts", |command| command == Command::Leader));
         hints
     }
 
@@ -1084,7 +1078,7 @@ impl View for MessageBox {
             }
             Heard::Shown | Heard::Link => true,
             Heard::Notice(Notice::Thread(at)) => page.thread() == Some(*at),
-            Heard::Word(Word::Goal(text)) if self.thread.is_none() => {
+            Heard::Word(Word::Goal(of, text)) if *of == page => {
                 self.goal(text.clone(), cx);
                 false
             }
@@ -1130,17 +1124,13 @@ impl Feature for MessageBox {
     const PLACE: Place = Place::MessageBox;
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::writing(None, PLACEHOLDER, window, cx)
+        Self::writing(None, window, cx)
     }
 }
 
 impl MessageBox {
-    /// How the goal of the page's thread stands, on a line over the box, as the terminal's page says it. A side chat's
-    /// box says none, as the terminal's does not.
+    /// How the goal of its thread stands, on a line over the box, as the terminal's page says it.
     fn goal_line(&self, cx: &App) -> Option<impl IntoElement + use<>> {
-        if self.thread.is_some() {
-            return None;
-        }
         let at = self.page(cx).thread()?;
         let of = Daemons::global(cx).snapshot().thread(at)?;
         let thread = of.thread();

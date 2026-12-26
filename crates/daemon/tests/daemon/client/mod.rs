@@ -1,7 +1,7 @@
 #![allow(dead_code, reason = "each test file uses its own part")]
 
 use lithium_local::{Reader, Writer, connect, split};
-use lithium_protocol::machines::{MachinesAnswer, MachinesHello, MachinesRequest, PairingCode};
+use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, PairingCode};
 use lithium_protocol::{
     Attachment, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId,
     ItemKind, ItemState, Project, ProjectId, Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask, Selection,
@@ -34,7 +34,11 @@ pub async fn until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> 
 }
 
 pub async fn code_from(path: &SocketPath, name: &str) -> (PairingCode, SocketAddr) {
-    let allow = MachinesRequest::Allow { name: name.to_owned() };
+    invitation(path, name, MachineKind::Both).await
+}
+
+pub async fn invitation(path: &SocketPath, name: &str, kind: MachineKind) -> (PairingCode, SocketAddr) {
+    let allow = MachinesRequest::Allow { name: name.to_owned(), kind };
     until("listened for other machines", async || match Client::ask_machines(&path.0, &allow).await {
         MachinesAnswer::Code { code, listening, .. } => listening.first().map(|address| (code, *address)),
         other => panic!("no code: {other:?}"),
@@ -68,7 +72,7 @@ impl SocketPath {
     }
 
     pub fn set_daemon_paths(&self, command: &mut std::process::Command) {
-        command.env("LITHIUM_HOME", self.home()).env("LITHIUM_SOCKET", &self.0);
+        command.env("LITHIUM_HOME", self.home()).env("LITHIUM_SOCKET", &self.0).env("LITHIUM_LISTEN", "");
         // A Windows runner's temporary folder can be outside its profile, where the daemon refuses a home.
         #[cfg(windows)]
         command.env("USERPROFILE", self.folder());
@@ -80,12 +84,12 @@ impl SocketPath {
 
     /// Stand-ins for each provider's program come first and end at once, failing: a daemon run as a program asks every
     /// provider for the user's usage limits as soon as a client lists, and would otherwise start the user's own
-    /// programs, signed in as the user.
+    /// programs, signed in as the user. Tailscale also has a stand-in so paired daemons do not consult a live tailnet.
     pub fn without_providers(&self) -> std::ffi::OsString {
         let stand_ins = self.folder().join("providers");
         if !stand_ins.exists() {
             std::fs::create_dir(&stand_ins).unwrap();
-            for program in ["claude", "codex", "agy"] {
+            for program in ["claude", "codex", "agy", "tailscale"] {
                 lithium_testing::program(&stand_ins, program, "#!/bin/sh\nexit 1\n");
             }
         }
@@ -330,7 +334,8 @@ impl Client {
     pub async fn start(&mut self, agent: &str, folder: &str) -> Thread {
         let send_id = SendId::new().unwrap();
         let (agent, folder) = (Some(agent.to_owned()), folder.to_owned());
-        let started = self.opened(request::Start { agent, folder, worktree: None, first: None, send_id }).await;
+        let started =
+            self.opened(request::Start { selection: None, agent, folder, worktree: None, first: None, send_id }).await;
         started.unwrap_or_else(|failure| panic!("the daemon did not start the thread: {}", failure.message))
     }
 
@@ -365,7 +370,12 @@ impl Client {
 
     /// Follows the workspace, and waits for it whole. What else comes meanwhile is passed over.
     pub async fn workspace(&mut self) -> Workspace {
-        let workspace = self.subscribe(request::Workspace {}).await.expect("the workspace's stream opens");
+        self.workspace_asked(request::Workspace::default()).await
+    }
+
+    /// As [`Self::workspace`], asked as `asked` says.
+    pub async fn workspace_asked(&mut self, asked: request::Workspace) -> Workspace {
+        let workspace = self.subscribe(asked).await.expect("the workspace's stream opens");
         match self.streamed::<request::Workspace>(workspace).await {
             Streamed::Item(WorkspaceUpdate::Snapshot { workspace }) => *workspace,
             other => panic!("the workspace's stream did not begin whole: {other:?}"),

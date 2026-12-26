@@ -8,7 +8,8 @@ use crate::feature::Confirmation;
 use crate::preferences;
 use gpui::App;
 use lithium_client::client::{Client, Outcome, Snapshot, Ticket};
-use lithium_client::data::{Member, ReleaseAction};
+use lithium_client::daemons::MachinesListed;
+use lithium_client::data::ReleaseAction;
 use lithium_client::link::Outage;
 use lithium_client::revision::Revision;
 use lithium_client::settings::{Manage, Releases};
@@ -28,7 +29,7 @@ impl From<Manage> for super::Act {
 impl Act {
     pub fn does(self) -> &'static str {
         match self {
-            Act::Manage(_) => "choose",
+            Act::Manage(action) => action.verb(),
             Act::StartupChecks => "toggle",
         }
     }
@@ -75,8 +76,8 @@ impl Releases for Releasing<'_> {
         self.snapshot.group_told().0
     }
 
-    fn members(&mut self) -> Option<Vec<Member>> {
-        self.snapshot.machines_listed().map(|group| group.members)
+    fn group(&mut self) -> Option<MachinesListed> {
+        self.snapshot.machines_listed()
     }
 
     fn apart(&mut self) -> Vec<String> {
@@ -101,7 +102,15 @@ impl Updates {
     /// user backs out.
     pub fn lines(&self, cx: &App) -> Vec<Line> {
         let startup = (super::Act::Updates(Act::StartupChecks), preferences::checks_updates_on_startup(cx));
-        self.model.lines(&DesktopFit, false, startup)
+        self.model.lines(&DesktopFit, startup)
+    }
+
+    pub fn detail_title(&self) -> Option<String> {
+        self.model.detail_title().map(|name| crate::look::one_line(&name))
+    }
+
+    pub fn back(&mut self) -> Option<Manage> {
+        self.model.back()
     }
 
     /// Whether the rules asked for the app to be replaced with the one installed here, once.
@@ -117,9 +126,11 @@ impl Updates {
     /// Installing asks first, as the terminal interface does, with the machines it would update ready as it asks.
     pub fn confirm_install(&mut self, only: Option<usize>) -> Option<Confirmation> {
         self.model.select(only);
-        let (question, costs) = self.model.install_asked(only)?;
+        let review = self.model.install_asked(only)?;
         self.confirming = Some(only);
-        Some(Confirmation::new(question, costs, ["Cancel", "Install"]))
+        let mut asked = Confirmation::new(review.title.clone(), "", ["Cancel", "Update"]);
+        asked.updates = Some(Box::new(review));
+        Some(asked)
     }
 
     pub fn forget_asked(&mut self) {
@@ -134,24 +145,22 @@ impl Updates {
         }
     }
 
-    /// The page opens: what the check as the app opened found is reviewed, its install marked, as the terminal
-    /// interface's page does, and else the versions are read, where nothing is under way.
+    /// The page opens: the versions are read again, and what the check as the app opened found is reviewed, its
+    /// install marked, as the terminal interface's page does.
     pub fn entered(&mut self, cx: &App) -> Option<Manage> {
         let marked = self.model.review();
-        if self.model.refresh_on_entry() {
-            self.with(cx, |model, releasing| model.run(Manage::Refresh, releasing));
-        }
+        self.with(cx, |model, releasing| model.run(Manage::Enter, releasing));
         marked
     }
 
     /// Opened by its own key: what the check as the app opened found is reviewed, and else every machine is checked
     /// for a newer release. The install to mark, where there is one.
     pub fn opened(&mut self, cx: &App) -> Option<Manage> {
-        let reviewing = self.model.unseen() > 0;
-        let marked = self.entered(cx);
-        if !reviewing {
-            self.with(cx, |model, releasing| model.look(releasing));
-        }
+        let marked = self.model.review();
+        self.with(cx, |model, releasing| match marked {
+            Some(_) => model.run(Manage::Enter, releasing),
+            None => model.look(releasing),
+        });
         marked
     }
 

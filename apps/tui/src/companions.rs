@@ -13,6 +13,7 @@ use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::launcher::{Launcher, Offer};
 use crate::list::List;
+use crate::page::{Around, Page, PageFacts};
 use crate::pull_request::PullRequestPane;
 use crate::shown::PageContents;
 use crate::terminal::TerminalPage;
@@ -163,7 +164,6 @@ impl<'a> PaneSurroundings<'a> {
 /// What only the screen as a whole can say, for a pane to draw: which of its commands work, for the keys a pane's bar
 /// names, and what a new pane could show.
 pub struct PaneDrawFacts {
-    pub review: Option<Hint>,
     pub keys: Rc<RefCell<Keys>>,
     /// Of the commands whose keys reach a pane.
     pub works: HashSet<Command>,
@@ -175,6 +175,8 @@ pub struct PaneDrawFacts {
     /// How the list names each child's pane open, and the agent it runs on, as only the list has a thread's name and
     /// whose it is before the thread has loaded.
     pub named: HashMap<ThreadAt, (String, String)>,
+    /// What each side chat's page draws from, as the page of the thread shown does.
+    pub side_chats: HashMap<ThreadAt, PageFacts>,
 }
 
 impl PaneDrawFacts {
@@ -215,7 +217,7 @@ pub struct Companions {
     /// One for each pull request's pane open.
     pull_requests: HashMap<PullRequestId, PullRequestPane>,
     /// Those closed, which open again as they were, so that what was being written and the answer to an act outlive
-    /// closing them, as T3 Code keeps its forms mounted.
+    /// closing them.
     pull_requests_closed: HashMap<PullRequestId, PullRequestPane>,
     files: HashMap<FileId, FilePane>,
     keys: Rc<RefCell<Keys>>,
@@ -354,7 +356,7 @@ impl Companions {
                 Some(view)
             }
             Companion::Child(id) => {
-                let pane = ChildPane::new(app, id, named(), &self.clicks);
+                let pane = ChildPane::new(app, id, &self.keys, &self.clicks);
                 let view = pane.view.clone();
                 self.children.insert(id, pane);
                 Some(view)
@@ -460,11 +462,36 @@ impl Companions {
         self.children.get_mut(&id)
     }
 
+    /// The side chats whose panes have their thread, each with its page.
+    pub fn side_chats(&self) -> impl Iterator<Item = (ThreadAt, &Page)> {
+        self.children.iter().filter_map(|(id, pane)| Some((*id, pane.page()?)))
+    }
+
+    pub fn side_chat(&self, id: ThreadAt) -> Option<&Page> {
+        self.children.get(&id)?.page()
+    }
+
+    pub fn side_chat_mut(&mut self, id: ThreadAt) -> Option<&mut Page> {
+        self.children.get_mut(&id)?.page_mut()
+    }
+
+    /// Lends the side chat's page its pane's surroundings, filing what its features ask under the pane's opening.
+    pub fn page_acts<R>(
+        &mut self,
+        id: ThreadAt,
+        around: &mut PaneSurroundings,
+        act: impl FnOnce(&mut Page, &mut Around) -> R,
+    ) -> Option<R> {
+        let by = self.opened(Companion::Child(id))?;
+        let pane = self.children.get_mut(&id)?;
+        around.lent_to(by, |around| pane.page_acts(around, act))
+    }
+
     pub fn file_mut(&mut self, id: FileId) -> Option<&mut FilePane> {
         self.files.get_mut(&id)
     }
 
-    /// Those whose pull request is due to be read again, as T3 Code reads by itself.
+    /// Those whose pull request is due to be read again.
     pub fn pull_requests_due(&self, now: u64) -> Vec<PullRequestId> {
         self.pull_requests.iter().filter(|(_, pane)| pane.due(now)).map(|(id, _)| *id).collect()
     }

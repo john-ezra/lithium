@@ -7,7 +7,8 @@ mod followup;
 pub(crate) mod remote;
 
 pub(crate) use choice::{FAST_MODE_OFF, ModelRequest, held_speed, option_ids};
-pub(crate) use followup::send;
+pub(crate) use followup::{Author, send};
+pub(crate) use lithium_protocol::activity::task_title as title;
 
 use crate::agent::ListFuture;
 use crate::child;
@@ -16,8 +17,8 @@ use crate::machines::Machines;
 use crate::store::Store;
 use crate::thread::{Changes, TaskStart, Thread};
 use lithium_protocol::{
-    At, Attachment, Item, ItemKind, ModelList, NewWorktree, RuntimeMode, Selection, Task, TaskStatus,
-    Thread as Snapshot, ThreadId, ThreadState,
+    At, Attachment, Item, ItemId, ItemKind, ItemState, ModelList, NewWorktree, RuntimeMode, Selection, SendId, Task,
+    TaskStatus, Thread as Snapshot, ThreadId, ThreadState,
 };
 use std::future::Future;
 use std::sync::Arc;
@@ -27,9 +28,6 @@ use tokio::sync::broadcast::error::RecvError;
 /// Past this, a wake points to `task_status`. A result no longer than this is kept whole in the parent's file, so that
 /// the wake never reads it from elsewhere.
 const WAKE_BUDGET: usize = 16_000;
-
-/// In characters.
-const TITLE_LIMIT: usize = 72;
 
 pub(crate) struct DelegationRequest {
     pub task: String,
@@ -82,12 +80,14 @@ pub(crate) async fn delegate(
     let selection = daemon.agents().chooses(&agent).then_some(Selection { model, mode, plan, options });
     let not_kept = |why: String| Refusal::new("internal_error", format!("Lithium could not keep the task: {why}"));
     let child = daemon.store().reserve().map_err(|error| not_kept(error.to_string()))?;
+    let message = SendId::new().map_err(|error| not_kept(error.to_string()))?;
     let title = title(asked.title.as_deref(), &asked.task);
     let begun = parent
         .tasks()
         .start(asked.request.as_deref(), |id, after| Task {
             id,
             child,
+            child_message: Some(message),
             machine: None,
             member: None,
             title,
@@ -236,9 +236,49 @@ impl Progress {
     }
 }
 
+/// Tells the parent's agent of each question a task's child asks with its provider's question tool, once, so that
+/// a child that asks is not left waiting for the user to notice, and takes back what it told once the question closes.
+/// What was told is remembered here, as [`Progress`] remembers its line, and for the same reason. A permission request
+/// stays the user's to answer.
+#[derive(Default)]
+struct Questions {
+    /// The newest question the parent was given. An item is numbered after every item that started before it, so
+    /// each question numbered after this one is new.
+    told: Option<ItemId>,
+    /// Each question told that was open when last looked at, with the parent's message that told it.
+    open: Vec<(ItemId, ItemId)>,
+}
+
+impl Questions {
+    fn tell(&mut self, parent: &Thread, task: u32, child: &Snapshot) {
+        let asked = asked(child);
+        for (_, wake) in self.open.extract_if(.., |(question, _)| !asked.contains(question)) {
+            parent.tasks().asks_no_more(wake);
+        }
+        let told = self.told;
+        for question in asked.into_iter().filter(|question| told.is_none_or(|told| told.0 < question.0)) {
+            self.open.extend(parent.tasks().asks(task, question).map(|wake| (question, wake)));
+            self.told = Some(question);
+        }
+    }
+}
+
+/// The questions the child waits on, oldest first. A question is open only while its turn runs, so only that turn's
+/// items are looked at.
+fn asked(child: &Snapshot) -> Vec<ItemId> {
+    let Some(turn) = child.running_turn else { return Vec::new() };
+    let open = |item: &&Item| item.kind == ItemKind::Question && item.state == ItemState::Open;
+    let asked = child.items.iter().rev().take_while(|item| item.id != turn).filter(open).map(|item| item.id);
+    let mut asked: Vec<ItemId> = asked.collect();
+    asked.reverse();
+    asked
+}
+
 async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32, models: ListFuture) {
-    let requested = parent.tasks().get(task).and_then(|task| task.selection?.model);
-    let mut progress = Progress::default();
+    let held = parent.tasks().get(task);
+    let message = held.as_ref().and_then(|task| task.child_message);
+    let requested = held.and_then(|task| task.selection?.model);
+    let (mut progress, mut questions) = (Progress::default(), Questions::default());
     let settled = 'followed: loop {
         let Some((mut snapshot, mut events)) = child.subscribe() else { break None };
         loop {
@@ -246,6 +286,7 @@ async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32
                 break 'followed Some(snapshot);
             }
             progress.show(&parent, task, &snapshot);
+            questions.tell(&parent, task, &snapshot);
             match events.recv().await {
                 Ok(event) => snapshot.apply(&event),
                 Err(RecvError::Lagged(_)) => continue 'followed,
@@ -254,7 +295,7 @@ async fn follow(store: Store, parent: Arc<Thread>, child: Arc<Thread>, task: u32
         }
     };
     let (status, text) = match settled {
-        Some(snapshot) => result(&snapshot, requested.as_deref(), async { Some(models.await) }).await,
+        Some(snapshot) => result(&snapshot, message, requested.as_deref(), async { Some(models.await) }).await,
         None => deleted(),
     };
     let result = kept(&store, parent.id(), text).await;
@@ -265,21 +306,34 @@ fn deleted() -> (TaskStatus, String) {
     (TaskStatus::Cancelled, "The child thread was deleted before its task ended.".to_owned())
 }
 
-/// A provider that lists `requested` under a name of its own runs what that name stands for, which counts as the model
-/// asked for; `listing` is awaited only where the two differ. A program's stderr is told only to the child's user, so a
-/// failure holding it is told as the program having stopped.
+/// A task's part of its child's conversation: the message it began with, as [`Task::child_message`] names it, and all
+/// that follows, so that a task is never given what its child said for an earlier one. The whole of it for a task that
+/// names none. `None` where the message never joined the conversation, which only stopping the child, or taking the
+/// message back, before the agent took it up leaves so.
+fn part(thread: &Snapshot, message: Option<SendId>) -> Option<&[Item]> {
+    let Some(message) = message else { return Some(&thread.items) };
+    let begins = thread.items.iter().position(|item| item.send_id == Some(message))?;
+    Some(&thread.items[begins..])
+}
+
+/// Read from the task's [`part`] of `thread` alone. A provider that lists `requested` under a name of its own runs what
+/// that name stands for, which counts as the model asked for; `listing` is awaited only where the two differ. A
+/// program's stderr is told only to the child's user, so a failure holding it is told as the program having stopped.
 async fn result(
     thread: &Snapshot,
+    message: Option<SendId>,
     requested: Option<&str>,
     listing: impl Future<Output = Option<ModelList>>,
 ) -> (TaskStatus, String) {
+    let interrupted = || "Child task ended with status interrupted.".to_owned();
+    let Some(items) = part(thread, message) else { return (TaskStatus::Interrupted, interrupted()) };
     let replied = |items: &[Item]| {
         let reply = |item: &&Item| item.kind == ItemKind::AssistantText && !item.text.trim().is_empty();
         items.iter().rev().find(reply).map(|item| item.text.clone())
     };
     let opens = |item: &Item| matches!(item.kind, ItemKind::UserMessage | ItemKind::Wake);
-    let last_turn = &thread.items[thread.items.iter().rposition(opens).unwrap_or(0)..];
-    let (status, text) = match thread.items.last() {
+    let last_turn = &items[items.iter().rposition(opens).unwrap_or(0)..];
+    let (status, text) = match items.last() {
         Some(failure) if failure.kind == ItemKind::Failure => {
             let why = match child::holds_stderr(&failure.text) {
                 true => "The child's provider program stopped before the turn finished.",
@@ -291,15 +345,14 @@ async fn result(
             };
             (TaskStatus::Failed, text)
         }
-        // Its agent never began where the setup it waited for comes last, which only stopping it leaves so; one that
-        // failed fails the turn after it.
-        Some(last) if matches!(last.kind, ItemKind::Interruption | ItemKind::Setup) => (
-            TaskStatus::Interrupted,
-            replied(&thread.items).unwrap_or_else(|| "Child task ended with status interrupted.".to_owned()),
-        ),
+        // Of a task that names no message: its agent never began where the setup it waited for comes last, which only
+        // stopping it leaves so; one that failed fails the turn after it.
+        Some(last) if matches!(last.kind, ItemKind::Interruption | ItemKind::Setup) => {
+            (TaskStatus::Interrupted, replied(items).unwrap_or_else(interrupted))
+        }
         _ => (
             TaskStatus::Completed,
-            replied(&thread.items).unwrap_or_else(|| "Child task completed without an assistant result.".to_owned()),
+            replied(items).unwrap_or_else(|| "Child task completed without an assistant result.".to_owned()),
         ),
     };
     let (Some(requested), Some(ran)) = (requested, thread.settings.model.as_deref()) else { return (status, text) };
@@ -351,10 +404,7 @@ pub(crate) fn wake_text(tasks: &[&Task]) -> String {
         .iter()
         .map(|task| {
             let status = task.ended.as_ref().map_or("ended", |ended| status_name(ended.status));
-            let place = match &task.machine {
-                Some(machine) => format!("thread {} on {machine}", task.child.0),
-                None => format!("child thread {}", task.child.0),
-            };
+            let place = place(task);
             let label = match task.is_native() {
                 true => format!("Subagent {status}: {}", task.title),
                 false => format!("Delegated task {} ({}) in {place} [{status}]", task.id, task.title),
@@ -374,6 +424,30 @@ pub(crate) fn wake_text(tasks: &[&Task]) -> String {
         })
         .collect();
     told.join("\n\n")
+}
+
+/// Where a task's child is, as its parent's agent is told.
+fn place(task: &Task) -> String {
+    match &task.machine {
+        Some(machine) => format!("thread {} on {machine}", task.child.0),
+        None => format!("child thread {}", task.child.0),
+    }
+}
+
+/// What the parent's agent is told of `question`, which the child of `task` asks. A child on another machine is named
+/// with that machine, which `pending_request` needs to reach it.
+pub(crate) fn question_text(task: &Task, question: ItemId) -> String {
+    let (id, title, child, question) = (task.id, &task.title, task.child.0, question.0);
+    let (place, machine) = (place(task), task.machine.as_ref().map(|machine| format!("environmentId {machine:?}, ")));
+    let machine = machine.unwrap_or_default();
+    format!(
+        "Delegated task {id} ({title}) in {place} has asked a question, and its work is stopped until the question is \
+         answered. To see the question, call pending_request with action \"read\", {machine}threadId {child} and \
+         requestId {question}. Where the task you gave it or what the user asked of you already settles the answer, \
+         give it with the same arguments and action \"respond\". Where neither does, put the question to the user \
+         first, then respond with their answer. A request that is no longer pending was answered or dismissed, and \
+         needs nothing more from you."
+    )
 }
 
 /// Also returns once the child asks the user something. Says whether the task ended.
@@ -403,18 +477,6 @@ async fn changed(events: &mut Option<Changes>) -> Result<(), RecvError> {
     match events {
         Some(events) => events.recv().await.map(|_| ()),
         None => std::future::pending().await,
-    }
-}
-
-pub(crate) fn title(asked: Option<&str>, task: &str) -> String {
-    let line = asked.map(str::trim).filter(|title| !title.is_empty());
-    let line = line.or_else(|| task.lines().map(str::trim).find(|line| !line.is_empty())).unwrap_or("Delegated task");
-    match line.char_indices().nth(TITLE_LIMIT) {
-        Some(_) => {
-            let cut = line.char_indices().nth(TITLE_LIMIT - 3).map_or(line.len(), |(at, _)| at);
-            format!("{}...", &line[..cut])
-        }
-        None => line.to_owned(),
     }
 }
 

@@ -7,14 +7,14 @@ use lithium_protocol::{
     FoundThread, GitAct, GitAction, GitDone, GitStatus, Goal, GoalStatus, Head, Hello, Hint, HintField, Input,
     IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource,
     MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewWorktree, OptionValue, Options,
-    OrganizeAction, PeriodThreads, PeriodUsage, Project, ProjectAction, ProjectId, PullRequestAccess, PullRequestAct,
-    PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState,
-    PullRequestWatch, Question, Questions, Remark, RememberedChoice, RemovableWorktree, Replied, Reply, Request,
-    RequestId, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Source, StreamLine, Streamed,
-    Subscription, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread,
-    ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, ThreadUpdate, Todo, TodoState, Tokens, TurnEnd,
-    UncommittedCounts, UsageReport, UsedPercent, Verdict, WaitingMessage, WatchWake, Window, Workspace,
-    WorkspaceUpdate, Writer, decode, encode,
+    OrganizeAction, PeriodThreads, PeriodUsage, Pool, Project, ProjectAction, ProjectId, PullRequestAccess,
+    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    PullRequestState, PullRequestWatch, Question, QuestionWake, Questions, Remark, RememberedChoice, RemovableWorktree,
+    Replied, Reply, Request, RequestId, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill,
+    Source, StreamLine, Streamed, Subscription, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber,
+    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, ThreadUpdate, Todo,
+    TodoState, Tokens, TurnEnd, UncommittedCounts, UsageReport, UsedPercent, Verdict, WaitingMessage, WatchWake,
+    Window, Workspace, WorkspaceUpdate, Writer, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -135,6 +135,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let task = Task {
         id: 1,
         child: ThreadId(9),
+        child_message: None,
         machine: None,
         member: None,
         title: text.clone(),
@@ -191,6 +192,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         pull_requests: vec![link.clone(), watched],
         branch_pull_request: Some(found.clone()),
         watch_wakes: vec![WatchWake { item: ItemId(7), summary: text.clone() }],
+        question_wakes: vec![QuestionWake { item: ItemId(8), task: 1 }],
         rewinds: true,
         id: thread,
         started_by: Some(SendId::new().unwrap()),
@@ -282,7 +284,12 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         selection: selections.last().cloned(),
         tasks: vec![
             task.clone(),
-            Task { ended: ended.clone(), delivered: Some(Delivery::Wake(ItemId(6))), ..task.clone() },
+            Task {
+                child_message: Some(send_id),
+                ended: ended.clone(),
+                delivered: Some(Delivery::Wake(ItemId(6))),
+                ..task.clone()
+            },
             Task { native: Some(text.clone()), progress: Some(text.clone()), ..task.clone() },
             Task {
                 started: Some(1_700_000_000_000),
@@ -323,6 +330,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let agent = Some("test".to_owned());
     round_trip(&ClientMessage::Start(request::Start {
         agent,
+        selection: None,
         folder: folder.clone(),
         worktree: None,
         first: None,
@@ -330,6 +338,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     }));
     round_trip(&ClientMessage::Start(request::Start {
         agent: None,
+        selection: None,
         folder: folder.clone(),
         worktree: None,
         first: None,
@@ -338,6 +347,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let first = Some(text.clone());
     round_trip(&ClientMessage::Start(request::Start {
         agent: None,
+        selection: None,
         folder: folder.clone(),
         worktree: None,
         first,
@@ -346,6 +356,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     for branch in [None, Some("feat/login".to_owned())] {
         round_trip(&ClientMessage::Start(request::Start {
             agent: None,
+            selection: None,
             folder: folder.clone(),
             worktree: Some(NewWorktree { branch, base: None }),
             first: None,
@@ -378,7 +389,12 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::RemoveWaiting(request::RemoveWaiting { thread, item }));
     round_trip(&ClientMessage::Open(request::Open { thread }));
     round_trip(&ClientMessage::Fork(request::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() }));
-    round_trip(&ClientMessage::SideChat(request::SideChat { thread, send_id: SendId::new().unwrap() }));
+    round_trip(&ClientMessage::SideChat(request::SideChat {
+        agent: None,
+        selection: None,
+        thread,
+        send_id: SendId::new().unwrap(),
+    }));
     round_trip(&ClientMessage::Interrupt(request::Interrupt { thread, turn: item }));
     round_trip(&ClientMessage::Stop(request::Stop { thread }));
     round_trip(&ClientMessage::StopSubagent(request::StopSubagent { thread, task: 2 }));
@@ -674,7 +690,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         });
         round_trip(&line);
     }
-    round_trip(&ClientMessage::Workspace(request::Workspace {}));
+    round_trip(&ClientMessage::Workspace(request::Workspace { proxy_addresses: true }));
     round_trip(&ClientMessage::Group(request::Group {}));
     round_trip(&ClientMessage::Schedules(request::Schedules {}));
     let states =
@@ -719,26 +735,65 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         id: "claude_work".to_owned(),
         provider: "claude".to_owned(),
         enabled: true,
+        isolated: false,
+        preferences: Vec::new(),
         missing_programs: Vec::new(),
         name: text.clone(),
         arguments: Some("--add-dir \"/a b\"".to_owned()),
+        through: None,
+        pooled: None,
         limits: Limits::NotYetKnown,
     };
     let other =
         Account { enabled: false, missing_programs: vec!["claude".to_owned()], arguments: None, ..account.clone() };
-    let accounts = vec![account, other];
+    let through = Account { arguments: None, through: Some(text.clone()), ..account.clone() };
+    let accounts = vec![account, other, through];
+    let id = SendId::new().unwrap();
+    let pooled = |limits, failed| lithium_protocol::PooledAccount {
+        id,
+        provider: "claude".to_owned(),
+        number: 2,
+        limits,
+        failed,
+    };
+    let status = lithium_protocol::ProxyFailure::Status { status: 401 };
+    let proxy = |address: Option<&str>, reading| lithium_protocol::ProxyConnection {
+        id: "connection".to_owned(),
+        name: text.clone(),
+        enabled: true,
+        routing: lithium_protocol::ProxyRouting::Required,
+        address: address.map(str::to_owned),
+        reading,
+    };
+    let proxies = vec![
+        proxy(None, lithium_protocol::ProxyReading::NotYetRead),
+        proxy(Some("http://proxy.example:8317"), lithium_protocol::ProxyReading::Failed { why: status }),
+        proxy(
+            None,
+            lithium_protocol::ProxyReading::Read {
+                accounts: vec![
+                    pooled(Limits::Heard { windows: Vec::new() }, None),
+                    pooled(Limits::Unavailable, Some(lithium_protocol::PooledFailure::Proxy { why: status })),
+                    pooled(Limits::Unavailable, Some(lithium_protocol::PooledFailure::Refused { status: 403 })),
+                    pooled(Limits::Unavailable, Some(lithium_protocol::PooledFailure::RateLimited)),
+                ],
+            },
+        ),
+    ];
     round_trip(&WorkspaceUpdate::Accounts {
         agents: agents.clone(),
         choosing: choosing.clone(),
         accounts: accounts.clone(),
+        proxies: proxies.clone(),
     });
-    let writer = Writer { agent: text.clone(), model: None, options: Options::new() };
+    let writer = Some(Writer { agent: text.clone(), model: None, options: Options::new() });
     let whole = |workspace| WorkspaceUpdate::Snapshot { workspace: Box::new(workspace) };
     round_trip(&whole(Workspace {
         favorites: Default::default(),
         agents,
         choosing,
         accounts,
+        proxies,
         projects,
         remembered: remembered.clone(),
         threads,
@@ -755,19 +810,20 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         agents: Vec::new(),
         choosing: Vec::new(),
         accounts: Vec::new(),
+        proxies: Vec::new(),
         projects: Vec::new(),
         remembered: BTreeMap::new(),
         threads: Vec::new(),
         default_mode: RuntimeMode::FullAccess,
         agents_start_fast: false,
         last_agent: None,
-        writer: writer.clone(),
+        writer: None,
         writers: Vec::new(),
         scratch: None,
         not_loaded: Vec::new(),
     });
     round_trip(&empty);
-    let mut streamer = request::Workspace {}.streamer(RequestId(8));
+    let mut streamer = request::Workspace::default().streamer(RequestId(8));
     round_trip(&streamer.at(41, &empty));
     round_trip(&streamer.at(42, &WorkspaceUpdate::Unlisted { thread: ThreadId(1) }));
     round_trip(&WorkspaceUpdate::Writer { writer, writers: vec![text.clone()] });
@@ -775,12 +831,44 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     for change in [
         AccountChange::SetProviderEnabled { provider: account.clone(), enabled: true },
         AccountChange::Add { provider: account.clone(), name: name.clone() },
+        AccountChange::AddProfile { provider: account.clone(), name: name.clone() },
+        AccountChange::SetPreference {
+            account: account.clone(),
+            before: lithium_protocol::AccountPreference {
+                key: lithium_protocol::ProviderSetting::Model,
+                source: lithium_protocol::PreferenceSource::Shared,
+                value: None,
+                default: None,
+            },
+            edit: lithium_protocol::PreferenceEdit::Set(Some(name.clone())),
+        },
         AccountChange::Rename { account: account.clone(), name: name.clone() },
         AccountChange::Remove { account: account.clone() },
         AccountChange::SetArguments { account: account.clone(), arguments: text.clone() },
     ] {
         round_trip(&ClientMessage::ChangeAccount(request::ChangeAccount { change }));
     }
+    let key = || lithium_protocol::SecretValue(text.clone());
+    let connection = account.clone();
+    for change in [
+        lithium_protocol::ProxyChange::Add { address: text.clone(), management_key: key() },
+        lithium_protocol::ProxyChange::SetAddress {
+            connection: connection.clone(),
+            address: text.clone(),
+            management_key: key(),
+        },
+        lithium_protocol::ProxyChange::SetManagementKey { connection: connection.clone(), management_key: key() },
+        lithium_protocol::ProxyChange::Rename { connection: connection.clone(), name: name.clone() },
+        lithium_protocol::ProxyChange::SetEnabled { connection: connection.clone(), enabled: false },
+        lithium_protocol::ProxyChange::SetRouting {
+            connection: connection.clone(),
+            routing: lithium_protocol::ProxyRouting::Preferred,
+        },
+        lithium_protocol::ProxyChange::Remove { connection: connection.clone() },
+    ] {
+        round_trip(&ClientMessage::ChangeProxy(request::ChangeProxy { change }));
+    }
+    round_trip(&ClientMessage::PooledAccounts(request::PooledAccounts { connection }));
     let remembered =
         RememberedChoice { options: BTreeMap::from([(text.clone(), Options::new())]), ..RememberedChoice::default() };
     round_trip(&WorkspaceUpdate::Remembered { agent: text.clone(), remembered });
@@ -932,7 +1020,13 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::SettingsChanged { settings: Settings::default() },
         ThreadEvent::LimitsChanged { limits },
         ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
-        ThreadEvent::LimitsChanged { limits: Limits::NoSource },
+        ThreadEvent::LimitsChanged { limits: Limits::NoSource { pool: None } },
+        ThreadEvent::LimitsChanged { limits: Limits::NoSource { pool: Some(Pool::of("proxy-1")) } },
+        ThreadEvent::LimitsChanged {
+            limits: Limits::NoSource {
+                pool: Some(Pool { account: Some(SendId::new().unwrap()), ..Pool::of("proxy-1") }),
+            },
+        },
         ThreadEvent::Selected { selection: selections[0].clone() },
         ThreadEvent::ContextChanged { context: ContextUsage { used: 999, size: None } },
         ThreadEvent::UsageChanged { usage: usage() },
@@ -949,8 +1043,30 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::TaskSelected { task: 1, selection: selections[0].clone() },
         ThreadEvent::TaskProgressed { task: 1, progress: text.clone() },
         ThreadEvent::TaskDelivered { task: 1 },
-        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: vec![1, 2], news: None, held: false },
-        ThreadEvent::WakeWaiting { item, text: text.clone(), tasks: Vec::new(), news: Some(text.clone()), held: false },
+        ThreadEvent::WakeWaiting {
+            item,
+            text: text.clone(),
+            tasks: vec![1, 2],
+            news: None,
+            question: None,
+            held: false,
+        },
+        ThreadEvent::WakeWaiting {
+            item,
+            text: text.clone(),
+            tasks: Vec::new(),
+            news: Some(text.clone()),
+            question: None,
+            held: false,
+        },
+        ThreadEvent::WakeWaiting {
+            item,
+            text: text.clone(),
+            tasks: Vec::new(),
+            news: None,
+            question: Some(1),
+            held: false,
+        },
         ThreadEvent::PullRequestSynced {
             host: link.host.clone(),
             repository: link.repository.clone(),

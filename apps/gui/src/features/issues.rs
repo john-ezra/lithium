@@ -263,7 +263,6 @@ impl View for Issues {
         }
     }
 
-    /// Asks the page's machine how its connection stands, at the key where Settings opened it there.
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
         self.let_go(cx);
         self.state.open(Showing::global(cx).machine(), matches!(opening, Opening::LinearKey));

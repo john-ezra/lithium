@@ -180,8 +180,13 @@ impl Machines {
         let current = local.as_ref().map(|local| local.for_registration(projects));
         let projects = current.as_ref().map_or(projects, |(_, current)| current.as_slice());
         self.rewrite(|roster| {
-            if roster.hub() != Some(own) || (owner != own && !roster.enabled(owner)) {
+            if roster.hub() != Some(own) || !roster.full(own) || (owner != own && !roster.enabled(owner)) {
                 return Ok(());
+            }
+            if !roster.full(owner)
+                && projects.iter().any(|p| !p.checkout || !p.actions.is_empty() || !p.defaults.is_empty())
+            {
+                return Err("The project owner's role changed during registration.".into());
             }
             roster.authority_mut(own)?.projects.register(owner, projects, repositories);
             Ok(())

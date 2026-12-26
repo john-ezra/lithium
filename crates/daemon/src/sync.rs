@@ -12,7 +12,9 @@ use crate::github::Target;
 use crate::github::pulls::{self, Summary};
 use crate::thread::Thread;
 use crate::watch::{closes_any, now, target_of};
-use lithium_protocol::{At, ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId};
+use lithium_protocol::{
+    At, ItemId, ItemKind, PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -42,6 +44,9 @@ type Key = (String, String, u64);
 pub(crate) struct SyncQueue {
     asked: Mutex<SyncRequests>,
     waking: Notify,
+    /// Notified as a turn ends in a thread that watches a pull request, so that [`crate::watch`] tells at once the news
+    /// that came during it.
+    pub(crate) watcher_free: Notify,
 }
 
 #[derive(Default)]
@@ -156,6 +161,14 @@ async fn followed(thread: Weak<Thread>, mut seen: mpsc::UnboundedReceiver<Resync
                     syncing.request_unmerged(&thread);
                 }
                 syncing.request_branch(thread.id());
+                // A user who stops a turn is not met with another at once: the next sweep tells the news.
+                let watches = thread.glance(|held| {
+                    let stopped = held.items.last().is_some_and(|item| item.kind == ItemKind::Interruption);
+                    !stopped && held.pull_requests.iter().any(|link| link.watching().is_some())
+                });
+                if watches == Some(true) {
+                    syncing.watcher_free.notify_one();
+                }
             }
             ResyncCause::Settled => syncing.request_unmerged(&thread),
             ResyncCause::Resumed => syncing.request_branch(thread.id()),

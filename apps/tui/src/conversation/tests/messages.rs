@@ -11,21 +11,27 @@ fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_remov
     app.type_text("Also this");
     app.press("enter");
     app.type_text("Then that");
-    app.press("alt+enter");
+    // Pressing M before releasing Control sends Enter in a stock terminal. It must not send the draft.
+    app.feed(&[crate::testing::LEADER, b'\r']);
+    assert_eq!(unnamed(&sent.borrow()), [message_into(THREAD, "Also this", ItemId(2))]);
+    app.feed(&[crate::testing::LEADER, b'm', b'q']);
     for message in [waiting(4, "Queued one"), waiting(5, "Queued two")] {
         app.proxy().send(message).unwrap();
     }
     app.type_text("draft");
-    app.press("alt+q");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(", changed");
     let editing = settled(&app);
     app.press("enter");
     let saved = settled(&app);
-    app.press("alt+q");
-    app.press("ctrl+x");
-    app.press("alt+shift+enter");
-    app.press("alt+q");
+    crate::testing::shortcut(&app, "m e");
+    app.feed(&[crate::testing::LEADER]);
+    assert!(!sent.borrow().iter().any(|message| matches!(message, ClientMessage::RemoveWaiting(_))));
+    app.press("esc");
+    app.press("ctrl+g");
+    crate::testing::shortcut(&app, "m s");
+    crate::testing::shortcut(&app, "m e");
     app.type_text(" again");
     app.proxy().send(event(ThreadEvent::Steered { message: ItemId(5), at: None })).unwrap();
     let gone = settled(&app);
@@ -49,6 +55,28 @@ fn a_message_goes_into_the_running_turn_or_waits_and_one_waiting_is_edited_remov
     assert!(boxed(&editing).contains("Queued one, changed"), "{editing}");
     assert!(boxed(&saved).contains("draft") && !saved.contains("editing"), "{saved}");
     assert!(boxed(&gone).contains("draft") && !gone.contains("editing"), "the edit outlived its message:\n{gone}");
+}
+
+#[test]
+fn sending_now_names_the_users_oldest_unread_message_though_the_agent_already_holds_it() {
+    let (app, sent) = showing(100, 24, earlier());
+    for message in [
+        waiting(2, "Ping"),
+        event(ThreadEvent::TurnStarted { message: ItemId(2), at: None }),
+        started(3, ItemKind::AssistantText, "Pong"),
+        waiting(4, "Read this"),
+        event(ThreadEvent::Steering { message: ItemId(4) }),
+        waiting(5, "Queued after it"),
+    ] {
+        app.proxy().send(message).unwrap();
+    }
+    settled(&app);
+    crate::testing::shortcut(&app, "m s");
+
+    assert_eq!(
+        unnamed(&sent.borrow()),
+        [ClientMessage::SendNow(request::SendNow { thread: THREAD, item: ItemId(4), turn: ItemId(2) })]
+    );
 }
 
 #[test]
@@ -145,7 +173,7 @@ fn a_turn_the_agent_starts_by_itself_shows_why_above_what_it_says_and_the_stop_k
     }
 
     let frame = settled(&app);
-    app.press("ctrl+alt+x");
+    crate::testing::shortcut(&app, "t x");
 
     assert!(in_order(&frame, &["Earlier answer", why, "The command printed marker-done."]), "{frame}");
     assert!(frame.lines().next().unwrap().contains("working"), "the turn does not show as running:\n{frame}");

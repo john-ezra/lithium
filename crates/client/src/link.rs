@@ -8,9 +8,9 @@ use lithium_protocol::machines::{
     HubAction, MACHINES_VERSION, MachinesAnswer, MachinesHello, MachinesRequest, PAIRING_LINKS, ReleaseAction,
 };
 use lithium_protocol::{
-    Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Hello, PROTOCOL_VERSION, Project, ProjectId,
-    Replied, RequestId, SendId, StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace,
-    WorkspaceUpdate, decode, encode, request,
+    ADD_CHECKOUT, ASSIGN_CHECKOUT, Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello,
+    PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId, StreamNumbers,
+    Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -471,6 +471,15 @@ impl Link {
     }
 
     pub(crate) async fn ask(&mut self, request: &MachinesRequest) -> io::Result<MachinesAnswer> {
+        if matches!(
+            request,
+            MachinesRequest::Discover | MachinesRequest::InspectPairing { .. } | MachinesRequest::ConfirmPairing { .. }
+        ) && !self.supports_machine(lithium_protocol::machines::REVIEW_PAIRING)
+        {
+            return Ok(MachinesAnswer::Refused {
+                reason: "Update this machine’s Lithium daemon to review a group before pairing.".into(),
+            });
+        }
         let mut legacy;
         let request = if self.supports_machine(PAIRING_LINKS) {
             request
@@ -520,8 +529,9 @@ impl Link {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => ConnectFailure::unanswered(io::Error::new(
                 error.kind(),
                 format!(
-                    "no daemon is listening at {}. Open Lithium on this machine or run `lithiumd` in a terminal",
-                    path.display()
+                    "no daemon is listening at {}. Open Lithium on this machine or run `{} serve` in a terminal",
+                    path.display(),
+                    lithium_update::command_name()
                 ),
             )),
             // The socket and the directories to it are this account's own wherever its daemon serves.
@@ -617,7 +627,7 @@ impl Link {
     /// What the daemon lists, read whole from the workspace's stream, which is left at once: the app opens its own once
     /// the link is carried. Every other line before it is held for the app.
     pub async fn list(&mut self) -> io::Result<(Vec<Project>, Vec<ThreadSummary>)> {
-        let asked = asking(request::Workspace {});
+        let asked = asking(request::Workspace::default());
         self.writer.write_all(&encode(&asked)).await?;
         let first = loop {
             match self.read().await? {
@@ -697,6 +707,9 @@ impl Link {
     /// reply is held for the app.
     pub async fn call<C: Call>(&mut self, asked: C) -> io::Result<C::Reply> {
         let asked = asking(asked);
+        if let Some(reply) = unsupported(&self.threads, &asked) {
+            return reply.read().map_err(|failed| refusal(&failed.message));
+        }
         self.writer.write_all(&encode(&asked)).await?;
         loop {
             match self.read().await? {
@@ -729,9 +742,15 @@ impl Link {
 
     /// `None` when the app has ended. Once it returns, `queue` takes nothing more.
     async fn serve(self, mut queue: mpsc::UnboundedReceiver<ClientLine>, told: &Told) -> Option<String> {
-        let Self { mut lines, received, mut writer, numbering, .. } = self;
+        let Self { mut lines, received, mut writer, numbering, threads, .. } = self;
         let transmit = async {
             while let Some(line) = queue.recv().await {
+                if let Some(reply) = unsupported(&threads, &line) {
+                    if !told.tell(Heard::Said(Box::new(DaemonLine::Reply(reply)))).await {
+                        break;
+                    }
+                    continue;
+                }
                 if let Err(error) = writer.write_all(&encode(&line)).await {
                     return format!("the connection to the daemon failed: {error}");
                 }
@@ -743,6 +762,62 @@ impl Link {
             reason = receive(&mut lines, received, numbering, told) => reason,
             reason = transmit => Some(reason),
         }
+    }
+}
+
+/// An unknown request would close an older daemon's connection, including its running conversations.
+fn unsupported(hello: &Hello, line: &ClientLine) -> Option<Replied> {
+    let login = || hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_LOGIN);
+    let update = || Failure::refused("Update this machine's daemon to manage sign-ins.");
+    match &line.message {
+        ClientMessage::ProviderLoginStatus(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
+        ClientMessage::ProviderLogin(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
+        ClientMessage::ProviderLoginInput(ask) if !login() => Some(ask.replier(line.id).reply(Err(update()))),
+        ClientMessage::ChangeAccount(ask)
+            if matches!(ask.change, lithium_protocol::AccountChange::SetPreference { .. })
+                && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_PREFERENCES) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to change provider preferences.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
+        ClientMessage::ChangeAccount(ask)
+            if matches!(ask.change, lithium_protocol::AccountChange::AddProfile { .. })
+                && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROVIDER_PROFILES) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to add separate accounts.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
+        ClientMessage::ChangeProxy(ask) if !hello.capabilities.iter().any(|name| name == lithium_protocol::PROXIES) => {
+            let reason = Failure::refused("Update Lithium on that machine to connect it to a proxy.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
+        ClientMessage::ChangeProxy(ask)
+            if matches!(ask.change, lithium_protocol::ProxyChange::SetRouting { .. })
+                && !hello.capabilities.iter().any(|name| name == lithium_protocol::PROXY_ROUTING) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to change proxy routing.");
+            Some(ask.replier(line.id).reply((Err(reason), Default::default())))
+        }
+        ClientMessage::PooledAccounts(ask)
+            if !hello.capabilities.iter().any(|name| name == lithium_protocol::PROXIES) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to connect it to a proxy.");
+            Some(ask.replier(line.id).reply(Err(reason)))
+        }
+        ClientMessage::ProviderSignIn(ask) if !hello.capabilities.iter().any(|name| name == PROVIDER_SIGN_IN) => {
+            let reason = Failure::refused("Update this machine's daemon to check accounts.");
+            Some(ask.replier(line.id).reply(Err(reason)))
+        }
+        ClientMessage::AddCheckout(ask)
+            if !hello
+                .capabilities
+                .iter()
+                .any(|name| name == if ask.assign_to.is_some() { ASSIGN_CHECKOUT } else { ADD_CHECKOUT }) =>
+        {
+            let reason = Failure::refused("Update Lithium on that machine to add a project to it from here.");
+            Some(ask.replier(line.id).reply(Err(reason)))
+        }
+        _ => None,
     }
 }
 

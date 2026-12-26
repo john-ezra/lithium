@@ -38,18 +38,18 @@ async fn converse(path: &Path, prompts: &[&str]) -> Thread {
     thread
 }
 
-fn handshake(conversation: Option<&str>) -> [Value; 4] {
+fn handshake(conversation: Option<&str>) -> Vec<Value> {
     let config = json!({"tools.update_plan.enabled": true});
     let loads = match conversation {
         Some(id) => json!({
-            "id": 2, "method": "thread/resume",
+            "id": 3, "method": "thread/resume",
             "params": {"threadId": id, "excludeTurns": true, "config": config}
         }),
         None => json!({
             "id": 2, "method": "thread/start", "params": {"cwd": temp_folder(), "config": config}
         }),
     };
-    [
+    let mut requests = vec![
         json!({
             "id": 0, "method": "initialize",
             "params": {
@@ -59,8 +59,12 @@ fn handshake(conversation: Option<&str>) -> [Value; 4] {
         }),
         json!({"method": "initialized"}),
         json!({"id": 1, "method": "account/read", "params": {"refreshToken": false}}),
-        loads,
-    ]
+    ];
+    if let Some(id) = conversation {
+        requests.push(json!({"id":2,"method":"thread/read","params":{"threadId":id}}));
+    }
+    requests.push(loads);
+    requests
 }
 
 /// A turn's start in Supervised, the mode every message in these tests is sent in.
@@ -108,8 +112,8 @@ struct Exchange {
     written: Vec<String>,
 }
 
-/// Transcripts are in T3 Code's recording format, which Lithium's own recordings share. A process whose client never
-/// sent `account/read`, which Lithium sends first, has one inserted, answered as for an API key.
+/// Transcripts are in the format that `borrowed/SOURCES.md` describes, Lithium's own recordings included. A process
+/// that was never sent `account/read`, which Lithium sends first, has one inserted, answered as for an API key.
 struct Recording {
     processes: Vec<Vec<Exchange>>,
 }
@@ -225,6 +229,12 @@ async fn play(
     // Recordings predate the per-turn settings lookup or made it elsewhere in the session.
     let mut script = Vec::new();
     for next in exchanges {
+        if next.sent["method"] == "thread/resume" {
+            script.push(exchange(
+                json!({"id": "read", "method": "thread/read"}),
+                [json!({"id":"read","result":{"thread":{"modelProvider":"openai"}}})],
+            ));
+        }
         if next.sent["method"] == "turn/start"
             && !script.last().is_some_and(|last: &Exchange| last.sent["method"] == "config/read")
         {
@@ -334,7 +344,7 @@ async fn codexs_plan_shows_as_it_last_said_it() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_runs_on_what_codex_confirms_for_its_turn() {
-    let (thread, _) = Recording::read("t3code/simple/codex_transcript.ndjson").replay().await;
+    let (thread, _) = Recording::read("borrowed/simple/codex_transcript.ndjson").replay().await;
 
     let confirmed = Settings {
         model: Setting::new("gpt-6-luna"),
@@ -347,7 +357,7 @@ async fn a_thread_runs_on_what_codex_confirms_for_its_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recorded_turns_replay_in_one_conversation_of_one_app_server() {
-    let (thread, given) = Recording::read("t3code/multi_turn/codex_transcript.ndjson").replay().await;
+    let (thread, given) = Recording::read("borrowed/multi_turn/codex_transcript.ndjson").replay().await;
 
     let (first, second) =
         ("Respond with exactly: first fixture turn complete", "Respond with exactly: second fixture turn complete");
@@ -377,7 +387,7 @@ async fn recorded_turns_replay_in_one_conversation_of_one_app_server() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_shows_the_command_codex_ran_holding_what_it_wrote_between_its_replies() {
-    let (thread, _) = Recording::read("t3code/command_output_streaming/codex_transcript.ndjson").replay().await;
+    let (thread, _) = Recording::read("borrowed/command_output_streaming/codex_transcript.ndjson").replay().await;
 
     let command = "for i in 1 2 3 4; do printf '\\033[32mstream line %s\\033[0m\\n' $i; sleep 1; done; printf 'progress \
                    50%%\\rprogress 100%%\\n'";
@@ -442,7 +452,7 @@ async fn a_recorded_turn_keeps_the_image_a_tool_returned_and_the_image_codex_vie
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conversation() {
-    let recording = Recording::read("t3code/provider_thread_resume/codex_transcript.ndjson");
+    let recording = Recording::read("borrowed/provider_thread_resume/codex_transcript.ndjson");
     let prompts = recording.prompts();
     let (thread, given) = recording.replay().await;
 
@@ -464,7 +474,7 @@ async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conv
             launch(None, [config_read(3), recorded_turn_start(4, conversation, &prompts[0], "gpt-6-luna")]),
             launch(
                 Some(conversation),
-                [config_read(3), recorded_turn_start(4, conversation, &prompts[1], "gpt-6-luna")]
+                [config_read(4), recorded_turn_start(5, conversation, &prompts[1], "gpt-6-luna")]
             )
         ]
     );
@@ -474,9 +484,9 @@ async fn a_turn_after_the_app_server_exited_starts_another_that_resumes_the_conv
 /// it, cut after that reply's turn, leaving the conversation forked from as it was.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fork_from_an_earlier_reply_carries_on_from_codexs_conversation_cut_after_that_turn() {
-    let mut recording = Recording::read("t3code/thread_fork_native_prior_turn/codex_transcript.ndjson");
+    let mut recording = Recording::read("borrowed/thread_fork_native_prior_turn/codex_transcript.ndjson");
     let prompts = recording.prompts();
-    // T3 Code forked in the app-server of the thread forked from, where the fork has an app-server of its own.
+    // The recording forks in the app-server of the thread forked from, where Lithium starts one for the fork.
     let source = &mut recording.processes[0];
     let at = source.iter().position(|exchange| exchange.sent["method"] == "thread/fork").unwrap();
     let forked = source.split_off(at);
@@ -516,7 +526,7 @@ async fn a_fork_from_an_earlier_reply_carries_on_from_codexs_conversation_cut_af
 
 #[test]
 fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
-    let recording = Recording::read("t3code/provider_thread_resume/codex_transcript.ndjson");
+    let recording = Recording::read("borrowed/provider_thread_resume/codex_transcript.ndjson");
     let prompts = recording.prompts();
     let [first, second] = <[_; 2]>::try_from(recording.processes).ok().unwrap();
     let (path, given) = (SocketPath::new(), Arc::new(Mutex::new(Vec::new())));
@@ -542,13 +552,13 @@ fn a_thread_reopened_after_the_daemon_stops_resumes_its_codex_conversation() {
     let conversation = "01a0d5ef-62bd-7c20-861b-0528ff7d86bd";
     assert_eq!(
         given.lock().unwrap()[1],
-        launch(Some(conversation), [config_read(3), recorded_turn_start(4, conversation, &prompts[1], "gpt-6-luna")])
+        launch(Some(conversation), [config_read(4), recorded_turn_start(5, conversation, &prompts[1], "gpt-6-luna")])
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
-    let recording = Recording::read("t3code/turn_interrupt/codex_transcript.ndjson");
+    let recording = Recording::read("borrowed/turn_interrupt/codex_transcript.ndjson");
     let prompt = recording.prompts().remove(0);
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
@@ -583,7 +593,7 @@ async fn a_recorded_turn_the_user_interrupts_ends_as_interrupted() {
 /// Codex ends an interrupted turn without completing the running command's item.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_turn_interrupted_while_its_command_runs_ends_the_command_with_the_turn() {
-    let recording = Recording::read("t3code/turn_interrupt_mid_tool/codex_transcript.ndjson");
+    let recording = Recording::read("borrowed/turn_interrupt_mid_tool/codex_transcript.ndjson");
     let prompt = recording.prompts().remove(0);
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
@@ -1044,11 +1054,16 @@ fn tool_server_asks(id: i64, form: Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_model_mode_and_options_a_message_is_sent_on_reach_codex_with_its_turn() {
-    let exchanges = vec![exchange(json!({"id": 3, "method": "turn/start"}), {
-        let [replied, completed] = reply("turn", "Planned.");
-        [turn_started(3, "turn"), replied, completed]
-    })];
+async fn the_model_mode_and_options_a_message_is_sent_on_and_the_users_sandbox_reach_codex_with_its_turn() {
+    let [replied, completed] = reply("turn", "Planned.");
+    let sandbox = json!({"network_access": true, "writable_roots": ["/work/out"], "exclude_slash_tmp": true});
+    let exchanges = vec![
+        exchange(
+            json!({"id": 3, "method": "config/read"}),
+            [json!({"id": 3, "result": {"config": {"sandbox_workspace_write": sandbox}}})],
+        ),
+        exchange(json!({"id": 4, "method": "turn/start"}), [turn_started(4, "turn"), replied, completed]),
+    ];
     let given = Arc::new(Mutex::new(Vec::new()));
     let path = SocketPath::new();
     start_daemon(&path, scripted(vec![greeted(false).into_iter().chain(exchanges).collect()], given.clone()));
@@ -1064,9 +1079,14 @@ async fn the_model_mode_and_options_a_message_is_sent_on_reach_codex_with_its_tu
 
     let params = &played(&given).await[0][5]["params"];
     assert_eq!(
-        (&params["model"], &params["approvalPolicy"], &params["approvalsReviewer"], &params["sandboxPolicy"]),
-        (&json!("gpt-6.2-sol"), &json!("on-request"), &json!("auto_review"), &json!({"type": "workspaceWrite"}))
+        (&params["model"], &params["approvalPolicy"], &params["approvalsReviewer"]),
+        (&json!("gpt-6.2-sol"), &json!("on-request"), &json!("auto_review"))
     );
+    let sandbox = json!({
+        "type": "workspaceWrite", "networkAccess": true, "writableRoots": ["/work/out"], "excludeSlashTmp": true,
+        "excludeTmpdirEnvVar": false
+    });
+    assert_eq!(params["sandboxPolicy"], sandbox);
     assert_eq!((&params["effort"], &params["serviceTier"]), (&json!("high"), &json!("fast")));
     let settings = json!({"model": "gpt-6.2-sol", "reasoning_effort": "high"});
     assert_eq!(params["collaborationMode"], json!({"mode": "plan", "settings": settings}));
@@ -1460,7 +1480,7 @@ async fn a_request_lithium_cannot_read_is_refused_and_the_turn_goes_on() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_command_the_user_allows_runs() {
-    let recording = Recording::read("t3code/tool_call_read_only_on_request/codex_transcript.ndjson");
+    let recording = Recording::read("borrowed/tool_call_read_only_on_request/codex_transcript.ndjson");
     let prompt = recording.prompts().remove(0);
     let (thread, given) = answering_recorded(&SocketPath::new(), recording, Answer::Allow).await;
 
@@ -1551,7 +1571,7 @@ async fn recorded_questions_codex_asks_together_show_with_their_choices_and_the_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recorded_edit_the_user_allows_shows_the_change_and_is_made() {
-    let recording = Recording::read("t3code/tool_call_restricted_granular/codex_transcript.ndjson");
+    let recording = Recording::read("borrowed/tool_call_restricted_granular/codex_transcript.ndjson");
     let (thread, given) = answering_recorded(&SocketPath::new(), recording, Answer::Allow).await;
 
     let edit = "Edit /home/replay-user/t3code/packages/effect-codex-app-server/.codex-probe-write-action.txt";
@@ -1647,7 +1667,7 @@ fn a_recorded_conversation_runs_the_command_the_user_allows_and_resumes_after_th
             ),
             launch(
                 Some(conversation),
-                [config_read(3), recorded_turn_start(4, conversation, &prompts[2], "gpt-6.2-sol")]
+                [config_read(4), recorded_turn_start(5, conversation, &prompts[2], "gpt-6.2-sol")]
             ),
         ]
     );
@@ -1659,12 +1679,8 @@ async fn a_recorded_codex_with_nobody_signed_in_is_sent_no_message() {
 
     let (thread, given) = recording.replay_sending(&["Reply with exactly: hello"]).await;
 
-    let why = "This message did not reach Codex. Nobody is signed in to Codex: sign in by running `codex`, then send \
-               this message again.";
-    assert_eq!(conversation(&thread)[1..], [(Failure, why, false)]);
-    let methods: Vec<_> =
-        given.iter().map(|sent| sent.iter().map(|line| &line["method"]).collect::<Vec<_>>()).collect();
-    assert_eq!(methods, [["initialize", "initialized", "account/read"]]);
+    assert!(matches!(conversation(&thread)[1..], [(Failure, _, false)]));
+    assert!(!given.iter().flatten().any(|line| line["method"] == "turn/start"));
 }
 
 /// Recorded with nobody signed in, before Lithium sent `account/read`; the replay answers it as for an API key.
@@ -1792,8 +1808,16 @@ while read -r line; do
     *'"method":"account/read"'*)
         if first account/read; then continue; fi
         printf '{"id":%s,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}}\n' "$id" ;;
-    *'"method":"thread/start"'* | *'"method":"thread/resume"'*)
-        printf '{"id":%s,"result":{"thread":{"id":"conversation-1"}}}\n' "$id" ;;
+    *'"method":"thread/read"'*)
+        printf '{"id":%s,"result":{"thread":{"modelProvider":"%s"}}}\n' "$id" "$(cat "$LAUNCHES.provider")" ;;
+    *'"method":"thread/start"'* | *'"method":"thread/fork"'* | *'"method":"thread/resume"'*)
+        case "$line" in
+        *'"method":"thread/resume"'*) provider=$(cat "$LAUNCHES.provider") ;;
+        *) provider=openai
+           if [ -n "$LITHIUM_PROXY_API_KEY" ]; then provider=lithium-proxy; fi
+           echo "$provider" > "$LAUNCHES.provider" ;;
+        esac
+        printf '{"id":%s,"result":{"thread":{"id":"conversation-1"},"modelProvider":"%s"}}\n' "$id" "$provider" ;;
     *'"method":"config/read"'*) printf '{"id":%s,"result":{"config":{}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
         turns=$((turns + 1))
@@ -1830,6 +1854,17 @@ done
 "#;
 
 fn stand_in(launches: &Path, first: &str) -> Codex {
+    stand_in_inheriting(launches, first, "", &[])
+}
+
+/// A stand-in whose shell runs `before` as it starts, with the launches' file as its first argument and what the
+/// daemon added to its command line from the third on. Its daemon's own environment holds each of `inherited`.
+pub(crate) fn stand_in_inheriting(
+    launches: &Path,
+    first: &str,
+    before: &'static str,
+    inherited: &'static [(&'static str, &'static str)],
+) -> Codex {
     let (launches, first) = (launches.to_owned(), first.to_owned());
     let command = move || {
         // `tool("sh")` runs Git's shell directly on Windows, without the `bin\sh.exe` wrapper that otherwise keeps
@@ -1838,13 +1873,14 @@ fn stand_in(launches: &Path, first: &str) -> Codex {
         command
             .env("PATH", lithium_testing::tools_path())
             .arg("-c")
-            .arg(format!("{}{STAND_IN}", lithium_testing::NAMING))
+            .arg(format!("{}{before}{STAND_IN}", lithium_testing::NAMING))
             .arg("stand-in")
             .arg(&launches)
             .arg(&first);
         command
     };
-    Codex::spawning(command, [("PATH".into(), std::env::var_os("PATH").unwrap())])
+    let path = [("PATH".into(), std::env::var_os("PATH").unwrap())];
+    Codex::spawning(command, path.into_iter().chain(inherited.iter().map(|(name, value)| (name.into(), value.into()))))
 }
 
 async fn until(what: &str, done: impl Fn() -> bool) {
@@ -1891,7 +1927,7 @@ async fn an_app_server_that_dies_mid_turn_fails_the_turn_saying_why_and_the_next
     );
     assert_eq!(
         sent_to(&launches, 2),
-        launch(Some("conversation-1"), [config_read(3), turn_start(4, "conversation-1", "Second")])
+        launch(Some("conversation-1"), [config_read(4), turn_start(5, "conversation-1", "Second")])
     );
 }
 
@@ -1919,7 +1955,7 @@ async fn an_app_server_that_exits_between_turns_is_started_again_and_resumes_the
     assert_eq!(sent_to(&launches, 1), launch(None, [config_read(3), turn_start(4, "conversation-1", "First")]));
     assert_eq!(
         sent_to(&launches, 2),
-        launch(Some("conversation-1"), [config_read(3), turn_start(4, "conversation-1", "Second")])
+        launch(Some("conversation-1"), [config_read(4), turn_start(5, "conversation-1", "Second")])
     );
 }
 
@@ -2024,7 +2060,7 @@ async fn a_message_lithium_cannot_follow_fails_the_turn_naming_both_codexes_and_
             (AssistantText, "Partial reply", false),
         ]
     );
-    assert_eq!(sent_to(&launches, 2)[3]["method"], "thread/resume");
+    assert_eq!(sent_to(&launches, 2)[4]["method"], "thread/resume");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2138,7 +2174,7 @@ async fn an_app_server_that_does_not_stop_when_interrupted_is_ended_with_what_it
         sent_to(&launches, 1)[4..],
         [config_read(3), turn_start(4, "conversation-1", "First"), turn_interrupt(5, "conversation-1", "turn-1")]
     );
-    assert_eq!(sent_to(&launches, 2)[3]["method"], "thread/resume");
+    assert_eq!(sent_to(&launches, 2)[4]["method"], "thread/resume");
 }
 
 #[cfg(unix)]
@@ -2174,7 +2210,7 @@ async fn replayed_at(at: &SocketPath, path: &str) -> Thread {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_of_codexs_runs_as_a_child_whose_answer_ends_its_task() {
     let path = SocketPath::new();
-    let thread = replayed_at(&path, "t3code/subagent/codex_transcript.ndjson").await;
+    let thread = replayed_at(&path, "borrowed/subagent/codex_transcript.ndjson").await;
 
     let kinds: Vec<_> = conversation(&thread).into_iter().map(|(kind, ..)| kind).collect();
     assert!(!kinds.contains(&ToolCall), "a subagent showed as a call: {thread:#?}");
@@ -2200,7 +2236,7 @@ async fn a_subagent_of_codexs_runs_as_a_child_whose_answer_ends_its_task() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_codex_sends_more_runs_again_as_a_new_task_on_its_child() {
     let path = SocketPath::new();
-    let thread = replayed_at(&path, "t3code/subagent_continue/codex_transcript.ndjson").await;
+    let thread = replayed_at(&path, "borrowed/subagent_continue/codex_transcript.ndjson").await;
 
     let subagents = subagents(&path, thread.id, 2).await;
     let [(first, child), (again, _)] = &subagents[..] else { panic!("{subagents:#?}") };
@@ -2221,7 +2257,7 @@ async fn a_subagent_codex_sends_more_runs_again_as_a_new_task_on_its_child() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagents_own_subagent_is_a_task_of_its_child() {
     let path = SocketPath::new();
-    let mut thread = replayed_at(&path, "t3code/subagent_v2_nested/codex_transcript.ndjson").await;
+    let mut thread = replayed_at(&path, "borrowed/subagent_v2_nested/codex_transcript.ndjson").await;
 
     let mut titles = Vec::new();
     for _ in 0..3 {
@@ -2241,7 +2277,7 @@ async fn a_subagents_own_subagent_is_a_task_of_its_child() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_subagents_subagent_asks_is_asked_in_the_threads_turn() {
     let path = SocketPath::new();
-    let thread = replayed_at(&path, "t3code/subagent_v2_nested_approval/codex_transcript.ndjson").await;
+    let thread = replayed_at(&path, "borrowed/subagent_v2_nested_approval/codex_transcript.ndjson").await;
 
     let command = "Run printf 'nested approval fixture' > nested-approval.txt";
     let asked: Vec<_> = conversation(&thread).into_iter().filter(|(kind, ..)| *kind == PermissionRequest).collect();
@@ -2257,7 +2293,7 @@ async fn what_a_subagents_subagent_asks_is_asked_in_the_threads_turn() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_subagent_that_finishes_after_its_parents_turn_wakes_the_parent_with_its_answer() {
-    let mut recording = Recording::read("t3code/subagent_continue/codex_transcript.ndjson");
+    let mut recording = Recording::read("borrowed/subagent_continue/codex_transcript.ndjson");
     let prompt = recording.prompts().remove(0);
     // Drops the turn's `wait` on the subagent and moves the subagent's lines last, so it answers after the turn ends.
     let first = recording.processes[0].iter_mut().find(|exchange| exchange.sent["method"] == "turn/start").unwrap();

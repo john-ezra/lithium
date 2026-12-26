@@ -1,7 +1,7 @@
 //! A short view of the work behind a thread's status. A reply can be ready with commands still running.
 //! The live thread retains the full lists. Keep workspace updates and agent tool replies bounded.
 
-use crate::{ItemId, ItemKind, ItemState, TerminalHint, Thread, ThreadId, ThreadState};
+use crate::{ItemId, ItemKind, ItemState, Task, TerminalHint, Thread, ThreadId, ThreadState};
 use serde::{Deserialize, Serialize};
 
 const PREVIEWS: usize = 12;
@@ -75,6 +75,20 @@ fn preview(text: &str) -> String {
     }
 }
 
+/// The name given to a delegation, also used to recognize a wait without a request key.
+pub fn task_title(asked: Option<&str>, task: &str) -> String {
+    const TITLE_LIMIT: usize = 72;
+    let line = asked.map(str::trim).filter(|title| !title.is_empty());
+    let line = line.or_else(|| task.lines().map(str::trim).find(|line| !line.is_empty())).unwrap_or("Delegated task");
+    match line.char_indices().nth(TITLE_LIMIT) {
+        Some(_) => {
+            let cut = line.char_indices().nth(TITLE_LIMIT - 3).map_or(line.len(), |(at, _)| at);
+            format!("{}...", &line[..cut])
+        }
+        None => line.to_owned(),
+    }
+}
+
 impl Thread {
     pub fn activity(&self) -> ThreadActivity {
         // Agent replies need the kind of input. Only an interface comparing
@@ -140,13 +154,46 @@ impl Thread {
         activity
     }
 
+    fn wait_calls(&self, turn: ItemId) -> impl Iterator<Item = serde_json::Value> {
+        let open = self.items.iter().rev().take_while(move |item| item.id != turn);
+        open.filter(|item| item.state == ItemState::Open && item.waits_on_a_thread()).filter_map(|item| {
+            let mut input = item.tool_input()?;
+            if let Some(arguments) = input.get_mut("Arguments") {
+                input = arguments.take();
+            }
+            Some(input)
+        })
+    }
+
+    /// Between turns all unfinished tasks hold the parent. During a turn count only tasks named by open waits.
+    /// A thread number is local to a machine. A delegation can be retried under the same request key.
+    pub fn awaited_tasks(&self) -> Vec<&Task> {
+        let pending = self.tasks.iter().filter(|task| task.ended.is_none());
+        let Some(turn) = self.running_turn else {
+            return if self.awaits_a_command() { Vec::new() } else { pending.collect() };
+        };
+        let mut tasks: Vec<&Task> = Vec::new();
+        for input in self.wait_calls(turn) {
+            let mut available = pending.clone().rev().filter(|task| !tasks.iter().any(|t| t.id == task.id));
+            let target = if let Some(id) = input["threadId"].as_u64() {
+                let machine = input["environmentId"].as_str();
+                available.find(|t| t.child == ThreadId(id) && t.machine.as_deref() == machine)
+            } else if let Some(key) = input["clientRequestId"].as_str() {
+                available.find(|t| t.request.as_deref() == Some(key))
+            } else {
+                let machine = input["target"]["environmentId"].as_str();
+                let title = task_title(input["title"].as_str(), input["task"].as_str().unwrap_or_default());
+                available.find(|t| !t.is_native() && t.machine.as_deref() == machine && t.title == title)
+            };
+            tasks.extend(target);
+        }
+        tasks
+    }
+
     /// A short explanation for the thread itself and the card in its parent.
     pub fn wait_reason(&self) -> Option<String> {
         if let Some(turn) = self.running_turn {
-            let open = self.items.iter().rev().take_while(|item| item.id != turn);
-            let call = open.filter(|item| item.state == ItemState::Open).find(|item| item.waits_on_a_thread())?;
-            let input = call.tool_input()?;
-            let input = input.get("Arguments").unwrap_or(&input);
+            let input = self.wait_calls(turn).next()?;
             if let Some(target) = input["threadId"].as_u64() {
                 return Some(format!("Waiting on thread {target}"));
             }

@@ -7,13 +7,13 @@ use crate::daemons::Daemons;
 use crate::feature::{Ask, Word};
 use crate::preferences;
 use gpui::{App, Context};
-use lithium_client::client::{Outcome, Ticket};
+use lithium_client::client::{Client, Outcome, Ticket};
 use lithium_client::data::{Account, AccountChange};
 use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::machines::MachinesResponse;
-use lithium_client::settings::Choice;
+use lithium_client::settings::{Choice, Host, Revealed, SignIns};
 use std::collections::HashMap;
 
 const UNREACHED: &str = "Not changed, as the daemon could not be reached.";
@@ -21,9 +21,16 @@ const UNREACHED: &str = "Not changed, as the daemon could not be reached.";
 #[derive(Default)]
 pub(super) struct Asked {
     waiting: Vec<(Ticket, Choice)>,
+    pub(super) sign_ins: SignIns<Ticket>,
 }
 
 impl Asked {
+    /// The reveal follows the machines as they are now listed, and asks again where a proxy has been read since.
+    pub(super) fn follow(&mut self, hosts: &[Host], cx: &App) {
+        let ask = |machine, asked| Some(reveal_asked(Daemons::global(cx).client()?, machine, asked));
+        self.sign_ins.follow(hosts, ask);
+    }
+
     pub(super) fn waits_on(&self, act: Act) -> bool {
         self.waiting.iter().any(|(_, choice)| Act::Chose(*choice) == act)
     }
@@ -54,6 +61,12 @@ impl Asked {
             }
             Choice::Mode(mode) => client.set_default_mode(Machine::HERE, mode),
             Choice::AgentsStartFast(allowed) => client.let_agents_start_fast(Machine::HERE, allowed),
+            Choice::ShowAccounts(machine, reveal) => {
+                let Some(offer) = snapshot.offer(machine) else { return Some("Cannot reach this machine.".into()) };
+                let ask = |asked| Some(reveal_asked(client, machine, asked));
+                self.sign_ins.toggle(machine, reveal, &offer.accounts, &offer.proxies, ask);
+                return None;
+            }
             Choice::Provider(machine, index) if !self.waits_on(Act::Chose(choice)) => {
                 let up = snapshot.machines().iter().any(|state| state.machine == machine && state.down.is_none());
                 let account = snapshot
@@ -66,7 +79,9 @@ impl Asked {
                 client.change_account(machine, change)
             }
             Choice::RefreshProviders(machine) if !self.waits_on(Act::Chose(choice)) => {
-                client.refresh_providers(machine)
+                let ticket = client.refresh_providers(machine);
+                self.sign_ins.refreshing(machine, ticket);
+                ticket
             }
             _ => return None,
         };
@@ -82,6 +97,12 @@ impl Asked {
         refreshed: &mut HashMap<Machine, Result<(), String>>,
         cx: &App,
     ) -> Option<String> {
+        let ask = |machine, asked| Some(reveal_asked(Daemons::global(cx).client()?, machine, asked));
+        match outcome {
+            Outcome::Response(reply) => self.sign_ins.heard(ticket, Some(reply), ask),
+            Outcome::Dropped | Outcome::NotSent(_) | Outcome::Ended => self.sign_ins.heard(ticket, None, ask),
+            _ => {}
+        }
         let at = self.waiting.iter().position(|(asked, _)| *asked == ticket)?;
         let (_, choice) = self.waiting.remove(at);
         let refused = match outcome {
@@ -133,6 +154,15 @@ impl Asked {
                 _ => Some("Connection lost. Check the preference when the machine reconnects.".to_owned()),
             },
         }
+    }
+}
+
+/// Asks the machine what a reveal shows: who an account of its own is signed in as, or what a connection's proxy calls
+/// the accounts it pools.
+fn reveal_asked(client: &Client, machine: Machine, asked: Revealed) -> Ticket {
+    match asked {
+        Revealed::SignIn(agent) => client.provider_sign_in(machine, agent),
+        Revealed::Pooled(connection) => client.pooled_accounts(machine, connection),
     }
 }
 

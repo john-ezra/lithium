@@ -1,14 +1,16 @@
 //! The keys line: the keys of what has the keys, each as its view names it, laid where that view is, as the terminal
 //! interface lays them. The projects column names its keys inside itself, at its foot, over as many lines as they take;
-//! a dialog, or the confirmation, in a footer of its panel, the same; the page and the details column on one line at
-//! the foot of the thread's pane, under the message box, the least useful giving way; and a pane beside the thread
-//! its own, at its own foot, whether or not it has the keys, as the terminal's do. How hints are broken over lines or
-//! fitted to one is the client library's, [`line`]; a click on the hint of a command runs it, as its key would.
+//! a dialog, or the confirmation, in a footer of its panel, the same; a page, the thread's or a side chat's, on one line
+//! at the foot of its pane, under the message box, the least useful giving way, and the details column on the thread's;
+//! and any other pane beside the thread its own, at its own foot, whether or not it has the keys, as the terminal's do.
+//! How hints are broken over lines or fitted to one is the client library's, [`line`]; a click on the hint of a command
+//! runs it, as its key would.
 
 use super::{Shell, confirming};
 use crate::keys::{self, Column, DialogKind, Hint, Layer};
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, UNIT};
 use crate::preferences;
+use crate::shown::PaneOf;
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement,
     Styled, TextRun, Window, canvas, div, font, px,
@@ -26,10 +28,10 @@ const GAP: Pixels = px(16.);
 enum Named {
     Column,
     Dialog,
-    /// On the page's line, for the page or the details column.
+    /// On the thread's page's line, for that page or the details column.
     Page,
-    /// In the pane beside the thread that has them, which names its own whether or not it has them.
-    Beside,
+    /// In the pane beside the thread that has them.
+    Beside(PaneOf),
 }
 
 impl Shell {
@@ -40,22 +42,24 @@ impl Shell {
         match self.stack(cx).keys() {
             Layer::Dialog(_) => Named::Dialog,
             Layer::Column(Column::Threads) => Named::Column,
-            Layer::Pane(_) => Named::Beside,
+            Layer::Pane(pane) => Named::Beside(pane),
             Layer::Column(Column::Details) | Layer::Page(_) => Named::Page,
         }
     }
 
+    /// The hints of what has the keys, a view's own action with a place under the leader named by that place.
     fn hints_now(&self, cx: &App) -> Vec<Hint> {
-        match &self.confirming {
-            Some(_) => confirming::hints(),
+        let hints = match &self.confirming {
+            Some(asking) => confirming::hints(asking),
             None => self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default(),
-        }
+        };
+        line::named(hints, &keys::bindings(cx))
     }
 
-    /// What the pane names at its foot. The thread's pane, or the one pane shown where it is not (`footed`), keeps a
-    /// line for the page's keys and the details column's, on one line inside the lane the message box is in, and
-    /// empty while something else has the keys. A pane beside the thread names its view's keys, as many lines as
-    /// they take.
+    /// What the pane names at its foot. One that shows a page, the thread's or a side chat's, keeps a line for its keys,
+    /// inside the lane the message box is in and empty while something else has them. The details column's are named on
+    /// the thread's, or in the one pane shown where that is not (`footed`). Any other pane names its view's keys, as
+    /// many lines as they take.
     pub(super) fn pane_keys(
         &self,
         pane: Pane,
@@ -65,17 +69,22 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let wide = px(f32::from(area.width));
-        let page = self.named(cx) == Named::Page;
-        if footed && (pane == Pane::Thread || page) {
+        let named = self.named(cx);
+        let (line, here) = match pane {
+            _ if footed && named == Named::Page => (true, true),
+            Pane::Thread => (footed, false),
+            Pane::Companion(companion) => (self.shows_page(pane, cx), named == Named::Beside(companion)),
+        };
+        if line {
             let room = preferences::lane_within(wide - MARGIN * 4., cx);
-            let hints = if page { self.hints_now(cx) } else { Vec::new() };
+            let hints = if here { self.hints_now(cx) } else { Vec::new() };
             let kept: Vec<&Hint> = line::fitting(&hints, whole(room), measure(&hints, window, cx));
             let line = div().w_full().max_w(room).h(LINE).child(self.drawn(&[kept], None, cx));
             let foot = div().w_full().flex_none().flex().justify_center().px(MARGIN * 2.).pb(MARGIN);
             return Some(foot.child(line).into_any_element());
         }
         let Pane::Companion(companion) = pane else { return None };
-        let hints = self.workspace.view(companion)?.hints(cx);
+        let hints = line::named(self.workspace.view(companion)?.hints(cx), &keys::bindings(cx));
         if hints.is_empty() {
             return None;
         }
@@ -129,6 +138,9 @@ impl Shell {
         let framed = div().relative().max_w_full().flex().flex_col().child(measured);
         let framed = match self.covers() {
             true => framed.size_full().child(div().flex_1().min_h_0().child(panel)),
+            false if self.confirming.as_ref().is_some_and(|c| c.reviewing_updates()) => {
+                framed.max_h_full().child(panel)
+            }
             false => framed.child(panel),
         };
         framed.children(self.dialog_keys(window, cx))

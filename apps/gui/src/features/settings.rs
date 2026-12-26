@@ -5,10 +5,14 @@
 //! made, and saying why where it is not.
 
 mod accounts;
+mod adding;
 mod asked;
 mod configuration;
 mod environment;
+mod logins;
+mod machine_page;
 mod projects;
+mod proxies;
 mod setup;
 mod updates;
 
@@ -19,6 +23,7 @@ use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::notify;
 use crate::preferences;
+use crate::shown::Showing;
 use asked::Asked;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
@@ -26,15 +31,18 @@ use gpui::{
     Window, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use lithium_client::client::{Notice, Part};
+use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::data::MachineKind;
 use lithium_client::machine::Machine;
+use lithium_client::settings::adding::Add;
 use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
 use lithium_client::settings::{
     self, Apart, Choice, Fit, General, Host, Manage, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
 };
+use logins::SigningIn;
+use machine_page::{MachinePage, Prompt, Typed};
 use std::collections::HashMap;
 
 /// What choosing a row does.
@@ -43,6 +51,8 @@ pub enum Act {
     Chose(Choice),
     /// A row of the launch options.
     Account(accounts::Row),
+    /// A row of the proxy connections.
+    Proxy(proxies::Row),
     Updates(updates::Act),
     /// How a thread that wants attention is told of.
     Notify(lithium_client::notify::Mode),
@@ -50,6 +60,8 @@ pub enum Act {
     Project(ProjectRow),
     /// A row of a checkout's environment.
     Environment(Edit),
+    /// A row of the page that adds a project to another machine.
+    Adding(Add),
 }
 
 impl From<ConfigAction> for Act {
@@ -70,6 +82,12 @@ impl From<Edit> for Act {
     }
 }
 
+impl From<Add> for Act {
+    fn from(add: Add) -> Self {
+        Act::Adding(add)
+    }
+}
+
 impl From<Choice> for Act {
     fn from(choice: Choice) -> Self {
         Act::Chose(choice)
@@ -80,12 +98,11 @@ impl Act {
     fn does(self) -> &'static str {
         match self {
             Act::Chose(choice) => choice.does(),
-            Act::Account(accounts::Row::Arguments(_)) => "edit",
-            Act::Account(accounts::Row::Account(_)) => "",
+            Act::Account(_) | Act::Proxy(_) => "",
             Act::Updates(act) => act.does(),
             Act::Notify(_) | Act::Configure(_) => "choose",
             Act::Project(row) => row.does(),
-            Act::Environment(_) => "open",
+            Act::Environment(_) | Act::Adding(_) => "open",
         }
     }
 }
@@ -107,10 +124,11 @@ pub struct Settings {
     /// What the dialog says under its rows until the next key.
     said: Option<String>,
     asked: Asked,
+    logins: settings::logins::Logins<Ticket>,
     /// What came of the last refresh of each machine's providers.
     refreshed: HashMap<Machine, Result<(), String>>,
-    /// The launch options, where they show in place of the providers' page.
-    accounts: Option<accounts::Accounts>,
+    /// A page of one machine's, where it shows in place of the providers' page.
+    within: Option<Box<dyn MachinePage>>,
     /// The page and row that put up a dialog in Settings' place, marked again when that dialog goes back to the page.
     left_from: Option<(Section, Act)>,
     updates: updates::Updates,
@@ -141,7 +159,7 @@ impl Settings {
     fn lines(&self, cx: &App) -> Vec<Line> {
         match self.page {
             None => settings::search(&self.search.read(cx).value(), |section| self.page_lines(section, cx)),
-            Some(Section::Providers) if let Some(accounts) = &self.accounts => accounts.lines(cx),
+            Some(Section::Providers | Section::Accounts) if let Some(page) = &self.within => page.lines(cx),
             Some(Section::Projects) => self.projects.lines(cx),
             Some(page) => self.page_lines(page, cx),
         }
@@ -162,8 +180,7 @@ impl Settings {
                     said: String::new(),
                     chosen: mode == notify,
                 });
-                let notifications =
-                    [Line::Setting("Thread notifications".to_owned())].into_iter().chain(modes).collect();
+                let notifications = [Line::setting("Thread notifications")].into_iter().chain(modes).collect();
                 let page = General {
                     theme,
                     themes: &themes,
@@ -181,16 +198,18 @@ impl Settings {
                 Some(offer) => settings::threads(offer.default_mode, offer.agents_start_fast),
                 None => vec![Line::Said("Asking the daemon…".to_owned())],
             },
+            Section::Accounts => self.logins.lines(&hosts(cx), &self.asked.sign_ins, &DesktopFit),
             Section::Providers => {
                 let hosts = hosts(cx);
-                let offer = snapshot.offer(Machine::HERE);
-                let writer = offer.as_ref().and_then(|offer| offer.writer.as_ref()).map(|offer| &offer.writer);
+                let on = Showing::global(cx).machine();
+                let offer = snapshot.offer(on);
+                let writer = offer.as_ref().and_then(|offer| offer.writer.as_ref());
                 let pending = |choice| self.asked.waits_on(Act::Chose(choice));
-                let model_name =
-                    |agent: &str, model: &str| snapshot.model_name(Machine::HERE, agent.to_owned(), model.to_owned());
+                let model_name = |agent: &str, model: &str| snapshot.model_name(on, agent.to_owned(), model.to_owned());
                 let page = Providers {
                     hosts: &hosts,
-                    on: Machine::HERE,
+                    sign_ins: &self.asked.sign_ins,
+                    on,
                     writer,
                     refreshed: &self.refreshed,
                     pending: &pending,
@@ -213,8 +232,10 @@ impl Settings {
     fn title(&self, cx: &App) -> String {
         match self.page {
             None => "Settings".to_owned(),
-            Some(Section::Providers) if self.accounts.is_some() => "Launch options".to_owned(),
+            Some(Section::Providers | Section::Accounts) if let Some(page) = &self.within => page.title(cx),
+            Some(Section::Accounts) if self.logins.showing() => "Private sign-in".into(),
             Some(Section::Configuration) => self.configuration.title(),
+            Some(Section::Updates) if let Some(name) = self.updates.detail_title() => format!("Updates / {name}"),
             Some(Section::Projects) if let Some(title) = self.projects.title(cx) => title,
             Some(section) => section.name().to_owned(),
         }
@@ -248,6 +269,13 @@ impl Settings {
                 Line::Choice { mark: mark @ Mark::Act(Act::Configure(action)), .. } if action.marked_first() => {
                     Some(*mark)
                 }
+                Line::Choice {
+                    mark:
+                        mark @ Mark::Act(Act::Updates(updates::Act::Manage(
+                            Manage::Check(Some(_)) | Manage::Install(Some(_)),
+                        ))),
+                    ..
+                } => Some(*mark),
                 Line::Choice { mark, chosen: true, .. } => Some(*mark),
                 _ => None,
             });
@@ -286,8 +314,9 @@ impl Settings {
     /// The page opens, or the view apart shows in Settings' place.
     fn enter(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.at = Some(Mark::Section(section));
-        (self.page, self.cursor, self.accounts) = (Some(section), None, None);
+        (self.page, self.cursor, self.within) = (Some(section), None, None);
         self.projects.put_away(cx);
+        self.follow_logins(cx);
         if section == Section::Projects {
             self.projects.entered(cx);
         }
@@ -315,10 +344,26 @@ impl Settings {
 
     /// The first page again, with what was typed.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.accounts.take().is_some() {
-            self.cursor = Some(Act::Chose(Choice::Accounts));
+        self.asked.sign_ins.hide();
+        if self.page == Some(Section::Updates)
+            && let Some(parent) = self.updates.back()
+        {
+            self.cursor = Some(parent.into());
+            if let Some(row) = self
+                .lines(cx)
+                .iter()
+                .position(|line| matches!(line, Line::Choice {mark: Mark::Act(act), ..} if Some(*act) == self.cursor))
+            {
+                self.scroll.scroll_to_item(row);
+            }
             return;
         }
+        if let Some(page) = self.within.take() {
+            self.cursor = Some(Act::Chose(page.opened_by()));
+            self.follow_logins(cx);
+            return;
+        }
+        self.logins.close(&mut SigningIn::new(cx));
         (self.page, self.cursor, self.group_defaults) = (None, None, false);
         self.projects.put_away(cx);
         let focus = self.search.focus_handle(cx);
@@ -351,9 +396,18 @@ impl Settings {
         match act {
             Act::Chose(Choice::EditGroup(group)) => self.group_defaults = group,
             Act::Chose(Choice::Theme(choice)) => look::choose(choice, cx),
-            Act::Chose(Choice::Accounts) => {
-                self.accounts = Some(accounts::Accounts::new(window, cx));
-                self.cursor = None;
+            Act::Chose(Choice::Login(action)) => {
+                self.asked.sign_ins.hide();
+                self.logins.act(action, &hosts(cx), &mut SigningIn::new(cx));
+                if self.logins.showing() {
+                    self.scroll.scroll_to_item(0);
+                }
+            }
+            Act::Chose(Choice::Accounts(machine)) => {
+                self.open_within(Box::new(accounts::Accounts::new(machine, window, cx)));
+            }
+            Act::Chose(Choice::Proxies(machine)) => {
+                self.open_within(Box::new(proxies::Proxies::new(machine, window, cx)));
             }
             Act::Chose(Choice::Writer) => {
                 self.left_from = self.page.map(|page| (page, act));
@@ -372,9 +426,13 @@ impl Settings {
                     self.refreshed.remove(&machine);
                 }
             }
-            Act::Account(row) => {
-                if let Some(accounts) = &mut self.accounts {
-                    accounts.chose(row, window, cx);
+            Act::Account(_) | Act::Proxy(_) => {
+                if let Some(page) = &mut self.within {
+                    page.chose(act, window, cx);
+                    self.said = page.take_said();
+                    // The field it is typed in has the keys, and Settings those of a secret.
+                    let to = page.field_focus(cx).unwrap_or_else(|| self.focus.clone());
+                    window.focus(&to, cx);
                 }
             }
             Act::Updates(updates::Act::Manage(Manage::Install(only))) => {
@@ -383,6 +441,10 @@ impl Settings {
                 }
             }
             Act::Updates(act) => {
+                if matches!(act, updates::Act::Manage(action) if action.turns_page()) {
+                    self.cursor = None;
+                    self.scroll.scroll_to_item(0);
+                }
                 if let Some(said) = self.updates.act(act, cx) {
                     self.said = Some(said);
                 }
@@ -406,6 +468,10 @@ impl Settings {
                 let focus = self.focus.clone();
                 self.said = self.projects.edit(edit, &mut self.cursor, &focus, window, cx);
             }
+            Act::Adding(add) => {
+                let focus = self.focus.clone();
+                self.said = self.projects.add(add, &mut self.cursor, &focus, window, cx);
+            }
         }
         let _ = window;
         cx.notify();
@@ -417,8 +483,22 @@ impl Settings {
         self.updates.forget_asked();
         self.configuration.forget_asked();
         self.projects.forget_asked();
-        if let Some(accounts) = &mut self.accounts {
-            accounts.forget_asked();
+        if let Some(page) = &mut self.within {
+            page.forget_asked();
+        }
+    }
+
+    /// The page shows in place of the providers' page, its first row marked.
+    fn open_within(&mut self, page: Box<dyn MachinePage>) {
+        self.asked.sign_ins.hide();
+        (self.within, self.cursor) = (Some(page), None);
+    }
+
+    /// What the row marked now does, where it is a page's.
+    fn marked_act(&self, cx: &App) -> Option<Act> {
+        match self.marked(&self.lines(cx)) {
+            Some(Mark::Act(act)) => Some(act),
+            _ => None,
         }
     }
 
@@ -431,18 +511,22 @@ impl Settings {
 
     fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match line {
-            Line::Heading(text) | Line::Setting(text) => dialog::heading(text.clone()).into_any_element(),
+            Line::Heading(text) => dialog::heading(text.clone()).into_any_element(),
+            Line::Setting { name, source } => {
+                let label = source.as_ref().map_or_else(|| name.clone(), |source| format!("{name} · {source}"));
+                dialog::heading(label).into_any_element()
+            }
+            Line::Status { name, said } => dialog::note(format!("{name}   {said}"), cx).into_any_element(),
             Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
             Line::Choice { mark, name, said, chosen } => {
                 let mark = *mark;
-                let name = match (mark, &self.accounts) {
-                    (Mark::Act(Act::Account(accounts::Row::Account(of))), Some(accounts)) => {
-                        accounts.account(of, name, window, cx)
-                    }
-                    _ => dialog::valued(*chosen, name.clone(), said.clone(), cx),
+                let (name, under) = match (mark, &self.within) {
+                    (Mark::Act(act), Some(page)) => page.row(act, name, said, window, cx),
+                    _ => (dialog::valued(*chosen, name.clone(), said.clone(), cx), Vec::new()),
                 };
                 dialog::row(("setting", at), Some(mark) == marked, name, None, cx)
+                    .children(under)
                     .on_click(cx.listener(move |settings, _, window, cx| {
                         settings.said = None;
                         settings.put(mark);
@@ -465,13 +549,15 @@ fn hosts(cx: &App) -> Vec<Host> {
         .map(|state| {
             let up = state.down.is_none();
             let held = state.machine == Machine::HERE || list.listed.contains(&state.machine);
+            let offer = snapshot.offer(state.machine).filter(|_| up && held);
             Host {
                 machine: state.machine,
                 name: if state.machine == Machine::HERE { "This machine".to_owned() } else { state.name.clone() },
                 controller: state.kind == MachineKind::Controller,
                 dormant: state.dormant,
                 up,
-                accounts: snapshot.offer(state.machine).filter(|_| up && held).map(|offer| offer.accounts),
+                accounts: offer.as_ref().map(|offer| offer.accounts.clone()),
+                proxies: offer.map(|offer| offer.proxies).unwrap_or_default(),
             }
         })
         .collect()
@@ -480,12 +566,18 @@ fn hosts(cx: &App) -> Vec<Host> {
 impl View for Settings {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Settings)];
 
-    fn available(&self, command: Command, _cx: &App) -> bool {
+    fn available(&self, command: Command, cx: &App) -> bool {
         matches!(command, Command::Settings | Command::Updates)
+            || command == Command::SignIn && logins::agent(cx).is_some()
     }
 
     fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
         match command {
+            Command::SignIn => {
+                if let Some((machine, agent)) = logins::agent(cx) {
+                    cx.emit(Ask::PutUp(Opening::SignIn(machine, agent)));
+                }
+            }
             Command::Settings => cx.emit(Ask::PutUp(Opening::Settings(Section::General))),
             Command::Updates => cx.emit(Ask::PutUp(Opening::Settings(Section::Updates))),
             _ => {}
@@ -503,7 +595,7 @@ impl View for Settings {
         }
         preferences::read_again(cx);
         notify::read_again(cx);
-        (self.page, self.cursor, self.group_defaults, self.said, self.accounts) = (None, None, false, None, None);
+        (self.page, self.cursor, self.group_defaults, self.said, self.within) = (None, None, false, None, None);
         self.projects.put_away(cx);
         self.configuration.put_away();
         self.refreshed.clear();
@@ -524,13 +616,23 @@ impl View for Settings {
                 self.cursor = Some(marked.into());
             }
         }
-        if let Opening::Project(project) | Opening::ProjectDefaults(project) = opening {
+        if let Opening::SignIn(machine, agent) = opening {
+            let host = hosts(cx).into_iter().find(|host| host.machine == *machine);
+            let result = host
+                .as_ref()
+                .ok_or("Could not reach this machine.")
+                .and_then(|host| self.logins.sign_in(host, agent, &mut SigningIn::new(cx)));
+            self.enter(Section::Accounts, window, cx);
+            self.said = result.err().map(str::to_owned);
+        }
+        if let Opening::Project(project) = opening {
             self.enter(Section::Projects, window, cx);
             self.cursor = Some(Act::Project(ProjectRow::Defaults(*project)));
         }
-        if let Opening::ProjectDefaults(project) = opening {
+        if let Opening::AddProject(project) = opening {
+            self.enter(Section::Projects, window, cx);
             let focus = self.focus.clone();
-            self.said = self.projects.chose(ProjectRow::Defaults(*project), &mut self.cursor, &focus, window, cx);
+            self.said = self.projects.chose(ProjectRow::Add(*project), &mut self.cursor, &focus, window, cx);
         }
         self.scroll.scroll_to_item(0);
         cx.notify();
@@ -538,6 +640,11 @@ impl View for Settings {
 
     fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.forget_asked();
+        if self.logins.showing() {
+            self.login_key(keystroke, cx);
+            cx.notify();
+            return true;
+        }
         if self.page == Some(Section::Projects) {
             let focus = self.focus.clone();
             if let Some((taken, said)) = self.projects.key(keystroke, &mut self.cursor, &focus, window, cx) {
@@ -546,34 +653,28 @@ impl View for Settings {
                 return taken;
             }
         }
-        if let Some(accounts) = &mut self.accounts {
-            let row = match self.cursor {
-                Some(Act::Account(row)) => Some(row),
-                _ => None,
-            };
-            let typing = accounts.typing();
-            let lines = accounts.lines(cx);
-            let row = row.or_else(|| match Self::marks(&lines).first() {
-                Some(Mark::Act(Act::Account(row))) => Some(*row),
-                _ => None,
-            });
-            let (taken, confirm) = accounts.key(keystroke, row, window, cx);
-            let asked = accounts.typing();
-            if let Some(said) = accounts.take_said() {
+        let marked = self.within.as_ref().and_then(|_| self.marked_act(cx));
+        if let Some(page) = &mut self.within {
+            let field = page.field_focus(cx).is_some();
+            self.said = None;
+            let (taken, confirm) = page.key(keystroke, marked, window, cx);
+            if let Some(said) = page.take_said() {
                 self.said = Some(said);
             }
             if let Some(confirmation) = confirm {
                 cx.emit(Ask::Confirm(confirmation));
             }
-            if typing && !asked {
-                window.focus(&self.focus, cx);
+            // The field has the keys while something is typed in it, and Settings otherwise.
+            let to = page.field_focus(cx);
+            if field != to.is_some() {
+                window.focus(&to.unwrap_or_else(|| self.focus.clone()), cx);
             }
             if taken {
                 cx.notify();
                 return true;
             }
             // What is asked is typed in its field, which the key goes on to.
-            if typing {
+            if field {
                 return false;
             }
         }
@@ -608,7 +709,7 @@ impl View for Settings {
                 if self.page.is_some() {
                     self.back(window, cx);
                 } else if !self.search.read(cx).value().is_empty() {
-                    // As T3 Code's settings search does, escape first clears what is typed.
+                    // Escape first clears what is typed.
                     self.search.update(cx, |search, cx| search.set_value("", window, cx));
                     self.at = None;
                 } else {
@@ -628,10 +729,18 @@ impl View for Settings {
 
     /// What it held only while it showed goes: a checkout's environment, with anything typed in it.
     fn put_away(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.asked.sign_ins.hide();
+        self.logins.close(&mut SigningIn::new(cx));
+        if self.page == Some(Section::Accounts) {
+            self.page = None;
+        }
         self.projects.put_away(cx);
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
+        if let Some(hints) = self.logins.hints() {
+            return hints;
+        }
         if self.page == Some(Section::Configuration)
             && let Some(hints) = self.configuration.hints()
         {
@@ -639,14 +748,14 @@ impl View for Settings {
         }
         let lines = self.lines(cx);
         let marked = self.marked(&lines);
-        let row = match marked {
-            Some(Mark::Act(Act::Account(row))) => Some(row),
+        let act = match marked {
+            Some(Mark::Act(act)) => Some(act),
             _ => None,
         };
-        if let Some(accounts) = &self.accounts
-            && accounts.typing()
+        if let Some(page) = &self.within
+            && page.asks()
         {
-            return accounts.hints(row, cx);
+            return page.hints(act, cx);
         }
         if self.page == Some(Section::Projects)
             && let Some(hints) = self.projects.hints(self.cursor)
@@ -664,12 +773,12 @@ impl View for Settings {
             None if !self.search.read(cx).value().is_empty() => Hint::own("esc", "clear"),
             None => Hint::own("esc", "close"),
         };
-        let own = self.accounts.as_ref().map(|accounts| accounts.hints(row, cx)).unwrap_or_default();
+        let own = self.within.as_ref().map(|page| page.hints(act, cx)).unwrap_or_default();
         enter.into_iter().chain(own).chain([escape, Hint::own("↑↓", "move")]).collect()
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
-        if let Some(field) = self.accounts.as_ref().and_then(|accounts| accounts.field_focus(cx)) {
+        if let Some(field) = self.within.as_ref().and_then(|page| page.field_focus(cx)) {
             return Some(field);
         }
         if let Some(field) = self.configuration.field_focus(cx).filter(|_| self.page == Some(Section::Configuration)) {
@@ -684,10 +793,11 @@ impl View for Settings {
         }
     }
 
-    /// What is typed for a launch option, or a project's setup or environment not yet saved, as the terminal's
-    /// Settings counts it.
+    /// What is typed in answer to a machine's page, or a project's setup or environment not yet saved, as the
+    /// terminal's Settings counts it.
     fn has_input(&self, cx: &App) -> bool {
-        self.accounts.as_ref().is_some_and(|accounts| accounts.has_input(cx))
+        self.logins.showing()
+            || self.within.as_ref().is_some_and(|page| page.has_input(cx))
             || self.configuration.typing()
             || self.projects.has_input(cx)
     }
@@ -703,12 +813,14 @@ impl View for Settings {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => {
-                if let Some(said) = self.projects.answered(*ticket, outcome, cx) {
+                self.login_answer(*ticket, outcome, cx);
+                if self.projects.heard_adding(*ticket, outcome, &mut self.cursor, cx) {
+                } else if let Some(said) = self.projects.answered(*ticket, outcome, cx) {
                     self.said = Some(said);
                 } else if let Some(said) = self.asked.answered(*ticket, outcome, &mut self.refreshed, cx) {
                     self.said = Some(said);
-                } else if let Some(accounts) = &mut self.accounts
-                    && let Some(said) = accounts.answered(*ticket, outcome)
+                } else if let Some(page) = &mut self.within
+                    && let Some(said) = page.answered(*ticket, outcome)
                 {
                     self.said = Some(said);
                 } else {
@@ -718,10 +830,19 @@ impl View for Settings {
                 }
                 cx.notify();
             }
+            Heard::Notice(Notice::Dropped { machine, .. }) => {
+                self.asked.sign_ins.disconnected(*machine);
+                self.follow_logins(cx);
+                cx.notify();
+            }
             Heard::Notice(Notice::Changed(Part::Group | Part::Offers | Part::Machines | Part::Models | Part::List))
             | Heard::Link
             | Heard::Word(Word::Preferences) => {
                 self.updates.followed(self.page == Some(Section::Updates), cx);
+                self.follow_logins(cx);
+                if matches!(self.page, Some(Section::Providers | Section::Accounts)) {
+                    self.asked.follow(&hosts(cx), cx);
+                }
                 if self.page == Some(Section::Configuration) {
                     self.configuration.followed(cx);
                 }
@@ -743,9 +864,9 @@ impl View for Settings {
                 if let Some(said) = self.projects.confirmed(cx) {
                     self.said = Some(said);
                 }
-                if let Some(accounts) = &mut self.accounts {
-                    accounts.confirmed(cx);
-                    if let Some(said) = accounts.take_said() {
+                if let Some(page) = &mut self.within {
+                    page.confirmed(cx);
+                    if let Some(said) = page.take_said() {
                         self.said = Some(said);
                     }
                 }
@@ -789,8 +910,9 @@ impl Feature for Settings {
             group_defaults: false,
             said: None,
             asked: Asked::default(),
+            logins: Default::default(),
             refreshed: HashMap::new(),
-            accounts: None,
+            within: None,
             left_from: None,
             updates: updates::Updates::default(),
             configuration: configuration::Configuration::new(window, cx),
@@ -808,22 +930,39 @@ impl Render for Settings {
         let marked = self.marked(&lines);
         let rows: Vec<AnyElement> =
             lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, window, cx)).collect();
-        // A field over the rows, as the palette sets its own.
-        let field = |question: Option<String>, input: &Entity<InputState>| {
-            div()
-                .px(MARGIN)
-                .pb(UNIT * 2.)
+        // A field over the rows, as the palette sets its own, with what it asks for said under it.
+        let asked = |question: Option<String>, typed: AnyElement, about: Option<&'static str>| {
+            let line = div()
                 .flex()
                 .items_center()
                 .gap(UNIT * 2.)
+                .children(question.map(|question| div().flex_none().line_height(LINE).child(question)))
+                .child(div().flex_1().min_w_0().child(typed));
+            div()
+                .px(MARGIN)
+                .pb(UNIT * 2.)
                 .border_b_1()
                 .border_color(colors.border)
-                .children(question.map(|question| div().flex_none().line_height(LINE).child(question)))
-                .child(div().flex_1().min_w_0().child(Input::new(input).appearance(false)))
+                .child(line)
+                .children(about.map(|about| look::note(about, cx)))
         };
-        let search = self.page.is_none().then(|| field(None, &self.search));
-        let prompt = self.accounts.as_ref().and_then(|accounts| accounts.prompt(cx));
-        let prompt = prompt.map(|(question, input)| field(Some(question), input));
+        let field = |input: &Entity<InputState>| Input::new(input).appearance(false).into_any_element();
+        let search = self.page.is_none().then(|| asked(None, field(&self.search), None));
+        let prompt = self.within.as_ref().and_then(|page| page.prompt(cx));
+        let prompt = prompt.map(|Prompt { question, typed, about }| {
+            let typed = match typed {
+                Typed::Field(input) => field(input),
+                // As tall and as far in as the field it stands in for, so the rows under it stay put from one
+                // question to the next.
+                Typed::Masked(mask) => {
+                    let shown = div().h(UNIT * 8.).px(UNIT * 2.5).flex().items_center().truncate();
+                    shown.child(format!("{mask}▏")).into_any_element()
+                }
+            };
+            asked(Some(question), typed, about)
+        });
+        let configuring = self.page == Some(Section::Configuration);
+        let folder = self.configuration.field().filter(|_| configuring).map(|input| asked(None, field(input), None));
         let body = match self.page {
             Some(Section::Projects) => self.projects.body(cx),
             _ => None,
@@ -836,8 +975,6 @@ impl Render for Settings {
             .pb(UNIT * 2.)
             .children(body.is_none().then_some(rows).into_iter().flatten())
             .children(body);
-        let configuring = self.page == Some(Section::Configuration);
-        let folder = self.configuration.field().filter(|_| configuring).map(|input| field(None, input));
         let error = self.configuration.error().filter(|_| configuring);
         let said = self.said.as_ref().or(error).map(|said| dialog::said(said.clone(), cx).text_color(colors.warning));
         dialog::frame(self.title(cx), None::<gpui::SharedString>, cx)

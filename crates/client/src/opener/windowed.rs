@@ -1,8 +1,8 @@
-//! A file here opened in an editor by an app with a window and no terminal, as T3 Code's desktop app opens one: an
-//! editor it knows by name, found where its installer puts it and started apart from the app, at the file and line.
-//! An editor that draws in a terminal would have none to draw in, so `VISUAL` or `EDITOR` is followed only where it
-//! names one of these; else the first of them found here, in T3 Code's order; else the desktop's own opener, which
-//! opens the file with what the desktop chose for it and takes no line.
+//! A file here opened in an editor by an app with a window and no terminal: an editor it knows by name, found where its
+//! installer puts it and started apart from the app, at the file and line. An editor that draws in a terminal would
+//! have none to draw in, so `VISUAL` or `EDITOR` is followed only where it names one of these; else the first of them
+//! found here; else the desktop's own opener, which opens the file with what the desktop chose for it and takes no
+//! line.
 
 use super::{failure, platform};
 use lithium_protocol::program_in;
@@ -36,7 +36,7 @@ const fn known(name: &'static str, commands: &'static [&'static str], line: Line
     Known { name, commands, line, apps: &[] }
 }
 
-/// T3 Code's editors, in its order, which is the order they are looked for in.
+/// In the order they are looked for in.
 const KNOWN: &[Known] = &[
     known("Cursor", &["cursor"], Line::Goto),
     known("Trae", &["trae"], Line::Goto),
@@ -164,8 +164,8 @@ fn found(known: &Known) -> Option<(PathBuf, Vec<&'static str>)> {
 
 impl Known {
     /// Whether the program is the editor and not another of its name: OpenZFS's event daemon is also `zed`, and the
-    /// Cursor Agent command line installs a `cursor` that fails without the editor. Each is asked its version, as T3
-    /// Code asks, for no longer than two seconds.
+    /// Cursor Agent command line installs a `cursor` that fails without the editor. Each is asked its version, for no
+    /// longer than two seconds.
     fn answers(&self, program: &Path) -> bool {
         let named = program.file_name().and_then(|name| name.to_str());
         let begins = match (self.name, named) {

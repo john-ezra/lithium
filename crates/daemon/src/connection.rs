@@ -4,18 +4,19 @@
 
 mod dispatch;
 mod follows;
+mod login;
 mod streams;
 mod threads;
 
 use crate::daemon::Daemon;
 use crate::delegation::remote;
 use crate::machines::{MachinesReply, carry};
-use crate::terminal::TerminalFollower;
+use crate::terminal::{PrivateInput, TerminalFollower};
 use crate::thread::Thread;
 use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello};
 use lithium_protocol::{
-    ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replies, RequestId, TerminalNumber,
-    ThreadId, decode, encode,
+    ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replies, RequestId, SendId,
+    TerminalNumber, ThreadId, decode, encode,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -103,6 +104,8 @@ struct Connection<'d, W> {
     streaming: JoinSet<RequestId>,
     /// Each terminal followed, by the stream that follows it.
     terminals: HashMap<(ThreadId, TerminalNumber), (TerminalFollower, RequestId)>,
+    /// A login terminal has only this connection for its lifetime.
+    logins: HashMap<SendId, (PrivateInput, RequestId)>,
     /// Dropping one ends every `git` still reading for it.
     reading: JoinSet<()>,
     /// Held by the diff last asked for; the next one asked drops it, which replies to the earlier as overtaken.
@@ -156,6 +159,7 @@ impl<'d, W> Connection<'d, W> {
             streams: HashMap::new(),
             streaming: JoinSet::new(),
             terminals: HashMap::new(),
+            logins: HashMap::new(),
             reading: JoinSet::new(),
             diffing: None,
             searching: None,
@@ -167,9 +171,12 @@ impl<'d, W> Connection<'d, W> {
     fn start(&mut self, starting: Starting) {
         let (daemon, starts) = (self.daemon.clone(), self.starts.clone());
         tokio::spawn(async move {
-            let carried = tokio::spawn(starting.start.clone().carried_out(daemon)).await;
-            let failed = |_| Err(Failure::failed("the daemon failed in starting the thread"));
-            let opened = carried.unwrap_or_else(failed);
+            let start = starting.start.clone();
+            let carried = tokio::spawn(async move { daemon.start_once(start).await }).await;
+            let opened = match carried {
+                Ok(outcome) => outcome.map_err(Failure::refused),
+                Err(_) => Err(Failure::failed("the daemon failed in starting the thread")),
+            };
             // Fails only once the connection has ended, when no one waits for the reply.
             let _ = starts.send((starting, opened));
         });
@@ -325,6 +332,7 @@ mod tests {
         let send_id = SendId::new().unwrap();
         let start = ClientMessage::Start(request::Start {
             agent: None,
+            selection: None,
             folder: folder.clone(),
             worktree: None,
             first: None,
@@ -407,6 +415,7 @@ mod tests {
             let folder = directory.0.to_str().unwrap().to_owned();
             let start = ClientMessage::Start(request::Start {
                 agent: None,
+                selection: None,
                 folder,
                 worktree: None,
                 first: None,

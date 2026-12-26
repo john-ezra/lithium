@@ -33,7 +33,7 @@ pub enum Row {
     /// Side by side: the line before the change on the left, after it on the right, either missing where the other
     /// side has none to pair with it.
     Pair(Option<Half>, Option<Half>),
-    /// A comment, under the row that shows its last line, as T3 Code shows a comment under the lines it is on.
+    /// A comment, under the row that shows its last line.
     Comment(Comment),
 }
 

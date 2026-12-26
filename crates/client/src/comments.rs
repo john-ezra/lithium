@@ -1,8 +1,8 @@
 //! A comment the user writes on lines of a thread's changes, or a side chat added to the thread's message, waits on the
 //! composer until the next message is sent, and goes to the agent inside that message's text, so that every provider
-//! receives it the same way. The text is T3 Code's: a marker where each one's chip stands in the message, and after the
-//! message an envelope holding, for a comment, its file, lines, words, and the lines it is about, and for a thread, how
-//! to read it.
+//! receives it the same way. The text is a marker where each one's chip stands in the message, and after the message an
+//! envelope holding, for a comment, its file, lines, words, and the lines it is about, and for a thread, how to read
+//! it.
 
 use lithium_protocol::ThreadId;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ const THREAD: &str = "thread";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MessageContext {
     Comment(Comment),
-    /// A thread for the agent to read, as T3 Code's "Add to chat" attaches a side chat.
+    /// A thread for the agent to read, as a side chat is once added to the thread's message.
     Thread(ThreadReference),
 }
 
@@ -50,7 +50,7 @@ impl MessageContext {
         }
     }
 
-    /// The marker's words, as T3 Code's `kindDisplayName` names each kind, and its `ref`.
+    /// The marker's words, its kind and its label, and its `ref`.
     fn marker(&self, number: usize) -> (&'static str, String, String) {
         match self {
             MessageContext::Comment(comment) => ("Review comment", comment.label(), format!("{KIND}-{}", number + 1)),
@@ -208,7 +208,7 @@ impl Comment {
     }
 }
 
-/// T3 Code's `rangeLabel`: the first and last line by the new file's number where they have one.
+/// The first and last line by the new file's number where they have one.
 fn range(lines: &[QuotedLine]) -> String {
     let number = |line: &QuotedLine| line.new.or(line.old);
     let (Some(first), Some(last)) = (lines.first().and_then(number), lines.last().and_then(number)) else {
@@ -312,7 +312,7 @@ pub fn shown(text: &str) -> String {
 }
 
 /// A message's text split into what was typed and what its contexts add to it, their markers and envelope, so that a
-/// message given back to edit is what was typed, as T3 Code gives one back without its contexts.
+/// message given back to edit is what was typed.
 pub(crate) fn split(text: &str) -> (&str, &str) {
     let Some(at) = envelope(text) else { return (text, "") };
     let mut typed = &text[..at];

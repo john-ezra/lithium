@@ -225,15 +225,15 @@ pub struct PickableProject {
     pub at: ProjectAt,
     pub title: String,
     pub folder: String,
-    /// The other machines its projects are on, as T3 Code's badge says them, or empty where all are on this one.
+    /// The other machines its projects are on, or empty where all are on this one.
     pub on: String,
-    /// Each of its projects' titles and folders, which search finds it by, as T3 Code's finds a group.
+    /// Each of its projects' titles and folders, which search finds it by.
     pub names: Vec<String>,
 }
 
-/// A row for each group, in the order given but with `current`'s first, as T3 Code's project pickers list them: every
-/// machine's projects, whether or not the list shows their folder. Each acts on its project where a new thread of it
-/// starts from `machine`, as [`Group::starts_on`] has it, so checkouts with no project to be seen are not among them.
+/// A row for each group, in the order given but with `current`'s first: every machine's projects, whether or not the
+/// list shows their folder. Each acts on its project where a new thread of it starts from `machine`, as
+/// [`Group::starts_on`] has it, so checkouts with no project to be seen are not among them.
 pub fn pickable(
     groups: Vec<Group>,
     machines: &Roster,

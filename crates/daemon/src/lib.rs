@@ -4,6 +4,7 @@
 
 mod account;
 mod accounts;
+mod adding;
 mod agent;
 mod agents;
 mod antigravity;
@@ -16,6 +17,7 @@ mod codex;
 mod connection;
 mod daemon;
 mod delegation;
+mod doctor;
 mod files;
 mod git;
 mod git_actions;
@@ -27,14 +29,20 @@ mod head;
 mod jsonrpc;
 mod limits;
 mod linear;
+mod local_daemon;
 mod machines;
 mod naming;
 mod projects;
+#[cfg(unix)]
+mod provider_preferences;
+mod proxies;
 mod pull_requests;
 mod remembered;
+mod rereads;
 mod schedules;
 mod scratch;
 mod search;
+mod secrets;
 mod service;
 mod setup;
 mod skills;
@@ -54,9 +62,9 @@ mod writer;
 
 pub use accounts::{LaunchSetup, Provider, ProviderParts, Setup, StandardSpeed};
 pub use agent::{
-    Agent, Background, Commander, CommandsFuture, Constructor, Conversation, EndedFuture, Fork, FromUser, ItemInput,
-    ListFuture, Lister, NotRewound, OpenItem, RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart, WakeFuture,
-    end_on_panics_outside_agents,
+    Agent, Background, Commander, CommandsFuture, Constructor, Conversation, EndedFuture, Fork, FromUser, GoesOn,
+    ItemInput, ListFuture, Lister, NotRewound, OpenItem, RewindFuture, Turn, TurnFailed, TurnFuture, TurnStart,
+    WakeFuture, end_on_panics_outside_agents,
 };
 pub use agents::Agents;
 pub use antigravity::{Antigravity, AntigravityAgent};
@@ -64,11 +72,12 @@ pub use attachments::Attached;
 pub use child::Adapter;
 pub use claude::{Claude, ClaudeAgent};
 pub use codex::{Codex, CodexAgent};
+pub use doctor::{COMMAND as DOCTOR_COMMAND, command as doctor};
 pub use git::Git;
 pub use git::SETTINGS as GIT_SETTINGS;
 use git::private_files;
 pub use lithium_local::LocalSocket;
-pub use machines::{ListenAddress, listen_addresses};
+pub use machines::{ListenAddress, listen_addresses, pair};
 pub use service::{
     COMMAND as SERVICE_COMMAND, LOGIN, command as service, name_this_program_anew, restart_requested, start_if_enabled,
     stop_requested, take_login_environment,
@@ -85,7 +94,6 @@ use daemon::Daemon;
 use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Runs until the future is dropped, which closes the socket. Other machines may reach it while the user's setting lets
 /// them, or, until he has set it, while `listen` names any place; a port of 0 is one the system picks, and an empty
@@ -120,6 +128,7 @@ pub async fn serve(
     watching.spawn(watch::run(daemon.clone()));
     watching.spawn(sync::run(daemon.clone()));
     watching.spawn(limits::run(daemon.clone()));
+    watching.spawn(proxies::run(daemon.clone()));
     watching.spawn(accounts::detect(daemon.clone()));
     if let Some(heard) = daemon.take_subagents() {
         watching.spawn(subagents::run(daemon.clone(), heard));
@@ -127,27 +136,27 @@ pub async fn serve(
     loop {
         tokio::select! {
             accepted = socket.accept() => match accepted {
-                Ok(stream) => client(stream, &daemon, false),
+                Ok(stream) => {
+                    let daemon = daemon.clone();
+                    client(async move { connection::serve(stream, &daemon).await });
+                }
                 Err(error) => {
                     eprintln!("lithiumd: accepting a client failed: {error}");
                     // Such failures, like running out of file descriptors, last a while; do not spin on them.
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             },
-            Some(stream) = links.recv() => client(stream, &daemon, true),
+            Some(channel) = links.recv() => {
+                let daemon = daemon.clone();
+                client(async move { channel.serve(&daemon).await });
+            }
         }
     }
 }
 
-fn client(stream: impl AsyncRead + AsyncWrite + Send + 'static, daemon: &Arc<Daemon>, linked: bool) {
-    let daemon = daemon.clone();
+fn client(serving: impl Future<Output = io::Result<()>> + Send + 'static) {
     tokio::spawn(async move {
-        let served = if linked {
-            connection::serve_linked(stream, &daemon).await
-        } else {
-            connection::serve(stream, &daemon).await
-        };
-        if let Err(error) = served {
+        if let Err(error) = serving.await {
             eprintln!("lithiumd: a client connection failed: {error}");
         }
     });

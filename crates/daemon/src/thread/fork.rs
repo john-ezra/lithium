@@ -7,7 +7,7 @@ use lithium_protocol::{Action, ForkedFrom, Item, ItemId, ItemKind, ProjectId, Se
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// As T3 Code titles one until its first message does.
+/// A side chat's title until its first message gives it one.
 const SIDE_CHAT: &str = "Side chat";
 
 /// What a fork shows ahead of its own items, unless it is a side chat, which shows none: those of the thread it was
@@ -23,9 +23,14 @@ pub(super) struct ForkSource {
 pub(crate) enum ForkAt {
     /// Through the end of the turn this reply of the agent's came in.
     Reply(ItemId),
-    SideChat,
-    /// On the agent named, or on the one the thread is on.
-    Handoff(Option<String>),
+    SideChat {
+        agent: Option<String>,
+        selection: Option<Selection>,
+    },
+    Handoff {
+        agent: Option<String>,
+        selection: Option<Selection>,
+    },
 }
 
 /// What a fork shows ahead of its own, as [`ForkSource`] says: the items, the turns they make up, and the ends of those
@@ -48,7 +53,7 @@ pub(crate) struct ForkPoint {
     pub(crate) since: Option<Vec<Item>>,
     /// As [`crate::agent::Fork::native`] says, with the name of the agent whose conversation it is.
     native: Option<(String, (String, Option<String>))>,
-    /// The one the fork runs on: the one the thread is on, unless a handoff names another.
+    /// The one the fork runs on: the one the thread is on, unless the client names another.
     pub(crate) agent: String,
     pub(crate) folder: String,
     pub(crate) project: ProjectId,
@@ -160,8 +165,8 @@ fn fork_from(record: &Record, reply: ItemId) -> Result<ForkedFrom, String> {
     }
 }
 
-/// What a side chat beside this thread is forked from: the end of its last turn that ended whole, as T3 Code starts one
-/// from the latest that completed, or nothing where none has.
+/// What a side chat beside this thread is forked from: the end of its last turn that ended whole, or nothing where none
+/// has.
 fn side_chat_from(record: &Record) -> Result<ForkedFrom, String> {
     let state = record.lock();
     let thread = state.log.thread();
@@ -241,26 +246,26 @@ impl Forks<'_> {
     /// own or one it was forked with, and its turn must have ended. The error is in words for the user.
     pub(crate) fn point(&self, at: ForkAt) -> Result<ForkPoint, String> {
         let record = &self.0.record;
-        let mut named = None;
-        let (holder, from) = match at {
+        let (holder, from, named, selection) = match at {
             ForkAt::Reply(reply) => {
                 let holder = holder(record, reply).ok_or_else(|| "that reply is not in this thread".to_owned())?;
                 let from = fork_from(&holder, reply)?;
-                (holder, from)
+                (holder, from, None, None)
             }
-            ForkAt::Handoff(agent) => {
-                named = agent;
+            ForkAt::Handoff { agent, selection } => {
                 let state = record.peek();
                 let thread = state.log.thread();
                 let title = format!("{} handoff", thread.title());
-                (record.clone(), ForkedFrom { thread: thread.id, turn: None, title, side_chat: false })
+                let from = ForkedFrom { thread: thread.id, turn: None, title, side_chat: false };
+                (record.clone(), from, agent, selection)
             }
-            ForkAt::SideChat => (record.clone(), side_chat_from(record)?),
+            ForkAt::SideChat { agent, selection } => (record.clone(), side_chat_from(record)?, agent, selection),
         };
         let mut point = point(&holder, from).ok_or_else(|| "that thread has been deleted".to_owned())?;
         if let Some(agent) = named.filter(|agent| *agent != point.agent) {
             (point.agent, point.selection) = (agent, None);
         }
+        point.selection = selection.or(point.selection);
         Ok(point)
     }
 

@@ -94,9 +94,10 @@ impl Titling<'_> {
         Some((begun, state.log.at()))
     }
 
-    pub(crate) fn begin_again(&self) -> Option<TitleRequest> {
+    pub(crate) fn begin_again(&self) -> Option<(String, TitleRequest)> {
         let state = &mut *self.0.record.lock();
-        state.titling.begin_again(&mut state.log)
+        let titling = state.titling.begin_again(&mut state.log)?;
+        Some((state.log.thread().agent.clone(), titling))
     }
 
     pub(crate) fn is_current(&self, request: u64) -> bool {

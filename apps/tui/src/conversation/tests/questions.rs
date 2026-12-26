@@ -71,13 +71,13 @@ fn the_boxs_own_keys_send_nothing_while_a_question_hides_it_and_send_once_it_sho
     settled(&app);
     app.press("tab");
     settled(&app);
-    app.press("alt+enter");
+    crate::testing::shortcut(&app, "m q");
     let hidden = unnamed(&sent.borrow());
     app.press("1");
     app.press("enter");
     app.proxy().send(replied(3, Reply::Chose(vec![0]))).unwrap();
     settled(&app);
-    app.press("alt+enter");
+    crate::testing::shortcut(&app, "m q");
 
     assert!(hidden.is_empty(), "the hidden draft was sent: {hidden:?}");
     assert_eq!(unnamed(&sent.borrow()), [reply(3, 0, vec![Reply::Chose(vec![0])]), message(THREAD, "Draft")]);

@@ -31,6 +31,20 @@ const ONLY_THE_INPUT: &str = "Use only the input below. Do not use tools, read o
 /// Antigravity makes these, empty, in the folder it starts in, before its first prompt.
 const ITS_OWN: [&str; 4] = [".agents", ".agents/skills", ".gemini", ".gemini/skills"];
 
+// Antigravity advertises the IDs available to this account when it opens the session.
+fn light_model(models: &[lithium_protocol::Model]) -> Result<&str, String> {
+    let mut offered = models.iter().map(|model| model.id.as_str()).filter(|id| id.starts_with("gemini-"));
+    offered
+        .clone()
+        .find(|id| id.contains("-flash-lite"))
+        .or_else(|| offered.clone().find(|id| id.contains("-flash")))
+        .or_else(|| offered.find(|id| *id == "gemini-4-hydrogen"))
+        .ok_or_else(|| {
+            "Antigravity offers no lightweight model. Choose a text generation model in Settings > Providers."
+                .to_owned()
+        })
+}
+
 impl Antigravity {
     pub fn writer(&self) -> WriteFn {
         let antigravity = self.clone();
@@ -85,7 +99,12 @@ impl Antigravity {
             }
             None => {}
         }
-        if let Some(model) = writing.model.as_deref().filter(|model| *model != DEFAULT_MODEL) {
+        let model = if writing.automatic {
+            Some(light_model(&config.models)?)
+        } else {
+            writing.model.as_deref().filter(|model| *model != DEFAULT_MODEL)
+        };
+        if let Some(model) = model {
             if !config.models.is_empty() && !config.models.iter().any(|offered| offered.id == model) {
                 return Err(format!(
                     "Antigravity model '{model}' is unavailable for this Google account. Select an available model."
@@ -282,7 +301,7 @@ fn holds_only_its_own(folder: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::child::tests::{Script, playing};
-    use lithium_protocol::{ModelList, Options};
+    use lithium_protocol::Options;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
@@ -306,18 +325,15 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let launch = playing("Antigravity's agy", vec![script], Arc::clone(&sent), Arc::new(AtomicUsize::new(0)));
         let write = Antigravity::new(move |_| launch()).writer();
-        let unlisted = Arc::new(|| -> crate::agent::ListFuture {
-            Box::pin(async { ModelList::Unavailable { reason: String::new() } })
-        });
         let writing = WriteInput {
             folder: "/".into(),
             prompt: "Name it.".to_owned(),
             schema: serde_json::json!({}),
             images: Vec::new(),
             apart: false,
+            automatic: false,
             model: None,
             options: Options::new(),
-            models: unlisted,
         };
 
         let written = write(writing).await;

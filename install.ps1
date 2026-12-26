@@ -132,12 +132,12 @@ function Main([string]$Mode) {
         Write-Host 'Startup at login is unchanged.'
     } elseif ($Mode -eq '--service') {
         & (Join-Path $bin 'lithiumd.exe') service install
-        if ($LASTEXITCODE -ne 0) { Fail 'the commands are installed. Check the error above, then retry with lithiumd service install' }
+        if ($LASTEXITCODE -ne 0) { Fail 'the commands are installed. Check the error above, then retry with lithium service install' }
         Write-Host 'Run lithium to open the interface.'
     } elseif ($Mode -eq '--no-service') {
         New-Item -ItemType Directory -Force (Join-Path $root 'userdata') | Out-Null
-        Write-Host 'Start lithiumd manually, then run lithium in another terminal.'
-        Write-Host 'To start automatically at login instead, run lithiumd service install.'
+        Write-Host 'Run lithium serve, then run lithium in another terminal.'
+        Write-Host 'To start automatically at login instead, run lithium service install.'
     } else {
         Write-Host 'Run lithium to choose how it starts and set up your providers.'
     }
