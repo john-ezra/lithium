@@ -103,7 +103,7 @@ impl TurnState {
                 // and that of a message the agent was handed in a turn set aside was taken then.
                 let here = message.agent.as_ref().is_none_or(|agent| *agent == log.thread().agent);
                 let taken = self.handed == Some(message.id);
-                let chosen = message.selection.clone().filter(|_| here && !taken && chooses(log, message));
+                let chosen = message.selection.clone().filter(|_| here && !taken);
                 (message.id, Some(message.id), chosen)
             }
             TurnOpener::Woke(text) => {
@@ -459,12 +459,6 @@ impl TurnState {
     }
 }
 
-/// Whether what the message is to run on counts. A launch or delegation can choose the first turn's settings. Older
-/// daemons also queued a temporary limit with later scheduled prompts, which must never select a mode for the thread.
-fn chooses(log: &Log, message: &WaitingMessage) -> bool {
-    !message.unattended || log.thread().turns.is_empty()
-}
-
 /// A move the file cannot take leaves it last, as it came.
 pub(super) fn ahead_of_held(log: &mut Log, item: ItemId) {
     let first = log.thread().waiting.iter().find(|waiting| waiting.held).map(|waiting| waiting.id);
@@ -521,11 +515,6 @@ impl TurnRecord {
     /// The one the thread is on.
     pub(crate) fn agent(&self) -> String {
         self.0.peek().log.thread().agent.clone()
-    }
-
-    /// The agent the message says the thread goes on with.
-    pub(super) fn named(&self, message: &WaitingMessage) -> Option<String> {
-        message.agent.clone().filter(|_| chooses(&self.0.peek().log, message))
     }
 
     /// The agent every task the message tells the end of was delegated on; `None` where that is not one agent.
@@ -812,7 +801,20 @@ impl TurnRecord {
                 waiting.unattended || waiting.agent.as_deref().is_none_or(|agent| agent == here)
             });
         }
-        state.log.thread().next_waiting().cloned()
+        let thread = state.log.thread();
+        let mut next = thread.next_waiting()?.clone();
+        if next.unattended {
+            // A launch names its agent. Older daemons queued temporary limits on later scheduled prompts,
+            // which follow the thread's settings and must not select a mode of their own.
+            if next.agent.is_none() && !thread.turns.is_empty() {
+                next.selection = None;
+            } else if let (Some(chosen), Some(current)) = (&mut next.selection, &thread.selection) {
+                // Another message may have gone first, even if since rewound. Keep the narrower permissions.
+                chosen.mode = chosen.mode.min(current.mode);
+                chosen.plan |= current.plan;
+            }
+        }
+        Some(next)
     }
 
     /// Also the number of the folder's checkpoint once they had all ended.

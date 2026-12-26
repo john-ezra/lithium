@@ -153,6 +153,7 @@ fn new_thread(agent: Option<&str>, folder: &str) -> (TestApp, Rc<RefCell<Vec<Cli
 fn start(agent: Option<&str>, folder: &str) -> ClientMessage {
     ClientMessage::Start(request::Start {
         agent: agent.map(str::to_owned),
+        selection: None,
         folder: folder.to_owned(),
         worktree: None,
         first: None,

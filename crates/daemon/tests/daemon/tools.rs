@@ -583,6 +583,24 @@ impl Agent for Asks {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supervised_child_is_supervised_before_its_agent_takes_the_task() {
+    let path = SocketPath::new();
+    let (agents, _claude) = agents(&path, Duration::ZERO);
+    let agents = agents.register_choosing("asks", |_, _| Box::new(Asks(Arc::default())), TestAgent::lister());
+    crate::client::start_daemon(&path, agents);
+    let (mut client, mut thread) = sent(&path.0, HOLD).await;
+    let mut bridge = Bridged::start(&server(&path).await);
+    bridge.initialize().await;
+
+    let task = json!({"task": "Pick a library.", "target": {"agent": "asks"}, "runtimeMode": "approval-required"});
+    let (_, child) = started(&bridge.delegate(task).await);
+    let child = Client::join(&path.0).await.open(child).await;
+    interrupt(&mut client, &mut thread).await;
+
+    assert_eq!(child.selection.map(|choice| choice.mode), Some(RuntimeMode::ApprovalRequired));
+}
+
 /// Reads the question `told` names and answers it, as the agent it was told to would. Returns what was read.
 async fn answer_as_told(bridge: &mut Bridged, child: ThreadId, told: &str) -> Value {
     let request = told.split("requestId ").nth(1).map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap());
@@ -1358,7 +1376,10 @@ async fn archiving_completed_remote_subagents_preserves_a_terminal_in_a_side_cha
     let (_claude, mut there, project) = reaching(&path, &far).await;
     let mut child = there.start("test", &project.folder).await;
     there.exchange(&mut child, "Say hello.").await;
-    let mut chat = there.opened(request::SideChat { thread: child.id, send_id: SendId::new().unwrap() }).await.unwrap();
+    let mut chat = there
+        .opened(request::SideChat { agent: None, selection: None, thread: child.id, send_id: SendId::new().unwrap() })
+        .await
+        .unwrap();
     let shell =
         request::OpenTerminal { thread: chat.id, number: TerminalNumber(1), size: TerminalSize { cols: 80, rows: 24 } };
     let mut terminal = Client::join(&far.0).await;
@@ -2560,6 +2581,7 @@ async fn a_full_members_agent_uses_the_team_of_the_matching_repository_even_when
     wait_for_address(&home, "member").await;
     let task = request::StartTask(request::Start {
         agent: Some("claude".into()),
+        selection: None,
         folder: clone(&member),
         worktree: None,
         first: None,

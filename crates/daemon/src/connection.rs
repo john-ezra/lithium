@@ -171,9 +171,12 @@ impl<'d, W> Connection<'d, W> {
     fn start(&mut self, starting: Starting) {
         let (daemon, starts) = (self.daemon.clone(), self.starts.clone());
         tokio::spawn(async move {
-            let carried = tokio::spawn(starting.start.clone().carried_out(daemon)).await;
-            let failed = |_| Err(Failure::failed("the daemon failed in starting the thread"));
-            let opened = carried.unwrap_or_else(failed);
+            let start = starting.start.clone();
+            let carried = tokio::spawn(async move { daemon.start_once(start).await }).await;
+            let opened = match carried {
+                Ok(outcome) => outcome.map_err(Failure::refused),
+                Err(_) => Err(Failure::failed("the daemon failed in starting the thread")),
+            };
             // Fails only once the connection has ended, when no one waits for the reply.
             let _ = starts.send((starting, opened));
         });
@@ -329,6 +332,7 @@ mod tests {
         let send_id = SendId::new().unwrap();
         let start = ClientMessage::Start(request::Start {
             agent: None,
+            selection: None,
             folder: folder.clone(),
             worktree: None,
             first: None,
@@ -411,6 +415,7 @@ mod tests {
             let folder = directory.0.to_str().unwrap().to_owned();
             let start = ClientMessage::Start(request::Start {
                 agent: None,
+                selection: None,
                 folder,
                 worktree: None,
                 first: None,

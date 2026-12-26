@@ -616,7 +616,14 @@ pub(crate) async fn delegate(
     let (start, message) = (SendId::new().map_err(|error| unsent(error.to_string()))?, SendId::new());
     let message = message.map_err(|error| unsent(error.to_string()))?;
     let first = Some(prompt.clone());
-    let starting = request::Start { agent: Some(agent.clone()), folder, worktree: None, first, send_id: start };
+    let starting = request::Start {
+        agent: Some(agent.clone()),
+        selection: selection.clone(),
+        folder,
+        worktree: None,
+        first,
+        send_id: start,
+    };
     let started = far.subscribe(request::StartTask(starting)).await.map_err(dropped)?;
     let mut child = started.map_err(|failure| {
         let reason = failure.message;
@@ -626,7 +633,7 @@ pub(crate) async fn delegate(
     let renaming = request::Organize { thread: child.thread.id, change: OrganizeAction::Rename(title.clone()) };
     let _ = far.call(renaming, Some(&mut child)).await.map_err(dropped)?;
     let send = request::Send {
-        agent: None,
+        agent: Some(agent.clone()),
         thread: child.thread.id,
         text: prompt,
         send_id: message,
@@ -636,7 +643,8 @@ pub(crate) async fn delegate(
     };
     let id = child.thread.id;
     // Answered once the thread followed holds the message, so that it is not yet settled.
-    far.commit(send, &mut child).await.map_err(dropped)?.map_err(|refused| {
+    let prompt = request::AgentSend { send, restart: false };
+    far.commit(prompt, &mut child).await.map_err(dropped)?.map_err(|refused| {
         let reason = refused.message;
         Refusal::new("internal_error", format!("{machine} did not take the task's message: {reason}"))
     })?;

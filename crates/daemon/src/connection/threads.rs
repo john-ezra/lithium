@@ -1,39 +1,10 @@
 use super::streams::Source;
-use crate::daemon::{Daemon, no_such_thread};
+use crate::daemon::{Start, no_such_thread};
 use crate::machines::Machines;
-use crate::thread::{Changes, ForkAt, Thread};
-use lithium_protocol::{
-    Ended, Failure, NewWorktree, Replier, SendId, Streamed, Streamer, Thread as Snapshot, ThreadEvent, ThreadId,
-    ThreadUpdate,
-};
+use crate::thread::{Changes, Thread};
+use lithium_protocol::{Ended, Failure, Replier, Streamed, Streamer, Thread as Snapshot, ThreadEvent, ThreadUpdate};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
-
-#[derive(Clone)]
-pub(super) struct Start {
-    pub(super) send_id: SendId,
-    pub(super) making: StartKind,
-}
-
-/// A fork is carried out as a start is.
-#[derive(Clone)]
-pub(super) enum StartKind {
-    Thread { agent: Option<String>, folder: String, worktree: Option<NewWorktree>, first: Option<String> },
-    Fork { thread: ThreadId, at: ForkAt },
-}
-
-impl Start {
-    pub(super) async fn carried_out(self, daemon: Arc<Daemon>) -> Result<Arc<Thread>, Failure> {
-        let Start { send_id, making } = self;
-        let carried = match making {
-            StartKind::Thread { agent, folder, worktree, first } => {
-                daemon.start(send_id, agent.as_deref(), &folder, worktree.as_ref(), first.as_deref()).await
-            }
-            StartKind::Fork { thread, at } => daemon.fork(send_id, thread, at).await,
-        };
-        carried.map_err(Failure::refused)
-    }
-}
 
 /// A start, until the stream of the thread it makes is open.
 pub(super) struct Starting {

@@ -330,6 +330,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let agent = Some("test".to_owned());
     round_trip(&ClientMessage::Start(request::Start {
         agent,
+        selection: None,
         folder: folder.clone(),
         worktree: None,
         first: None,
@@ -337,6 +338,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     }));
     round_trip(&ClientMessage::Start(request::Start {
         agent: None,
+        selection: None,
         folder: folder.clone(),
         worktree: None,
         first: None,
@@ -345,6 +347,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     let first = Some(text.clone());
     round_trip(&ClientMessage::Start(request::Start {
         agent: None,
+        selection: None,
         folder: folder.clone(),
         worktree: None,
         first,
@@ -353,6 +356,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     for branch in [None, Some("feat/login".to_owned())] {
         round_trip(&ClientMessage::Start(request::Start {
             agent: None,
+            selection: None,
             folder: folder.clone(),
             worktree: Some(NewWorktree { branch, base: None }),
             first: None,
@@ -385,7 +389,12 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
     round_trip(&ClientMessage::RemoveWaiting(request::RemoveWaiting { thread, item }));
     round_trip(&ClientMessage::Open(request::Open { thread }));
     round_trip(&ClientMessage::Fork(request::Fork { thread, reply: ItemId(2), send_id: SendId::new().unwrap() }));
-    round_trip(&ClientMessage::SideChat(request::SideChat { thread, send_id: SendId::new().unwrap() }));
+    round_trip(&ClientMessage::SideChat(request::SideChat {
+        agent: None,
+        selection: None,
+        thread,
+        send_id: SendId::new().unwrap(),
+    }));
     round_trip(&ClientMessage::Interrupt(request::Interrupt { thread, turn: item }));
     round_trip(&ClientMessage::Stop(request::Stop { thread }));
     round_trip(&ClientMessage::StopSubagent(request::StopSubagent { thread, task: 2 }));

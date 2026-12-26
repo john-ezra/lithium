@@ -640,6 +640,7 @@ impl Connection {
     fn thread(&mut self, folder: &str) -> ThreadId {
         let id = self.send(request::Start {
             agent: Some("test".to_owned()),
+            selection: None,
             folder: folder.to_owned(),
             worktree: None,
             first: None,

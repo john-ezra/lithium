@@ -47,6 +47,7 @@ fn start_in_worktree(branch: Option<&str>, base: Option<&str>) -> ClientMessage 
     let worktree = Some(NewWorktree { branch: branch.map(str::to_owned), base: base.map(str::to_owned) });
     ClientMessage::Start(request::Start {
         agent: Some("test".to_owned()),
+        selection: None,
         folder: PROJECT.to_owned(),
         worktree,
         first: None,

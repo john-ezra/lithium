@@ -1,10 +1,11 @@
 use super::follows::{GroupFeed, ScheduleFeed, WorkspaceFeed};
-use super::threads::{Start, StartKind, Starting};
+use super::threads::Starting;
 use super::{Connection, Replying};
-use crate::daemon::{Daemon, no_such_thread};
+use crate::daemon::{Daemon, Start, no_such_thread};
 use crate::github::Target;
 use crate::projects::no_such_project;
 use crate::pull_requests;
+use crate::setup::AskedBy;
 use crate::thread::{ForkAt, SentMessage};
 use lithium_protocol::request;
 use lithium_protocol::{
@@ -24,8 +25,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             return Replying::Now(reply.reply(Err(Failure::refused(why))));
         }
         let streamer = asked.streamer(request);
-        let request::Start { agent, folder, worktree, first, send_id } = asked;
-        let start = Start { send_id, making: StartKind::Thread { agent, folder, worktree, first } };
+        let start = Start::Thread(asked, AskedBy::User);
         Replying::Start(Starting { reply, streamer, start })
     }
 
@@ -39,19 +39,19 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Fork(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
                 let request::Fork { thread, reply: at, send_id } = asked;
-                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Reply(at) } };
+                let start = Start::Fork { send_id, thread, at: ForkAt::Reply(at) };
                 Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::Handoff(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
-                let request::Handoff { thread, send_id, agent } = asked;
-                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::Handoff(agent) } };
+                let request::Handoff { thread, send_id, agent, selection } = asked;
+                let start = Start::Fork { send_id, thread, at: ForkAt::Handoff { agent, selection } };
                 Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::SideChat(asked) => {
                 let (reply, streamer) = (asked.replier(request), asked.streamer(request));
-                let request::SideChat { thread, send_id } = asked;
-                let start = Start { send_id, making: StartKind::Fork { thread, at: ForkAt::SideChat } };
+                let request::SideChat { thread, send_id, agent, selection } = asked;
+                let start = Start::Fork { send_id, thread, at: ForkAt::SideChat { agent, selection } };
                 Replying::Start(Starting { reply, streamer, start })
             }
             ClientMessage::Delete(asked) => {
