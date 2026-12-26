@@ -1,6 +1,6 @@
 # Lithium Privacy Policy
 
-Pre-release draft · December 25, 2026
+Pre-release draft · December 26, 2026
 
 Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers unless you route them through a proxy. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
 
