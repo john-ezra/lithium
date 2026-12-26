@@ -550,15 +550,15 @@ async fn open_direct_threads_use_a_required_proxy_and_return_to_their_logins_whe
             assert_eq!(conversation(thread).last(), Some(&(ItemKind::AssistantText, "Partial reply", false)));
         }
         let saved = std::fs::read_to_string(launches.join("codex.provider")).unwrap();
-        assert_eq!(saved.trim(), if routing == ProxyRouting::Required { "cliproxyapi" } else { "openai" });
+        assert_eq!(saved.trim(), if routing == ProxyRouting::Required { "lithium-proxy" } else { "openai" });
 
         let claude_run = started(&launches, "claude").pop().unwrap();
         let codex_run = started(&launches, "codex").pop().unwrap();
         if routing == ProxyRouting::Required {
             assert!(claude_run.starts_with(&format!("{}|pooled||unset|", proxy.address)));
             assert!(codex_run.starts_with("pooled|unset|"));
-            assert!(codex_run.contains("model_provider=cliproxyapi"));
-            assert!(codex_run.contains(&format!("model_providers.cliproxyapi.base_url={}/v1", proxy.address)));
+            assert!(codex_run.contains("model_provider=lithium-proxy"));
+            assert!(codex_run.contains(&format!("model_providers.lithium-proxy.base_url={}/v1", proxy.address)));
         } else {
             assert!(claude_run.starts_with("https://direct.example|direct-token|inherited-key|inherited-token|"));
             assert!(codex_run.starts_with("unset|inherited-key|"));
@@ -630,9 +630,9 @@ async fn a_thread_on_a_connection_runs_through_its_proxy_on_a_key_read_for_each_
          connection was off"
     );
     let configured = format!(
-        "-c model_provider=cliproxyapi -c model_providers.cliproxyapi.name=Proxy -c \
-         model_providers.cliproxyapi.base_url={address}/v1 -c model_providers.cliproxyapi.wire_api=responses -c \
-         model_providers.cliproxyapi.env_key=LITHIUM_PROXY_API_KEY"
+        "-c model_provider=lithium-proxy -c model_providers.lithium-proxy.name=Proxy -c \
+         model_providers.lithium-proxy.base_url={address}/v1 -c model_providers.lithium-proxy.wire_api=responses -c \
+         model_providers.lithium-proxy.env_key=LITHIUM_PROXY_API_KEY"
     );
     assert_eq!(started(&launches, "codex"), [format!("first-client-key|unset|{configured}")]);
     let said = conversation(&on_claude);

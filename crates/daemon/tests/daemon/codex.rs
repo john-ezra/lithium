@@ -1814,7 +1814,7 @@ while read -r line; do
         case "$line" in
         *'"method":"thread/resume"'*) provider=$(cat "$LAUNCHES.provider") ;;
         *) provider=openai
-           if [ -n "$LITHIUM_PROXY_API_KEY" ]; then provider=cliproxyapi; fi
+           if [ -n "$LITHIUM_PROXY_API_KEY" ]; then provider=lithium-proxy; fi
            echo "$provider" > "$LAUNCHES.provider" ;;
         esac
         printf '{"id":%s,"result":{"thread":{"id":"conversation-1"},"modelProvider":"%s"}}\n' "$id" "$provider" ;;
