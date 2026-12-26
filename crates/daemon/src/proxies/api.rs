@@ -1,7 +1,8 @@
 //! CLIProxyAPI's management API, as far as Lithium uses it: the list of the accounts it holds, its relay, which sends
 //! a request to a provider with one account's token put in, and the keys it takes from its clients. So Lithium asks
 //! each provider for an account's usage, and runs a provider's program through the proxy, without ever holding a
-//! provider's credential. `SOURCES.md` beside this file says where each shape is known from.
+//! provider's credential. Some proxies that answer it also say which account a conversation is on. `SOURCES.md` beside
+//! this file says where each shape is known from.
 //!
 //! The management key goes only to the address it was typed for: a redirect is never followed, and the daemon's own
 //! proxy settings are not used. Each call blocks until the proxy answers or [`ANSWERED_WITHIN`] passes, so it is made
@@ -64,7 +65,8 @@ pub(super) struct Listed {
     pub file: String,
     pub provider: Provider,
     pub email: Option<String>,
-    index: String,
+    /// What the proxy knows it by in every other call.
+    pub index: String,
     /// The ChatGPT workspace a Codex account is signed in to, which OpenAI's endpoint is told.
     workspace: Option<String>,
 }
@@ -78,7 +80,8 @@ pub(super) struct Proxy {
 impl Proxy {
     /// An account of a provider Lithium does not read, or one the proxy has disabled, is left out.
     pub(super) fn accounts(&self) -> Result<Vec<Listed>, ProxyFailure> {
-        let listing: Listing = serde_json::from_str(&self.ask("auth-files", None)?).map_err(|_| unreadable())?;
+        let listing: Listing =
+            serde_json::from_str(&self.get("v0/management/auth-files", None)?).map_err(|_| unreadable())?;
         let listed = listing.files.into_iter().filter(|file| file.disabled != Some(true)).filter_map(|file| {
             let email = file.email.map(|email| email.trim().to_owned()).filter(|email| {
                 !email.is_empty() && email.len() <= LONGEST_EMAIL && !email.chars().any(char::is_control)
@@ -114,7 +117,8 @@ impl Proxy {
             header["Chatgpt-Account-Id"] = json!(workspace);
         }
         let asked = json!({"auth_index": account.index, "method": "GET", "url": url, "header": header});
-        let relayed = self.ask("api-call", Some(asked.to_string())).map_err(|why| PooledFailure::Proxy { why })?;
+        let relayed =
+            self.post("v0/management/api-call", asked.to_string()).map_err(|why| PooledFailure::Proxy { why })?;
         let received = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         let relayed: Relayed =
             serde_json::from_str(&relayed).map_err(|_| PooledFailure::Proxy { why: unreadable() })?;
@@ -137,32 +141,44 @@ impl Proxy {
     /// The keys the proxy takes from its clients, in the order its configuration lists them. A program that Lithium
     /// starts through the proxy is given the first, as any other client of the proxy is given one by hand.
     pub(super) fn api_keys(&self) -> Result<Vec<String>, ProxyFailure> {
-        let listed: ApiKeys = serde_json::from_str(&self.ask("api-keys", None)?).map_err(|_| unreadable())?;
+        let listed: ApiKeys =
+            serde_json::from_str(&self.get("v0/management/api-keys", None)?).map_err(|_| unreadable())?;
         // What a program's environment can carry, and a request's header.
         let usable = |key: &String| !key.is_empty() && !key.chars().any(char::is_control);
         Ok(listed.api_keys.into_iter().filter(usable).collect())
     }
 
-    /// The body of the proxy's answer to a management call, which is a request with `body` where there is one.
-    fn ask(&self, path: &str, body: Option<String>) -> Result<String, ProxyFailure> {
-        let url = self.address.at(&format!("v0/management/{path}"));
-        let authorization = format!("Bearer {}", self.key);
-        let sent = match body {
-            None => self.agent.get(&url).header("authorization", &authorization).call(),
-            Some(body) => self
-                .agent
-                .post(&url)
-                .header("authorization", &authorization)
-                .header("content-type", "application/json")
-                .send(body.as_str()),
-        };
-        let mut response = sent.map_err(failure)?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
-            return Err(ProxyFailure::Status { status });
-        }
-        response.body_mut().with_config().limit(LONGEST_ANSWER).read_to_string().map_err(failure)
+    /// The accounts the proxy has the conversation on, most recently used first: one for each model and client key it
+    /// has served the conversation for, and none where it keeps no conversation to an account. A proxy that lacks this
+    /// call answers 404.
+    pub(super) fn bindings(&self, conversation: &str) -> Result<Vec<Binding>, ProxyFailure> {
+        let said = self.get("v8/management/routing/session-affinity", Some(("session_id", conversation)))?;
+        let said: Affinity = serde_json::from_str(&said).map_err(|_| unreadable())?;
+        Ok(said.bindings)
     }
+
+    fn get(&self, path: &str, query: Option<(&str, &str)>) -> Result<String, ProxyFailure> {
+        answer(self.agent.get(self.address.at(path)).query_pairs(query).header("authorization", self.bearer()).call())
+    }
+
+    fn post(&self, path: &str, body: String) -> Result<String, ProxyFailure> {
+        let asked = self.agent.post(self.address.at(path)).header("authorization", self.bearer());
+        answer(asked.header("content-type", "application/json").send(body))
+    }
+
+    fn bearer(&self) -> String {
+        format!("Bearer {}", self.key)
+    }
+}
+
+/// The body of the proxy's answer to a management call.
+fn answer(sent: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<String, ProxyFailure> {
+    let mut response = sent.map_err(failure)?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(ProxyFailure::Status { status });
+    }
+    response.body_mut().with_config().limit(LONGEST_ANSWER).read_to_string().map_err(failure)
 }
 
 fn unreadable() -> ProxyFailure {
@@ -221,4 +237,18 @@ struct Relayed {
     status_code: i64,
     #[serde(default)]
     body: String,
+}
+
+/// The answer to `session-affinity`. Whether the proxy keeps conversations to an account at all is also here, and is
+/// not read: one that does not has no bindings.
+#[derive(Deserialize)]
+struct Affinity {
+    bindings: Vec<Binding>,
+}
+
+/// The account a conversation is on for one model.
+#[derive(Deserialize)]
+pub(super) struct Binding {
+    pub auth_index: String,
+    pub model: String,
 }

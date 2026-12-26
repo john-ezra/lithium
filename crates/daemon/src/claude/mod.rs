@@ -9,6 +9,8 @@ mod subagents;
 mod translate;
 pub(crate) mod usage;
 
+pub(crate) use options::requested_model;
+
 use crate::account::Account;
 use crate::accounts::{LaunchSetup, ProviderGeneration, StandardSpeed, required_program};
 use crate::agent::item::{self, Key};

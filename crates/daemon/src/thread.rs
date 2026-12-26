@@ -10,8 +10,8 @@ use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
 use lithium_protocol::{
-    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined,
-    OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
+    ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined, Limits,
+    OrganizeAction, Pool, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
     SendId, Settings, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary, Writer,
 };
 use std::io;
@@ -246,6 +246,16 @@ pub struct SentMessage {
     /// Already kept by the store.
     pub attachments: Vec<Attachment>,
     pub unattended: bool,
+}
+
+/// What a proxy knows a thread's conversation by.
+pub(crate) struct Proxied {
+    /// The id of the connection the thread runs through.
+    pub(crate) connection: String,
+    /// The provider's own id for the conversation, which its program sends with each request.
+    pub(crate) conversation: String,
+    /// What the program last said it runs on.
+    pub(crate) model: Option<String>,
 }
 
 /// A message new to the thread.
@@ -571,6 +581,29 @@ impl Thread {
         let mut state = self.record.peek();
         if state.log.thread().head != head {
             state.log.show(Shown::Head(head));
+        }
+    }
+
+    /// `None` while no one follows the thread, and for one that runs through no proxy connection or whose conversation
+    /// has yet to start.
+    pub(crate) fn proxied(&self) -> Option<Proxied> {
+        let state = self.record.peek();
+        let thread = state.log.live().filter(|_| state.log.followed())?;
+        Some(Proxied {
+            connection: thread.limits.pool()?.connection.clone(),
+            conversation: state.log.kept(&thread.agent)?.clone(),
+            model: thread.settings.model.as_ref().map(|model| model.to_string()),
+        })
+    }
+
+    /// Not recorded in the thread's file: which of its accounts a conversation is on is the proxy's to say. Nothing
+    /// once the thread runs through another connection than the one asked.
+    pub(crate) fn set_pooled_account(&self, connection: &str, account: Option<SendId>) {
+        let mut state = self.record.peek();
+        let shown = state.log.thread().limits.pool();
+        if shown.is_some_and(|pool| pool.connection == connection && pool.account != account) {
+            let pool = Pool { account, ..Pool::of(connection) };
+            state.log.show(Shown::Limits(Limits::NoSource { pool: Some(pool) }));
         }
     }
 

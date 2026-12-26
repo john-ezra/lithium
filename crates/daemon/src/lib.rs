@@ -38,6 +38,7 @@ mod provider_preferences;
 mod proxies;
 mod pull_requests;
 mod remembered;
+mod rereads;
 mod schedules;
 mod scratch;
 mod search;

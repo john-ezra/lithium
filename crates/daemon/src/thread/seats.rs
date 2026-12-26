@@ -282,7 +282,13 @@ fn follow_limits(record: &Arc<Record>, account: &Account) -> LimitsFollower {
     let record = record.clone();
     account.follow(move |limits: &Limits| {
         let mut state = record.peek();
-        if state.log.thread().limits != *limits {
+        let shown = &state.log.thread().limits;
+        let same = match (shown.pool(), limits.pool()) {
+            // Which account of the pool the thread is on is the thread's own, and its agent's account does not say it.
+            (Some(shown), Some(told)) => shown.connection == told.connection,
+            _ => shown == limits,
+        };
+        if !same {
             state.log.show(Shown::Limits(limits.clone()));
         }
     })

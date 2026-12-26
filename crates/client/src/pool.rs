@@ -1,9 +1,10 @@
 //! What a thread that runs through a proxy connection has left: the limits of the accounts the connection's proxy
 //! pools of the thread's provider, each its own and all of them as one. The machine names the connection in the limits
-//! it tells for a thread or an entry, and nothing here works out what either runs through.
+//! it tells for a thread or an entry, and for a thread the account it is on where the proxy says, and nothing here
+//! works out either.
 
 use crate::daemons::DaemonOffer;
-use crate::data::{LimitReading, Limits, PooledAccount, ProxyConnection};
+use crate::data::{LimitReading, Limits, PooledAccount, ProxyConnection, SendId};
 use crate::limits::{self, LimitsText};
 use crate::models::provider_name;
 use crate::proxy::{self, NoAccounts};
@@ -18,6 +19,8 @@ pub struct Pool<'a> {
 pub struct Pooled<'a> {
     /// Each with its name, in the order they are numbered.
     pub accounts: Vec<(String, &'a PooledAccount)>,
+    /// The place in `accounts` of the one the thread is on. `None` where that is not known, and of an entry.
+    on: Option<usize>,
     /// Of them all, said as one account's are.
     pub limits: Limits,
     /// How many of them have been read, and so are in `limits`.
@@ -27,15 +30,15 @@ pub struct Pooled<'a> {
 impl<'a> Pool<'a> {
     /// Of what runs on `agent` and is told `limits`. `None` where that is an account of the provider's own.
     pub fn of(offer: &'a DaemonOffer, agent: &str, limits: &Limits, now: u64) -> Option<Self> {
-        let Limits::NoSource { pool: Some(id) } = limits else { return None };
-        let connection = offer.proxies.iter().find(|connection| connection.id == *id)?;
+        let told = limits.pool()?;
+        let connection = offer.proxies.iter().find(|connection| connection.id == told.connection)?;
         let provider = &offer.accounts.iter().find(|account| account.id == agent)?.provider;
-        Some(Self { connection, pooled: Pooled::of(connection, provider, now) })
+        Some(Self { connection, pooled: Pooled::of(connection, provider, told.account, now) })
     }
 }
 
 impl<'a> Pooled<'a> {
-    fn of(connection: &'a ProxyConnection, provider: &str, now: u64) -> Result<Self, NoAccounts> {
+    fn of(connection: &'a ProxyConnection, provider: &str, on: Option<SendId>, now: u64) -> Result<Self, NoAccounts> {
         let all = proxy::accounts(connection)?;
         let accounts: Vec<_> = all
             .iter()
@@ -46,7 +49,13 @@ impl<'a> Pooled<'a> {
             return Err(NoAccounts::NoneOf(provider_name(provider).to_owned()));
         }
         let read: Vec<&[LimitReading]> = accounts.iter().filter_map(|(_, account)| windows(account)).collect();
-        Ok(Self { limits: together(&read, now), read: read.len(), accounts })
+        let on = accounts.iter().position(|(_, account)| Some(account.id) == on);
+        Ok(Self { limits: together(&read, now), read: read.len(), on, accounts })
+    }
+
+    /// The account the thread is on, with its name.
+    pub fn on(&self) -> Option<&(String, &'a PooledAccount)> {
+        self.accounts.get(self.on?)
     }
 
     /// How many accounts its limits cover, as "3 accounts", or "2 of 3 accounts" where one could not be read.
@@ -130,7 +139,7 @@ fn stands(reading: &LimitReading, now: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::{Account, PooledFailure, ProxyReading, ProxyRouting, SendId};
+    use crate::data::{Account, Pool as Told, PooledFailure, ProxyReading, ProxyRouting};
 
     const NOW: u64 = 1_800_000_000;
     const HOUR: u64 = 3600;
@@ -175,7 +184,7 @@ mod tests {
             address: None,
             reading: ProxyReading::Read { accounts },
         };
-        let limits = Limits::NoSource { pool: Some(connection.id.clone()) };
+        let limits = Limits::NoSource { pool: Some(Told::of(&connection.id)) };
         let entry = Account {
             id: "claude-proxy-1".to_owned(),
             provider: "claude".to_owned(),

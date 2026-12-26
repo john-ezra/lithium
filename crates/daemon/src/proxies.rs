@@ -2,7 +2,8 @@
 //! behind one address. The proxy is CLIProxyAPI or any other that answers its management API, which is all [`api`]
 //! asks of one. Everything the daemon does with a proxy hangs off its connection: running a provider's programs
 //! through it, and reading the usage limits of each account it pools, which are all that a thread running through it
-//! has, so that thread's own limits name the connection.
+//! has, so that thread's own limits name the connection. Which of those accounts the thread is on is [`affinity`]'s
+//! to ask, of a proxy that says.
 //!
 //! A connection is itself what a thread is started on. For each provider whose programs can run through a proxy it is
 //! an agent beside that provider's accounts, with nothing more saved for it: what such a program starts by is put
@@ -24,6 +25,7 @@
 //! another account's; what the proxy calls the account names its owner, and is told only to an interface that asks
 //! for it.
 
+pub(crate) mod affinity;
 mod api;
 
 use crate::accounts::{LaunchSetup, Setup, SetupFuture, Through, inherited_login};
@@ -157,6 +159,9 @@ struct Held {
     /// The providers the proxy listed an account of when it last answered, since the daemon started or the address
     /// changed. `None` until it has answered.
     pooled: Option<Vec<Provider>>,
+    /// Whether the proxy has answered, since its accounts were last read, that it lacks the call that says which of
+    /// them a conversation is on. Only since then, as the proxy can be upgraded.
+    lacks_affinity: bool,
 }
 
 struct Seen {
@@ -173,6 +178,8 @@ enum Read {
 }
 
 struct Pooled {
+    /// What the proxy knows the account by.
+    index: String,
     file: String,
     provider: Provider,
     id: SendId,
@@ -188,7 +195,7 @@ type Answered = Vec<(Listed, Result<Vec<Limit>, PooledFailure>)>;
 
 impl Held {
     fn new(stored: Stored) -> Self {
-        Self { stored, read: Read::NotYet, seen: Vec::new(), pooled: None }
+        Self { stored, read: Read::NotYet, seen: Vec::new(), pooled: None, lacks_affinity: false }
     }
 
     /// The account's id and number, which it is given as it is first seen.
@@ -214,8 +221,15 @@ impl Held {
         self.pooled.as_ref().is_none_or(|pooled| pooled.contains(&provider))
     }
 
+    /// Whether the proxy may be asked which of its accounts a conversation is on: only while it is on and has listed
+    /// them.
+    fn says_accounts(&self) -> bool {
+        self.stored.enabled && matches!(self.read, Read::Accounts(_)) && !self.lacks_affinity
+    }
+
     /// A failed proxy leaves only its failure. An account that failed alone keeps what was last read of it.
     fn hear(&mut self, said: Result<Answered, ProxyFailure>) {
+        self.lacks_affinity = false;
         let said = match said {
             Ok(said) => said,
             Err(why) => return self.read = Read::Failed(why),
@@ -237,8 +251,8 @@ impl Held {
                 };
                 // An account that cannot be given an id is left out, and is seen again at the next reading.
                 let (id, number) = self.known(listed.provider, &listed.file).ok()?;
-                let (file, provider, email) = (listed.file, listed.provider, listed.email);
-                Some(Pooled { file, provider, id, number, email, windows, failed })
+                let Listed { index, file, provider, email, .. } = listed;
+                Some(Pooled { index, file, provider, id, number, email, windows, failed })
             })
             .collect();
         accounts.sort_by_key(|pooled| (pooled.provider, pooled.number));
@@ -643,6 +657,7 @@ impl Proxies {
                     }
                     proxies.list.send(ListChange::Accounts);
                 });
+                daemon.read_pooled_accounts();
             });
         }
         self.asking.next(on)

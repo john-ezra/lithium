@@ -6,13 +6,13 @@ use crate::checkpoint::Checkpoints;
 use crate::delegation::remote::Archives;
 use crate::git::{CreatedWorktree, Git, WorkTree};
 use crate::git_actions::ActionContext;
-use crate::head::Heads;
 use crate::linear::{self, Linear};
 use crate::machines::{Machines, Standing};
 use crate::naming::BranchNaming;
 use crate::projects::{Projects, home_of, no_such_project, resolve_folder};
-use crate::proxies::Proxies;
+use crate::proxies::{Proxies, affinity};
 use crate::remembered::Remembered;
+use crate::rereads::Rereads;
 use crate::schedules::Schedules;
 use crate::scratch::{self, Scratch};
 use crate::setup::AskedBy;
@@ -200,8 +200,10 @@ fn within(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> Vec<Thread
 #[derive(Clone)]
 pub(crate) struct ServedThread {
     pub(crate) thread: Arc<Thread>,
-    /// Follows where the thread's folder stands.
-    pub(crate) head: Heads,
+    /// Where the thread's folder stands.
+    pub(crate) head: Rereads,
+    /// Which account of its proxy's the thread is on.
+    pooled_account: Rereads,
     pub(crate) origin: Origin,
     pub(crate) checkpoints: Checkpoints,
 }
@@ -214,6 +216,7 @@ struct ThreadServices<'a> {
     git: &'a Git,
     syncing: &'a Arc<SyncQueue>,
     natives: &'a Natives,
+    proxies: &'a Arc<Proxies>,
 }
 
 impl ServedThread {
@@ -224,7 +227,7 @@ impl ServedThread {
         serving: ThreadServices<'_>,
         setting_up: bool,
     ) -> Self {
-        let ThreadServices { standing, threads, store, list, git, syncing, natives } = serving;
+        let ThreadServices { standing, threads, store, list, git, syncing, natives, proxies } = serving;
         let held = stored.thread.selection.take();
         stored.thread.selection = seated.chooses.then(|| held.unwrap_or_default());
         stored.thread.rewinds = seated.agent.rewinds();
@@ -244,7 +247,9 @@ impl ServedThread {
             setting_up,
         ));
         crate::sync::follow(&thread, syncing);
-        Self { head: Heads::follow(&thread, git.clone(), Arc::downgrade(threads)), thread, origin, checkpoints }
+        let head = crate::head::follow(&thread, git.clone(), Arc::downgrade(threads));
+        let pooled_account = affinity::follow(&thread, proxies);
+        Self { head, pooled_account, thread, origin, checkpoints }
     }
 }
 
@@ -348,6 +353,7 @@ impl Daemon {
                 git: &git,
                 syncing: &syncing,
                 natives: &natives,
+                proxies: &proxies,
             };
             let served = ServedThread::taken_up(stored, seated, seating, serving, false);
             if let Some(point) = &forked {
@@ -927,11 +933,12 @@ impl Daemon {
         working.map(|served| (served.thread.title(), served.thread.folder())).collect()
     }
 
-    pub(crate) fn open_thread(&self, id: ThreadId) -> Option<Arc<Thread>> {
-        let threads = self.lock();
-        let served = threads.get(&id)?;
-        served.head.read();
-        Some(served.thread.clone())
+    /// Once a client follows the thread, reads again what is read only for those who do.
+    pub(crate) fn opened(&self, id: ThreadId) {
+        if let Some(served) = self.lock().get(&id) {
+            served.head.read();
+            served.pooled_account.read();
+        }
     }
 
     pub(crate) fn rewind(
@@ -981,6 +988,7 @@ impl Daemon {
             git: &self.git,
             syncing: &self.syncing,
             natives: &self.natives,
+            proxies: &self.proxies,
         }
     }
 
@@ -1072,6 +1080,11 @@ impl Daemon {
             self.terminals.forget_thread(id);
         }
         Ok(at)
+    }
+
+    /// Of the threads someone follows, now that a proxy has listed its accounts.
+    pub(crate) fn read_pooled_accounts(&self) {
+        self.lock().values().for_each(|served| served.pooled_account.read());
     }
 
     pub(crate) fn read_heads(&self) {

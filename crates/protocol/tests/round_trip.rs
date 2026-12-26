@@ -7,14 +7,14 @@ use lithium_protocol::{
     FoundThread, GitAct, GitAction, GitDone, GitStatus, Goal, GoalStatus, Head, Hello, Hint, HintField, Input,
     IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource,
     MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewWorktree, OptionValue, Options,
-    OrganizeAction, PeriodThreads, PeriodUsage, Project, ProjectAction, ProjectId, PullRequestAccess, PullRequestAct,
-    PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot, PullRequestState,
-    PullRequestWatch, Question, QuestionWake, Questions, Remark, RememberedChoice, RemovableWorktree, Replied, Reply,
-    Request, RequestId, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill, Source, StreamLine,
-    Streamed, Subscription, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber, TerminalSize, Thread,
-    ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, ThreadUpdate, Todo, TodoState, Tokens, TurnEnd,
-    UncommittedCounts, UsageReport, UsedPercent, Verdict, WaitingMessage, WatchWake, Window, Workspace,
-    WorkspaceUpdate, Writer, decode, encode,
+    OrganizeAction, PeriodThreads, PeriodUsage, Pool, Project, ProjectAction, ProjectId, PullRequestAccess,
+    PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
+    PullRequestState, PullRequestWatch, Question, QuestionWake, Questions, Remark, RememberedChoice, RemovableWorktree,
+    Replied, Reply, Request, RequestId, Reviewer, RuntimeMode, Selection, SendId, Setting, Settings, Since, Skill,
+    Source, StreamLine, Streamed, Subscription, Task, TaskEnd, TaskStatus, TerminalEvent, TerminalId, TerminalNumber,
+    TerminalSize, Thread, ThreadEvent, ThreadId, ThreadPlace, ThreadState, ThreadSummary, ThreadUpdate, Todo,
+    TodoState, Tokens, TurnEnd, UncommittedCounts, UsageReport, UsedPercent, Verdict, WaitingMessage, WatchWake,
+    Window, Workspace, WorkspaceUpdate, Writer, decode, encode,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1011,7 +1011,12 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ThreadEvent::LimitsChanged { limits },
         ThreadEvent::LimitsChanged { limits: Limits::NotYetKnown },
         ThreadEvent::LimitsChanged { limits: Limits::NoSource { pool: None } },
-        ThreadEvent::LimitsChanged { limits: Limits::NoSource { pool: Some("proxy-1".to_owned()) } },
+        ThreadEvent::LimitsChanged { limits: Limits::NoSource { pool: Some(Pool::of("proxy-1")) } },
+        ThreadEvent::LimitsChanged {
+            limits: Limits::NoSource {
+                pool: Some(Pool { account: Some(SendId::new().unwrap()), ..Pool::of("proxy-1") }),
+            },
+        },
         ThreadEvent::Selected { selection: selections[0].clone() },
         ThreadEvent::ContextChanged { context: ContextUsage { used: 999, size: None } },
         ThreadEvent::UsageChanged { usage: usage() },

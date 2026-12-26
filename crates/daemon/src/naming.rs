@@ -2,7 +2,7 @@ use crate::attachments::Attached;
 use crate::daemon::Daemon;
 use crate::git::Git;
 use crate::git_actions::branch_fragment;
-use crate::head::Heads;
+use crate::rereads::Rereads;
 use crate::store::Store;
 use crate::thread::{FirstMessage, Thread};
 use crate::writer::{Kind, WriteRequest, Writer, Writers, limited};
@@ -389,7 +389,7 @@ pub(crate) struct BranchNaming {
     pub(crate) project: String,
     pub(crate) worktree: String,
     pub(crate) branch: String,
-    pub(crate) heads: Heads,
+    pub(crate) heads: Rereads,
     pub(crate) writers: Writers,
 }
 

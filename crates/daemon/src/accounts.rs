@@ -10,7 +10,7 @@ use crate::remembered::Remembered;
 use crate::store::replace;
 use crate::thread::{ListChange, ListSender};
 use crate::writer::WriteFn;
-use lithium_protocol::{AccountChange, Limits, OptionValue, SendId, home, private_folder};
+use lithium_protocol::{AccountChange, Limits, OptionValue, Pool, SendId, home, private_folder};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -227,7 +227,7 @@ impl LaunchSetup {
     /// account the proxy chose for that request, so the connection is named, whose pool is what there is.
     pub(crate) fn unheard(&self, provider_tells: bool) -> Limits {
         match self.route() {
-            Some(connection) => Limits::NoSource { pool: Some(connection.connection().to_owned()) },
+            Some(connection) => Limits::NoSource { pool: Some(Pool::of(connection.connection())) },
             None if provider_tells => Limits::NotYetKnown,
             None => Limits::NoSource { pool: None },
         }

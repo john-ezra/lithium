@@ -27,7 +27,7 @@ use lithium_client::conversation::todos;
 use lithium_client::data::{Thread, Todo};
 use lithium_client::details::{
     self, AccountLimits, Choice, Context as ContextSaid, Cost, Facts, Issue, Listed, PaneRow, PullRequest, Running,
-    RunsOn, Section, Skill, Terminal, Workspace,
+    RunsOn, Section, Skill, Terminal, UnderPool, Workspace,
 };
 use lithium_client::limits::{Gauge, LimitGauges};
 use lithium_client::machine::ThreadAt;
@@ -403,10 +403,13 @@ impl Pen<'_, '_> {
                 self.head(head(age.map(|age| (age, Tone::Muted))));
                 self.row(false, self.gauges(windows), None);
             }
-            Section::PoolLimits { pool, accounts } => {
+            Section::PoolLimits { pool, under } => {
                 self.head(head(None));
                 self.row(false, self.account(pool), None);
-                self.listed(accounts, |pen, account| (pen.pooled(account), None));
+                match under {
+                    UnderPool::On(account) => self.row(false, self.account(account), None),
+                    UnderPool::Any(accounts) => self.listed(accounts, |pen, account| (pen.pooled(account), None)),
+                }
             }
             Section::AccountLimits(accounts) => {
                 self.head(head(None));

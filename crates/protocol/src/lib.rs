@@ -2032,17 +2032,16 @@ pub struct ContextUsage {
     pub size: Option<u64>,
 }
 
-/// They are the account's, so every thread of the same agent holds the same.
+/// They are the account's, so every thread of the same agent holds the same, but for [`Pool::account`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Limits {
     /// The provider's program tells of none.
     NoSource {
-        /// The id of the machine's proxy connection it runs through, where it runs through one. The accounts that
-        /// connection's proxy pools are then what it has, and their limits are told with the [`ProxyConnection`]. A
-        /// peer that does not know of this reads no source alone.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pool: Option<String>,
+        /// Where it runs through a proxy connection of the machine's. A peer that does not know of this reads no source
+        /// alone.
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        pool: Option<Pool>,
     },
     /// The provider has said nothing of them since the daemon started, and has yet to be asked.
     NotYetKnown,
@@ -2051,6 +2050,31 @@ pub enum Limits {
     Unavailable,
     /// In the order first heard, each as last heard.
     Heard { windows: Vec<LimitReading> },
+}
+
+impl Limits {
+    pub fn pool(&self) -> Option<&Pool> {
+        if let Self::NoSource { pool } = self { pool.as_ref() } else { None }
+    }
+}
+
+/// The accounts a connection's proxy pools, which are what runs through it has. Their limits are told with the
+/// [`ProxyConnection`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pool {
+    /// The connection's id.
+    #[serde(rename = "pool")]
+    pub connection: String,
+    /// Of a thread alone, the [`PooledAccount::id`] of the account its conversation is on. `None` where the proxy does
+    /// not say, as many cannot. A peer that does not know of this reads the pool alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<SendId>,
+}
+
+impl Pool {
+    pub fn of(connection: impl Into<String>) -> Self {
+        Self { connection: connection.into(), account: None }
+    }
 }
 
 /// Says at least one of how much is used and when it resets, since a window said with neither tells nothing; so it is

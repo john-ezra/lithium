@@ -123,8 +123,9 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
 
             ClientMessage::Open(asked) => {
                 let id = asked.thread;
-                let opened = daemon.open_thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
-                let source = opened.and_then(|thread| self.thread_feed(thread));
+                let thread = daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
+                let source = thread.and_then(|thread| self.thread_feed(thread));
+                daemon.opened(id);
                 Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
             }
             ClientMessage::Workspace(asked) => {

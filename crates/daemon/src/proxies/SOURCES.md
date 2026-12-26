@@ -1,6 +1,6 @@
 # Sources
 
-`api.rs` beside this file, and the readers it calls, `relayed` in `../claude/usage.rs` and in `../codex/usage.rs`, speak three protocols. What they know of each was learned from the two sources below. No code is copied from either: the requests and the reading of the answers are written for Lithium.
+`api.rs` beside this file, and the readers it calls, `relayed` in `../claude/usage.rs` and in `../codex/usage.rs`, speak three protocols. What they know of each was learned from the three sources below. No code is copied from any of them: the requests and the reading of the answers are written for Lithium.
 
 `../proxies.rs` also knows what each provider's program must be started with to run through the proxy, which was observed from the programs themselves, as the last section says.
 
@@ -23,6 +23,16 @@
 The shapes of the answers to `GET /v0/management/auth-files`, `POST /v0/management/api-call` and `GET /v0/management/api-keys`, and that a wrong management key is answered 401, were observed from CLIProxyAPI 8.1.37. Nothing is taken from its source.
 
 `api-keys` answers `{"api-keys": [...]}`: the keys the proxy takes from its clients, as its configuration lists them.
+
+## Prxy
+
+`github.com/john-ezra/prxy`, a proxy built on CLIProxyAPI, at commit `a85c15f2379806bfc485bbd021562cb06645be46`. `GET /v8/management/routing/session-affinity?session_id=<id>` is as its `docs/management-api-v8.md` describes it, and was observed on 2026-12-26 from that commit with Claude Code 2.1.358 and Codex 0.180.0. Nothing is taken from its source.
+
+- It answers `{"active": <bool>, "bindings": [{"auth_index", "provider", "model", ...}]}`, the most recently used first. There is one binding for each model and each client key it has served the conversation for. `auth_index` is the one `auth-files` lists the account by.
+- `bindings` is empty for a conversation it has not served, and while affinity is off. A proxy without the call answers 404 with no body.
+- A Claude conversation is bound under the `session_id` Claude Code gives in its `init` line, and a Codex one under the id `thread/start` or `thread/fork` answers. Both are the ids Lithium resumes the conversations by.
+- Claude Code names a model with its larger window as `claude-sonnet-4-6[1m]` in its `init` line, and without the ending in its requests, which is how the binding names it. It also has a smaller model do work of its own in the same conversation, often on another account.
+- A binding moves only while the proxy serves a request of the conversation, such as when the account it was on is refused for its limits.
 
 ## What differs from T3 Code
 
