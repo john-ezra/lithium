@@ -411,16 +411,29 @@ impl Proxies {
         let credentials_changed = !matches!(change, ProxyChange::Rename { .. } | ProxyChange::SetRouting { .. });
         let (adds, removes) = (matches!(change, ProxyChange::Add { .. }), matches!(change, ProxyChange::Remove { .. }));
         let agents = daemon.agents();
-        // A Claude process with outstanding work can send its next request without asking Lithium to start a turn.
-        let _idle = match change {
-            ProxyChange::SetRouting { routing: ProxyRouting::Required, .. } => {
-                let activity = agents.launching("claude").activity;
-                Some(activity.try_write_owned().map_err(|_| {
-                    "Wait for Claude's turns and background tasks to finish before requiring a proxy.".to_owned()
-                })?)
-            }
-            _ => None,
+        // A running turn can take another message or start work of its own on the old route.
+        let needs_idle = match &change {
+            ProxyChange::SetRouting { routing: ProxyRouting::Required, .. } => true,
+            ProxyChange::SetAddress { connection, .. } => self
+                .lock()
+                .iter()
+                .any(|held| held.stored.id == *connection && held.stored.routing == ProxyRouting::Required),
+            _ => false,
         };
+        let mut idle = Vec::new();
+        if needs_idle {
+            for provider in Provider::ALL {
+                let Some((_, program, first)) = agents.providers().find(|(kind, ..)| *kind == provider.name()) else {
+                    continue;
+                };
+                idle.push(first.activity.clone().try_write_owned().map_err(|_| {
+                    format!(
+                        "Wait for {} turns and background tasks to finish before changing the required proxy.",
+                        program.name
+                    )
+                })?);
+            }
+        }
         let (id, reroute) = self.keep(change)?;
         if adds {
             self.offer(agents, &id);

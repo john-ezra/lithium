@@ -2,7 +2,7 @@
 
 Pre-release draft · December 25, 2026
 
-Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
+Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers unless you route them through a proxy. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
 
 Lithium collects no telemetry or analytics and sends us no usage or crash reports. It never tracks or fingerprints you, sells your data or uses your work for advertising or model training.
 
@@ -18,7 +18,7 @@ The provider writing a title can receive your first message, attached images and
 
 **Proxies.** If you connect a proxy that pools your Claude and Codex accounts, such as CLIProxyAPI, in **Settings > Providers > Proxies**, the machine you connect it on contacts that proxy at the address you gave. It sends your management key to that address to list the Claude and Codex accounts the proxy pools, then asks the proxy to pass one usage request per account to Anthropic or OpenAI. The proxy adds each account’s sign-in itself, so Lithium never holds it. The request to Anthropic names Claude Code as its sender, and the request to OpenAI names Codex’s desktop app as its sender. Both are sent that way because that is how these requests are known to be accepted. From each answer Lithium reads the limits and nothing else. It asks when you add or change a connection, on the same schedule as other limits while an interface is open, and when you refresh providers. It never follows a redirect from the proxy, and it skips accounts of a provider you turned off on that machine.
 
-You can choose a proxy for one thread or require it for all Claude and Codex model requests on that machine. Requiring it also sends existing conversations, delegated and scheduled work, and text generation through that proxy starting with the next turn or request. When Lithium starts Claude Code or Codex through a proxy, the machine sends the management key to the proxy once more, to read the API keys the proxy takes from its clients. It gives the provider’s program the first of them and the proxy’s address, so that the program sends your conversation to your proxy, which passes it to Anthropic or OpenAI under an account it picks. Lithium holds that API key only while it starts the program and never saves it. The provider’s program holds it while it runs, as it holds any key it is given. If the selected or required proxy cannot serve a request, Lithium never retries it with your own sign-in or another proxy.
+You can choose a proxy for one thread, prefer it for new threads or require it for all Claude and Codex model requests on that machine. Requiring it also sends existing conversations, delegated and scheduled work, and text generation through that proxy starting with the next turn or request. When Lithium starts Claude Code or Codex through a proxy, the machine sends the management key to the proxy once more, to read the API keys the proxy takes from its clients. It gives the provider’s program the first of them and the proxy’s address, so that the program sends your conversation to your proxy, which passes it to Anthropic or OpenAI under an account it picks. Lithium holds that API key only while it starts the program and never saves it. The provider’s program holds it while it runs, as it holds any key it is given. If the selected or required proxy cannot serve a request, Lithium never retries it with your own sign-in or another proxy.
 
 Turning off a provider stops new work and usage checks. A running turn can finish. Check the terms and settings of each provider for what it keeps and whether it uses your data for training.
 
@@ -28,7 +28,7 @@ The machine running a thread saves messages, attachments and tool results so you
 
 Lithium reads files to show their contents and changes. Local Git snapshots for diffs and rewinds include untracked files unless Git ignores them.
 
-A proxy connection’s name and address are saved with the settings of the machine you connected it on. Its management key is saved in a file of its own that only your user can read, and goes only to that connection’s address. Changing the address or removing the connection deletes the saved key. The limits read through the proxy stay in memory, and nothing the proxy or a provider answered is written to a log.
+A proxy connection’s name, address and routing choice are saved with the settings of the machine you connected it on. Its management key is saved in a file of its own that only your user can read, and goes only to that connection’s address. Changing the address or removing the connection deletes the saved key. The limits read through the proxy stay in memory, and nothing the proxy or a provider answered is written to a log.
 
 Lithium keeps conversations out of diagnostic logs. Terminal history can include secrets printed on screen. Lithium clears that history when you end the terminal, its shell exits or you archive or delete the thread.
 
@@ -50,7 +50,7 @@ Your hub decides each machine’s kind and passes along a full member’s reques
 
 In **Settings > Accounts**, each reachable machine checks the status of its enabled Claude and Codex logins. **Show addresses** there and **Show accounts** in **Settings > Providers** ask for identities on the selected machine. Only the requesting interface receives the results. Lithium does not save them. Labels you give separate accounts are visible to linked interfaces and agents choosing where to run work.
 
-An interface managing a machine sees the names and addresses of its proxy connections. Other machines receive each connection’s name and its pooled accounts’ limits, with every account told as a provider and a number. **Show accounts** also asks the selected machine what the proxy calls each pooled account, which is usually an email address. The management key and the proxy’s API keys are never sent to an interface, another machine or an agent.
+An interface managing a machine sees the names and addresses of its proxy connections. Other machines receive each connection’s name, routing choice and pooled accounts’ limits, with every account told as a provider and a number. **Show accounts** also asks the selected machine what the proxy calls each pooled account, which is usually an email address. The management key and the proxy’s API keys are never sent to an interface, another machine or an agent.
 
 Connecting an account starts the provider’s own sign-in program on the machine you choose. Its private terminal sends the screen directly to your interface and returns your input over the same connection. A sign-in link you open goes to your local browser. Lithium keeps this interaction out of conversations, terminal history and diagnostic logs. Each provider stores its credentials on the machine running its program. Removing an account from Lithium leaves that sign-in and its folder in place.
 

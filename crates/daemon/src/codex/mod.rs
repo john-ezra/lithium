@@ -337,6 +337,8 @@ struct Server {
     adapter: Adapter,
     provider: ProviderGeneration,
     login: ProviderGeneration,
+    /// A native subagent can outlive its parent's turn and keep using this server.
+    working: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     conversation: String,
     /// From Codex's user agent.
     version: Option<String>,
@@ -396,6 +398,8 @@ impl Commands {
 enum ConversationStart<'a> {
     New,
     Resume(&'a str),
+    /// Rewind must edit the saved session in place. Only taking a turn records a new session.
+    Rewind(&'a str),
     /// Through the turn named, or to the end.
     Fork(&'a str, Option<&'a str>),
 }
@@ -731,25 +735,36 @@ impl Codex {
         // can carry the history to another provider. Check before sending the message, in both directions.
         let mut id = 2;
         let mut opening = opening;
-        if let ConversationStart::Resume(conversation) = opening {
+        let mut rerouting = false;
+        if let ConversationStart::Resume(conversation) | ConversationStart::Rewind(conversation) = opening {
             let read = ClientRequest::ThreadRead(ThreadParams { thread_id: conversation.to_owned() });
             let saved: protocol::ThreadReadResponse = call(&mut adapter, id, read, STARTING)
                 .await
                 .map_err(|_| "Codex could not verify the model provider of this conversation.".to_owned())?;
             id += 1;
             if (saved.thread.model_provider == CODEX_PROVIDER) != proxied {
+                if matches!(opening, ConversationStart::Rewind(_)) {
+                    return Err(REWIND_ROUTE.to_owned());
+                }
+                rerouting = true;
                 opening = ConversationStart::Fork(conversation, None);
             }
         }
-        let resumed = matches!(opening, ConversationStart::Resume(_));
+        let resumed = matches!(opening, ConversationStart::Resume(_) | ConversationStart::Rewind(_));
         let (request, doing) = match opening {
-            ConversationStart::Resume(id) => {
+            ConversationStart::Resume(id) | ConversationStart::Rewind(id) => {
                 let params = ThreadResumeParams { thread_id: id.to_owned(), exclude_turns: true, config };
                 (ClientRequest::ThreadResume(params), "resume this thread's conversation")
             }
             ConversationStart::Fork(id, last_turn) => {
                 let last_turn_id = last_turn.map(str::to_owned);
-                let params = ThreadForkParams { thread_id: id.to_owned(), last_turn_id, exclude_turns: true, config };
+                let params = ThreadForkParams {
+                    thread_id: id.to_owned(),
+                    last_turn_id,
+                    defer_goal_continuation: rerouting,
+                    exclude_turns: true,
+                    config,
+                };
                 (ClientRequest::ThreadFork(params), "fork the conversation")
             }
             ConversationStart::New => {
@@ -781,6 +796,7 @@ impl Codex {
             adapter,
             provider,
             login,
+            working: None,
             conversation,
             version,
             model,
@@ -1011,16 +1027,16 @@ impl CodexAgent {
         let mut server = match self.reusable().await.map_err(|why| NotRewound::Failed(why.to_owned()))? {
             Some(server) => server,
             None => {
+                let saved = self.conversation.as_deref().ok_or_else(|| NotRewound::Cannot(NOT_RUN_HERE.to_owned()))?;
                 self.codex
-                    .connect(thread, &self.folder, self.opening(), self.subagents.clone())
+                    .connect(thread, &self.folder, ConversationStart::Rewind(saved), self.subagents.clone())
                     .await
                     .map_err(NotRewound::Failed)?
                     .0
             }
         };
-        // A new native conversation becomes the thread's only after Codex takes a turn in it.
         if self.conversation.as_ref() != Some(&server.conversation) {
-            return Err(NotRewound::Cannot("Send a message on the new proxy setting before rewinding.".to_owned()));
+            return Err(NotRewound::Cannot(REWIND_ROUTE.to_owned()));
         }
         let (id, params) =
             (server.next_id(), ThreadRevertParams { thread_id: server.conversation.clone(), before_turn_id: before });
@@ -1049,6 +1065,8 @@ impl CodexAgent {
         Err(NotRewound::Failed(failed))
     }
 }
+
+const REWIND_ROUTE: &str = "Restore the previous proxy routing to rewind this conversation.";
 
 const REVERTING: &str = "as it was asked to take the conversation back";
 
@@ -1630,20 +1648,26 @@ impl Agent for CodexAgent {
             let TurnStart::Message(text) = start else {
                 return Ok(());
             };
+            let working = self.codex.launching.activity.clone().read_owned().await;
             self.thread = Some(turn.thread());
             self.subagents = Some(turn.subagents());
             self.turns.push((turn.opening(), None));
             let bare = turn.attachments().is_empty();
-            if let Some(command) = goal::command(text).filter(|_| bare) {
-                return self.goal(command, turn).await;
-            }
-            let text = turn.prompt(text, self.history.as_deref())?;
-            let begin = if lithium_protocol::is_compact_command(&text, turn.attachments()) {
-                TurnInput::Compact
+            let result = if let Some(command) = goal::command(text).filter(|_| bare) {
+                self.goal(command, turn).await
             } else {
-                TurnInput::Message(&text)
+                let text = turn.prompt(text, self.history.as_deref())?;
+                let begin = if lithium_protocol::is_compact_command(&text, turn.attachments()) {
+                    TurnInput::Compact
+                } else {
+                    TurnInput::Message(&text)
+                };
+                self.run(turn, begin, false).await
             };
-            self.run(turn, begin, false).await
+            if let Some(server) = &mut self.server {
+                server.working = server.natives.run().then_some(working);
+            }
+            result
         })
     }
 
@@ -1653,6 +1677,9 @@ impl Agent for CodexAgent {
                 let Some(server) = &mut self.server else {
                     return std::future::pending().await;
                 };
+                if !server.natives.run() {
+                    server.working = None;
+                }
                 let line = match server.adapter.line().await {
                     Ok(Some(line)) => line,
                     Ok(None) | Err(_) => {

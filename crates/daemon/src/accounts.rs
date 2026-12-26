@@ -104,7 +104,7 @@ pub struct LaunchSetup {
     setup: Arc<Mutex<Setup>>,
     /// Shared with every profile, preset and explicit proxy choice of this provider.
     required: watch::Sender<Option<Arc<dyn Through>>>,
-    /// Claude can start another turn on its own while commands run. Changing to Required has to wait for it.
+    /// A running turn or native subagent can still send requests without another launch.
     pub(crate) activity: Arc<tokio::sync::RwLock<()>>,
     /// The thread's own proxy choice, which takes effect again when the machine's requirement is lifted.
     through: Option<Arc<dyn Through>>,

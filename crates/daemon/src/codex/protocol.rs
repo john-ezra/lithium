@@ -365,6 +365,9 @@ pub struct ThreadForkParams {
     /// The turns after it are left out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_turn_id: Option<String>,
+    /// Keep the goal when the same Lithium conversation moves to a different model provider.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub defer_goal_continuation: bool,
     pub exclude_turns: bool,
     pub config: Config,
 }
@@ -1898,12 +1901,14 @@ mod tests {
             ClientRequest::ThreadFork(ThreadForkParams {
                 thread_id: thread(),
                 last_turn_id: Some("turn".to_owned()),
+                defer_goal_continuation: false,
                 exclude_turns: true,
                 config: config(),
             }),
             ClientRequest::ThreadFork(ThreadForkParams {
                 thread_id: thread(),
                 last_turn_id: None,
+                defer_goal_continuation: true,
                 exclude_turns: true,
                 config: config(),
             }),
