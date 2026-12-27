@@ -1,0 +1,262 @@
+//! The parts the look is drawn from: each a thing drawn the same way wherever it shows, made from the sizes, radii and
+//! tones of [`crate::look`]. A view calls the part and adds what it holds, its place and what a click on it does; no
+//! view draws one by hand, so that the look is changed in one place.
+//!
+//! - [`icon`] and [`small_icon`]: a line icon, named by its job in [`Icon`].
+//! - [`keys`], [`keys_on`] and [`keys_wide`]: a run of keys, each chord in a chip, and how wide the run is drawn.
+//! - [`hint`] and [`hint_wide`]: a key and what it does, as a keys line names them.
+//! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
+//! - [`pill`]: a few words in an outline.
+//! - [`button`] and [`buttons`]: a button, filled where it is the one Enter takes, and a row of them.
+//! - [`row`]: a row of a list, with its tone under the pointer and its fill where it is set apart ([`Lit`]).
+//! - [`rule`]: a hairline across.
+//! - [`meter`]: how much of something is used.
+//! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
+//! - [`float`], [`float_foot`] and [`shade`]: the surface of what floats over the window, the foot of one, and what
+//!   dims the window under it.
+//! - [`mark`] and [`small_mark`]: how a thread stands.
+//!
+//! GPUI clips to rectangles, never to a rounded corner, so each rounded part that holds others says beside it what
+//! keeps a square corner from showing past its round one.
+
+mod icons;
+mod pane;
+mod standing;
+
+use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_LINE, STROKE, STRONG, UNIT, round};
+use gpui::{
+    App, BoxShadow, Context, Div, InteractiveElement, ParentElement, Pixels, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, TextRun, Window, div, font, point, px, relative,
+};
+use lithium_client::limits::filled;
+use lithium_client::palette::Tone;
+
+pub use icons::{Icon, Icons, icon, small_icon};
+pub use pane::{Edge, head, pane};
+pub use standing::{mark, small_mark};
+
+/// A chip's height, the room at each side of its key, the room between two chips of a run, and between a run and
+/// what it does.
+const CHIP: Pixels = px(18.);
+const CHIP_SIDE: Pixels = px(5.);
+const CHIP_GAP: Pixels = px(3.);
+const HINT_GAP: Pixels = px(6.);
+
+/// A key's chip: one chord, in the keys' face, in a box of its own. On the row the keys are on it is drawn in outline,
+/// in the row's own ink, since that row is filled already.
+fn key(chord: String, on: Lit, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let chip = div()
+        .flex_none()
+        .h(CHIP)
+        .px(CHIP_SIDE)
+        .flex()
+        .items_center()
+        .rounded(round::CHIP)
+        .border(HAIRLINE)
+        .font_family(look.mono.clone())
+        .text_size(KEY)
+        .child(chord);
+    match on {
+        Lit::Marked => chip.border_color(look.colors.foreground.opacity(0.24)).text_color(look.colors.foreground),
+        _ => chip.border_color(look.tones.edge).bg(look.tones.hover).text_color(look.colors.muted),
+    }
+}
+
+/// A run of chips, one for each chord of keys pressed one after another, as `ctrl+space t` is two.
+pub fn keys(chords: &str, cx: &App) -> Div {
+    keys_on(chords, Lit::No, cx)
+}
+
+/// [`keys`] on a [`row`] lit so.
+pub fn keys_on(chords: &str, on: Lit, cx: &App) -> Div {
+    let chips = chords.split_whitespace().map(|chord| key(chord.to_owned(), on, cx));
+    div().flex_none().flex().items_center().gap(CHIP_GAP).children(chips)
+}
+
+/// How wide [`keys`] draws those chords, for what has to fit a line of them to its room.
+pub fn keys_wide(chords: &str, window: &Window, cx: &App) -> Pixels {
+    let face = font(Look::global(cx).mono.clone());
+    let chips = chords.split_whitespace().map(|chord| {
+        let run = TextRun { len: chord.len(), font: face.clone(), ..TextRun::default() };
+        let drawn = window.text_system().shape_line(chord.to_owned().into(), KEY, &[run], None).width;
+        drawn + (CHIP_SIDE + HAIRLINE) * 2.
+    });
+    let (count, wide) = chips.fold((0_usize, px(0.)), |(count, wide), chip| (count + 1, wide + chip));
+    wide + CHIP_GAP * count.saturating_sub(1) as f32
+}
+
+/// A key and what it does, as a keys line names them: its chips, then the words as an [`aside`], which give way
+/// where room runs out.
+pub fn hint(chords: &str, does: impl Into<SharedString>, cx: &App) -> Div {
+    let does = aside(does, cx).min_w_0().truncate();
+    div().min_w_0().flex().items_center().gap(HINT_GAP).child(keys(chords, cx)).child(does)
+}
+
+/// How wide [`hint`] draws that key and those words, with all the room they want.
+pub fn hint_wide(chords: &str, does: &str, window: &Window, cx: &App) -> Pixels {
+    keys_wide(chords, window, cx) + HINT_GAP + aside_wide(does, window, cx)
+}
+
+/// What is said beside something: of a pane beside its title, of a key beside its chip. Small, in the note tone.
+pub fn aside(text: impl Into<SharedString>, cx: &App) -> Div {
+    div().text_size(SMALL).line_height(SMALL_LINE).text_color(Look::global(cx).tones.note).child(text.into())
+}
+
+/// How wide [`aside`] draws those words on one line.
+pub fn aside_wide(text: &str, window: &Window, cx: &App) -> Pixels {
+    let run = TextRun { len: text.len(), font: font(Look::global(cx).sans.clone()), ..TextRun::default() };
+    window.text_system().shape_line(text.to_owned().into(), SMALL, &[run], None).width
+}
+
+/// A pill: a few quiet words in an outline, such as how a thread stands. What it holds is added to it, a mark or an
+/// icon before its words.
+pub fn pill(cx: &App) -> Div {
+    let look = Look::global(cx);
+    div()
+        .flex_none()
+        .h(UNIT * 6.)
+        .px(UNIT * 2.)
+        .flex()
+        .items_center()
+        .gap(UNIT * 1.5)
+        .rounded(round::ROW)
+        .border(HAIRLINE)
+        .border_color(look.tones.line)
+        .text_size(SMALL)
+        .text_color(look.colors.muted)
+        .whitespace_nowrap()
+}
+
+/// A button. The one Enter takes is `taken`, filled in the accent; any other is outlined and quiet until the pointer
+/// is on it. Its label is added to it, and an icon before that where it has one, in the color of its words.
+pub fn button(taken: bool, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
+    let button = div()
+        .flex_none()
+        .h(UNIT * 6.5)
+        .px(UNIT * 2.5)
+        .flex()
+        .items_center()
+        .gap(UNIT)
+        .rounded(round::ROW)
+        .border(HAIRLINE)
+        .text_size(SMALL)
+        .whitespace_nowrap()
+        .cursor_pointer();
+    match taken {
+        true => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill).font_weight(STRONG),
+        false => button.border_color(tones.edge).text_color(colors.foreground).hover(|button| button.bg(tones.hover)),
+    }
+}
+
+/// A [`button`] for each choice, side by side, the one `taken` filled. A click on one tells `clicked` which, counted
+/// from the first.
+pub fn buttons<V: 'static>(
+    labels: impl IntoIterator<Item = impl Into<SharedString>>,
+    taken: Option<usize>,
+    clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> Div {
+    let buttons: Vec<Stateful<Div>> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(at, label)| {
+            let clicked = clicked.clone();
+            button(taken == Some(at), cx)
+                .child(label.into())
+                .id(("button", at))
+                .on_click(cx.listener(move |view, _, window, cx| clicked(view, at, window, cx)))
+        })
+        .collect();
+    div().flex().flex_wrap().gap(UNIT * 2.).children(buttons)
+}
+
+/// How a row stands among the rows of its list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Lit {
+    /// As the rest.
+    No,
+    /// The one open or in force: the thread on the page, the file shown.
+    Chosen,
+    /// The one the keys are on, which Enter takes.
+    Marked,
+    /// One that does nothing as things stand: quiet, and unmoved by the pointer.
+    Off,
+}
+
+/// A row of a list: its height, its rounding and the room at its sides, its words in the tone of a row at rest and
+/// its ground lit under the pointer; set apart, its words in the foreground on a fill. It lays what it holds in a
+/// line, an icon's gap apart.
+pub fn row(lit: Lit, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
+    let row = div().h(ROW).px(UNIT * 2.).flex().items_center().gap(UNIT * 2.).rounded(round::ROW);
+    match lit {
+        Lit::No => row.text_color(tones.rest).hover(|row| row.bg(tones.hover)),
+        Lit::Chosen => row.bg(tones.chosen).text_color(colors.foreground),
+        Lit::Marked => row.bg(colors.highlight).text_color(colors.foreground),
+        Lit::Off => row.text_color(tones.note),
+    }
+}
+
+/// A hairline across, between two things one above the other.
+pub fn rule(cx: &App) -> Div {
+    div().flex_none().h(HAIRLINE).bg(Look::global(cx).tones.line)
+}
+
+/// A window `percent` used, as long as it is given room for: the part used in its tone, over the track.
+pub fn meter(percent: u8, used: Tone, cx: &App) -> Div {
+    // In hundredths of the meter, any use at all showing.
+    let share = filled(100, percent) as f32 / 100.;
+    let round = STROKE / 2.;
+    let track = div().h(STROKE).w_full().rounded(round).bg(Look::global(cx).tones.chosen);
+    track.child(div().h_full().w(relative(share)).rounded(round).bg(look::tone(used, cx)))
+}
+
+/// The surface of what floats over the window: a menu, a list, a confirmation. Its own tone, an edge that shows on
+/// any ground, the roundest corners of the look, and the one shadow the look has.
+///
+/// It stands on whatever is under it, so nothing covers its corners for it. What it holds keeps inside them by
+/// standing clear of its edge: give it padding, as its rows and their rounding need anyway, and let what scrolls
+/// scroll in a box of its own inside that padding, never the surface itself. The one thing that runs edge to edge is
+/// its foot, which [`float_foot`] rounds to match.
+pub fn float(cx: &App) -> Div {
+    let tones = Look::global(cx).tones;
+    let [wide, close] = tones.shadow;
+    let cast = |color, down: f32, blur: f32| BoxShadow {
+        color,
+        offset: point(px(0.), px(down)),
+        blur_radius: px(blur),
+        spread_radius: px(0.),
+        inset: false,
+    };
+    div()
+        .rounded(round::FLOAT)
+        .border(HAIRLINE)
+        .border_color(tones.edge)
+        .bg(tones.float)
+        .shadow(vec![cast(wide, 28., 72.), cast(close, 4., 14.)])
+}
+
+/// The foot of a [`float`], where its keys are named: ruled off, on a ground a step apart, and its lower corners
+/// rounded to lie inside the float's own, a hairline in from them.
+pub fn float_foot(cx: &App) -> Div {
+    let tones = Look::global(cx).tones;
+    div()
+        .flex_none()
+        .px(look::MARGIN)
+        .py(UNIT * 2.5)
+        .border_t(HAIRLINE)
+        .border_color(tones.line)
+        .bg(tones.hover)
+        .rounded_b(round::FLOAT - HAIRLINE)
+}
+
+/// What dims the window under a [`float`] and keeps the pointer from it: it fills what it is put in, and lays what
+/// floats at the top of its middle.
+pub fn shade(id: &'static str, cx: &App) -> Stateful<Div> {
+    let scrim = Look::global(cx).tones.scrim;
+    div().id(id).occlude().absolute().inset_0().bg(scrim).flex().justify_center().items_start()
+}

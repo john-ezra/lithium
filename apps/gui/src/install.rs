@@ -22,7 +22,7 @@ pub fn package() -> Option<PathBuf> {
 }
 
 pub fn open(package: PathBuf) {
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(crate::parts::Icons).run(move |cx: &mut App| {
         gpui_component::init(cx);
         look::start(&Places { home: None, state: None }, cx);
         let bounds = Bounds::centered(None, size(px(488.), px(288.)), cx);

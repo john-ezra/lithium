@@ -105,6 +105,7 @@ impl Guide {
         let theme = app.theme();
         let paged = (pages > 1).then_some((pending.page, pages));
         let controls = guide::controls(pending.leader, &pending.after, paged, pending.to_shell);
+        let controls = guide::controls_line(&controls);
         let pressed = guide::pressed(pending.leader, &pending.after);
         let listed: usize = widths.iter().map(|(_, wide)| wide + BETWEEN).sum::<usize>().saturating_sub(BETWEEN);
         let least = columns(app, &pressed) + 3 + columns(app, &pending.heading) + 3 + controls.len();

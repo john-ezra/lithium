@@ -692,7 +692,8 @@ impl Page {
         // The bar's margins, and a gap before the status.
         let room = width.saturating_sub(margins + 2 + columns(app, &status));
         let parts = page_bar::Parts { title, project: &project, branch: &branch, agent: &agent };
-        let (title, rest) = parts.fit(room, &Columns(app));
+        let fitted = parts.fit(room, &Columns(app));
+        let (rest, title) = (fitted.rest(), fitted.title);
         // An empty title would still take a column of the bar, which the status may need.
         self.title.visible(!title.is_empty() || !rest.is_empty());
         self.title.set_text(vec![title.fg(theme.foreground).bold(), rest.into()]);

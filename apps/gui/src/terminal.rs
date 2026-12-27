@@ -13,7 +13,7 @@ mod screen;
 use crate::daemons::{Daemons, Link};
 use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, KeyContext};
-use crate::look::{Look, TEXT, UNIT};
+use crate::look::{CODE, Look, UNIT};
 use crate::shown::{PaneOf, Showing};
 use emulator::{Emulator, Pointer, PointerAction, PointerButton};
 use gpui::{
@@ -536,7 +536,7 @@ impl Render for Terminal {
             .relative()
             .bg(background)
             .p(UNIT * 2.)
-            .text_size(TEXT)
+            .text_size(CODE)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|terminal, event, window, cx| terminal.pressed(event, window, cx)),

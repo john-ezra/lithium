@@ -1,7 +1,8 @@
 //! The shell: what remains of the window when its views are taken out. It lays the frame out as the terminal
 //! interface lays out its screen (the projects column on the left; the page, its activity line, its message box and
 //! the keys line in the middle; the details column on the right; and a layer over everything for a dialog or a
-//! confirmation), holds what the window shows, says what is up for the client library to route each key down it, in
+//! confirmation), on one base tone that the columns stand straight on and the panes are set into as panels. It holds
+//! what the window shows, says what is up for the client library to route each key down it, in
 //! [`routing`], runs its own commands, and carries out what views ask, in [`asks`]. The page's thread's panes fill the
 //! middle, in [`workspace`]. The keys of what has the keys are named where it is, in [`keys_line`], and the leader's
 //! lists show over everything, in [`leader`].
@@ -24,12 +25,13 @@ use crate::Places;
 use crate::daemons::{self, Daemons, Told};
 use crate::feature::{Features, Heard, Opening, Place, Registered};
 use crate::features;
-use crate::frame::Frame;
+use crate::frame::{EDGE, Frame};
 use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
     PageLayer, Routed, Shown, Stack, entry_of,
 };
-use crate::look::{self, HAIRLINE, Look, MARGIN, TEXT, UNIT};
+use crate::look::{self, HAIRLINE, LINE, Look, TEXT, UNIT};
+use crate::parts::{self, Icon, Lit};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
 use confirming::{Asker, Confirming};
@@ -52,7 +54,7 @@ use routing::{Hearing, Seen};
 use std::path::Path;
 
 /// How far down the window what shows over everything starts: a dialog, a confirmation, or the leader's list.
-const OVER_FROM: Pixels = px(96.);
+const OVER_FROM: Pixels = px(104.);
 
 /// Opens the window, on the machine named `on` where one is, and once the library has started, what `request` asks.
 pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) {
@@ -716,71 +718,96 @@ impl Shell {
     }
 
     /// A column, drawn as a cached view, so that it is drawn again only as it says it moved, and under it the projects
-    /// column's keys while it has them, and its buttons.
-    fn column(&self, column: Column, wide: Pixels, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// column's keys while it has them, and its buttons. The projects column keeps the window's margin about all of
+    /// it; the details column's view keeps its own.
+    fn column(&self, column: Column, wide: Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let place = match column {
             Column::Threads => Place::Threads,
             Column::Details => Place::Details,
         };
         let view =
             self.features.at(place).map(|feature| feature.view.clone().cached(StyleRefinement::default().size_full()));
-        let keys = (column == Column::Threads).then(|| self.column_keys(wide, window, cx)).flatten();
-        let buttons = (column == Column::Threads).then(|| self.column_buttons(cx));
+        let threads = column == Column::Threads;
+        let keys = threads.then(|| self.column_keys(wide - px(EDGE * 2.), window, cx)).flatten();
+        let buttons = threads.then(|| self.column_buttons(cx));
         div()
             .w(wide)
             .h_full()
             .flex_none()
+            .when(threads, |column| column.p(px(EDGE)))
             .flex()
             .flex_col()
-            .bg(Look::global(cx).colors.surface)
             .child(div().flex_1().min_h_0().children(view))
             .children(keys)
             .children(buttons)
     }
 
     /// The projects column's buttons, under the view and so outside it: a click on one leaves the keys where they
-    /// were, and what it opens gives them back there.
+    /// were, and what it opens gives them back there. Each is a quiet row with its icon, filled as the open row of a
+    /// list is while what it opened is up.
     fn column_buttons(&self, cx: &mut Context<Self>) -> Div {
-        let buttons = BUTTONS.into_iter().enumerate().map(|(at, (name, command))| {
-            let between = (at > 0).then(|| div().child(" · "));
-            let button =
-                div().id(name).cursor_pointer().child(name).on_click(cx.listener(move |shell, _, window, cx| {
+        let colors = Look::global(cx).colors;
+        let open = self.dialog.and_then(|kind| self.dialog_view(kind)).and_then(|view| view.key_state(cx).opened_by);
+        let buttons = BUTTONS.into_iter().map(|(name, command)| {
+            let drawn = match command {
+                Command::Settings => Some(Icon::Settings),
+                Command::Usage => Some(Icon::Usage),
+                _ => None,
+            };
+            let (lit, ink) = match open == Some(command) {
+                true => (Lit::Chosen, colors.foreground),
+                false => (Lit::No, colors.muted),
+            };
+            parts::row(lit, cx)
+                .id(name)
+                .flex_none()
+                .pr(UNIT * 2.5)
+                .text_color(ink)
+                .cursor_pointer()
+                .children(drawn.map(|drawn| parts::icon(drawn, ink)))
+                .child(name)
+                .on_click(cx.listener(move |shell, _, window, cx| {
                     if shell.works(command, window, cx) {
                         shell.run(command, window, cx);
                     }
-                }));
-            div().flex().children(between).child(button)
+                }))
         });
-        let colors = Look::global(cx).colors;
-        div().flex_none().px(MARGIN).pb(MARGIN).flex().text_color(colors.muted).children(buttons)
+        div().flex_none().flex().gap(UNIT / 2.).children(buttons)
     }
 
-    /// The hairline between a column and the page, which drags the column wider or narrower. Its handle is wider than
-    /// the line, so that it can be caught.
-    fn divider(&self, column: Column, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
+    /// What drags a column wider or narrower: the gap between it and the panes, where nothing is drawn until it is
+    /// held, and then a line in the accent. `seam` is where the column meets the panes' room.
+    fn divider(&self, column: Column, seam: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let held = self.frame.dragging == Some(column);
-        div().relative().w(HAIRLINE).h_full().flex_none().bg(if held { colors.accent } else { colors.border }).child(
-            div()
-                .id(match column {
-                    Column::Threads => "threads-divider",
-                    Column::Details => "details-divider",
-                })
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(-UNIT)
-                .w(UNIT * 2. + HAIRLINE)
-                .cursor(CursorStyle::ResizeLeftRight)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |shell, _, _, cx| {
-                        shell.frame.dragging = Some(column);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }),
-                ),
-        )
+        // The line lies on the column's side of the seam, clear of the pane's own edge.
+        let line = held.then(|| {
+            let line = div().absolute().top(px(EDGE)).bottom(px(EDGE)).w(HAIRLINE * 2.);
+            let line = match column {
+                Column::Threads => line.right(UNIT * 1.5),
+                Column::Details => line.left(UNIT * 1.5),
+            };
+            line.bg(Look::global(cx).colors.accent)
+        });
+        div()
+            .id(match column {
+                Column::Threads => "threads-divider",
+                Column::Details => "details-divider",
+            })
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(seam - UNIT)
+            .w(UNIT * 2.)
+            .cursor(CursorStyle::ResizeLeftRight)
+            .children(line)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |shell, _, _, cx| {
+                    shell.frame.dragging = Some(column);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
     }
 
     /// The layer over everything: the confirmation asked, or else the dialog shown, over a scrim that dims what it
@@ -791,16 +818,9 @@ impl Shell {
             None => self.dialog_view(self.dialog?)?.view.clone().into_any_element(),
         };
         let shown = self.with_keys(shown, window, cx);
-        let colors = Look::global(cx).colors;
-        let layer = div()
-            .id("layer")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .bg(colors.background.opacity(if self.welcoming { 1. } else { 0.45 }))
-            .flex()
-            .justify_center()
-            .items_start()
+        let base = Look::global(cx).tones.base;
+        let layer = parts::shade("layer", cx)
+            .when(self.welcoming, |layer| layer.bg(base))
             .pt(OVER_FROM)
             .when(self.covers(), |layer| layer.p_0().items_stretch())
             .child(shown);
@@ -812,33 +832,44 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.keep_focus(window, cx);
         let look = Look::global(cx);
-        let (colors, sans) = (look.colors, look.sans.clone());
-        let shared = self.frame.share(window.viewport_size().width, Self::panes_wanted(window, cx));
-        let middle = div().flex_1().min_w_0().h_full().flex().flex_col().child(self.workspace(window, cx));
-        let mut row = div().size_full().flex().flex_row();
-        if shared.threads > px(0.) {
-            row = row
-                .child(self.column(Column::Threads, shared.threads, window, cx))
-                .child(self.divider(Column::Threads, cx));
-        }
-        row = row.child(middle);
-        if shared.details > px(0.) {
-            row = row.child(self.divider(Column::Details, cx)).child(self.column(
-                Column::Details,
-                shared.details,
-                window,
-                cx,
-            ));
-        }
+        let (colors, base, sans) = (look.colors, look.tones.base, look.sans.clone());
+        let width = window.viewport_size().width;
+        let shared = self.frame.share(width, Self::panes_wanted(window, cx));
+        let (left, wide) = shared.middle(width);
+        let (threads, details) = (shared.threads > px(0.), shared.details > px(0.));
+        // The panes' room is a margin in from the window's top and foot, and from its side where no column stands.
+        let middle = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .py(px(EDGE))
+            .when(!threads, |middle| middle.pl(px(EDGE)))
+            .when(!details, |middle| middle.pr(px(EDGE)))
+            .flex()
+            .flex_col()
+            .child(self.workspace(window, cx));
+        let row = div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .children(threads.then(|| self.column(Column::Threads, shared.threads, window, cx)))
+            .child(middle)
+            .children(details.then(|| self.column(Column::Details, shared.details, window, cx)));
+        let dividers = [(threads, Column::Threads, left), (details, Column::Details, left + wide)]
+            .into_iter()
+            .filter(|(shows, ..)| *shows)
+            .map(|(_, column, seam)| self.divider(column, seam, cx).into_any_element())
+            .collect::<Vec<_>>();
         div()
             .id("shell")
             .track_focus(&self.own)
             .size_full()
             .relative()
-            .bg(colors.background)
+            .bg(base)
             .text_color(colors.foreground)
             .font_family(sans)
             .text_size(TEXT)
+            .line_height(LINE)
             .when(self.frame.dragging.is_some(), |shell| shell.cursor(CursorStyle::ResizeLeftRight))
             .when_some(self.workspace.grip.as_ref().map(|grip| grip.cursor()), |shell, held| shell.cursor(held))
             .capture_key_up(cx.listener(|shell, event: &KeyUpEvent, _, _| {
@@ -875,6 +906,7 @@ impl Render for Shell {
                 }
             }))
             .child(row)
+            .children(dividers)
             .children(self.layer(window, cx))
             .children(self.led_list(window, cx))
     }

@@ -26,6 +26,7 @@ mod measure;
 mod notify;
 mod opener;
 mod panes;
+mod parts;
 mod pictures;
 mod preferences;
 mod pull_request;
@@ -126,7 +127,7 @@ fn main() -> ExitCode {
     };
     let places = Places { home: home(), state: Home::of_this_user().ok().map(|home| home.userdata()) };
     remove_unused_versions();
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(parts::Icons).run(move |cx: &mut App| {
         gpui_component::init(cx);
         reopen::start(&places, resumed, cx);
         look::start(&places, cx);

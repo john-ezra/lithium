@@ -1,7 +1,12 @@
 //! How the app looks: Lithium's palette, which the client library works out from the theme the user chose, in GPUI's
-//! colors; the system's faces; and the few sizes the type is set in. Views read it from the [`Look`] global where they
-//! draw and keep no copy, since it changes while the app runs: with the desktop's light or dark appearance, and with
-//! Omarchy's theme where the user chose it.
+//! colors; the tones the look steps from that palette; the app's faces; and the sizes and radii everything is set in.
+//! Views read it from the [`Look`] global where they draw and keep no copy, since it changes while the app runs: with
+//! the desktop's light or dark appearance, and with Omarchy's theme where the user chose it. What is drawn the same
+//! way wherever it shows, a row, a key's chip, a pane's panel, is drawn from these in [`crate::parts`].
+//!
+//! The look is opaque, dense and quiet. The window is one base tone, which the columns stand on with no fill and no
+//! line; each pane is a panel set into it. Things are told apart by a hairline or a step of tone, and only what floats
+//! over the window casts a shadow.
 //!
 //! The parts of `gpui-component` the app uses (its text input, Markdown and diff views) draw in that kit's own theme,
 //! which is set here from the same palette, so that they look Lithium's and not the kit's.
@@ -13,30 +18,76 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, Div, FontFeatures, FontWeight, Global, Hsla, ParentElement, Pixels, Rgba, SharedString, Styled,
-    WindowAppearance, div, px, relative,
+    WindowAppearance, div, px,
 };
-use lithium_client::limits::filled;
 use lithium_client::palette::{Given, Mode, Palette, Rgb, Tone, code_style};
 use lithium_client::theme;
 use std::sync::Arc;
 
-/// The one size text is read at, and set in the chrome: lists, headings, the message box and the conversation.
-pub const TEXT: Pixels = px(14.);
-/// Lines of text, and rows of a list, stand this far apart.
+/// The size the chrome is set in: lists, bars, headings and dialogs.
+pub const TEXT: Pixels = px(13.);
+/// Lines of the chrome's text stand this far apart.
 pub const LINE: Pixels = px(20.);
-/// Text set apart by its place: the keys line and the notes under a heading. One step under [`TEXT`].
+/// The size a conversation is read at and a message is written at, a step over [`TEXT`], and how far apart its lines
+/// stand.
+pub const READING: Pixels = px(14.);
+pub const READING_LINE: Pixels = px(22.);
+/// Notes and labels: the keys line, what is said beside a title, the words in a pill. One step under [`TEXT`], and
+/// how far apart its lines stand.
 pub const SMALL: Pixels = px(12.);
+pub const SMALL_LINE: Pixels = px(18.);
+/// Monospace text: a diff, a terminal's screen. Under [`TEXT`], since monospace reads the larger at one size.
+pub const CODE: Pixels = px(12.);
+/// Code where a conversation is read, under [`READING`] as [`CODE`] is under [`TEXT`].
+pub const READING_CODE: Pixels = px(12.5);
+/// Monospace in a note: a path, a count, a commit. Under [`SMALL`] in the same way.
+#[expect(dead_code, reason = "the scale is given whole, and the window's frame sets no monospace in a note")]
+pub const SMALL_CODE: Pixels = px(11.5);
+/// What is typed at the top of what floats, to find something in it.
+#[expect(dead_code, reason = "the scale is given whole, and nothing the window's frame floats is typed into")]
+pub const FINDING: Pixels = px(15.);
+/// A key in its chip.
+pub const KEY: Pixels = px(11.);
+/// The weight that sets text apart from what is around it: a title, a heading, the chosen row. The face has no
+/// heavier weight than [`STRONG`], so nothing is set bolder than that.
+pub const EMPHASIS: FontWeight = FontWeight::MEDIUM;
+/// The weight of words on a fill, which have to carry against it: a button's label.
+pub const STRONG: FontWeight = FontWeight::SEMIBOLD;
 /// The unit every space is counted in.
 pub const UNIT: Pixels = px(4.);
 /// A column's margin, and the page's.
 pub const MARGIN: Pixels = px(16.);
-/// Hairline dividers between the columns.
+/// A hairline: the edge of a panel, a rule between two things.
 pub const HAIRLINE: Pixels = px(1.);
 /// A meter's thickness, and that of a line drawn as one.
-pub const STROKE: Pixels = px(4.);
+pub const STROKE: Pixels = px(3.);
+/// How high a row of a list is.
+pub const ROW: Pixels = px(28.);
+/// How high the row along the top of a pane is.
+pub const HEAD: Pixels = px(44.);
+/// An icon's side, and that of one set small beside small text.
+pub const ICON: Pixels = px(16.);
+pub const SMALL_ICON: Pixels = px(14.);
 /// The most a line of the page runs: about ninety characters, as the terminal interface's lane of a hundred columns holds
 /// within its margins.
 pub const LANE: Pixels = px(760.);
+
+/// How round a corner is, by what it is the corner of. Nothing is rounder than what floats.
+pub mod round {
+    use gpui::{Pixels, px};
+
+    /// A key's chip.
+    pub const CHIP: Pixels = px(4.);
+    /// A row, a button and a pill.
+    pub const ROW: Pixels = px(6.);
+    /// A block set in what is read: a message, a card, a piece of code.
+    #[expect(dead_code, reason = "the scale is given whole, and nothing in the window's frame is a block")]
+    pub const BLOCK: Pixels = px(8.);
+    /// A pane's panel, and what is as large within one.
+    pub const PANE: Pixels = px(10.);
+    /// What floats over the window: a menu, a list, a confirmation.
+    pub const FLOAT: Pixels = px(12.);
+}
 
 /// The palette in GPUI's colors, each named by its job, as [`Palette`] names them.
 #[derive(Clone, Copy)]
@@ -59,8 +110,109 @@ pub struct Colors {
     pub error: Hsla,
 }
 
+/// The tones the look steps from the palette in force. None is a new hue: each is the background, the text or the
+/// accent, mixed into another or thinned, so that all of them follow light and dark and a theme as the palette does.
+/// One that is thinned shows what is under it, and so reads on any ground.
+#[derive(Clone, Copy)]
+pub struct Tones {
+    /// The window, which the columns stand on.
+    pub base: Hsla,
+    /// A pane's panel.
+    pub pane: Hsla,
+    /// What is sunk into a pane: a piece of code, a terminal's screen.
+    #[expect(dead_code, reason = "the tones are given whole, and the window's frame sinks nothing into a pane")]
+    pub well: Hsla,
+    /// Where typing goes, and what the user wrote.
+    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
+    pub field: Hsla,
+    /// The message box.
+    #[expect(dead_code, reason = "the tones are given whole, and the message box is no part of the window's frame")]
+    pub message_box: Hsla,
+    /// What floats over the window.
+    pub float: Hsla,
+    /// A hairline.
+    pub line: Hsla,
+    /// A hairline that has to be seen: the edge of a chip, and of what floats.
+    pub edge: Hsla,
+    /// A row under the pointer, and the ground of a key's chip.
+    pub hover: Hsla,
+    /// The row that is open or in force, as against the one the keys are on, which is the palette's highlight. A
+    /// meter's track, and the ground of code in a line of text.
+    pub chosen: Hsla,
+    /// The edge of what has the keys.
+    pub keyed: Hsla,
+    /// The glow outside that edge, around what is typed into.
+    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
+    pub glow: Hsla,
+    /// A row's words at rest, a step back from the foreground that the chosen row is drawn in.
+    pub rest: Hsla,
+    /// A note: what is said beside a title, what a key does. A step back from the palette's muted, which labels are in.
+    pub note: Hsla,
+    /// Under a line of a diff that was added, and under one that was removed.
+    #[expect(dead_code, reason = "the tones are given whole, and the window's frame draws no diff")]
+    pub added: Hsla,
+    #[expect(dead_code, reason = "the tones are given whole, and the window's frame draws no diff")]
+    pub removed: Hsla,
+    /// Over the window, under what floats.
+    pub scrim: Hsla,
+    /// The shadow of what floats, the wide one and the close one.
+    pub shadow: [Hsla; 2],
+}
+
+impl Tones {
+    /// Light takes the darker of the two grounds for the window, so that a pane is the lighter one in both.
+    fn of(palette: &Palette) -> Self {
+        let (ground, ink) = (palette.background, palette.foreground);
+        let into = |from: Rgb, by: f32| hsla(ground.mixed(from, by));
+        let thin = |color: Rgb, alpha: f32| hsla(color).opacity(alpha);
+        match palette.mode {
+            Mode::Dark => Self {
+                base: hsla(ground),
+                pane: into(ink, 0.035),
+                well: hsla(ground),
+                field: into(ink, 0.065),
+                message_box: into(ink, 0.065),
+                float: into(ink, 0.07),
+                line: thin(ink, 0.09),
+                edge: thin(ink, 0.16),
+                hover: thin(ink, 0.05),
+                chosen: thin(ink, 0.09),
+                keyed: thin(palette.accent, 0.62),
+                glow: thin(palette.accent, 0.13),
+                rest: into(ink, 0.88),
+                note: into(palette.muted, 0.68),
+                added: thin(palette.success, 0.11),
+                removed: thin(palette.error, 0.11),
+                scrim: thin(ground, 0.58),
+                shadow: [gpui::black().opacity(0.6), gpui::black().opacity(0.45)],
+            },
+            Mode::Light => Self {
+                base: into(ink, 0.06),
+                pane: hsla(ground),
+                well: into(ink, 0.035),
+                field: into(ink, 0.035),
+                message_box: hsla(ground),
+                float: hsla(ground),
+                line: thin(ink, 0.12),
+                edge: thin(ink, 0.2),
+                hover: thin(ink, 0.05),
+                chosen: thin(ink, 0.09),
+                keyed: thin(palette.accent, 0.72),
+                glow: thin(palette.accent, 0.08),
+                rest: into(ink, 0.9),
+                note: into(palette.muted, 0.76),
+                added: thin(palette.success, 0.13),
+                removed: thin(palette.error, 0.11),
+                scrim: thin(ink, 0.22),
+                shadow: [thin(ink, 0.22), thin(ink, 0.12)],
+            },
+        }
+    }
+}
+
 pub struct Look {
     pub colors: Colors,
+    pub tones: Tones,
     pub palette: Palette,
     pub sans: SharedString,
     pub mono: SharedString,
@@ -127,11 +279,11 @@ pub fn start(places: &Places, cx: &mut App) {
         Some(state) => theme::Look::in_state(state, places.home.as_deref()),
         None => theme::Look::kept_nowhere(),
     };
-    let faces = fonts::system();
+    let faces = fonts::start(cx);
     let appearance = mode(cx.window_appearance());
     let palette = Palette::own(appearance);
-    let look = Look { colors: Colors::of(&palette), palette, sans: faces.sans, mono: faces.mono, chosen, appearance };
-    cx.set_global(look);
+    let (colors, tones) = (Colors::of(&palette), Tones::of(&palette));
+    cx.set_global(Look { colors, tones, palette, sans: faces.sans, mono: faces.mono, chosen, appearance });
     follow(cx);
     apply(cx);
 }
@@ -170,15 +322,16 @@ fn apply(cx: &mut App) {
     let palette = look.palette();
     look.palette = palette;
     look.colors = Colors::of(&palette);
-    let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
-    kit(&colors, &palette, sans, mono, cx);
+    look.tones = Tones::of(&palette);
+    let (colors, scrim, sans, mono) = (look.colors, look.tones.scrim, look.sans.clone(), look.mono.clone());
+    kit(&colors, scrim, &palette, sans, mono, cx);
     cx.refresh_windows();
 }
 
 /// The kit's theme from the same palette: flat, square, with no shadow and no ring around what has the keys. Through
 /// the kit's own `update`, which carries it to the layer under the kit that draws its Markdown, selectable text,
 /// scrollbars and resizable panels; a switch of mode loads the kit's theme for that mode, so the palette is set after.
-fn kit(colors: &Colors, palette: &Palette, sans: SharedString, mono: SharedString, cx: &mut App) {
+fn kit(colors: &Colors, scrim: Hsla, palette: &Palette, sans: SharedString, mono: SharedString, cx: &mut App) {
     use gpui_component::{Theme, ThemeMode};
     let mode = match palette.mode {
         Mode::Dark => ThemeMode::Dark,
@@ -189,7 +342,7 @@ fn kit(colors: &Colors, palette: &Palette, sans: SharedString, mono: SharedStrin
     }
     let code = code(palette);
     Theme::update(cx, |theme| {
-        painted(theme, colors, sans, mono);
+        painted(theme, colors, scrim, sans, mono);
         if let Some(code) = code {
             theme.highlight_theme = code;
         }
@@ -227,13 +380,13 @@ fn code(palette: &Palette) -> Option<std::sync::Arc<gpui_component::highlighter:
     serde_json::from_value(theme).ok().map(std::sync::Arc::new)
 }
 
-fn painted(theme: &mut gpui_component::Theme, colors: &Colors, sans: SharedString, mono: SharedString) {
+fn painted(theme: &mut gpui_component::Theme, colors: &Colors, scrim: Hsla, sans: SharedString, mono: SharedString) {
     theme.font_family = sans;
     // The kit's root sets the window's rem to this, and sets its fields at 0.875 rem, which at GPUI's own rem of 16
-    // pixels is the reading size.
+    // pixels is the size a message is written at, [`READING`].
     theme.font_size = px(16.);
     theme.mono_font_family = mono;
-    theme.mono_font_size = TEXT;
+    theme.mono_font_size = READING_CODE;
     theme.radius = px(0.);
     theme.radius_lg = px(0.);
     theme.shadow = false;
@@ -265,12 +418,12 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, sans: SharedStrin
     kit.danger = colors.error;
     kit.warning = colors.warning;
     kit.success = colors.success;
-    kit.overlay = colors.background.opacity(0.45);
+    kit.overlay = scrim;
 }
 
-/// A heading in a column or a dialog: the reading size, set apart by weight alone.
+/// A heading in a column or a dialog: the size of what is under it, set apart by weight alone.
 pub fn heading(text: impl Into<SharedString>) -> Div {
-    div().font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(text.into())
+    div().font_weight(EMPHASIS).line_height(LINE).child(text.into())
 }
 
 /// Figures in columns line up, digit under digit.
@@ -278,13 +431,13 @@ pub fn tabular() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
-/// What stands along the top of a page, in its lane.
-pub fn page_head(holds: Div, cx: &App) -> Div {
+/// What stands across a page in the lane its conversation keeps to, as what is said on the page under its head.
+pub fn in_lane(holds: Div, cx: &App) -> Div {
     let lane = holds.w_full().min_w_0().max_w(preferences::lane(cx));
-    div().w_full().flex().justify_center().px(MARGIN * 2.).pt(MARGIN).child(lane)
+    div().w_full().flex().justify_center().px(MARGIN * 2.).child(lane)
 }
 
-/// What is said of a part with nothing in it yet, or in the margin of what is: muted, at the reading size.
+/// What is said of a part with nothing in it yet, or in the margin of what is: muted, at the size of what is around it.
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
     div().text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
 }
@@ -297,12 +450,4 @@ pub fn one_line(text: &str) -> String {
 /// The palette's color for what the client library says is drawn in that tone.
 pub fn tone(tone: Tone, cx: &App) -> Hsla {
     hsla(Look::global(cx).palette.tone(tone))
-}
-
-/// A window `percent` used, as long as it is given room for: the part used in its tone, over the track.
-pub fn meter(percent: u8, used: Tone, cx: &App) -> Div {
-    // In hundredths of the meter, any use at all showing.
-    let share = filled(100, percent) as f32 / 100.;
-    let track = Look::global(cx).colors.track;
-    div().h(STROKE).w_full().bg(track).child(div().h_full().w(relative(share)).bg(tone(used, cx)))
 }

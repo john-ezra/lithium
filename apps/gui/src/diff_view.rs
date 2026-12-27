@@ -11,7 +11,7 @@ mod rows;
 
 pub use rows::one_line;
 
-use crate::look::{HAIRLINE, LINE, Look, TEXT, UNIT};
+use crate::look::{CODE, HAIRLINE, LINE, Look, UNIT};
 use gpui::{
     AnyElement, App, Bounds, Context, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
     MouseButton, ParentElement, Pixels, ScrollStrategy, Styled, UniformListScrollHandle, Window, canvas, div, font,
@@ -191,7 +191,7 @@ impl DiffView {
         let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
         let column = window
             .text_system()
-            .advance(window.text_system().resolve_font(&font(mono.clone())), TEXT, 'm')
+            .advance(window.text_system().resolve_font(&font(mono.clone())), CODE, 'm')
             .map_or(self.column, |size| size.width);
         let this = cx.entity();
         // Where it is laid out, which says whether two sides fit and how many files are listed, and whether the change
@@ -248,7 +248,7 @@ impl DiffView {
             .flex()
             .flex_col()
             .font_family(mono)
-            .text_size(TEXT)
+            .text_size(CODE)
             .line_height(LINE)
             .child(measure)
             .children(notes)

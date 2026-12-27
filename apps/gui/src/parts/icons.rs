@@ -1,0 +1,120 @@
+//! The icons: line drawings sixteen pixels square, each named here by its job in the app. All but a few are Lucide's,
+//! taken at build time from the files the kit's assets crate carries, so that only those named below are in the
+//! program; the marks of how a thread stands that Lucide has no drawing for are Lithium's own, written out here.
+//!
+//! GPUI draws a drawing by the path its asset source knows it by, and keeps what it has drawn by that path, so the
+//! icons are the app's asset source ([`Icons`]). Their paths are in a folder of their own: the kit asks the same
+//! source for its own icons by other paths, and is answered as before, with nothing.
+
+use crate::look::{ICON, SMALL_ICON};
+use gpui::{AssetSource, Hsla, SharedString, Styled, Svg, svg};
+use std::borrow::Cow;
+
+/// One of Lucide's drawings, by the name of its file.
+macro_rules! lucide {
+    ($file:literal) => {
+        include_bytes!(concat!(env!("LITHIUM_LUCIDE_DIR"), "/", $file, ".svg"))
+    };
+}
+
+/// A drawing of Lithium's own: lines of an icon's weight on a square of sixteen.
+macro_rules! own {
+    ($drawn:literal) => {
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" "#,
+            r#"stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">"#,
+            $drawn,
+            "</svg>"
+        )
+        .as_bytes()
+    };
+}
+
+macro_rules! icons {
+    ($($(#[$said:meta])* $name:ident = $drawn:expr,)*) => {
+        /// An icon, by what it stands for. A new one is a line below: its job, and the drawing that does it.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum Icon {
+            $($(#[$said])* $name,)*
+        }
+
+        impl Icon {
+            const ALL: &[Self] = &[$(Self::$name,)*];
+
+            fn path(self) -> &'static str {
+                match self {
+                    $(Self::$name => concat!("lithium/", stringify!($name), ".svg"),)*
+                }
+            }
+
+            fn drawn(self) -> &'static [u8] {
+                match self {
+                    $(Self::$name => $drawn,)*
+                }
+            }
+        }
+    };
+}
+
+// In the order of the alphabet, so that two added in different changes seldom land on the same line.
+icons! {
+    /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
+    Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
+    /// A thread that asks.
+    Asking = lucide!("circle-alert"),
+    /// A thread whose terminal waits to be answered.
+    Blocked = lucide!("triangle-alert"),
+    /// A thread's branch.
+    Branch = lucide!("git-branch"),
+    /// The changes pane.
+    Changes = lucide!("diff"),
+    /// A side chat's pane.
+    Chat = lucide!("messages-square"),
+    /// A thread being deleted.
+    Deleting = lucide!("trash"),
+    /// A pane with nothing in it yet.
+    Empty = lucide!("square-dashed"),
+    /// A thread that failed.
+    Failed = lucide!("circle-x"),
+    /// A file's pane.
+    File = lucide!("file-text"),
+    /// A pull request's pane.
+    PullRequest = lucide!("git-pull-request"),
+    /// The ring a working thread's arc turns on.
+    Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
+    /// The button that opens Settings.
+    Settings = lucide!("settings-2"),
+    /// A terminal's pane, and a thread whose terminal is open.
+    Terminal = lucide!("square-terminal"),
+    /// A thread whose standing is not known.
+    Unknown = lucide!("circle-question-mark"),
+    /// A thread with a reply not yet read.
+    Unread = own!(r#"<circle cx="8" cy="8" r="3" fill="currentColor" stroke="none"/>"#),
+    /// The button that opens Usage.
+    Usage = lucide!("chart-no-axes-column"),
+    /// A thread that waits on others, or on a command it left running.
+    Waiting = lucide!("ellipsis"),
+}
+
+/// The app's asset source: the icons, and nothing else.
+pub struct Icons;
+
+impl AssetSource for Icons {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(Icon::ALL.iter().find(|icon| icon.path() == path).map(|icon| Cow::Borrowed(icon.drawn())))
+    }
+
+    fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(Icon::ALL.iter().map(|icon| icon.path().into()).collect())
+    }
+}
+
+/// The icon, in `color`: a drawing takes no color from what it stands in, so each is given its own.
+pub fn icon(icon: Icon, color: Hsla) -> Svg {
+    svg().path(icon.path()).flex_none().size(ICON).text_color(color)
+}
+
+/// The icon set small, beside [`crate::look::SMALL`] text.
+pub fn small_icon(drawn: Icon, color: Hsla) -> Svg {
+    icon(drawn, color).size(SMALL_ICON)
+}

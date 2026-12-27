@@ -5,6 +5,7 @@ use super::{Threads, WORDS_FROM, current_draft};
 use crate::daemons::Daemons;
 use crate::listing::Listed;
 use crate::look::{self, LINE, Look, MARGIN, UNIT, one_line};
+use crate::parts;
 use crate::shown::Showing;
 use gpui::{
     AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
@@ -13,7 +14,7 @@ use gpui::{
 use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
 use lithium_client::models::provider_name;
-use lithium_client::standing::{SPIN_EVERY, ThreadStanding, pull_requests_word, running_badge};
+use lithium_client::standing::{ThreadStanding, pull_requests_word, running_badge};
 use lithium_client::thread_list::branch_named;
 use lithium_client::unsent::DraftOf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -88,7 +89,6 @@ impl Threads {
             .or_else(|| self.drafted(&read, cx).map(|_| Spot::Draft(current_draft(&read))));
         let chosen = self.cursor.filter(|_| keyed);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-        let mut turning = false;
         let mut drawn: Vec<AnyElement> = Vec::with_capacity(rows.len() * 2);
         let mut spots = Vec::with_capacity(rows.len());
         for (at, row) in rows.iter().enumerate() {
@@ -99,8 +99,7 @@ impl Threads {
             } else if matches!(row, Row::Project(_)) && at > 0 {
                 drawn.push(div().h(UNIT * 2.).flex_none().into_any_element());
             }
-            let (said, turns) = self.row(&read, row, Some(spot) == open, narrow, now, cx);
-            turning |= turns;
+            let said = self.row(&read, row, Some(spot) == open, narrow, now, cx);
             let colors = Look::global(cx).colors;
             let is_open = Some(spot) == open;
             let line = div()
@@ -137,7 +136,6 @@ impl Threads {
             drawn.push(line.into_any_element());
             spots.push(spot);
         }
-        self.spin(turning && narrow, cx);
         div()
             .id("rows")
             .flex_1()
@@ -150,8 +148,8 @@ impl Threads {
             .into_any_element()
     }
 
-    /// What a row says, and whether its mark turns.
-    fn row(&self, read: &Listed, row: &Row, is_open: bool, narrow: bool, now: u64, cx: &App) -> (AnyElement, bool) {
+    /// What a row says.
+    fn row(&self, read: &Listed, row: &Row, is_open: bool, narrow: bool, now: u64, cx: &App) -> AnyElement {
         let look = Look::global(cx);
         let colors = look.colors;
         let muted = |text: String| div().flex_none().pl(UNIT * 2.).text_color(colors.muted).child(text);
@@ -175,7 +173,7 @@ impl Threads {
                     .w_full()
                     .child(state(if narrow { "✎" } else { "draft" }, colors.muted))
                     .child(title(named));
-                (line.into_any_element(), false)
+                line.into_any_element()
             }
             Row::Project(group) => {
                 let removing = group.members().any(|(at, _)| read.snapshot().removing(at));
@@ -187,16 +185,16 @@ impl Threads {
                     .child(title(one_line(group.title())).font_weight(FontWeight::SEMIBOLD))
                     .when(!on.is_empty(), |line| line.child(muted(on)))
                     .when(removing, |line| line.child(muted("removing".to_owned())));
-                (line.into_any_element(), false)
+                line.into_any_element()
             }
             Row::Settled { count, open } => {
                 let shelf = format!("{} Settled {count}", if *open { "▾" } else { "▸" });
-                (div().text_color(colors.muted).child(shelf).into_any_element(), false)
+                div().text_color(colors.muted).child(shelf).into_any_element()
             }
             Row::Thread { machine, thread, project } => {
                 let at = ThreadAt::new(*machine, thread.id);
                 let activity = read.family().activity(read.list(), at);
-                // Reading a reply reveals whatever still runs. The dot itself never joins the spinner.
+                // Reading a reply reveals whatever still runs.
                 let stands = match narrow && thread.unseen {
                     true => ThreadStanding::Done,
                     false => ThreadStanding::listed(
@@ -206,8 +204,10 @@ impl Threads {
                         self.deleting.contains(&at),
                     ),
                 };
-                let (word, tone) = (stands.word(), stands.tone());
-                let shown = if narrow { stands.mark(self.turn) } else { word };
+                let stood = match narrow {
+                    true => div().w(px(STATE_MARK)).flex_none().child(parts::mark(stands, cx)),
+                    false => state(stands.word(), look::tone(stands.tone(), cx)),
+                };
                 let running = running_badge(activity.tasks, activity.commands, narrow);
                 let kept = listing::kept(&thread.place, now);
                 let pulls = thread.pull_request.map(pull_requests_word);
@@ -221,7 +221,7 @@ impl Threads {
                     .flex()
                     .w_full()
                     .overflow_hidden()
-                    .child(state(shown, look::tone(tone, cx)))
+                    .child(stood)
                     .child(named.when(is_open, |named| named.font_weight(FontWeight::SEMIBOLD)))
                     .when_some(*project, |line, project| line.child(muted(one_line(project))))
                     .when(!running.is_empty(), |line| line.child(muted(running)))
@@ -229,32 +229,8 @@ impl Threads {
                     .when_some(pulls, |line, (word, tone)| line.child(muted(word).text_color(look::tone(tone, cx))))
                     .when(!narrow && !branch.is_empty(), |line| line.child(muted(branch)))
                     .when(!narrow, |line| line.child(muted(one_line(provider_name(&thread.agent)))));
-                (line.into_any_element(), narrow && stands.turns())
+                line.into_any_element()
             }
         }
-    }
-
-    /// Turns the marks that turn, in step, for as long as one shows.
-    fn spin(&mut self, turning: bool, cx: &mut Context<Self>) {
-        if turning == self.spinning {
-            return;
-        }
-        self.spinning = turning;
-        if !turning {
-            self.spinner = None;
-            return;
-        }
-        self.spinner = Some(cx.spawn(async move |threads, cx| {
-            loop {
-                cx.background_executor().timer(SPIN_EVERY).await;
-                let turned = threads.update(cx, |threads, cx| {
-                    threads.turn = threads.turn.wrapping_add(1);
-                    cx.notify();
-                });
-                if turned.is_err() {
-                    break;
-                }
-            }
-        }));
     }
 }

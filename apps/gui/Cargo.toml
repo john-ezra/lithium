@@ -46,6 +46,10 @@ gpui-component = { version = "=1.1.0", features = [
 # The kit's window text selection, which its text and diff views select through, for a view of rows that draws only
 # those in sight: Source in the file viewer. Already in the build through the kit; nothing in it opens a connection.
 gpui-base = "=1.1.0"
+# Lucide's icons, which the kit carries for its own parts. The app takes the few it draws: `build.rs` reads from this
+# crate where it keeps them, and `src/parts/icons.rs` takes each file it names into the program. Already in the build
+# through the kit, and its own asset source, which would ship every icon, stays off.
+gpui-kit-assets = { version = "=1.1.0", default-features = false }
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
 lithium-client = { path = "../../crates/client" }
 # The terminal interface's terminal emulator, used without its drawing: it keeps a terminal's screen and history and
