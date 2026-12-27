@@ -1,21 +1,22 @@
 //! The chooser: one dialog shown as several kinds, choosing the model and provider, the reasoning effort, the
 //! permission mode, and the machine and workspace of a new thread, for the thread the page shows or its new thread.
-//! What it lists and what a choice takes are the client library's, in [`lithium_client::chooser`]; this draws its rows,
-//! takes its keys and clicks, and carries out what was taken.
+//! What it lists and what a choice takes are the client library's, in [`lithium_client::chooser`]; this holds the
+//! field typed in where it searches, draws its rows, takes its keys and clicks, and carries out what was taken.
 
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
-use crate::keys::{Command, DialogKind, Hint, Owner};
+use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
 use crate::look::{Look, TEXT, one_line};
 use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
-    ScrollHandle, Styled, Window,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
+    ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
 };
+use gpui_component::input::{Input, InputEvent, InputState};
 use lithium_client::chooser::{self, Facts, Models, Part, Row, Subject, Taken};
 use lithium_client::client::{Notice, Outcome, Part as Moved, Snapshot, Ticket};
 use lithium_client::daemons::DaemonOffer;
@@ -31,6 +32,8 @@ use std::sync::Arc;
 
 pub struct Chooser {
     focus: FocusHandle,
+    /// Typed in where it searches, and has the keyboard then.
+    input: Entity<InputState>,
     choosing: chooser::Chooser,
     /// Where the models stood as it last placed its cursor.
     drawn: Revision,
@@ -44,6 +47,7 @@ pub struct Chooser {
     refusal: Option<String>,
     /// The project whose defaults it chooses, opened from Settings, which it goes back to.
     defaults: Option<ProjectAt>,
+    _typed: Subscription,
 }
 
 /// Whether the command chooses for the thread now, as a side chat's pane asks of its own.
@@ -172,7 +176,7 @@ impl Chooser {
     }
 
     /// What the cursor is on is taken, and carried out.
-    fn choose(&mut self, cx: &mut Context<Self>) {
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving.is_some() {
             return;
         }
@@ -198,6 +202,8 @@ impl Chooser {
                 }
                 self.scroll = ScrollHandle::new();
                 self.follow = true;
+                // The field it searched by is gone, and the keyboard with it.
+                window.focus(&self.focus, cx);
             }
             Taken::Machine(machine) => {
                 cx.emit(Ask::Close);
@@ -286,7 +292,15 @@ impl View for Chooser {
         }
     }
 
-    fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if keys::press(keystroke, false).is_some_and(|press| press.matches(chooser::STAR)) {
+            if let Some((on, agent, id)) = self.choosing.starring()
+                && let Some(client) = Daemons::global(cx).client()
+            {
+                client.toggle_favorite(on, agent, id);
+            }
+            return true;
+        }
         if keystroke.modifiers.modified() {
             return false;
         }
@@ -301,13 +315,7 @@ impl View for Chooser {
                 self.follow = true;
                 cx.notify();
             }
-            "enter" => self.choose(cx),
-            "f" => {
-                let Some((on, agent, id)) = self.choosing.starring() else { return false };
-                if let Some(client) = Daemons::global(cx).client() {
-                    client.toggle_favorite(on, agent, id);
-                }
-            }
+            "enter" => self.choose(window, cx),
             _ => return false,
         }
         true
@@ -322,8 +330,8 @@ impl View for Chooser {
         KeyState { opened_by: Some(self.choosing.opened_by()), ..KeyState::default() }
     }
 
-    fn focus(&self, _cx: &App) -> Option<FocusHandle> {
-        Some(self.focus.clone())
+    fn focus(&self, cx: &App) -> Option<FocusHandle> {
+        Some(if self.choosing.searches() { self.input.focus_handle(cx) } else { self.focus.clone() })
     }
 
     /// Drawn again as the agents' models are listed and the checkouts' branches are told, and as a project's defaults
@@ -383,8 +391,9 @@ impl View for Chooser {
         self.refusal = None;
     }
 
-    fn opened(&mut self, opening: &Opening, _window: &mut Window, cx: &mut Context<Self>) {
+    fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
         self.defaults = None;
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
         if let Opening::Defaults(project) = opening {
             return self.open_defaults(*project, cx);
         }
@@ -420,9 +429,18 @@ impl View for Chooser {
 impl Feature for Chooser {
     const PLACE: Place = Place::Dialog;
 
-    fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(chooser::ASKS));
+        let typed = cx.subscribe_in(&input, window, |chooser: &mut Self, input, event: &InputEvent, _, cx| {
+            if let InputEvent::Change = event {
+                chooser.choosing.typed(Self::models(cx), &input.read(cx).value());
+                chooser.follow = true;
+                cx.notify();
+            }
+        });
         Self {
             focus: cx.focus_handle(),
+            input,
             choosing: chooser::Chooser::default(),
             drawn: Revision::default(),
             scroll: ScrollHandle::new(),
@@ -431,6 +449,7 @@ impl Feature for Chooser {
             saving: None,
             refusal: None,
             defaults: None,
+            _typed: typed,
         }
     }
 }
@@ -455,16 +474,22 @@ impl Render for Chooser {
             .collect();
         let title = choosing.title(models);
         let follow = std::mem::take(&mut self.follow);
-        let clicked = |chooser: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| {
+        let clicked = |chooser: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
             let Some(choice) = chooser.choosing.choices(Self::models(cx)).into_iter().nth(at) else { return };
             chooser.choosing.point(choice);
-            chooser.choose(cx);
+            chooser.choose(window, cx);
         };
+        let field = choosing.searches().then(|| dialog::field(Input::new(&self.input).appearance(false), cx));
         let lines = if self.saving.is_some() { vec![Line::Said("Saving permissions…".to_owned())] } else { lines };
         let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
         let refusal = self.refusal.as_ref().map(|reason| {
             dialog::said(reason.clone(), cx).text_color(Look::global(cx).colors.error).whitespace_normal()
         });
-        dialog::frame(title, None::<&str>, cx).text_size(TEXT).track_focus(&self.focus).child(rows).children(refusal)
+        dialog::frame(title, None::<&str>, cx)
+            .text_size(TEXT)
+            .track_focus(&self.focus)
+            .children(field)
+            .child(rows)
+            .children(refusal)
     }
 }

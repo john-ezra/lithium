@@ -7,13 +7,14 @@ use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, Opening, Place, SaidIn, View, Word};
-use crate::keys::{DialogKind, Hint, Owner};
+use crate::keys::{self, DialogKind, Hint, Owner};
 use crate::look::{TEXT, one_line};
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
     ScrollHandle, Styled, Window,
 };
+use lithium_client::chooser::STAR;
 use lithium_client::client::{Notice, Outcome, Part, Snapshot, Ticket};
 use lithium_client::data::Account;
 use lithium_client::link::DROPPED;
@@ -58,6 +59,13 @@ impl View for Writer {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Writer)];
 
     fn key(&mut self, keystroke: &Keystroke, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if keys::press(keystroke, false).is_some_and(|press| press.matches(STAR)) {
+            let Some((on, agent, id)) = self.picker.starring() else { return false };
+            if let Some(client) = Daemons::global(cx).client() {
+                client.toggle_favorite(on, agent, id);
+            }
+            return true;
+        }
         if keystroke.modifiers.modified() {
             return false;
         }
@@ -66,13 +74,6 @@ impl View for Writer {
             "up" => Key::Up,
             "down" => Key::Down,
             "enter" => Key::Enter,
-            "f" => {
-                let Some((on, agent, id)) = self.picker.starring() else { return false };
-                if let Some(client) = Daemons::global(cx).client() {
-                    client.toggle_favorite(on, agent, id);
-                }
-                return true;
-            }
             _ => return false,
         };
         self.take(key, cx);

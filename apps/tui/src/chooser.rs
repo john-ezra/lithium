@@ -1,5 +1,6 @@
 //! The chooser as the terminal draws it. What it lists, what a choice takes, and when it opens are the client
-//! library's, in [`lithium_client::chooser`]; this draws its rows, takes its keys, and carries out what it took.
+//! library's, in [`lithium_client::chooser`]; this holds what is typed where it searches, draws its rows, takes its
+//! keys, and carries out what it took.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
@@ -8,6 +9,7 @@ use crate::feature::{self, Answer, Ask, Context, Feature, SaidIn};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
+use crate::theme::Themed;
 use crate::window::Window;
 use lithium_client::chooser::{self, Facts, Row, Subject, Taken};
 use lithium_client::daemons::{DaemonOffer, Ticket};
@@ -28,9 +30,15 @@ use std::sync::Arc;
 /// The cursor's mark and the mark of what is chosen.
 const MARKS: usize = 4;
 
+/// The row typed in, and the blank row apart from it.
+const TYPING: usize = 2;
+
 pub struct Chooser {
     pub view: View,
     title: Text,
+    /// Shows while the chooser searches: the row typed in, which then has the keyboard, and a blank row under it.
+    typing: View,
+    input: Input,
     rows: View,
     keys: Text,
     pub named: KeysLine,
@@ -53,14 +61,20 @@ impl Chooser {
 
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks, models: Catalog) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
+        let input = Input::new(app).placeholder(chooser::ASKS).grow(1.0);
+        let typed = View::new(app).row().padding_x(1).child(&input);
+        let typing = View::new(app).column().child(&typed).child(&View::new(app).height(1)).visible(false);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").wrap(WrapMode::None);
-        let view = dialog::content(app, &title, None, &rows, &keys);
+        let body = View::new(app).column().child(&typing).child(&rows);
+        let view = dialog::content(app, &title, None, &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
             view,
             title,
+            typing,
+            input,
             rows,
             keys,
             named,
@@ -83,7 +97,21 @@ impl Chooser {
         self.drawn = self.models.revision();
         self.window.to_first();
         self.view.visible(true);
+        self.input.set_value("");
+        self.typing.visible(self.choosing.searches());
+        if self.choosing.searches() {
+            self.input.focus();
+        }
         self.draw(app);
+    }
+
+    pub fn on_typed(&self, mut typed: impl FnMut(&mut Cx<'_>) + 'static) {
+        self.input.on_change(move |cx, _| typed(cx));
+    }
+
+    pub fn typed(&mut self) {
+        self.choosing.typed(&self.models, &self.input.value());
+        self.window.to_first();
     }
 
     pub fn agents(&self) -> &[String] {
@@ -98,6 +126,9 @@ impl Chooser {
                 let chose = self.choosing.choose(&self.models);
                 if matches!(chose, Some(Taken::Picked { .. })) {
                     self.window.to_first();
+                    // The row it searched by goes, and the keyboard with it.
+                    self.typing.visible(false);
+                    app.blur();
                 }
                 self.draw(app);
                 return chose;
@@ -112,6 +143,7 @@ impl Chooser {
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
         dialog::apply_theme(app, &self.title, None, &self.keys);
+        self.input.in_theme(&theme);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
         let models = &self.models;
@@ -142,7 +174,8 @@ impl Chooser {
                 }
             })
             .collect();
-        let room = usize::from(height).saturating_sub(1 + self.named.rows());
+        let typing = if self.choosing.searches() { TYPING } else { 0 };
+        let room = usize::from(height).saturating_sub(1 + typing + self.named.rows());
         draw_choices(app, &self.rows, &lines, &self.window, room, inside, &theme);
     }
 }
@@ -292,11 +325,15 @@ impl Dialog for Chooser {
                 None => DialogOutcome::Close,
             };
         }
-        if key.matches("f")
-            && let Some((on, agent, id)) = self.choosing.starring()
-        {
-            around.daemons().toggle_favorite(on, &agent, &id);
+        if key.matches(chooser::STAR) {
+            if let Some((on, agent, id)) = self.choosing.starring() {
+                around.daemons().toggle_favorite(on, &agent, &id);
+            }
             return DialogOutcome::Took;
+        }
+        // Any other key is typed into its search.
+        if self.choosing.searches() && !["up", "down", "enter"].into_iter().any(|named| key.matches(named)) {
+            return DialogOutcome::Passed;
         }
         match Chooser::key(self, app, key) {
             Some(Taken::Took { agent, selection, part }) => {
@@ -845,6 +882,35 @@ mod tests {
         app.proxy().send(event(waits)).unwrap();
         settled(&app);
         assert_eq!(on(&sends("And then this")), chosen);
+    }
+
+    /// The cursor opens on the model in use, which what is typed may no longer list.
+    #[test]
+    fn enter_takes_the_first_model_that_what_is_typed_finds() {
+        let (app, sent) = showing(100, 30, Thread { selection: Some(Selection::default()), ..earlier() });
+        app.proxy().send(list(&["test", "other"], PROJECT, Defaults::default())).unwrap();
+        settled(&app);
+
+        crate::testing::shortcut(&app, "a m");
+        let (options, resolved) = (BTreeMap::new(), BTreeMap::new());
+        let third = ModelList::Listed { models: vec![model("third")], options, default: None, resolved };
+        for (agent, models) in [("test", listed(Some("first"))), ("other", third)] {
+            app.proxy().send(models_offered(agent, models)).unwrap();
+        }
+        settled(&app);
+        app.type_text("thi");
+        let found = settled(&app);
+        app.press("enter");
+        app.type_text("Go on");
+        app.press("enter");
+        settled(&app);
+
+        assert!(found.contains("third") && !found.contains("second"), "{found}");
+        let ran_on = sent.borrow().iter().find_map(|sent| match sent {
+            ClientMessage::Send(send) => Some((send.agent.clone(), send.selection.clone()?.model)),
+            _ => None,
+        });
+        assert_eq!(ran_on, Some((Some("other".to_owned()), Some("third".to_owned()))));
     }
 
     #[test]

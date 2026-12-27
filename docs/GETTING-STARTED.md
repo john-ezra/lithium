@@ -59,7 +59,7 @@ Press `Leader s k` at any time for the full key guide. If a Linux input method s
 
 Add a project with `Leader p n`, switch with `Leader p p`, and start a thread with `Leader t n`. Start a scratch thread without a project under `Leader t`, and turn its folder into a project later under `Leader p`.
 
-Press `Leader a m` to pick any model across enabled providers, and press `f` to star favorites across your machines. Switch providers mid-thread and Lithium passes the new agent your recorded conversation history while keeping each provider's session if you switch back. Reasoning effort and permissions also live under `Leader a`, including **Plan** mode to review a plan before edits.
+Press `Leader a m` to pick any model across enabled providers. Type to search the list, and press `Ctrl+F` to star favorites across your machines. Switch providers mid-thread and Lithium passes the new agent your recorded conversation history while keeping each provider's session if you switch back. Reasoning effort and permissions also live under `Leader a`, including **Plan** mode to review a plan before edits.
 
 If you use a [proxy](TECHNICAL.md#choosing-providers), open **Settings > Providers**, choose the machine that runs your agents, then open **Proxies > Routing** under your connection. **Optional** lets you pick the proxy per thread. **Preferred** uses it for new threads unless you or your project choose an account. **Required** sends every Claude and Codex model request on that machine through the proxy, including existing threads, scheduled work and generated titles. Keep the providers enabled.
 

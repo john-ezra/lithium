@@ -7,6 +7,7 @@ use crate::fit::{cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
+use lithium_client::chooser::STAR;
 use lithium_client::daemons::{Offers, Ticket, WriterOffer};
 use lithium_client::keys::Hint;
 use lithium_client::link::DROPPED;
@@ -128,7 +129,7 @@ impl Dialog for WriterPage {
 
     fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let on = self.picker.on();
-        if key.matches("f")
+        if key.matches(STAR)
             && let Some((on, agent, id)) = self.picker.starring()
         {
             around.daemons().toggle_favorite(on, &agent, &id);

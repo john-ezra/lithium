@@ -127,7 +127,7 @@ impl WriterPicker {
         }
     }
 
-    /// The model under the cursor, which `f` stars or not, by the machine, the agent and its id.
+    /// The model under the cursor, whose star the user toggles, by the machine, the agent and its id.
     pub fn starring(&self) -> Option<(Machine, String, String)> {
         let (Some(agent), Choice::Model(model)) = (self.agent(), &self.cursor) else { return None };
         Some((self.on, agent.to_owned(), model.id.clone()))
