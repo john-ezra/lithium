@@ -23,10 +23,15 @@ pub(super) type Browser = lithium_client::browse::Browser<Ticket>;
 const TALL: gpui::Pixels = px(240.);
 
 impl Threads {
-    /// As what is typed changes: a row chosen no longer is, and the folder the path names is asked for.
-    pub(super) fn typed(&mut self, cx: &mut Context<Self>) {
+    /// As what is typed changes: a row chosen no longer is, a path typed after another takes the field, and the folder
+    /// the path names is asked for.
+    pub(super) fn typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.input.read(cx).value().to_string();
         let Some(browser) = &mut self.browser else { return };
-        browser.typed_anew();
+        if let Some(path) = browser.typed_anew(&value) {
+            let path = path.to_owned();
+            self.input.update(cx, |input, cx| input.set_value(path, window, cx));
+        }
         self.browse(cx);
         cx.notify();
     }

@@ -282,8 +282,10 @@ impl List {
     }
 
     pub fn typed_anew(&mut self) {
-        if let Some(ListPrompt::Folder(browser)) = &mut self.asking {
-            browser.typed_anew();
+        if let Some(ListPrompt::Folder(browser)) = &mut self.asking
+            && let Some(path) = browser.typed_anew(&self.question.input.value())
+        {
+            self.question.input.set_value(path);
         }
     }
 

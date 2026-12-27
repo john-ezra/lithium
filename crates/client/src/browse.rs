@@ -2,6 +2,9 @@
 //! on, as its daemon reads them, ranked by the part typed, completed with Tab, and chosen with the arrows. The app
 //! never reads a disk for it. What it asks for, lists, says and adds is written here once, and every app draws it.
 //!
+//! The field opens with a folder already typed, so a whole path typed or pasted after it starts the path over, as
+//! `~//tmp` becomes `/tmp`: read as written it would name, and Enter would make, a folder under the one it opened with.
+//!
 //! A listing is taken, shown, and acted on only as the answer to the folder asked for last, of the machine asked, and
 //! only while that is the folder typed, so that Enter never adds a folder another's listing made it seem to name.
 
@@ -125,8 +128,10 @@ impl<T: Copy + PartialEq> Browser<T> {
         self.highlighted = Some(row);
     }
 
-    pub fn typed_anew(&mut self) {
+    /// As what is typed changes: no row is chosen any longer, and the field takes the path given, where one is.
+    pub fn typed_anew<'a>(&mut self, value: &'a str) -> Option<&'a str> {
         self.highlighted = None;
+        restarted(value)
     }
 
     pub fn key(&mut self, key: Key, value: &str) -> Step {
@@ -254,6 +259,13 @@ fn typed(value: &str) -> Option<Typed<'_>> {
     Some(Typed { folder: &value[..cut], part: &value[cut..] })
 }
 
+/// The path that starts over in `value`, at the last `/` or `~/` to follow a slash, where one does.
+fn restarted(value: &str) -> Option<&str> {
+    typed(value)?;
+    let at = ["//", "/~/"].into_iter().filter_map(|start| value.rfind(start)).max()?;
+    Some(&value[at + 1..])
+}
+
 fn relative(value: &str) -> bool {
     let value = value.trim();
     matches!(value, "." | "..") || ["./", "../", ".\\", "..\\"].into_iter().any(|start| value.starts_with(start))
@@ -345,4 +357,23 @@ fn completion(visible: &[&Folder], part: &str) -> Option<(String, bool)> {
     let longer = lower_shared.chars().count() > lower.chars().count();
     (longer && beginning.iter().all(|folder| folder.name.to_lowercase().starts_with(&lower_shared)))
         .then_some((shared, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_typed_after_another_starts_over() {
+        let mut browser = Browser::<u8>::new(Machine::HERE, None);
+        let typed = [
+            ("~//tmp/x", Some("/tmp/x")),
+            ("~/~/Projects", Some("~/Projects")),
+            ("/home/someone/project//tmp//x", Some("/x")),
+            ("~/Projects/x", None),
+        ];
+        for (typed, taken) in typed {
+            assert_eq!(browser.typed_anew(typed), taken, "{typed}");
+        }
+    }
 }
