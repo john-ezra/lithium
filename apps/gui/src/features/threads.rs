@@ -461,9 +461,9 @@ impl Feature for Threads {
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
         let input = cx.new(|cx| InputState::new(window, cx));
-        let typed = cx.subscribe(&input, |threads, _, event: &InputEvent, cx| {
+        let typed = cx.subscribe_in(&input, window, |threads, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
-                threads.typed(cx);
+                threads.typed(window, cx);
             }
         });
         Self {
