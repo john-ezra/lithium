@@ -400,10 +400,11 @@ impl MachinesPage {
                 self.model.copy_link(|link| app.copy_to_clipboard(link));
                 DialogOutcome::Took
             }
-            Some(Leave::Updates) => {
+            Some(Leave::Updates(member)) => {
+                let open = member.map_or(DialogOpen::Settings(Section::Updates), DialogOpen::MachineUpdates);
                 around.close();
                 around.queue(Ask::Run(Command::Settings));
-                around.queue(Ask::OpenDialog(DialogOpen::Settings(Section::Updates)));
+                around.queue(Ask::OpenDialog(open));
                 DialogOutcome::Took
             }
             Some(Leave::Providers(name)) => {

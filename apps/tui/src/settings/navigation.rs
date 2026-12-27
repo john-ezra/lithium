@@ -127,7 +127,9 @@ impl Navigation {
                     }
                 }
                 Line::Said(text) => rows.push(Row::Note(None, text.clone())),
-                Line::Setting { .. } | Line::Status { .. } => unreachable!(),
+                Line::Setting { .. } | Line::Status { .. } | Line::Buttons { .. } | Line::Chart { .. } => {
+                    unreachable!()
+                }
             }
         }
         let shown = self.window.show(rows.len(), room, selected);

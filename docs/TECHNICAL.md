@@ -230,13 +230,13 @@ Doctor suggests a repair for each problem. It leaves files and services alone, r
 
 ### Upgrading
 
-Open **Settings > Updates** (`Leader s u`) to check package versions and switch channels between Stable and Dev for one machine or the whole group. You can also turn on **Check group on startup** for this machine, which starts off by default, and update one or all ready machines. From the terminal, run:
+Open **Settings > Updates** (`Leader s u`) to check for updates and install them on this machine or on all machines, to see the package versions on each machine, and to switch channels between Stable and Dev for this machine or the whole group. **Check for updates on startup** is off by default and can check this machine or all machines. To check, update or switch channels on one other machine, open it in **Settings > Machines** and choose **Updates**. From the terminal, run:
 
 ```sh
 lithium update [--yes]
 ```
 
-For remote updates, keep the hub online. Each machine checks its own channel and downloads its own packages. **Update all** waits for other remote installations to finish before restarting the hub and updates the machine running your interface last. If a restart interrupts the reply, Lithium checks the running version and installed packages before reporting success.
+For remote updates, keep the hub online. Each machine checks its own channel and downloads its own packages. An update of all machines waits for other remote installations to finish before restarting the hub and updates the machine running your interface last. If a restart interrupts the reply, Lithium checks the running version and installed packages before reporting success.
 
 Lithium checks only the packages installed on each machine and verifies protocol compatibility before installing. An interface update leaves the daemon, running turns, and thread terminals alone. Open copies of the updated interface replace themselves through a private handoff file, `userdata/left-<pid>.json`, so unsent drafts carry over. If reopening fails, recover drafts with `lithium --resume <file>` or `lithium-gui --resume <file>`. A daemon update asks before restarting because restarting ends running turns and thread terminal processes.
 
@@ -653,7 +653,7 @@ One full machine is the hub. It alone decides who is a member and what kind each
 **Upgrading an existing group.** This version changes how machines recognize each other, so a machine that has it and one that does not exchange nothing. Pairings, kinds and local work carry over, and nothing waits for a review.
 
 1. Let delegated tasks finish and collect their results. An older parent can lose contact when its child upgrades. Finish any hub transfer.
-2. From the existing app, use **Settings > Updates > Update all** while the machines still run compatible versions. It updates reachable members before the local machine. If you already upgraded, update any remaining older machines locally or over SSH. An upgraded daemon cannot manage an earlier one. Until a machine is updated, the others send it nothing. **Settings > Machines** and `lithiumd pair --hub` name it on the hub, or on each member when the hub is the one still to update.
+2. From the existing app, open **Settings > Updates**, check **All machines** for updates and choose **All machines** under **Install updates** while the machines still run compatible versions. It updates reachable members before the local machine. If you already upgraded, update any remaining older machines locally or over SSH. An upgraded daemon cannot manage an earlier one. Until a machine is updated, the others send it nothing. **Settings > Machines** and `lithiumd pair --hub` name it on the hub, or on each member when the hub is the one still to update.
 3. Check each machine's kind in **Settings > Machines**. Earlier versions let each machine choose its own kind and trusted every member alike. The hub now holds the kind each machine last gave, and changes one only when a full member asks. A hub that was a Worker becomes Both, because the machine that decides every kind is a full member. To keep that machine a Worker, transfer the hub to another full machine first.
 4. Earlier versions gave every member the Linear key. If the group has a Worker, revoke the key in Linear and connect a new one on a full member.
 

@@ -41,7 +41,7 @@ use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 pub use lithium_client::settings::projects::ProjectHeld;
 use lithium_client::settings::projects::{self, ProjectRow};
-use lithium_client::settings::{self, Choice, Fit, General, OwnColors};
+use lithium_client::settings::{self, ChartRow, Choice, Fit, General, OwnColors, Scope};
 pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -56,7 +56,8 @@ pub enum Act {
     Chose(Choice),
     Open(Detail),
     Notify(notify::Mode),
-    StartupChecks,
+    /// Which machines are checked for updates as the interface opens, none where it checks nothing.
+    StartupCheck(Option<Scope>),
     Manage(Manage),
     Configure(ConfigAction),
     Project(ProjectAt),
@@ -143,8 +144,7 @@ impl Act {
             Act::Manage(action) => action.verb(),
             Act::Open(_) => "open",
             Act::Configure(action) if action.turns_page() => "open",
-            Act::Notify(_) | Act::Configure(_) | Act::MakeHome { .. } => "choose",
-            Act::StartupChecks => "toggle",
+            Act::Notify(_) | Act::StartupCheck(_) | Act::Configure(_) | Act::MakeHome { .. } => "choose",
             Act::Environment(_) | Act::Adding(_) | Act::Project(_) | Act::Setup(_) | Act::Home(_) => "open",
             Act::Remove(_) => "remove",
         }
@@ -173,7 +173,7 @@ pub struct SettingsValues {
     pub presets: Vec<String>,
     /// The value in force of each shared preference.
     pub in_force: Values,
-    pub startup_checks: bool,
+    pub startup_check: Option<Scope>,
     pub providers: Vec<Host>,
     pub writer: Option<WriterOffer>,
     pub mode: RuntimeMode,
@@ -220,7 +220,8 @@ pub struct Settings {
     asking: Option<Asking>,
     /// What the notice says while no question is asked, until the next key.
     said: Option<String>,
-    marks: Vec<Mark>,
+    /// The marks of each row that takes a key, as last drawn.
+    stops: Vec<Vec<Mark>>,
     /// Each row that cannot be chosen now, with why, as last drawn.
     refused: Vec<(Act, String)>,
     window: Window<Mark>,
@@ -274,7 +275,7 @@ impl Settings {
             homing: None,
             asking: None,
             said: None,
-            marks: Vec::new(),
+            stops: Vec::new(),
             refused: Vec::new(),
             window,
             room: room.clone(),
@@ -481,8 +482,7 @@ impl Settings {
             let asking = self.asking.take()?;
             return (answer == 1).then_some(SettingsChoice::Act(asking.act));
         }
-        let at = self.marks.iter().position(|mark| Some(*mark) == self.mark());
-        let by = match () {
+        let (down, along) = match () {
             () if back => return Some(SettingsChoice::Close),
             () if key.matches("escape") => {
                 if let Some(first) = self.editing.take() {
@@ -520,7 +520,7 @@ impl Settings {
                 };
             }
             () if key.matches("enter") => {
-                if self.marks.is_empty() {
+                if self.stops.is_empty() {
                     return None;
                 }
                 return match self.mark()? {
@@ -582,16 +582,22 @@ impl Settings {
                     }
                 };
             }
-            () if key.matches("up") => -1,
-            () if key.matches("down") => 1,
+            () if key.matches("up") => (-1, 0),
+            () if key.matches("down") => (1, 0),
             () if self.page.is_none() => return Some(SettingsChoice::Typed),
+            () if key.matches("left") => (0, -1),
+            () if key.matches("right") => (0, 1),
             () => return None,
         };
-        let to = at.map_or(0, |at| at.saturating_add_signed(by).min(self.marks.len().saturating_sub(1)));
-        if let Some(mark) = self.marks.get(to).copied() {
+        if let Some(mark) = settings::stepped(&self.stops, self.mark(), down, along) {
             self.put(mark);
         }
         None
+    }
+
+    /// Whether a key can reach the mark among what was last drawn.
+    fn stops(&self, mark: Mark) -> bool {
+        self.stops.iter().flatten().any(|each| *each == mark)
     }
 
     fn mark(&self) -> Option<Mark> {
@@ -647,7 +653,7 @@ impl Settings {
                 }
             }
             Section::Updates => {
-                lines = self.updates.lines(&fit, (Act::StartupChecks, held.startup_checks));
+                lines = self.updates.lines(&fit, (held.startup_check, Act::StartupCheck));
             }
             Section::Accounts => lines = self.logins.lines(&held.providers, &self.sign_ins, &fit),
             Section::Providers => lines = self.providers(held, &fit, indexing),

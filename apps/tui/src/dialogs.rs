@@ -46,6 +46,8 @@ pub enum DialogOpen {
     FirstPermissions,
     /// At the section.
     Settings(Section),
+    /// Settings > Updates, at the page of the member named.
+    MachineUpdates(String),
     /// Settings, at adding the project to another machine.
     AddProject(ProjectAt),
     Private(ThreadAt, SendId),
@@ -56,7 +58,7 @@ impl DialogOpen {
     pub fn kind(&self) -> DialogKind {
         match self {
             Self::Chooser(..) | Self::FirstPermissions => DialogKind::Chooser,
-            Self::Settings(_) | Self::AddProject(_) => DialogKind::Settings,
+            Self::Settings(_) | Self::MachineUpdates(_) | Self::AddProject(_) => DialogKind::Settings,
             Self::Private(..) => DialogKind::Private,
             Self::Large(..) => DialogKind::Large,
         }
@@ -266,6 +268,11 @@ impl Dialogs {
             DialogOpen::FirstPermissions => self.chooser.open(app, Command::Mode, None, true, around),
             DialogOpen::Settings(section) => {
                 let chosen = self.settings.enter(section);
+                self.settings.chose(chosen)
+            }
+            DialogOpen::MachineUpdates(machine) => {
+                let chosen = self.settings.enter(Section::Updates);
+                self.settings.updates.show_machine(machine);
                 self.settings.chose(chosen)
             }
             DialogOpen::AddProject(project) => {

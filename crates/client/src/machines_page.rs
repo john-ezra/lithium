@@ -88,8 +88,8 @@ impl Asked {
 pub enum Leave {
     /// Back past the page's first view: to Settings where it was opened from there, and else away.
     Back,
-    /// Settings > Updates.
-    Updates,
+    /// Settings > Updates, at the page of the member named, where the page left is one member's.
+    Updates(Option<String>),
     /// Enabling the providers of the member named.
     Providers(String),
     CopyLink,
@@ -112,6 +112,8 @@ pub enum Row {
     Kind,
     Reachable,
     Startup,
+    /// The member's versions, release channel and updates, which Settings > Updates manages.
+    Updates,
     Code(u64),
     Request(u32),
     Switch(Switch),
@@ -841,7 +843,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 && !self.busy()
                 && (self.opened != Some(Destination::Add) || self.flow.offers_updates()) =>
             {
-                return Some(Leave::Updates);
+                return Some(Leave::Updates(self.shown_member().map(|member| member.name.clone())));
             }
             () if self.opened == Some(Destination::Add) => {
                 if !self.busy() {
@@ -921,6 +923,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 Some(Startup::Failed(_)) => self.startup = None,
                 _ => {}
             },
+            Some(Row::Updates) => return Some(Leave::Updates(Some(self.shown_member()?.name.clone()))),
             Some(Row::Switch(switch)) => self.turn(switch, asking),
             Some(Row::Open(Destination::Add)) => self.begin(Command::Pair, asking),
             Some(Row::Open(destination)) => {
@@ -1315,7 +1318,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
     }
 
     fn member_rows(&self) -> Vec<Row> {
-        let mut rows = vec![Row::Switch(Switch::On), Row::Switch(Switch::Kind), Row::Startup];
+        let mut rows = vec![Row::Switch(Switch::On), Row::Switch(Switch::Kind), Row::Startup, Row::Updates];
         if self.transfer_target().is_some() {
             rows.push(Row::TransferHub);
         }
@@ -1396,7 +1399,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 Some(Row::CopyLink) => Some("copy link"),
                 Some(Row::MakeLink) => Some("create link"),
                 Some(Row::Code(_)) => Some("revoke"),
-                Some(Row::Open(_)) => Some("open"),
+                Some(Row::Open(_) | Row::Updates) => Some("open"),
                 _ => None,
             };
             keys.extend(action.map(|action| Hint::own("enter", action)));
@@ -1709,6 +1712,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 Row::TransferHub => {
                     let to = vec![Cell::new(format!("to {name}"), Tone::Muted)];
                     lines.setting(Row::TransferHub, "Transfer hub", Width::Switch, to);
+                    continue;
+                }
+                Row::Updates => {
+                    let holds = vec![Cell::new("Versions, release channel and updates", Tone::Muted)];
+                    lines.setting(Row::Updates, "Updates", Width::Switch, holds);
                     continue;
                 }
                 _ => {

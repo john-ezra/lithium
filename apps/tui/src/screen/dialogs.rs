@@ -117,7 +117,7 @@ impl Screen {
 
     pub(super) fn put_up(&mut self, app: &App, kind: DialogKind) {
         if kind == DialogKind::Settings {
-            self.interface.refresh_startup_checks();
+            self.interface.refresh_startup_check();
         }
         self.cover.put_up(kind);
         self.tell_showing(app);
@@ -197,7 +197,7 @@ impl Screen {
                 self.interface.kept(),
                 &self.visibility,
             ),
-            startup_checks: self.interface.checks_updates_on_startup(),
+            startup_check: self.interface.startup_check(),
             mode: offered.as_ref().map(|offered| offered.default_mode).unwrap_or_default(),
             agents_start_fast: offered.as_ref().is_some_and(|offered| offered.agents_start_fast),
             writer: offered.and_then(|offered| offered.writer),
@@ -275,8 +275,8 @@ impl Screen {
                     DialogOutcome::Took
                 });
             }
-            Act::StartupChecks => {
-                if !self.interface.toggle_startup_checks() {
+            Act::StartupCheck(scope) => {
+                if !self.interface.set_startup_check(scope) {
                     self.dialogs.borrow_mut().settings.tell("Could not save startup checks. The setting is unchanged.");
                 }
             }

@@ -25,7 +25,7 @@ pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
 pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
 pub use sign_ins::{Reveal, Revealed, SignIns};
 pub use updates::{
-    Manage, Releases, STARTUP_CHECK_AFTER, UpdateReview, Updates, availability, found, package_versions,
+    Manage, Releases, STARTUP_CHECK_AFTER, Scope, UpdateReview, Updates, availability, found, package_versions,
 };
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
@@ -151,7 +151,7 @@ impl Section {
                 "sidebar",
             ],
             Section::Updates => {
-                &["check for updates", "check group on startup", "update channel", "stable", "dev", "version"]
+                &["check for updates", "check for updates on startup", "update channel", "stable", "dev", "version"]
             }
             Section::Keybindings => &["keys", "keybindings", "shortcuts", "help"],
             Section::Configuration => &[
@@ -300,6 +300,24 @@ pub enum Line<A> {
         said: String,
         chosen: bool,
     },
+    /// Choices side by side, each a button that acts as it is chosen, and what is said beside them.
+    Buttons {
+        buttons: Vec<(Mark<A>, String)>,
+        said: String,
+    },
+    /// A chart that takes no key: what heads each column, then its rows.
+    Chart {
+        columns: Vec<String>,
+        rows: Vec<ChartRow>,
+    },
+}
+
+/// A row of a [`Line::Chart`]: a cell under each heading, or under the first ones alone where it has no more to
+/// show, and what is said after them, where anything is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChartRow {
+    pub cells: Vec<String>,
+    pub said: String,
 }
 
 impl<A> Line<A> {
@@ -310,6 +328,53 @@ impl<A> Line<A> {
     pub fn setting(name: &str) -> Self {
         Self::Setting { name: name.to_owned(), source: None }
     }
+}
+
+impl<A: Copy + Eq> Line<A> {
+    /// What the row is chosen by: one mark where it is a choice, and one for each button of a row of them.
+    pub fn marks(&self) -> Vec<Mark<A>> {
+        match self {
+            Self::Choice { mark, .. } => vec![*mark],
+            Self::Buttons { buttons, .. } => buttons.iter().map(|(mark, _)| *mark).collect(),
+            Self::Heading(_) | Self::Setting { .. } | Self::Said(_) | Self::Status { .. } | Self::Chart { .. } => {
+                Vec::new()
+            }
+        }
+    }
+
+    /// The marks of each row that takes a key, in order.
+    pub fn stops(lines: &[Self]) -> Vec<Vec<Mark<A>>> {
+        lines.iter().map(Self::marks).filter(|marks| !marks.is_empty()).collect()
+    }
+}
+
+/// Where the arrows take the mark among [`Line::stops`]: `down` rows on, to the first button where that is a row of
+/// them, or `along` buttons on in the row it is at. The first of all where nothing of them is marked.
+pub fn stepped<A: Copy + Eq>(
+    stops: &[Vec<Mark<A>>],
+    at: Option<Mark<A>>,
+    down: isize,
+    along: isize,
+) -> Option<Mark<A>> {
+    let first = stops.first().and_then(|row| row.first()).copied();
+    let found = stops.iter().enumerate().find_map(|(row, marks)| {
+        let beside = marks.iter().position(|mark| Some(*mark) == at)?;
+        Some((row, beside))
+    });
+    let Some((row, beside)) = found else { return first };
+    if along != 0 {
+        let marks = &stops[row];
+        return marks.get(beside.saturating_add_signed(along).min(marks.len() - 1)).copied();
+    }
+    let to = row.saturating_add_signed(down).min(stops.len() - 1);
+    if to == row { at } else { stops[to].first().copied() }
+}
+
+/// The arrows that move the mark from where it is among [`Line::stops`], as the keys line names them: left and right
+/// too where it is at one of several buttons in a row.
+pub fn arrows<A: Copy + Eq>(stops: &[Vec<Mark<A>>], at: Option<Mark<A>>) -> &'static str {
+    let beside = stops.iter().any(|row| row.len() > 1 && at.is_some_and(|at| row.contains(&at)));
+    if beside { "←→↑↓" } else { "↑↓" }
 }
 
 /// What a choosable row is.

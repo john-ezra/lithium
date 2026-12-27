@@ -2,7 +2,9 @@
 //! the same: in `interface.json`, `every_project` whether the list shows a folder for each project, `loaded_skills`
 //! whether details list skills (on by default), `readable_line_length` whether a thread keeps to the lane (on by
 //! default), `update_channel` the release channel this machine's daemon chose (Stable by default),
-//! `check_updates_on_startup` whether opening an interface checks the group (off by default), and `last_project` the
+//! `check_updates_on_startup` whether opening an interface checks the group for updates (off by default), which is
+//! all an interface from before the choice had three values reads and writes, `startup_update_check` what is checked
+//! where that is off, `machine` for this machine alone and nothing where it is missing, and `last_project` the
 //! project the user last sent a message in, which an unreadable one leaves as none. `setup` is present only while
 //! first-run setup is unfinished. In `tool-calls`, as
 //! one word, which tool calls a conversation shows. A key that is missing, or a file that is missing, cannot be read,
@@ -17,6 +19,7 @@ use crate::data::{Channel, Profile, ToolCalls};
 use crate::files::write_whole;
 use crate::home::LastProject;
 use crate::local::edit_interface;
+use crate::settings::Scope;
 use crate::welcome::Setup;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -36,6 +39,8 @@ struct KeptFile {
     update_channel: Option<Channel>,
     #[serde(default)]
     check_updates_on_startup: bool,
+    #[serde(default, deserialize_with = "startup_check", skip_serializing_if = "Option::is_none")]
+    startup_update_check: Option<Scope>,
     #[serde(default = "on")]
     readable_line_length: bool,
     #[serde(default, deserialize_with = "last_project", skip_serializing_if = "Option::is_none")]
@@ -50,6 +55,11 @@ fn on() -> bool {
     true
 }
 
+/// As [`last_project`].
+fn startup_check<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Scope>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
+}
+
 /// So that one it cannot read costs none of the rest.
 fn last_project<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<LastProject>, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
@@ -62,6 +72,7 @@ impl Default for KeptFile {
             loaded_skills: true,
             update_channel: None,
             check_updates_on_startup: false,
+            startup_update_check: None,
             readable_line_length: true,
             last_project: None,
             setup: None,
@@ -74,6 +85,15 @@ impl KeptFile {
     fn read(state: &Path) -> Self {
         let text = std::fs::read_to_string(state.join(INTERFACE)).ok();
         text.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    }
+
+    /// The earlier key says whether the group is checked, whichever interface wrote it last, so the two never
+    /// disagree for long: an earlier interface that switches it leaves the newer key as it was.
+    fn startup_check(&self) -> Option<Scope> {
+        match self.check_updates_on_startup {
+            true => Some(Scope::Group),
+            false => self.startup_update_check.filter(|scope| *scope == Scope::Machine),
+        }
     }
 }
 
@@ -159,25 +179,30 @@ impl Kept {
         self.kept.update_channel.unwrap_or_default()
     }
 
-    pub fn checks_updates_on_startup(&self) -> bool {
-        self.kept.check_updates_on_startup
+    /// Which machines opening an interface checks for updates, none where it checks nothing.
+    pub fn startup_check(&self) -> Option<Scope> {
+        self.kept.startup_check()
     }
 
     /// Reads the choice again, as another app may have changed it.
-    pub fn refresh_startup_checks(&mut self) -> bool {
-        self.kept.check_updates_on_startup =
-            self.state.as_deref().is_some_and(|state| KeptFile::read(state).check_updates_on_startup);
-        self.kept.check_updates_on_startup
+    pub fn refresh_startup_check(&mut self) -> Option<Scope> {
+        let read = self.state.as_deref().map(KeptFile::read).unwrap_or_default();
+        self.kept.startup_update_check = read.startup_update_check;
+        self.kept.check_updates_on_startup = read.check_updates_on_startup;
+        self.startup_check()
     }
 
     /// Whether it was written; a choice not written is left as it was.
-    pub fn toggle_startup_checks(&mut self) -> bool {
-        let enabled = !self.kept.check_updates_on_startup;
-        if !self.write(|kept| kept.check_updates_on_startup = enabled) {
-            return false;
+    pub fn set_startup_check(&mut self, scope: Option<Scope>) -> bool {
+        let change = |kept: &mut KeptFile| {
+            kept.startup_update_check = scope.filter(|scope| *scope == Scope::Machine);
+            kept.check_updates_on_startup = scope == Some(Scope::Group);
+        };
+        let written = self.write(change);
+        if written {
+            change(&mut self.kept);
         }
-        self.kept.check_updates_on_startup = enabled;
-        true
+        written
     }
 
     /// The project the user last sent a message in, from which home places a new thread.
