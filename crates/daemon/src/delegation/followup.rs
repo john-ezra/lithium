@@ -1,5 +1,10 @@
 //! A message to a child whose every task has ended, from the user or from its parent, starts a new task of the
 //! parent's. A message from any other agent, of this machine or another, is the child's alone.
+//!
+//! A child here is a thread one of this machine's threads delegated to. A thread another machine delegated to is an
+//! ordinary thread of this one, with no parent this daemon knows of, so a message the user types in it is that
+//! thread's alone, by design: only the parent's machine keeps the parent's tasks, and it starts one for the parent's
+//! own message alone, in [`super::remote::Reached::send`].
 
 use super::follow;
 use crate::daemon::Daemon;
