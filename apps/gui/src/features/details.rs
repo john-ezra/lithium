@@ -470,16 +470,18 @@ impl Pen<'_, '_> {
         }
     }
 
-    /// As the terminal's column lists them: the threads delegated or forked from and those delegated to that still
-    /// run, under a heading that counts those running, then the previous agents behind a heading that shows them.
+    /// As the terminal's column lists them: under a heading that counts those running and stands while the thread has
+    /// any agent, the threads delegated or forked from and those delegated to that still run, then the previous agents
+    /// behind a row that shows them.
     fn agents(&mut self) {
         let Some((lineage, previous_open, turn)) = self.agents else { return };
         let listed: Vec<(&Agent, bool)> = lineage.listed().collect();
-        if !listed.is_empty() {
-            let heading = div().font_weight(FontWeight::SEMIBOLD).child(lineage.heading());
-            self.row(true, spread(heading, None::<Div>), None);
-            self.entries(&listed, lineage.most_listed(), AgentGroup::Active, turn);
+        if listed.is_empty() && lineage.previous.is_empty() {
+            return;
         }
+        let heading = div().font_weight(FontWeight::SEMIBOLD).child(lineage.heading());
+        self.row(true, spread(heading, None::<Div>), None);
+        self.entries(&listed, lineage.most_listed(), AgentGroup::Active, turn);
         if lineage.previous.is_empty() {
             return;
         }
@@ -489,7 +491,7 @@ impl Pen<'_, '_> {
         let said = lineage.previous_said(previous_open).into_iter();
         let said = said.map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
         let right = div().flex().gap(UNIT * 2.).children(said);
-        self.row(listed.is_empty(), spread(name, Some(right)), Some(Choice::Run(Command::PreviousAgents)));
+        self.row(false, spread(name, Some(right)), Some(Choice::Run(Command::PreviousAgents)));
         if previous_open {
             let previous: Vec<(&Agent, bool)> = lineage.previous.iter().map(|agent| (agent, false)).collect();
             self.entries(&previous, agents::FIRST_SHOWN, AgentGroup::Previous, turn);
