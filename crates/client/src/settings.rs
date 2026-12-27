@@ -22,7 +22,7 @@ mod updates;
 
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
-pub use pages::{Fit, General, Host, OwnColors, Providers, general, providers, threads};
+pub use pages::{Fit, General, Host, Providers, general, providers, threads};
 pub use sign_ins::{Reveal, Revealed, SignIns};
 pub use updates::{
     Manage, Releases, STARTUP_CHECK_AFTER, Scope, UpdateReview, Updates, availability, found, package_versions,
@@ -300,18 +300,14 @@ pub enum Line<A> {
         said: String,
         chosen: bool,
     },
-    /// Buttons side by side that each act, the arrows moving the mark among them, and what is said beside them.
+    /// Buttons side by side, after what the row is named, where it is, and before what is said beside them. Each
+    /// acts, and the arrows move the mark among them. Where they are a setting's values, the one in force, if any
+    /// is, is told from the rest, and the mark comes to the row at it.
     Buttons {
-        buttons: Vec<(Mark<A>, String)>,
-        said: String,
-    },
-    /// The values of a setting as buttons side by side, after what the row is named, where it is. The one in force,
-    /// if any is, is told from the rest, and the mark comes to the row at it. The arrows move the mark among them as
-    /// among buttons, and choosing the one marked puts it in force.
-    Values {
         name: String,
-        values: Vec<(Mark<A>, String)>,
-        chosen: Option<usize>,
+        buttons: Vec<(Mark<A>, String)>,
+        in_force: Option<usize>,
+        said: String,
     },
     /// A chart that takes no key: what heads each column, then its rows.
     Chart {
@@ -336,6 +332,11 @@ impl<A> Line<A> {
     pub fn setting(name: &str) -> Self {
         Self::Setting { name: name.to_owned(), source: None }
     }
+
+    /// The values of a setting as buttons, under [`Line::Setting`] or after what the row is named.
+    pub fn values(name: &str, values: Vec<(Mark<A>, String)>, in_force: Option<usize>) -> Self {
+        Self::Buttons { name: name.to_owned(), buttons: values, in_force, said: String::new() }
+    }
 }
 
 /// A row that takes a key: what marks it, side by side where there are several, and which of them the mark comes to
@@ -358,8 +359,7 @@ impl<A: Copy + Eq> Line<A> {
         let marks = |buttons: &[(Mark<A>, String)]| buttons.iter().map(|(mark, _)| *mark).collect();
         let (marks, lands): (Vec<_>, _) = match self {
             Self::Choice { mark, .. } => (vec![*mark], 0),
-            Self::Buttons { buttons, .. } => (marks(buttons), 0),
-            Self::Values { values, chosen, .. } => (marks(values), chosen.unwrap_or(0)),
+            Self::Buttons { buttons, in_force, .. } => (marks(buttons), in_force.unwrap_or(0)),
             Self::Heading(_) | Self::Setting { .. } | Self::Said(_) | Self::Status { .. } | Self::Chart { .. } => {
                 return None;
             }
@@ -381,6 +381,11 @@ impl<A: Copy + Eq> Line<A> {
 /// Where the mark begins among the rows that take a key: where it comes to the first of them.
 pub fn first<A: Copy + Eq>(stops: &[Stop<A>]) -> Option<Mark<A>> {
     stops.first().map(|stop| stop.marks[stop.lands])
+}
+
+/// Where the mark comes to the row it is at, for a choice that takes its own button away.
+pub fn landing<A: Copy + Eq>(stops: &[Stop<A>], at: Mark<A>) -> Option<Mark<A>> {
+    stops.iter().find(|stop| stop.holds(at)).map(|stop| stop.marks[stop.lands])
 }
 
 /// Where the arrows take the mark among [`Line::stops`]: `down` rows on, or `along` the buttons of the row it is at.
@@ -448,6 +453,11 @@ pub enum Choice {
 }
 
 impl Choice {
+    /// Whether choosing it takes its own button away, so that the mark goes to another of its row first.
+    pub fn leaves(self) -> bool {
+        matches!(self, Choice::ResetPreference(_))
+    }
+
     /// What the group is asked, where the choice is a shared preference and the group lists them: `group_defaults` as
     /// [`Choice::EditGroup`] last chose, with the group's presets by name.
     pub fn preference(self, group_defaults: bool, presets: &[String]) -> Option<PreferenceAction> {

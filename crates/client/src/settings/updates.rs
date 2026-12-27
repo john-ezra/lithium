@@ -782,7 +782,12 @@ impl<T: Copy + Eq> Updates<T> {
                 () if current == all => "Up to date".to_owned(),
                 () => format!("{current} of {all} machines up to date"),
             };
-            lines.push(Line::Buttons { buttons: scopes.iter().map(button).collect(), said: found });
+            lines.push(Line::Buttons {
+                name: String::new(),
+                buttons: scopes.iter().map(button).collect(),
+                in_force: None,
+                said: found,
+            });
 
             let offer = here.and_then(|row| row.status.as_ref()).and_then(|status| status.update.as_ref());
             let reopens = here.and_then(|row| row.status.as_ref()).is_some_and(reopen);
@@ -831,11 +836,7 @@ impl<T: Copy + Eq> Updates<T> {
         lines.push(Line::Heading("Check for updates on startup".into()));
         let scopes = [None, Some(Scope::Machine), Some(Scope::Group)];
         let value = |scope: Option<Scope>| (Mark::Act(set_startup(scope)), scope.map_or("Off", Scope::name).to_owned());
-        lines.push(Line::Values {
-            name: String::new(),
-            values: scopes.map(value).into(),
-            chosen: scopes.iter().position(|scope| *scope == startup),
-        });
+        lines.push(Line::values("", scopes.map(value).into(), scopes.iter().position(|scope| *scope == startup)));
         lines
     }
 
@@ -907,9 +908,5 @@ fn choice<A: From<Manage>>(action: Manage, name: &str, said: impl Into<String>) 
 fn channels<A: From<Manage>>(name: &str, only: Option<usize>, current: Option<Channel>) -> Line<A> {
     let channels = [Channel::Stable, Channel::Dev];
     let value = |channel: Channel| (Mark::Act(Manage::Choose(only, channel).into()), format!("{channel:?}"));
-    Line::Values {
-        name: name.into(),
-        values: channels.map(value).into(),
-        chosen: channels.iter().position(|channel| Some(*channel) == current),
-    }
+    Line::values(name, channels.map(value).into(), channels.iter().position(|channel| Some(*channel) == current))
 }

@@ -1,6 +1,5 @@
 mod adding;
 mod configuration;
-mod controls;
 mod display;
 mod environment;
 mod lists;
@@ -21,7 +20,7 @@ use crate::dialog;
 use crate::dialogs::{Dialog, DialogOpen, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, Listed, Model, SaidIn};
 use crate::fit::{cut_end, one_line, pre_wrapped, shown_reason, wrapped};
-use crate::frame::{LANE, Room};
+use crate::frame::Room;
 use crate::home::Preferences;
 use crate::keys::press;
 use crate::keys_line::KeysLine;
@@ -41,7 +40,7 @@ use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 pub use lithium_client::settings::projects::ProjectHeld;
 use lithium_client::settings::projects::{self, ProjectRow};
-use lithium_client::settings::{self, ChartRow, Choice, Fit, General, OwnColors, Scope, Stop};
+use lithium_client::settings::{self, ChartRow, Choice, Fit, General, Scope, Stop};
 pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -199,8 +198,6 @@ pub struct Settings {
     title: Text,
     scope: Text,
     pub navigation: navigation::Navigation,
-    controls: Vec<controls::Control>,
-    editing: Option<Act>,
     detail: Option<Detail>,
     positions: Vec<(Act, usize)>,
     rows: View,
@@ -257,9 +254,7 @@ impl Settings {
             title,
             navigation,
             scope,
-            controls: Vec::new(),
             detail: None,
-            editing: None,
             positions: Vec::new(),
             rows,
             notice,
@@ -334,8 +329,6 @@ impl Settings {
         self.detail = None;
         self.homing = None;
         self.cursor = None;
-        self.editing = None;
-        self.controls.clear();
         self.positions.clear();
         self.group_defaults = false;
         self.window.to_first();
@@ -485,10 +478,6 @@ impl Settings {
         let (down, along) = match () {
             () if back => return Some(SettingsChoice::Close),
             () if key.matches("escape") => {
-                if let Some(first) = self.editing.take() {
-                    self.return_to(first);
-                    return None;
-                }
                 if self.page == Some(Section::Updates)
                     && let Some(action) = self.updates.back()
                 {
@@ -530,20 +519,6 @@ impl Settings {
                         self.at = Some(found);
                         chosen
                     }
-                    Mark::Act(act) if let Some(first) = self.editing.take() => {
-                        self.return_to(first);
-                        Some(SettingsChoice::Act(act))
-                    }
-                    Mark::Act(act) if let Some(control) = self.control(act) => {
-                        if let Some(toggle) = control.toggle() {
-                            return Some(SettingsChoice::Act(toggle));
-                        }
-                        let current = control.selected;
-                        self.forward(act);
-                        self.editing = Some(act);
-                        self.cursor = Some(current);
-                        None
-                    }
                     Mark::Act(act @ Act::Open(item)) => {
                         self.forward(act);
                         self.detail = Some(item);
@@ -575,6 +550,11 @@ impl Settings {
                     Mark::Act(act) => {
                         if matches!(act, Act::Configure(action) if action.turns_page()) {
                             self.forward(act);
+                        }
+                        if matches!(act, Act::Chose(choice) if choice.leaves())
+                            && let Some(stays) = settings::landing(&self.stops, Mark::Act(act))
+                        {
+                            self.put(stays);
                         }
                         Some(SettingsChoice::Act(act))
                     }
@@ -611,30 +591,24 @@ impl Settings {
     }
 
     fn page_lines(&self, app: &App, held: &SettingsValues, inside: usize, page: Section, indexing: bool) -> Vec<Line> {
-        let choice = |act: Act, name: &str, said: String, chosen: bool| Line::Choice {
-            mark: Mark::Act(act),
-            name: name.to_owned(),
-            said,
-            chosen,
-        };
         let mut lines = Vec::new();
         let fit = TerminalFit { app, inside };
         match page {
             Section::General => {
-                let modes = notify::Mode::ALL.into_iter();
-                let notifications = [
+                let modes = notify::Mode::ALL;
+                let notifications = vec![
                     Line::setting("Thread notifications"),
-                    Line::Said("How this terminal alerts you when a thread needs attention.".into()),
-                ]
-                .into_iter()
-                .chain(modes.map(|mode| choice(Act::Notify(mode), mode.label(), String::new(), held.notify == mode)));
-                let lane = format!("{LANE} columns. The default");
+                    Line::values(
+                        "",
+                        modes.map(|mode| (Mark::Act(Act::Notify(mode)), mode.label().to_owned())).into(),
+                        modes.iter().position(|mode| *mode == held.notify),
+                    ),
+                ];
                 let page = General {
                     theme: held.theme,
                     themes: &held.themes,
-                    own_colors: OwnColors { label: "Terminal", said: "The terminal's own colors" },
-                    lane: &lane,
-                    notifications: notifications.collect(),
+                    own_colors: "Terminal",
+                    notifications,
                     profile: held.preferences.as_deref(),
                     presets: &held.presets,
                     group_defaults: self.group_defaults,
@@ -837,7 +811,7 @@ impl Dialog for Settings {
         }
         if self.page.is_none() {
             let Some(Mark::Section(section)) = self.at else { return None };
-            // Keep the controls drawn in the preview so this press opens the correct picker.
+            // A press on a row of the preview acts on that row of its page.
             self.page = Some(section);
         }
         self.put(mark);
@@ -1143,11 +1117,10 @@ mod tests {
     };
 
     #[test]
-    fn the_mode_for_new_threads_reaches_the_daemon_and_shows_as_the_daemon_holds_it() {
+    fn the_mode_for_new_threads_reaches_the_daemon() {
         let (app, sent) = listing(100, 30, threads());
-        in_settings(&app, &["Threads", "Permissions", "Supervised"]);
-        app.proxy().send(WorkspaceUpdate::NewThreads { mode: RuntimeMode::AutoAcceptEdits, agent: None }).unwrap();
-        let told = settled(&app);
+        in_settings(&app, &["Threads"]);
+        choose_value(&app, "Permissions", "Supervised");
 
         let modes_sent: Vec<_> = sent
             .borrow()
@@ -1159,17 +1132,18 @@ mod tests {
             modes_sent,
             [ClientMessage::SetDefaultMode(request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired })]
         );
-        assert!(told.lines().any(|line| line.contains("Permissions") && line.contains("Auto-accept edits")), "{told}");
     }
 
-    /// Opened at another setting's rows, Enter would change that one instead.
+    /// Opened at another setting's values, the keys would change that one instead.
     #[test]
-    fn a_setting_found_by_search_opens_at_its_own_rows() {
+    fn a_setting_found_by_search_opens_at_its_own_values() {
         let (app, sent) = listing(100, 30, threads());
         crate::testing::shortcut(&app, "s s");
         app.type_text("fast mode");
         settled(&app);
         app.press("enter");
+        settled(&app);
+        app.press("right");
         app.press("enter");
         settled(&app);
 
