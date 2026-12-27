@@ -94,6 +94,7 @@ use lithium_client::data::{ItemId, OrganizeAction, SendId, Upload};
 use lithium_client::keys::PaneKeys;
 use lithium_client::listing::DraftId;
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::palette::Tone;
 use lithium_client::panes::FileId;
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
@@ -238,6 +239,26 @@ pub enum Word {
     ShowLine(FileId, u32),
     /// The user's editor here had the file at this path, and may have changed it: a pane showing it reads it again.
     Edited(PathBuf),
+}
+
+/// Said of the key or click just made, where the user is, until the next one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remark {
+    pub said: String,
+    pub tone: Tone,
+}
+
+impl Remark {
+    /// Of something done as asked, rather than refused.
+    pub fn done(said: impl Into<String>) -> Self {
+        Self { said: said.into(), tone: Tone::Muted }
+    }
+}
+
+impl<S: Into<String>> From<S> for Remark {
+    fn from(said: S) -> Self {
+        Self { said: said.into(), tone: Tone::Error }
+    }
 }
 
 /// A place with a notice line of its own, which a view elsewhere says something in.
@@ -452,6 +473,8 @@ pub enum Ask {
     },
     /// Said on the page, under its bar.
     Note(String),
+    /// Said of the key or click just made, where the user is, until the next one.
+    Remark(Remark),
     /// What is said on the page, or on a side chat's, goes.
     ClearNotes(Page),
     /// Said of the thread: on the page where it shows, on its own where it is a side chat, and else kept until it shows.
@@ -556,8 +579,8 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
     }
 
     /// Why the command cannot run, as its own rule says it, where it has one: a slash command's, as the message box
-    /// that would send it says. Search shows it where the command does not work. `None`, the default, leaves search
-    /// to say why.
+    /// that would send it says, or the thread's it acts on. Search and the leader's list say it where the command does
+    /// not work. `None`, the default, leaves search to say why.
     fn why_not(&self, _command: Command, _cx: &App) -> Option<&'static str> {
         None
     }

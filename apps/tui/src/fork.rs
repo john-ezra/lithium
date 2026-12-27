@@ -9,7 +9,7 @@ use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
-use lithium_client::data::{ItemId, Thread, ThreadId};
+use lithium_client::data::{Action, ItemId, Thread, ThreadId};
 use lithium_client::fork::{self, SAID, TITLE};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::link::DROPPED;
@@ -200,6 +200,10 @@ impl Feature for Fork {
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
         let thread = model.shown().and_then(|shown| model.thread(shown));
         thread.is_some_and(|thread| fork::available(&thread, model.reachable()))
+    }
+
+    fn why_not(&self, _: &App, _: Command, model: &Model) -> Option<&'static str> {
+        model.thread(model.shown().filter(|_| model.reachable())?)?.refuses(Action::Fork)
     }
 
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {

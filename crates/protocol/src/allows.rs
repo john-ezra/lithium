@@ -65,6 +65,13 @@ impl OrganizeAction {
 pub const SETTLING_WHILE_RUNNING: &str = "it is still running. Stop it before settling.";
 /// As [`SETTLING_WHILE_RUNNING`] is.
 pub const ARCHIVING_WHILE_RUNNING: &str = "it is still running. Stop it before archiving.";
+const ARCHIVED: &str = "it is archived: unarchive it first";
+const SETTLING_WHILE_ASKING: &str = "it is waiting on an approval or question. Answer it before settling.";
+const SETTLING_WITH_QUEUE: &str = "it has a queued message. Send it or remove it from the queue before settling.";
+const ARCHIVING_WITH_TASKS: &str = "it has running delegated tasks. Wait for them or cancel them before archiving.";
+const UNREAD: &str = "it is unread already";
+const MARKING_WHILE_RUNNING: &str = "it is still running";
+const MOVING_WHILE_RUNNING: &str = "it still has work in progress. Finish or stop it first.";
 
 impl Thread {
     pub fn allows(&self, action: Action) -> bool {
@@ -99,25 +106,19 @@ impl Thread {
             Action::SideChat if self.side_chat_of().is_some() => "a side chat cannot start a side chat of its own",
             Action::Archive if archived => "it is archived already",
             Action::Unarchive if !archived => "it is not archived",
-            Action::Pin | Action::Settle | Action::Unsettle if archived => "it is archived: unarchive it first",
-            Action::Settle if self.state() == ThreadState::Asking => {
-                "it is waiting on an approval or question. Answer it before settling."
-            }
+            Action::Pin | Action::Settle | Action::Unsettle if archived => ARCHIVED,
+            Action::Settle if self.state() == ThreadState::Asking => SETTLING_WHILE_ASKING,
             Action::Settle if self.running_turn.is_some() => SETTLING_WHILE_RUNNING,
-            Action::Settle if !self.waiting.is_empty() => {
-                "it has a queued message. Send it or remove it from the queue before settling."
-            }
+            Action::Settle if !self.waiting.is_empty() => SETTLING_WITH_QUEUE,
             Action::Archive if works => ARCHIVING_WHILE_RUNNING,
-            Action::Archive if self.tasks_running() > 0 => {
-                "it has running delegated tasks. Wait for them or cancel them before archiving."
-            }
+            Action::Archive if self.tasks_running() > 0 => ARCHIVING_WITH_TASKS,
             Action::MarkUnread if self.ended.is_none() => "none of its turns has ended",
             // Marked or not while it runs, it shows as unread once it settles.
             Action::MarkUnread if !matches!(self.state(), ThreadState::Idle | ThreadState::Failed) => {
-                "it is still running"
+                MARKING_WHILE_RUNNING
             }
-            Action::MarkUnread if self.seen != self.ended => "it is unread already",
-            Action::ChangeProject if works => "it still has work in progress. Finish or stop it first.",
+            Action::MarkUnread if self.seen != self.ended => UNREAD,
+            Action::ChangeProject if works => MOVING_WHILE_RUNNING,
             Action::Watch if self.delegated_from.is_some() => "A child thread does not watch pull requests.",
             Action::Watch if settled || archived => {
                 "This thread is settled or archived, so it cannot watch pull requests."
@@ -176,5 +177,28 @@ impl ThreadSummary {
     /// As [`Thread::allows`] says, for the actions [`Action::LISTED`] names; no other.
     pub fn allows(&self, action: Action) -> bool {
         self.allowed.contains(&action)
+    }
+
+    /// Why the thread does not allow it, as [`Thread::refuses`] says of the thread itself. The list is told what is
+    /// allowed and not why, so this names the one reason left by what else it is told. `None` where it is allowed, or
+    /// where the list is told too little to say.
+    pub fn refuses(&self, action: Action) -> Option<&'static str> {
+        if self.allows(action) {
+            return None;
+        }
+        Some(match action {
+            Action::Pin | Action::Settle | Action::Unsettle if self.place.archived.is_some() => ARCHIVED,
+            Action::Settle if self.state == ThreadState::Asking => SETTLING_WHILE_ASKING,
+            Action::Settle if matches!(self.state, ThreadState::Idle | ThreadState::Failed) => SETTLING_WITH_QUEUE,
+            Action::Settle => SETTLING_WHILE_RUNNING,
+            Action::Archive if self.tasks_running > 0 && self.state != ThreadState::Working => ARCHIVING_WITH_TASKS,
+            Action::Archive => ARCHIVING_WHILE_RUNNING,
+            Action::MarkUnread if self.unseen => UNREAD,
+            Action::MarkUnread if !matches!(self.state, ThreadState::Idle | ThreadState::Failed) => {
+                MARKING_WHILE_RUNNING
+            }
+            Action::ChangeProject => MOVING_WHILE_RUNNING,
+            _ => return None,
+        })
     }
 }

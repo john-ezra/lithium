@@ -529,12 +529,11 @@ impl Dialog for Actions {
 
 impl Feature for Actions {
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
-        model.shown().is_some() && !model.alone()
+        model.shown().is_some() && !model.alone() && model.reachable()
     }
 
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
-        let model = cx.model();
-        let Some(thread) = model.shown().filter(|_| model.reachable()) else { return };
+        let Some(thread) = cx.model().shown() else { return };
         self.show(thread, cx);
         cx.cover(DialogKind::Actions);
     }

@@ -268,11 +268,18 @@ impl PageFacts {
     }
 }
 
-/// Said under the page's bar.
+/// Said under the page's bar, or, of the key just pressed, over the pane that has the keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
     pub said: String,
     pub tone: Tone,
+}
+
+impl Note {
+    /// Of something done as asked, rather than refused or failed.
+    pub fn done(said: impl Into<String>) -> Self {
+        Self { said: said.into(), tone: Tone::Muted }
+    }
 }
 
 impl From<String> for Note {

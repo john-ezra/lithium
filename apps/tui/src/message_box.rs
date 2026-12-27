@@ -347,8 +347,8 @@ impl MessageBox {
         cx.queue(Ask::ClearNotes);
         match typed {
             Typed::Sent => {}
-            Typed::Refused(name) => cx.note(format!("Lithium has no /{name} command")),
-            Typed::Unavailable(why) => cx.note(why.to_owned()),
+            Typed::Refused(name) => cx.remark(format!("Lithium has no /{name} command").into()),
+            Typed::Unavailable(why) => cx.remark(why.to_owned().into()),
             Typed::Carried(Command::Rename, title) if !title.is_empty() => {
                 let Some(thread) = cx.model().shown() else { return true };
                 cx.queue(Ask::Rename { thread, title: title.to_owned() });
@@ -356,7 +356,7 @@ impl MessageBox {
             }
             Typed::Carried(Command::SideChat, rest) if !rest.is_empty() => self.side_chat(Some(rest), cx),
             Typed::Carried(command @ (Command::Handoff | Command::Compact), rest) if !rest.is_empty() => {
-                cx.note(format!("Use /{} on its own", slash::name(command).unwrap()));
+                cx.remark(format!("Use /{} on its own", slash::name(command).unwrap()).into());
             }
             Typed::Carried(command @ (Command::Handoff | Command::Compact), rest) => {
                 Self::directive(command, rest, true, cx);
@@ -474,6 +474,13 @@ impl Feature for MessageBox {
             Command::OpenImage => pictures::opens(&model.draft()),
             command if slash::name(command).is_some() => slash::reason(command, model).is_none(),
             command => stands(model, &self.text()).available(command),
+        }
+    }
+
+    fn why_not(&self, _: &App, command: Command, model: &Model) -> Option<&'static str> {
+        match slash::name(command) {
+            Some(_) => slash::reason(command, model),
+            None => stands(model, &self.text()).refuses(command),
         }
     }
 

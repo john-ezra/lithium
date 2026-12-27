@@ -26,7 +26,7 @@ use crate::details::{self, Details};
 use crate::dialog;
 use crate::dialogs::Dialogs;
 use crate::feature::{self, Ask, Context, Feature, Lent, Listed, Model, SaidIn, Standing};
-use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason};
+use crate::fit::{cut_end, folder_as_shown, one_line, shown_reason, wrapped};
 use crate::focus::{Cover, KeyedPane, Layer, Stack, pane_keys};
 use crate::frame::{self, Columns, Room};
 use crate::interface::Interface;
@@ -715,7 +715,7 @@ impl Screen {
             return true;
         }
         self.touch(app);
-        self.panes.clear_refusal();
+        self.panes.clear_remark();
         if self.confirming.asks() {
             self.confirming_key(app, key);
             return true;
@@ -773,8 +773,7 @@ impl Screen {
                     && self.works(app, Command::Quit)
                     && let Some(quit) = bindings.borrow().key_of(Command::Quit, |_| true)
                 {
-                    self.note(format!("{quit} quits Lithium."));
-                    self.marks.page(app);
+                    self.remark(app, format!("{quit} quits Lithium."));
                 }
                 false
             }
@@ -819,7 +818,7 @@ impl Screen {
         };
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.panes.clear_refusal();
+                self.panes.clear_remark();
                 self.pressed = Some((MouseButton::Left, on, (event.x, event.y)));
                 if let Some(pane) = self.pane_at(event) {
                     self.keys_to(app, pane);
@@ -1284,18 +1283,21 @@ impl Screen {
         }
     }
 
+    /// Whether the pane with the keys or `owner`'s own feature answers for the command, or neither, as the keys or the
+    /// page have them.
+    fn answers(&self, owner: Owner, command: Command, seat: Seat) -> Option<Answers<Companion>> {
+        let past_a_terminal = matches!(command, Command::Settle | Command::ToggleRead | Command::Stop);
+        match seat {
+            // What the page itself shows answers for its own commands, but a pane's commands are the pane's either way.
+            Seat::Page if owner != Owner::Pane => Some(Answers::Owner),
+            _ if past_a_terminal && self.stack().in_terminal() => Some(Answers::Owner),
+            _ => Answers::of(owner, command, self.keyed()),
+        }
+    }
+
     /// The feature that answers for `owner`'s `command`, as the keys or the page have them.
     fn instance(&self, owner: Owner, command: Command, seat: Seat) -> Option<Instance> {
-        // What the page itself shows answers for its own commands, but a pane's commands are the pane's either way.
-        let answers = match seat {
-            Seat::Page if owner != Owner::Pane => Answers::Owner,
-            _ if self.stack().in_terminal()
-                && matches!(command, Command::Settle | Command::ToggleRead | Command::Stop) =>
-            {
-                Answers::Owner
-            }
-            _ => Answers::of(owner, command, self.keyed())?,
-        };
+        let answers = self.answers(owner, command, seat)?;
         match (owner, answers) {
             (_, Answers::Pane(pane)) => self.companions.opened(pane).map(Instance::Pane),
             (Owner::Shell | Owner::Pane, Answers::Owner) => None,
@@ -1464,6 +1466,7 @@ impl Screen {
                     self.keys_to(app, Pane::Thread);
                 }
                 Ask::Note(note) => self.note_on(app, chat, note),
+                Ask::Remark(said) => self.remark(app, said),
                 Ask::Typed => {
                     self.mark_editing(app, chat);
                     self.follow_box(app, chat);
@@ -1524,9 +1527,9 @@ impl Screen {
                 }
                 Ask::Directive { thread, command, text, from_box } => {
                     if thread != self.thread_of(chat) {
-                        self.note_on(app, chat, "The thread changed. Choose the action again.".to_owned());
+                        self.remark(app, "The thread changed. Choose the action again.".to_owned());
                     } else if let Some(reason) = crate::slash::reason(command, &self.model_of(chat)) {
-                        self.note_on(app, chat, reason.to_owned());
+                        self.remark(app, reason.to_owned());
                     } else if let Some(id) = thread {
                         match self.daemons.send_command(id, text) {
                             Ok(sent) => {
@@ -1951,13 +1954,9 @@ impl Screen {
         };
         let (were, shows) = (columns(self.columns), self.interface.toggle(column));
         self.frame(app);
-        let said = (columns(self.columns) == were).then(|| column_said(column, shows));
-        self.page.notes.retain(|note| note.said != column_said(column, !shows));
-        match (self.stack().keys(), said) {
-            (Layer::Column(Column::Threads), Some(said)) => self.list.say(said),
-            (Layer::Column(Column::Threads), None) => self.list.unsay(),
-            (_, Some(said)) => self.note(said),
-            (_, None) => {}
+        self.list.unsay();
+        if columns(self.columns) == were {
+            self.remark(app, Note::done(column_said(column, shows)));
         }
         self.marks.all(app);
     }
@@ -2218,9 +2217,7 @@ impl Screen {
     /// Only for a file on this machine, which the editor here can reach.
     fn edit(&mut self, app: &App, file: FileId, line: u32) {
         if file.machine(self.on) != Machine::HERE {
-            self.note(lithium_client::opener::ELSEWHERE.to_owned());
-            self.marks.page(app);
-            return;
+            return self.remark(app, lithium_client::opener::ELSEWHERE.to_owned());
         }
         opener::edit(app, links::local(&file.path()), line);
     }

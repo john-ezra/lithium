@@ -8,6 +8,7 @@
 
 use crate::Places;
 use crate::fonts;
+use crate::preferences;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
@@ -269,6 +270,12 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, sans: SharedStrin
 /// A heading in a column or a dialog: the reading size, set apart by weight alone.
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(text.into())
+}
+
+/// What stands along the top of a page, in its lane.
+pub fn page_head(holds: Div, cx: &App) -> Div {
+    let lane = holds.w_full().min_w_0().max_w(preferences::lane(cx));
+    div().w_full().flex().justify_center().px(MARGIN * 2.).pt(MARGIN).child(lane)
 }
 
 /// What is said of a part with nothing in it yet, or in the margin of what is: muted, at the reading size.

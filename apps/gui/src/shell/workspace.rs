@@ -9,9 +9,9 @@ use super::Shell;
 use super::controls::Controls;
 use super::dividers::Grip;
 use crate::daemons::Daemons;
-use crate::feature::Registered;
-use crate::keys::{Column, Command, PaneDirection};
-use crate::look::{HAIRLINE, Look, SMALL, TEXT, UNIT};
+use crate::feature::{Heard, Registered, Remark, SaidIn, Word};
+use crate::keys::{Column, Command, CommandPlace, PaneDirection};
+use crate::look::{self, HAIRLINE, LINE, Look, SMALL, TEXT, UNIT};
 use crate::panes;
 use crate::shown::{PaneOf, Showing};
 use gpui::{
@@ -50,8 +50,8 @@ pub(super) struct Workspace {
     page: Page,
     views: HashMap<PaneOf, Held>,
     layouts: Layouts,
-    /// Why the panes were left as they were, said over the pane with the keys until the next key or click.
-    refused: Option<&'static str>,
+    /// Said of the key or click just made, over the pane with the keys, until the next one.
+    remark: Option<Remark>,
     /// The pane menu, or resizing by key, over the pane with the keys.
     pub(super) controls: Controls,
     /// The line between two panes the pointer holds.
@@ -68,7 +68,7 @@ impl Workspace {
     pub(super) fn new(state: Option<&Path>) -> Self {
         let layouts = state.map_or_else(Layouts::kept_nowhere, Layouts::in_state);
         let (views, controls) = (HashMap::new(), Controls::Off);
-        Self { page: Page::New(Machine::HERE), views, layouts, refused: None, controls, grip: None }
+        Self { page: Page::New(Machine::HERE), views, layouts, remark: None, controls, grip: None }
     }
 
     pub(super) fn view(&self, pane: PaneOf) -> Option<&Registered> {
@@ -84,9 +84,9 @@ impl Workspace {
         self.views.values().map(|held| &held.view)
     }
 
-    /// A key or a click takes away what was said of a change refused.
+    /// A key or a click takes away what was said of the one before.
     pub(super) fn touched(&mut self) -> bool {
-        self.refused.take().is_some()
+        self.remark.take().is_some()
     }
 }
 
@@ -156,7 +156,7 @@ impl Shell {
 
     /// What follows any change to the page's panes, the page turning to another thread's among them.
     pub(super) fn arranged(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace.refused = None;
+        self.workspace.remark = None;
         self.fill(window, cx);
         self.keep_panes(cx);
         self.give_keys(window, cx);
@@ -352,19 +352,23 @@ impl Shell {
         self.column = None;
         let split = self.arrange(|panes, space| panes.split(toward, space, spare), window, cx);
         if let Err(axis) = split {
-            self.refuse(
-                match axis {
-                    Axis::Across => "Split needs a wider window.",
-                    Axis::Down => "Split needs a taller window.",
-                },
-                cx,
-            );
+            let refused = match axis {
+                Axis::Across => "Split needs a wider window.",
+                Axis::Down => "Split needs a taller window.",
+            };
+            self.remark(refused, window, cx);
         }
     }
 
-    /// Said over the pane with the keys, until the next key or click.
-    pub(super) fn refuse(&mut self, said: &'static str, cx: &mut Context<Self>) {
-        self.workspace.refused = Some(said);
+    /// Says of the key or click just made why it did nothing, or what it did where nothing else shows it, where the user
+    /// is and until the next one: in the projects list while it has the keys, and else over the pane that has them. What
+    /// the user has to deal with later is a note on the page instead, as [`Showing::note`] leaves it.
+    pub(super) fn remark(&mut self, remark: impl Into<Remark>, window: &mut Window, cx: &mut Context<Self>) {
+        let remark = remark.into();
+        if self.stack(cx).place() == CommandPlace::List {
+            return self.tell_all(Heard::Word(&Word::Say(SaidIn::List, remark.said)), window, cx);
+        }
+        self.workspace.remark = Some(remark);
         cx.notify();
     }
 
@@ -478,19 +482,19 @@ impl Shell {
             })
             .collect();
         let keys = Showing::global(cx).panes().keys();
-        let refused = self.workspace.refused.zip(laid.area(keys)).map(|(said, area)| {
-            div()
-                .absolute()
+        // Its words take the place of a page's title, or of a pane's name.
+        let remark = self.workspace.remark.as_ref().zip(laid.area(keys)).map(|(remark, area)| {
+            let words = div().line_height(LINE).text_color(look::tone(remark.tone, cx)).child(remark.said.clone());
+            let over = match self.shows_page(keys, cx) {
+                true => look::page_head(words, cx).pb(UNIT).bg(colors.background),
+                false => words.px(UNIT * 2.).py((BAR - LINE) / 2.).bg(colors.surface),
+            };
+            over.absolute()
                 .left(px(f32::from(area.x)))
                 .top(px(f32::from(area.y)))
                 .w(px(f32::from(area.width)))
-                .h(BAR)
-                .flex()
-                .items_center()
-                .px(UNIT * 2.)
-                .bg(colors.surface)
-                .text_color(colors.error)
-                .child(div().truncate().child(said))
+                .max_h(px(f32::from(area.height)))
+                .overflow_hidden()
         });
         div()
             .relative()
@@ -498,14 +502,9 @@ impl Shell {
             .min_h_0()
             .w_full()
             .when(!laid.alone, |room| room.bg(colors.border))
-            .capture_any_mouse_down(cx.listener(|shell, _, _, cx| {
-                if shell.workspace.touched() {
-                    cx.notify();
-                }
-            }))
             .children(placed)
             .children(self.dividers(&laid, cx))
-            .children(refused)
+            .children(remark)
             .children(self.controls(&laid, cx))
     }
 

@@ -3,7 +3,7 @@
 
 use super::Conversation;
 use crate::daemons::Daemons;
-use crate::feature::{Ask, Word};
+use crate::feature::{Ask, Remark, Word};
 use gpui::{App, ClipboardItem, Context};
 use lithium_client::conversation::commands::{self, ReadChange};
 use lithium_client::listing::settle_change;
@@ -23,8 +23,11 @@ impl Conversation {
     /// How Stop stops the thread, as the message box's button does: the whole thread or its turn, and not while a
     /// waiting message is being edited.
     pub(super) fn stopping(&self, cx: &App) -> Option<Stopping> {
-        let editing = Daemons::global(cx).snapshot().draft(DraftOf::Thread(self.at)).edit.is_some();
-        message_box::stopping(self.thread.as_ref()?, self.reachable(cx), editing)
+        message_box::stopping(self.thread.as_ref()?, self.reachable(cx), self.editing(cx))
+    }
+
+    pub(super) fn editing(&self, cx: &App) -> bool {
+        Daemons::global(cx).snapshot().draft(DraftOf::Thread(self.at)).edit.is_some()
     }
 
     pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
@@ -44,7 +47,7 @@ impl Conversation {
         };
         let (reference, copied) = commands::reference(&thread, machine.as_deref());
         cx.write_to_clipboard(ClipboardItem::new_string(reference));
-        cx.emit(Ask::Note(copied.to_owned()));
+        cx.emit(Ask::Remark(Remark::done(copied)));
     }
 
     pub(super) fn toggle_read(&mut self, cx: &mut Context<Self>) {

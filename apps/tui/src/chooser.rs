@@ -366,6 +366,10 @@ impl Feature for Chooser {
         chooser::available(model, command)
     }
 
+    fn why_not(&self, _: &App, command: Command, model: &feature::Model) -> Option<&'static str> {
+        crate::slash::name(command).and_then(|_| crate::slash::reason(command, model))
+    }
+
     fn title(&self, _: &App, command: Command, model: &feature::Model) -> &'static str {
         chooser::title(model, command)
     }

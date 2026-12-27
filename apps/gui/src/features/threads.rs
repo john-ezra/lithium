@@ -267,6 +267,10 @@ impl View for Threads {
         self.works(command, cx)
     }
 
+    fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        self.refuses(command, cx)
+    }
+
     fn title(&self, command: Command, cx: &App) -> &'static str {
         self.titled(command, cx)
     }
@@ -405,9 +409,13 @@ impl View for Threads {
                 cx.notify();
             }
             Heard::Word(Word::DiscardDraft) => self.ask_discard_current(cx),
-            // A row's menu goes, and the leader's lists act on the row it was opened for.
-            Heard::Word(Word::Led) if matches!(self.asking, Some(Asking::Actions(..))) => {
-                self.asking = None;
+            // What it said goes, as with any key, and a row's menu, the leader's lists acting on the row it was opened
+            // for.
+            Heard::Word(Word::Led) => {
+                self.said = None;
+                if matches!(self.asking, Some(Asking::Actions(..))) {
+                    self.asking = None;
+                }
                 cx.notify();
             }
             Heard::Word(Word::Say(crate::feature::SaidIn::List, said)) => {
@@ -445,6 +453,7 @@ impl Feature for Threads {
         // interface's list lets its prompt go as it hides.
         let given = cx.on_focus_out(&focus, window, |threads, _, window, cx| {
             threads.keyed = false;
+            threads.said = None;
             threads.acting &= threads.questioned;
             if !threads.questioned {
                 (threads.asking, threads.browser) = (None, None);

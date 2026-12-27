@@ -88,11 +88,15 @@ impl Search {
         }
     }
 
-    pub fn compact_availability(&mut self, unavailable: Option<&'static str>) -> bool {
+    pub fn compact_availability(&mut self, unavailable: Option<String>) -> bool {
         let offered = self.palette.offered_mut();
         let Some(compact) = offered.iter_mut().find(|row| row.command == Command::Compact) else { return false };
-        compact.unavailable == Some(crate::slash::CHECKING)
-            && std::mem::replace(&mut compact.unavailable, unavailable) != unavailable
+        let moved =
+            compact.unavailable.as_deref() == Some(crate::slash::CHECKING) && compact.unavailable != unavailable;
+        if moved {
+            compact.unavailable = unavailable;
+        }
+        moved
     }
 
     pub fn show(&mut self, palette: Palette) {
@@ -131,11 +135,9 @@ impl Search {
         // Looking up provider commands can launch the adapter. Only do it for a matching search.
         if !self.palette.is_keys()
             && !self.palette.typed_text().trim_start_matches(searching::ACTIONS_ONLY).trim().is_empty()
-            && let Some(at) = self
-                .palette
-                .offered()
-                .iter()
-                .position(|row| row.command == Command::Compact && row.unavailable == Some(crate::slash::CHECKING))
+            && let Some(at) = self.palette.offered().iter().position(|row| {
+                row.command == Command::Compact && row.unavailable.as_deref() == Some(crate::slash::CHECKING)
+            })
             && self.palette.choices(&cx.list().on(cx.on())).contains(&Choice::Command(at))
             && let Some(thread) = cx.model().thread_shown()
             && let Some(agent) = cx.model().agent()
@@ -250,7 +252,10 @@ impl Search {
                 let crowded = columns(app, &routes) + TITLE_LEAST + 4 > inside;
                 let beside = if crowded { "" } else { &routes };
                 let mut lines = vec![self.named_line(app, offered.title, beside, chosen)];
-                let detail = offered.unavailable.or_else(|| (crowded && !routes.is_empty()).then_some(routes.as_str()));
+                let detail = offered
+                    .unavailable
+                    .as_deref()
+                    .or_else(|| (crowded && !routes.is_empty()).then_some(routes.as_str()));
                 if let Some(detail) = detail {
                     let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
                     if chosen {

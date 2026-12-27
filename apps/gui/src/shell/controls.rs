@@ -130,7 +130,9 @@ impl Shell {
         if end && let Companion::Terminal(number) = old {
             let at = Showing::global(cx).page().thread();
             let client = Daemons::global(cx).client();
-            let Some((at, client)) = at.zip(client) else { return self.refuse("Could not close this terminal.", cx) };
+            let Some((at, client)) = at.zip(client) else {
+                return self.remark("Could not close this terminal.", window, cx);
+            };
             client.close_terminal(TerminalAt::new(at, number));
         }
         self.reset_controls();
@@ -144,7 +146,7 @@ impl Shell {
         let room = self.space_for(proposed.panes(), window);
         match self.arrange(|panes, _| panes.adopt(proposed, room), window, cx) {
             Ok(()) => {}
-            Err(NoRoom) => self.refuse(NoRoom::SAID, cx),
+            Err(NoRoom) => self.remark(NoRoom::SAID, window, cx),
         }
     }
 

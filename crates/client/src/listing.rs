@@ -471,6 +471,21 @@ pub fn offers(command: Command, chosen: &Chosen) -> bool {
     }
 }
 
+/// Why one of the list's own commands does not act on the row chosen, where the row's thread is what stands in its way.
+pub fn why_not(command: Command, chosen: &Chosen) -> Option<&'static str> {
+    let thread = chosen.thread?;
+    let action = match command {
+        Command::Pin => Action::Pin,
+        Command::Settle => settling(&thread.place),
+        Command::Archive => archiving(&thread.place),
+        Command::ToggleRead => Action::MarkUnread,
+        Command::TurnIntoProject if !chosen.alone => return Some("it is already in a project"),
+        Command::TurnIntoProject => Action::ChangeProject,
+        _ => return None,
+    };
+    thread.refuses(action)
+}
+
 /// Whether the row chosen has a menu of a thread's actions: a thread's, or a new thread's put aside.
 pub fn has_actions(chosen: &Chosen) -> bool {
     chosen.thread.is_some() || (!chosen.archive && matches!(chosen.spot, Some(Spot::Draft(_))))

@@ -41,6 +41,7 @@ use lithium_client::daemons::Since;
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
 use lithium_client::listing::settling;
 use lithium_client::machine::ThreadAt;
+use lithium_client::message_box;
 use lithium_client::revision::Revision;
 use lithium_client::unsent::DraftOf;
 use rows::{Drawing, Rows};
@@ -333,6 +334,15 @@ impl View for Conversation {
         }
     }
 
+    fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        let thread = self.thread.as_ref()?;
+        match command {
+            Command::Settle => thread.refuses(settling(&thread.place)),
+            Command::Stop => message_box::holds_stop(thread, self.reachable(cx), self.editing(cx)),
+            _ => None,
+        }
+    }
+
     fn title(&self, command: Command, _cx: &App) -> &'static str {
         self.thread.as_ref().and_then(|thread| title(command, thread)).unwrap_or(entry_of(command).title)
     }
@@ -344,7 +354,7 @@ impl View for Conversation {
             Command::Links => {
                 let (was, began) = (self.chooses_links(), self.choose_links(cx));
                 if !was && !began {
-                    cx.emit(Ask::Note("No reply here names a file or a web address.".to_owned()));
+                    cx.emit(Ask::Remark("No reply here names a file or a web address.".into()));
                 }
             }
             Command::PreviousTurn | Command::NextTurn => self.go_to_turn(command, cx),

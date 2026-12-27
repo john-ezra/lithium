@@ -220,6 +220,11 @@ impl Feature for Rewind {
         thread.is_some_and(|thread| rewind::available(&thread, model.reachable(), model.rewinding(shown)))
     }
 
+    fn why_not(&self, _: &App, _: Command, model: &Model) -> Option<&'static str> {
+        let shown = model.shown().filter(|_| model.reachable())?;
+        rewind::why_not(&*model.thread(shown)?, model.rewinding(shown))
+    }
+
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
         cx.cover(DialogKind::Rewind);
     }

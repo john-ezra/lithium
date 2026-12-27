@@ -96,6 +96,9 @@ pub fn unused(thread: &Thread, unsettled: bool, typed: &str, draft: &Draft) -> b
         && !draft.carries()
 }
 
+/// Why a side chat has nothing to put on the thread's message, as [`added`] says.
+pub const NOT_ADDED: &str = "Send the side chat a message first";
+
 /// The side chat's title, where it can go on the thread's message as a reference to read: once it has been sent a
 /// message, and while the thread it is beside shows.
 pub fn added(at: ThreadAt, thread: &Thread, shown: Option<ThreadAt>) -> Option<String> {
