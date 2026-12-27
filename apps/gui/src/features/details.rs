@@ -403,18 +403,10 @@ impl Pen<'_, '_> {
                 self.head(head(Some((commands.count(), Tone::Muted))));
                 self.listed(commands, Self::running);
             }
-            Section::Runs(facts) => {
-                for Fact { name, value } in facts {
-                    self.row(false, self.fact(name, div().child(value)), None);
+            Section::Thread(facts) => {
+                for (at, fact) in facts.into_iter().enumerate() {
+                    self.fact(at == 0, fact);
                 }
-            }
-            Section::Context(context) => {
-                let percent = context.percent();
-                let percent = percent.map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
-                let said = div().flex().gap(UNIT * 2.).child(context.says).children(percent);
-                let meter = context.full.map(|(full, tone)| div().py(UNIT).child(look::meter(full, tone, self.cx)));
-                let name = heading.unwrap_or_default();
-                self.row(false, div().child(self.fact(name, said)).children(meter), None);
             }
             // Each window of what the thread runs on over a meter of its own, then the account of a pool that the
             // thread is on, a row to a window.
@@ -437,16 +429,6 @@ impl Pen<'_, '_> {
                     }
                 });
                 self.row(true, div().flex().flex_col().gap(UNIT * 4.).child(whole).children(on), None);
-            }
-            Section::Cost(Cost { total, notes, models }) => {
-                self.row(false, self.fact(heading.unwrap_or_default(), div().child(total)), None);
-                for note in notes {
-                    self.row(false, self.muted(note).pl(UNIT * 4.), None);
-                }
-                self.listed(models, |pen, (model, price)| {
-                    let muted = pen.colors().muted;
-                    (spread(model, Some(price)).pl(UNIT * 4.).text_color(muted), None)
-                });
             }
             Section::PullRequests(pull_requests) => {
                 self.head(head(None));
@@ -573,8 +555,33 @@ impl Pen<'_, '_> {
         }
     }
 
-    /// A row of the thread's facts: its name whole, and at the right what is said of it, cut short where it must be.
-    fn fact(&self, name: impl Into<SharedString>, said: Div) -> Div {
+    /// A row of the thread's facts, with what is under it. The first `starts` them, a row from the title.
+    fn fact(&mut self, starts: bool, fact: Fact) {
+        let name = fact.name().to_owned();
+        match fact {
+            Fact::Chosen { value, .. } => self.row(starts, self.named(name, div().child(value)), None),
+            Fact::Cost(Cost { total, notes, models }) => {
+                self.row(starts, self.named(name, div().child(total)), None);
+                for note in notes {
+                    self.row(false, self.muted(note).pl(UNIT * 4.), None);
+                }
+                self.listed(models, |pen, (model, price)| {
+                    let muted = pen.colors().muted;
+                    (spread(model, Some(price)).pl(UNIT * 4.).text_color(muted), None)
+                });
+            }
+            Fact::Context(context) => {
+                let percent = context.percent();
+                let percent = percent.map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
+                let said = div().flex().gap(UNIT * 2.).child(context.says).children(percent);
+                let meter = context.full.map(|(full, tone)| div().py(UNIT).child(look::meter(full, tone, self.cx)));
+                self.row(starts, div().child(self.named(name, said)).children(meter), None);
+            }
+        }
+    }
+
+    /// Its name whole, and at the right what is said of it, cut short where it must be.
+    fn named(&self, name: impl Into<SharedString>, said: Div) -> Div {
         let name = div().flex_none().text_color(self.colors().muted).child(name.into());
         div().flex().justify_between().gap(UNIT * 2.).line_height(LINE).child(name).child(said.min_w_0().truncate())
     }
