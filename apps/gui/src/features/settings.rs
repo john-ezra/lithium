@@ -41,7 +41,7 @@ use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
 use lithium_client::settings::{
     self, Apart, ChartRow, Choice, Fit, General, Host, Manage, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER,
-    Section,
+    Section, Step,
 };
 use logins::SigningIn;
 use machine_page::{MachinePage, Prompt, Typed};
@@ -247,7 +247,7 @@ impl Settings {
     /// found, or the value chosen, and else the first.
     fn marked(&self, lines: &[Line]) -> Option<Mark> {
         let stops = Line::stops(lines);
-        let stops_at = |mark: &Mark| stops.iter().flatten().any(|each| each == mark);
+        let stops_at = |mark: &Mark| stops.iter().any(|stop| stop.holds(*mark));
         let kept = match self.page {
             None => self.at,
             Some(_) => self.cursor.map(Mark::Act),
@@ -258,7 +258,7 @@ impl Settings {
         if self.page.is_some() {
             let found = self.at.and_then(|found| settings::opens_at(found, lines)).map(Mark::Act);
             let chosen = lines.iter().find_map(|line| match line {
-                Line::Buttons { buttons, .. } => buttons.first().map(|button| button.mark),
+                Line::Buttons { buttons, .. } => buttons.first().map(|(mark, _)| *mark),
                 Line::Choice { mark: mark @ Mark::Act(Act::Chose(Choice::Provider(..))), .. } => Some(*mark),
                 Line::Choice { mark: mark @ Mark::Act(Act::Configure(action)), .. } if action.marked_first() => {
                     Some(*mark)
@@ -277,7 +277,7 @@ impl Settings {
                 return Some(mark);
             }
         }
-        settings::stepped(&stops, None, 0, 0)
+        settings::first(&stops)
     }
 
     fn put(&mut self, mark: Mark) {
@@ -287,14 +287,22 @@ impl Settings {
         }
     }
 
-    /// The mark goes `down` rows, or `along` the buttons of the row it is at.
-    fn step(&mut self, down: isize, along: isize, cx: &App) {
+    /// The mark goes `down` rows, or `along` the buttons of the row it is at, and where that row is a setting's
+    /// values the next of them is chosen.
+    fn step(&mut self, down: isize, along: isize, window: &mut Window, cx: &mut Context<Self>) {
         let lines = self.lines(cx);
-        if let Some(mark) = settings::stepped(&Line::stops(&lines), self.marked(&lines), down, along) {
-            self.put(mark);
-            if let Some(mut row) = lines.iter().position(|line| line.marks().contains(&mark)) {
+        let Some(step) = settings::stepped(&Line::stops(&lines), self.marked(&lines), down, along) else { return };
+        match step {
+            Step::Choose(mark) => {
+                self.said = None;
+                self.put(mark);
+                self.choose(mark, window, cx);
+            }
+            Step::To(mark) => {
+                self.put(mark);
+                let Some(mut row) = lines.iter().position(|line| line.holds(mark)) else { return };
                 // Going up, the heading and notes over the row come into view with it.
-                while down < 0 && row > 0 && lines[row - 1].marks().is_empty() {
+                while down < 0 && row > 0 && lines[row - 1].stop().is_none() {
                     row -= 1;
                 }
                 self.scroll.scroll_to_item(row);
@@ -341,8 +349,7 @@ impl Settings {
         {
             self.cursor = Some(parent.into());
             let marked = self.cursor.map(Mark::Act);
-            if let Some(row) = self.lines(cx).iter().position(|line| marked.is_some_and(|m| line.marks().contains(&m)))
-            {
+            if let Some(row) = self.lines(cx).iter().position(|line| marked.is_some_and(|m| line.holds(m))) {
                 self.scroll.scroll_to_item(row);
             }
             return;
@@ -494,6 +501,18 @@ impl Settings {
         }
     }
 
+    /// Buttons side by side, the one `filled` in the accent, a click on one choosing it.
+    fn buttons(&self, buttons: &[(Mark, String)], filled: Option<usize>, cx: &mut Context<Self>) -> Div {
+        let (marks, labels): (Vec<Mark>, Vec<String>) = buttons.iter().cloned().unzip();
+        let clicked = move |settings: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
+            settings.said = None;
+            settings.put(marks[at]);
+            settings.choose(marks[at], window, cx);
+            cx.notify();
+        };
+        dialog::buttons(labels, filled, clicked, cx)
+    }
+
     fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match line {
             Line::Heading(text) => dialog::heading(text.clone()).into_any_element(),
@@ -503,18 +522,9 @@ impl Settings {
             }
             Line::Status { name, said } => dialog::note(format!("{name}   {said}"), cx).into_any_element(),
             Line::Chart { columns, rows } => chart(columns, rows, cx).into_any_element(),
-            Line::Buttons { name, buttons, said } => {
-                let marks: Vec<Mark> = buttons.iter().map(|button| button.mark).collect();
-                let labels = buttons.iter().map(settings::Button::text);
-                let labels: Vec<String> = labels.collect();
-                let chosen = marks.iter().position(|mark| Some(*mark) == marked);
-                let clicked = move |settings: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
-                    settings.said = None;
-                    settings.put(marks[at]);
-                    settings.choose(marks[at], window, cx);
-                    cx.notify();
-                };
-                // Set in to where the names of the rows around them begin.
+            Line::Buttons { buttons, said } => {
+                // The mark is on the row, as on any row, and the fill is the button Enter takes there.
+                let on = buttons.iter().position(|(mark, _)| Some(*mark) == marked);
                 div()
                     .pl(MARGIN + UNIT * 5.)
                     .pr(MARGIN)
@@ -522,9 +532,24 @@ impl Settings {
                     .flex()
                     .items_center()
                     .gap(MARGIN)
-                    .when(!name.is_empty(), |row| row.child(div().w(BUTTONS_NAME).flex_none().child(name.clone())))
-                    .child(dialog::buttons(labels, chosen, clicked, cx))
+                    .when(on.is_some(), |row| row.bg(Look::global(cx).colors.highlight))
+                    .child(self.buttons(buttons, on, cx))
                     .child(div().text_color(Look::global(cx).colors.muted).child(said.clone()))
+                    .into_any_element()
+            }
+            Line::Values { name, values, chosen } => {
+                // The mark is on the row, as on any row, and the fill is the value in force.
+                let on = marked.is_some_and(|marked| line.holds(marked));
+                div()
+                    .pl(MARGIN + UNIT * 5.)
+                    .pr(MARGIN)
+                    .py(UNIT)
+                    .flex()
+                    .items_center()
+                    .gap(MARGIN)
+                    .when(on, |row| row.bg(Look::global(cx).colors.highlight))
+                    .when(!name.is_empty(), |row| row.child(div().w(VALUES_NAME).flex_none().child(name.clone())))
+                    .child(self.buttons(values, *chosen, cx))
                     .into_any_element()
             }
             Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
@@ -549,8 +574,8 @@ impl Settings {
     }
 }
 
-/// What a row of buttons is named, as wide for each such row so that their buttons begin together.
-const BUTTONS_NAME: gpui::Pixels = gpui::px(96.);
+/// What a row of a setting's values is named, as wide for each such row so that their buttons begin together.
+const VALUES_NAME: gpui::Pixels = gpui::px(96.);
 
 /// A chart among the rows, set in to where their names begin, each column as wide as what it holds. What a row says
 /// after its cells takes a last column, from where the cells it has end.
@@ -735,21 +760,23 @@ impl View for Settings {
         }
         let taken = match keystroke.key.as_str() {
             "up" => {
-                self.step(-1, 0, cx);
+                self.step(-1, 0, window, cx);
                 true
             }
             "down" => {
-                self.step(1, 0, cx);
+                self.step(1, 0, window, cx);
                 true
             }
             "left" | "right" if self.page.is_some() => {
-                self.step(0, if keystroke.key == "left" { -1 } else { 1 }, cx);
+                self.step(0, if keystroke.key == "left" { -1 } else { 1 }, window, cx);
                 true
             }
             "enter" => {
                 self.said = None;
                 let lines = self.lines(cx);
-                if let Some(mark) = self.marked(&lines) {
+                let marked = self.marked(&lines);
+                // The arrows choose among a setting's values, so Enter has nothing to choose at a row of them.
+                if let Some(mark) = marked.filter(|_| settings::values(&Line::stops(&lines), marked).is_none()) {
                     self.choose(mark, window, cx);
                 }
                 true
@@ -812,7 +839,10 @@ impl View for Settings {
         {
             return hints;
         }
+        let stops = Line::stops(&lines);
+        let values = settings::values(&stops, marked).is_some();
         let enter = match marked {
+            Some(_) if values => None,
             Some(Mark::Act(act)) if act.does().is_empty() => None,
             Some(Mark::Act(act)) => Some(Hint::own("enter", act.does())),
             Some(Mark::Section(_) | Mark::Setting(..)) => Some(Hint::own("enter", "open")),
@@ -824,8 +854,9 @@ impl View for Settings {
             None => Hint::own("esc", "close"),
         };
         let own = self.within.as_ref().map(|page| page.hints(act, cx)).unwrap_or_default();
-        let arrows = settings::arrows(&Line::stops(&lines), marked);
-        enter.into_iter().chain(own).chain([escape, Hint::own(arrows, "move")]).collect()
+        let choose = values.then(|| Hint::own("←→", "choose"));
+        let movement = Hint::own(settings::arrows(&stops, marked), "move");
+        enter.into_iter().chain(choose).chain(own).chain([escape, movement]).collect()
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {

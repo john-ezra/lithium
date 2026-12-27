@@ -283,6 +283,26 @@ mod tests {
     }
 
     #[test]
+    fn an_arrow_at_a_machines_channel_switches_that_machine_alone_and_enter_switches_nothing() {
+        let (app, _) = screen_of_height(36);
+        in_updates(&app);
+        mark(&app, "This machine");
+        app.press("right");
+        app.press("enter");
+        settled(&app);
+        let switched: Vec<_> = machine_requests()
+            .into_iter()
+            .filter_map(|(_, request)| match request {
+                MachinesRequest::Release { machine, action: ReleaseAction::Choose(channel) } => {
+                    Some((machine, channel))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(switched, [(None, Channel::Dev)]);
+    }
+
+    #[test]
     fn update_all_never_restarts_a_machine_that_answered_after_confirmation_opened() {
         let (app, _) = screen_of_height(36);
         in_updates(&app);

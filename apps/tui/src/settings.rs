@@ -41,7 +41,7 @@ use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 pub use lithium_client::settings::projects::ProjectHeld;
 use lithium_client::settings::projects::{self, ProjectRow};
-use lithium_client::settings::{self, Button, ChartRow, Choice, Fit, General, OwnColors, Scope};
+use lithium_client::settings::{self, ChartRow, Choice, Fit, General, OwnColors, Scope, Step, Stop};
 pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -220,8 +220,10 @@ pub struct Settings {
     asking: Option<Asking>,
     /// What the notice says while no question is asked, until the next key.
     said: Option<String>,
-    /// The marks of each row that takes a key, as last drawn.
-    stops: Vec<Vec<Mark>>,
+    /// Each row that takes a key, as last drawn.
+    stops: Vec<Stop<Act>>,
+    /// Whether the Enter that comes next stands for a click.
+    pointed: bool,
     /// Each row that cannot be chosen now, with why, as last drawn.
     refused: Vec<(Act, String)>,
     window: Window<Mark>,
@@ -276,6 +278,7 @@ impl Settings {
             asking: None,
             said: None,
             stops: Vec::new(),
+            pointed: false,
             refused: Vec::new(),
             window,
             room: room.clone(),
@@ -420,6 +423,7 @@ impl Settings {
     }
 
     pub fn key(&mut self, _: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
+        let pointed = std::mem::take(&mut self.pointed);
         if key.kind == KeyEventKind::Release
             || key.kind == KeyEventKind::Repeat
                 && (self.asking.is_some()
@@ -520,7 +524,8 @@ impl Settings {
                 };
             }
             () if key.matches("enter") => {
-                if self.stops.is_empty() {
+                // The arrows choose among a setting's values, so Enter chooses one only for a click on it.
+                if self.stops.is_empty() || !pointed && settings::values(&self.stops, self.mark()).is_some() {
                     return None;
                 }
                 return match self.mark()? {
@@ -587,15 +592,24 @@ impl Settings {
             () if key.matches("right") => (0, 1),
             () => return None,
         };
-        if let Some(mark) = settings::stepped(&self.stops, self.mark(), down, along) {
-            self.put(mark);
+        match settings::stepped(&self.stops, self.mark(), down, along)? {
+            Step::To(mark) => {
+                self.put(mark);
+                None
+            }
+            Step::Choose(mark) => {
+                self.put(mark);
+                match mark {
+                    Mark::Act(act) => Some(SettingsChoice::Act(act)),
+                    Mark::Section(_) | Mark::Setting(..) => None,
+                }
+            }
         }
-        None
     }
 
     /// Whether a key can reach the mark among what was last drawn.
     fn stops(&self, mark: Mark) -> bool {
-        self.stops.iter().flatten().any(|each| *each == mark)
+        self.stops.iter().any(|stop| stop.holds(mark))
     }
 
     fn mark(&self) -> Option<Mark> {
@@ -843,6 +857,7 @@ impl Dialog for Settings {
             self.page = Some(section);
         }
         self.put(mark);
+        self.pointed = true;
         Some(PointerAction::enter())
     }
 

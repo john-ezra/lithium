@@ -9,7 +9,7 @@ mod review;
 pub use review::UpdateReview;
 
 use super::pages::Fit;
-use super::{Button, ChartRow, Line, Mark};
+use super::{ChartRow, Line, Mark};
 use crate::daemons::MachinesListed;
 use crate::data::{Availability, Channel, Member, PackageVersion, ReleaseAction, ReleaseStatus, UpdateOffer};
 use crate::response::Response;
@@ -241,6 +241,15 @@ impl<T: Copy + Eq> Row<T> {
             self.send(ReleaseAction::Status, cx);
         } else {
             self.check(cx);
+        }
+    }
+
+    /// The channel the machine is on, which is the one it was last asked to take while it has not answered, so
+    /// that a value chosen shows as chosen at once.
+    fn channel(&self) -> Option<Channel> {
+        match self.pending {
+            Some((_, ReleaseAction::Choose(channel))) => Some(channel),
+            _ => self.status.as_ref().map(|status| status.channel),
         }
     }
 
@@ -760,7 +769,7 @@ impl<T: Copy + Eq> Updates<T> {
             let scopes = if group { &[Scope::Machine, Scope::Group][..] } else { &[Scope::Machine] };
             let button = |scope: &Scope| {
                 let only = (*scope == Scope::Machine).then_some(0);
-                Button { mark: Mark::Act(Manage::Check(only).into()), label: scope.name().to_owned(), chosen: None }
+                (Mark::Act(Manage::Check(only).into()), scope.name().to_owned())
             };
             let count = |counted: fn(&Row<T>) -> bool| self.rows.iter().filter(|row| counted(row)).count();
             let (all, ready, current) = (self.rows.len(), count(Row::ready), count(Row::current));
@@ -773,11 +782,7 @@ impl<T: Copy + Eq> Updates<T> {
                 () if current == all => "Up to date".to_owned(),
                 () => format!("{current} of {all} machines up to date"),
             };
-            lines.push(Line::Buttons {
-                name: String::new(),
-                buttons: scopes.iter().map(button).collect(),
-                said: found,
-            });
+            lines.push(Line::Buttons { buttons: scopes.iter().map(button).collect(), said: found });
 
             let offer = here.and_then(|row| row.status.as_ref()).and_then(|status| status.update.as_ref());
             let reopens = here.and_then(|row| row.status.as_ref()).is_some_and(reopen);
@@ -814,28 +819,22 @@ impl<T: Copy + Eq> Updates<T> {
         }
 
         lines.push(Line::Heading("Release channel".into()));
-        let channel = |row: &Row<T>| row.status.as_ref().map(|status| status.channel);
         let named = |scope: Scope| if group { scope.name() } else { "" };
-        lines.push(channels(named(Scope::Machine), Some(0), here.and_then(channel)));
+        lines.push(channels(named(Scope::Machine), Some(0), here.and_then(Row::channel)));
         if group {
-            let mut known = self.rows.iter().filter_map(channel);
+            let mut known = self.rows.iter().filter_map(Row::channel);
             let first = known.next();
             let shared = first.filter(|first| known.all(|channel| channel == *first));
             lines.push(channels(named(Scope::Group), None, shared));
         }
 
         lines.push(Line::Heading("Check for updates on startup".into()));
-        let scopes =
-            [(None, "Off"), (Some(Scope::Machine), Scope::Machine.name()), (Some(Scope::Group), Scope::Group.name())];
-        let button = |(scope, label): (Option<Scope>, &str)| Button {
-            mark: Mark::Act(set_startup(scope)),
-            label: label.into(),
-            chosen: Some(scope == startup),
-        };
-        lines.push(Line::Buttons {
+        let scopes = [None, Some(Scope::Machine), Some(Scope::Group)];
+        let value = |scope: Option<Scope>| (Mark::Act(set_startup(scope)), scope.map_or("Off", Scope::name).to_owned());
+        lines.push(Line::Values {
             name: String::new(),
-            buttons: scopes.into_iter().map(button).collect(),
-            said: String::new(),
+            values: scopes.map(value).into(),
+            chosen: scopes.iter().position(|scope| *scope == startup),
         });
         lines
     }
@@ -895,7 +894,7 @@ impl<T: Copy + Eq> Updates<T> {
             lines.push(choice(Manage::Check(Some(i)), "Check for updates", ""));
         }
         lines.push(Line::Heading("Release channel".into()));
-        lines.push(channels("", Some(i), Some(status.channel)));
+        lines.push(channels("", Some(i), row.channel()));
         lines
     }
 }
@@ -904,16 +903,13 @@ fn choice<A: From<Manage>>(action: Manage, name: &str, said: impl Into<String>) 
     Line::Choice { mark: Mark::Act(action.into()), name: name.into(), said: said.into(), chosen: false }
 }
 
-/// The release channels as buttons, the one in force marked: for the machine at `only`, or for every reachable one.
+/// The release channels as the values of a setting: of the machine at `only`, or of every reachable one.
 fn channels<A: From<Manage>>(name: &str, only: Option<usize>, current: Option<Channel>) -> Line<A> {
-    let button = |channel: Channel| Button {
-        mark: Mark::Act(Manage::Choose(only, channel).into()),
-        label: format!("{channel:?}"),
-        chosen: Some(current == Some(channel)),
-    };
-    Line::Buttons {
+    let channels = [Channel::Stable, Channel::Dev];
+    let value = |channel: Channel| (Mark::Act(Manage::Choose(only, channel).into()), format!("{channel:?}"));
+    Line::Values {
         name: name.into(),
-        buttons: [Channel::Stable, Channel::Dev].map(button).into(),
-        said: String::new(),
+        values: channels.map(value).into(),
+        chosen: channels.iter().position(|channel| Some(*channel) == current),
     }
 }

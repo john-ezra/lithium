@@ -11,7 +11,8 @@ use crate::theme::{fill, mixed, painted};
 use lithium_client::confirm::Choosing;
 pub use lithium_client::confirm::KEYS;
 use opentui::input::{KeyEvent, KeyEventKind};
-use opentui::prelude::{App, Style, Theme};
+use opentui::native::WrapMode;
+use opentui::prelude::{App, Style, Text, Theme, Widget};
 use opentui::style::Span;
 use std::cell::Cell;
 use std::ops::Range;
@@ -59,6 +60,19 @@ pub fn label(label: &str) -> String {
 /// The columns a button of the label takes.
 pub fn wide(app: &App, of: &str) -> usize {
     columns(app, &label(of))
+}
+
+/// The columns a row of buttons of the labels takes, from the first's fill to the last's.
+pub fn row_wide<'a>(app: &App, labels: impl IntoIterator<Item = &'a str>) -> usize {
+    let wide: Vec<usize> = labels.into_iter().map(|label| wide(app, label)).collect();
+    wide.iter().sum::<usize>() + GAP * wide.len().saturating_sub(1)
+}
+
+/// A button of the label in the fill, for a row that lays its own buttons out.
+pub fn button(app: &App, of: &str, fill: Style) -> Text {
+    let button = Text::new(app, "").wrap(WrapMode::None).shrink(0.0);
+    button.set_text(vec![Span::styled(label(of), fill)]);
+    button
 }
 
 /// Buttons side by side, or the clear row between two such rows.
