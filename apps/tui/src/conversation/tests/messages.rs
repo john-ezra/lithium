@@ -125,6 +125,7 @@ fn a_snapshot_shows_the_messages_that_wait() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::TurnStarted { message: ItemId(0), at: None },
         ThreadEvent::MessageWaiting {
@@ -136,6 +137,7 @@ fn a_snapshot_shows_the_messages_that_wait() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
     ] {
         thread.apply(&event);

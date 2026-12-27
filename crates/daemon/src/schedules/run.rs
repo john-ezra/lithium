@@ -136,6 +136,7 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
             steer: None,
             attachments: Vec::new(),
             unattended: true,
+            scheduled_task: Some(task.title.clone()),
         })?;
         return Ok(id);
     }
@@ -149,6 +150,7 @@ async fn dispatch(daemon: &Daemon, task: &ScheduledTask, sent: SendId) -> Result
         folder: &project.folder,
         worktree: worktree.as_ref(),
         message: Some((task.prompt.clone(), sent)),
+        scheduled_task: Some(task.title.clone()),
         selection: task.selection.clone(),
         // An agent's task carries the modes of the thread that made it, and one the user made runs in full access,
         // without planning, so the task's own modes answer for both.

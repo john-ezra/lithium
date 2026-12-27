@@ -462,8 +462,8 @@ impl Body {
                 Body::Wake(words)
             }
             ItemKind::UserMessage => {
-                if thread.parent_task() == Some(item.id) {
-                    column.add(&Text::new(app, "Task from its parent").fg(theme.muted).italic());
+                if let Some(sender) = words::sent_by(thread, item, |text| one_line(app, text)) {
+                    column.add(&Text::new(app, sender).fg(theme.muted).italic());
                 }
                 let typed = Text::new(app, "");
                 column.add(&typed);

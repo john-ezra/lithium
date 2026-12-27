@@ -537,6 +537,7 @@ mod tests {
                 questions: None,
                 todos: Vec::new(),
                 send_id: None,
+                scheduled_task: None,
                 started: None,
                 ended: None,
                 input: None,

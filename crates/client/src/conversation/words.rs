@@ -64,6 +64,25 @@ pub fn failure(thread: &Thread, item: &Item) -> String {
     said
 }
 
+/// What to say over a message no person typed into the thread, so that it is not taken for the user's own: a child
+/// thread's task from its parent, or a scheduled task's prompt.
+pub fn sent_by(thread: &Thread, item: &Item, line: impl Fn(&str) -> String) -> Option<String> {
+    if thread.parent_task() == Some(item.id) {
+        return Some("Task from its parent".to_owned());
+    }
+    item.scheduled_task.as_deref().map(|title| scheduled(title, &item.text, line))
+}
+
+/// A scheduled task's prompt, sent or waiting, by the task's title. A task given no title has the opening of its
+/// prompt for one, which the prompt beneath already says.
+pub fn scheduled(title: &str, prompt: &str, line: impl Fn(&str) -> String) -> String {
+    let opening = prompt.lines().map(str::trim).find(|line| !line.is_empty());
+    match opening.is_some_and(|opening| opening.starts_with(title)) {
+        true => "Scheduled task".to_owned(),
+        false => format!("Scheduled task · {}", line(title)),
+    }
+}
+
 /// What woke the agent for `message`: a pull request it watches, a question a task it delegated asks, or tasks it
 /// delegated that ended.
 pub fn wake(thread: &Thread, message: ItemId, line: impl Fn(&str) -> String) -> Option<String> {

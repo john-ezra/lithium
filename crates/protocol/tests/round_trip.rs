@@ -236,6 +236,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
             todos: if kind == ItemKind::Todos { todos.clone() } else { Vec::new() },
             send_id: (kind == ItemKind::UserMessage).then_some(send_id),
+            scheduled_task: (kind == ItemKind::UserMessage).then(|| "Morning check".to_owned()),
             started: Some(1_764_547_200_000 + id),
             ended: (id % 3 != 0).then_some(1_764_547_260_000 + id),
         })
@@ -250,6 +251,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
                 steering: false,
             },
             WaitingMessage {
@@ -261,6 +263,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
                 steering: false,
             },
         ],
@@ -941,6 +944,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::MessageWaiting {
             agent: None,
@@ -951,6 +955,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::TurnStarted { message: item, at: None },
         ThreadEvent::Steering { message: item },
@@ -1158,6 +1163,7 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     };
     for event in [
         waiting(0, "First"),
@@ -1190,6 +1196,7 @@ fn a_waiting_message_joins_the_conversation_when_its_turn_starts_after_the_items
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
             steering: false,
         }]
     );
@@ -1220,6 +1227,7 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::ItemStarted {
             item: ItemId(2),
@@ -1250,6 +1258,7 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
             steering: false,
         }]
     );
@@ -1321,6 +1330,7 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::MessageWaiting {
             agent: None,
@@ -1331,6 +1341,7 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::MessageWaiting {
             agent: None,
@@ -1341,6 +1352,7 @@ fn a_thread_holds_a_message_by_its_send_id_waiting_and_in_the_conversation() {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
     ] {
         thread.apply(&event);

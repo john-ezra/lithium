@@ -125,6 +125,7 @@ fn launch(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             folder: &folder,
             worktree: worktree.as_ref(),
             message: message.map(|text| (text, named.message)),
+            scheduled_task: None,
             selection: selection.clone(),
             asked_by,
         };
