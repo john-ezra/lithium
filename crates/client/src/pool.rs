@@ -1,17 +1,17 @@
 //! What a thread that runs through a proxy connection has left: the limits of the accounts the connection's proxy
 //! pools of the thread's provider, each its own and all of them as one. The machine names the connection in the limits
 //! it tells for a thread or an entry, and for a thread the account it is on where the proxy says, and nothing here
-//! works out either.
+//! works out either. How a pool shows is [`meters`](crate::meters)'s.
 
 use crate::daemons::DaemonOffer;
 use crate::data::{LimitReading, Limits, PooledAccount, ProxyConnection, SendId};
-use crate::limits::{self, LimitsText};
 use crate::models::provider_name;
 use crate::proxy::{self, NoAccounts};
 use lithium_protocol::{Limit, UsedPercent, Window};
 
 pub struct Pool<'a> {
-    pub connection: &'a ProxyConnection,
+    connection: &'a ProxyConnection,
+    provider: &'a str,
     pub pooled: Result<Pooled<'a>, NoAccounts>,
 }
 
@@ -33,7 +33,21 @@ impl<'a> Pool<'a> {
         let told = limits.pool()?;
         let connection = offer.proxies.iter().find(|connection| connection.id == told.connection)?;
         let provider = &offer.accounts.iter().find(|account| account.id == agent)?.provider;
-        Some(Self { connection, pooled: Pooled::of(connection, provider, told.account, now) })
+        Some(Self { connection, provider, pooled: Pooled::of(connection, provider, told.account, now) })
+    }
+
+    /// Of the connection and the provider, and of no thread.
+    pub fn whole(connection: &'a ProxyConnection, provider: &'a str, now: u64) -> Self {
+        Self { connection, provider, pooled: Pooled::of(connection, provider, None, now) }
+    }
+
+    /// As "Codex pool".
+    pub fn name(&self) -> String {
+        format!("{} pool", provider_name(self.provider))
+    }
+
+    pub fn connection(&self) -> &str {
+        &self.connection.name
     }
 }
 
@@ -63,21 +77,12 @@ impl<'a> Pooled<'a> {
         self.read > 1
     }
 
-    /// How many accounts its limits cover, as "3 accounts", or "2 of 3 accounts" where one could not be read.
+    /// What its limits are of, as "Average of 3 accounts", or "Average of 2 of 3 accounts" where one could not be read.
     pub fn covers(&self) -> String {
+        let average = if self.averaged() { "Average of " } else { "" };
         let all = self.accounts.len();
-        let of = if self.read < all { format!("{} of ", self.read) } else { String::new() };
-        format!("{of}{all} account{}", if all == 1 { "" } else { "s" })
-    }
-}
-
-/// What a row says of the limits of a thread on `agent`, or of the agent's own entry, told as `limits`: through a
-/// connection, the pool's. Every row an app draws of limits asks here, so that none says otherwise than another.
-pub fn text(agent: &str, limits: &Limits, offer: Option<&DaemonOffer>, now: u64) -> LimitsText {
-    match offer.and_then(|offer| Pool::of(offer, agent, limits, now)) {
-        None => limits::text(limits, now),
-        Some(Pool { pooled: Ok(pooled), .. }) => limits::text(&pooled.limits, now),
-        Some(Pool { pooled: Err(why), .. }) => limits::unknown(&why.brief()),
+        let of = if (1..all).contains(&self.read) { format!("{} of ", self.read) } else { String::new() };
+        format!("{average}{of}{all} {}", if all == 1 { "account" } else { "accounts" })
     }
 }
 
@@ -210,6 +215,6 @@ mod tests {
 
         let windows = vec![window(5 * 60, 70, NOW + HOUR), window(7 * 24 * 60, 68, NOW + 2 * DAY)];
         assert_eq!(pooled.limits, Limits::Heard { windows });
-        assert_eq!(pooled.covers(), "3 of 4 accounts");
+        assert_eq!(pooled.covers(), "Average of 3 of 4 accounts");
     }
 }

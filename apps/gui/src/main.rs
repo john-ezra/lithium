@@ -19,6 +19,7 @@ mod home;
 mod install;
 mod keys;
 mod launcher;
+mod limits;
 mod listing;
 mod look;
 mod measure;

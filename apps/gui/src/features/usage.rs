@@ -6,22 +6,21 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, MARGIN, SMALL, STROKE, UNIT};
+use crate::limits::Columns;
+use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, SMALL, STROKE, UNIT, tabular};
 use crate::shown::Showing;
 use crate::tabs;
 use gpui::{
-    AnyElement, App, Context, Div, FocusHandle, FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement,
-    Keystroke, ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, point, px, relative,
+    AnyElement, App, Context, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, Keystroke,
+    ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, point, px, relative,
 };
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
-use lithium_client::limits::{AccountLimits, AccountShows, Gauge, NO_LIMITS_HERE, of_accounts};
 use lithium_client::link::DROPPED;
+use lithium_client::meters::{self, Meter, NO_LIMITS_HERE, Shows, Source};
 use lithium_client::palette::Tone;
 use lithium_client::response::Response;
 use lithium_client::response::usage::UsageResponse;
 use lithium_client::usage::{Asked, Breakdown, Came, Chart, Chosen, Measure, Past, Spent, Tab};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The chart's height, the terminal's eight rows.
@@ -32,10 +31,6 @@ const MARK: Pixels = px(8.);
 /// The columns of figures, right of the name each row takes the rest for.
 const FIGURE: Pixels = px(104.);
 const SHARE: Pixels = px(64.);
-/// A limit's window, as "7d Opus", and its reset, as "resets in 25h".
-const WINDOW_NAME: Pixels = px(132.);
-const PERCENT: Pixels = px(48.);
-const RESET: Pixels = px(128.);
 
 pub struct Usage {
     focus: FocusHandle,
@@ -50,11 +45,6 @@ pub struct Usage {
 /// Seconds since the Unix epoch.
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
-}
-
-/// Figures in columns line up, digit under digit.
-fn tabular() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
 impl Usage {
@@ -119,9 +109,9 @@ impl Usage {
         div().flex().ml(-UNIT * 2.).children(tabs)
     }
 
-    fn body(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn body(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match self.chosen.tab.measure() {
-            None => limits(cx),
+            None => limits(window, cx),
             Some(measure) => self.counted(measure, cx),
         }
     }
@@ -336,50 +326,41 @@ fn chart(chart: &Chart, measure: Measure, cx: &App) -> Option<AnyElement> {
     Some(drawn.into_any_element())
 }
 
-/// Each provider's account on the thread's machine, and each account its proxy connections pool, with its
-/// windows or why there are none.
-fn limits(cx: &App) -> Vec<AnyElement> {
+/// Every source of limits on the thread's machine, a pool's accounts after its own meter, a row to a window and the
+/// same columns for them all.
+fn limits(window: &Window, cx: &App) -> Vec<AnyElement> {
     let offer = Daemons::global(cx).snapshot().offer(Showing::global(cx).machine());
-    let (accounts, proxies) = offer.map(|offer| (offer.accounts, offer.proxies)).unwrap_or_default();
-    let shown = of_accounts(accounts, &proxies, now());
+    let shown = offer.map(|offer| meters::all(&offer, now())).unwrap_or_default();
     if shown.is_empty() {
         return vec![look::note(NO_LIMITS_HERE, cx).into_any_element()];
     }
-    let shown = shown.into_iter().map(|AccountLimits { heading, note, shows }| {
-        let under: Vec<AnyElement> = match shows {
-            AccountShows::Gauges(windows) => windows.into_iter().map(|gauge| gauge_row(gauge, cx)).collect(),
-            AccountShows::Said(why) => vec![look::note(why, cx).into_any_element()],
-        };
-        // Why what shows is from an earlier reading.
-        let note = note.map(|why| look::note(why, cx));
-        div().child(look::heading(heading)).children(under).children(note).into_any_element()
-    });
-    shown.collect()
+    let meters = || shown.iter().flat_map(|source| [&source.meter].into_iter().chain(&source.accounts));
+    let columns = Columns::new(meters().flat_map(Meter::gauges), [], window, cx);
+    let border = Look::global(cx).colors.border;
+    let source = |(at, Source { meter, accounts }): (usize, Source)| {
+        let accounts = accounts.into_iter().map(|account| limit_meter(account, false, &columns, cx));
+        let source = div().flex().flex_col().gap(UNIT * 4.).child(limit_meter(meter, true, &columns, cx));
+        let source = source.children(accounts);
+        // A line parts it from the one before it.
+        if at == 0 { source } else { source.border_t(HAIRLINE).border_color(border).pt(LINE) }.into_any_element()
+    };
+    shown.into_iter().enumerate().map(source).collect()
 }
 
-/// The window, how much of it is used and a meter of it, and when it resets.
-fn gauge_row(Gauge { name, used, reset }: Gauge, cx: &App) -> AnyElement {
-    let colors = Look::global(cx).colors;
-    let percent = used.map(|(used, _)| format!("{used}%")).unwrap_or_default();
-    let percent_color = used.map_or(colors.muted, |(_, tone)| look::tone(tone, cx));
-    let meter = used.map(|(used, tone)| look::meter(used, tone, cx));
-    div()
-        .flex()
-        .items_center()
-        .line_height(LINE)
-        .child(div().w(WINDOW_NAME).flex_none().child(name))
-        .child(
-            div().w(PERCENT).flex_none().text_right().text_color(percent_color).font_features(tabular()).child(percent),
-        )
-        .child(div().flex_1().px(UNIT * 4.).children(meter))
-        .child(
-            div()
-                .w(RESET)
-                .flex_none()
-                .text_color(colors.muted)
-                .child(reset.map(SharedString::from).unwrap_or_default()),
-        )
-        .into_any_element()
+/// Its name, as a heading where it is the `whole` of what the limits are of, with what is beside it at the right and
+/// what is said under it, over its windows or why there are none.
+fn limit_meter(Meter { name, beside, says, shows }: Meter, whole: bool, columns: &Columns, cx: &App) -> Div {
+    let name = if whole { look::heading(name) } else { div().line_height(LINE).child(name) };
+    let beside = beside.map(|beside| look::note(beside, cx).flex_none());
+    let apart = if says.is_empty() { 0. } else { 2. };
+    let named = div().flex().justify_between().gap(UNIT * 4.).child(name.min_w_0()).children(beside);
+    let named = div().pb(UNIT * apart).child(named).children(says.into_iter().map(|says| look::note(says, cx)));
+    match shows {
+        Shows::Gauges(windows) => {
+            div().child(named).children(windows.into_iter().map(|window| columns.row(window, cx)))
+        }
+        Shows::Nothing(why) => div().child(named).child(look::note(why, cx)),
+    }
 }
 
 /// What came of a usage command, for what it says of the machine's figures.
@@ -496,7 +477,7 @@ impl Render for Usage {
             .px(MARGIN)
             .pt(UNIT * 2.)
             .pb(MARGIN)
-            .children(self.body(cx));
+            .children(self.body(window, cx));
         dialog::frame(self.title(cx), Some(self.beside(cx)), cx).track_focus(&self.focus).child(body)
     }
 }

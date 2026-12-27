@@ -10,7 +10,7 @@ On a new machine, choose **Start working on this machine**, **Form a group with 
 
 To sign in to Claude Code or Codex, open **Settings > Accounts** and choose the machine that will run it. Use **Add or edit accounts** for another login. If a conversation needs you to sign in again, press `Leader a s` there. Your draft stays in place.
 
-Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings** and **Usage** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows panes, model, permissions, context size, live limits, loaded skills, and linked PRs or issues. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
+Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings** and **Usage** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows the model, permissions, context size and live limits, then tasks and agents, linked PRs and issues, and loaded skills, with the keys for panes at the foot. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
 
 ## The leader key and shortcuts
 
