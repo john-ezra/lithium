@@ -303,18 +303,18 @@ impl Pen<'_> {
 
     fn section(&self, section: Said, said: &DetailsContent) -> Vec<Section> {
         let heading = section.heading().unwrap_or_default();
-        let joins = section.joins();
-        let one = |section: Section| vec![Section { joined: section.joined || joins, ..section }];
+        let one = |section: Section| vec![section];
         match section {
             Said::Title(title) => one(self.title(&title)),
             Said::Panes(rows) => self.panes(rows, said.keys).into_iter().collect(),
             Said::Issues(issues) => one(self.issues(heading, issues)),
             Said::Commands(commands) => one(self.commands(heading, commands)),
             Said::Terminals(terminals) => one(self.terminals(heading, terminals)),
-            Said::Runs(facts) => one(self.runs(facts)),
-            Said::Context(context) => one(self.context(heading, context)),
+            Said::Thread(facts) => {
+                let rows = facts.into_iter().enumerate();
+                rows.map(|(at, fact)| Section { joined: at > 0, ..self.fact(fact) }).collect()
+            }
             Said::Limits { meter, on } => one(self.limits(meter, on)),
-            Said::Cost(cost) => one(self.cost(heading, cost)),
             Said::PullRequests(pull_requests) => one(self.pull_requests(heading, pull_requests)),
             Said::Skills(skills) => one(self.skills(heading, skills)),
             Said::Agents => self.agents(&said.agents, said.previous_open, said.turn),
@@ -356,12 +356,17 @@ impl Pen<'_> {
         (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, usize::MAX) })
     }
 
-    fn runs(&self, facts: Vec<Fact>) -> Section {
-        let rows = facts.into_iter().map(|Fact { name, value }| self.fact(&name, &value));
-        Section::whole(rows.collect(), false)
+    /// A row of the thread's facts, with what is under it.
+    fn fact(&self, fact: Fact) -> Section {
+        let name = fact.name().to_owned();
+        match fact {
+            Fact::Chosen { value, .. } => Section::whole(vec![self.named(&name, &value)], false),
+            Fact::Cost(cost) => self.cost(name, cost),
+            Fact::Context(context) => self.context(name, context),
+        }
     }
 
-    fn context(&self, name: &'static str, context: details::Context) -> Section {
+    fn context(&self, name: String, context: details::Context) -> Section {
         let percent = context.percent().map(|(percent, tone)| format!("  {percent}").fg(toned(self.theme, tone)));
         let says = one_line(self.app, &context.says).fg(self.theme.foreground);
         let mut head = vec![self.spread(name.fg(self.theme.muted), [says].into_iter().chain(percent))];
@@ -397,7 +402,7 @@ impl Pen<'_> {
     }
 
     /// Each model has a row of its own only where there are more than one.
-    fn cost(&self, name: &'static str, Cost { total, notes, models }: Cost) -> Section {
+    fn cost(&self, name: String, Cost { total, notes, models }: Cost) -> Section {
         let (theme, under) = (self.theme, " ".repeat(MARK_COLUMNS));
         let mut head = vec![self.spread(name.fg(theme.muted), Some(total.fg(theme.foreground)))];
         head.extend(notes.into_iter().map(|note| self.muted(&format!("{under}{note}"))));
@@ -574,8 +579,8 @@ impl Pen<'_> {
         self.spread(name.fg(self.theme.foreground).bold(), right)
     }
 
-    /// A row of the thread's facts: its name whole, and at the right what is said of it, cut short where it must be.
-    fn fact(&self, name: &str, value: &str) -> Line {
+    /// Its name whole, and at the right what is said of it, cut short where it must be.
+    fn named(&self, name: &str, value: &str) -> Line {
         let name = one_line(self.app, name);
         let room = self.inside.saturating_sub(columns(self.app, &name) + 1);
         let value = cut_end(self.app, &one_line(self.app, value), room);

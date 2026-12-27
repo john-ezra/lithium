@@ -77,10 +77,24 @@ pub struct PaneRow {
     pub open: bool,
 }
 
-/// One thing the thread runs on, a row of its own: what it is a choice of, and at the right what was chosen.
-pub struct Fact {
-    pub name: String,
-    pub value: String,
+/// A row of the thread's own facts, its name at the left.
+pub enum Fact {
+    /// One thing the thread runs on: what it is a choice of, and at the right what was chosen.
+    Chosen { name: String, value: String },
+    /// At the right the total, then what is under it.
+    Cost(Cost),
+    /// At the right how many tokens and how full, then the meter under it.
+    Context(Context),
+}
+
+impl Fact {
+    pub fn name(&self) -> &str {
+        match self {
+            Fact::Chosen { name, .. } => name,
+            Fact::Cost(_) => "Estimated API cost",
+            Fact::Context(_) => "Context",
+        }
+    }
 }
 
 /// A section of the column, in the order shown.
@@ -94,10 +108,9 @@ pub enum Section<'a> {
     Commands(Listed<Running>),
     /// The thread's terminals and how each stands, which nothing chooses.
     Terminals(Listed<Terminal>),
-    /// What the thread runs on, a row each: the model, each option chosen for it, and the permissions.
-    Runs(Vec<Fact>),
-    /// A row: what the heading says, and at the right how many tokens and how full, then the meter under it.
-    Context(Context),
+    /// The thread's own facts, a row each under no heading, and a row from its title: the model, each option chosen
+    /// for it and the permissions, then what that has cost, then how full its context is.
+    Thread(Vec<Fact>),
     /// Of what the thread runs on, or a new one would start on: an account, or a pool, and then the account in it that
     /// the thread is on, where the proxy says which. A conversation goes on when the proxy moves it off a full account,
     /// so the pool is what the thread has left. The meter's name is the section's heading.
@@ -105,8 +118,6 @@ pub enum Section<'a> {
         meter: Meter,
         on: Option<Meter>,
     },
-    /// A row: what the heading says, and at the right the total, then what is under it.
-    Cost(Cost),
     PullRequests(Listed<PullRequest>),
     Skills(Vec<Skill>),
     /// The threads delegated or forked from, those delegated to, and the previous agents: the app's own.
@@ -116,26 +127,18 @@ pub enum Section<'a> {
 }
 
 impl Section<'_> {
-    /// Over the section, or naming its row where it [joins](Section::joins), where it has one.
+    /// Over the section, where it has one.
     pub fn heading(&self) -> Option<&'static str> {
         Some(match self {
-            Section::Title(_) | Section::Runs(_) | Section::Limits { .. } | Section::Agents => return None,
+            Section::Title(_) | Section::Thread(_) | Section::Limits { .. } | Section::Agents => return None,
             Section::Panes(_) => "Panes",
             Section::Issues(_) => "Linear issues",
             Section::Commands(_) => "Commands",
             Section::Terminals(_) => "Terminals",
-            Section::Context(_) => "Context",
-            Section::Cost(_) => "Estimated API cost",
             Section::PullRequests(_) => "Pull requests",
             Section::Skills(_) => "Skills loaded",
             Section::Tasks(_) => todos::HEADING,
         })
-    }
-
-    /// Whether it is a row of the thread's own facts, which stands straight under what is before it and under no
-    /// heading of its own, where every other section stands a row from the one before.
-    pub fn joins(&self) -> bool {
-        matches!(self, Section::Runs(_) | Section::Cost(_) | Section::Context(_))
     }
 }
 
@@ -274,12 +277,7 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Column<'a> {
     let thread = facts.thread;
     let current = thread.filter(|_| facts.current);
     let groups = [
-        vec![
-            Some(Section::Title(title(thread))),
-            facts.runs_on.as_ref().and_then(runs),
-            thread.and_then(cost),
-            thread.map(|thread| Section::Context(context(thread.context))),
-        ],
+        vec![Some(Section::Title(title(thread))), own(facts)],
         vec![limits(facts)],
         vec![
             thread.and_then(todos::latest).map(Section::Tasks),
@@ -354,8 +352,16 @@ fn terminals(thread: &Thread) -> Option<Section<'static>> {
     (!entries.is_empty()).then_some(Section::Terminals(Listed { entries, most: COMMANDS_MOST }))
 }
 
+fn own(facts: &Facts) -> Option<Section<'static>> {
+    let runs = facts.runs_on.iter().flat_map(runs);
+    let cost = facts.thread.and_then(cost).map(Fact::Cost);
+    let context = facts.thread.map(|thread| Fact::Context(context(thread.context)));
+    let rows: Vec<Fact> = runs.chain(cost).chain(context).collect();
+    (!rows.is_empty()).then_some(Section::Thread(rows))
+}
+
 /// An option whose name is not yet known is said beside the model, as the line under the message box says it.
-fn runs(runs_on: &RunSettings) -> Option<Section<'static>> {
+fn runs(runs_on: &RunSettings) -> Vec<Fact> {
     let (named, unnamed): (Vec<&Chosen>, Vec<&Chosen>) =
         runs_on.options.iter().partition(|chosen| !chosen.of.is_empty());
     let model = [runs_on.model.as_str()].into_iter().chain(unnamed.iter().map(|chosen| chosen.value.as_str()));
@@ -363,8 +369,7 @@ fn runs(runs_on: &RunSettings) -> Option<Section<'static>> {
     let options = named.iter().map(|chosen| (chosen.of.as_str(), chosen.value.clone()));
     let rows = [("Model", model)].into_iter().chain(options).chain([("Permissions", runs_on.mode.clone())]);
     let rows = rows.filter(|(_, value)| !value.is_empty());
-    let rows: Vec<Fact> = rows.map(|(name, value)| Fact { name: name.to_owned(), value }).collect();
-    (!rows.is_empty()).then_some(Section::Runs(rows))
+    rows.map(|(name, value)| Fact::Chosen { name: name.to_owned(), value }).collect()
 }
 
 fn context(context: Option<ContextUsage>) -> Context {
@@ -392,7 +397,7 @@ fn limits(facts: &Facts) -> Option<Section<'static>> {
 }
 
 /// Each model has a row of its own only where there are more than one.
-fn cost(thread: &Thread) -> Option<Section<'static>> {
+fn cost(thread: &Thread) -> Option<Cost> {
     let usage = &thread.usage;
     if usage.is_empty() {
         return None;
@@ -411,7 +416,7 @@ fn cost(thread: &Thread) -> Option<Section<'static>> {
         1 => Vec::new(),
         _ => usage.iter().map(|used| (used.model.clone(), price(used.cost))).collect(),
     };
-    Some(Section::Cost(Cost { total: price(total), notes, models: Listed { entries: models, most: MODELS_MOST } }))
+    Some(Cost { total: price(total), notes, models: Listed { entries: models, most: MODELS_MOST } })
 }
 
 fn pull_requests(thread: &Thread) -> Option<Section<'static>> {
