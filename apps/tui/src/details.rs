@@ -473,7 +473,8 @@ impl Pen<'_> {
         Section { presses, ..Section::listed(head, entries, most) }
     }
 
-    /// The ended agents list under their row only while it is open.
+    /// The heading stands while the thread has any agent, running or ended, so that the section keeps its shape as
+    /// agents start and end. The ended agents list under their row only while it is open.
     fn agents(&self, lineage: &Lineage, previous_open: bool, turn: usize) -> Vec<Section> {
         let theme = self.theme;
         let room = self.inside.saturating_sub(MARK_COLUMNS);
@@ -493,7 +494,7 @@ impl Pen<'_> {
         let mut sections = Vec::new();
         let shown = || lineage.listed();
         let entries: Vec<Vec<Line>> = shown().map(entry).collect();
-        if !entries.is_empty() {
+        if !entries.is_empty() || !lineage.previous.is_empty() {
             let head = vec![self.spread(lineage.heading().fg(theme.foreground).bold(), None)];
             let most = lineage.most_listed();
             let presses = shown().map(press).collect();
@@ -510,11 +511,11 @@ impl Pen<'_> {
             let head = vec![self.spread(name.fg(theme.muted), right)];
             let previous = || lineage.previous.iter().map(|agent| (agent, false));
             let entries = if previous_open { previous().map(entry).collect() } else { Vec::new() };
-            let (head_press, joined) = (Some(DetailsAction::PreviousAgents), !sections.is_empty());
+            let head_press = Some(DetailsAction::PreviousAgents);
             let presses = previous().map(press).collect();
             let more_press = Some(DetailsAction::MoreAgents(agents::AgentGroup::Previous));
             let listed = Section::listed(head, entries, agents::FIRST_SHOWN);
-            sections.push(Section { head_press, indent: MARK_COLUMNS, presses, more_press, joined, ..listed });
+            sections.push(Section { head_press, indent: MARK_COLUMNS, presses, more_press, joined: true, ..listed });
         }
         sections
     }

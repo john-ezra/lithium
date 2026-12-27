@@ -267,8 +267,8 @@ pub struct Column<'a> {
 
 impl Column<'_> {
     /// Of each group, whether it stands a group's distance from the one before it, where it would otherwise stand a
-    /// section's. A group that shows only the row that opens the previous agents is too little to stand so far from
-    /// those around it, and keeps its place whether that row is open or closed.
+    /// section's. A group that shows only the agents' heading over the row that opens the previous agents is too little
+    /// to stand so far from those around it, and keeps its place whether that row is open or closed.
     pub fn apart(&self, agents: Option<&Lineage>) -> Vec<bool> {
         let slight =
             |group: &Vec<Section>| matches!(group[..], [Section::Agents]) && agents.is_some_and(Lineage::only_previous);

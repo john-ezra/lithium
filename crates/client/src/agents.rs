@@ -251,7 +251,8 @@ impl Lineage {
         related.chain(self.active.iter().map(|agent| (agent, false)))
     }
 
-    /// Whether the details column shows the row that opens the previous agents and no agent over it.
+    /// Whether the details column shows, under the agents' heading, the row that opens the previous agents and no
+    /// agent over it.
     pub fn only_previous(&self) -> bool {
         self.listed().next().is_none() && !self.previous.is_empty()
     }
