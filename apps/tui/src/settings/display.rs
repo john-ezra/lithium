@@ -1,16 +1,7 @@
 use super::*;
+use crate::confirm;
 use crate::fit::{columns, wrapped_within};
 use controls::Control;
-
-fn marks(lines: &[Line]) -> Vec<Mark> {
-    lines
-        .iter()
-        .filter_map(|line| match line {
-            Line::Choice { mark, .. } => Some(*mark),
-            _ => None,
-        })
-        .collect()
-}
 
 impl Settings {
     pub(super) fn control(&self, act: Act) -> Option<&Control> {
@@ -22,8 +13,8 @@ impl Settings {
     }
 
     fn focus_row(&mut self, lines: &[Line], held: &SettingsValues) {
-        self.marks = marks(lines);
-        if self.mark().is_some_and(|mark| self.marks.contains(&mark)) {
+        self.stops = Line::stops(lines);
+        if self.mark().is_some_and(|mark| self.stops(mark)) {
             return;
         }
         // A preferred checkout change keeps focus on that project.
@@ -35,10 +26,11 @@ impl Settings {
             }
         }
         let found = self.at.and_then(|mark| match mark {
-            Mark::Setting(_, act) if self.marks.contains(&Mark::Act(act)) => Some(Mark::Act(act)),
+            Mark::Setting(_, act) if self.stops(Mark::Act(act)) => Some(Mark::Act(act)),
             _ => None,
         });
         let chosen = lines.iter().find_map(|line| match line {
+            Line::Buttons { buttons, .. } => buttons.first().map(|(mark, _)| *mark),
             Line::Choice {
                 mark:
                     mark @ Mark::Act(
@@ -51,7 +43,7 @@ impl Settings {
             Line::Choice { mark, chosen: true, .. } => Some(*mark),
             _ => None,
         });
-        if let Some(mark) = found.or(chosen).or(self.marks.first().copied()) {
+        if let Some(mark) = found.or(chosen).or_else(|| settings::stepped(&self.stops, None, 0, 0)) {
             self.put(mark);
         }
     }
@@ -104,7 +96,7 @@ impl Settings {
     }
 
     fn footer(&self, app: &App, width: usize, height: usize) {
-        let enter = match self.mark().filter(|_| !self.marks.is_empty()) {
+        let enter = match self.mark().filter(|_| !self.stops.is_empty()) {
             Some(Mark::Act(act)) => {
                 let does = if self.editing.is_some() {
                     act.does()
@@ -122,7 +114,10 @@ impl Settings {
             None => Hint::own("esc", "close"),
         };
         let reading = self.page == Some(Section::Configuration) && self.configuration.reading();
-        let movement = Hint::own("↑↓", if reading { "scroll" } else { "move" });
+        let movement = match () {
+            () if reading => Hint::own("↑↓", "scroll"),
+            () => Hint::own(settings::arrows(&self.stops, self.mark()), "move"),
+        };
         let hints = enter.into_iter().chain([escape, movement]);
         let footer = if self.page.is_none() && !navigation::wide(app) { self.navigation.footer() } else { &self.keys };
         footer.set_text(match &self.asking {
@@ -161,9 +156,9 @@ impl Settings {
             settings::sections()
         };
         if preview {
-            self.marks = marks(&nav);
-            if self.at.is_none_or(|at| !self.marks.contains(&at)) {
-                self.at = self.marks.first().copied();
+            self.stops = Line::stops(&nav);
+            if self.at.is_none_or(|at| !self.stops(at)) {
+                self.at = settings::stepped(&self.stops, None, 0, 0);
             }
         }
         let at = self.page.map(Mark::Section).or(self.at);
@@ -302,6 +297,20 @@ impl Settings {
                     let item = Item { mark: None, name, chosen: false, source: None };
                     layout.push(app, &mut drawn, item, said);
                 }
+                Line::Buttons { buttons, said } => {
+                    let wide: usize = buttons.iter().map(|(_, label)| confirm::wide(app, label)).sum();
+                    let wide = layout.indent + wide + confirm::GAP * buttons.len().saturating_sub(1);
+                    let beside = wide + BESIDE + columns(app, said) <= layout.inside;
+                    drawn.push(Row::Buttons(buttons, if beside { said } else { "" }));
+                    if let Some((mark, _)) = buttons.iter().find(|(mark, _)| Some(*mark) == marked) {
+                        selected = Some((*mark, start..drawn.len()));
+                    }
+                    if !beside {
+                        drawn.push(Row::Under(said));
+                    }
+                    start = drawn.len();
+                }
+                Line::Chart { columns, rows } => layout.chart(app, &mut drawn, columns, rows),
                 Line::Setting { .. } => unreachable!(),
             }
         }
@@ -321,6 +330,39 @@ impl Settings {
                 Row::Note(text) => {
                     row.add(&Text::new(app, cut_end(app, text, layout.inside)).fg(theme.muted).wrap(WrapMode::None));
                 }
+                Row::Under(text) => {
+                    let room = layout.inside.saturating_sub(layout.indent);
+                    row.add(&Text::new(app, " ".repeat(layout.indent)));
+                    row.add(&Text::new(app, cut_end(app, text, room)).fg(theme.muted).wrap(WrapMode::None));
+                }
+                Row::Buttons(buttons, said) => {
+                    let fills = confirm::Fills::of(&theme);
+                    let mut space = layout.indent;
+                    for (mark, label) in *buttons {
+                        let on = focused && Some(*mark) == marked;
+                        let fill = if on { fills.marked } else { fills.other };
+                        let button = Text::new(app, "").wrap(WrapMode::None).shrink(0.0);
+                        button.set_text(vec![opentui::style::Span::styled(confirm::label(label), fill)]);
+                        row.add(&Text::new(app, " ".repeat(space)).shrink(0.0));
+                        row.add(&button);
+                        if focused || matches!(self.at, Some(Mark::Section(_))) {
+                            self.window.row(&button, *mark);
+                        }
+                        space = confirm::GAP;
+                    }
+                    if !said.is_empty() {
+                        let said = format!("{}{said}", " ".repeat(BESIDE));
+                        row.add(&Text::new(app, said).fg(theme.muted).wrap(WrapMode::None));
+                    }
+                }
+                Row::Charted { cells, said, head } => {
+                    let color = if *head { theme.muted } else { theme.foreground };
+                    let left = layout.inside.saturating_sub(columns(app, cells));
+                    row.add(&Text::new(app, cut_end(app, cells, layout.inside)).fg(color).wrap(WrapMode::None));
+                    if !said.is_empty() {
+                        row.add(&Text::new(app, cut_end(app, said, left)).fg(theme.muted).wrap(WrapMode::None));
+                    }
+                }
                 Row::Value(item, value) => {
                     let on = item.mark.is_some() && item.mark == marked;
                     if on && focused {
@@ -339,10 +381,23 @@ impl Settings {
     }
 }
 
+/// Between what a row holds and what is said beside it.
+const BESIDE: usize = 3;
+
 enum Row<'a> {
     Gap,
     Heading(&'a str),
     Note(&'a str),
+    /// What a row of buttons says where it has no room beside them, under them and set in as they are.
+    Under(&'a str),
+    /// Buttons side by side, set in as the names of the rows around them are, and what is said beside them.
+    Buttons(&'a [(Mark, String)], &'a str),
+    /// A row of a chart: its cells, set in and aligned, with what is said after them, or its headings.
+    Charted {
+        cells: String,
+        said: String,
+        head: bool,
+    },
     Value(Item<'a>, String),
 }
 
@@ -391,6 +446,54 @@ impl Columns {
         for part in parts {
             let rest = Item { mark, name: "", chosen: false, source: None };
             rows.push(Row::Value(rest, part));
+        }
+    }
+
+    /// The chart under the names of the rows around it: its cells under their headings, with what a row says after
+    /// them beside them where there is room, and else under them. Where the columns do not fit beside each other,
+    /// each row's cells come under its name, every one after its heading.
+    fn chart(&self, app: &App, drawn: &mut Vec<Row<'_>>, heads: &[String], rows: &[ChartRow]) {
+        const GAP: usize = 3;
+        let room = self.inside.saturating_sub(self.indent);
+        let width = |at: usize| {
+            let cells = rows.iter().filter_map(|row| row.cells.get(at)).chain(heads.get(at));
+            cells.map(|cell| columns(app, cell)).max().unwrap_or(0)
+        };
+        let widths: Vec<usize> = (0..heads.len()).map(width).collect();
+        let indent = |by: usize| " ".repeat(self.indent + by);
+        if widths.iter().sum::<usize>() + GAP * widths.len().saturating_sub(1) > room {
+            for row in rows {
+                let Some((name, cells)) = row.cells.split_first() else { continue };
+                drawn.push(Row::Charted { cells: format!("{}{name}", indent(0)), said: String::new(), head: false });
+                let headed = cells.iter().zip(&heads[1..]).filter(|(cell, _)| *cell != "-");
+                let headed = headed.map(|(cell, head)| format!("{head} {cell}"));
+                let said = headed.chain((!row.said.is_empty()).then(|| row.said.clone())).collect::<Vec<_>>();
+                let parts = wrapped(app, &said.join(" · "), room.saturating_sub(2));
+                drawn.extend(parts.into_iter().map(|said| Row::Charted { cells: indent(2), said, head: false }));
+            }
+            return;
+        }
+        let gap = " ".repeat(GAP);
+        let aligned = |cells: &[String]| {
+            let padded = cells
+                .iter()
+                .zip(&widths)
+                .map(|(cell, width)| format!("{cell}{}", " ".repeat(width.saturating_sub(columns(app, cell)))));
+            padded.collect::<Vec<_>>().join(&gap)
+        };
+        let heads = format!("{}{}", indent(0), aligned(heads).trim_end());
+        drawn.push(Row::Charted { cells: heads, said: String::new(), head: true });
+        for row in rows {
+            let cells = aligned(&row.cells);
+            let beside = columns(app, &cells) + GAP + columns(app, &row.said) <= room;
+            let said = |by: String| format!("{by}{}", row.said);
+            let (beside, under) = match () {
+                () if row.said.is_empty() => (String::new(), None),
+                () if beside => (said(gap.clone()), None),
+                () => (String::new(), Some(said(indent(widths[0] + GAP)))),
+            };
+            drawn.push(Row::Charted { cells: format!("{}{cells}", indent(0)), said: beside, head: false });
+            drawn.extend(under.map(|said| Row::Charted { cells: String::new(), said, head: false }));
         }
     }
 

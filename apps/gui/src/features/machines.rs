@@ -171,8 +171,9 @@ impl Machines {
                 cx.write_to_clipboard(ClipboardItem::new_string(link.to_owned()));
                 true
             }),
-            Some(Leave::Updates) => {
-                cx.emit(Ask::PutUp(Opening::Settings(Section::Updates)));
+            Some(Leave::Updates(member)) => {
+                let opening = member.map_or(Opening::Settings(Section::Updates), Opening::MachineUpdates);
+                cx.emit(Ask::PutUp(opening));
             }
             Some(Leave::Providers(name)) => {
                 let daemons = Daemons::global(cx);

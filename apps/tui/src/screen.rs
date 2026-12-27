@@ -254,14 +254,14 @@ pub fn build(
     screen.borrow_mut().reveal(app);
     if let Some(left) = left {
         screen.borrow_mut().take_up(app, left);
-    } else if screen.borrow().interface.checks_updates_on_startup() {
+    } else if screen.borrow().interface.startup_check().is_some() {
         let screen = Rc::downgrade(&screen);
         app.set_timeout(STARTUP_CHECK_AFTER, move |cx| {
             let Some(screen) = screen.upgrade() else { return };
             let mut screen = screen.borrow_mut();
-            if screen.interface.refresh_startup_checks() {
+            if let Some(scope) = screen.interface.refresh_startup_check() {
                 screen.lend(cx.app(), DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.updates.check_on_startup(&mut crate::settings::Releasing(around));
+                    dialogs.settings.updates.check_on_startup(scope, &mut crate::settings::Releasing(around));
                 });
             }
         });

@@ -25,8 +25,9 @@ use crate::notify;
 use crate::preferences;
 use crate::shown::Showing;
 use asked::Asked;
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, Keystroke, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription,
     Window, div,
 };
@@ -39,7 +40,8 @@ use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
 use lithium_client::settings::{
-    self, Apart, Choice, Fit, General, Host, Manage, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
+    self, Apart, ChartRow, Choice, Fit, General, Host, Manage, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER,
+    Section,
 };
 use logins::SigningIn;
 use machine_page::{MachinePage, Prompt, Typed};
@@ -241,30 +243,22 @@ impl Settings {
         }
     }
 
-    fn marks(lines: &[Line]) -> Vec<Mark> {
-        lines
-            .iter()
-            .filter_map(|line| match line {
-                Line::Choice { mark, .. } => Some(*mark),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// The row marked now, among `marks`: as kept, where it still shows; and else on a page the setting a search
     /// found, or the value chosen, and else the first.
     fn marked(&self, lines: &[Line]) -> Option<Mark> {
-        let marks = Self::marks(lines);
+        let stops = Line::stops(lines);
+        let stops_at = |mark: &Mark| stops.iter().flatten().any(|each| each == mark);
         let kept = match self.page {
             None => self.at,
             Some(_) => self.cursor.map(Mark::Act),
         };
-        if let Some(kept) = kept.filter(|kept| marks.contains(kept)) {
+        if let Some(kept) = kept.filter(stops_at) {
             return Some(kept);
         }
         if self.page.is_some() {
             let found = self.at.and_then(|found| settings::opens_at(found, lines)).map(Mark::Act);
             let chosen = lines.iter().find_map(|line| match line {
+                Line::Buttons { buttons, .. } => buttons.first().map(|(mark, _)| *mark),
                 Line::Choice { mark: mark @ Mark::Act(Act::Chose(Choice::Provider(..))), .. } => Some(*mark),
                 Line::Choice { mark: mark @ Mark::Act(Act::Configure(action)), .. } if action.marked_first() => {
                     Some(*mark)
@@ -279,11 +273,11 @@ impl Settings {
                 Line::Choice { mark, chosen: true, .. } => Some(*mark),
                 _ => None,
             });
-            if let Some(mark) = found.or(chosen).filter(|mark| marks.contains(mark)) {
+            if let Some(mark) = found.or(chosen).filter(stops_at) {
                 return Some(mark);
             }
         }
-        marks.first().copied()
+        settings::stepped(&stops, None, 0, 0)
     }
 
     fn put(&mut self, mark: Mark) {
@@ -293,17 +287,14 @@ impl Settings {
         }
     }
 
-    fn step(&mut self, by: isize, cx: &App) {
+    /// The mark goes `down` rows, or `along` the buttons of the row it is at.
+    fn step(&mut self, down: isize, along: isize, cx: &App) {
         let lines = self.lines(cx);
-        let marks = Self::marks(&lines);
-        let at = self.marked(&lines).and_then(|mark| marks.iter().position(|each| *each == mark));
-        let to = at.map_or(0, |at| at.saturating_add_signed(by).min(marks.len().saturating_sub(1)));
-        if let Some(mark) = marks.get(to).copied() {
+        if let Some(mark) = settings::stepped(&Line::stops(&lines), self.marked(&lines), down, along) {
             self.put(mark);
-            let row = lines.iter().position(|line| matches!(line, Line::Choice { mark: each, .. } if *each == mark));
-            if let Some(mut row) = row {
+            if let Some(mut row) = lines.iter().position(|line| line.marks().contains(&mark)) {
                 // Going up, the heading and notes over the row come into view with it.
-                while by < 0 && row > 0 && !matches!(lines[row - 1], Line::Choice { .. }) {
+                while down < 0 && row > 0 && lines[row - 1].marks().is_empty() {
                     row -= 1;
                 }
                 self.scroll.scroll_to_item(row);
@@ -349,10 +340,8 @@ impl Settings {
             && let Some(parent) = self.updates.back()
         {
             self.cursor = Some(parent.into());
-            if let Some(row) = self
-                .lines(cx)
-                .iter()
-                .position(|line| matches!(line, Line::Choice {mark: Mark::Act(act), ..} if Some(*act) == self.cursor))
+            let marked = self.cursor.map(Mark::Act);
+            if let Some(row) = self.lines(cx).iter().position(|line| marked.is_some_and(|m| line.marks().contains(&m)))
             {
                 self.scroll.scroll_to_item(row);
             }
@@ -517,6 +506,28 @@ impl Settings {
                 dialog::heading(label).into_any_element()
             }
             Line::Status { name, said } => dialog::note(format!("{name}   {said}"), cx).into_any_element(),
+            Line::Chart { columns, rows } => chart(columns, rows, cx).into_any_element(),
+            Line::Buttons { buttons, said } => {
+                let (marks, labels): (Vec<Mark>, Vec<String>) = buttons.iter().cloned().unzip();
+                let chosen = marks.iter().position(|mark| Some(*mark) == marked);
+                let clicked = move |settings: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
+                    settings.said = None;
+                    settings.put(marks[at]);
+                    settings.choose(marks[at], window, cx);
+                    cx.notify();
+                };
+                // Set in to where the names of the rows around them begin.
+                div()
+                    .pl(MARGIN + UNIT * 5.)
+                    .pr(MARGIN)
+                    .py(UNIT)
+                    .flex()
+                    .items_center()
+                    .gap(MARGIN)
+                    .child(dialog::buttons(labels, chosen, clicked, cx))
+                    .child(div().text_color(Look::global(cx).colors.muted).child(said.clone()))
+                    .into_any_element()
+            }
             Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
             Line::Choice { mark, name, said, chosen } => {
@@ -537,6 +548,34 @@ impl Settings {
             }
         }
     }
+}
+
+/// A chart among the rows, set in to where their names begin, each column as wide as what it holds. What a row says
+/// after its cells takes a last column, from where the cells it has end.
+fn chart(columns: &[String], rows: &[ChartRow], cx: &App) -> Div {
+    let look = Look::global(cx);
+    let muted = look.colors.muted;
+    let heads = columns.iter().map(|head| div().text_color(muted).child(head.clone()));
+    let cells = rows.iter().flat_map(|row| {
+        let cells = row.cells.iter().enumerate().map(|(at, cell)| {
+            div()
+                .when(at > 0, |cell| cell.font_family(look.mono.clone()).text_size(look::SMALL))
+                .when(cell == "-", |cell| cell.text_color(muted))
+                .child(cell.clone())
+        });
+        let short = (columns.len() - row.cells.len().min(columns.len())) as u16;
+        cells.chain([div().col_span(short + 1).text_color(muted).child(row.said.clone())])
+    });
+    div()
+        .pl(MARGIN + UNIT * 5.)
+        .pr(MARGIN)
+        .grid()
+        .grid_cols_max_content(columns.len() as u16 + 1)
+        .gap_x(MARGIN)
+        .line_height(LINE)
+        .children(heads)
+        .child(div())
+        .children(cells)
 }
 
 /// Each machine of the group, this one first, with the providers its daemon offers once it is up and its list is held.
@@ -625,6 +664,11 @@ impl View for Settings {
             self.enter(Section::Accounts, window, cx);
             self.said = result.err().map(str::to_owned);
         }
+        if let Opening::MachineUpdates(machine) = opening {
+            self.enter(Section::Updates, window, cx);
+            self.updates.entered(cx);
+            self.updates.show_machine(machine.clone());
+        }
         if let Opening::Project(project) = opening {
             self.enter(Section::Projects, window, cx);
             self.cursor = Some(Act::Project(ProjectRow::Defaults(*project)));
@@ -689,11 +733,15 @@ impl View for Settings {
         }
         let taken = match keystroke.key.as_str() {
             "up" => {
-                self.step(-1, cx);
+                self.step(-1, 0, cx);
                 true
             }
             "down" => {
-                self.step(1, cx);
+                self.step(1, 0, cx);
+                true
+            }
+            "left" | "right" if self.page.is_some() => {
+                self.step(0, if keystroke.key == "left" { -1 } else { 1 }, cx);
                 true
             }
             "enter" => {
@@ -774,7 +822,8 @@ impl View for Settings {
             None => Hint::own("esc", "close"),
         };
         let own = self.within.as_ref().map(|page| page.hints(act, cx)).unwrap_or_default();
-        enter.into_iter().chain(own).chain([escape, Hint::own("↑↓", "move")]).collect()
+        let arrows = settings::arrows(&Line::stops(&lines), marked);
+        enter.into_iter().chain(own).chain([escape, Hint::own(arrows, "move")]).collect()
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -894,7 +943,7 @@ impl Feature for Settings {
             }
         });
         // An app that takes the place of one an update replaced has just been updated, as the terminal interface's has.
-        if preferences::checks_updates_on_startup(cx) && !crate::reopen::resumes(cx) {
+        if preferences::startup_check(cx).is_some() && !crate::reopen::resumes(cx) {
             cx.spawn(async move |settings, cx| {
                 cx.background_executor().timer(STARTUP_CHECK_AFTER).await;
                 _ = settings.update(cx, |settings, cx| settings.updates.check_on_startup(cx));

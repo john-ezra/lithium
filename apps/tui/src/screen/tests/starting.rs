@@ -1,13 +1,15 @@
 use super::*;
 
 #[test]
-fn startup_checks_require_opt_in_even_on_existing_installations() {
+fn the_check_as_the_interface_opens_reaches_only_the_machines_the_user_chose() {
     use lithium_client::link::MachinesReply;
+    use lithium_client::settings::Scope;
     use lithium_protocol::machines::{Channel, MachinesAnswer, MachinesRequest, ReleaseAction, ReleaseStatus};
 
     let state = TestDirectory::new("startup-checks");
-    std::fs::write(state.0.join("interface.json"), r#"{"update_channel":"dev"}"#).unwrap();
-    let checks = || {
+    let keep = |kept: &str| std::fs::write(state.0.join("interface.json"), kept).unwrap();
+    // Whether this machine was checked, and whether the group was asked for its machines.
+    let reached = || {
         next_interface(Interface::in_state(&state.0));
         let (app, _) = screen();
         app.advance(STARTUP_CHECK_AFTER);
@@ -18,14 +20,20 @@ fn startup_checks_require_opt_in_even_on_existing_installations() {
             app.proxy().send(MachinesReply { request, answer: Ok(MachinesAnswer::Release { status }) }).unwrap();
             settled(&app);
         }
-        machine_requests().iter().any(|(_, q)| *q == asked(ReleaseAction::Check))
+        let asked_of = |wanted: MachinesRequest| machine_requests().iter().any(|(_, q)| *q == wanted);
+        (asked_of(asked(ReleaseAction::Check)), asked_of(MachinesRequest::List))
     };
 
-    let before = checks();
-    assert!(Interface::in_state(&state.0).toggle_startup_checks());
-    let enabled = checks();
-    assert!(Interface::in_state(&state.0).toggle_startup_checks());
-    assert_eq!([before, enabled, checks()], [false, true, false]);
+    keep(r#"{"update_channel":"dev"}"#);
+    let unset = reached();
+    assert!(Interface::in_state(&state.0).set_startup_check(Some(Scope::Machine)));
+    let machine = reached();
+    assert!(Interface::in_state(&state.0).set_startup_check(None));
+    let off = reached();
+    // As an interface from before the choice had three values keeps it.
+    keep(r#"{"check_updates_on_startup":true}"#);
+    let earlier = reached();
+    assert_eq!([unset, machine, off, earlier], [(false, false), (true, false), (false, false), (true, true)]);
 }
 
 /// Once the page has asked where the folder stands, as it does every so often.

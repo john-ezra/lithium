@@ -20,7 +20,7 @@ use std::ops::Range;
 const PADDING: usize = 1;
 
 /// Between two buttons.
-const GAP: usize = 2;
+pub const GAP: usize = 2;
 
 /// Before a dialog's buttons, as before its keys.
 const MARGIN: usize = 1;
@@ -36,19 +36,29 @@ pub struct Confirm {
 }
 
 /// The colors of buttons, the one Enter takes filled as the page's own button is.
-struct Fills {
-    marked: Style,
-    other: Style,
+pub struct Fills {
+    pub marked: Style,
+    pub other: Style,
 }
 
 impl Fills {
-    fn of(theme: &Theme) -> Self {
+    pub fn of(theme: &Theme) -> Self {
         let (ground, text, fill) = (painted(theme).background, theme.foreground, fill());
         Self {
             marked: Style::new().fg(fill.ink).bg(fill.ground),
             other: Style::new().fg(text).bg(mixed(ground, text, FILL)),
         }
     }
+}
+
+/// A button's label within its fill.
+pub fn label(label: &str) -> String {
+    format!("{:PADDING$}{label}{:PADDING$}", "", "")
+}
+
+/// The columns a button of the label takes.
+pub fn wide(app: &App, of: &str) -> usize {
+    columns(app, &label(of))
 }
 
 /// Buttons side by side, or the clear row between two such rows.
@@ -85,8 +95,7 @@ pub fn buttons(
         rows.push(Row::default());
     }
     for (index, label) in labels.into_iter().enumerate() {
-        let button = format!("{:PADDING$}{label}{:PADDING$}", "", "");
-        let wide = columns(app, &button);
+        let (button, wide) = (self::label(label), wide(app, label));
         if rows.last().is_some_and(|row| !row.buttons.is_empty() && row.columns + GAP + wide + margin > width) {
             rows.extend([Row::default(), Row::default()]);
         }

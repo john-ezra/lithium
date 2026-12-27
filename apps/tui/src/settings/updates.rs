@@ -224,6 +224,12 @@ mod tests {
         release(app, Some("Other"), ReleaseAction::Status, running("1.0.0"));
     }
 
+    /// The page opens on the first of the buttons that check, and the one beside it checks every machine.
+    fn check_all(app: &TestApp) {
+        app.press("right");
+        app.press("enter");
+    }
+
     #[test]
     fn a_group_check_reaches_an_apparently_offline_machine_once_even_if_its_older_protocol_is_seen_twice() {
         use crate::testing::{FromMachine, among, earlier, thread_page};
@@ -280,9 +286,9 @@ mod tests {
     fn update_all_never_restarts_a_machine_that_answered_after_confirmation_opened() {
         let (app, _) = screen_of_height(36);
         in_updates(&app);
-        app.press("enter");
+        check_all(&app);
         release(&app, None, ReleaseAction::Check, offered(1));
-        mark(&app, "Update all");
+        mark(&app, "All machines");
         app.press("enter");
         release(&app, Some("Other"), ReleaseAction::Check, offered(2));
         app.press("right");
@@ -303,7 +309,7 @@ mod tests {
     fn updates_opened_again_shows_what_a_machine_updated_from_elsewhere_now_runs() {
         let (app, _) = screen_of_height(36);
         in_updates(&app);
-        app.press("enter");
+        check_all(&app);
         release(&app, None, ReleaseAction::Check, running("1.0.0"));
         release(&app, Some("Other"), ReleaseAction::Check, running("1.0.0"));
         assert!(!settled(&app).contains("1.1.0"));
@@ -329,9 +335,9 @@ mod tests {
             move |_, replace: &Replace| *left.borrow_mut() = Some(Left::read(replace.left.clone()).unwrap())
         });
         in_updates(&app);
-        app.press("enter");
+        check_all(&app);
         release(&app, None, ReleaseAction::Check, offered(1));
-        mark(&app, "Update all");
+        mark(&app, "All machines");
         app.press("enter");
         app.press("right");
         app.press("enter");

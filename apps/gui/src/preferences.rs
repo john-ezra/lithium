@@ -16,7 +16,7 @@ use lithium_client::daemons::Page;
 use lithium_client::data::{ToolCalls, Values};
 use lithium_client::home::LastProject;
 use lithium_client::machine::{Machine, ProjectAt};
-use lithium_client::settings::{self, Kept, StoredToolCalls};
+use lithium_client::settings::{self, Kept, Scope, StoredToolCalls};
 use lithium_client::welcome::Setup;
 use std::path::Path;
 
@@ -82,21 +82,19 @@ pub fn read_again(cx: &mut App) {
     cx.global_mut::<Preferences>().kept.read_again();
 }
 
-/// Whether this machine checks the group for updates as an interface opens.
-pub fn checks_updates_on_startup(cx: &App) -> bool {
-    cx.global::<Preferences>().kept.checks_updates_on_startup()
+/// Which machines are checked for updates as an interface opens, none where it checks nothing.
+pub fn startup_check(cx: &App) -> Option<Scope> {
+    cx.global::<Preferences>().kept.startup_check()
 }
 
 /// The same, read again, as another app may have changed it since.
-pub fn refresh_startup_checks(cx: &mut App) -> bool {
-    cx.global_mut::<Preferences>().kept.refresh_startup_checks()
+pub fn refresh_startup_check(cx: &mut App) -> Option<Scope> {
+    cx.global_mut::<Preferences>().kept.refresh_startup_check()
 }
 
 /// Whether the choice was written.
-pub fn toggle_startup_checks(cx: &mut App) -> bool {
-    let kept = &mut cx.global_mut::<Preferences>().kept;
-    kept.refresh_startup_checks();
-    kept.toggle_startup_checks()
+pub fn set_startup_check(scope: Option<Scope>, cx: &mut App) -> bool {
+    cx.global_mut::<Preferences>().kept.set_startup_check(scope)
 }
 
 /// Keeps the value on this machine, where the group lists no preferences.
