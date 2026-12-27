@@ -7,7 +7,7 @@
 //! app that has none of it yet draws nothing there.
 
 use crate::addresses;
-use crate::agents::{Agent, AgentGroup, thread_title};
+use crate::agents::{Agent, AgentGroup, Lineage, thread_title};
 use crate::amounts::dollars;
 use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
@@ -258,10 +258,23 @@ pub fn lines(added: u64, removed: u64) -> (String, String) {
 /// What the column shows, in the order it shows it.
 pub struct Column<'a> {
     /// The sections that answer one question stand together, apart from the next group's: what the thread is, what it
-    /// runs on and how much of that is left; what it is doing now; what it is tied to; and what it has loaded.
+    /// runs on, what that has cost and how much of it is left; what it is doing now; what it is tied to; and what it
+    /// has loaded.
     pub groups: Vec<Vec<Section<'a>>>,
     /// At the foot of the column, however much stands over it: the panes, which are for doing and not for reading.
     pub foot: Option<Section<'a>>,
+}
+
+impl Column<'_> {
+    /// Of each group, whether it stands a group's distance from the one before it, where it would otherwise stand a
+    /// section's. A group that shows only the row that opens the previous agents is too little to stand so far from
+    /// those around it, and keeps its place whether that row is open or closed.
+    pub fn apart(&self, agents: Option<&Lineage>) -> Vec<bool> {
+        let slight =
+            |group: &Vec<Section>| matches!(group[..], [Section::Agents]) && agents.is_some_and(Lineage::only_previous);
+        let slight: Vec<bool> = self.groups.iter().map(slight).collect();
+        (0..slight.len()).map(|at| at > 0 && !slight[at] && !slight[at - 1]).collect()
+    }
 }
 
 pub fn sections<'a>(facts: &Facts<'a>) -> Column<'a> {
@@ -271,9 +284,9 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Column<'a> {
         vec![
             Some(Section::Title(title(thread))),
             facts.runs_on.as_ref().and_then(model),
+            thread.and_then(cost),
             thread.map(|thread| Section::Context(context(thread.context))),
             limits(facts),
-            thread.and_then(cost),
         ],
         vec![
             thread.and_then(todos::latest).map(Section::Tasks),

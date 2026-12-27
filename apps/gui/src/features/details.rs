@@ -313,9 +313,11 @@ impl Render for Details {
         let marked = self.marked.as_ref();
         let (rows, foot, choices) = (Vec::new(), Vec::new(), Vec::new());
         let mut pen = Pen { rows, foot, footing: false, apart: false, choices, marked, agents, window, cx };
-        let details::Column { groups, foot } = details::sections(&said);
-        for (at, group) in groups.into_iter().enumerate() {
-            pen.apart = at > 0;
+        let column = details::sections(&said);
+        let apart = column.apart(lineage.as_ref());
+        let details::Column { groups, foot } = column;
+        for (group, apart) in groups.into_iter().zip(apart) {
+            pen.apart = apart;
             for section in group {
                 pen.section(section);
             }
@@ -356,14 +358,14 @@ impl Render for Details {
 }
 
 /// Draws the column's rows, one after another, each section set off from the one before by a blank line, and each
-/// group of them by two.
+/// group of them that stands apart by two.
 struct Pen<'a, 'b> {
     /// An entry that does something is one row, however many lines it takes, so that the mark covers it whole.
     rows: Vec<AnyElement>,
     /// The rows at the column's foot, which take the rows drawn while `footing`.
     foot: Vec<AnyElement>,
     footing: bool,
-    /// The next section drawn is the first of its group.
+    /// The next section drawn is the first of a group that stands apart from the one before it.
     apart: bool,
     /// What each row that does something does, at its place among `rows`.
     choices: Vec<(usize, Choice)>,
