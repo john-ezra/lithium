@@ -41,7 +41,7 @@ use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 pub use lithium_client::settings::projects::ProjectHeld;
 use lithium_client::settings::projects::{self, ProjectRow};
-use lithium_client::settings::{self, ChartRow, Choice, Fit, General, OwnColors, Scope};
+use lithium_client::settings::{self, Button, ChartRow, Choice, Fit, General, OwnColors, Scope};
 pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -573,9 +573,7 @@ impl Settings {
                         None
                     }
                     Mark::Act(act) => {
-                        if matches!(act, Act::Configure(action) if action.turns_page())
-                            || matches!(act, Act::Manage(action) if action.turns_page())
-                        {
+                        if matches!(act, Act::Configure(action) if action.turns_page()) {
                             self.forward(act);
                         }
                         Some(SettingsChoice::Act(act))

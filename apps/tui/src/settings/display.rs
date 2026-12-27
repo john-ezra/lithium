@@ -30,7 +30,7 @@ impl Settings {
             _ => None,
         });
         let chosen = lines.iter().find_map(|line| match line {
-            Line::Buttons { buttons, .. } => buttons.first().map(|(mark, _)| *mark),
+            Line::Buttons { buttons, .. } => buttons.first().map(|button| button.mark),
             Line::Choice {
                 mark:
                     mark @ Mark::Act(
@@ -297,13 +297,18 @@ impl Settings {
                     let item = Item { mark: None, name, chosen: false, source: None };
                     layout.push(app, &mut drawn, item, said);
                 }
-                Line::Buttons { buttons, said } => {
-                    let wide: usize = buttons.iter().map(|(_, label)| confirm::wide(app, label)).sum();
-                    let wide = layout.indent + wide + confirm::GAP * buttons.len().saturating_sub(1);
+                Line::Buttons { name, buttons, said } => {
+                    let wide: usize = buttons.iter().map(|button| confirm::wide(app, &button.text())).sum();
+                    let wide = layout.before_buttons(name) + wide + confirm::GAP * buttons.len().saturating_sub(1);
                     let beside = wide + BESIDE + columns(app, said) <= layout.inside;
-                    drawn.push(Row::Buttons(buttons, if beside { said } else { "" }));
-                    if let Some((mark, _)) = buttons.iter().find(|(mark, _)| Some(*mark) == marked) {
-                        selected = Some((*mark, start..drawn.len()));
+                    // A clear row keeps the fills of two rows of buttons apart.
+                    if matches!(drawn.last(), Some(Row::Buttons { .. } | Row::Under(_))) {
+                        drawn.push(Row::Gap);
+                        start = drawn.len();
+                    }
+                    drawn.push(Row::Buttons { name, buttons, said: if beside { said } else { "" } });
+                    if let Some(button) = buttons.iter().find(|button| Some(button.mark) == marked) {
+                        selected = Some((button.mark, start..drawn.len()));
                     }
                     if !beside {
                         drawn.push(Row::Under(said));
@@ -335,20 +340,22 @@ impl Settings {
                     row.add(&Text::new(app, " ".repeat(layout.indent)));
                     row.add(&Text::new(app, cut_end(app, text, room)).fg(theme.muted).wrap(WrapMode::None));
                 }
-                Row::Buttons(buttons, said) => {
+                Row::Buttons { name, buttons, said } => {
                     let fills = confirm::Fills::of(&theme);
-                    let mut space = layout.indent;
-                    for (mark, label) in *buttons {
-                        let on = focused && Some(*mark) == marked;
+                    let before = layout.before_buttons(name);
+                    let mut space = format!("{}{name}", " ".repeat(layout.indent));
+                    space.push_str(&" ".repeat(before.saturating_sub(columns(app, &space))));
+                    for each in *buttons {
+                        let on = focused && Some(each.mark) == marked;
                         let fill = if on { fills.marked } else { fills.other };
                         let button = Text::new(app, "").wrap(WrapMode::None).shrink(0.0);
-                        button.set_text(vec![opentui::style::Span::styled(confirm::label(label), fill)]);
-                        row.add(&Text::new(app, " ".repeat(space)).shrink(0.0));
+                        button.set_text(vec![opentui::style::Span::styled(confirm::label(&each.text()), fill)]);
+                        row.add(&Text::new(app, space).shrink(0.0));
                         row.add(&button);
                         if focused || matches!(self.at, Some(Mark::Section(_))) {
-                            self.window.row(&button, *mark);
+                            self.window.row(&button, each.mark);
                         }
-                        space = confirm::GAP;
+                        space = " ".repeat(confirm::GAP);
                     }
                     if !said.is_empty() {
                         let said = format!("{}{said}", " ".repeat(BESIDE));
@@ -390,8 +397,13 @@ enum Row<'a> {
     Note(&'a str),
     /// What a row of buttons says where it has no room beside them, under them and set in as they are.
     Under(&'a str),
-    /// Buttons side by side, set in as the names of the rows around them are, and what is said beside them.
-    Buttons(&'a [(Mark, String)], &'a str),
+    /// Buttons side by side, set in as the names of the rows around them are and after what the row is named, where
+    /// it is, and what is said beside them.
+    Buttons {
+        name: &'a str,
+        buttons: &'a [Button<Act>],
+        said: &'a str,
+    },
     /// A row of a chart: its cells, set in and aligned, with what is said after them, or its headings.
     Charted {
         cells: String,
@@ -424,6 +436,7 @@ impl Columns {
             Line::Choice { name, said, .. } | Line::Status { name, said } if !said.is_empty() => {
                 Some(columns(app, name))
             }
+            Line::Buttons { name, .. } if !name.is_empty() => Some(columns(app, name)),
             _ => None,
         });
         let indent = if lines.iter().any(|line| matches!(line, Line::Choice { chosen: true, .. })) { 4 } else { 2 };
@@ -433,6 +446,11 @@ impl Columns {
         let source = if compact && beside >= 24 + source { source } else { 0 };
         let value = if source > 0 { beside - source - 3 } else { beside };
         Self { inside, indent, name, value, source, compact }
+    }
+
+    /// The columns before the first of a row of buttons: to where names begin, and past the names where it has one.
+    fn before_buttons(&self, name: &str) -> usize {
+        self.indent + if name.is_empty() { 0 } else { self.name + BESIDE }
     }
 
     fn push<'a>(&self, app: &App, rows: &mut Vec<Row<'a>>, item: Item<'a>, said: &str) {

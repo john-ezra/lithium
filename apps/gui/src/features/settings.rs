@@ -258,7 +258,7 @@ impl Settings {
         if self.page.is_some() {
             let found = self.at.and_then(|found| settings::opens_at(found, lines)).map(Mark::Act);
             let chosen = lines.iter().find_map(|line| match line {
-                Line::Buttons { buttons, .. } => buttons.first().map(|(mark, _)| *mark),
+                Line::Buttons { buttons, .. } => buttons.first().map(|button| button.mark),
                 Line::Choice { mark: mark @ Mark::Act(Act::Chose(Choice::Provider(..))), .. } => Some(*mark),
                 Line::Choice { mark: mark @ Mark::Act(Act::Configure(action)), .. } if action.marked_first() => {
                     Some(*mark)
@@ -430,10 +430,6 @@ impl Settings {
                 }
             }
             Act::Updates(act) => {
-                if matches!(act, updates::Act::Manage(action) if action.turns_page()) {
-                    self.cursor = None;
-                    self.scroll.scroll_to_item(0);
-                }
                 if let Some(said) = self.updates.act(act, cx) {
                     self.said = Some(said);
                 }
@@ -507,8 +503,10 @@ impl Settings {
             }
             Line::Status { name, said } => dialog::note(format!("{name}   {said}"), cx).into_any_element(),
             Line::Chart { columns, rows } => chart(columns, rows, cx).into_any_element(),
-            Line::Buttons { buttons, said } => {
-                let (marks, labels): (Vec<Mark>, Vec<String>) = buttons.iter().cloned().unzip();
+            Line::Buttons { name, buttons, said } => {
+                let marks: Vec<Mark> = buttons.iter().map(|button| button.mark).collect();
+                let labels = buttons.iter().map(settings::Button::text);
+                let labels: Vec<String> = labels.collect();
                 let chosen = marks.iter().position(|mark| Some(*mark) == marked);
                 let clicked = move |settings: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
                     settings.said = None;
@@ -524,6 +522,7 @@ impl Settings {
                     .flex()
                     .items_center()
                     .gap(MARGIN)
+                    .when(!name.is_empty(), |row| row.child(div().w(BUTTONS_NAME).flex_none().child(name.clone())))
                     .child(dialog::buttons(labels, chosen, clicked, cx))
                     .child(div().text_color(Look::global(cx).colors.muted).child(said.clone()))
                     .into_any_element()
@@ -549,6 +548,9 @@ impl Settings {
         }
     }
 }
+
+/// What a row of buttons is named, as wide for each such row so that their buttons begin together.
+const BUTTONS_NAME: gpui::Pixels = gpui::px(96.);
 
 /// A chart among the rows, set in to where their names begin, each column as wide as what it holds. What a row says
 /// after its cells takes a last column, from where the cells it has end.

@@ -300,9 +300,11 @@ pub enum Line<A> {
         said: String,
         chosen: bool,
     },
-    /// Choices side by side, each a button that acts as it is chosen, and what is said beside them.
+    /// Choices side by side, each a button: what the row of them is named, where it is named, then the buttons, and
+    /// what is said beside them.
     Buttons {
-        buttons: Vec<(Mark<A>, String)>,
+        name: String,
+        buttons: Vec<Button<A>>,
         said: String,
     },
     /// A chart that takes no key: what heads each column, then its rows.
@@ -330,12 +332,32 @@ impl<A> Line<A> {
     }
 }
 
+/// One of a row of buttons.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Button<A> {
+    pub mark: Mark<A>,
+    pub label: String,
+    /// Where the buttons are the values of a setting, whether this one is in force. `None` where each acts.
+    pub chosen: Option<bool>,
+}
+
+impl<A> Button<A> {
+    /// What the button reads: its label, after whether it is the value in force where it is a value.
+    pub fn text(&self) -> String {
+        match self.chosen {
+            Some(true) => format!("● {}", self.label),
+            Some(false) => format!("○ {}", self.label),
+            None => self.label.clone(),
+        }
+    }
+}
+
 impl<A: Copy + Eq> Line<A> {
     /// What the row is chosen by: one mark where it is a choice, and one for each button of a row of them.
     pub fn marks(&self) -> Vec<Mark<A>> {
         match self {
             Self::Choice { mark, .. } => vec![*mark],
-            Self::Buttons { buttons, .. } => buttons.iter().map(|(mark, _)| *mark).collect(),
+            Self::Buttons { buttons, .. } => buttons.iter().map(|button| button.mark).collect(),
             Self::Heading(_) | Self::Setting { .. } | Self::Said(_) | Self::Status { .. } | Self::Chart { .. } => {
                 Vec::new()
             }
