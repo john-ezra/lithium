@@ -30,7 +30,7 @@ use lithium_client::keys::{Command, Hint, Owner, PageLayer, ThreadPane, entry_of
 use lithium_client::link::Disconnected;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::message_box::recall::Direction;
-use lithium_client::message_box::{Primary, RunSettings, Stands};
+use lithium_client::message_box::{Chosen, Primary, RunSettings, Stands};
 use lithium_client::meters;
 use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
@@ -878,7 +878,8 @@ impl Page {
             PageContents::New(_) => None,
         };
         let runs = RunSettings::of(thread.as_deref(), next, listed.as_ref())?;
-        let options = runs.options.iter().map(|option| shown(option)).filter(|option| !option.is_empty()).collect();
+        let options = runs.options.into_iter().map(|chosen| Chosen { value: shown(&chosen.value), ..chosen });
+        let options = options.filter(|chosen| !chosen.value.is_empty()).collect();
         Some(RunSettings { model: shown(&runs.model), options, mode: shown(&runs.mode) })
     }
 
@@ -892,12 +893,12 @@ impl Page {
         let theme = app.theme();
         let new = self.new_shown(model.unsent());
         let mut left = Vec::new();
-        if let Some(RunSettings { model, options, mode }) = &runs_on {
-            left.extend(label(model, theme.foreground, "", key(Command::Model), 0));
+        if let Some(runs) = &runs_on {
+            left.extend(label(&runs.model, theme.foreground, "", key(Command::Model), 0));
             let effort = Some(Click::Command(Command::Effort));
-            left.extend(label(&options.join(" · "), theme.muted, " · ", effort, 2));
+            left.extend(label(&runs.options_said(), theme.muted, " · ", effort, 2));
             if new.is_none() {
-                left.extend(label(mode, theme.muted, " · ", key(Command::Mode), 3));
+                left.extend(label(&runs.mode, theme.muted, " · ", key(Command::Mode), 3));
             }
         }
         if let Some(leader) = facts.leader {

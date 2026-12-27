@@ -16,7 +16,7 @@ use crate::pull_request::line_counts;
 use crate::theme::toned;
 use crate::todos;
 use lithium_client::data::Todo;
-use lithium_client::details::{self, Choice, Cost, Facts, Issue, Listed, PullRequest, Running, RunsOn};
+use lithium_client::details::{self, Choice, Cost, Fact, Facts, Issue, Listed, PullRequest, Running};
 use lithium_client::details::{PaneRow, Section as Said, Skill, Terminal};
 use lithium_client::keys::{Command, Hint, Keys};
 use lithium_client::machine::ThreadAt;
@@ -100,7 +100,7 @@ struct Section {
     in_session: bool,
     /// Drawn straight under the section before it, without the empty row between.
     joined: bool,
-    /// The first of a group that stands [`APART`] from the group before it.
+    /// The first of its group, which stands [`APART`] from the group before it.
     apart: bool,
 }
 
@@ -289,15 +289,13 @@ impl Pen<'_> {
 
     /// Those of the column's groups, and those at its foot.
     fn sections(&self, said: &DetailsContent) -> (Vec<Section>, Vec<Section>) {
-        let column = details::sections(&said.facts);
-        let apart = column.apart(Some(&said.agents));
-        let details::Column { groups, foot } = column;
+        let details::Column { groups, foot } = details::sections(&said.facts);
         let mut sections: Vec<Section> = Vec::new();
-        for (group, apart) in groups.into_iter().zip(apart) {
+        for group in groups {
             let from = sections.len();
             sections.extend(group.into_iter().flat_map(|section| self.section(section, said)));
             if let Some(first) = sections.get_mut(from) {
-                first.apart = apart;
+                first.apart = true;
             }
         }
         (sections, foot.into_iter().flat_map(|section| self.section(section, said)).collect())
@@ -305,14 +303,15 @@ impl Pen<'_> {
 
     fn section(&self, section: Said, said: &DetailsContent) -> Vec<Section> {
         let heading = section.heading().unwrap_or_default();
-        let one = |section: Section| vec![section];
+        let joins = section.joins();
+        let one = |section: Section| vec![Section { joined: section.joined || joins, ..section }];
         match section {
             Said::Title(title) => one(self.title(&title)),
             Said::Panes(rows) => self.panes(rows, said.keys).into_iter().collect(),
             Said::Issues(issues) => one(self.issues(heading, issues)),
             Said::Commands(commands) => one(self.commands(heading, commands)),
             Said::Terminals(terminals) => one(self.terminals(heading, terminals)),
-            Said::Model(runs_on) => one(self.runs_on(heading, runs_on)),
+            Said::Runs(facts) => one(self.runs(facts)),
             Said::Context(context) => one(self.context(heading, context)),
             Said::Limits { meter, on } => one(self.limits(meter, on)),
             Said::Cost(cost) => one(self.cost(heading, cost)),
@@ -357,19 +356,16 @@ impl Pen<'_> {
         (!entries.is_empty()).then(|| Section { presses, ..Section::listed(head, entries, usize::MAX) })
     }
 
-    fn runs_on(&self, heading: &'static str, RunsOn { model, mode }: RunsOn) -> Section {
-        let mut rows = wrapped_within(self.app, &model, self.inside, details::MODEL_ROWS);
-        rows.push(mode);
-        rows.retain(|row| !row.is_empty());
-        let rows = rows.iter().map(|row| self.muted(row));
-        Section::whole([self.heading(heading, None)].into_iter().chain(rows).collect(), false)
+    fn runs(&self, facts: Vec<Fact>) -> Section {
+        let rows = facts.into_iter().map(|Fact { name, value }| self.fact(&name, &value));
+        Section::whole(rows.collect(), false)
     }
 
-    fn context(&self, heading: &'static str, context: details::Context) -> Section {
-        let percent = context.percent().map(|(percent, tone)| percent.fg(toned(self.theme, tone)));
-        let mut head = vec![self.heading(heading, percent)];
+    fn context(&self, name: &'static str, context: details::Context) -> Section {
+        let percent = context.percent().map(|(percent, tone)| format!("  {percent}").fg(toned(self.theme, tone)));
+        let says = one_line(self.app, &context.says).fg(self.theme.foreground);
+        let mut head = vec![self.spread(name.fg(self.theme.muted), [says].into_iter().chain(percent))];
         head.extend(context.full.map(|(full, tone)| self.meter(full, tone)));
-        head.push(self.muted(&context.says));
         Section::whole(head, true)
     }
 
@@ -401,15 +397,17 @@ impl Pen<'_> {
     }
 
     /// Each model has a row of its own only where there are more than one.
-    fn cost(&self, heading: &'static str, Cost { total, notes, models }: Cost) -> Section {
-        let muted = self.theme.muted;
-        let mut head = vec![self.heading(heading, Some(total.fg(muted)))];
-        head.extend(notes.into_iter().map(|note| self.muted(note)));
+    fn cost(&self, name: &'static str, Cost { total, notes, models }: Cost) -> Section {
+        let (theme, under) = (self.theme, " ".repeat(MARK_COLUMNS));
+        let mut head = vec![self.spread(name.fg(theme.muted), Some(total.fg(theme.foreground)))];
+        head.extend(notes.into_iter().map(|note| self.muted(&format!("{under}{note}"))));
         let most = models.most;
         let entry = |(model, price): (String, String)| {
-            vec![self.spread(one_line(self.app, &model).fg(muted), Some(price.fg(muted)))]
+            let model = format!("{under}{}", one_line(self.app, &model));
+            vec![self.spread(model.fg(theme.muted), Some(price.fg(theme.muted)))]
         };
-        Section::listed(head, models.entries.into_iter().map(entry).collect(), most)
+        let listed = Section::listed(head, models.entries.into_iter().map(entry).collect(), most);
+        Section { indent: MARK_COLUMNS, ..listed }
     }
 
     /// The name, with what is beside it at the right, then what is said under it.
@@ -574,6 +572,15 @@ impl Pen<'_> {
 
     fn heading(&self, name: &'static str, right: Option<Span<'static>>) -> Line {
         self.spread(name.fg(self.theme.foreground).bold(), right)
+    }
+
+    /// A row of the thread's facts: its name whole, and at the right what is said of it, cut short where it must be.
+    fn fact(&self, name: &str, value: &str) -> Line {
+        let name = one_line(self.app, name);
+        let room = self.inside.saturating_sub(columns(self.app, &name) + 1);
+        let value = cut_end(self.app, &one_line(self.app, value), room);
+        let gap = self.inside.saturating_sub(columns(self.app, &name) + columns(self.app, &value));
+        vec![name.fg(self.theme.muted), " ".repeat(gap).into(), value.fg(self.theme.foreground)]
     }
 
     fn muted(&self, text: &str) -> Line {

@@ -26,8 +26,7 @@ use lithium_client::conversation::skills::Loaded;
 use lithium_client::conversation::todos;
 use lithium_client::data::{Thread, Todo};
 use lithium_client::details::{
-    self, Choice, Context as ContextSaid, Cost, Facts, Issue, Listed, PaneRow, PullRequest, Running, RunsOn, Section,
-    Skill, Terminal, Workspace,
+    self, Choice, Cost, Fact, Facts, Issue, Listed, PaneRow, PullRequest, Running, Section, Skill, Terminal, Workspace,
 };
 use lithium_client::machine::ThreadAt;
 use lithium_client::meters::{Meter, Shows};
@@ -151,8 +150,7 @@ impl Details {
         let showing = Showing::global(cx);
         let page = showing.page();
         let current = of.is_some_and(|of| of.follows());
-        let runs_on = super::message_box::runs_on(page, cx)
-            .map(|runs| RunsOn { model: runs.model_and_options(), mode: runs.mode });
+        let runs_on = super::message_box::runs_on(page, cx);
         let skills = skills.filter(|_| preferences::in_force(cx).loaded_skills.unwrap_or(true));
         let workspace = showing.views(cx).then(|| Workspace { panes: showing.panes(), changes: showing.changes(cx) });
         Facts {
@@ -313,11 +311,9 @@ impl Render for Details {
         let marked = self.marked.as_ref();
         let (rows, foot, choices) = (Vec::new(), Vec::new(), Vec::new());
         let mut pen = Pen { rows, foot, footing: false, apart: false, choices, marked, agents, window, cx };
-        let column = details::sections(&said);
-        let apart = column.apart(lineage.as_ref());
-        let details::Column { groups, foot } = column;
-        for (group, apart) in groups.into_iter().zip(apart) {
-            pen.apart = apart;
+        let details::Column { groups, foot } = details::sections(&said);
+        for (at, group) in groups.into_iter().enumerate() {
+            pen.apart = at > 0;
             for section in group {
                 pen.section(section);
             }
@@ -358,14 +354,14 @@ impl Render for Details {
 }
 
 /// Draws the column's rows, one after another, each section set off from the one before by a blank line, and each
-/// group of them that stands apart by two.
+/// group of them by two.
 struct Pen<'a, 'b> {
     /// An entry that does something is one row, however many lines it takes, so that the mark covers it whole.
     rows: Vec<AnyElement>,
     /// The rows at the column's foot, which take the rows drawn while `footing`.
     foot: Vec<AnyElement>,
     footing: bool,
-    /// The next section drawn is the first of a group that stands apart from the one before it.
+    /// The next section drawn is the first of its group.
     apart: bool,
     /// What each row that does something does, at its place among `rows`.
     choices: Vec<(usize, Choice)>,
@@ -407,16 +403,18 @@ impl Pen<'_, '_> {
                 self.head(head(Some((commands.count(), Tone::Muted))));
                 self.listed(commands, Self::running);
             }
-            Section::Model(RunsOn { model, mode }) => {
-                self.head(head(None));
-                let muted = self.colors().muted;
-                let model = (!model.is_empty()).then(|| clamped(model, details::MODEL_ROWS).text_color(muted));
-                let mode = (!mode.is_empty()).then(|| self.muted(mode));
-                self.row(false, div().children(model).children(mode), None);
+            Section::Runs(facts) => {
+                for Fact { name, value } in facts {
+                    self.row(false, self.fact(name, div().child(value)), None);
+                }
             }
             Section::Context(context) => {
-                self.head(head(context.percent()));
-                self.row(false, self.context(context), None);
+                let percent = context.percent();
+                let percent = percent.map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
+                let said = div().flex().gap(UNIT * 2.).child(context.says).children(percent);
+                let meter = context.full.map(|(full, tone)| div().py(UNIT).child(look::meter(full, tone, self.cx)));
+                let name = heading.unwrap_or_default();
+                self.row(false, div().child(self.fact(name, said)).children(meter), None);
             }
             // Each window of what the thread runs on over a meter of its own, then the account of a pool that the
             // thread is on, a row to a window.
@@ -441,13 +439,13 @@ impl Pen<'_, '_> {
                 self.row(true, div().flex().flex_col().gap(UNIT * 4.).child(whole).children(on), None);
             }
             Section::Cost(Cost { total, notes, models }) => {
-                self.head(head(Some((total, Tone::Muted))));
+                self.row(false, self.fact(heading.unwrap_or_default(), div().child(total)), None);
                 for note in notes {
-                    self.row(false, self.muted(note), None);
+                    self.row(false, self.muted(note).pl(UNIT * 4.), None);
                 }
                 self.listed(models, |pen, (model, price)| {
                     let muted = pen.colors().muted;
-                    (spread(model, Some(price)).text_color(muted), None)
+                    (spread(model, Some(price)).pl(UNIT * 4.).text_color(muted), None)
                 });
             }
             Section::PullRequests(pull_requests) => {
@@ -575,6 +573,12 @@ impl Pen<'_, '_> {
         }
     }
 
+    /// A row of the thread's facts: its name whole, and at the right what is said of it, cut short where it must be.
+    fn fact(&self, name: impl Into<SharedString>, said: Div) -> Div {
+        let name = div().flex_none().text_color(self.colors().muted).child(name.into());
+        div().flex().justify_between().gap(UNIT * 2.).line_height(LINE).child(name).child(said.min_w_0().truncate())
+    }
+
     fn muted(&self, text: impl Into<SharedString>) -> Div {
         div().line_height(LINE).truncate().text_color(self.colors().muted).child(text.into())
     }
@@ -597,11 +601,6 @@ impl Pen<'_, '_> {
     fn running(&self, Running { label, text }: Running) -> (Div, Option<Choice>) {
         let label = div().flex_none().text_color(self.colors().muted).child(label);
         (div().flex().line_height(LINE).child(label).child(div().min_w_0().truncate().child(text)), None)
-    }
-
-    fn context(&self, ContextSaid { full, says }: ContextSaid) -> Div {
-        let meter = full.map(|(full, tone)| div().py(UNIT).child(look::meter(full, tone, self.cx)));
-        div().children(meter).child(self.muted(says))
     }
 
     /// The name, with what is beside it at the right, then what is said under it, which stands apart from what comes

@@ -808,7 +808,7 @@ impl MessageBox {
         let colors = Look::global(cx).colors;
         let mut named = div().flex().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().gap(UNIT);
         if let Some(runs) = &self.runs {
-            let options = runs.options.join(" · ");
+            let options = runs.options_said();
             let mode = if stands.new_thread { "" } else { runs.mode.as_str() };
             let parts = [
                 (runs.model.as_str(), colors.foreground, Command::Model),
