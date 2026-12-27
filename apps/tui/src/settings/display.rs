@@ -1,17 +1,8 @@
 use super::*;
 use crate::confirm;
-use crate::fit::{columns, wrapped_within};
-use controls::Control;
+use crate::fit::columns;
 
 impl Settings {
-    pub(super) fn control(&self, act: Act) -> Option<&Control> {
-        self.controls.iter().find(|control| control.first == act)
-    }
-
-    fn active_control(&self) -> Option<&Control> {
-        self.editing.or(self.cursor).and_then(|act| self.control(act))
-    }
-
     fn focus_row(&mut self, lines: &[Line], held: &SettingsValues) {
         self.stops = Line::stops(lines);
         if self.mark().is_some_and(|mark| self.stops(mark)) {
@@ -25,12 +16,12 @@ impl Settings {
                 return;
             }
         }
-        let found = self.at.and_then(|mark| match mark {
-            Mark::Setting(_, act) if self.stops(Mark::Act(act)) => Some(Mark::Act(act)),
-            _ => None,
-        });
+        // A setting found by a search opens at its value in force.
+        let found = self.at.and_then(|found| settings::opens_at(found, lines)).map(Mark::Act);
+        let found = found.filter(|mark| self.stops(*mark));
         let chosen = lines.iter().find_map(|line| match line {
-            Line::Buttons { buttons, .. } => buttons.first().map(|(mark, _)| *mark),
+            // A page that begins with buttons begins at them, where the mark comes to their row.
+            Line::Buttons { .. } => settings::first(&self.stops),
             Line::Choice {
                 mark:
                     mark @ Mark::Act(
@@ -62,9 +53,6 @@ impl Settings {
                 projects::homes_title(homing)
             }
             _ if page == Section::Configuration && self.page.is_some() => self.configuration.title(&fit),
-            _ if let Some(control) = self.editing.and_then(|act| self.control(act)) => {
-                format!("{} / {}", page.name(), control.name)
-            }
             _ if let Some(detail) = detail => format!("{} / {detail}", page.name()),
             _ => page.name().to_owned(),
         };
@@ -97,14 +85,7 @@ impl Settings {
 
     fn footer(&self, app: &App, width: usize, height: usize) {
         let enter = match self.mark().filter(|_| !self.stops.is_empty()) {
-            Some(Mark::Act(act)) => {
-                let does = if self.editing.is_some() {
-                    act.does()
-                } else {
-                    self.control(act).map_or_else(|| act.does(), Control::verb)
-                };
-                Some(Hint::own("enter", does))
-            }
+            Some(Mark::Act(act)) => Some(Hint::own("enter", act.does())),
             Some(Mark::Section(_) | Mark::Setting(..)) => Some(Hint::own("enter", "open")),
             None => None,
         };
@@ -203,7 +184,7 @@ impl Settings {
             self.asking = None;
         }
         let standalone = self.asking.as_ref().is_some_and(|a| a.act == Act::Configure(configuration::STOP_SHARING));
-        let mut lines = match page {
+        let lines = match page {
             _ if standalone => vec![],
             _ if let Some(editor) = &self.environment => environment::lines(editor, app, held, inside, self.cursor),
             _ if let Some(page) = self.adding.page() => adding::lines(page, app, inside),
@@ -213,15 +194,6 @@ impl Settings {
             Some(section) => self.page_lines(app, held, inside, section, false),
             None => Vec::new(),
         };
-        self.controls.clear();
-        if matches!(page, Some(Section::General | Section::Threads)) {
-            let expanded = lines;
-            (lines, self.controls) = controls::compact(&expanded, self.editing);
-            if self.editing.is_some() && lines.is_empty() {
-                self.editing = None;
-                (lines, self.controls) = controls::compact(&expanded, None);
-            }
-        }
         if !preview {
             self.refused =
                 projects::refused(&held.projects).into_iter().map(|(row, why)| (Act::from(row), why)).collect();
@@ -237,22 +209,11 @@ impl Settings {
             .said
             .as_ref()
             .or_else(|| self.page.filter(|p| *p == Section::Configuration).and(self.configuration.error.as_ref()));
-        let columns = Columns::measure(app, &lines, inside, &self.controls, self.editing.is_some());
+        let columns = Columns::measure(app, &lines, inside);
         let (notice, color) = if let Some(question) = asked {
             (question, theme.foreground)
         } else if let Some(why) = warning {
             (wrapped(app, why, inside), theme.warning)
-        } else if let Some(control) = self.active_control() {
-            let mut help = Vec::new();
-            if let Some(source) = &control.source
-                && columns.source == 0
-            {
-                help.push(cut_end(app, source, inside));
-            }
-            if !control.help.is_empty() {
-                help.extend(wrapped_within(app, &control.help, inside, 2));
-            }
-            (help, theme.muted)
         } else {
             (Vec::new(), theme.muted)
         };
@@ -280,13 +241,19 @@ impl Settings {
                     }
                     drawn.push(Row::Heading(title));
                 }
-                Line::Said(text) => drawn.push(Row::Note(text)),
+                Line::Said(text) => {
+                    if matches!(drawn.last(), Some(Row::Buttons { .. })) {
+                        drawn.push(Row::Gap);
+                    }
+                    drawn.push(Row::Note(text));
+                }
                 Line::Choice { mark, name, said, chosen } => {
-                    let source = match mark {
-                        Mark::Act(act) if layout.source > 0 => self.control(*act).and_then(|c| c.source.as_deref()),
-                        _ => None,
-                    };
-                    let item = Item { mark: Some(*mark), name, chosen: *chosen, source };
+                    // A row under a row of buttons stands a clear row from their fills.
+                    if matches!(drawn.last(), Some(Row::Buttons { .. })) {
+                        drawn.push(Row::Gap);
+                        start = drawn.len();
+                    }
+                    let item = Item { mark: Some(*mark), name, chosen: *chosen };
                     layout.push(app, &mut drawn, item, said);
                     if Some(*mark) == marked {
                         selected = Some((*mark, start..drawn.len()));
@@ -294,36 +261,50 @@ impl Settings {
                     start = drawn.len();
                 }
                 Line::Status { name, said } => {
-                    let item = Item { mark: None, name, chosen: false, source: None };
+                    let item = Item { mark: None, name, chosen: false };
                     layout.push(app, &mut drawn, item, said);
                 }
-                Line::Buttons { buttons, said } => {
-                    let wide = layout.indent + confirm::row_wide(app, buttons.iter().map(|(_, label)| label.as_str()));
-                    let beside = wide + BESIDE + columns(app, said) <= layout.inside;
-                    drawn.push(Row::Buttons(buttons, if beside { said } else { "" }));
+                Line::Buttons { name, buttons, in_force, said } => {
+                    // A clear row keeps the fills of two rows of buttons apart.
+                    if matches!(drawn.last(), Some(Row::Buttons { .. })) {
+                        drawn.push(Row::Gap);
+                        start = drawn.len();
+                    }
+                    let in_force = in_force.and_then(|at| buttons.get(at)).map(|(mark, _)| *mark);
+                    let lead = if name.is_empty() { 0 } else { layout.name + BESIDE };
+                    let (rows, wide) = layout.rows_of(app, lead, buttons);
+                    let beside = said.is_empty() || wide + BESIDE + columns(app, said) <= layout.inside;
+                    let last = rows.len().saturating_sub(1);
+                    for (at, buttons) in rows.into_iter().enumerate() {
+                        if at > 0 {
+                            drawn.push(Row::Gap);
+                        }
+                        let name = if at == 0 { name.as_str() } else { "" };
+                        let said = if at == last && beside { said.as_str() } else { "" };
+                        drawn.push(Row::Buttons { name, lead, buttons, in_force, said });
+                    }
                     if let Some((mark, _)) = buttons.iter().find(|(mark, _)| Some(*mark) == marked) {
                         selected = Some((*mark, start..drawn.len()));
+                        // Found by a search, where no button is marked, its name says which setting was.
+                        if let Some(Row::Setting { found, .. }) = drawn.get_mut(start) {
+                            *found = !focused;
+                        }
                     }
                     if !beside {
                         drawn.push(Row::Under(said));
                     }
                     start = drawn.len();
                 }
-                Line::Values { name, values, chosen } => {
-                    // A clear row keeps the fills of two rows of buttons apart.
-                    if matches!(drawn.last(), Some(Row::Values { .. })) {
-                        drawn.push(Row::Gap);
-                        start = drawn.len();
-                    }
-                    let on = values.iter().find(|(mark, _)| Some(*mark) == marked).map(|(mark, _)| *mark);
-                    drawn.push(Row::Values { name, values, chosen: *chosen });
-                    if let Some(mark) = on {
-                        selected = Some((mark, start..drawn.len()));
-                    }
-                    start = drawn.len();
-                }
                 Line::Chart { columns, rows } => layout.chart(app, &mut drawn, columns, rows),
-                Line::Setting { .. } => unreachable!(),
+                Line::Setting { name, source } => {
+                    // A setting stands a clear row from the one before it under the same heading.
+                    if !matches!(drawn.last(), None | Some(Row::Heading(_))) {
+                        drawn.push(Row::Gap);
+                    }
+                    // Its name comes into view with its values.
+                    start = drawn.len();
+                    drawn.push(Row::Setting { name, source: source.as_deref().unwrap_or(""), found: false });
+                }
             }
         }
         // Read-only pages can have a Back row. It must not pin the window to the bottom.
@@ -347,12 +328,32 @@ impl Settings {
                     row.add(&Text::new(app, " ".repeat(layout.indent)));
                     row.add(&Text::new(app, cut_end(app, text, room)).fg(theme.muted).wrap(WrapMode::None));
                 }
-                Row::Buttons(buttons, said) => {
-                    // The fill is the mark, as on a question's buttons.
+                Row::Setting { name, source, found } => {
+                    let room = layout.inside.saturating_sub(layout.indent);
+                    row.add(&Text::new(app, " ".repeat(layout.indent)).shrink(0.0));
+                    let name = Text::new(app, cut_end(app, name, room)).wrap(WrapMode::None).shrink(0.0);
+                    if *found {
+                        name.fg(theme.accent).bold();
+                    }
+                    row.add(&name);
+                    if !source.is_empty() {
+                        let source = format!("{}{source}", " ".repeat(BESIDE));
+                        row.add(&Text::new(app, source).fg(theme.muted).wrap(WrapMode::None));
+                    }
+                }
+                Row::Buttons { name, lead, buttons, in_force, said } => {
+                    // The fill is the mark, as on a question's buttons, and a value in force is filled dimly.
                     let fills = confirm::Fills::of(&theme);
                     row.add(&Text::new(app, " ".repeat(layout.indent)).shrink(0.0));
+                    if *lead > 0 {
+                        row.add(&Text::new(app, cut_end(app, name, layout.name)).width(*lead as u16).shrink(0.0));
+                    }
                     for (at, (mark, label)) in buttons.iter().enumerate() {
-                        let fill = if focused && Some(*mark) == marked { fills.marked } else { fills.other };
+                        let fill = match () {
+                            () if focused && Some(*mark) == marked => fills.marked,
+                            () if *in_force == Some(*mark) => fills.in_force,
+                            () => fills.other,
+                        };
                         let button = confirm::button(app, label, fill);
                         if at > 0 {
                             row.add(&Text::new(app, " ".repeat(confirm::GAP)).shrink(0.0));
@@ -365,30 +366,6 @@ impl Settings {
                     if !said.is_empty() {
                         let said = format!("{}{said}", " ".repeat(BESIDE));
                         row.add(&Text::new(app, said).fg(theme.muted).wrap(WrapMode::None));
-                    }
-                }
-                Row::Values { name, values, chosen } => {
-                    // The fill is the mark, as on a question's buttons, and the value in force is filled dimly.
-                    let fills = confirm::Fills::of(&theme);
-                    row.add(&Text::new(app, " ".repeat(layout.indent)).shrink(0.0));
-                    if !name.is_empty() {
-                        let wide = layout.name + BESIDE;
-                        row.add(&Text::new(app, cut_end(app, name, layout.name)).width(wide as u16).shrink(0.0));
-                    }
-                    for (at, (mark, label)) in values.iter().enumerate() {
-                        let fill = match () {
-                            () if focused && Some(*mark) == marked => fills.marked,
-                            () if *chosen == Some(at) => fills.in_force,
-                            () => fills.other,
-                        };
-                        let button = confirm::button(app, label, fill);
-                        if at > 0 {
-                            row.add(&Text::new(app, " ".repeat(confirm::GAP)).shrink(0.0));
-                        }
-                        row.add(&button);
-                        if focused || matches!(self.at, Some(Mark::Section(_))) {
-                            self.window.row(&button, *mark);
-                        }
                     }
                 }
                 Row::Charted { cells, said, head } => {
@@ -426,14 +403,20 @@ enum Row<'a> {
     Note(&'a str),
     /// What a row of buttons says where it has no room beside them, under them and set in as they are.
     Under(&'a str),
-    /// Buttons side by side, set in as the names of the rows around them are, and what is said beside them.
-    Buttons(&'a [(Mark, String)], &'a str),
-    /// The values of a setting side by side after what the row is named, the one in force filled, and whether the
-    /// mark is at the row.
-    Values {
+    /// What a setting is named, over its values, and where its value comes from. A search that found it marks its name.
+    Setting {
         name: &'a str,
-        values: &'a [(Mark, String)],
-        chosen: Option<usize>,
+        source: &'a str,
+        found: bool,
+    },
+    /// Buttons side by side, set in as the names of the rows around them are: after `lead` columns that hold what the
+    /// row is named, where it is, and before what is said beside them. The one in force, if any is, is filled dimly.
+    Buttons {
+        name: &'a str,
+        lead: usize,
+        buttons: &'a [(Mark, String)],
+        in_force: Option<Mark>,
+        said: &'a str,
     },
     /// A row of a chart: its cells, set in and aligned, with what is said after them, or its headings.
     Charted {
@@ -448,7 +431,6 @@ struct Item<'a> {
     mark: Option<Mark>,
     name: &'a str,
     chosen: bool,
-    source: Option<&'a str>,
 }
 
 struct Columns {
@@ -456,31 +438,25 @@ struct Columns {
     indent: usize,
     name: usize,
     value: usize,
-    source: usize,
-    compact: bool,
 }
 
 impl Columns {
-    fn measure(app: &App, lines: &[Line], inside: usize, controls: &[Control], editing: bool) -> Self {
-        let compact = !controls.is_empty() && !editing;
+    fn measure(app: &App, lines: &[Line], inside: usize) -> Self {
         let labels = lines.iter().filter_map(|line| match line {
             Line::Choice { name, said, .. } | Line::Status { name, said } if !said.is_empty() => {
                 Some(columns(app, name))
             }
-            Line::Values { name, .. } if !name.is_empty() => Some(columns(app, name)),
+            Line::Buttons { name, .. } if !name.is_empty() => Some(columns(app, name)),
             _ => None,
         });
         let indent = if lines.iter().any(|line| matches!(line, Line::Choice { chosen: true, .. })) { 4 } else { 2 };
         let name = labels.max().unwrap_or(0).min(inside.saturating_sub(indent) * 3 / 5);
-        let beside = inside.saturating_sub(indent + name + 3);
-        let source = controls.iter().filter_map(|c| c.source.as_ref()).map(|s| columns(app, s)).max().unwrap_or(0);
-        let source = if compact && beside >= 24 + source { source } else { 0 };
-        let value = if source > 0 { beside - source - 3 } else { beside };
-        Self { inside, indent, name, value, source, compact }
+        let value = inside.saturating_sub(indent + name + 3);
+        Self { inside, indent, name, value }
     }
 
     fn push<'a>(&self, app: &App, rows: &mut Vec<Row<'a>>, item: Item<'a>, said: &str) {
-        if self.compact || self.value == 0 || columns(app, said) <= self.value {
+        if self.value == 0 || columns(app, said) <= self.value {
             rows.push(Row::Value(item, cut_end(app, said, self.value)));
             return;
         }
@@ -488,9 +464,26 @@ impl Columns {
         let mark = item.mark;
         rows.push(Row::Value(item, parts.next().unwrap_or_default()));
         for part in parts {
-            let rest = Item { mark, name: "", chosen: false, source: None };
+            let rest = Item { mark, name: "", chosen: false };
             rows.push(Row::Value(rest, part));
         }
+    }
+
+    /// A row of buttons after `lead` columns, as the rows it takes where one does not hold them all, with the columns
+    /// the last of them takes from the row's start.
+    fn rows_of<'a>(&self, app: &App, lead: usize, buttons: &'a [(Mark, String)]) -> (Vec<&'a [(Mark, String)]>, usize) {
+        let room = self.inside.saturating_sub(self.indent + lead);
+        let (mut rows, mut from, mut wide) = (Vec::new(), 0, 0);
+        for (at, (_, label)) in buttons.iter().enumerate() {
+            let button = confirm::wide(app, label);
+            if at > from && wide + confirm::GAP + button > room {
+                rows.push(&buttons[from..at]);
+                (from, wide) = (at, 0);
+            }
+            wide += if at > from { confirm::GAP + button } else { button };
+        }
+        rows.push(&buttons[from..]);
+        (rows, self.indent + lead + wide)
     }
 
     /// The chart under the names of the rows around it: its cells under their headings, with what a row says after
@@ -561,13 +554,8 @@ impl Columns {
         }
         row.add(&name);
         if !value.is_empty() {
-            let color = if self.compact { theme.foreground } else { theme.muted };
-            row.add(
-                &Text::new(app, format!("   {value}")).width((self.value + 3) as u16).fg(color).wrap(WrapMode::None),
-            );
-            if let Some(source) = item.source {
-                row.add(&Text::new(app, format!("   {source}")).fg(theme.muted).wrap(WrapMode::None));
-            }
+            let value = Text::new(app, format!("   {value}")).width((self.value + 3) as u16);
+            row.add(&value.fg(theme.muted).wrap(WrapMode::None));
         }
     }
 }

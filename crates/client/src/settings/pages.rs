@@ -1,8 +1,8 @@
-//! The pages every app draws alike, made from what Settings holds as it draws: their settings, in order, with the
-//! words of each and its choices, the one in force marked chosen.
+//! The pages every app draws alike, made from what Settings holds as it draws: their settings, in order, each with
+//! its values, the one in force told from the rest.
 
 use super::{Choice, Line, Mark, SignIns, proxies};
-use crate::chooser::{mode_description, mode_name};
+use crate::chooser::mode_name;
 use crate::daemons::WriterOffer;
 use crate::data::{Account, Preference, Profile, ProxyConnection, ProxyReading, RuntimeMode, ToolCalls, Values};
 use crate::machine::Machine;
@@ -27,21 +27,13 @@ pub trait Fit {
     }
 }
 
-/// What the app calls the colors of where it runs, [`ThemeChoice::Terminal`]: a terminal's own, or the desktop's.
-#[derive(Clone, Copy, Debug)]
-pub struct OwnColors {
-    pub label: &'static str,
-    pub said: &'static str,
-}
-
 /// What the general page shows.
 pub struct General<'a, A> {
     pub theme: ThemeChoice,
     /// The themes offered, as [`crate::theme::Look::offered`] says.
     pub themes: &'a [ThemeChoice],
-    pub own_colors: OwnColors,
-    /// What the app says of a readable line length, the default thread width.
-    pub lane: &'a str,
+    /// What the app calls the colors of where it runs, [`ThemeChoice::Terminal`]: a terminal's own, or the desktop's.
+    pub own_colors: &'a str,
     /// The app's own setting of how it tells of a thread, under the theme.
     pub notifications: Vec<Line<A>>,
     /// The group's preferences as this machine's daemon lists them, where it does.
@@ -58,41 +50,41 @@ pub(super) fn choice<A: From<Choice>>(act: Choice, name: &str, said: impl Into<S
     Line::Choice { mark: Mark::Act(act.into()), name: name.to_owned(), said: said.into(), chosen }
 }
 
+/// The values of a setting as buttons: what choosing each does and what it is named, the one in force told by `true`.
+fn values<A: From<Choice>>(values: impl IntoIterator<Item = (Choice, impl Into<String>, bool)>) -> Line<A> {
+    let (buttons, in_force): (Vec<_>, Vec<_>) =
+        values.into_iter().map(|(act, name, in_force)| ((Mark::Act(act.into()), name.into()), in_force)).unzip();
+    Line::values("", buttons, in_force.iter().position(|in_force| *in_force))
+}
+
 pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line<A>> {
     let profile = page.profile;
     let group_defaults = page.group_defaults && profile.is_some();
     let mut lines = Vec::new();
     if !group_defaults {
         lines.extend([Line::Heading("Appearance".into()), Line::setting("Theme")]);
-        lines.extend(page.themes.iter().map(|look| {
-            let (name, said) = match look {
-                ThemeChoice::Terminal => (page.own_colors.label, page.own_colors.said),
-                ThemeChoice::Omarchy => (look.label(), "Omarchy's current theme, as it switches"),
+        lines.push(values(page.themes.iter().map(|look| {
+            let name = match look {
+                ThemeChoice::Terminal => page.own_colors,
+                ThemeChoice::Omarchy => look.label(),
             };
-            choice(Choice::Theme(*look), name, said, page.theme == *look)
-        }));
+            (Choice::Theme(*look), name, page.theme == *look)
+        })));
         lines.extend(page.notifications);
     }
     if let Some(profile) = profile {
         lines.push(Line::Heading("Shared preferences".into()));
         lines.push(Line::setting("Editing"));
-        lines.push(Line::Said("Choose whose preferences to edit. Local overrides take priority.".into()));
-        let preset = profile.preset.as_ref().map(|(name, _)| format!("Follows {}", fit.one_line(name)));
-        lines.push(choice(
-            Choice::EditGroup(false),
-            "This machine",
-            preset.unwrap_or_else(|| "Local overrides".into()),
-            !group_defaults,
-        ));
-        lines.push(choice(Choice::EditGroup(true), "Group defaults", "Applies wherever inherited", group_defaults));
+        let edited = [(false, "This machine"), (true, "Group defaults")];
+        lines.push(values(edited.map(|(group, name)| (Choice::EditGroup(group), name, group_defaults == group))));
         if !group_defaults && !page.presets.is_empty() {
             lines.push(Line::setting("Preset for this machine"));
-            lines.push(Line::Said("Follow preset changes and keep this machine's overrides.".into()));
-            lines.push(choice(Choice::FollowPreset(None), "No preset", "Use group defaults", profile.preset.is_none()));
-            lines.extend(page.presets.iter().enumerate().map(|(index, name)| {
-                let chosen = profile.preset.as_ref().is_some_and(|(current, _)| current == name);
-                choice(Choice::FollowPreset(Some(index)), &fit.one_line(name), String::new(), chosen)
-            }));
+            let none = (Choice::FollowPreset(None), "No preset".to_owned(), profile.preset.is_none());
+            let presets = page.presets.iter().enumerate().map(|(index, name)| {
+                let followed = profile.preset.as_ref().is_some_and(|(current, _)| current == name);
+                (Choice::FollowPreset(Some(index)), fit.one_line(name), followed)
+            });
+            lines.push(values([none].into_iter().chain(presets)));
         }
         if !group_defaults {
             lines.push(Line::Said("Manage presets with lithium preferences --help".into()));
@@ -104,76 +96,51 @@ pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line
         None => page.in_force,
     };
     let machine = profile.filter(|_| !group_defaults);
-    let heading = |lines: &mut Vec<Line<A>>, title: &str, key| {
+    // A shared preference says where its value comes from, and a machine's override of it has a button that removes it.
+    let shared = |lines: &mut Vec<Line<A>>, name: &str, key, offered: Vec<(Choice, &'static str, bool)>| {
         let source = machine.map(|profile| fit.one_line(&profile.source(key)));
-        lines.push(Line::Setting { name: title.into(), source });
-    };
-    let reset = |lines: &mut Vec<Line<A>>, key| {
-        if machine.is_some_and(|profile| profile.overrides.get(key).is_some()) {
-            lines.push(choice(Choice::ResetPreference(key), "Use inherited value", "Remove override", false));
-        }
+        lines.push(Line::Setting { name: name.into(), source });
+        let overridden = machine.is_some_and(|profile| profile.overrides.get(key).is_some());
+        let reset = overridden.then_some((Choice::ResetPreference(key), "Use inherited value", false));
+        lines.push(values(offered.into_iter().chain(reset)));
     };
     lines.push(Line::Heading("Conversation".into()));
-    heading(&mut lines, "Tool calls in chat", Preference::ToolCalls);
-    lines.push(Line::Said("Hide the commands, edits, and searches agents run.".to_owned()));
-    lines.push(Line::Said("Approvals, questions, and errors always show.".to_owned()));
-    lines.extend(ToolCalls::ALL.into_iter().map(|shown_as| {
-        let (name, said) = match shown_as {
-            ToolCalls::ShowAll => ("Show all", "The default"),
-            ToolCalls::HideSuccessful => ("Hide successful", "Keeps failures"),
-            ToolCalls::HideAll => ("Hide all", ""),
-            ToolCalls::Zen => ("Zen", "Shows only final answers"),
+    let tool_calls = ToolCalls::ALL.map(|shown_as| {
+        let name = match shown_as {
+            ToolCalls::ShowAll => "Show all",
+            ToolCalls::HideSuccessful => "Hide successful",
+            ToolCalls::HideAll => "Hide all",
+            ToolCalls::Zen => "Zen",
         };
-        choice(Choice::ToolCalls(shown_as), name, said, shown.tool_calls == Some(shown_as))
-    }));
-    reset(&mut lines, Preference::ToolCalls);
-    heading(&mut lines, "Skills in thread details", Preference::LoadedSkills);
-    lines.push(Line::Said("Lists skills the agent opened through tool calls.".to_owned()));
-    let skills = [(true, "Show loaded skills", "The default"), (false, "Hide loaded skills", "")];
-    lines.extend(
-        skills.map(|(show, name, said)| {
-            choice(Choice::LoadedSkills(show), name, said, shown.loaded_skills == Some(show))
-        }),
-    );
-    reset(&mut lines, Preference::LoadedSkills);
-    heading(&mut lines, "Thread width", Preference::ThreadWidth);
-    lines.push(Line::Said("Limit the width of each message or let it fill the thread pane.".into()));
-    let widths = [(true, "Readable line length", page.lane), (false, "Full width", "The whole pane")];
-    lines.extend(widths.map(|(readable, name, said)| {
-        choice(Choice::Readable(readable), name, said, shown.readable_line_length == Some(readable))
-    }));
-    reset(&mut lines, Preference::ThreadWidth);
+        (Choice::ToolCalls(shown_as), name, shown.tool_calls == Some(shown_as))
+    });
+    shared(&mut lines, "Tool calls in chat", Preference::ToolCalls, tool_calls.into());
+    let skills = [(true, "Show"), (false, "Hide")]
+        .map(|(show, name)| (Choice::LoadedSkills(show), name, shown.loaded_skills == Some(show)));
+    shared(&mut lines, "Skills in thread details", Preference::LoadedSkills, skills.into());
+    let widths = [(true, "Readable line length"), (false, "Full width")]
+        .map(|(readable, name)| (Choice::Readable(readable), name, shown.readable_line_length == Some(readable)));
+    shared(&mut lines, "Thread width", Preference::ThreadWidth, widths.into());
     lines.push(Line::Heading("Sidebar".into()));
-    heading(&mut lines, "Projects in the list", Preference::Projects);
-    lines.push(Line::Said("Choose which projects appear in the sidebar.".into()));
-    let listings = [(false, "With active threads", "The default"), (true, "Every project", "")];
-    lines.extend(listings.map(|(every, name, said)| {
-        choice(Choice::EveryProject(every), name, said, shown.every_project == Some(every))
-    }));
-    reset(&mut lines, Preference::Projects);
+    let listings = [(false, "With active threads"), (true, "Every project")]
+        .map(|(every, name)| (Choice::EveryProject(every), name, shown.every_project == Some(every)));
+    shared(&mut lines, "Projects in the list", Preference::Projects, listings.into());
     lines
 }
 
 /// The machine's defaults for new threads: `mode` and whether agents may start others in fast mode.
 pub fn threads<A: From<Choice>>(mode: RuntimeMode, agents_start_fast: bool) -> Vec<Line<A>> {
-    let mut lines = vec![
+    let modes = RuntimeMode::ALL.map(|each| (Choice::Mode(each), mode_name(each), mode == each));
+    let speeds =
+        [(false, "Off"), (true, "On")].map(|(on, name)| (Choice::AgentsStartFast(on), name, agents_start_fast == on));
+    vec![
         Line::Heading("New threads".into()),
         Line::setting("Permissions"),
-        Line::Said("Default permissions for new threads. Projects can override them.".to_owned()),
-    ];
-    lines.extend(
-        RuntimeMode::ALL
-            .into_iter()
-            .map(|each| choice(Choice::Mode(each), mode_name(each), mode_description(each), mode == each)),
-    );
-    lines.push(Line::Heading("Delegation".into()));
-    lines.push(Line::setting("Fast mode for subagents"));
-    lines.push(Line::Said("Allow agents to start other agents in fast mode. This uses your limits sooner.".to_owned()));
-    let speeds = [(false, "Off", "The default"), (true, "On", "Uses your limits sooner")];
-    lines.extend(speeds.map(|(allowed, name, said)| {
-        choice(Choice::AgentsStartFast(allowed), name, said, agents_start_fast == allowed)
-    }));
-    lines
+        values(modes),
+        Line::Heading("Delegation".into()),
+        Line::setting("Fast mode for subagents"),
+        values(speeds),
+    ]
 }
 
 /// A machine of the group, and what it offers of providers.

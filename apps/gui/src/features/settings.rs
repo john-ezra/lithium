@@ -40,8 +40,7 @@ use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
 use lithium_client::settings::{
-    self, Apart, ChartRow, Choice, Fit, General, Host, Manage, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER,
-    Section,
+    self, Apart, ChartRow, Choice, Fit, General, Host, Manage, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER, Section,
 };
 use logins::SigningIn;
 use machine_page::{MachinePage, Prompt, Typed};
@@ -176,18 +175,19 @@ impl Settings {
                 let profile = listed.as_ref().and_then(|group| group.preferences.as_deref());
                 let presets = listed.as_ref().map(|group| group.presets.clone()).unwrap_or_default();
                 let notify = notify::mode(cx);
-                let modes = lithium_client::notify::Mode::ALL.into_iter().map(|mode| Line::Choice {
-                    mark: Mark::Act(Act::Notify(mode)),
-                    name: mode.label().to_owned(),
-                    said: String::new(),
-                    chosen: mode == notify,
-                });
-                let notifications = [Line::setting("Thread notifications")].into_iter().chain(modes).collect();
+                let modes = lithium_client::notify::Mode::ALL;
+                let notifications = vec![
+                    Line::setting("Thread notifications"),
+                    Line::values(
+                        "",
+                        modes.map(|mode| (Mark::Act(Act::Notify(mode)), mode.label().to_owned())).into(),
+                        modes.iter().position(|mode| *mode == notify),
+                    ),
+                ];
                 let page = General {
                     theme,
                     themes: &themes,
-                    own_colors: OwnColors { label: "Desktop", said: "The desktop's light or dark appearance" },
-                    lane: "About ninety characters. The default",
+                    own_colors: "Desktop",
                     notifications,
                     profile,
                     presets: &presets,
@@ -258,7 +258,8 @@ impl Settings {
         if self.page.is_some() {
             let found = self.at.and_then(|found| settings::opens_at(found, lines)).map(Mark::Act);
             let chosen = lines.iter().find_map(|line| match line {
-                Line::Buttons { buttons, .. } => buttons.first().map(|(mark, _)| *mark),
+                // A page that begins with buttons begins at them, where the mark comes to their row.
+                Line::Buttons { .. } => settings::first(&stops),
                 Line::Choice { mark: mark @ Mark::Act(Act::Chose(Choice::Provider(..))), .. } => Some(*mark),
                 Line::Choice { mark: mark @ Mark::Act(Act::Configure(action)), .. } if action.marked_first() => {
                     Some(*mark)
@@ -371,7 +372,15 @@ impl Settings {
                 self.at = Some(found);
             }
             Mark::Act(act) => {
-                self.cursor = Some(act);
+                // A choice that takes its own button away leaves the mark at another of its row.
+                let stays = match act {
+                    Act::Chose(choice) if choice.leaves() => settings::landing(&Line::stops(&self.lines(cx)), mark),
+                    _ => None,
+                };
+                self.cursor = match stays {
+                    Some(Mark::Act(stays)) => Some(stays),
+                    _ => Some(act),
+                };
                 self.act(act, window, cx);
             }
         }
@@ -529,17 +538,21 @@ impl Settings {
     fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match line {
             Line::Heading(text) => dialog::heading(text.clone()).into_any_element(),
-            Line::Setting { name, source } => {
-                let label = source.as_ref().map_or_else(|| name.clone(), |source| format!("{name} · {source}"));
-                dialog::heading(label).into_any_element()
-            }
+            // What a setting is named, over its values and set in as they are, with where its value comes from.
+            Line::Setting { name, source } => div()
+                .pl(MARGIN + UNIT * 5.)
+                .pr(MARGIN)
+                .pt(UNIT * 2.)
+                .flex()
+                .gap(MARGIN)
+                .line_height(LINE)
+                .child(name.clone())
+                .children(source.clone().map(|source| div().text_color(Look::global(cx).colors.muted).child(source)))
+                .into_any_element(),
             Line::Status { name, said } => dialog::note(format!("{name}   {said}"), cx).into_any_element(),
             Line::Chart { columns, rows } => chart(columns, rows, cx).into_any_element(),
-            Line::Buttons { buttons, said } => {
-                self.buttons(at, ("", said), buttons, None, marked, cx).into_any_element()
-            }
-            Line::Values { name, values, chosen } => {
-                self.buttons(at, (name, ""), values, *chosen, marked, cx).into_any_element()
+            Line::Buttons { name, buttons, in_force, said } => {
+                self.buttons(at, (name, said), buttons, *in_force, marked, cx).into_any_element()
             }
             Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),

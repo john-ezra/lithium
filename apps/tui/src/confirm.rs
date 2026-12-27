@@ -68,12 +68,6 @@ pub fn wide(app: &App, of: &str) -> usize {
     columns(app, &label(of))
 }
 
-/// The columns a row of buttons of the labels takes, from the first's fill to the last's.
-pub fn row_wide<'a>(app: &App, labels: impl IntoIterator<Item = &'a str>) -> usize {
-    let wide: Vec<usize> = labels.into_iter().map(|label| wide(app, label)).collect();
-    wide.iter().sum::<usize>() + GAP * wide.len().saturating_sub(1)
-}
-
 /// A button of the label in the fill, for a row that lays its own buttons out.
 pub fn button(app: &App, of: &str, fill: Style) -> Text {
     let button = Text::new(app, "").wrap(WrapMode::None).shrink(0.0);

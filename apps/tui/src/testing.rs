@@ -778,6 +778,22 @@ pub(crate) fn mark(app: &TestApp, name: &str) {
     panic!("no choice is named {name:?}:\n{}", settled(app));
 }
 
+/// The value of a setting on the page that shows is chosen, by a click on the first button of that name under the
+/// setting's name.
+pub(crate) fn choose_value(app: &TestApp, setting: &str, value: &str) {
+    let frame = settled(app);
+    let button = format!(" {value} ");
+    let under = frame.lines().enumerate().skip_while(|(_, line)| !line.contains(setting)).skip(1);
+    // A frame's rows end where their text does, so the last button of a row has lost the end of its fill.
+    let found = under.map(|(row, line)| (row, format!("{line} "))).find_map(|(row, line)| {
+        let before = line.split_once(&button)?.0;
+        Some((before.chars().count() + 1, row))
+    });
+    let Some((column, row)) = found else { panic!("no button {value:?} under {setting:?}:\n{frame}") };
+    app.click(column as u16, row as u16);
+    settled(app);
+}
+
 pub(crate) fn dropped() -> Disconnected {
     Disconnected { reason: "the daemon closed the connection".to_owned(), outage: Outage::Retrying }
 }

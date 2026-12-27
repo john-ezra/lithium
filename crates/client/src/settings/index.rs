@@ -30,18 +30,12 @@ pub(super) fn section<A>(section: Section) -> Entry<A> {
     }
 }
 
-/// The settings of a section's page, each marked by the first of its rows, which stays as its value changes.
+/// The settings of a section's page, each marked by the first of its rows or values, which stays as its value changes.
 pub(super) fn settings<A: Copy>(section: Section, page: &[Line<A>]) -> Vec<Entry<A>> {
     Line::blocks(page).flat_map(|block| of_block(section, block)).collect()
 }
 
 fn of_block<A: Copy>(section: Section, block: &[Line<A>]) -> Vec<Entry<A>> {
-    let rows = || {
-        block.iter().filter_map(|line| match line {
-            Line::Choice { mark: Mark::Act(act), name, said, chosen } => Some((*act, name, said, *chosen)),
-            _ => None,
-        })
-    };
     let entry = |first: A, opens: A, name: &str, said: String, words: Vec<String>| Entry {
         mark: Mark::Setting(section, first),
         opens: Some(opens),
@@ -50,19 +44,22 @@ fn of_block<A: Copy>(section: Section, block: &[Line<A>]) -> Vec<Entry<A>> {
         words,
     };
     match block.first() {
-        // The rows are its values, so they find it, and it opens at the one chosen.
+        // Its values are a row of buttons, which find it. It is marked by the first of them and opens at the one in
+        // force.
         Some(Line::Setting { name, source }) => {
-            let first = rows().next().map(|(act, ..)| act);
-            let chosen = rows().find(|(.., chosen)| *chosen).map(|(act, ..)| act);
-            let explained = block.iter().filter_map(|line| match line {
-                Line::Said(said) => Some(said.clone()),
+            let values = block.iter().find_map(|line| match line {
+                Line::Buttons { buttons, in_force, .. } => Some((buttons, *in_force)),
                 _ => None,
             });
-            let values = rows().flat_map(|(_, name, said, _)| [name.clone(), said.clone()]);
-            let words = source.iter().cloned().chain(explained).chain(values).collect();
-            let found =
-                first.map(|first| entry(first, chosen.unwrap_or(first), name, section.name().to_owned(), words));
-            found.into_iter().collect()
+            let Some((buttons, in_force)) = values else { return Vec::new() };
+            let act = |at: usize| match buttons.get(at)?.0 {
+                Mark::Act(act) => Some(act),
+                _ => None,
+            };
+            let Some(first) = act(0) else { return Vec::new() };
+            let opens = in_force.and_then(act).unwrap_or(first);
+            let words = source.iter().chain(buttons.iter().map(|(_, label)| label)).cloned().collect();
+            vec![entry(first, opens, name, section.name().to_owned(), words)]
         }
         // Each row is a setting of its own, of whatever the heading names.
         first => {
@@ -74,10 +71,14 @@ fn of_block<A: Copy>(section: Section, block: &[Line<A>]) -> Vec<Entry<A>> {
                 Some(group) => format!("{} · {group}", section.name()),
                 None => section.name().to_owned(),
             };
-            let entries = rows().map(|(act, name, said, _)| {
-                entry(act, act, name, place.clone(), group.into_iter().chain([said]).cloned().collect())
+            let rows = block.iter().filter_map(|line| match line {
+                Line::Choice { mark: Mark::Act(act), name, said, .. } => Some((*act, name, said)),
+                _ => None,
             });
-            entries.collect()
+            rows.map(|(act, name, said)| {
+                entry(act, act, name, place.clone(), group.into_iter().chain([said]).cloned().collect())
+            })
+            .collect()
         }
     }
 }
