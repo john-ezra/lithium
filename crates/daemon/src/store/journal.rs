@@ -459,6 +459,7 @@ pub(super) mod tests {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
             },
             ThreadEvent::TurnStarted { message, at: None },
             ThreadEvent::ItemStarted { item: reply, kind: ItemKind::AssistantText, text: String::new(), at: None },
@@ -528,6 +529,7 @@ pub(super) mod tests {
                     attachments: Vec::new(),
                     held: false,
                     unattended: false,
+                    scheduled_task: None,
                 };
                 journal.record(&waiting);
 
@@ -542,6 +544,7 @@ pub(super) mod tests {
                         attachments: Vec::new(),
                         held: false,
                         unattended: false,
+                        scheduled_task: None,
                     });
                 }
                 store.close();

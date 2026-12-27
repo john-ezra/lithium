@@ -197,6 +197,7 @@ pub(crate) fn earlier() -> Thread {
                 questions: None,
                 todos: Vec::new(),
                 send_id: None,
+                scheduled_task: None,
                 started: None,
                 ended: None,
             },
@@ -212,6 +213,7 @@ pub(crate) fn earlier() -> Thread {
                 questions: None,
                 todos: Vec::new(),
                 send_id: None,
+                scheduled_task: None,
                 started: None,
                 ended: None,
             },
@@ -798,6 +800,7 @@ pub(crate) fn waiting(id: u64, text: &str) -> ThreadSaid {
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     })
 }
 

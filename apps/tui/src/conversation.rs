@@ -522,7 +522,11 @@ impl Conversation {
             let block = if waiting.wake {
                 quote(app, muted, &text).margin_edge(Edge::Left, INDENT)
             } else {
-                said(app, &theme, muted).child(&text)
+                let block = said(app, &theme, muted);
+                if let Some(sender) = &waiting.sent_by {
+                    block.add(&Text::new(app, sender.as_str()).fg(muted).italic());
+                }
+                block.child(&text)
             };
             let mut gallery = None;
             for attachment in &message.attachments {

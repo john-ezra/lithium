@@ -81,6 +81,11 @@ async fn a_task_to_run_once_runs_at_its_time_and_is_spent() {
     assert!(given[0].1 >= run_at, "it ran {} ms before its time", run_at - given[0].1);
     let threads = client.workspace().await.threads;
     assert_eq!(threads.iter().map(|thread| thread.project).collect::<Vec<_>>(), [project]);
+    // The task is gone by now, so only the conversation can say the prompt was its and not the user's.
+    let thread = client.open(threads[0].id).await;
+    let prompts = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage);
+    let senders: Vec<_> = prompts.map(|prompt| prompt.scheduled_task.as_deref()).collect();
+    assert_eq!(senders, [Some("Look at the build.")]);
 }
 
 #[test]

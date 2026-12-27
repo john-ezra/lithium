@@ -170,6 +170,7 @@ pub(super) fn foot(waiting: &[Waiting], drawing: &Drawing, cx: &mut Context<Conv
             .py(UNIT * 2.)
             .line_height(LINE)
             .text_color(colors.muted)
+            .children(waiting.sent_by.clone().map(|sender| div().italic().child(sender)))
             .children((!waiting.said.is_empty()).then(|| div().child(waiting.said.clone())))
             .children(carried);
         let word = (!waiting.word.is_empty())
@@ -221,8 +222,8 @@ fn body(
             note(woke, colors.muted, colors.muted).into_any_element()
         }
         ItemKind::UserMessage => {
-            let from_parent = (thread.parent_task() == Some(item.id))
-                .then(|| div().italic().text_color(colors.muted).child("Task from its parent"));
+            let sender = words::sent_by(thread, item, one_line)
+                .map(|sender| div().italic().text_color(colors.muted).child(sender));
             let typed = comments::shown(&item.text);
             div()
                 .border_l(px(2.))
@@ -231,7 +232,7 @@ fn body(
                 .px(UNIT * 3.)
                 .py(UNIT * 2.)
                 .line_height(LINE)
-                .children(from_parent)
+                .children(sender)
                 .children((!typed.is_empty()).then(|| div().child(found_in(typed, item.id, drawing, cx))))
                 .children(attached(item, drawing, cx))
                 .into_any_element()

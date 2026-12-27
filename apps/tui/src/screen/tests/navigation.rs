@@ -74,6 +74,7 @@ fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     });
     app.proxy().send(thread_given(fixing)).unwrap();
     let second = settled(&app);
@@ -94,6 +95,7 @@ fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     });
     app.proxy().send(thread_given(deploying)).unwrap();
     let after_going_back = settled(&app);

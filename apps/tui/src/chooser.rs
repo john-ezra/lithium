@@ -653,6 +653,7 @@ mod tests {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
             },
             ThreadEvent::TurnStarted { message: item, at: None },
             ThreadEvent::Selected { selection: supervised.clone() },
@@ -830,9 +831,17 @@ mod tests {
         // Taken by the daemon, and held there by an interrupt, it is passed by the next message, which has to say so too.
         let request::Send { text, send_id, agent, selection, .. } = first;
         let (item, send_id, held, unattended) = (ItemId(90), Some(send_id), true, false);
-        let attachments = Vec::new();
-        let waits =
-            ThreadEvent::MessageWaiting { item, text, send_id, agent, selection, attachments, held, unattended };
+        let waits = ThreadEvent::MessageWaiting {
+            item,
+            text,
+            send_id,
+            agent,
+            selection,
+            attachments: Vec::new(),
+            held,
+            unattended,
+            scheduled_task: None,
+        };
         app.proxy().send(event(waits)).unwrap();
         settled(&app);
         assert_eq!(on(&sends("And then this")), chosen);

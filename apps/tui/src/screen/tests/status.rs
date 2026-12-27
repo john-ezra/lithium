@@ -68,6 +68,7 @@ fn in_session(settings: Settings, limits: Limits) -> Thread {
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     });
     Thread { head: Some(Head::Branch("feat/session-information".to_owned())), settings, limits, ..thread }
 }
@@ -108,6 +109,7 @@ fn the_row_says_the_mode_the_session_moved_itself_into_until_a_message_waits_in_
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     };
     app.proxy().send(event(waiting)).unwrap();
     let chosen = footer(&app);

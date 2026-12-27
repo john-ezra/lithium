@@ -82,6 +82,7 @@ fn a_new_thread_starts_with_its_first_message_which_the_daemon_is_sent_once_the_
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     };
     app.proxy().send(event_of(ThreadId(7), hello)).unwrap();
     let started_thread = settled(&app);

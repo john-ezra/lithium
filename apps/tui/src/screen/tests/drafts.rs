@@ -78,6 +78,7 @@ fn up_recalls_the_prompts_sent_newest_first_and_never_replaces_what_is_typed() {
         attachments: Vec::new(),
         held: false,
         unattended: false,
+        scheduled_task: None,
     });
     thread.apply(&ThreadEvent::TurnStarted { message: ItemId(2), at: None });
     let (app, sent) = showing(80, 20, thread);

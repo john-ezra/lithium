@@ -32,6 +32,7 @@ fn earlier_and_meanwhile() -> Thread {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
             },
             ThreadEvent::TurnStarted { message: ItemId(2), at: None },
             ThreadEvent::ItemStarted {
@@ -115,6 +116,7 @@ fn questioning(questions: Vec<Question>, replies: &[Reply]) -> Thread {
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         },
         ThreadEvent::TurnStarted { message: ItemId(2), at: None },
         ThreadEvent::Questioned { item: ItemId(3), questions, at: None },
@@ -360,6 +362,7 @@ fn a_message_the_daemon_had_not_shown_it_took_as_the_link_dropped_is_sent_again_
             attachments: Vec::new(),
             held: false,
             unattended: false,
+            scheduled_task: None,
         };
         app.proxy().send(thread_given(changed(earlier(), &[waiting]))).unwrap();
         let frame = settled(&app);
@@ -464,6 +467,7 @@ fn a_snapshot_settles_what_was_handed_to_the_daemon_as_a_catch_up_does() {
                 attachments: Vec::new(),
                 held: false,
                 unattended: false,
+                scheduled_task: None,
             },
             ThreadEvent::TurnStarted { message: ItemId(2), at: None },
             ThreadEvent::ItemStarted {
