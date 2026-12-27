@@ -314,8 +314,14 @@ mod tests {
 
     #[test]
     fn a_pooled_account_is_shown_no_address_but_its_own_and_is_asked_about_once_listed() {
-        let pooled =
-            |id| PooledAccount { id, provider: "claude".into(), number: 1, limits: Limits::NotYetKnown, failed: None };
+        let pooled = |id| PooledAccount {
+            id,
+            provider: "claude".into(),
+            number: 1,
+            name: None,
+            limits: Limits::NotYetKnown,
+            failed: None,
+        };
         let host = |reading| Host {
             machine: Machine::HERE,
             name: "This machine".into(),

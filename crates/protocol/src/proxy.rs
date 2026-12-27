@@ -63,8 +63,9 @@ pub enum ProxyReading {
     Read { accounts: Vec<PooledAccount> },
 }
 
-/// One account a proxy pools. It is told by its provider and a number of Lithium's own, since what the proxy calls it
-/// names its owner: [`crate::request::PooledAccounts`] asks for that.
+/// One account a proxy pools. It is told by the name the user gave it at the proxy, and by its provider and a number of
+/// Lithium's own, which stand in for a name it lacks. The address it is signed in with names its owner, so that is told
+/// only to [`crate::request::PooledAccounts`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PooledAccount {
     /// Made by the machine as it first lists the account, and never another account's: not one of another proxy the
@@ -75,6 +76,9 @@ pub struct PooledAccount {
     pub provider: String,
     /// Among the proxy's accounts of the provider, from 1.
     pub number: u32,
+    /// The user's own name for it, which is a label and never tells two accounts apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The latest heard of each window, from the proxy or from an account of the machine's that is the same
     /// subscription, as [`Account::pooled`] says. [`Limits::Unavailable`] where nothing has been.
     pub limits: Limits,
@@ -137,7 +141,7 @@ pub enum PooledFailure {
     Unreadable,
 }
 
-/// What a pooled account is called by the proxy that pools it, as [`crate::request::PooledAccounts`] is answered.
+/// The address a proxy has for an account it pools, as [`crate::request::PooledAccounts`] is answered.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PooledName {
     /// The account's [`PooledAccount::id`].

@@ -753,6 +753,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         id,
         provider: "claude".to_owned(),
         number: 2,
+        name: Some(text.clone()),
         limits,
         failed,
     };
