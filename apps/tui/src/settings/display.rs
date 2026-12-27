@@ -96,8 +96,7 @@ impl Settings {
     }
 
     fn footer(&self, app: &App, width: usize, height: usize) {
-        let values = settings::values(&self.stops, self.mark()).is_some();
-        let enter = match self.mark().filter(|_| !self.stops.is_empty() && !values) {
+        let enter = match self.mark().filter(|_| !self.stops.is_empty()) {
             Some(Mark::Act(act)) => {
                 let does = if self.editing.is_some() {
                     act.does()
@@ -119,8 +118,7 @@ impl Settings {
             () if reading => Hint::own("↑↓", "scroll"),
             () => Hint::own(settings::arrows(&self.stops, self.mark()), "move"),
         };
-        let choose = values.then(|| Hint::own("←→", "choose"));
-        let hints = enter.into_iter().chain(choose).chain([escape, movement]);
+        let hints = enter.into_iter().chain([escape, movement]);
         let footer = if self.page.is_none() && !navigation::wide(app) { self.navigation.footer() } else { &self.keys };
         footer.set_text(match &self.asking {
             Some(asking) => asking.choice.draw(app, &self.named, width, height),
@@ -318,7 +316,7 @@ impl Settings {
                         start = drawn.len();
                     }
                     let on = values.iter().find(|(mark, _)| Some(*mark) == marked).map(|(mark, _)| *mark);
-                    drawn.push(Row::Values { name, values, chosen: *chosen, on: on.is_some() });
+                    drawn.push(Row::Values { name, values, chosen: *chosen });
                     if let Some(mark) = on {
                         selected = Some((mark, start..drawn.len()));
                     }
@@ -350,16 +348,11 @@ impl Settings {
                     row.add(&Text::new(app, cut_end(app, text, room)).fg(theme.muted).wrap(WrapMode::None));
                 }
                 Row::Buttons(buttons, said) => {
-                    // The mark is on the row, as on any row, and the fill is the button Enter takes there.
+                    // The fill is the mark, as on a question's buttons.
                     let fills = confirm::Fills::of(&theme);
-                    let on = focused && buttons.iter().any(|(mark, _)| Some(*mark) == marked);
-                    if on {
-                        row.bg(theme.highlight_bg);
-                    }
-                    let arrow = if on { "›" } else { "" };
-                    row.add(&Text::new(app, arrow).width(layout.indent as u16).fg(theme.accent).shrink(0.0));
+                    row.add(&Text::new(app, " ".repeat(layout.indent)).shrink(0.0));
                     for (at, (mark, label)) in buttons.iter().enumerate() {
-                        let fill = if on && Some(*mark) == marked { fills.marked } else { fills.other };
+                        let fill = if focused && Some(*mark) == marked { fills.marked } else { fills.other };
                         let button = confirm::button(app, label, fill);
                         if at > 0 {
                             row.add(&Text::new(app, " ".repeat(confirm::GAP)).shrink(0.0));
@@ -374,21 +367,20 @@ impl Settings {
                         row.add(&Text::new(app, said).fg(theme.muted).wrap(WrapMode::None));
                     }
                 }
-                Row::Values { name, values, chosen, on } => {
-                    // The mark is on the row, as on any row, and the fill is the value in force.
+                Row::Values { name, values, chosen } => {
+                    // The fill is the mark, as on a question's buttons, and the value in force is filled dimly.
                     let fills = confirm::Fills::of(&theme);
-                    let on = *on && focused;
-                    if on {
-                        row.bg(theme.highlight_bg);
-                    }
-                    let arrow = if on { "›" } else { "" };
-                    row.add(&Text::new(app, arrow).width(layout.indent as u16).fg(theme.accent).shrink(0.0));
+                    row.add(&Text::new(app, " ".repeat(layout.indent)).shrink(0.0));
                     if !name.is_empty() {
                         let wide = layout.name + BESIDE;
                         row.add(&Text::new(app, cut_end(app, name, layout.name)).width(wide as u16).shrink(0.0));
                     }
                     for (at, (mark, label)) in values.iter().enumerate() {
-                        let fill = if *chosen == Some(at) { fills.marked } else { fills.other };
+                        let fill = match () {
+                            () if focused && Some(*mark) == marked => fills.marked,
+                            () if *chosen == Some(at) => fills.in_force,
+                            () => fills.other,
+                        };
                         let button = confirm::button(app, label, fill);
                         if at > 0 {
                             row.add(&Text::new(app, " ".repeat(confirm::GAP)).shrink(0.0));
@@ -442,7 +434,6 @@ enum Row<'a> {
         name: &'a str,
         values: &'a [(Mark, String)],
         chosen: Option<usize>,
-        on: bool,
     },
     /// A row of a chart: its cells, set in and aligned, with what is said after them, or its headings.
     Charted {

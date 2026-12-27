@@ -29,6 +29,9 @@ const MARGIN: usize = 1;
 /// How far a button that Enter does not take is filled from what it lies on toward the text there.
 const FILL: f32 = 0.24;
 
+/// How far the button of a value in force is filled from what it lies on toward the fill of the one Enter takes.
+const IN_FORCE: f32 = 0.5;
+
 #[derive(Clone, Debug)]
 pub struct Confirm {
     labels: [&'static str; 3],
@@ -36,9 +39,11 @@ pub struct Confirm {
     visible: Cell<bool>,
 }
 
-/// The colors of buttons, the one Enter takes filled as the page's own button is.
+/// The colors of buttons, the one Enter takes filled as the page's own button is. Where the buttons are a setting's
+/// values, the one `in_force` is filled half as strongly, so that it tells from the rest and from the one marked.
 pub struct Fills {
     pub marked: Style,
+    pub in_force: Style,
     pub other: Style,
 }
 
@@ -47,6 +52,7 @@ impl Fills {
         let (ground, text, fill) = (painted(theme).background, theme.foreground, fill());
         Self {
             marked: Style::new().fg(fill.ink).bg(fill.ground),
+            in_force: Style::new().fg(text).bg(mixed(ground, fill.ground, IN_FORCE)),
             other: Style::new().fg(text).bg(mixed(ground, text, FILL)),
         }
     }
