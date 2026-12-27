@@ -4,7 +4,7 @@
 //! The app that reads it is the newer of the two, so a field added to anything held here is absent from what an older
 //! app wrote, and needs a default.
 
-use super::{Choice, Daemons, Page, SubmittedMessage};
+use super::{Choice, Daemons, Page, SideChat, SubmittedMessage};
 use crate::machine::ThreadAt;
 use crate::new_thread::NewThread;
 use crate::unsent::{Draft, DraftOf, Start};
@@ -20,6 +20,8 @@ pub struct Untaken {
     /// Where the page shows one.
     new: Option<(NewThread, Draft)>,
     starting: Option<Starting>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    side_chats: Vec<(Option<String>, SideChat)>,
 }
 
 /// `machine` is this machine's daemon's name for a member of its group, and `None` is this machine.
@@ -84,8 +86,12 @@ impl Daemons {
             (Arc::unwrap_or_clone(self.unsent().new_thread()), Arc::unwrap_or_clone(draft))
         });
         let starting = self.unsent().starting.clone();
+        let side_chats = self.each.iter().flat_map(|(&machine, daemon)| {
+            daemon.side_chats.values().map(move |chat| (self.machines().paired_name(machine), chat.clone()))
+        });
         Untaken {
             threads: threads.collect(),
+            side_chats: side_chats.collect(),
             new,
             starting: starting.map(|start| Starting { machine: self.machines().paired_name(start.machine), start }),
         }
@@ -94,7 +100,7 @@ impl Daemons {
     /// By an app that has typed and sent nothing yet. What was sent is sent again once its thread shows it never came.
     /// What was typed for a machine no longer in the group goes, as it does when one leaves.
     pub(crate) fn take_up(&mut self, untaken: Untaken) {
-        let Untaken { threads, new, starting } = untaken;
+        let Untaken { threads, new, starting, side_chats } = untaken;
         for OfThread { machine, thread, draft, sent, chosen, agent } in threads {
             let Some(machine) = self.machines().of_paired(machine.as_deref()) else { continue };
             let id = ThreadAt::new(machine, thread);
@@ -107,6 +113,11 @@ impl Daemons {
                 daemon.submitted.insert(thread, sent);
                 self.follow_sent(id);
             }
+        }
+        for (machine, chat) in side_chats {
+            let Some(machine) = self.machines().of_paired(machine.as_deref()) else { continue };
+            let parent = ThreadAt::new(machine, chat.parent);
+            self.ask_side_chat(parent, chat.send_id, Some(chat.first), true);
         }
         if let Some((new, draft)) = new {
             self.unsent.open_new(new);

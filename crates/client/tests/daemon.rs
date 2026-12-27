@@ -7,6 +7,7 @@ use lithium_client::inbox::{Inbox, Waker};
 use lithium_client::link::{Link, Links};
 use lithium_client::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::reopen::{Left, Typed};
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::response::thread::ThreadResponse;
@@ -281,6 +282,36 @@ fn a_followed_thread_and_a_message_sent_while_the_daemon_is_down_carry_over_to_t
     assert_eq!(messages, ["first", "second"]);
     assert!(!client.daemons.unsettled(id));
     assert_eq!(*held, client.daemons_copy(id));
+    daemon.stop();
+}
+
+#[test]
+fn an_update_while_a_side_chat_opens_delivers_its_question_once_to_that_chat() {
+    let places = Places::new("side-chat-update");
+    let daemon = Daemon::start(&places);
+    let mut old = Client::new(&places);
+    let parent = old.begun(&places, "alpha");
+    old.daemons.side_chat(parent, "Which file?").unwrap().unwrap();
+
+    // Let the daemon make the chat without the old app reading the answer that names it.
+    let mut new = Client::new(&places);
+    let chat = loop {
+        if let Some((chat, _)) = new.daemons.thread_list().read().side_chats(parent).first() {
+            break *chat;
+        }
+        new.step();
+    };
+    let left = Left { typed: Typed::of(&old.daemons), ..Left::default() }.write(places.folder.path()).unwrap();
+    drop(old);
+    Left::read(left).unwrap().typed.take_up(&mut new.daemons);
+    while new.daemons.has_input() {
+        new.step();
+    }
+
+    let thread = new.daemons_copy(chat);
+    let received = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).map(|item| item.text.as_str());
+    let waiting = thread.waiting.iter().map(|message| message.text.as_str());
+    assert_eq!(received.chain(waiting).collect::<Vec<_>>(), ["Which file?"]);
     daemon.stop();
 }
 

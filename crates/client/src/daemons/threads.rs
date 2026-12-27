@@ -3,13 +3,15 @@
 //! earlier one is left once a later one opens.
 
 use super::streams::{Reading, reader};
-use super::{Daemons, Followed, NotReopened, NotSent, Notice, SubmittedMessage, ThreadCopy, ThreadStream, Ticket};
+use super::{
+    Daemons, Followed, NotReopened, NotSent, Notice, SideChat, SubmittedMessage, ThreadCopy, ThreadStream, Ticket,
+};
 use crate::catch_up::same;
 use crate::link::Opened;
 use crate::machine::{Machine, ThreadAt};
 use crate::response::{self, Response};
 use lithium_protocol::{
-    Ended, Failure, RequestId, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadUpdate, request,
+    Ended, Failure, RequestId, SendId, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadUpdate, request,
 };
 
 /// What opened a thread's stream, which says what its first snapshot, or its refusal, does.
@@ -98,13 +100,24 @@ impl Daemons {
     pub(super) fn ask_side_chat(
         &mut self,
         parent: ThreadAt,
-        asked: request::SideChat,
+        send_id: SendId,
         first: Option<SubmittedMessage>,
+        resuming: bool,
     ) -> Option<Ticket> {
         self.daemon(parent.machine);
-        let ticket = self.follow_thread(parent.machine, asked, Opening::SideChat, true).ok()?;
-        self.daemon(parent.machine).side_chats.insert(RequestId(ticket.request), (parent.id, first));
-        Some(ticket)
+        let agent = first.as_ref().and_then(|first| first.agent.clone());
+        let selection = first.as_ref().and_then(|first| first.selection.clone());
+        let asked = request::SideChat { thread: parent.id, send_id, agent, selection };
+        let ticket = self.follow_thread(parent.machine, asked, Opening::SideChat, !resuming).ok();
+        if let Some(first) = first {
+            let chat = SideChat { parent: parent.id, send_id, first, resuming };
+            if let Some(ticket) = ticket {
+                self.daemon(parent.machine).side_chats.insert(RequestId(ticket.request), chat);
+            } else if resuming {
+                self.give_side_chat_back(parent.machine, chat, &NotSent::Down.to_string());
+            }
+        }
+        ticket
     }
 
     /// Asks the new connection for each thread followed, `first` before the rest, and for each something sent holds
@@ -212,7 +225,7 @@ impl Daemons {
 
     /// Of a stream that has yet to send its thread, what was held for it until then: a side chat's parent and first
     /// message.
-    fn unopened(&mut self, machine: Machine, stream: RequestId) -> Option<(ThreadId, Option<SubmittedMessage>)> {
+    fn unopened(&mut self, machine: Machine, stream: RequestId) -> Option<SideChat> {
         let daemon = self.daemon(machine);
         daemon.threads.retain(|_, followed| {
             followed.stream = followed.stream.filter(|asked| asked.request != stream);
@@ -248,15 +261,15 @@ impl Daemons {
             Some(held) => held.replace(&thread),
             None => self.hold(id, thread.clone()),
         }
+        if let Some(chat) = side_chat {
+            self.daemon(machine).submitted.entry(thread.id).or_default().push(chat.first);
+        }
         self.settle_sent(id);
         if let Opening::Start = opening {
             self.unsent.carry_new(id);
             self.started(id);
             self.told.push_back(Notice::Started(id));
             return None;
-        }
-        if let Some((_, Some(first))) = side_chat {
-            self.hand(id, first);
         }
         Some(Response::Thread(response::thread::ThreadResponse::Opened(thread.id)))
     }
@@ -282,8 +295,8 @@ impl Daemons {
                 self.told.push_back(Notice::NotStarted);
             }
             Opening::SideChat => {
-                if let Some((parent, first)) = side_chat {
-                    self.give_back(ThreadAt::new(machine, parent), first.into_iter().collect());
+                if let Some(chat) = side_chat {
+                    self.give_side_chat_back(machine, chat, &refused.message);
                 }
             }
             Opening::Open | Opening::Fork => {}
