@@ -669,8 +669,8 @@ pub struct ChangeProxy {
     pub change: crate::ProxyChange,
 }
 
-/// What the connection's proxy calls each account it pools, as it last listed them. Asked only when the user asks to
-/// see the accounts, and answered only to the interface that asked. Only of a daemon that offers
+/// The address the connection's proxy has for each account it pools, as it last listed them. Asked only when the user
+/// asks to see the accounts, and answered only to the interface that asked. Only of a daemon that offers
 /// [`crate::PROXIES`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PooledAccounts {

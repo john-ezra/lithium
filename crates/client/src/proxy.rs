@@ -37,9 +37,9 @@ pub fn found(connection: &ProxyConnection) -> Found {
     let counted = providers.iter().map(|(provider, count)| {
         format!("{count} {} account{}", provider_name(provider), if *count == 1 { "" } else { "s" })
     });
-    let failed = accounts
-        .iter()
-        .filter_map(|account| Some(format!("{}: {}", pooled_name(accounts, account), pooled_failure(account.failed?))));
+    let failed = accounts.iter().filter_map(|account| {
+        Some(format!("{}: {}", pooled_title(accounts, account), pooled_failure(account.failed?)))
+    });
     Found { said: counted.collect::<Vec<_>>().join(", "), failed: failed.collect() }
 }
 
@@ -93,13 +93,24 @@ pub fn accounts(connection: &ProxyConnection) -> Result<&[PooledAccount], NoAcco
     }
 }
 
-/// What an account a proxy pools is called: its provider, and its number where the proxy pools several of that
-/// provider's. `among` are the proxy's accounts.
+/// What an account a proxy pools is called among others of its provider: the user's own name for it, or else its
+/// provider, and its number where the proxy pools several of that provider's. `among` are the proxy's accounts.
 pub fn pooled_name(among: &[PooledAccount], account: &PooledAccount) -> String {
+    if let Some(name) = &account.name {
+        return name.clone();
+    }
     let name = provider_name(&account.provider);
     match among.iter().filter(|other| other.provider == account.provider).count() {
         0 | 1 => name.to_owned(),
         _ => format!("{name} {}", account.number),
+    }
+}
+
+/// The same where accounts of every provider stand together, since the user can name one of each alike.
+pub fn pooled_title(among: &[PooledAccount], account: &PooledAccount) -> String {
+    match &account.name {
+        Some(name) => format!("{} · {name}", provider_name(&account.provider)),
+        None => pooled_name(among, account),
     }
 }
 

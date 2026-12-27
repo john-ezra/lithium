@@ -32,6 +32,7 @@ The shapes of the answers to `GET /v0/management/auth-files`, `POST /v0/manageme
 - `bindings` is empty for a conversation it has not served, and while affinity is off. A proxy without the call answers 404 with no body.
 - A Claude conversation is bound under the `session_id` Claude Code gives in its `init` line, and a Codex one under the id `thread/start` or `thread/fork` answers. Both are the ids Lithium resumes the conversations by.
 - Claude Code names a model with its larger window as `claude-sonnet-4-6[1m]` in its `init` line, and without the ending in its requests, which is how the binding names it. It also has a smaller model do work of its own in the same conversation, often on another account.
+- An account `auth-files` lists carries a `note` where the user wrote one, and otherwise lacks the field, as observed on 2026-12-26 from commit `cdfd9c3c4367912180fe3c4dbf01fcfb2e630ef0`. Prxy's dashboard keeps the name the user gives an account there.
 - A binding moves only while the proxy serves a request of the conversation, such as when the account it was on is refused for its limits.
 
 ## What differs from T3 Code
@@ -39,7 +40,7 @@ The shapes of the answers to `GET /v0/management/auth-files`, `POST /v0/manageme
 - A proxy is a CLIProxyAPI connection of the machine, with a name, an address and a management key, where T3 Code has a usage source of one of two kinds. Lithium has no plain HTTP source.
 - A pooled account shows the windows Lithium shows for an account of the machine's own. T3 Code's monthly spend row, plan name and Codex reset credits are left out, and a Codex window is named by its length alone.
 - A Claude window that says only when it resets is kept, as Lithium keeps one from Claude Code's own answer. T3 Code drops a window without a utilization.
-- A pooled account is told to interfaces by its provider and a number. What the proxy calls it, an email address, stays on the machine until the user asks to see accounts. T3 Code shows the address.
+- A pooled account is told to interfaces by its provider, a number and the name the user gave it at the proxy, if any. The email address it is signed in with stays on the machine until the user asks to see accounts. T3 Code shows the address.
 - An account of a provider that is switched off on the machine is not asked about. An account of a provider Lithium does not read is left out without being named as skipped.
 - An account that is both pooled and signed in directly on the machine shows once, as in T3 Code, and under the connection. Lithium matches the two by provider, address and, for Codex, workspace, on the machine that holds the connection, and shows the latest reading of each window whichever of the two it came from.
 - The models each account serves, `auth-files/models`, are not asked for.

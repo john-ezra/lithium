@@ -246,7 +246,7 @@ fn pooled(connection: &ProxyConnection, now: u64) -> Vec<AccountLimits> {
                 (AccountShows::Said(failed.unwrap_or_else(|| LIMITS_NOT_YET_KNOWN.into())), None, None)
             }
         };
-        let mut heading = format!("{} · {}", connection.name, proxy::pooled_name(accounts, account));
+        let mut heading = format!("{} · {}", connection.name, proxy::pooled_title(accounts, account));
         if let Some(age) = age {
             heading.push_str(&format!(" · {age}"));
         }

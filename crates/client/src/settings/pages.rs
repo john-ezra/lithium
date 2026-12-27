@@ -290,7 +290,7 @@ impl<T> Providers<'_, T> {
             for connection in pooling.clone() {
                 let ProxyReading::Read { accounts } = &connection.reading else { continue };
                 for account in accounts {
-                    let name = format!("{} · {}", connection.name, crate::proxy::pooled_name(accounts, account));
+                    let name = format!("{} · {}", connection.name, crate::proxy::pooled_title(accounts, account));
                     if let Some(address) = self.sign_ins.pooled(host.machine, &connection.id, account) {
                         lines.push(Line::Status { name: fit.one_line(&name), said: fit.one_line(address) });
                     }

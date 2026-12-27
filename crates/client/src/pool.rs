@@ -165,6 +165,7 @@ mod tests {
             id: SendId::new().unwrap(),
             provider: provider.to_owned(),
             number,
+            name: None,
             limits: said.map_or(Limits::Unavailable, windows),
             failed: said.is_none().then_some(PooledFailure::RateLimited),
         }
