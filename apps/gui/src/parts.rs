@@ -8,7 +8,8 @@
 //! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
 //! - [`pill`]: a few words in an outline.
 //! - [`button`] and [`buttons`]: a button, filled where it is the one Enter takes, and a row of them.
-//! - [`row`]: a row of a list, with its tone under the pointer and its fill where it is set apart ([`Lit`]).
+//! - [`row`]: a row of a list, with its tone under the pointer and its fill where it is set apart ([`Lit`], whose
+//!   [`Lit::ink`] is what an icon on the row is given).
 //! - [`rule`]: a hairline across.
 //! - [`meter`]: how much of something is used.
 //! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
@@ -25,7 +26,7 @@ mod standing;
 
 use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_LINE, STROKE, STRONG, UNIT, round};
 use gpui::{
-    App, BoxShadow, Context, Div, InteractiveElement, ParentElement, Pixels, SharedString, Stateful,
+    App, BoxShadow, Context, Div, Hsla, InteractiveElement, ParentElement, Pixels, SharedString, Stateful,
     StatefulInteractiveElement, Styled, TextRun, Window, div, font, point, px, relative,
 };
 use lithium_client::limits::filled;
@@ -186,6 +187,19 @@ pub enum Lit {
     Off,
 }
 
+impl Lit {
+    /// What the words of a row lit so are drawn in, for an icon on it: a drawing takes no color from what it stands
+    /// in, so the row cannot give it one.
+    pub fn ink(self, cx: &App) -> Hsla {
+        let look = Look::global(cx);
+        match self {
+            Lit::No => look.tones.rest,
+            Lit::Chosen | Lit::Marked => look.colors.foreground,
+            Lit::Off => look.tones.note,
+        }
+    }
+}
+
 /// A row of a list: its height, its rounding and the room at its sides, its words in the tone of a row at rest and
 /// its ground lit under the pointer; set apart, its words in the foreground on a fill. It lays what it holds in a
 /// line, an icon's gap apart.
@@ -193,11 +207,12 @@ pub fn row(lit: Lit, cx: &App) -> Div {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
     let row = div().h(ROW).px(UNIT * 2.).flex().items_center().gap(UNIT * 2.).rounded(round::ROW);
+    let row = row.text_color(lit.ink(cx));
     match lit {
-        Lit::No => row.text_color(tones.rest).hover(|row| row.bg(tones.hover)),
-        Lit::Chosen => row.bg(tones.chosen).text_color(colors.foreground),
-        Lit::Marked => row.bg(colors.highlight).text_color(colors.foreground),
-        Lit::Off => row.text_color(tones.note),
+        Lit::No => row.hover(|row| row.bg(tones.hover)),
+        Lit::Chosen => row.bg(tones.chosen),
+        Lit::Marked => row.bg(colors.highlight),
+        Lit::Off => row,
     }
 }
 

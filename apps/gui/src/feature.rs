@@ -144,7 +144,8 @@ pub struct PaneBar {
     /// What the pane shows, as a folder or a file's path, already shortened as the app shows paths.
     pub detail: Option<String>,
     pub parts: Vec<BarPart>,
-    /// Something waits on the user, as the thread's question, which fills the bar in the warning's color.
+    /// Something waits on the user, as the thread's question, which draws the pane's edge and its name in the
+    /// warning's color.
     pub asking: bool,
 }
 

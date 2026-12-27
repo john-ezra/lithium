@@ -335,7 +335,7 @@ struct Pen<'a, 'b> {
     /// What each row that does something does, at its place among `rows`.
     choices: Vec<(usize, Choice)>,
     marked: Option<&'a Choice>,
-    /// The page's thread's agents, whether its previous agents show, and how far their marks have turned.
+    /// The page's thread's agents, and whether its previous agents show.
     agents: Option<(&'a Lineage, bool)>,
     window: &'a Window,
     cx: &'a Context<'b, Details>,

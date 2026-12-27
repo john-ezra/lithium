@@ -157,7 +157,7 @@ impl View for Page {
                     Part::Machines | Part::List | Part::Offers | Part::NewThread | Part::Group
                 ))
         );
-        // Its head keeps to the lane the conversation keeps to.
+        // What is said on the page keeps to the lane the conversation keeps to.
         if moved || preferences::moved(heard) {
             cx.notify();
         }

@@ -43,6 +43,9 @@ const MEASURES: Measures = Measures { thread: (360, 220), companion: (360, 220),
 /// The least room a pane's head gives what is said of the pane beside its title.
 const DETAIL_LEAST: Pixels = px(64.);
 
+/// The least a pane's title is cut to before a part at the head's right is left out for it.
+const TITLE_LEAST: Pixels = px(120.);
+
 /// What shows of the thread's pane above a pane shown alone, as the terminal keeps the thread's bar in view: its
 /// head, which says what the thread is, and the gap under it.
 fn over() -> u16 {
@@ -521,9 +524,9 @@ impl Shell {
     }
 
     /// The head of a pane beside the thread: its kind's icon, its name, what its view says of it, and at the right
-    /// what its view says there, a key in its chip, as much of it as fits beside the name. One that asks is named in
-    /// the warning's color. A click on it gives the pane the keys, and on a key does what the key does; a right click
-    /// opens its pane menu.
+    /// what its view says there, a key in its chip. A name too long for the head gives way to them, down to a least,
+    /// and then they are left out from the last. One that asks is named in the warning's color. A click on it gives
+    /// the pane the keys, and on a key does what the key does; a right click opens its pane menu.
     fn head(&self, pane: PaneOf, said: PaneBar, width: Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let look = Look::global(cx);
         let (colors, sans) = (look.colors, look.sans.clone());
@@ -537,9 +540,11 @@ impl Shell {
             let run = TextRun { len: title.len(), font: face, ..TextRun::default() };
             window.text_system().shape_line(title.clone().into(), TEXT, &[run], None).width
         };
-        // What the head has for the parts at its right, beside its own room, the icon and the whole title.
+        // What the head has for the parts at its right, beside its own room and the icon: `room` beside the whole
+        // title, and `most` once the title has given way as far as it does.
         let (gap, between) = (UNIT * 2.5, UNIT * 3.);
         let room = width - MARGIN - UNIT * 3. - look::ICON - titled - gap * 2.;
+        let most = room + titled - titled.min(TITLE_LEAST);
         let wide = |part: &BarPart, words: &str| match &part.key {
             Some((key, _)) => parts::hint_wide(key, words, window, cx),
             None => parts::aside_wide(words, window, cx),
@@ -547,13 +552,14 @@ impl Shell {
         let spread = |widths: &[Pixels]| {
             widths.iter().fold(px(0.), |sum, wide| sum + *wide) + between * widths.len().saturating_sub(1) as f32
         };
-        // Each in full where all of them fit, and else each in its short form; then as many, from the first, as fit
-        // whole, so that no key is cut through.
+        // Each in full where all of them fit beside the whole title, and else each in its short form; then as many,
+        // from the first, as fit whole beside the title at its least, so that no key is cut through.
         let full: Vec<Pixels> = said.parts.iter().map(|part| wide(part, &part.words)).collect();
         let short = spread(&full) > room;
         let widths = if short { said.parts.iter().map(|part| wide(part, &part.short)).collect() } else { full };
-        let kept = (0..=widths.len()).rev().find(|kept| spread(&widths[..*kept]) <= room).unwrap_or(0);
-        // The detail has what they leave, and goes where that is too little to say anything in.
+        let kept = (0..=widths.len()).rev().find(|kept| spread(&widths[..*kept]) <= most).unwrap_or(0);
+        // The detail has what they leave beside the whole title, and goes where that is too little to say anything
+        // in.
         let left = room - spread(&widths[..kept]) - gap;
         let stated = said.parts.iter().take(kept).enumerate().map(|(at, part)| {
             let words = if short { part.short.clone() } else { part.words.clone() };
