@@ -258,7 +258,8 @@ pub fn lines(added: u64, removed: u64) -> (String, String) {
 /// What the column shows, in the order it shows it.
 pub struct Column<'a> {
     /// The sections that answer one question stand together, apart from the next group's: what the thread is, what it
-    /// runs on and how much of that is left; what it is doing now; what it is tied to; and what it has loaded.
+    /// runs on, what that has cost and how much of it is left; what it is doing now; what it is tied to; and what it
+    /// has loaded.
     pub groups: Vec<Vec<Section<'a>>>,
     /// At the foot of the column, however much stands over it: the panes, which are for doing and not for reading.
     pub foot: Option<Section<'a>>,
@@ -271,9 +272,9 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Column<'a> {
         vec![
             Some(Section::Title(title(thread))),
             facts.runs_on.as_ref().and_then(model),
+            thread.and_then(cost),
             thread.map(|thread| Section::Context(context(thread.context))),
             limits(facts),
-            thread.and_then(cost),
         ],
         vec![
             thread.and_then(todos::latest).map(Section::Tasks),
