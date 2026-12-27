@@ -188,22 +188,18 @@ impl EventEmitter<Ask> for Actions {}
 impl View for Actions {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Actions)];
 
-    /// Of a thread in a project, as the terminal's.
+    /// Of a thread in a project that is reached, as the terminal's.
     fn available(&self, _command: Command, cx: &App) -> bool {
         let Some(at) = Showing::global(cx).page().thread() else { return false };
         let snapshot = Daemons::global(cx).snapshot();
         let Some(of) = snapshot.thread(at) else { return false };
         let project = ProjectAt::new(at.machine, of.thread().project);
-        snapshot.group_of(project) != Some(GroupKey::NoProject)
+        let reached = Daemons::global(cx).link() == Link::Linked && of.follows();
+        reached && snapshot.group_of(project) != Some(GroupKey::NoProject)
     }
 
     fn run(&mut self, _command: Command, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(at) = Showing::global(cx).page().thread() else { return };
-        let daemons = Daemons::global(cx);
-        let follows = daemons.snapshot().thread(at).is_some_and(|of| of.follows());
-        if daemons.link() == Link::Linked && follows {
-            cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Actions)));
-        }
+        cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Actions)));
     }
 
     /// Of the page's thread. Another thread's action, though it runs on, is no longer heard; the same thread's is told of

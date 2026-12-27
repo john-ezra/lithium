@@ -80,6 +80,7 @@ impl Asked for Shell {
             Ask::MoveNew { machine, folder } => self.move_new(machine, folder, window, cx),
             Ask::Start { alone, then_new, text } => self.start(alone, then_new, text, window, cx),
             Ask::Note(note) => self.showing(|showing| showing.note(note), window, cx),
+            Ask::Remark(remark) => self.remark(remark, window, cx),
             Ask::ClearNotes(of) => self.showing(|showing| showing.clear_notes(of), window, cx),
             Ask::Tell(at, said) => self.showing(|showing| showing.tell(at, said), window, cx),
             Ask::OpenPane(pane) => {

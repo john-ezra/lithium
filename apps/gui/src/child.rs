@@ -265,8 +265,11 @@ impl View for ChildPane {
         }
     }
 
-    /// A side chat's box says it for the slash commands it sends to the side chat.
+    /// The side chat says it of itself, and its box for the slash commands it sends to the side chat.
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
+        if command == Command::AddToChat {
+            return self.side_chat().map(|_| beside::NOT_ADDED);
+        }
         self.doing(command, cx)?.why_not(command, cx)
     }
 

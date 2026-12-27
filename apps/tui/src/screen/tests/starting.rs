@@ -91,7 +91,7 @@ fn a_new_thread_starts_with_its_first_message_which_the_daemon_is_sent_once_the_
     assert_eq!(sent_starting, [start(Some("test"), PROJECT)]);
     assert_eq!(rows(&started_asked)[0], "new thread · test starting", "{started_asked}");
     assert!(!boxed(&started_asked).contains("Hello"), "the first message stayed in the box:\n{started_asked}");
-    assert_eq!(rows(&held)[0], "new thread · test starting", "the page was left as it started:\n{held}");
+    assert!(boxed(&held).contains("And then"), "the page was left as it started:\n{held}");
     assert_eq!(rows(&started_thread)[0], "Hello · test working", "{started_thread}");
     let send = |text: &str| message(ThreadId(7), text);
     assert_eq!(unnamed(&sent.borrow())[1..], [send("Hello"), send("And then")]);

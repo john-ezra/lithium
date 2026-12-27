@@ -15,9 +15,17 @@ pub const KEYS: [Hint; 3] = [Hint::own("↑↓", "message"), Hint::own("enter", 
 pub const DROPPED: &str = "The link to the daemon dropped before it said whether the thread was rewound, so your \
                            prompt is back in the box; look at the thread before sending it again.";
 
+/// Why nothing else is done to a thread while it goes back.
+pub const REWINDING: &str = "Wait for rewind to finish";
+
 /// Whether the thread, reached and followed, can be gone back in now.
 pub fn available(thread: &Thread, reachable: bool, rewinding: bool) -> bool {
-    reachable && thread.allows(Action::Rewind) && !rewinding
+    reachable && why_not(thread, rewinding).is_none()
+}
+
+/// Why a thread that is reached cannot be gone back in now.
+pub fn why_not(thread: &Thread, rewinding: bool) -> Option<&'static str> {
+    if rewinding { Some(REWINDING) } else { thread.refuses(Action::Rewind) }
 }
 
 /// The messages it can go back to before, oldest first, each with the words that return to the box.

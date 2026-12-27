@@ -293,6 +293,15 @@ impl Feature for ChildPane {
         }
     }
 
+    fn why_not(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
+        let beside = &model.for_thread(self.id);
+        match &self.shows {
+            Shows::Reading(reading) => reading.conversation.as_ref()?.borrow().why_not(app, command, beside),
+            Shows::SideChat(_) if command == Command::AddToChat => Some(beside::NOT_ADDED),
+            Shows::SideChat(page) => page.feature(command, |feature| feature.why_not(app, command, beside))?,
+        }
+    }
+
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
         let beside = &model.for_thread(self.id);
         match (entry_of(command).owner, &self.shows) {

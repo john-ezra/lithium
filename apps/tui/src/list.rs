@@ -390,12 +390,9 @@ impl List {
         self.removal.shown_again();
     }
 
-    pub fn dismiss_actions(&mut self) -> bool {
+    pub fn dismiss_actions(&mut self) {
         if matches!(self.asking, Some(ListPrompt::Actions(_))) {
             self.asking = None;
-            true
-        } else {
-            false
         }
     }
 
@@ -579,6 +576,11 @@ impl List {
         // Ordering every row to count the shelf is left to the one command that needs it.
         chosen.shelf = command == Command::ArchiveSettled && !self.on_shelf().is_empty();
         listing::offers(command, &chosen)
+    }
+
+    /// Why the command does not act on the row at `spot`, where the row's thread is what stands in its way.
+    pub fn why_not_at(&self, command: Command, spot: Option<Spot>) -> Option<&'static str> {
+        listing::why_not(command, &self.chosen_for(self.acted_on(command, spot), &self.copy.read()))
     }
 
     /// The row chosen, as its commands act on it.
@@ -894,6 +896,10 @@ impl Feature for List {
             Command::NewWithoutProject => model.starts_alone().is_some(),
             command => model.has_keys() && self.offers(app, command),
         }
+    }
+
+    fn why_not(&self, app: &App, command: Command, _: &Model) -> Option<&'static str> {
+        self.why_not_at(command, self.chosen(app))
     }
 
     fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {

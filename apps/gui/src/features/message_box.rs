@@ -430,8 +430,8 @@ impl MessageBox {
         let at = page.thread();
         match typed {
             Typed::Sent => {}
-            Typed::Refused(name) => cx.emit(Ask::Note(format!("Lithium has no /{name} command"))),
-            Typed::Unavailable(why) => cx.emit(Ask::Note(why.to_owned())),
+            Typed::Refused(name) => cx.emit(Ask::Remark(format!("Lithium has no /{name} command").into())),
+            Typed::Unavailable(why) => cx.emit(Ask::Remark(why.into())),
             Typed::Carried(Command::Rename, title) if !title.is_empty() => {
                 let Some(at) = at else { return true };
                 cx.emit(Ask::Say(Word::Organize(at, OrganizeAction::Rename(title.to_owned()))));
@@ -439,7 +439,7 @@ impl MessageBox {
             }
             Typed::Carried(Command::SideChat, rest) if !rest.is_empty() => self.side_chat(Some(rest), cx),
             Typed::Carried(command @ (Command::Compact | Command::Handoff), rest) if !rest.is_empty() => {
-                cx.emit(Ask::Note(format!("Use /{} on its own", slash::name(command).unwrap_or(""))));
+                cx.emit(Ask::Remark(format!("Use /{} on its own", slash::name(command).unwrap_or("")).into()));
             }
             Typed::Carried(command @ (Command::Compact | Command::Handoff), _) => {
                 if self.direct(command, cx) {
@@ -476,7 +476,7 @@ impl MessageBox {
     /// went.
     fn goal(&mut self, text: String, cx: &mut Context<Self>) -> bool {
         if let Some(reason) = self.here(cx, |here| slash::reason(Command::Goal, here)) {
-            cx.emit(Ask::Note(reason.to_owned()));
+            cx.emit(Ask::Remark(reason.into()));
             return false;
         }
         if !self.ready(cx) {
@@ -960,14 +960,18 @@ impl View for MessageBox {
         match command {
             command if slash::name(command).is_some() => self.why_not(command, cx).is_none(),
             Command::OpenImage => lithium_client::pictures::opens(&self.draft),
+            // The text field's own paste takes an image, so no command does.
+            Command::Image => false,
             command => self.stands(cx).available(command),
         }
     }
 
-    /// A slash command's reason, of the thread the box sends to.
     fn why_not(&self, command: Command, cx: &App) -> Option<&'static str> {
-        slash::name(command)?;
-        self.here(cx, |here| slash::reason(command, here))
+        match command {
+            command if slash::name(command).is_some() => self.here(cx, |here| slash::reason(command, here)),
+            Command::Image => Some("Paste the image into the message box"),
+            command => self.stands(cx).refuses(command),
+        }
     }
 
     fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {

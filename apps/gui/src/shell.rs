@@ -21,7 +21,7 @@ mod routing;
 mod workspace;
 
 use crate::Places;
-use crate::daemons::{self, Daemons, Link, Told};
+use crate::daemons::{self, Daemons, Told};
 use crate::feature::{Features, Heard, Opening, Place, Registered};
 use crate::features;
 use crate::frame::Frame;
@@ -571,26 +571,37 @@ impl Shell {
 
     /// Why the command does nothing where the keys are, as search says under it and the leader's list says of a quiet
     /// row chosen: `None` where it works. `under` is the shell as it stands, or as it stands under the palette.
-    fn why_not(&self, command: Command, under: &Seen, cx: &App) -> Option<&'static str> {
-        let answers = Answers::of(self.owner(command, cx), command, self.keyed_pane(cx));
+    fn why_not(&self, command: Command, under: &Seen, cx: &App) -> Option<String> {
+        let owner = self.owner(command, cx);
+        let answers = Answers::of(owner, command, self.keyed_pane(cx));
         // As the terminal's search has it: a conversation's pane with the keys, and not under the projects list.
         let pane = under.stack().companion().and_then(|pane| Some((pane, under.pane(pane)?)));
-        let covered = self.dialog.is_some_and(|kind| !matches!(kind, DialogKind::Search | DialogKind::Keys));
-        // A slash command's own reason is said by the box that would send it: a side chat's, in its pane.
+        // Search runs what it lists once it has gone, so it covers nothing there, nor does the keys view.
+        let listing = |kind| under.under_dialog && matches!(kind, DialogKind::Search | DialogKind::Keys);
+        let covered = self.dialog.is_some_and(|kind| !listing(kind));
+        let (daemons, page) = (Daemons::global(cx), Showing::global(cx).page());
+        let snapshot = daemons.snapshot();
+        let follows = page.thread().is_none_or(|at| snapshot.thread(at).is_some_and(|of| of.follows()));
+        // What does the command says its own reason, but of a slash command the box that would send it does: a side
+        // chat's pane, for the one in it.
         let speaks = match answers {
-            Some(Answers::Pane(pane)) => self.workspace.view(pane),
-            _ => self.features.owning(Owner::MessageBox),
+            Some(Answers::Owner) if owner != Owner::List && lithium_client::slash::name(command).is_some() => {
+                self.features.owning(Owner::MessageBox)
+            }
+            answers => answers.and_then(|answers| self.answered(answers, command, cx)),
         };
         let standing = Standing {
             place: under.stack().place(),
             covered: covered || under.list_asks(),
             side_chat_lacks: pane.is_some_and(|(_, keys)| Reaches::of(keys).lacks(command)),
+            kept: owner != Owner::Pane && answers.is_none(),
             composer: under.context().composer,
             reviews: keys::can_review(under),
             works: keys::works(command, under),
             own: speaks.and_then(|view| view.why_not(command, cx)),
-            thread: Showing::global(cx).page().thread().is_some(),
-            reachable: Daemons::global(cx).link() == Link::Linked,
+            starting: snapshot.new_thread().starting,
+            thread: page.thread().is_some(),
+            reachable: daemons.reaches(page.machine()) && follows,
         };
         search::unavailable(command, &standing)
     }
@@ -857,7 +868,12 @@ impl Render for Shell {
                     }
                 }),
             )
-            .capture_any_mouse_down(cx.listener(|shell, _, _, cx| shell.clicked_while_led(cx)))
+            .capture_any_mouse_down(cx.listener(|shell, _, _, cx| {
+                shell.clicked_while_led(cx);
+                if shell.workspace.touched() {
+                    cx.notify();
+                }
+            }))
             .child(row)
             .children(self.layer(window, cx))
             .children(self.led_list(window, cx))

@@ -20,6 +20,14 @@ use lithium_protocol::{Action, ItemId, ModelList, OptionValue, Selection, Thread
 /// What an empty box says.
 pub const PLACEHOLDER: &str = "Message the agent";
 
+/// Why a command of the box or the page cannot run, where more than one rule says the same.
+pub(crate) const NO_THREAD: &str = "Open a thread first";
+pub(crate) const RECONNECT: &str = "Reconnect to the machine";
+pub(crate) const STARTING: &str = "Wait for the thread to start";
+pub(crate) const UNPLACED: &str = "Choose a project first";
+const TAKES_NONE: &str = "This thread cannot take messages";
+const EDITING: &str = "Finish editing the waiting message first";
+
 /// How what the box holds is sent to the thread shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendMode {
@@ -218,18 +226,33 @@ impl Stands {
     /// Whether the box's own command can run now: those of the queue, sending and a new thread. Where the box does not
     /// show, none of those that send or change what it holds can.
     pub fn available(&self, command: Command) -> bool {
-        let thread_takes = !self.new_thread && self.reachable && self.takes;
-        match command {
-            Command::Queue => thread_takes && !self.editing && (self.sendable() || self.holds_queue),
-            Command::EditQueued => thread_takes && self.users_waiting,
-            Command::SendNow => thread_takes && self.can_send_now,
-            Command::SendInBackground => {
-                self.reachable && self.new_thread && !self.starting && !self.unplaced && self.sendable()
+        self.refuses(command).is_none()
+    }
+
+    /// Why the box's own command cannot run now, the first thing in its way first.
+    pub fn refuses(&self, command: Command) -> Option<&'static str> {
+        Some(match command {
+            Command::NewThread => return self.new_thread.then_some("This is already a new thread"),
+            Command::Image => return self.editing.then_some(EDITING),
+            Command::SendInBackground if !self.new_thread => "Start a new thread first",
+            Command::SendInBackground if self.starting => STARTING,
+            Command::SendInBackground if self.unplaced => UNPLACED,
+            Command::Queue | Command::SendNow | Command::EditQueued | Command::SendAndNew if self.new_thread => {
+                NO_THREAD
             }
-            Command::SendAndNew => thread_takes && !self.editing && self.sendable(),
-            Command::NewThread => !self.new_thread,
-            _ => false,
-        }
+            _ if !self.reachable => RECONNECT,
+            _ if !self.takes => TAKES_NONE,
+            Command::EditQueued if !self.users_waiting => "No waiting message",
+            Command::SendNow if !self.can_send_now => {
+                "Needs a waiting message that matches the running turn’s settings"
+            }
+            Command::Queue | Command::SendAndNew if self.editing => EDITING,
+            Command::Queue if self.holds_queue => return None,
+            Command::Queue | Command::SendAndNew | Command::SendInBackground if !self.sendable() => {
+                "Write a message first"
+            }
+            _ => return None,
+        })
     }
 }
 
@@ -241,6 +264,11 @@ pub fn stopping(thread: &Thread, reachable: bool, editing: bool) -> Option<Stopp
         () if thread.allows(Action::Stop) => Some(Stopping::Stop),
         () => thread.interrupting().filter(|_| thread.allows(Action::Interrupt)).map(Stopping::Interrupt),
     }
+}
+
+/// Why nothing stops the page's thread while its turn runs, where a waiting message being edited is why.
+pub fn holds_stop(thread: &Thread, reachable: bool, editing: bool) -> Option<&'static str> {
+    (editing && stopping(thread, reachable, false).is_some()).then_some(EDITING)
 }
 
 /// What the line under the box says the next message runs on: its model, the options chosen for it, and its mode.

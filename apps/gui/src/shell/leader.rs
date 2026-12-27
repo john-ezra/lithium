@@ -178,7 +178,7 @@ impl Shell {
             Does::Runs(_, command) if !chosen.works => {
                 let seen = Seen { shell: self, window, cx, under_dialog: false };
                 if let Some(why) = self.why_not(command, &seen, cx) {
-                    self.showing(|showing| showing.note(why.to_owned()), window, cx);
+                    self.remark(why, window, cx);
                 }
             }
             Does::Runs(_, command) => {

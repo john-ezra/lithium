@@ -12,6 +12,7 @@ use crate::frame::Room;
 use crate::large;
 use crate::links::Target;
 use crate::list::{ThreadStanding, settle_change, settling};
+use crate::page::Note;
 use crate::picture::{self, Gallery, Picture, Pictures, Source};
 use crate::theme::{self, BAR, LEFT, RIGHT, Themed};
 use crate::window::Window;
@@ -1006,8 +1007,10 @@ impl Conversation {
             Some(cx.model().machine_name(on))
         };
         let (reference, copied) = commands::reference(&thread, machine.as_deref());
-        let note = if (self.clipboard)(app, &reference) { copied } else { "Could not copy to the clipboard." };
-        cx.note(note.to_owned());
+        cx.remark(match (self.clipboard)(app, &reference) {
+            true => Note::done(copied),
+            false => "Could not copy to the clipboard.".to_owned().into(),
+        });
     }
 
     fn toggle_read(&self, cx: &mut dyn Context) {
@@ -1074,6 +1077,15 @@ impl Feature for Conversation {
         }
     }
 
+    fn why_not(&self, _: &App, command: Command, _: &Model) -> Option<&'static str> {
+        let thread = self.thread.read();
+        match command {
+            Command::Settle => thread.refuses(settling(&thread.place)),
+            Command::Stop => message_box::holds_stop(&thread, self.reachable, self.editing.is_some()),
+            _ => None,
+        }
+    }
+
     fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
         commands::title(command, &self.thread.read()).unwrap_or(entry_of(command).title)
     }
@@ -1119,7 +1131,7 @@ impl Feature for Conversation {
             Command::Links => {
                 let (was, began) = (self.chooses_links(), self.choose_links(app));
                 if !was && !began {
-                    cx.note("No reply here names a file or a web address.".to_owned());
+                    cx.remark("No reply here names a file or a web address.".to_owned().into());
                 }
             }
             _ => {}

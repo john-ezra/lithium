@@ -164,9 +164,9 @@ impl Screen {
         }
         if self.stack().place() == CommandPlace::List {
             self.navigation.keep_list();
-            if self.list.dismiss_actions() {
-                self.marks.list(app);
-            }
+            self.list.dismiss_actions();
+            self.list.unsay();
+            self.marks.list(app);
         }
         // A folder picker or a commit review can change its own hints in the same batch of input.
         self.flush(app);
@@ -320,8 +320,7 @@ impl Screen {
             }
             Does::Runs(_, command) if !chosen.works => {
                 if let Some(why) = self.action_reason(app, command) {
-                    self.note(why.to_owned());
-                    self.marks.page(app);
+                    self.remark(app, why);
                 }
             }
             Does::Runs(_, command) => match self.stack().dialog() {

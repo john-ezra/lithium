@@ -67,7 +67,7 @@ pub struct Offered {
     /// What it acts on, where that is not plain.
     pub target: Option<String>,
     /// Why it cannot run, as [`unavailable`] says.
-    pub unavailable: Option<&'static str>,
+    pub unavailable: Option<String>,
 }
 
 /// A page of Settings, which search finds by its name and its words.

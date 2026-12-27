@@ -182,6 +182,12 @@ impl Threads {
         }
     }
 
+    /// Why the command does not act on the row, where the row's thread is what stands in its way.
+    pub(super) fn refuses(&self, command: Command, cx: &App) -> Option<&'static str> {
+        let read = Listed::of(cx);
+        listing::why_not(command, &self.chosen(self.acted_on(command, &read, cx), &read))
+    }
+
     pub(super) fn titled(&self, command: Command, cx: &App) -> &'static str {
         let read = Listed::of(cx);
         listing::title(command, &self.chosen(self.acted_on(command, &read, cx), &read))

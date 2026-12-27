@@ -135,7 +135,7 @@ impl Palette {
                 let routes = [slash.as_deref(), offered.key.as_deref()].into_iter().flatten().collect::<Vec<_>>();
                 let routes = (!routes.is_empty()).then(|| SharedString::from(routes.join(" · ")));
                 let row = dialog::row(id, chosen, offered.title, routes, cx);
-                row.children(offered.unavailable.map(|why| dialog::under(why, cx)))
+                row.children(offered.unavailable.clone().map(|why| dialog::under(why, cx)))
             }
             Choice::Settings(at) => {
                 let name = Section::searched_at(*at).map_or("", Section::name);

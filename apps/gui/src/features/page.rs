@@ -7,7 +7,7 @@ use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
 use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
-use crate::look::{self, MARGIN, UNIT};
+use crate::look::{self, UNIT};
 use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
@@ -203,7 +203,6 @@ impl Render for Page {
             .map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
         let said = Showing::global(cx).notes(shown);
         let notes = about.chain(said.iter().map(|note| look::note(note.clone(), cx)));
-        let head = div().w_full().flex().justify_center().px(MARGIN * 2.).pt(MARGIN).pb(UNIT * 3.);
         let conversation = match (&self.conversation, &self.home) {
             (Some((conversation, _)), _) => Some(gpui::AnyView::from(conversation.clone())),
             (None, home) => home.as_ref().map(|(home, _)| gpui::AnyView::from(home.clone())),
@@ -222,19 +221,7 @@ impl Render for Page {
                     }
                 }),
             )
-            .child(
-                head.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .max_w(preferences::lane(cx))
-                        .flex()
-                        .flex_col()
-                        .gap(UNIT)
-                        .child(bar)
-                        .children(notes),
-                ),
-            )
+            .child(look::page_head(div().flex().flex_col().gap(UNIT).child(bar).children(notes), cx).pb(UNIT * 3.))
             .child(div().flex_1().min_h_0().children(conversation))
     }
 }
