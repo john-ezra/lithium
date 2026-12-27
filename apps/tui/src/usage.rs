@@ -8,14 +8,13 @@ use crate::feature::{Answer, Context, Feature};
 use crate::fit::{columns, cut_end, one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::{KeysLine, Line as ClickedLine, NamedKeys};
-use crate::limits;
-use crate::theme::toned;
+use crate::limits::Grid;
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::keys::{Command, Hint};
-use lithium_client::limits::{AccountLimits, AccountShows, Gauge, NO_LIMITS_HERE, of_accounts};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
+use lithium_client::meters::{self, Meter, NO_LIMITS_HERE, Shows, Source};
 use lithium_client::response::Response;
 use lithium_client::response::usage::UsageResponse;
 use lithium_client::usage::{Asked, Came, Chosen, Measure, Past, Tab};
@@ -28,13 +27,7 @@ use std::ops::Range;
 
 type Line = Vec<Span<'static>>;
 
-/// As "100%".
-const PERCENT: usize = 4;
-
 const GAP: &str = "  ";
-
-/// Narrower than this, a window's meter is left out.
-const METER_LEAST: usize = 8;
 
 /// The library's sentences about which machines the figures include, each fitted to one line.
 fn sources(app: &App, asked: &Asked<Ticket>) -> Vec<String> {
@@ -227,31 +220,41 @@ fn said(app: &App, text: &str, inside: usize) -> Vec<Line> {
     wrapped(app, text, inside).into_iter().map(|line| vec![line.fg(muted)]).collect()
 }
 
-/// With each account's heading and the lines under it.
+/// Every source of limits, a pool's accounts after its own meter, a row to a window and one grid for them all. With
+/// the name over each run of rows.
 fn limits_lines(app: &App, inside: usize, around: &dyn DialogSurroundings) -> (Vec<Line>, Vec<(Range<usize>, String)>) {
-    let theme = app.theme();
     let model = around.model();
-    let offer = model.offered(model.on());
-    let (accounts, proxies) = offer.map(|offer| (offer.accounts, offer.proxies)).unwrap_or_default();
-    let shown = of_accounts(accounts, &proxies, around.now());
-    let layout = GaugeLayout::new(app, inside, &shown);
-    let mut headings = Vec::new();
-    let mut lines = Vec::new();
-    for AccountLimits { heading, note, shows } in shown {
-        let mut rows = match shows {
-            AccountShows::Gauges(windows) => layout.rows(app, windows, &theme),
-            AccountShows::Said(why) => said(app, &why, inside),
-        };
-        // Why what shows is from an earlier reading.
-        rows.extend(note.iter().flat_map(|why| said(app, why, inside)));
+    let shown = model.offered(model.on()).map(|offer| meters::all(&offer, around.now())).unwrap_or_default();
+    let meters = || shown.iter().flat_map(|source| [&source.meter].into_iter().chain(&source.accounts));
+    let grid = Grid::new(app, inside, meters().flat_map(Meter::gauges), []);
+    let theme = app.theme();
+    let (mut lines, mut headings) = (Vec::new(), Vec::new());
+    for Source { meter, accounts } in shown {
+        // A line parts it from the one before it.
         if !lines.is_empty() {
-            lines.push(vec![]);
+            lines.extend([vec![], vec!["─".repeat(inside).fg(theme.border)], vec![]]);
         }
-        let start = lines.len();
-        let heading = one_line(app, &heading);
-        lines.extend(wrapped(app, &heading, inside).into_iter().map(|line| vec![line.fg(theme.foreground).bold()]));
-        lines.extend(rows);
-        headings.push((start + 1..lines.len(), heading));
+        let of = one_line(app, &meter.name);
+        let under = accounts.into_iter().map(|account| (format!("{of} · {}", one_line(app, &account.name)), account));
+        for (at, (over, Meter { name, beside, says, shows })) in
+            [(of.clone(), meter)].into_iter().chain(under).enumerate()
+        {
+            let name = one_line(app, &name).fg(theme.foreground);
+            if at > 0 {
+                lines.push(vec![]);
+            }
+            lines.extend(named(app, inside, if at == 0 { name.bold() } else { name }, &beside.unwrap_or_default()));
+            lines.extend(says.iter().flat_map(|says| said(app, says, inside)));
+            if !says.is_empty() {
+                lines.push(vec![]);
+            }
+            let from = lines.len();
+            match shows {
+                Shows::Gauges(windows) => lines.extend(windows.into_iter().flat_map(|window| grid.row(app, window))),
+                Shows::Nothing(why) => lines.extend(said(app, &why, inside)),
+            }
+            headings.push((from..lines.len(), over));
+        }
     }
     if lines.is_empty() {
         lines = said(app, NO_LIMITS_HERE, inside);
@@ -259,53 +262,16 @@ fn limits_lines(app: &App, inside: usize, around: &dyn DialogSurroundings) -> (V
     (lines, headings)
 }
 
-struct GaugeLayout {
-    named: usize,
-    meter: usize,
-    reset_below: bool,
-}
-
-impl GaugeLayout {
-    fn new(app: &App, inside: usize, shown: &[AccountLimits]) -> Self {
-        let windows = shown.iter().flat_map(|account| match &account.shows {
-            AccountShows::Gauges(windows) => windows.as_slice(),
-            AccountShows::Said(_) => &[],
-        });
-        let named = windows.clone().map(|gauge| columns(app, &gauge.name)).max().unwrap_or(0);
-        let resets = windows.filter_map(|gauge| gauge.reset.as_deref()).map(|reset| columns(app, reset)).max();
-        let text = named + GAP.len() + PERCENT + resets.map_or(0, |width| GAP.len() + width);
-        let meter = inside.saturating_sub(text + GAP.len());
-        let meter = if meter >= METER_LEAST { meter } else { 0 };
-        Self { named, meter, reset_below: text > inside }
-    }
-
-    fn rows(&self, app: &App, windows: Vec<Gauge>, theme: &Theme) -> Vec<Line> {
-        let mut rows = Vec::new();
-        for Gauge { name, used, reset } in windows {
-            let padded = format!("{name}{}", " ".repeat(self.named - columns(app, &name)));
-            let mut line = vec![padded.fg(theme.foreground), GAP.into()];
-            if let Some((used, tone)) = used {
-                line.push(format!("{:>PERCENT$}", format!("{used}%")).fg(toned(theme, tone)));
-                if self.meter > 0 {
-                    line.push(GAP.into());
-                    line.extend(limits::meter(self.meter, used, tone, theme));
-                }
-            } else {
-                let blank = PERCENT + if self.meter > 0 { GAP.len() + self.meter } else { 0 };
-                line.push(" ".repeat(blank).into());
-            }
-            if let Some(reset) = reset {
-                if self.reset_below {
-                    rows.push(line);
-                    line = Vec::new();
-                } else {
-                    line.push(GAP.into());
-                }
-                line.push(reset.fg(theme.muted));
-            }
-            rows.push(line);
+/// The name, with what is beside it at the right, or under it where the two do not fit in one row.
+fn named(app: &App, inside: usize, name: Span<'static>, beside: &str) -> Vec<Line> {
+    let muted = app.theme().muted;
+    match inside.checked_sub(columns(app, &name.content) + columns(app, beside)) {
+        Some(gap) if gap >= GAP.len() => vec![vec![name, " ".repeat(gap).into(), beside.to_owned().fg(muted)]],
+        _ => {
+            let rows = wrapped(app, &name.content, inside).into_iter();
+            let rows = rows.map(|row| vec![Span { content: row.into(), ..name.clone() }]);
+            rows.chain(said(app, beside, inside)).collect()
         }
-        rows
     }
 }
 

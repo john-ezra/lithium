@@ -830,6 +830,13 @@ pub(crate) fn boxed(frame: &str) -> String {
     rows.collect::<Vec<_>>().join("\n")
 }
 
+/// A frame `width` columns wide without its details column, whose foot stands beside the box, where `boxed` would
+/// read it as the box's.
+pub(crate) fn beside_details(frame: &str, width: u16) -> String {
+    let kept = usize::from(width - crate::frame::DETAILS);
+    frame.lines().map(|row| row.chars().take(kept).collect::<String>()).collect::<Vec<_>>().join("\n")
+}
+
 pub(crate) fn panel(frame: &str) -> Vec<String> {
     let Some(top) = box_top(frame) else { return Vec::new() };
     let rows: Vec<&str> = frame.lines().take(top).collect();

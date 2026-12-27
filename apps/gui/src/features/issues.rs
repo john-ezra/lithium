@@ -11,12 +11,12 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
+use crate::look::{self, LINE, Look, MARGIN, SMALL, TEXT, UNIT, tabular};
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, FontFeatures, InteractiveElement, IntoElement, Keystroke, ParentElement,
-    Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use lithium_client::client::{Notice, Outcome, Ticket};
 use lithium_client::data::{IssueLink, LinearAsk, ProjectId, ThreadId};
@@ -25,7 +25,6 @@ use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::response::Response;
 use lithium_client::response::linear::LinearResponse;
 use lithium_client::settings::Fit;
-use std::sync::Arc;
 
 /// An issue's key, in a column of its own, as "ENG-123".
 const KEY: Pixels = px(88.);
@@ -74,11 +73,6 @@ impl Fit for DesktopFit {
     fn wrapped(&self, text: &str) -> Vec<String> {
         vec![look::one_line(text)]
     }
-}
-
-/// Figures in a column line up, as an issue's key does over the next.
-fn tabular() -> FontFeatures {
-    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
 impl Issues {

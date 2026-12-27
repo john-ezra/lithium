@@ -12,12 +12,13 @@ use crate::preferences;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Div, FontWeight, Global, Hsla, ParentElement, Pixels, Rgba, SharedString, Styled, WindowAppearance, div, px,
-    relative,
+    App, Div, FontFeatures, FontWeight, Global, Hsla, ParentElement, Pixels, Rgba, SharedString, Styled,
+    WindowAppearance, div, px, relative,
 };
 use lithium_client::limits::filled;
 use lithium_client::palette::{Given, Mode, Palette, Rgb, Tone, code_style};
 use lithium_client::theme;
+use std::sync::Arc;
 
 /// The one size text is read at, and set in the chrome: lists, headings, the message box and the conversation.
 pub const TEXT: Pixels = px(14.);
@@ -270,6 +271,11 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, sans: SharedStrin
 /// A heading in a column or a dialog: the reading size, set apart by weight alone.
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).line_height(LINE).child(text.into())
+}
+
+/// Figures in columns line up, digit under digit.
+pub fn tabular() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
 /// What stands along the top of a page, in its lane.

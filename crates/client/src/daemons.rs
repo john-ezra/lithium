@@ -575,16 +575,6 @@ impl DaemonOffer {
         Favorites::named(&account.provider, connection.map_or(&account.name, |connection| &connection.name))
     }
 
-    /// The accounts of the agent's provider, the agent's own among them.
-    pub(crate) fn provider_accounts(&self, agent: &str) -> Vec<Account> {
-        let provider = self.accounts.iter().find(|account| account.id == agent).map(|account| &account.provider);
-        self.accounts
-            .iter()
-            .filter(|account| account.active() && Some(&account.provider) == provider)
-            .cloned()
-            .collect()
-    }
-
     /// `own` is included so that the built-in test agent is offered only where it was asked for.
     pub fn offered_to_choose(&self, own: Option<&str>) -> Vec<String> {
         let offered =

@@ -15,8 +15,8 @@ use lithium_client::limits::LimitsText;
 pub use lithium_client::limits::by_provider;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
+use lithium_client::meters;
 pub use lithium_client::models::provider_name;
-use lithium_client::pool;
 use lithium_client::response::Response;
 use lithium_client::revision::Revision;
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind, Modifiers};
@@ -326,7 +326,7 @@ impl Accounts {
                         view
                     }
                     Row::Account(_) => {
-                        let said = pool::text(&account.id, &account.limits, offer.as_ref(), (self.now)());
+                        let said = meters::text(offer.as_ref(), &account.id, &account.limits, (self.now)());
                         self.account_line(app, &said, &row, &name, inside)
                     }
                     _ => self.detail(app, &row, &name, &one_line(app, &said)),
