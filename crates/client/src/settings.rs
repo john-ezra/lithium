@@ -305,8 +305,9 @@ pub enum Line<A> {
         buttons: Vec<(Mark<A>, String)>,
         said: String,
     },
-    /// The values of a setting as buttons side by side, after what the row is named, where it is. The row is one
-    /// stop for the mark, and the arrows choose among its values, the one in force filled, if any is.
+    /// The values of a setting as buttons side by side, after what the row is named, where it is. The one in force,
+    /// if any is, is told from the rest, and the mark comes to the row at it. The arrows move the mark among them as
+    /// among buttons, and choosing the one marked puts it in force.
     Values {
         name: String,
         values: Vec<(Mark<A>, String)>,
@@ -337,46 +338,33 @@ impl<A> Line<A> {
     }
 }
 
-/// A row that takes a key, by what marks it.
+/// A row that takes a key: what marks it, side by side where there are several, and which of them the mark comes to
+/// the row at.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Stop<A> {
-    /// A choice, or buttons side by side that the arrows move the mark among.
-    Marks(Vec<Mark<A>>),
-    /// The values of a setting side by side, which the arrows choose among, and the one in force, if any is.
-    Values(Vec<Mark<A>>, Option<usize>),
+pub struct Stop<A> {
+    marks: Vec<Mark<A>>,
+    lands: usize,
 }
 
 impl<A: Copy + Eq> Stop<A> {
-    pub fn marks(&self) -> &[Mark<A>] {
-        match self {
-            Self::Marks(marks) | Self::Values(marks, _) => marks,
-        }
-    }
-
     pub fn holds(&self, mark: Mark<A>) -> bool {
-        self.marks().contains(&mark)
+        self.marks.contains(&mark)
     }
-}
-
-/// What an arrow does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step<A> {
-    /// The mark goes there.
-    To(Mark<A>),
-    /// The value of the setting the mark is at is chosen, as Enter chooses a row.
-    Choose(Mark<A>),
 }
 
 impl<A: Copy + Eq> Line<A> {
     /// How the row takes a key, where it takes one.
     pub fn stop(&self) -> Option<Stop<A>> {
         let marks = |buttons: &[(Mark<A>, String)]| buttons.iter().map(|(mark, _)| *mark).collect();
-        match self {
-            Self::Choice { mark, .. } => Some(Stop::Marks(vec![*mark])),
-            Self::Buttons { buttons, .. } => Some(Stop::Marks(marks(buttons))),
-            Self::Values { values, chosen, .. } => Some(Stop::Values(marks(values), *chosen)),
-            Self::Heading(_) | Self::Setting { .. } | Self::Said(_) | Self::Status { .. } | Self::Chart { .. } => None,
-        }
+        let (marks, lands): (Vec<_>, _) = match self {
+            Self::Choice { mark, .. } => (vec![*mark], 0),
+            Self::Buttons { buttons, .. } => (marks(buttons), 0),
+            Self::Values { values, chosen, .. } => (marks(values), chosen.unwrap_or(0)),
+            Self::Heading(_) | Self::Setting { .. } | Self::Said(_) | Self::Status { .. } | Self::Chart { .. } => {
+                return None;
+            }
+        };
+        (lands < marks.len()).then_some(Stop { marks, lands })
     }
 
     /// Whether the mark is at the row.
@@ -386,52 +374,36 @@ impl<A: Copy + Eq> Line<A> {
 
     /// Each row that takes a key, in order.
     pub fn stops(lines: &[Self]) -> Vec<Stop<A>> {
-        lines.iter().filter_map(Self::stop).filter(|stop| !stop.marks().is_empty()).collect()
+        lines.iter().filter_map(Self::stop).collect()
     }
 }
 
-/// The first mark of the rows that take a key.
+/// Where the mark begins among the rows that take a key: where it comes to the first of them.
 pub fn first<A: Copy + Eq>(stops: &[Stop<A>]) -> Option<Mark<A>> {
-    stops.first().and_then(|stop| stop.marks().first()).copied()
+    stops.first().map(|stop| stop.marks[stop.lands])
 }
 
-/// The values of a setting the mark is at, with the one in force, where it is at a row of them.
-pub fn values<A: Copy + Eq>(stops: &[Stop<A>], at: Option<Mark<A>>) -> Option<(&[Mark<A>], Option<usize>)> {
-    stops.iter().find_map(|stop| match stop {
-        Stop::Values(marks, chosen) if at.is_some_and(|at| marks.contains(&at)) => Some((marks.as_slice(), *chosen)),
-        _ => None,
-    })
-}
-
-/// What the arrows do among [`Line::stops`]: the mark goes `down` rows on, to the first mark of that row, or `along`
-/// in the row it is at, where that moves it among buttons, and chooses the next value where the row is a setting's.
-/// The mark goes to the first of all where nothing of them is marked. `None` where the arrow changes nothing.
-pub fn stepped<A: Copy + Eq>(stops: &[Stop<A>], at: Option<Mark<A>>, down: isize, along: isize) -> Option<Step<A>> {
+/// Where the arrows take the mark among [`Line::stops`]: `down` rows on, or `along` the buttons of the row it is at.
+/// It goes to the first of all where nothing of them is marked. `None` where the arrow moves nothing.
+pub fn stepped<A: Copy + Eq>(stops: &[Stop<A>], at: Option<Mark<A>>, down: isize, along: isize) -> Option<Mark<A>> {
     let found = stops.iter().enumerate().find_map(|(row, stop)| {
-        let beside = stop.marks().iter().position(|mark| Some(*mark) == at)?;
+        let beside = stop.marks.iter().position(|mark| Some(*mark) == at)?;
         Some((row, beside))
     });
-    let Some((row, beside)) = found else { return first(stops).map(Step::To) };
-    let within = |marks: &[Mark<A>], from: usize| from.saturating_add_signed(along).min(marks.len() - 1);
+    let Some((row, beside)) = found else { return first(stops) };
     if along != 0 {
-        return match &stops[row] {
-            Stop::Marks(marks) => Some(within(marks, beside)).filter(|to| *to != beside).map(|to| Step::To(marks[to])),
-            Stop::Values(marks, chosen) => {
-                // With none in force, each arrow takes the value at its own end.
-                let to = chosen.map_or(if along < 0 { 0 } else { marks.len() - 1 }, |chosen| within(marks, chosen));
-                (Some(to) != *chosen).then(|| Step::Choose(marks[to]))
-            }
-        };
+        let marks = &stops[row].marks;
+        let to = beside.saturating_add_signed(along).min(marks.len() - 1);
+        return (to != beside).then(|| marks[to]);
     }
     let to = row.saturating_add_signed(down).min(stops.len() - 1);
-    (to != row).then(|| first(&stops[to..])).flatten().map(Step::To)
+    (to != row).then(|| first(&stops[to..])).flatten()
 }
 
 /// The arrows that move the mark from where it is among [`Line::stops`], as the keys line names them: left and right
 /// too where it is at one of several buttons in a row.
 pub fn arrows<A: Copy + Eq>(stops: &[Stop<A>], at: Option<Mark<A>>) -> &'static str {
-    let beside =
-        |stop: &Stop<A>| matches!(stop, Stop::Marks(marks) if marks.len() > 1) && at.is_some_and(|at| stop.holds(at));
+    let beside = |stop: &Stop<A>| stop.marks.len() > 1 && at.is_some_and(|at| stop.holds(at));
     if stops.iter().any(beside) { "←→↑↓" } else { "↑↓" }
 }
 

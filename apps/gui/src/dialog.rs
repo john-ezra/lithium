@@ -109,6 +109,9 @@ pub fn said(text: impl Into<SharedString>, cx: &App) -> Div {
     div().px(MARGIN).py(UNIT * 2.).text_color(Look::global(cx).colors.muted).line_height(LINE).child(text.into())
 }
 
+/// How strongly the button of a value in force is filled, of the fill of the one chosen.
+const IN_FORCE: f32 = 0.5;
+
 /// A button for each choice, side by side and each outlined, so that it reads as one on any ground, the one `chosen`
 /// filled in the accent apart from the rest, as the terminal fills the button Enter takes. A click on one tells `clicked` which, counted from the first.
 pub fn buttons<V: 'static>(
@@ -117,10 +120,27 @@ pub fn buttons<V: 'static>(
     clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> Div {
+    values(labels, chosen, None, clicked, cx)
+}
+
+/// [`buttons`] that are a setting's values: the one `in_force`, if any is, is filled half as strongly, so that it
+/// tells from the rest and from the one `chosen`.
+pub fn values<V: 'static>(
+    labels: impl IntoIterator<Item = impl Into<SharedString>>,
+    chosen: Option<usize>,
+    in_force: Option<usize>,
+    clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> Div {
     let colors = Look::global(cx).colors;
     let buttons = labels.into_iter().enumerate().map(|(at, label)| {
         let clicked = clicked.clone();
         let on = chosen == Some(at);
+        let (ground, edge) = match () {
+            () if on => (colors.fill, colors.fill),
+            () if in_force == Some(at) => (colors.fill.opacity(IN_FORCE), gpui::transparent_black()),
+            () => (colors.raised, colors.border),
+        };
         div()
             .id(("button", at))
             .px(UNIT * 3.)
@@ -128,8 +148,8 @@ pub fn buttons<V: 'static>(
             .line_height(LINE)
             .cursor_pointer()
             .border(HAIRLINE)
-            .border_color(if on { colors.fill } else { colors.border })
-            .bg(if on { colors.fill } else { colors.raised })
+            .border_color(edge)
+            .bg(ground)
             .text_color(if on { colors.on_fill } else { colors.foreground })
             .child(label.into())
             .on_click(cx.listener(move |view, _, window, cx| clicked(view, at, window, cx)))

@@ -28,8 +28,8 @@ use asked::Asked;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, Keystroke, ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Subscription,
-    Window, div,
+    IntoElement, Keystroke, ParentElement, Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, Window, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
@@ -41,7 +41,7 @@ use lithium_client::settings::environment::Edit;
 use lithium_client::settings::projects::ProjectRow;
 use lithium_client::settings::{
     self, Apart, ChartRow, Choice, Fit, General, Host, Manage, OwnColors, Providers, SEARCH_ASKS, STARTUP_CHECK_AFTER,
-    Section, Step,
+    Section,
 };
 use logins::SigningIn;
 use machine_page::{MachinePage, Prompt, Typed};
@@ -287,27 +287,17 @@ impl Settings {
         }
     }
 
-    /// The mark goes `down` rows, or `along` the buttons of the row it is at, and where that row is a setting's
-    /// values the next of them is chosen.
-    fn step(&mut self, down: isize, along: isize, window: &mut Window, cx: &mut Context<Self>) {
+    /// The mark goes `down` rows, or `along` the buttons of the row it is at.
+    fn step(&mut self, down: isize, along: isize, cx: &mut Context<Self>) {
         let lines = self.lines(cx);
-        let Some(step) = settings::stepped(&Line::stops(&lines), self.marked(&lines), down, along) else { return };
-        match step {
-            Step::Choose(mark) => {
-                self.said = None;
-                self.put(mark);
-                self.choose(mark, window, cx);
-            }
-            Step::To(mark) => {
-                self.put(mark);
-                let Some(mut row) = lines.iter().position(|line| line.holds(mark)) else { return };
-                // Going up, the heading and notes over the row come into view with it.
-                while down < 0 && row > 0 && lines[row - 1].stop().is_none() {
-                    row -= 1;
-                }
-                self.scroll.scroll_to_item(row);
-            }
+        let Some(mark) = settings::stepped(&Line::stops(&lines), self.marked(&lines), down, along) else { return };
+        self.put(mark);
+        let Some(mut row) = lines.iter().position(|line| line.holds(mark)) else { return };
+        // Going up, the heading and notes over the row come into view with it.
+        while down < 0 && row > 0 && lines[row - 1].stop().is_none() {
+            row -= 1;
         }
+        self.scroll.scroll_to_item(row);
     }
 
     /// The page opens, or the view apart shows in Settings' place.
@@ -501,16 +491,39 @@ impl Settings {
         }
     }
 
-    /// Buttons side by side, the one `filled` in the accent, a click on one choosing it.
-    fn buttons(&self, buttons: &[(Mark, String)], filled: Option<usize>, cx: &mut Context<Self>) -> Div {
+    /// A row of buttons side by side, set in as the names of rows are: what the row is named, where it is, the
+    /// buttons, a click on one choosing it, and what is said beside them. The one the mark is at is filled, and the
+    /// one `in_force` is filled dimly where it is another. The row is `at` among the rows, which tells its buttons
+    /// from those of another row, so that a click reaches the one under it.
+    fn buttons(
+        &self,
+        at: usize,
+        (name, said): (&str, &str),
+        buttons: &[(Mark, String)],
+        in_force: Option<usize>,
+        marked: Option<Mark>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let colors = Look::global(cx).colors;
         let (marks, labels): (Vec<Mark>, Vec<String>) = buttons.iter().cloned().unzip();
+        let chosen = marks.iter().position(|mark| Some(*mark) == marked);
         let clicked = move |settings: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
             settings.said = None;
             settings.put(marks[at]);
             settings.choose(marks[at], window, cx);
             cx.notify();
         };
-        dialog::buttons(labels, filled, clicked, cx)
+        div()
+            .id(("buttons", at))
+            .pl(MARGIN + UNIT * 5.)
+            .pr(MARGIN)
+            .py(UNIT)
+            .flex()
+            .items_center()
+            .gap(MARGIN)
+            .when(!name.is_empty(), |row| row.child(div().w(VALUES_NAME).flex_none().child(name.to_owned())))
+            .child(dialog::values(labels, chosen, in_force, clicked, cx))
+            .child(div().text_color(colors.muted).child(said.to_owned()))
     }
 
     fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -523,34 +536,10 @@ impl Settings {
             Line::Status { name, said } => dialog::note(format!("{name}   {said}"), cx).into_any_element(),
             Line::Chart { columns, rows } => chart(columns, rows, cx).into_any_element(),
             Line::Buttons { buttons, said } => {
-                // The mark is on the row, as on any row, and the fill is the button Enter takes there.
-                let on = buttons.iter().position(|(mark, _)| Some(*mark) == marked);
-                div()
-                    .pl(MARGIN + UNIT * 5.)
-                    .pr(MARGIN)
-                    .py(UNIT)
-                    .flex()
-                    .items_center()
-                    .gap(MARGIN)
-                    .when(on.is_some(), |row| row.bg(Look::global(cx).colors.highlight))
-                    .child(self.buttons(buttons, on, cx))
-                    .child(div().text_color(Look::global(cx).colors.muted).child(said.clone()))
-                    .into_any_element()
+                self.buttons(at, ("", said), buttons, None, marked, cx).into_any_element()
             }
             Line::Values { name, values, chosen } => {
-                // The mark is on the row, as on any row, and the fill is the value in force.
-                let on = marked.is_some_and(|marked| line.holds(marked));
-                div()
-                    .pl(MARGIN + UNIT * 5.)
-                    .pr(MARGIN)
-                    .py(UNIT)
-                    .flex()
-                    .items_center()
-                    .gap(MARGIN)
-                    .when(on, |row| row.bg(Look::global(cx).colors.highlight))
-                    .when(!name.is_empty(), |row| row.child(div().w(VALUES_NAME).flex_none().child(name.clone())))
-                    .child(self.buttons(values, *chosen, cx))
-                    .into_any_element()
+                self.buttons(at, (name, ""), values, *chosen, marked, cx).into_any_element()
             }
             Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
@@ -760,23 +749,21 @@ impl View for Settings {
         }
         let taken = match keystroke.key.as_str() {
             "up" => {
-                self.step(-1, 0, window, cx);
+                self.step(-1, 0, cx);
                 true
             }
             "down" => {
-                self.step(1, 0, window, cx);
+                self.step(1, 0, cx);
                 true
             }
             "left" | "right" if self.page.is_some() => {
-                self.step(0, if keystroke.key == "left" { -1 } else { 1 }, window, cx);
+                self.step(0, if keystroke.key == "left" { -1 } else { 1 }, cx);
                 true
             }
             "enter" => {
                 self.said = None;
                 let lines = self.lines(cx);
-                let marked = self.marked(&lines);
-                // The arrows choose among a setting's values, so Enter has nothing to choose at a row of them.
-                if let Some(mark) = marked.filter(|_| settings::values(&Line::stops(&lines), marked).is_none()) {
+                if let Some(mark) = self.marked(&lines) {
                     self.choose(mark, window, cx);
                 }
                 true
@@ -840,9 +827,7 @@ impl View for Settings {
             return hints;
         }
         let stops = Line::stops(&lines);
-        let values = settings::values(&stops, marked).is_some();
         let enter = match marked {
-            Some(_) if values => None,
             Some(Mark::Act(act)) if act.does().is_empty() => None,
             Some(Mark::Act(act)) => Some(Hint::own("enter", act.does())),
             Some(Mark::Section(_) | Mark::Setting(..)) => Some(Hint::own("enter", "open")),
@@ -854,9 +839,8 @@ impl View for Settings {
             None => Hint::own("esc", "close"),
         };
         let own = self.within.as_ref().map(|page| page.hints(act, cx)).unwrap_or_default();
-        let choose = values.then(|| Hint::own("←→", "choose"));
         let movement = Hint::own(settings::arrows(&stops, marked), "move");
-        enter.into_iter().chain(choose).chain(own).chain([escape, movement]).collect()
+        enter.into_iter().chain(own).chain([escape, movement]).collect()
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
