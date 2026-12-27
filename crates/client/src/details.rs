@@ -7,7 +7,7 @@
 //! app that has none of it yet draws nothing there.
 
 use crate::addresses;
-use crate::agents::{Agent, AgentGroup, Lineage, thread_title};
+use crate::agents::{Agent, AgentGroup, thread_title};
 use crate::amounts::dollars;
 use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
@@ -17,6 +17,7 @@ use crate::data::{PullRequestStanding, TerminalHint, Thread, Todo};
 use crate::keys::Command;
 use crate::limits::{Fill, NOT_YET_KNOWN, fill};
 use crate::machine::ThreadAt;
+use crate::message_box::{Chosen, RunSettings};
 use crate::meters::{self, Meter, Source};
 use crate::palette::Tone;
 use crate::panes::{Companion, FileId, Panes, PullRequestId};
@@ -27,9 +28,6 @@ pub const NEW: &str = "New thread";
 
 /// The rows a title, or a linked issue's, wraps to before it is cut.
 pub const TITLE_ROWS: usize = 2;
-
-/// The rows the model wraps to before it is cut.
-pub const MODEL_ROWS: usize = 2;
 
 /// Of the linked issues and pull requests. The column has no key that shows the rest.
 pub const LINKS_MOST: usize = 3;
@@ -52,7 +50,7 @@ pub struct Facts<'a> {
     /// Whether the daemon of the thread can be told of it, without which what runs beside it now is not known.
     pub current: bool,
     /// What its next message runs on, as the line under the message box says it.
-    pub runs_on: Option<RunsOn>,
+    pub runs_on: Option<RunSettings>,
     /// What the daemon of the page's machine offers, once that is known.
     pub offer: Option<DaemonOffer>,
     /// The agent the new thread would start on, whose limits show. Read only where there is no thread.
@@ -79,10 +77,10 @@ pub struct PaneRow {
     pub open: bool,
 }
 
-/// The model with the options chosen for it, and the mode.
-pub struct RunsOn {
-    pub model: String,
-    pub mode: String,
+/// One thing the thread runs on, a row of its own: what it is a choice of, and at the right what was chosen.
+pub struct Fact {
+    pub name: String,
+    pub value: String,
 }
 
 /// A section of the column, in the order shown.
@@ -96,8 +94,9 @@ pub enum Section<'a> {
     Commands(Listed<Running>),
     /// The thread's terminals and how each stands, which nothing chooses.
     Terminals(Listed<Terminal>),
-    /// Under the heading, the model in up to [`MODEL_ROWS`], then the mode; either may be empty.
-    Model(RunsOn),
+    /// What the thread runs on, a row each: the model, each option chosen for it, and the permissions.
+    Runs(Vec<Fact>),
+    /// A row: what the heading says, and at the right how many tokens and how full, then the meter under it.
     Context(Context),
     /// Of what the thread runs on, or a new one would start on: an account, or a pool, and then the account in it that
     /// the thread is on, where the proxy says which. A conversation goes on when the proxy moves it off a full account,
@@ -106,6 +105,7 @@ pub enum Section<'a> {
         meter: Meter,
         on: Option<Meter>,
     },
+    /// A row: what the heading says, and at the right the total, then what is under it.
     Cost(Cost),
     PullRequests(Listed<PullRequest>),
     Skills(Vec<Skill>),
@@ -116,21 +116,26 @@ pub enum Section<'a> {
 }
 
 impl Section<'_> {
-    /// Over the section, where it has one.
+    /// Over the section, or naming its row where it [joins](Section::joins), where it has one.
     pub fn heading(&self) -> Option<&'static str> {
         Some(match self {
-            Section::Title(_) | Section::Limits { .. } | Section::Agents => return None,
+            Section::Title(_) | Section::Runs(_) | Section::Limits { .. } | Section::Agents => return None,
             Section::Panes(_) => "Panes",
             Section::Issues(_) => "Linear issues",
             Section::Commands(_) => "Commands",
             Section::Terminals(_) => "Terminals",
-            Section::Model(_) => "Model",
             Section::Context(_) => "Context",
             Section::Cost(_) => "Estimated API cost",
             Section::PullRequests(_) => "Pull requests",
             Section::Skills(_) => "Skills loaded",
             Section::Tasks(_) => todos::HEADING,
         })
+    }
+
+    /// Whether it is a row of the thread's own facts, which stands straight under what is before it and under no
+    /// heading of its own, where every other section stands a row from the one before.
+    pub fn joins(&self) -> bool {
+        matches!(self, Section::Runs(_) | Section::Cost(_) | Section::Context(_))
     }
 }
 
@@ -212,21 +217,21 @@ impl Listed<Running> {
 pub struct Context {
     /// How full the window is, with its meter in that tone; `None` where its size is not known.
     pub full: Option<(u8, Tone)>,
-    /// Under it, muted.
+    /// At the right of the row, before how full it is.
     pub says: String,
 }
 
 impl Context {
-    /// At the right of the heading.
+    /// At the right of the row.
     pub fn percent(&self) -> Option<(String, Tone)> {
         self.full.map(|(full, tone)| (format!("{full}%"), tone))
     }
 }
 
 pub struct Cost {
-    /// At the right of the heading, muted.
+    /// At the right of the row.
     pub total: String,
-    /// Each a muted line under the heading.
+    /// Each a muted line under the row.
     pub notes: Vec<&'static str>,
     /// Each model and its price, where more than one has been used.
     pub models: Listed<(String, String)>,
@@ -257,24 +262,12 @@ pub fn lines(added: u64, removed: u64) -> (String, String) {
 
 /// What the column shows, in the order it shows it.
 pub struct Column<'a> {
-    /// The sections that answer one question stand together, apart from the next group's: what the thread is, what it
-    /// runs on, what that has cost and how much of it is left; what it is doing now; what it is tied to; and what it
-    /// has loaded.
+    /// The sections that answer one question stand together, apart from the next group's: what the thread is, with
+    /// what it runs on, what that has cost and how full its context is; how much its account has left; what it is doing
+    /// now; what it is tied to; and what it has loaded.
     pub groups: Vec<Vec<Section<'a>>>,
     /// At the foot of the column, however much stands over it: the panes, which are for doing and not for reading.
     pub foot: Option<Section<'a>>,
-}
-
-impl Column<'_> {
-    /// Of each group, whether it stands a group's distance from the one before it, where it would otherwise stand a
-    /// section's. A group that shows only the agents' heading over the row that opens the previous agents is too little
-    /// to stand so far from those around it, and keeps its place whether that row is open or closed.
-    pub fn apart(&self, agents: Option<&Lineage>) -> Vec<bool> {
-        let slight =
-            |group: &Vec<Section>| matches!(group[..], [Section::Agents]) && agents.is_some_and(Lineage::only_previous);
-        let slight: Vec<bool> = self.groups.iter().map(slight).collect();
-        (0..slight.len()).map(|at| at > 0 && !slight[at] && !slight[at - 1]).collect()
-    }
 }
 
 pub fn sections<'a>(facts: &Facts<'a>) -> Column<'a> {
@@ -283,11 +276,11 @@ pub fn sections<'a>(facts: &Facts<'a>) -> Column<'a> {
     let groups = [
         vec![
             Some(Section::Title(title(thread))),
-            facts.runs_on.as_ref().and_then(model),
+            facts.runs_on.as_ref().and_then(runs),
             thread.and_then(cost),
             thread.map(|thread| Section::Context(context(thread.context))),
-            limits(facts),
         ],
+        vec![limits(facts)],
         vec![
             thread.and_then(todos::latest).map(Section::Tasks),
             Some(Section::Agents),
@@ -361,9 +354,17 @@ fn terminals(thread: &Thread) -> Option<Section<'static>> {
     (!entries.is_empty()).then_some(Section::Terminals(Listed { entries, most: COMMANDS_MOST }))
 }
 
-fn model(runs_on: &RunsOn) -> Option<Section<'static>> {
-    let shown = !runs_on.model.is_empty() || !runs_on.mode.is_empty();
-    shown.then(|| Section::Model(RunsOn { model: runs_on.model.clone(), mode: runs_on.mode.clone() }))
+/// An option whose name is not yet known is said beside the model, as the line under the message box says it.
+fn runs(runs_on: &RunSettings) -> Option<Section<'static>> {
+    let (named, unnamed): (Vec<&Chosen>, Vec<&Chosen>) =
+        runs_on.options.iter().partition(|chosen| !chosen.of.is_empty());
+    let model = [runs_on.model.as_str()].into_iter().chain(unnamed.iter().map(|chosen| chosen.value.as_str()));
+    let model = model.filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+    let options = named.iter().map(|chosen| (chosen.of.as_str(), chosen.value.clone()));
+    let rows = [("Model", model)].into_iter().chain(options).chain([("Permissions", runs_on.mode.clone())]);
+    let rows = rows.filter(|(_, value)| !value.is_empty());
+    let rows: Vec<Fact> = rows.map(|(name, value)| Fact { name: name.to_owned(), value }).collect();
+    (!rows.is_empty()).then_some(Section::Runs(rows))
 }
 
 fn context(context: Option<ContextUsage>) -> Context {

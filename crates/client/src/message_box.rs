@@ -275,8 +275,16 @@ pub fn holds_stop(thread: &Thread, reachable: bool, editing: bool) -> Option<&'s
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunSettings {
     pub model: String,
-    pub options: Vec<String>,
+    pub options: Vec<Chosen>,
     pub mode: String,
+}
+
+/// An option chosen for the model: the value, and what it is a choice of as the provider names that, which is empty
+/// until the model's options are listed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chosen {
+    pub of: String,
+    pub value: String,
 }
 
 impl RunSettings {
@@ -304,9 +312,9 @@ impl RunSettings {
         })
     }
 
-    pub fn model_and_options(&self) -> String {
-        let parts = [&self.model].into_iter().chain(&self.options).filter(|part| !part.is_empty());
-        parts.map(String::as_str).collect::<Vec<_>>().join(" · ")
+    /// The values chosen, as the line under the box says them.
+    pub fn options_said(&self) -> String {
+        self.options.iter().map(|chosen| chosen.value.as_str()).collect::<Vec<_>>().join(" · ")
     }
 }
 
@@ -326,17 +334,18 @@ fn chosen(selection: Selection, reported: Option<&str>, listed: Option<&ModelLis
     let id = model.as_deref().or(reported);
     let model = id.map(|id| name(listed, id)).or_else(default).unwrap_or_default().to_owned();
     // Until the model's options are listed, only options chosen otherwise than their default can be named.
-    let values: Vec<&OptionValue> = match listed.map_or(&[][..], |listed| listed.options_of(id)) {
-        [] => options.values().filter(|value| !value.default).collect(),
+    let values: Vec<(&str, &OptionValue)> = match listed.map_or(&[][..], |listed| listed.options_of(id)) {
+        [] => options.values().filter(|value| !value.default).map(|value| ("", value)).collect(),
         offered => offered
             .iter()
             .enumerate()
             .filter_map(|(at, option)| {
                 let value = options.get(&option.id).or_else(|| option.values.iter().find(|value| value.default));
-                value.filter(|value| at == 0 || !value.default)
+                value.filter(|value| at == 0 || !value.default).map(|value| (option.label.as_str(), value))
             })
             .collect(),
     };
-    let options = values.into_iter().map(|value| value.label.clone()).filter(|label| !label.is_empty()).collect();
+    let values = values.into_iter().filter(|(_, value)| !value.label.is_empty());
+    let options = values.map(|(of, value)| Chosen { of: of.to_owned(), value: value.label.clone() }).collect();
     RunSettings { model, options, mode }
 }

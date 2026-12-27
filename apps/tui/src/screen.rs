@@ -1763,10 +1763,7 @@ impl Screen {
         let facts = lithium_client::details::Facts {
             thread: thread.as_deref(),
             current: self.model().reachable(),
-            runs_on: runs_on.map(|runs_on| lithium_client::details::RunsOn {
-                model: runs_on.model_and_options(),
-                mode: runs_on.mode,
-            }),
+            runs_on,
             offer: self.offered(self.on),
             starts_on: self.shown_agent(),
             now: (self.now)(),
