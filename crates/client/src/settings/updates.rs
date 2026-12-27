@@ -90,8 +90,6 @@ pub enum Manage {
     /// The page opens. No row offers it.
     Enter,
     Refresh,
-    /// The page that chooses the release channel of this machine, or of every reachable one.
-    Channel(Scope),
     Choose(Option<usize>, Channel),
     Retry(usize),
     Check(Option<usize>),
@@ -100,13 +98,9 @@ pub enum Manage {
 }
 
 impl Manage {
-    pub fn turns_page(self) -> bool {
-        matches!(self, Self::Channel(_))
-    }
-
     pub fn verb(self) -> &'static str {
         match self {
-            Self::Enter | Self::Channel(_) => "open",
+            Self::Enter => "open",
             Self::Refresh => "retry",
             Self::Choose(..) => "choose",
             Self::Retry(_) => "retry",
@@ -123,7 +117,6 @@ enum Page {
     Overview,
     /// Another machine of the group, by the daemon's name for it.
     Machine(String),
-    Channel(Scope),
 }
 
 pub struct Updates<T> {
@@ -248,6 +241,15 @@ impl<T: Copy + Eq> Row<T> {
             self.send(ReleaseAction::Status, cx);
         } else {
             self.check(cx);
+        }
+    }
+
+    /// The channel the machine is on, which is the one it was last asked to take while it has not answered, so
+    /// that a value chosen shows as chosen at once.
+    fn channel(&self) -> Option<Channel> {
+        match self.pending {
+            Some((_, ReleaseAction::Choose(channel))) => Some(channel),
+            _ => self.status.as_ref().map(|status| status.channel),
         }
     }
 
@@ -467,8 +469,6 @@ impl<T: Copy + Eq> Updates<T> {
         match &self.page {
             Page::Overview => None,
             Page::Machine(machine) => Some(machine.clone()),
-            Page::Channel(Scope::Machine) => Some("This machine’s channel".into()),
-            Page::Channel(Scope::Group) => Some("Group channel".into()),
         }
     }
 
@@ -482,7 +482,6 @@ impl<T: Copy + Eq> Updates<T> {
         match std::mem::take(&mut self.page) {
             Page::Overview => None,
             Page::Machine(_) => Some(Manage::Check(Some(0))),
-            Page::Channel(scope) => Some(Manage::Channel(scope)),
         }
     }
 
@@ -596,15 +595,14 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     pub fn run(&mut self, action: Manage, cx: &mut dyn Releases<Ticket = T>) {
-        if self.installing() && action != Manage::Enter && !action.turns_page() {
+        if self.installing() && action != Manage::Enter {
             return;
         }
         // Reading versions leaves a scheduled check alone. A manual action takes over.
-        if !matches!(action, Manage::Enter | Manage::Refresh) && !action.turns_page() {
+        if !matches!(action, Manage::Enter | Manage::Refresh) {
             self.startup = Startup::Done;
         }
         match action {
-            Manage::Channel(scope) => self.page = Page::Channel(scope),
             Manage::Retry(i) => {
                 if let Some(row) = self.rows.get_mut(i)
                     && row.status.is_none()
@@ -752,7 +750,6 @@ impl<T: Copy + Eq> Updates<T> {
                 None if self.error.is_some() => self.unlisted(fit),
                 None => vec![Line::Said("No longer in this group".into())],
             },
-            Page::Channel(scope) => self.channel(*scope, fit),
         }
     }
 
@@ -800,7 +797,7 @@ impl<T: Copy + Eq> Updates<T> {
                 lines.push(choice(Manage::Install(None), Scope::Group.name(), said));
             }
             if reopens {
-                lines.push(choice(Manage::Reopen, "Reopen Lithium", "Use the installed interface"));
+                lines.push(choice(Manage::Reopen, "Reopen Lithium", ""));
             }
         }
 
@@ -822,28 +819,23 @@ impl<T: Copy + Eq> Updates<T> {
         }
 
         lines.push(Line::Heading("Release channel".into()));
-        let channel = |row: &Row<T>| row.status.as_ref().map(|status| status.channel);
-        let named = |channel: Option<Channel>| channel.map_or(String::new(), |channel| format!("{channel:?}"));
-        lines.push(choice(Manage::Channel(Scope::Machine), Scope::Machine.name(), named(here.and_then(channel))));
+        let named = |scope: Scope| if group { scope.name() } else { "" };
+        lines.push(channels(named(Scope::Machine), Some(0), here.and_then(Row::channel)));
         if group {
-            let mut known = self.rows.iter().filter_map(channel);
+            let mut known = self.rows.iter().filter_map(Row::channel);
             let first = known.next();
-            let said = if known.all(|channel| Some(channel) == first) { named(first) } else { "Stable and Dev".into() };
-            lines.push(choice(Manage::Channel(Scope::Group), Scope::Group.name(), said));
+            let shared = first.filter(|first| known.all(|channel| channel == *first));
+            lines.push(channels(named(Scope::Group), None, shared));
         }
 
         lines.push(Line::Heading("Check for updates on startup".into()));
-        let asks = [
-            (None, "Off", ""),
-            (Some(Scope::Machine), Scope::Machine.name(), "This machine asks GitHub"),
-            (Some(Scope::Group), Scope::Group.name(), "Each machine asks GitHub"),
-        ];
-        lines.extend(asks.into_iter().map(|(scope, name, said)| Line::Choice {
-            mark: Mark::Act(set_startup(scope)),
-            name: name.into(),
-            said: said.into(),
-            chosen: scope == startup,
-        }));
+        let scopes = [None, Some(Scope::Machine), Some(Scope::Group)];
+        let value = |scope: Option<Scope>| (Mark::Act(set_startup(scope)), scope.map_or("Off", Scope::name).to_owned());
+        lines.push(Line::Values {
+            name: String::new(),
+            values: scopes.map(value).into(),
+            chosen: scopes.iter().position(|scope| *scope == startup),
+        });
         lines
     }
 
@@ -852,7 +844,7 @@ impl<T: Copy + Eq> Updates<T> {
         let Some(error) = &self.error else { return Vec::new() };
         let mut lines: Vec<Line<A>> = fit.wrapped(error).into_iter().map(Line::Said).collect();
         if !self.busy() {
-            lines.push(choice(Manage::Refresh, "Try again", "Read versions and channels"));
+            lines.push(choice(Manage::Refresh, "Try again", ""));
         }
         lines
     }
@@ -865,7 +857,7 @@ impl<T: Copy + Eq> Updates<T> {
             let why = progress.unwrap_or_else(|| row.unavailable());
             lines.extend(fit.wrapped(why).into_iter().map(Line::Said));
             if progress.is_none() && row.availability.is_ok() && !self.installing() {
-                lines.push(choice(Manage::Retry(i), "Retry", "Read versions again"));
+                lines.push(choice(Manage::Retry(i), "Retry", ""));
             }
             return lines;
         };
@@ -899,48 +891,10 @@ impl<T: Copy + Eq> Updates<T> {
         if let Some(update) = &status.update {
             lines.push(choice(Manage::Install(Some(i)), "Update", fit.one_line(&summary(update))));
         } else {
-            lines.push(choice(
-                Manage::Check(Some(i)),
-                "Check for updates",
-                format!("{} only", fit.one_line(row.name())),
-            ));
+            lines.push(choice(Manage::Check(Some(i)), "Check for updates", ""));
         }
-        channels(&mut lines, Some(i), Some(status.channel));
-        lines
-    }
-
-    /// Where each machine of the scope stands, then the channels to choose among for all of them.
-    fn channel<A: From<Manage>>(&self, scope: Scope, fit: &dyn Fit) -> Vec<Line<A>> {
-        let only = (scope == Scope::Machine).then_some(0);
-        let rows = || self.rows.iter().enumerate().filter(|(i, _)| only.is_none_or(|only| only == *i));
-        let mut lines = Vec::new();
-        if scope == Scope::Group {
-            lines.push(Line::Heading("All reachable machines".into()));
-        }
-        for (i, row) in rows() {
-            let state = match (row.progress(self.waiting.contains(&i)), &row.status) {
-                (Some(progress), _) => progress.into(),
-                (_, Some(status)) => format!("{:?}", status.channel),
-                (_, None) => row.unavailable().to_owned(),
-            };
-            lines.push(Line::Status { name: fit.one_line(row.name()), said: fit.one_line(&state) });
-            if row.status.is_some()
-                && let Some(Outcome::Failed(why)) = &row.result
-            {
-                lines.extend(fit.wrapped(why).into_iter().map(Line::Said));
-            }
-        }
-        let busy = match scope {
-            Scope::Machine => rows().any(|(_, row)| row.pending.is_some()),
-            Scope::Group => self.busy(),
-        };
-        if !busy {
-            let mut known = rows().filter_map(|(_, row)| row.status.as_ref().map(|status| status.channel));
-            if let Some(first) = known.next() {
-                let same = known.all(|channel| channel == first);
-                channels(&mut lines, only, same.then_some(first));
-            }
-        }
+        lines.push(Line::Heading("Release channel".into()));
+        lines.push(channels("", Some(i), row.channel()));
         lines
     }
 }
@@ -949,15 +903,13 @@ fn choice<A: From<Manage>>(action: Manage, name: &str, said: impl Into<String>) 
     Line::Choice { mark: Mark::Act(action.into()), name: name.into(), said: said.into(), chosen: false }
 }
 
-fn channels<A: From<Manage>>(lines: &mut Vec<Line<A>>, only: Option<usize>, current: Option<Channel>) {
-    lines.push(Line::Heading("Release channel".into()));
-    for (channel, said) in [(Channel::Stable, "Tested releases"), (Channel::Dev, "Early builds that may have bugs")] {
-        lines.push(Line::Choice {
-            mark: Mark::Act(Manage::Choose(only, channel).into()),
-            name: format!("{channel:?}"),
-            said: said.into(),
-            chosen: current == Some(channel),
-        });
+/// The release channels as the values of a setting: of the machine at `only`, or of every reachable one.
+fn channels<A: From<Manage>>(name: &str, only: Option<usize>, current: Option<Channel>) -> Line<A> {
+    let channels = [Channel::Stable, Channel::Dev];
+    let value = |channel: Channel| (Mark::Act(Manage::Choose(only, channel).into()), format!("{channel:?}"));
+    Line::Values {
+        name: name.into(),
+        values: channels.map(value).into(),
+        chosen: channels.iter().position(|channel| Some(*channel) == current),
     }
-    lines.push(Line::Said("Changing channels installs nothing and restarts nothing.".into()));
 }
