@@ -100,7 +100,7 @@ struct Section {
     in_session: bool,
     /// Drawn straight under the section before it, without the empty row between.
     joined: bool,
-    /// The first of its group, which stands [`APART`] from the group before it.
+    /// The first of a group that stands [`APART`] from the group before it.
     apart: bool,
 }
 
@@ -289,13 +289,15 @@ impl Pen<'_> {
 
     /// Those of the column's groups, and those at its foot.
     fn sections(&self, said: &DetailsContent) -> (Vec<Section>, Vec<Section>) {
-        let details::Column { groups, foot } = details::sections(&said.facts);
+        let column = details::sections(&said.facts);
+        let apart = column.apart(Some(&said.agents));
+        let details::Column { groups, foot } = column;
         let mut sections: Vec<Section> = Vec::new();
-        for group in groups {
+        for (group, apart) in groups.into_iter().zip(apart) {
             let from = sections.len();
             sections.extend(group.into_iter().flat_map(|section| self.section(section, said)));
             if let Some(first) = sections.get_mut(from) {
-                first.apart = true;
+                first.apart = apart;
             }
         }
         (sections, foot.into_iter().flat_map(|section| self.section(section, said)).collect())

@@ -7,7 +7,7 @@
 //! app that has none of it yet draws nothing there.
 
 use crate::addresses;
-use crate::agents::{Agent, AgentGroup, thread_title};
+use crate::agents::{Agent, AgentGroup, Lineage, thread_title};
 use crate::amounts::dollars;
 use crate::conversation::skills::Loaded;
 use crate::conversation::todos;
@@ -263,6 +263,18 @@ pub struct Column<'a> {
     pub groups: Vec<Vec<Section<'a>>>,
     /// At the foot of the column, however much stands over it: the panes, which are for doing and not for reading.
     pub foot: Option<Section<'a>>,
+}
+
+impl Column<'_> {
+    /// Of each group, whether it stands a group's distance from the one before it, where it would otherwise stand a
+    /// section's. A group that shows only the row that opens the previous agents is too little to stand so far from
+    /// those around it, and keeps its place whether that row is open or closed.
+    pub fn apart(&self, agents: Option<&Lineage>) -> Vec<bool> {
+        let slight =
+            |group: &Vec<Section>| matches!(group[..], [Section::Agents]) && agents.is_some_and(Lineage::only_previous);
+        let slight: Vec<bool> = self.groups.iter().map(slight).collect();
+        (0..slight.len()).map(|at| at > 0 && !slight[at] && !slight[at - 1]).collect()
+    }
 }
 
 pub fn sections<'a>(facts: &Facts<'a>) -> Column<'a> {
