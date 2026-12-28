@@ -22,10 +22,11 @@ mod updates;
 
 pub use index::NONE_FOUND;
 pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
-pub use pages::{Fit, General, Host, Providers, general, providers, threads};
+pub use pages::{Fit, General, Host, Providers, general, overview, providers, switcher, threads, unavailable};
 pub use sign_ins::{Reveal, Revealed, SignIns};
 pub use updates::{
-    Manage, Releases, STARTUP_CHECK_AFTER, Scope, UpdateReview, Updates, availability, found, package_versions,
+    Manage, Releases, STARTUP_CHECK_AFTER, Scope, UpdateReview, UpdateTarget, Updates, availability, found,
+    package_versions,
 };
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};
@@ -35,6 +36,14 @@ use crate::theme::ThemeChoice;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
+    Local,
+    Remote,
+    Group,
+    Defaults,
+    AllAccounts,
+    Connection,
+    GroupUpdates,
+    Library,
     General,
     Updates,
     Keybindings,
@@ -49,15 +58,22 @@ pub enum Section {
     Archive,
 }
 
-/// The sections in order, each group under its heading, where it has one.
-pub const GROUPS: [(&str, &[Section]); 4] = [
-    ("Preferences", &[Section::General, Section::Keybindings]),
-    (
-        "Agents",
-        &[Section::Providers, Section::Accounts, Section::Threads, Section::Configuration, Section::ScheduledTasks],
-    ),
-    ("Workspace", &[Section::Projects, Section::SourceControl, Section::Archive]),
-    ("System", &[Section::Environments, Section::Updates]),
+/// Only the destinations in the sidebar. Search also reaches the pages within each.
+pub const GROUPS: [(&str, &[Section]); 2] = [
+    ("", &[Section::Local, Section::Remote, Section::Group]),
+    ("Workspace", &[Section::Projects, Section::ScheduledTasks, Section::Archive]),
+];
+
+const INTERFACE: &[Section] = &[Section::General, Section::Keybindings];
+const AGENTS: &[Section] = &[Section::Providers, Section::Accounts, Section::Threads];
+const SYSTEM: &[Section] = &[Section::Updates, Section::Connection];
+const GROUP: &[Section] = &[
+    Section::Environments,
+    Section::GroupUpdates,
+    Section::Defaults,
+    Section::Library,
+    Section::AllAccounts,
+    Section::SourceControl,
 ];
 
 /// A section that is a view of its own, which Settings shows in its place.
@@ -75,7 +91,50 @@ pub const SEARCH_ASKS: &str = "Search settings...";
 
 impl Section {
     pub fn all() -> impl Iterator<Item = Section> {
-        GROUPS.into_iter().flat_map(|(_, sections)| sections.iter().copied())
+        GROUPS
+            .into_iter()
+            .map(|(_, sections)| sections)
+            .chain([INTERFACE, AGENTS, &[Self::Configuration], SYSTEM, GROUP])
+            .flatten()
+            .copied()
+    }
+
+    /// The destination to return to from a page. Only the pages common to both machines follow the picker.
+    pub fn root(self, remote: Option<Machine>) -> Self {
+        match self {
+            Self::General | Self::Keybindings => Self::Local,
+            Self::Providers
+            | Self::Accounts
+            | Self::Threads
+            | Self::Configuration
+            | Self::Updates
+            | Self::Connection => {
+                if remote.is_some() {
+                    Self::Remote
+                } else {
+                    Self::Local
+                }
+            }
+            Self::Defaults
+            | Self::Environments
+            | Self::GroupUpdates
+            | Self::AllAccounts
+            | Self::Library
+            | Self::SourceControl => Self::Group,
+            _ => self,
+        }
+    }
+
+    pub fn is_configuration(self) -> bool {
+        matches!(self, Self::Configuration | Self::Library)
+    }
+
+    pub fn is_accounts(self) -> bool {
+        matches!(self, Self::Accounts | Self::AllAccounts)
+    }
+
+    pub fn is_updates(self) -> bool {
+        matches!(self, Self::Updates | Self::GroupUpdates)
     }
 
     /// Every page as search lists it, by its name and its words, numbered in the order of [`Section::all`].
@@ -90,29 +149,45 @@ impl Section {
 
     pub fn name(self) -> &'static str {
         match self {
+            Section::Local => "This machine",
+            Section::Remote => "Remote machines",
+            Section::Group => "Group",
+            Section::Defaults => "Interface defaults",
+            Section::AllAccounts => "Account overview",
+            Section::Library => "Skills library",
+            Section::GroupUpdates => "Group updates",
+            Section::Connection => "Connection & startup",
             Section::General => "Interface",
             Section::Updates => "Updates",
             Section::Keybindings => "Keybindings",
             Section::Providers => "Providers",
             Section::Accounts => "Accounts",
-            Section::Configuration => "Skills & Instructions",
-            Section::Threads => "Threads",
+            Section::Configuration => "Installed skills",
+            Section::Threads => "Thread defaults",
             Section::ScheduledTasks => "Scheduled tasks",
             Section::Projects => "Projects",
             Section::SourceControl => "Linear",
-            Section::Environments => "Machines",
+            Section::Environments => "Members & roles",
             Section::Archive => "Archive",
         }
     }
 
     pub fn holds(self) -> &'static str {
         match self {
+            Section::Local => "Interface, agents and system settings",
+            Section::Remote => "Choose a machine to configure",
+            Section::Group => "Members, shared settings and updates",
+            Section::Defaults => "Preferences shared by the group",
+            Section::AllAccounts => "Compare sign-ins across machines",
+            Section::Connection => "Connections and starting the server at login",
+            Section::GroupUpdates => "Versions, channel and updates across the group",
+            Section::Library => "Share skills and instructions",
             Section::General => "Theme, alerts, tool calls, skills, thread width, and project list",
-            Section::Updates => "Lithium versions and release channels across your machines",
+            Section::Updates => "Installed versions and release channel",
             Section::Keybindings => "Search commands and their shortcuts",
-            Section::Configuration => "Library, distribution and status across machines",
-            Section::Providers => "Providers by machine, launch options, proxies and text generation",
-            Section::Accounts => "Sign in to Claude and Codex on your machines",
+            Section::Configuration => "Skills and instructions on this machine",
+            Section::Providers => "Launch options and text generation",
+            Section::Accounts => "Sign in to Claude and Codex",
             Section::Threads => "Permissions and fast mode for subagents",
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Defaults, setup, private files, secrets and machines",
@@ -125,6 +200,24 @@ impl Section {
     /// What finds the section besides its name and what it holds.
     pub fn words(self) -> &'static [&'static str] {
         match self {
+            Section::Local => &["local", "preferences", "proxy", "proxies"],
+            Section::Remote => &["remote", "devices", "proxy", "proxies"],
+            Section::Group => &["shared", "group settings"],
+            Section::Defaults => &["group defaults", "shared preferences", "inherit"],
+            Section::AllAccounts => &["group accounts", "account status"],
+            Section::Library => &["group library", "distribution", "share", "skills and instructions"],
+            Section::GroupUpdates => &["update all", "all machines", "check for updates", "release channel"],
+            Section::Connection => &[
+                "start at login",
+                "start server at login",
+                "background server",
+                "startup",
+                "service",
+                "availability",
+                "connections",
+                "network",
+                "listen",
+            ],
             Section::General => &[
                 "general",
                 "theme",
@@ -179,10 +272,6 @@ impl Section {
                 "email",
                 "sign-in",
                 "launch options",
-                "cliproxyapi",
-                "proxy",
-                "management key",
-                "pooled accounts",
                 "writer",
                 "titles",
                 "commit messages",
@@ -219,15 +308,15 @@ impl Section {
             ],
             Section::SourceControl => &["source control & issues", "issues", "tracker", "api key", "teams"],
             Section::Environments => &[
+                "machines",
+                "hub",
+                "members",
+                "worker",
+                "controller",
+                "add machine",
+                "join group",
                 "environments",
-                "start at login",
-                "start server at login",
-                "background server",
-                "startup",
-                "service",
-                "availability",
                 "online",
-                "connections",
                 "pair",
                 "code",
                 "tailnet",
@@ -245,37 +334,19 @@ impl Section {
             Section::Keybindings => Some(Apart::Keys),
             Section::ScheduledTasks => Some(Apart::Schedules),
             Section::SourceControl => Some(Apart::Linear),
-            Section::Environments => Some(Apart::Machines),
+            Section::Environments | Section::Connection => Some(Apart::Machines),
             Section::Archive => Some(Apart::Archived),
-            Section::General
-            | Section::Configuration
-            | Section::Updates
-            | Section::Providers
-            | Section::Accounts
-            | Section::Threads
-            | Section::Projects => None,
+            _ => None,
         }
     }
 
-    /// Whether its page sets what one machine holds, so that its title names the machine.
     pub fn of_the_machine(self) -> bool {
-        matches!(self, Section::Threads | Section::ScheduledTasks | Section::SourceControl)
+        matches!(self.root(None), Self::Local | Self::ScheduledTasks)
     }
 
-    /// Whether its page is drawn from what Settings holds before it opens, so that a search can read its rows. The
-    /// others ask a machine for theirs as they open, or show apart, and are found by their names and words alone.
+    /// Only pages that can be read without starting a request are indexed down to the setting.
     pub fn read_before_opening(self) -> bool {
-        match self {
-            Section::General | Section::Providers | Section::Threads | Section::Projects => true,
-            Section::Updates
-            | Section::Accounts
-            | Section::Keybindings
-            | Section::Configuration
-            | Section::ScheduledTasks
-            | Section::SourceControl
-            | Section::Environments
-            | Section::Archive => false,
-        }
+        matches!(self, Self::General | Self::Providers | Self::Threads | Self::Projects | Self::Defaults)
     }
 }
 
@@ -283,11 +354,6 @@ impl Section {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Line<A> {
     Heading(String),
-    /// A heading that names one setting, whose values are the choices under it.
-    Setting {
-        name: String,
-        source: Option<String>,
-    },
     Said(String),
     /// A name and value that line up with the choices, without taking a key.
     Status {
@@ -300,14 +366,20 @@ pub enum Line<A> {
         said: String,
         chosen: bool,
     },
-    /// Buttons side by side, after what the row is named, where it is, and before what is said beside them. Each
-    /// acts, and the arrows move the mark among them. Where they are a setting's values, the one in force, if any
-    /// is, is told from the rest, and the mark comes to the row at it.
-    Buttons {
+    /// Options stay searchable when the dropdown is closed. Only opening it exposes them as individual stops.
+    Select {
         name: String,
-        buttons: Vec<(Mark<A>, String)>,
+        options: Vec<(Mark<A>, String)>,
         in_force: Option<usize>,
-        said: String,
+        source: Option<String>,
+    },
+    /// A switch holds both marks so the cursor stays here after the daemon acknowledges the change.
+    Switch {
+        mark: Mark<A>,
+        other: Mark<A>,
+        name: String,
+        on: bool,
+        source: Option<String>,
     },
     /// A chart that takes no key: what heads each column, then its rows.
     Chart {
@@ -325,91 +397,84 @@ pub struct ChartRow {
 }
 
 impl<A> Line<A> {
-    pub fn blocks(lines: &[Self]) -> impl Iterator<Item = &[Self]> {
-        lines.chunk_by(|_, next| !matches!(next, Self::Heading(_) | Self::Setting { .. }))
-    }
-
-    pub fn setting(name: &str) -> Self {
-        Self::Setting { name: name.to_owned(), source: None }
-    }
-
-    /// The values of a setting as buttons, under [`Line::Setting`] or after what the row is named.
-    pub fn values(name: &str, values: Vec<(Mark<A>, String)>, in_force: Option<usize>) -> Self {
-        Self::Buttons { name: name.to_owned(), buttons: values, in_force, said: String::new() }
+    pub fn values(name: &str, options: Vec<(Mark<A>, String)>, in_force: Option<usize>) -> Self {
+        Self::Select { name: name.to_owned(), options, in_force, source: None }
     }
 }
 
-/// A row that takes a key: what marks it, side by side where there are several, and which of them the mark comes to
-/// the row at.
+/// A row takes one step to cross, however many choices its menu offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stop<A> {
-    marks: Vec<Mark<A>>,
-    lands: usize,
+    at: Mark<A>,
+    others: Vec<Mark<A>>,
+    select: bool,
 }
 
 impl<A: Copy + Eq> Stop<A> {
     pub fn holds(&self, mark: Mark<A>) -> bool {
-        self.marks.contains(&mark)
+        self.at == mark || self.others.contains(&mark)
     }
 }
 
 impl<A: Copy + Eq> Line<A> {
-    /// How the row takes a key, where it takes one.
     pub fn stop(&self) -> Option<Stop<A>> {
-        let marks = |buttons: &[(Mark<A>, String)]| buttons.iter().map(|(mark, _)| *mark).collect();
-        let (marks, lands): (Vec<_>, _) = match self {
-            Self::Choice { mark, .. } => (vec![*mark], 0),
-            Self::Buttons { buttons, in_force, .. } => (marks(buttons), in_force.unwrap_or(0)),
-            Self::Heading(_) | Self::Setting { .. } | Self::Said(_) | Self::Status { .. } | Self::Chart { .. } => {
-                return None;
+        match self {
+            Self::Choice { mark, .. } => Some(Stop { at: *mark, others: vec![], select: false }),
+            Self::Switch { mark, other, .. } => Some(Stop { at: *mark, others: vec![*other], select: false }),
+            Self::Select { options, in_force, .. } => {
+                let at = options.get(in_force.unwrap_or_default())?.0;
+                Some(Stop { at, others: options.iter().map(|(m, _)| *m).filter(|m| *m != at).collect(), select: true })
             }
-        };
-        (lands < marks.len()).then_some(Stop { marks, lands })
+            _ => None,
+        }
     }
 
-    /// Whether the mark is at the row.
     pub fn holds(&self, mark: Mark<A>) -> bool {
         self.stop().is_some_and(|stop| stop.holds(mark))
     }
 
-    /// Each row that takes a key, in order.
     pub fn stops(lines: &[Self]) -> Vec<Stop<A>> {
         lines.iter().filter_map(Self::stop).collect()
     }
 }
 
-/// Where the mark begins among the rows that take a key: where it comes to the first of them.
 pub fn first<A: Copy + Eq>(stops: &[Stop<A>]) -> Option<Mark<A>> {
-    stops.first().map(|stop| stop.marks[stop.lands])
+    stops.first().map(|stop| stop.at)
 }
 
-/// Where the mark comes to the row it is at, for a choice that takes its own button away.
 pub fn landing<A: Copy + Eq>(stops: &[Stop<A>], at: Mark<A>) -> Option<Mark<A>> {
-    stops.iter().find(|stop| stop.holds(at)).map(|stop| stop.marks[stop.lands])
+    stops.iter().find(|stop| stop.holds(at)).map(|stop| stop.at)
 }
 
-/// Where the arrows take the mark among [`Line::stops`]: `down` rows on, or `along` the buttons of the row it is at.
-/// It goes to the first of all where nothing of them is marked. `None` where the arrow moves nothing.
-pub fn stepped<A: Copy + Eq>(stops: &[Stop<A>], at: Option<Mark<A>>, down: isize, along: isize) -> Option<Mark<A>> {
-    let found = stops.iter().enumerate().find_map(|(row, stop)| {
-        let beside = stop.marks.iter().position(|mark| Some(*mark) == at)?;
-        Some((row, beside))
-    });
-    let Some((row, beside)) = found else { return first(stops) };
-    if along != 0 {
-        let marks = &stops[row].marks;
-        let to = beside.saturating_add_signed(along).min(marks.len() - 1);
-        return (to != beside).then(|| marks[to]);
-    }
+/// Where Enter opens a dropdown, the mark to put on its current value.
+pub fn dropdown<A: Copy + Eq>(stops: &[Stop<A>], at: Mark<A>) -> Option<Mark<A>> {
+    stops.iter().find(|s| s.select && s.holds(at)).map(|s| s.at)
+}
+
+/// Replace a closed dropdown by its current value and choices. While open, only those choices take keys.
+pub fn expand<A: Copy + Eq>(lines: &mut Vec<Line<A>>, at: Mark<A>) -> Option<Vec<Stop<A>>> {
+    let i = lines.iter().position(|l| l.holds(at))?;
+    let Line::Select { name, options, in_force, .. } = &lines[i] else { return None };
+    let said = in_force.and_then(|n| options.get(n)).map_or_else(|| "Mixed".into(), |(_, label)| label.clone());
+    let current = Line::Status { name: name.clone(), said };
+    let Line::Select { options, in_force, .. } = std::mem::replace(&mut lines[i], current) else { unreachable!() };
+    let end = i + 1 + options.len();
+    lines.splice(
+        i + 1..i + 1,
+        options.into_iter().enumerate().map(|(n, (mark, name))| Line::Choice {
+            mark,
+            name,
+            said: String::new(),
+            chosen: in_force == Some(n),
+        }),
+    );
+    Some(Line::stops(&lines[i + 1..end]))
+}
+
+pub fn stepped<A: Copy + Eq>(stops: &[Stop<A>], at: Option<Mark<A>>, down: isize) -> Option<Mark<A>> {
+    let Some(row) = stops.iter().position(|s| at.is_some_and(|at| s.holds(at))) else { return first(stops) };
     let to = row.saturating_add_signed(down).min(stops.len() - 1);
-    (to != row).then(|| first(&stops[to..])).flatten()
-}
-
-/// The arrows that move the mark from where it is among [`Line::stops`], as the keys line names them: left and right
-/// too where it is at one of several buttons in a row.
-pub fn arrows<A: Copy + Eq>(stops: &[Stop<A>], at: Option<Mark<A>>) -> &'static str {
-    let beside = |stop: &Stop<A>| stop.marks.len() > 1 && at.is_some_and(|at| stop.holds(at));
-    if stops.iter().any(beside) { "←→↑↓" } else { "↑↓" }
+    (to != row).then(|| stops[to].at)
 }
 
 /// What a choosable row is.
@@ -425,8 +490,10 @@ pub enum Mark<A> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
     Theme(ThemeChoice),
-    /// Whether the shared preferences below are the group's defaults, or this machine's.
-    EditGroup(bool),
+    Open(Section),
+    Remote(Machine),
+    /// A search result that opens a page on a named remote.
+    On(Machine, Section),
     /// The preset this machine follows, by its place among the group's presets, or none.
     FollowPreset(Option<usize>),
     /// This machine's override goes, so that it inherits the value.
@@ -453,13 +520,12 @@ pub enum Choice {
 }
 
 impl Choice {
-    /// Whether choosing it takes its own button away, so that the mark goes to another of its row first.
+    /// Resetting a value removes the reset action itself.
     pub fn leaves(self) -> bool {
         matches!(self, Choice::ResetPreference(_))
     }
 
-    /// What the group is asked, where the choice is a shared preference and the group lists them: `group_defaults` as
-    /// [`Choice::EditGroup`] last chose, with the group's presets by name.
+    /// A group default and a machine override make different requests, even for the same value.
     pub fn preference(self, group_defaults: bool, presets: &[String]) -> Option<PreferenceAction> {
         let (key, value) = match self {
             Choice::FollowPreset(index) => {
@@ -486,14 +552,13 @@ impl Choice {
     pub fn does(self) -> &'static str {
         match self {
             Choice::Theme(_)
-            | Choice::EditGroup(_)
             | Choice::FollowPreset(_)
             | Choice::ToolCalls(_)
-            | Choice::LoadedSkills(_)
             | Choice::Readable(_)
             | Choice::EveryProject(_)
-            | Choice::Mode(_)
-            | Choice::AgentsStartFast(_) => "choose",
+            | Choice::Mode(_) => "choose",
+            Choice::AgentsStartFast(_) | Choice::LoadedSkills(_) => "toggle",
+            Choice::Open(_) | Choice::On(..) | Choice::Remote(_) => "open",
             Choice::ResetPreference(_) => "reset",
             Choice::Connect(_) => "connect",
             Choice::Provider(..) | Choice::ShowAccounts(..) => "toggle",
@@ -508,7 +573,9 @@ impl Choice {
 pub fn sections<A>() -> Vec<Line<A>> {
     let mut lines = Vec::new();
     for (heading, sections) in GROUPS {
-        lines.push(Line::Heading(heading.to_owned()));
+        if !heading.is_empty() {
+            lines.push(Line::Heading(heading.to_owned()));
+        }
         lines.extend(sections.iter().map(|section| Line::Choice {
             mark: Mark::Section(*section),
             name: section.name().to_owned(),
@@ -522,7 +589,11 @@ pub fn sections<A>() -> Vec<Line<A>> {
 /// What typing `typed` on the first page lists in place of the sections: the sections and the settings that match,
 /// best first, each with where it is, or a row that says nothing matched. A setting is found on its page, which `page`
 /// draws for each section [`Section::read_before_opening`]; the other sections are found by their names and words.
-pub fn search<A: Copy + Eq>(typed: &str, page: impl Fn(Section) -> Vec<Line<A>>) -> Vec<Line<A>> {
+pub fn search_on<A: Copy + Eq + From<Choice>>(
+    typed: &str,
+    hosts: &[Host],
+    page: impl Fn(Section) -> Vec<Line<A>>,
+) -> Vec<Line<A>> {
     let query = crate::data::fold_search_query(typed);
     if query.is_empty() {
         return sections();
@@ -531,11 +602,13 @@ pub fn search<A: Copy + Eq>(typed: &str, page: impl Fn(Section) -> Vec<Line<A>>)
         let lines = if section.read_before_opening() { page(section) } else { Vec::new() };
         [index::section(section)].into_iter().chain(index::settings(section, &lines))
     });
-    let found = index::found(&query, &entries.collect::<Vec<_>>());
+    let mut entries: Vec<_> = entries.collect();
+    index::machines(hosts, &mut entries);
+    let found = index::found(&query, &entries);
     if found.is_empty() { vec![Line::Said(NONE_FOUND.to_owned())] } else { found }
 }
 
-/// The row of `page` that a setting found by [`search`] opens it at: the value chosen, or else its first.
+/// The row of `page` that a setting found by [`search_on`] opens it at: the value chosen, or else its first.
 pub fn opens_at<A: Copy + Eq>(found: Mark<A>, page: &[Line<A>]) -> Option<A> {
     index::opens_at(found, page)
 }

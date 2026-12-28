@@ -1,7 +1,7 @@
 //! Sign-ins belong to one account on one machine. A name groups the rows, never their credentials or status.
 
 use super::pages::choice;
-use super::{Choice, Fit, Host, Line};
+use super::{Choice, Fit, Host, Line, Section};
 use crate::data::{Account, AccountChange, LoginScreen, LoginStatus, SendId, SignIn};
 use crate::keys::{Hint, KeyCode, Modifiers, Press};
 use crate::machine::Machine;
@@ -101,6 +101,7 @@ enum State<T> {
 }
 
 pub struct Logins<T> {
+    machine: Option<Machine>,
     rows: Vec<Row<T>>,
     next_id: usize,
     dialog: Option<Dialog<T>>,
@@ -108,7 +109,7 @@ pub struct Logins<T> {
 
 impl<T> Default for Logins<T> {
     fn default() -> Self {
-        Self { rows: Vec::new(), next_id: 0, dialog: None }
+        Self { machine: None, rows: Vec::new(), next_id: 0, dialog: None }
     }
 }
 
@@ -152,6 +153,13 @@ fn target(group: &Group, host: &Host) -> Result<Target, &'static str> {
 const UNREACHED: &str = "Could not reach this machine. Reconnect and try again.";
 
 impl<T: Copy + Eq> Logins<T> {
+    pub fn set_machine(&mut self, machine: Option<Machine>) {
+        if self.machine != machine {
+            self.rows.clear();
+            self.machine = machine;
+        }
+    }
+
     pub fn showing(&self) -> bool {
         self.dialog.is_some()
     }
@@ -175,7 +183,7 @@ impl<T: Copy + Eq> Logins<T> {
         }
         let mut previous = std::mem::take(&mut self.rows);
         for group in groups(hosts) {
-            for host in hosts.iter().filter(|host| !host.controller) {
+            for host in hosts.iter().filter(|host| !host.controller && self.machine.is_none_or(|m| host.machine == m)) {
                 let Ok(target) = target(&group, host) else { continue };
                 if let Some(at) = previous.iter().position(|row| row.target == target) {
                     self.rows.push(previous.swap_remove(at));
@@ -336,10 +344,29 @@ impl<T: Copy + Eq> Logins<T> {
             }
             return lines;
         }
+        self.status_lines(hosts, Some(sign_ins), fit, &mut lines);
+        self.actions(hosts, Some(sign_ins), fit, lines)
+    }
+
+    pub fn overview<A: From<Choice>>(&self, hosts: &[Host], fit: &dyn Fit) -> Vec<Line<A>> {
+        let mut lines = Vec::new();
+        self.status_lines(hosts, None, fit, &mut lines);
+        self.actions(hosts, None, fit, lines)
+    }
+
+    fn status_lines<A: From<Choice>>(
+        &self,
+        hosts: &[Host],
+        sign_ins: Option<&super::SignIns<T>>,
+        fit: &dyn Fit,
+        lines: &mut Vec<Line<A>>,
+    ) {
         for group in groups(hosts) {
-            lines.push(Line::Heading(fit.one_line(&group.title())));
-            for host in hosts.iter().filter(|host| !host.controller) {
-                let name = fit.one_line(&host.name);
+            if sign_ins.is_none() {
+                lines.push(Line::Heading(fit.one_line(&group.title())));
+            }
+            for host in hosts.iter().filter(|host| !host.controller && self.machine.is_none_or(|m| host.machine == m)) {
+                let name = if sign_ins.is_some() { fit.one_line(&group.title()) } else { fit.one_line(&host.name) };
                 let target = match target(&group, host) {
                     Ok(target) => target,
                     Err(reason) => {
@@ -351,16 +378,24 @@ impl<T: Copy + Eq> Logins<T> {
                     lines.push(Line::Status { name, said: "Checking…".into() });
                     continue;
                 };
+                let status = if target.agent.is_none() {
+                    "Not added".to_owned()
+                } else if row.check.is_some() {
+                    "Checking…".to_owned()
+                } else {
+                    row.status.as_ref().map_or_else(|| "Check failed".into(), label)
+                };
+                let Some(sign_ins) = sign_ins else {
+                    lines.push(Line::Status { name, said: status });
+                    continue;
+                };
                 let said = if target.agent.is_none() {
                     "Add and connect".to_owned()
-                } else if row.check.is_some() {
-                    "Checking… · Sign in".to_owned()
                 } else {
-                    let status = row.status.as_ref().map_or_else(|| "Check failed".into(), label);
-                    let action = if matches!(row.status.as_ref().map(|s| &s.sign_in), Some(SignIn::SignedOut)) {
-                        "Connect"
-                    } else {
-                        "Reconnect"
+                    let action = match row.status.as_ref().map(|s| &s.sign_in) {
+                        Some(SignIn::SignedOut) => "Connect",
+                        None => "Sign in",
+                        _ => "Reconnect",
                     };
                     format!("{status} · {action}")
                 };
@@ -372,6 +407,15 @@ impl<T: Copy + Eq> Logins<T> {
                 }
             }
         }
+    }
+
+    fn actions<A: From<Choice>>(
+        &self,
+        hosts: &[Host],
+        sign_ins: Option<&super::SignIns<T>>,
+        fit: &dyn Fit,
+        mut lines: Vec<Line<A>>,
+    ) -> Vec<Line<A>> {
         if lines.is_empty() {
             lines.extend(
                 fit.wrapped("Enable Claude or Codex in Providers to check sign-ins.").into_iter().map(Line::Said),
@@ -379,8 +423,12 @@ impl<T: Copy + Eq> Logins<T> {
         }
         lines.push(Line::Heading("Manage accounts".into()));
         lines.push(choice(Choice::Login(Action::Refresh), "Refresh sign-ins", "", false));
-        for host in hosts.iter().filter(|host| !host.controller) {
+        for host in hosts.iter().filter(|host| !host.controller && self.machine.is_none_or(|m| host.machine == m)) {
             let name = fit.one_line(&host.name);
+            let Some(sign_ins) = sign_ins else {
+                lines.push(choice(Choice::On(host.machine, Section::Accounts), &name, "Open accounts", false));
+                continue;
+            };
             if let Some(accounts) = &host.accounts {
                 lines.push(choice(Choice::Accounts(host.machine), "Add or edit accounts", &name, false));
                 if accounts.iter().any(available) {

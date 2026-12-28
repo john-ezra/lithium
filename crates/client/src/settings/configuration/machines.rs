@@ -14,6 +14,7 @@ use crate::skills::Destination;
 pub(super) enum Target<T> {
     #[default]
     Local,
+    Unavailable(&'static str),
     Group(Box<Group<T>>),
     Selected(Destination),
 }

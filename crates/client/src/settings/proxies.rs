@@ -300,11 +300,11 @@ impl Options {
     }
 }
 
-/// What the providers page says beside the row that opens this one.
+/// What the machine page says beside the row that opens this one.
 pub fn summary(proxies: &[ProxyConnection]) -> String {
     match proxies {
-        [] => "Connect a proxy that pools your accounts".to_owned(),
-        [only] => format!("{} · {}", label(only.routing), found(only).said),
+        [] => "None".to_owned(),
+        [only] => format!("{} · {}", only.name, if only.enabled { label(only.routing) } else { "Off" }),
         several => match several.iter().find(|c| c.routing != ProxyRouting::Optional) {
             Some(active) => format!("{} · {}", label(active.routing), active.name),
             None => format!("Optional · {} connections", several.len()),

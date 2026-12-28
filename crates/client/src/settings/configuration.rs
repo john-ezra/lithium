@@ -56,6 +56,7 @@ pub trait Configures {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Open,
+    OpenOn(Machine),
     Select(Machine),
     Group(machines::Edit),
     Peers(peers::Edit),
@@ -194,16 +195,26 @@ impl<T: Copy + Eq> AgentSettings<T> {
         match action {
             Action::Open => {
                 *self = Self::default();
-                if cx.machines_listed().is_some_and(|g| !g.can_create_group || !g.members.is_empty()) {
-                    self.target = Target::Group(Box::new(machines::Group::open(cx)));
-                    return;
-                }
+                self.target = if cx.machines_listed().is_some_and(|g| !g.can_create_group || !g.members.is_empty()) {
+                    Target::Group(Box::new(machines::Group::open(cx)))
+                } else {
+                    Target::Unavailable("Form or join a group to share skills. Manage local skills under This machine.")
+                };
+                return;
+            }
+            Action::OpenOn(machine) => {
+                *self = Self::default();
+                self.target = match cx.skill_destinations().into_iter().find(|d| d.machine == Some(machine)) {
+                    Some(d) if machine == Machine::HERE && d.id.is_none() => Target::Local,
+                    Some(d) => Target::Selected(d),
+                    None => Target::Unavailable("Machine unavailable. Go back and choose a machine."),
+                };
             }
             Action::Group(edit) => return self.group_action(edit, cx),
             Action::Select(machine) if !self.enter(machine, cx) => return,
             _ => {}
         }
-        if matches!(self.target, Target::Group(_)) || self.pending.is_some() {
+        if matches!(self.target, Target::Group(_) | Target::Unavailable(_)) || self.pending.is_some() {
             return;
         }
         self.error = None;
@@ -237,7 +248,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
                 Configure::Import(Box::new(action))
             }
             Action::Group(_) => unreachable!(),
-            Action::Open | Action::Select(_) | Action::Refresh => Configure::Status,
+            Action::Open | Action::OpenOn(_) | Action::Select(_) | Action::Refresh => Configure::Status,
             Action::Disconnect => Configure::Disconnect,
             Action::Create | Action::Use => {
                 let creating = action == Action::Create;
@@ -339,7 +350,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
             .or_else(|| self.group_back());
         match step {
             Some(mark) => Some(Back { mark, reopen: false }),
-            None if self.selected() => Some(Back { mark: Action::Select(self.machine()), reopen: true }),
+            None if self.previous.is_some() => Some(Back { mark: Action::Select(self.machine()), reopen: true }),
             None => None,
         }
     }
@@ -384,6 +395,16 @@ impl<T: Copy + Eq> AgentSettings<T> {
 
     fn write<A: From<Action>>(&self, fit: &dyn Fit, lines: &mut Vec<Line<A>>, can_run: bool) {
         let say = |lines: &mut Vec<Line<A>>, text: &str| lines.extend(fit.wrapped(text).into_iter().map(Line::Said));
+        if let Target::Unavailable(reason) = self.target {
+            return say(lines, reason);
+        }
+        let stop_sharing = |lines: &mut Vec<Line<A>>, detail: &str| {
+            if self.previous.is_some() {
+                lines.push(choice(STOP_SHARING, "Stop sharing", detail, false));
+            } else {
+                say(lines, "This machine shares its library. To stop sharing, open Group › Skills library.");
+            }
+        };
         if let Target::Group(group) = &self.target {
             return group.lines(fit, lines);
         }
@@ -445,7 +466,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
         let Some(folder) = &status.source else {
             lines.push(Line::Heading(heading.into()));
             if library_machine {
-                lines.push(choice(STOP_SHARING, "Stop sharing", "Keep local files", false));
+                stop_sharing(lines, "Keep local files");
                 return;
             }
             lines.push(choice(Action::Use, "Use an existing folder", "Keep files where they are", false));
@@ -484,7 +505,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
                 lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
             } else if library_machine {
                 say(lines, "Stop sharing to choose a different folder on this machine.");
-                lines.push(choice(STOP_SHARING, "Stop sharing", "Keep files and links", false));
+                stop_sharing(lines, "Keep files and links");
             }
             return;
         }
@@ -492,7 +513,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
         if !enabled {
             lines.push(choice(Action::Use, "Change folder", "Use an existing folder", false));
         } else if library_machine {
-            lines.push(choice(STOP_SHARING, "Stop sharing", "Keep files or change folder", false));
+            stop_sharing(lines, "Keep files or change folder");
         } else {
             lines.push(Line::Said("Receives updates from the group library. Local edits stay here.".into()));
         }

@@ -1,7 +1,7 @@
 //! The pages every app draws alike, made from what Settings holds as it draws: their settings, in order, each with
 //! its values, the one in force told from the rest.
 
-use super::{Choice, Line, Mark, SignIns, proxies};
+use super::{AGENTS, Choice, GROUP, INTERFACE, Line, Mark, SYSTEM, Section, SignIns, proxies};
 use crate::chooser::mode_name;
 use crate::daemons::WriterOffer;
 use crate::data::{Account, Preference, Profile, ProxyConnection, ProxyReading, RuntimeMode, ToolCalls, Values};
@@ -50,59 +50,73 @@ pub(super) fn choice<A: From<Choice>>(act: Choice, name: &str, said: impl Into<S
     Line::Choice { mark: Mark::Act(act.into()), name: name.to_owned(), said: said.into(), chosen }
 }
 
-/// The values of a setting as buttons: what choosing each does and what it is named, the one in force told by `true`.
-fn values<A: From<Choice>>(values: impl IntoIterator<Item = (Choice, impl Into<String>, bool)>) -> Line<A> {
-    let (buttons, in_force): (Vec<_>, Vec<_>) =
-        values.into_iter().map(|(act, name, in_force)| ((Mark::Act(act.into()), name.into()), in_force)).unzip();
-    Line::values("", buttons, in_force.iter().position(|in_force| *in_force))
+/// Only the saved option is visible until the user opens the row.
+fn select<A: From<Choice>>(name: &str, values: impl IntoIterator<Item = (Choice, impl Into<String>, bool)>) -> Line<A> {
+    let mut selected = None;
+    let options = values
+        .into_iter()
+        .enumerate()
+        .map(|(i, (action, label, current))| {
+            if current {
+                selected = Some(i)
+            }
+            (Mark::Act(action.into()), label.into())
+        })
+        .collect();
+    Line::values(name, options, selected)
+}
+
+fn switch<A: From<Choice>>(name: &str, on: bool, action: fn(bool) -> Choice) -> Line<A> {
+    Line::Switch {
+        mark: Mark::Act(action(!on).into()),
+        other: Mark::Act(action(on).into()),
+        name: name.into(),
+        on,
+        source: None,
+    }
 }
 
 pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line<A>> {
-    let profile = page.profile;
-    let group_defaults = page.group_defaults && profile.is_some();
     let mut lines = Vec::new();
-    if !group_defaults {
-        lines.extend([Line::Heading("Appearance".into()), Line::setting("Theme")]);
-        lines.push(values(page.themes.iter().map(|look| {
-            let name = match look {
-                ThemeChoice::Terminal => page.own_colors,
-                ThemeChoice::Omarchy => look.label(),
-            };
-            (Choice::Theme(*look), name, page.theme == *look)
-        })));
+    let shown = if page.group_defaults {
+        let Some(profile) = page.profile else { return vec![Line::Said("Group defaults are unavailable.".into())] };
+        profile.group.over(Values::initial())
+    } else {
+        lines.push(Line::Heading("Appearance".into()));
+        lines.push(select(
+            "Theme",
+            page.themes.iter().map(|look| {
+                let name = match look {
+                    ThemeChoice::Terminal => page.own_colors,
+                    ThemeChoice::Omarchy => look.label(),
+                };
+                (Choice::Theme(*look), name, page.theme == *look)
+            }),
+        ));
         lines.extend(page.notifications);
-    }
-    if let Some(profile) = profile {
-        lines.push(Line::Heading("Shared preferences".into()));
-        lines.push(Line::setting("Editing"));
-        let edited = [(false, "This machine"), (true, "Group defaults")];
-        lines.push(values(edited.map(|(group, name)| (Choice::EditGroup(group), name, group_defaults == group))));
-        if !group_defaults && !page.presets.is_empty() {
-            lines.push(Line::setting("Preset for this machine"));
+        if let Some(profile) = page.profile.filter(|_| !page.presets.is_empty()) {
             let none = (Choice::FollowPreset(None), "No preset".to_owned(), profile.preset.is_none());
             let presets = page.presets.iter().enumerate().map(|(index, name)| {
                 let followed = profile.preset.as_ref().is_some_and(|(current, _)| current == name);
                 (Choice::FollowPreset(Some(index)), fit.one_line(name), followed)
             });
-            lines.push(values([none].into_iter().chain(presets)));
+            lines.push(select("Preset", [none].into_iter().chain(presets)));
         }
-        if !group_defaults {
-            lines.push(Line::Said("Manage presets with lithium preferences --help".into()));
-        }
-    }
-    // Editing the group's defaults shows them, and else what is in force here.
-    let shown = match profile.filter(|_| group_defaults) {
-        Some(profile) => profile.group.over(page.in_force),
-        None => page.in_force,
+        page.in_force
     };
-    let machine = profile.filter(|_| !group_defaults);
-    // A shared preference says where its value comes from, and a machine's override of it has a button that removes it.
-    let shared = |lines: &mut Vec<Line<A>>, name: &str, key, offered: Vec<(Choice, &'static str, bool)>| {
-        let source = machine.map(|profile| fit.one_line(&profile.source(key)));
-        lines.push(Line::Setting { name: name.into(), source });
-        let overridden = machine.is_some_and(|profile| profile.overrides.get(key).is_some());
-        let reset = overridden.then_some((Choice::ResetPreference(key), "Use inherited value", false));
-        lines.push(values(offered.into_iter().chain(reset)));
+    let machine = page.profile.filter(|_| !page.group_defaults);
+    let shared = |lines: &mut Vec<Line<A>>, key, mut control| {
+        if let Line::Select { source, .. } | Line::Switch { source, .. } = &mut control {
+            *source = machine.map(|profile| fit.one_line(&profile.source(key)));
+        }
+        lines.push(control);
+        if let Some(profile) = machine.filter(|profile| profile.overrides.get(key).is_some()) {
+            let inherited = profile.preset.as_ref().filter(|(_, values)| values.get(key).is_some()).map_or_else(
+                || "Use group default".to_owned(),
+                |(name, _)| format!("Use preset {}", fit.one_line(name)),
+            );
+            lines.push(choice(Choice::ResetPreference(key), &inherited, "", false));
+        }
     };
     lines.push(Line::Heading("Conversation".into()));
     let tool_calls = ToolCalls::ALL.map(|shown_as| {
@@ -114,32 +128,29 @@ pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line
         };
         (Choice::ToolCalls(shown_as), name, shown.tool_calls == Some(shown_as))
     });
-    shared(&mut lines, "Tool calls in chat", Preference::ToolCalls, tool_calls.into());
-    let skills = [(true, "Show"), (false, "Hide")]
-        .map(|(show, name)| (Choice::LoadedSkills(show), name, shown.loaded_skills == Some(show)));
-    shared(&mut lines, "Skills in thread details", Preference::LoadedSkills, skills.into());
+    shared(&mut lines, Preference::ToolCalls, select("Tool calls in chat", tool_calls));
+    shared(
+        &mut lines,
+        Preference::LoadedSkills,
+        switch("Show skills in thread details", shown.loaded_skills.unwrap_or(true), Choice::LoadedSkills),
+    );
     let widths = [(true, "Readable line length"), (false, "Full width")]
         .map(|(readable, name)| (Choice::Readable(readable), name, shown.readable_line_length == Some(readable)));
-    shared(&mut lines, "Thread width", Preference::ThreadWidth, widths.into());
+    shared(&mut lines, Preference::ThreadWidth, select("Thread width", widths));
     lines.push(Line::Heading("Sidebar".into()));
     let listings = [(false, "With active threads"), (true, "Every project")]
         .map(|(every, name)| (Choice::EveryProject(every), name, shown.every_project == Some(every)));
-    shared(&mut lines, "Projects in the list", Preference::Projects, listings.into());
+    shared(&mut lines, Preference::Projects, select("Projects in the list", listings));
     lines
 }
 
-/// The machine's defaults for new threads: `mode` and whether agents may start others in fast mode.
 pub fn threads<A: From<Choice>>(mode: RuntimeMode, agents_start_fast: bool) -> Vec<Line<A>> {
     let modes = RuntimeMode::ALL.map(|each| (Choice::Mode(each), mode_name(each), mode == each));
-    let speeds =
-        [(false, "Off"), (true, "On")].map(|(on, name)| (Choice::AgentsStartFast(on), name, agents_start_fast == on));
     vec![
         Line::Heading("New threads".into()),
-        Line::setting("Permissions"),
-        values(modes),
+        select("Permissions", modes),
         Line::Heading("Delegation".into()),
-        Line::setting("Fast mode for subagents"),
-        values(speeds),
+        switch("Fast mode for subagents", agents_start_fast, Choice::AgentsStartFast),
     ]
 }
 
@@ -187,11 +198,126 @@ impl Host {
     }
 }
 
+pub fn unavailable<A: From<Choice>>(machine: Machine, hosts: &[Host]) -> Option<Vec<Line<A>>> {
+    let Some(host) = hosts.iter().find(|host| host.machine == machine) else {
+        return Some(vec![Line::Said("Machine unavailable.".into())]);
+    };
+    if let Some(reason) = host.unavailable() {
+        return Some(vec![Line::Said(reason.into())]);
+    }
+    host.accounts.is_none().then(|| vec![choice(Choice::Connect(machine), "Connect to machine", "", false)])
+}
+
+/// A missing member remains the selected destination. Neither a removal nor a new list can select another machine.
+pub fn switcher<A: From<Choice>>(machine: Machine, hosts: &[Host], fit: &dyn Fit) -> Line<A> {
+    let members = hosts.iter().filter(|host| host.machine != Machine::HERE);
+    let missing = !members.clone().any(|host| host.machine == machine);
+    let options = members.map(|host| (Choice::Remote(host.machine), fit.one_line(&host.name), host.machine == machine));
+    let unavailable = missing.then(|| (Choice::Remote(machine), "Unavailable machine".into(), true));
+    select("Remote machine", options.chain(unavailable))
+}
+
+fn open<A: From<Choice>>(section: Section) -> Line<A> {
+    choice(Choice::Open(section), section.name(), "", false)
+}
+
+/// Both apps construct the same machine page. Opening it does not start a provider or contact another machine.
+pub fn overview<A: From<Choice>>(
+    page: Section,
+    remote: Option<Machine>,
+    hosts: &[Host],
+    fit: &dyn Fit,
+) -> Vec<Line<A>> {
+    let mut lines = Vec::new();
+    let machine = match page {
+        Section::Local => {
+            lines.extend(INTERFACE.iter().copied().map(open));
+            Machine::HERE
+        }
+        Section::Group => {
+            for &section in GROUP {
+                if section == Section::Environments {
+                    lines.push(Line::Heading("Machines".into()))
+                }
+                if section == Section::Defaults {
+                    lines.push(Line::Heading("Shared settings".into()))
+                }
+                if section == Section::Environments {
+                    lines.push(choice(Choice::Open(section), section.name(), "Form, join or manage a group", false));
+                } else {
+                    lines.push(open(section))
+                }
+            }
+            return lines;
+        }
+        Section::Remote => {
+            let Some(machine) = remote else {
+                for host in hosts.iter().filter(|host| host.machine != Machine::HERE) {
+                    let state = if host.dormant {
+                        ""
+                    } else if host.up {
+                        "Connected"
+                    } else {
+                        "No direct connection"
+                    };
+                    lines.push(choice(Choice::Remote(host.machine), &fit.one_line(&host.name), state, false));
+                }
+                if lines.is_empty() {
+                    lines.push(Line::Said("No remote machines. Open Group to form or join a group.".into()));
+                }
+                return lines;
+            };
+            lines.push(switcher(machine, hosts, fit));
+            machine
+        }
+        _ => return lines,
+    };
+    let Some(host) = hosts.iter().find(|host| host.machine == machine) else {
+        lines.push(Line::Said("Machine unavailable.".into()));
+        return lines;
+    };
+    lines.push(Line::Heading("Agents".into()));
+    if !host.controller {
+        for &section in AGENTS {
+            if section == Section::Providers {
+                let summary = host
+                    .accounts
+                    .as_ref()
+                    .map(|accounts| {
+                        accounts
+                            .iter()
+                            .filter(|a| a.is_first() && a.enabled)
+                            .map(|a| provider_name(&a.provider))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| host.summary());
+                lines.push(choice(Choice::Open(section), section.name(), fit.one_line(&summary), false));
+            } else {
+                lines.push(open(section));
+            }
+            if section == Section::Accounts {
+                let state = if host.accounts.is_some() {
+                    fit.one_line(&proxies::summary(&host.proxies))
+                } else {
+                    String::new()
+                };
+                lines.push(choice(Choice::Proxies(machine), "Proxies", state, false));
+            }
+        }
+    }
+    lines.push(open(Section::Configuration));
+    lines.push(Line::Heading("System".into()));
+    lines.extend(SYSTEM.iter().copied().map(open));
+    lines
+}
+
 /// What the providers page shows.
 pub struct Providers<'a, T> {
     pub hosts: &'a [Host],
     pub sign_ins: &'a SignIns<T>,
-    /// The conversation's machine, whose writer the picker changes.
+    /// The machine named in Settings, independent of the conversation.
     pub on: Machine,
     /// The model that writes titles and commit messages on `on`, once its daemon has said.
     pub writer: Option<&'a WriterOffer>,
@@ -204,12 +330,11 @@ pub struct Providers<'a, T> {
 }
 
 pub fn providers<A: From<Choice>, T>(page: &Providers<'_, T>, fit: &dyn Fit) -> Vec<Line<A>> {
-    let mut lines = Vec::new();
-    for host in page.hosts {
-        lines.push(Line::Heading(host.name.clone()));
-        lines.extend(page.switches(host, fit));
-        lines.extend(page.options(host, fit));
-    }
+    let Some(host) = page.hosts.iter().find(|host| host.machine == page.on) else {
+        return vec![Line::Said("Machine unavailable.".to_owned())];
+    };
+    let mut lines = page.switches(host, fit);
+    lines.extend(page.options(host, fit));
     lines
 }
 
@@ -290,8 +415,6 @@ impl<T> Providers<'_, T> {
         }
         let Some(accounts) = &host.accounts else { return lines };
         lines.push(choice(Choice::Accounts(host.machine), "Launch options", "Accounts, presets and arguments", false));
-        let found = fit.one_line(&proxies::summary(&host.proxies));
-        lines.push(choice(Choice::Proxies(host.machine), "Proxies", found, false));
         if host.machine == self.on {
             lines.push(choice(Choice::Writer, "Text generation model", writes(self, accounts, fit), false));
         }
