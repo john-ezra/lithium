@@ -1,68 +1,128 @@
-//! How the list draws: its bar, its rows as [`lithium_client::listing::ordered`] gives them with what each says, and
-//! the status line at its foot. A click on a row chooses it and does what enter does.
+//! How the list draws, from the look's parts: its head, its rows as [`lithium_client::listing::ordered`] gives them
+//! with what each says, and the status line at its foot. A click on a row chooses it and does what enter does.
+//!
+//! A row is a mark, its words, and at its right what else it says, quiet and small. The words give way where room
+//! runs out, so that what is at the right still shows: a row's title is cut first, down to its least, and then the
+//! names beside it, which are as long as whoever named them made them. What the list says in a word of its own is
+//! never cut.
 
 use super::{Threads, WORDS_FROM, current_draft};
 use crate::daemons::Daemons;
+use crate::feature::Ask;
+use crate::keys::{self, Command, entry_of};
 use crate::listing::Listed;
-use crate::look::{self, LINE, Look, MARGIN, UNIT, one_line};
-use crate::parts;
+use crate::look::{self, EMPHASIS, Look, ROW, SMALL, SMALL_LINE, UNIT, one_line};
+use crate::parts::{self, Icon, Lit};
 use crate::shown::Showing;
 use gpui::{
-    AnyElement, App, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
-    prelude::*, px,
+    AnyElement, App, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Stateful, Styled, div,
+    prelude::*,
 };
+use lithium_client::data::ThreadState;
 use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
 use lithium_client::models::provider_name;
+use lithium_client::palette::Tone;
 use lithium_client::standing::{ThreadStanding, pull_requests_word, running_badge};
 use lithium_client::thread_list::branch_named;
 use lithium_client::unsent::DraftOf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The line down the left of the page's row, as wide as the terminal's.
-const BAR: f32 = 3.;
+/// The least of a row's title that shows, however much stands at its right: about eight letters.
+const TITLE_LEAST: gpui::Pixels = gpui::px(56.);
 
-/// The width of a row's state, a word or a mark.
-const STATE_WORD: f32 = 68.;
-const STATE_MARK: f32 = 20.;
+/// The most a name beside a thread's title takes, so that a long one does not crowd out the short ones beside it.
+const NAME_MOST: gpui::Pixels = gpui::px(96.);
+
+/// Between one group of rows and the next.
+const APART: gpui::Pixels = gpui::px(14.);
+
+/// What the icon of a thread whose terminal is open stands for.
+const TERMINAL_OPEN: &str = "terminal open";
+
+/// A row's words: they take the room the rest of the row leaves, and are cut where that runs out.
+fn title(text: String) -> Div {
+    div().flex_1().min_w(TITLE_LEAST).truncate().child(text)
+}
+
+/// A word of the list's own at a row's right, whole however little room there is.
+fn word(text: String, ink: gpui::Hsla, cx: &App) -> Div {
+    parts::aside(text, cx).flex_none().text_color(ink)
+}
+
+/// A name at a row's right, which its user chose the length of: cut where even the title's least has no room.
+fn name(text: String, ink: gpui::Hsla, cx: &App) -> Div {
+    parts::aside(text, cx).min_w_0().truncate().text_color(ink)
+}
+
+/// A figure at a row's right, its digits as wide as each other.
+fn figure(count: impl ToString, ink: gpui::Hsla, cx: &App) -> Div {
+    word(count.to_string(), ink, cx).font_features(look::tabular())
+}
+
+/// How many of something a thread has running: its icon, small, and the figure.
+fn running(drawn: Icon, count: u32, ink: gpui::Hsla, cx: &App) -> Div {
+    let drawn = parts::small_icon(drawn, ink);
+    div().flex_none().flex().items_center().gap(UNIT * 0.75).child(drawn).child(figure(count, ink, cx))
+}
 
 impl Threads {
-    /// The title, and how many rows are asking that the page does not show.
-    pub(super) fn bar(&self, keyed: bool, cx: &App) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
+    /// The head: the title, how many rows ask that the page does not show, and its buttons. Under them, where a
+    /// machine is down, each that is and how, on as many lines as they take: a machine is named as long as its user
+    /// named it.
+    pub(super) fn head(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let read = Listed::of(cx);
-        let asking = listing::asking_besides(read.list(), read.family(), None);
         let title = if self.archive { "Archived threads" } else { "Projects" };
         let roster = read.snapshot().roster();
         let down = Daemons::global(cx).down_words(cx).into_iter().map(|(machine, word, tone)| {
             let said = roster.paired_name(machine).map_or_else(|| word.to_owned(), |name| format!("{name} {word}"));
-            (said, look::tone(tone, cx))
+            parts::tag(tone, cx).flex_shrink(1.).min_w_0().child(div().min_w_0().truncate().child(said))
         });
-        let asking = (asking > 0).then(|| (format!("{asking} asking"), colors.warning));
-        let status = down.chain(asking).enumerate().flat_map(|(at, (said, color))| {
-            let between = (at > 0).then(|| div().text_color(colors.muted).child(" · "));
-            between.into_iter().chain([div().text_color(color).child(said)])
-        });
-        div()
-            .px(MARGIN)
+        let down: Vec<Div> = down.collect();
+        let asking = listing::asking_besides(read.list(), read.family(), None);
+        let asking = (asking > 0).then(|| parts::tag(Tone::Warning, cx).child(format!("{asking} asking")));
+        let buttons = [(Icon::Search, Command::Palette), (Icon::New, Command::NewThread)]
+            .map(|(drawn, command)| self.button(drawn, command, cx));
+        let line = div()
+            .h(ROW + UNIT * 2.)
+            .pl(UNIT * 2.)
+            .pr(UNIT / 2.)
             .flex()
-            .justify_between()
-            .child(look::heading(title).text_color(if keyed { colors.accent } else { colors.foreground }))
-            .child(div().flex().children(status))
+            .items_center()
+            .gap(UNIT * 2.)
+            .child(look::heading(title).flex_none())
+            .child(div().flex_1().min_w_0().flex().children(asking))
+            .child(div().flex_none().flex().gap(UNIT / 2.).children(buttons));
+        div().flex_none().mb(UNIT).child(line).when(!down.is_empty(), |head| {
+            head.child(div().px(UNIT * 2.).pb(UNIT).flex().flex_wrap().gap(UNIT).children(down))
+        })
+    }
+
+    /// One of the head's buttons. A click runs its command where the keys are, as its key would, and leaves the keys
+    /// there: a new thread started from the page starts in the page's project, as its key starts it.
+    fn button(&self, drawn: Icon, command: Command, cx: &mut Context<Self>) -> Stateful<Div> {
+        let entry = entry_of(command);
+        let key = keys::bindings(cx).key_of(command, |other| other == command);
+        parts::icon_button(entry.hint, drawn, entry.hint, key, cx)
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(command))))
     }
 
     /// The status line, where it says something, while the list has the keys, as the terminal interface shows it.
     pub(super) fn foot(&self, keyed: bool, cx: &App) -> Option<impl IntoElement> {
         // While it asks, the question says it.
         let said = self.said.as_ref().filter(|_| keyed && !self.questioning())?;
-        let colors = Look::global(cx).colors;
-        Some(
-            div()
-                .px(MARGIN)
-                .line_height(LINE)
-                .text_color(if said.refusing { colors.error } else { colors.muted })
-                .child(said.text.clone()),
-        )
+        Some(div().flex_none().px(UNIT * 2.).py(UNIT * 2.).child(self.said_line(&said.text, said.refusing, cx)))
+    }
+
+    /// What the list says of what it did, or would not do: small, and a refusal in the color of one.
+    pub(super) fn said_line(&self, text: &str, refusing: bool, cx: &App) -> Div {
+        let look = Look::global(cx);
+        let ink = if refusing { look.colors.error } else { look.colors.muted };
+        div().text_size(SMALL).line_height(SMALL_LINE).text_color(ink).child(text.to_owned())
     }
 
     pub(super) fn rows(&mut self, keyed: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -77,43 +137,36 @@ impl Threads {
             () => None,
         };
         if let Some(empty) = empty {
-            let colors = Look::global(cx).colors;
-            let lines = empty.iter().zip([colors.foreground, colors.muted]);
-            let lines = lines.map(|(said, color)| div().text_color(color).line_height(LINE).child(*said));
-            return div().px(MARGIN).children(lines).into_any_element();
+            // What an empty list says: a line in a row's own ink, and under it what follows from it, as a note.
+            let rest = Look::global(cx).tones.rest;
+            let lines = empty.iter().enumerate().map(|(at, said)| match at {
+                0 => div().h(ROW).flex().items_center().text_color(rest).child(*said),
+                _ => parts::aside(*said, cx),
+            });
+            return div().px(UNIT * 2.).children(lines).into_any_element();
         }
         let narrow = self.wide < WORDS_FROM;
         let page = Showing::global(cx).page();
         let open = listing::row_shown(read.list(), read.family(), page.thread())
             .map(Spot::Thread)
             .or_else(|| self.drafted(&read, cx).map(|_| Spot::Draft(current_draft(&read))));
-        let chosen = self.cursor.filter(|_| keyed);
+        let chosen = self.cursor.filter(|_| keyed && !self.adding());
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-        let mut drawn: Vec<AnyElement> = Vec::with_capacity(rows.len() * 2);
-        let mut spots = Vec::with_capacity(rows.len());
+        // One element for each row, so that the row chosen is found among them by its place: what parts a group of
+        // rows from the one before it is that group's first row's own margin.
+        let mut drawn: Vec<AnyElement> = Vec::with_capacity(rows.len());
         for (at, row) in rows.iter().enumerate() {
             let spot = row.spot();
-            if matches!(row, Row::Settled { .. }) {
-                // The shelf and the rows after it sit at the foot of the column where there is room.
-                drawn.push(div().flex_grow(1.).min_h(UNIT * 2.).into_any_element());
-            } else if matches!(row, Row::Project(_)) && at > 0 {
-                drawn.push(div().h(UNIT * 2.).flex_none().into_any_element());
-            }
-            let said = self.row(&read, row, Some(spot) == open, narrow, now, cx);
-            let colors = Look::global(cx).colors;
-            let is_open = Some(spot) == open;
-            let line = div()
+            // The row the keys are on is told from the page's, which it may also be.
+            let lit = match () {
+                () if Some(spot) == chosen => Lit::Marked,
+                () if Some(spot) == open => Lit::Chosen,
+                () => Lit::No,
+            };
+            let said = self.row(&read, row, at, lit, Some(spot) == open, narrow, now, cx);
+            let line = parts::row(lit, cx)
                 .id(("row", at))
-                .flex()
                 .flex_none()
-                .items_center()
-                .h(LINE + UNIT)
-                .pl(MARGIN - px(BAR))
-                .pr(MARGIN)
-                .border_l(px(BAR))
-                .border_color(if is_open { colors.accent } else { colors.surface.opacity(0.) })
-                .when(is_open, |line| line.bg(colors.raised))
-                .when(Some(spot) == chosen, |line| line.bg(colors.highlight))
                 .relative()
                 .cursor_pointer()
                 .on_mouse_down(
@@ -133,8 +186,12 @@ impl Threads {
                 )
                 .child(said)
                 .children(self.menu(spot, cx));
-            drawn.push(line.into_any_element());
-            spots.push(spot);
+            drawn.push(match row {
+                // The shelf and the rows after it sit at the foot of the column where there is room.
+                Row::Settled { .. } => div().flex_none().mt_auto().pt(APART).child(line).into_any_element(),
+                Row::Project(_) if at > 0 => line.mt(APART).into_any_element(),
+                _ => line.into_any_element(),
+            });
         }
         div()
             .id("rows")
@@ -148,17 +205,27 @@ impl Threads {
             .into_any_element()
     }
 
-    /// What a row says.
-    fn row(&self, read: &Listed, row: &Row, is_open: bool, narrow: bool, now: u64, cx: &App) -> AnyElement {
+    /// What a row says, laid in the row's line: it is the `nth` of the rows, and `lit` says how it stands among them.
+    #[expect(clippy::too_many_arguments, reason = "what a row says follows from each of these, and from nothing else")]
+    fn row(
+        &self,
+        read: &Listed,
+        row: &Row,
+        nth: usize,
+        lit: Lit,
+        is_open: bool,
+        narrow: bool,
+        now: u64,
+        cx: &App,
+    ) -> Div {
         let look = Look::global(cx);
-        let colors = look.colors;
-        let muted = |text: String| div().flex_none().pl(UNIT * 2.).text_color(colors.muted).child(text);
-        let state = |text: &'static str, color| {
-            let wide = if narrow { STATE_MARK } else { STATE_WORD };
-            div().w(px(wide)).flex_none().text_color(color).child(text)
-        };
-        let title = |text: String| {
-            div().flex_1().min_w(px(48.)).overflow_hidden().text_ellipsis().whitespace_nowrap().child(text)
+        let (colors, quiet) = (look.colors, lit.note(cx));
+        // In the row's own line, an icon's gap apart, cut where the row ends.
+        let line = div().flex_1().min_w_0().h_full().flex().items_center().gap(UNIT * 2.).overflow_hidden();
+        // The head of a group of rows: its name smaller and in the medium weight, as a label is.
+        let label = |name: String| {
+            let ink = if lit == Lit::No { colors.muted } else { lit.ink(cx) };
+            title(name).text_size(SMALL).font_weight(EMPHASIS).text_color(ink)
         };
         match row {
             Row::Draft(id) => {
@@ -168,68 +235,82 @@ impl Threads {
                     None => one_line(&read.snapshot().draft(DraftOf::New).text),
                 };
                 let named = if typed.is_empty() { "New thread".to_owned() } else { typed };
-                let line = div()
-                    .flex()
-                    .w_full()
-                    .child(state(if narrow { "✎" } else { "draft" }, colors.muted))
-                    .child(title(named));
-                line.into_any_element()
+                line.child(parts::icon(Icon::Draft, quiet))
+                    .child(title(named).when(is_open, |named| named.font_weight(EMPHASIS)))
+                    .when(!narrow, |line| line.child(parts::tag(Tone::Muted, cx).child("draft")))
             }
             Row::Project(group) => {
                 let removing = group.members().any(|(at, _)| read.snapshot().removing(at));
                 let roster = read.snapshot().roster();
                 let on = group.placed(&roster);
-                let line = div()
-                    .flex()
-                    .w_full()
-                    .child(title(one_line(group.title())).font_weight(FontWeight::SEMIBOLD))
-                    .when(!on.is_empty(), |line| line.child(muted(on)))
-                    .when(removing, |line| line.child(muted("removing".to_owned())));
-                line.into_any_element()
+                line.child(parts::icon(Icon::Folder, quiet))
+                    .child(label(one_line(group.title())))
+                    .when(!on.is_empty(), |line| line.child(name(one_line(&on), quiet, cx)))
+                    .when(removing, |line| line.child(parts::tag(Tone::Muted, cx).child("removing")))
             }
             Row::Settled { count, open } => {
-                let shelf = format!("{} Settled {count}", if *open { "▾" } else { "▸" });
-                div().text_color(colors.muted).child(shelf).into_any_element()
+                let fold = if *open { Icon::Unfolded } else { Icon::Folded };
+                line.child(parts::icon(fold, quiet)).child(label("Settled".to_owned())).child(figure(count, quiet, cx))
             }
             Row::Thread { machine, thread, project } => {
                 let at = ThreadAt::new(*machine, thread.id);
                 let activity = read.family().activity(read.list(), at);
-                // Reading a reply reveals whatever still runs.
-                let stands = match narrow && thread.unseen {
-                    true => ThreadStanding::Done,
-                    false => ThreadStanding::listed(
-                        thread,
-                        &activity,
-                        read.list().activity_current(at.machine),
-                        self.deleting.contains(&at),
-                    ),
+                let stands = ThreadStanding::listed(
+                    thread,
+                    &activity,
+                    read.list().activity_current(at.machine),
+                    self.deleting.contains(&at),
+                );
+                // The one mark a row has is how it stands. What only still runs beside the thread is told at the right
+                // too, so a reply not yet read comes before it, and a terminal left open, which is no news of the
+                // thread, leaves the mark's place empty.
+                let mark = match stands {
+                    ThreadStanding::Running | ThreadStanding::TerminalOpen if thread.unseen => ThreadStanding::Done,
+                    ThreadStanding::TerminalOpen => ThreadStanding::In(ThreadState::Idle),
+                    stands => stands,
                 };
-                let stood = match narrow {
-                    true => div().w(px(STATE_MARK)).flex_none().child(parts::mark(stands, cx)),
-                    false => state(stands.word(), look::tone(stands.tone(), cx)),
-                };
-                let running = running_badge(activity.tasks, activity.commands, narrow);
+                let terminal = (stands == ThreadStanding::TerminalOpen).then(|| {
+                    let open = div().id(("terminal", nth)).flex_none().child(parts::small_icon(Icon::Terminal, quiet));
+                    open.tooltip(parts::tip(TERMINAL_OPEN, None::<String>))
+                });
+                // How it stands in a word too, where there is room for words, and always of a thread that asks.
+                let asks = stands == ThreadStanding::In(ThreadState::Asking);
+                let tells = stands != ThreadStanding::In(ThreadState::Idle);
+                let stood = (asks || (!narrow && tells)).then(|| parts::tag(stands.tone(), cx).child(stands.word()));
+                let counts = [(Icon::Agents, activity.tasks), (Icon::Terminal, activity.commands)];
+                let counts: Vec<Div> = counts
+                    .into_iter()
+                    .filter(|(_, count)| *count > 0)
+                    .map(|(drawn, count)| running(drawn, count, quiet, cx))
+                    .collect();
+                // With the words the icons stand in for.
+                let counts = (!counts.is_empty()).then(|| {
+                    let words = running_badge(activity.tasks, activity.commands, false);
+                    let run = div().id(("running", nth)).flex_none().flex().items_center().gap(UNIT * 1.5);
+                    run.children(counts).tooltip(parts::tip(words, None::<String>))
+                });
                 let kept = listing::kept(&thread.place, now);
                 let pulls = thread.pull_request.map(pull_requests_word);
                 let branch = one_line(&branch_named(thread.head.as_ref(), thread.worktree));
                 let named = one_line(&thread.title);
                 let named = match named.is_empty() {
-                    true => title("new thread".to_owned()).text_color(colors.muted),
+                    true => title("new thread".to_owned()).text_color(quiet),
                     false => title(named),
                 };
-                let line = div()
-                    .flex()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(stood)
-                    .child(named.when(is_open, |named| named.font_weight(FontWeight::SEMIBOLD)))
-                    .when_some(*project, |line, project| line.child(muted(one_line(project))))
-                    .when(!running.is_empty(), |line| line.child(muted(running)))
-                    .when(!kept.is_empty(), |line| line.child(muted(kept)))
-                    .when_some(pulls, |line, (word, tone)| line.child(muted(word).text_color(look::tone(tone, cx))))
-                    .when(!narrow && !branch.is_empty(), |line| line.child(muted(branch)))
-                    .when(!narrow, |line| line.child(muted(one_line(provider_name(&thread.agent)))));
-                line.into_any_element()
+                // A reply not yet read is drawn in the full ink, as the page's own row is.
+                let named = named.when(thread.unseen && lit == Lit::No, |named| named.text_color(colors.foreground));
+                line.child(parts::mark(mark, cx))
+                    .child(named.when(is_open, |named| named.font_weight(EMPHASIS)))
+                    .when_some(*project, |line, project| {
+                        line.child(name(one_line(project), quiet, cx).max_w(NAME_MOST))
+                    })
+                    .children(terminal)
+                    .children(counts)
+                    .when(!kept.is_empty(), |line| line.child(word(kept, quiet, cx)))
+                    .when_some(pulls, |line, (said, tone)| line.child(word(said, look::tone(tone, cx), cx)))
+                    .when(!narrow && !branch.is_empty(), |line| line.child(name(branch, quiet, cx).max_w(NAME_MOST)))
+                    .when(!narrow, |line| line.child(word(one_line(provider_name(&thread.agent)), quiet, cx)))
+                    .children(stood)
             }
         }
     }

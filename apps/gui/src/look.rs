@@ -123,7 +123,6 @@ pub struct Tones {
     #[expect(dead_code, reason = "the tones are given whole, and the window's frame sinks nothing into a pane")]
     pub well: Hsla,
     /// Where typing goes, and what the user wrote.
-    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
     pub field: Hsla,
     /// The message box.
     #[expect(dead_code, reason = "the tones are given whole, and the message box is no part of the window's frame")]
@@ -142,7 +141,6 @@ pub struct Tones {
     /// The edge of what has the keys.
     pub keyed: Hsla,
     /// The glow outside that edge, around what is typed into.
-    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
     pub glow: Hsla,
     /// A row's words at rest, a step back from the foreground that the chosen row is drawn in.
     pub rest: Hsla,

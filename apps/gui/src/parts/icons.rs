@@ -58,6 +58,8 @@ macro_rules! icons {
 
 // In the order of the alphabet, so that two added in different changes seldom land on the same line.
 icons! {
+    /// What a thread has running under it: its subagents.
+    Agents = lucide!("corner-down-right"),
     /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
     Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
     /// A thread that asks.
@@ -72,20 +74,32 @@ icons! {
     Chat = lucide!("messages-square"),
     /// A thread being deleted.
     Deleting = lucide!("trash"),
+    /// A new thread not yet started.
+    Draft = lucide!("pencil"),
     /// A pane with nothing in it yet.
     Empty = lucide!("square-dashed"),
     /// A thread that failed.
     Failed = lucide!("circle-x"),
     /// A file's pane.
     File = lucide!("file-text"),
+    /// A group of rows put away, which a click shows.
+    Folded = lucide!("chevron-right"),
+    /// A project, and a folder of a machine.
+    Folder = lucide!("folder"),
+    /// The button that starts something new.
+    New = lucide!("plus"),
     /// A pull request's pane.
     PullRequest = lucide!("git-pull-request"),
     /// The ring a working thread's arc turns on.
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
+    /// The button that opens search.
+    Search = lucide!("search"),
     /// The button that opens Settings.
     Settings = lucide!("settings-2"),
-    /// A terminal's pane, and a thread whose terminal is open.
+    /// A terminal's pane, a thread whose terminal is open, and the commands a thread left running.
     Terminal = lucide!("square-terminal"),
+    /// A group of rows shown, which a click puts away.
+    Unfolded = lucide!("chevron-down"),
     /// A thread whose standing is not known.
     Unknown = lucide!("circle-question-mark"),
     /// A thread with a reply not yet read.

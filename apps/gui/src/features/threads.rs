@@ -15,7 +15,7 @@ use crate::feature::KeyState;
 use crate::feature::{Ask, Feature, Heard, Place, View, Word};
 use crate::keys::{self, Command, Hint};
 use crate::listing::Listed;
-use crate::look::{self, MARGIN, UNIT};
+use crate::look::{self, UNIT};
 use crate::preferences;
 use crate::shown::Showing;
 use actions::Awaiting;
@@ -495,7 +495,7 @@ impl Render for Threads {
         // answers there is nothing to list, and the page says why.
         let body = match daemons.link() {
             _ if daemons.client().is_some() => self.rows(keyed, cx).into_any_element(),
-            Link::Starting => look::note("Linking to the daemon", cx).px(MARGIN).into_any_element(),
+            Link::Starting => look::note("Linking to the daemon", cx).px(UNIT * 2.).into_any_element(),
             Link::Down(_) | Link::Linked => div().into_any_element(),
         };
         let measured = cx.entity().downgrade();
@@ -513,17 +513,17 @@ impl Render for Threads {
         )
         .absolute()
         .size_full();
+        // The shell keeps the window's margin about the column, so what it holds runs from edge to edge of its room:
+        // a row's fill as wide as the buttons under the list, and its words in line with theirs.
         div()
             .track_focus(&self.focus)
             .relative()
             .size_full()
-            .py(MARGIN)
             .flex()
             .flex_col()
-            .gap(UNIT * 2.)
             .on_mouse_down(MouseButton::Left, cx.listener(|threads, _, window, cx| window.focus(&threads.focus, cx)))
             .child(measure)
-            .child(self.bar(keyed, cx))
+            .child(self.head(cx))
             .children(self.question(cx))
             .child(body)
             .children(self.foot(keyed, cx))
