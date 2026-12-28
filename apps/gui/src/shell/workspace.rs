@@ -447,7 +447,8 @@ impl Shell {
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
-            .map(|(pane, area)| {
+            .enumerate()
+            .map(|(at, (pane, area))| {
                 let pane = *pane;
                 let said = match pane {
                     Pane::Thread => None,
@@ -464,7 +465,9 @@ impl Shell {
                 };
                 let foot = self.pane_keys(pane, pane == footed, area, window, cx);
                 let width = px(f32::from(area.width));
-                let holds = div().relative().size_full().flex().flex_col();
+                // What the shell draws in a pane, its head and its keys, is named apart from the same in the next
+                // pane, or a click on a key or a choice would reach only the pane drawn first.
+                let holds = div().id(("pane", at)).relative().size_full().flex().flex_col();
                 let holds = match pane {
                     Pane::Thread => {
                         let holds = holds.child(self.features.page());
@@ -534,9 +537,9 @@ impl Shell {
     /// The head of a pane beside the thread: its kind's icon, its name, what its view says of it, and at the right
     /// what its view says there, a key in its chip, then the choice its view offers and how what it shows stands. A
     /// name too long for the head gives way to them, down to a least, and then what is said is left out from the
-    /// last; the choice and the standing stay. One that asks is named in the warning's color. A click on it gives
-    /// the pane the keys, on a key does what the key does, and on the choice turns the view to the value clicked; a
-    /// right click opens its pane menu.
+    /// last; the choice and the standing stay, the standing's words cut where they would take the name's least. One
+    /// that asks is named in the warning's color. A click on it gives the pane the keys, on a key does what the key
+    /// does, and on the choice turns the view to the value clicked; a right click opens its pane menu.
     fn head(&self, pane: PaneOf, said: PaneBar, width: Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let look = Look::global(cx);
         let (colors, sans) = (look.colors, look.sans.clone());
@@ -551,14 +554,20 @@ impl Shell {
             window.text_system().shape_line(title.clone().into(), TEXT, &[run], None).width
         };
         let (gap, between) = (UNIT * 2.5, UNIT * 3.);
-        // The choice and the standing, which always show, each with the room before it.
-        let choice = said.choice.as_ref().map(|choice| parts::choice_wide(&choice.values, window, cx));
+        // What the head has beside its own room and the icon.
+        let within = width - MARGIN - UNIT * 3. - look::ICON - gap * 2.;
+        // The choice and the standing, which always show, each with the room before it. The standing has at most what
+        // the title at its least and the choice leave, and its words are cut to that, as a thread waiting on a long
+        // command's are.
+        let choice = said.choice.as_ref().map(|choice| parts::choice_wide(&choice.values, window, cx) + between);
+        let choice = choice.unwrap_or_default();
+        let standing_most = (within - titled.min(TITLE_LEAST) - choice - between).max(px(0.));
         let standing = said.standing.as_ref();
         let standing = standing.map(|stands| parts::pill_wide(&stands.words, stands.mark.is_some(), window, cx));
-        let stays = [choice, standing].into_iter().flatten().fold(px(0.), |sum, wide| sum + wide + between);
-        // What the head has for the parts at its right, beside its own room, the icon and what stays: `room` beside
-        // the whole title, and `most` once the title has given way as far as it does.
-        let room = width - MARGIN - UNIT * 3. - look::ICON - titled - gap * 2. - stays;
+        let stays = choice + standing.map_or(px(0.), |wide| wide.min(standing_most) + between);
+        // What that leaves for the parts at the head's right: `room` beside the whole title, and `most` once the
+        // title has given way as far as it does.
+        let room = within - titled - stays;
         let most = room + titled - titled.min(TITLE_LEAST);
         let wide = |part: &BarPart, words: &str| match &part.key {
             Some((key, _)) => parts::hint_wide(key, words, window, cx),
@@ -615,8 +624,9 @@ impl Shell {
         });
         let standing = said.standing.map(|stands| {
             parts::pill(cx)
+                .max_w(standing_most)
                 .children(stands.mark.map(|mark| parts::small_mark(mark, cx)))
-                .child(div().text_color(look::tone(stands.tone, cx)).child(stands.words))
+                .child(div().min_w_0().truncate().text_color(look::tone(stands.tone, cx)).child(stands.words))
         });
         let stated = div().flex_none().flex().items_center().gap(between).children(stated);
         parts::head(cx)

@@ -6,7 +6,7 @@
 //! colors, as a reply's code is, each side of the change read as one text so that a line inside a comment or a string
 //! that began lines before is colored as one.
 
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL_CODE, STROKE, TEXT, UNIT, round};
+use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL_CODE, SMALL_LINE, STROKE, TEXT, UNIT, round};
 use crate::parts::{self, Icon, Lit};
 use crate::selecting::Selecting;
 use gpui::{
@@ -132,10 +132,12 @@ impl Laid {
         let look = Look::global(cx);
         let tones = look.tones;
         match row {
-            // A band across, which stands a little off the lines of the hunk before it.
+            // A band across, which stands a little off the lines of the hunk before it, and is as high as its words
+            // take: a long line of code named after the numbers wraps, as it does in the hunk under it.
             Row::Hunk(text) => {
                 let band = div()
-                    .h(UNIT * 6.5)
+                    .min_h(UNIT * 6.5)
+                    .py(UNIT * 0.75)
                     .pl(MARGIN)
                     .pr(UNIT * 3.)
                     .flex()
@@ -144,8 +146,9 @@ impl Laid {
                     .border_b(HAIRLINE)
                     .border_color(tones.line)
                     .text_size(SMALL_CODE)
+                    .line_height(SMALL_LINE)
                     .text_color(tones.note)
-                    .child(div().min_w_0().truncate().child(SharedString::from(clean(text))));
+                    .child(div().min_w_0().child(SharedString::from(clean(text))));
                 div().when(at > 0, |row| row.pt(UNIT)).pb(UNIT).child(band).into_any_element()
             }
             Row::Said(text) => parts::instead(clean(text), false, cx).into_any_element(),
