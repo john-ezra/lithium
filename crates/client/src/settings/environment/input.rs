@@ -40,7 +40,7 @@ pub enum InputRow<'a> {
 }
 
 impl Input {
-    /// What Enter does, for the keys line.
+    /// What Enter does.
     pub fn enter(&self) -> &'static str {
         match self {
             Self::Path(_) => "add",

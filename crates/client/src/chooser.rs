@@ -936,7 +936,7 @@ impl Chooser {
         }
     }
 
-    /// The keys it takes, as the keys line names them.
+    /// The keys it takes.
     pub fn hints(&self, models: &impl Models) -> Vec<Hint> {
         let mut keys = if matches!(self.shows, Shows::Effort) && self.cursor.is_none() {
             vec![Hint::own("esc", "back")]

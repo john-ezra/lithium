@@ -7,7 +7,7 @@ use crate::keys::Hint;
 pub const TITLE: &str = "Fork from a reply";
 pub const SAID: &str = "Start a new thread that carries on the conversation through this reply's turn. This thread \
                         stays as it is.";
-/// The keys line's heading in the keys view.
+/// The heading in Keyboard shortcuts.
 pub const HERE: &str = "Here, in Fork from a reply";
 pub const KEYS: [Hint; 3] = [Hint::own("↑↓", "reply"), Hint::own("enter", "fork"), Hint::own("esc", "cancel")];
 

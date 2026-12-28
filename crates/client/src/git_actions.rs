@@ -19,7 +19,7 @@ pub const MESSAGE: &str = "Commit message (optional)";
 pub const MESSAGE_ASKS: &str = "Leave empty to auto-generate";
 /// Beside where the folder stands, on the default branch.
 pub const DEFAULT_BRANCH: &str = "Default branch";
-/// The keys line's heading in the keys view.
+/// The heading in Keyboard shortcuts.
 pub const HERE: &str = "Here, in the Git actions";
 
 /// What is known of where the folder stands.
@@ -536,7 +536,7 @@ impl Pending {
 #[derive(Debug, PartialEq, Eq)]
 struct Quick {
     label: &'static str,
-    /// What the keys line calls it.
+    /// What Keyboard shortcuts calls it.
     verb: &'static str,
     act: Option<QuickAct>,
     hint: &'static str,

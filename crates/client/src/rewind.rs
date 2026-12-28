@@ -9,7 +9,7 @@ use crate::keys::Hint;
 pub const TITLE: &str = "Edit from here?";
 pub const SAID: &str = "Rewind chat to before this message. Your prompt returns to the composer. “Revert files too” \
                         also undoes your own edits.";
-/// The keys line's heading in the keys view.
+/// The heading in Keyboard shortcuts.
 pub const HERE: &str = "Here, in Edit from here";
 pub const KEYS: [Hint; 3] = [Hint::own("↑↓", "message"), Hint::own("enter", "review"), Hint::own("esc", "cancel")];
 pub const DROPPED: &str = "The link to the daemon dropped before it said whether the thread was rewound, so your \

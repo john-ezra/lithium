@@ -790,7 +790,7 @@ impl PullRequestState {
     }
 
     /// The keys of the summary and of what it asks, the most useful first. `threads` says whether any review thread is
-    /// drawn, and `scrolls` whether the summary runs past its room. The app adds the table's keys it names after them.
+    /// drawn, and `scrolls` whether the summary runs past its room.
     pub fn hints(&self, watch: Option<bool>, scrolls: bool) -> Vec<Hint> {
         let label = |yes: bool, said: &'static str, otherwise: &'static str| if yes { said } else { otherwise };
         match &self.asking {

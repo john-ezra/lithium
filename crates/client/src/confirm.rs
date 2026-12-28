@@ -13,7 +13,7 @@ pub const QUIT: &str = "Discard all unsent work and quit?";
 /// Its choices, the safe one first.
 pub const QUIT_CHOICES: [&str; 2] = ["Keep working", "Discard and quit"];
 
-/// The keys of a choice among buttons, as the keys line names them.
+/// The keys of a choice among buttons.
 pub const KEYS: [Hint; 3] = [Hint::own("←→", "move"), Hint::own("enter", "choose"), Hint::own("esc", "back")];
 
 /// Where the key moves the mark among `count` buttons, from `at`; `None` where it is no key that moves it. With none

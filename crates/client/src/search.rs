@@ -61,7 +61,7 @@ pub struct Offered {
     pub command: Command,
     /// As the part of the app that owns it calls it.
     pub title: &'static str,
-    /// The key that runs it from there, as the keys line writes it.
+    /// The key that runs it from there.
     pub key: Option<String>,
     pub slash: Option<&'static str>,
     /// What it acts on, where that is not plain.

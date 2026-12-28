@@ -530,7 +530,7 @@ impl Choice {
         })
     }
 
-    /// What Enter does to the row, for the keys line.
+    /// What Enter does to the row.
     pub fn does(self) -> &'static str {
         match self {
             Choice::Theme(_)

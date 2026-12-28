@@ -223,7 +223,7 @@ pub fn earlier(count: usize) -> String {
 pub const PREVIOUS: &str = "‹";
 pub const NEXT: &str = "›";
 
-/// What the keys line says the keys do over a picture shown large, under its heading in the keys view.
+/// The keys available while viewing a picture at full size.
 pub const LARGE_KEYS: &str = "Here, over the image";
 
 /// A set of pictures looked through large, one at a time: the arrows go round the set, and a draft's image can be

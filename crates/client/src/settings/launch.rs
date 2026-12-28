@@ -48,7 +48,7 @@ impl LaunchAsk {
         })
     }
 
-    /// What Enter does, for the keys line. `blank` while nothing but spaces is typed.
+    /// What Enter does. `blank` while nothing but spaces is typed.
     pub fn submit(&self, blank: bool) -> &'static str {
         match self {
             Self::Preference { before, .. } if before.source.shared() && blank => "reset",

@@ -308,7 +308,7 @@ pub fn not_stopped(reason: &str) -> String {
 /// Said where a subagent could not be asked to stop.
 pub const UNREACHED: &str = "The daemon cannot be reached.";
 
-/// The keys of the agents' view, as its keys line names them.
+/// The keys of the agents' view.
 pub const KEYS: &[Hint] = &[
     Hint::own("enter", "open"),
     Hint::control("ctrl+enter", "open thread"),
