@@ -19,7 +19,9 @@ use super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane};
-use crate::look::{CODE, HAIRLINE, ICON, LINE, Look, MARGIN, READING, READING_LINE, ROW, UNIT, round, tabular};
+use crate::look::{
+    CODE, HAIRLINE, HEAD, ICON, LINE, Look, MARGIN, READING, READING_LINE, ROW, SMALL_LINE, UNIT, round, tabular,
+};
 use crate::parts::{self, Edge, Icon, Lit};
 use crate::pictures::Standing;
 use crate::preferences;
@@ -27,8 +29,8 @@ use crate::shown::PaneOf;
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext, ClipboardEntry, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, Image,
-    InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render, SharedString, Stateful,
+    App, AppContext, Bounds, ClipboardEntry, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    Image, InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
 };
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
@@ -52,6 +54,10 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd};
 use std::sync::Arc;
 
+const DRAFT_ROWS: usize = 12;
+const MENU_GAP: Pixels = px(8.);
+const MENU_PADDING: Pixels = px(6.);
+
 /// The count of a draft's images before those its strip shows, which keeps room for four figures.
 fn count_wide() -> Pixels {
     UNIT * 8.
@@ -66,6 +72,8 @@ pub(super) fn inset() -> Pixels {
 
 pub struct MessageBox {
     input: Entity<TextareaState>,
+    draft_rows: usize,
+    menu_rows: usize,
     /// The thread it writes to, a side chat's in its pane, or else the page's thread or new thread.
     thread: Option<ThreadAt>,
     /// Whose draft the box holds.
@@ -104,7 +112,7 @@ impl MessageBox {
     }
 
     fn writing(thread: Option<ThreadAt>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder(PLACEHOLDER).auto_grow(2, 12));
+        let input = cx.new(|cx| TextareaState::new(window, cx).placeholder(PLACEHOLDER).auto_grow(2, DRAFT_ROWS));
         let typing = cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, _, cx| {
             if let InputEvent::Change = event {
                 this.typed(cx);
@@ -113,6 +121,8 @@ impl MessageBox {
         let moving = cx.observe(&input, |this: &mut Self, _, cx| this.follow_menu(false, cx));
         let mut writing = Self {
             input,
+            draft_rows: DRAFT_ROWS,
+            menu_rows: MOST_SHOWN,
             thread,
             of: DraftOf::New,
             draft: Draft::default(),
@@ -280,6 +290,7 @@ impl MessageBox {
         if of != self.of {
             self.of = of;
             self.typed.clear();
+            self.fit(DRAFT_ROWS, MOST_SHOWN, cx);
         }
         let snapshot = Daemons::global(cx).snapshot();
         self.draft = snapshot.draft(of);
@@ -649,6 +660,34 @@ impl MessageBox {
         cx.emit(Ask::Say(Word::Typed));
     }
 
+    /// Centering leaves less room for suggestions. Measure it after layout, when the heights of
+    /// the attachments and controls are known, and let the text scroll before Send goes out of view.
+    fn fit_new_thread(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.input.read(cx).text_bounds() else { return };
+        let pane = window.content_mask().bounds;
+        let above = bounds.top() - pane.top() - HEAD;
+        let room = above - MENU_GAP - (MENU_PADDING + HAIRLINE) * 2.;
+        let menu = ((room / ROW).floor() as usize).clamp(1, MOST_SHOWN);
+
+        let controls = bounds.size.height - text.size.height;
+        let room = pane.size.height - HEAD - crate::home::prompt_height() - controls - SMALL_LINE;
+        let draft = ((room / READING_LINE).floor() as usize).clamp(2, DRAFT_ROWS);
+        if (draft, menu) != (self.draft_rows, self.menu_rows) {
+            cx.defer_in(window, move |this, _, cx| this.fit(draft, menu, cx));
+        }
+    }
+
+    fn fit(&mut self, draft: usize, menu: usize, cx: &mut Context<Self>) {
+        if self.draft_rows != draft {
+            self.draft_rows = draft;
+            self.input.update(cx, |input, cx| input.set_auto_grow(2, draft, cx));
+        }
+        if self.menu_rows != menu {
+            self.menu_rows = menu;
+            cx.notify();
+        }
+    }
+
     /// The menu's entries, floating above the box and as wide as it: as many as fit, the marked one lit among them; or
     /// what it says while it has none.
     fn menu_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -659,8 +698,8 @@ impl MessageBox {
             .left_0()
             .right_0()
             .bottom(relative(1.))
-            .mb(UNIT * 2.)
-            .p(UNIT * 1.5)
+            .mb(MENU_GAP)
+            .p(MENU_PADDING)
             .flex()
             .flex_col();
         if entries.is_empty() {
@@ -668,8 +707,8 @@ impl MessageBox {
             return list.child(div().h(ROW).px(UNIT * 2.).flex().items_center().child(said));
         }
         let mark = self.menu.mark();
-        let first = mark.map_or(0, |mark| mark.saturating_sub(MOST_SHOWN - 1));
-        let rows: Vec<Stateful<Div>> = (entries.iter().enumerate().skip(first).take(MOST_SHOWN))
+        let first = mark.map_or(0, |mark| mark.saturating_sub(self.menu_rows - 1));
+        let rows: Vec<Stateful<Div>> = (entries.iter().enumerate().skip(first).take(self.menu_rows))
             .map(|(at, entry)| {
                 let lit = if Some(at) == mark { Lit::Marked } else { Lit::No };
                 // What choosing it writes in the box, in the face of what is typed as written.
@@ -1154,6 +1193,10 @@ impl Render for MessageBox {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_dropped(paths, cx)));
         let placed = self.thread.is_none().then(|| placement::row(self.runs.as_ref(), cx)).flatten();
         let page = div().w_full().flex().flex_col().items_center().px(MARGIN * 2.).pb(UNIT * 2.);
-        page.children(self.goal_line(cx)).child(field).children(placed)
+        let page = page.children(self.goal_line(cx)).child(field).children(placed);
+        page.when(stands.new_thread, |page| {
+            let measure = canvas(cx.processor(Self::fit_new_thread), |_, _, _, _| {}).absolute().size_full();
+            page.relative().child(measure)
+        })
     }
 }
