@@ -144,7 +144,7 @@ impl Conversation {
         if was != item {
             self.mark_reply(was, cx);
         }
-        let said = self.ensure_reply_said(item, cx);
+        let said = self.ensure_reply_said(item, cx).map(|(said, _)| said);
         self.mark_reply(item, cx);
         if let Some(row) = self.rows.row(item) {
             self.reveal(row);

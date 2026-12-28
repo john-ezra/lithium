@@ -9,6 +9,7 @@
 //! such row: the arrows move it, Enter does what a click would and gives the keys back to the page, and Escape gives
 //! them back.
 
+use crate::conversation::SeenThread;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{self, Command, Hint, entry_of};
@@ -27,7 +28,7 @@ use lithium_client::change::ThreadChange;
 use lithium_client::client::{Notice, OfThread, Part};
 use lithium_client::conversation::skills::Loaded;
 use lithium_client::conversation::todos;
-use lithium_client::daemons::{NextMessage, Since};
+use lithium_client::daemons::Since;
 use lithium_client::data::{ItemKind, ItemState, PullRequestStanding, Thread, Todo, TodoState};
 use lithium_client::details::{
     self, Choice, Cost, Fact, Facts, Issue, Listed, PaneRow, PullRequest, Running, Section, Skill, Terminal, Workspace,
@@ -123,14 +124,6 @@ impl Skills {
     }
 }
 
-struct SeenThread {
-    at: ThreadAt,
-    revision: Revision,
-    follows: bool,
-    next: NextMessage,
-    items: usize,
-}
-
 impl Details {
     /// The mark goes on the first row that does something, or, with none, the keys go back to the page.
     fn mark(&mut self, cx: &mut Context<Self>) {
@@ -165,16 +158,6 @@ impl Details {
         }
     }
 
-    fn sync_seen(&mut self, of: Option<(ThreadAt, &OfThread, &Thread)>) {
-        self.seen = of.map(|(at, of, thread)| SeenThread {
-            at,
-            revision: of.revision(),
-            follows: of.follows(),
-            next: of.runs_next().clone(),
-            items: thread.items.len(),
-        });
-    }
-
     /// Whether a notice for the page's thread changed anything the details column draws, skipping pure open text
     /// appends to replies or thoughts.
     fn thread_changed(&mut self, at: ThreadAt, cx: &App) -> bool {
@@ -182,33 +165,18 @@ impl Details {
             self.skills = None;
             return self.seen.take().is_some();
         };
-        let revision = of.revision();
-        let follows = of.follows();
-        let next = of.runs_next();
-        let thread = of.thread();
-        let items = thread.items.len();
-        let mut skip = false;
-        if let Some(prev) = &self.seen
-            && prev.at == at
-            && prev.follows == follows
-            && prev.next == *next
-            && prev.items == items
+        let Some(prev_revision) = SeenThread::open_text_only(&mut self.seen, at, &of) else {
+            return true;
+        };
+        // Keep cached skills' revision current when they had no pending structural updates.
+        if let Some(skills) = &mut self.skills
+            && skills.at == at
+            && skills.revision == prev_revision
+            && skills.observed == of.thread().items.len()
         {
-            let since = of.since(prev.revision);
-            if crate::conversation::open_text_only(&since, &thread) {
-                skip = true;
-                // Keep cached skills' revision current when they had no pending structural updates.
-                if let Some(skills) = &mut self.skills
-                    && skills.at == at
-                    && skills.revision == prev.revision
-                    && skills.observed == items
-                {
-                    skills.revision = revision;
-                }
-            }
+            skills.revision = of.revision();
         }
-        self.seen = Some(SeenThread { at, revision, follows, next: next.clone(), items });
-        !skip
+        false
     }
 
     /// As a click on its row does.
@@ -400,7 +368,7 @@ impl Render for Details {
         let thread: Option<Arc<Thread>> = of.as_ref().map(|of| of.thread());
         let held = at.and_then(|at| Some((at, of.as_deref()?, thread.as_deref()?)));
         self.read_skills(held);
-        self.sync_seen(held);
+        SeenThread::sync(&mut self.seen, held.map(|(at, of, _)| (at, of)));
         let skills = self.skills.as_ref().map(|skills| &skills.loaded);
         let said = Self::said(of.as_deref(), thread.as_deref(), skills, cx);
         let lineage = Self::lineage(cx);
@@ -983,10 +951,17 @@ mod tests {
         assert_eq!(skills.loaded.files, Loaded::from_items(&thread.items).files);
         assert!(skills.loaded.files.contains_key("second"));
 
-        // Rewinding removes skills from discarded items by rebuilding from the remaining items.
+        // Rewinding and appending back to the same item count still rebuilds via ThreadChange::Rewound.
+        thread.items[1] = skill_call(3, "cat skills/third/SKILL.md", ItemState::Complete);
+        skills.update_since(rev, &Since::Hints(vec![ThreadChange::Rewound(ItemId(2))]), &thread);
+        assert_eq!(skills.loaded.files, Loaded::from_items(&thread.items).files);
+        assert!(!skills.loaded.files.contains_key("second"));
+        assert!(skills.loaded.files.contains_key("third"));
+
+        // Rewinding to fewer items removes skills from discarded items by rebuilding from the remaining items.
         thread.items.truncate(1);
         skills.update_since(rev, &Since::Hints(vec![ThreadChange::Rewound(ItemId(1))]), &thread);
         assert_eq!(skills.loaded.files, Loaded::from_items(&thread.items).files);
-        assert!(!skills.loaded.files.contains_key("second"));
+        assert!(!skills.loaded.files.contains_key("third"));
     }
 }

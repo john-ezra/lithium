@@ -8,7 +8,7 @@
 //! So a side chat looks and works as the thread does. How a subagent's bar names it, what it says, and when a side chat
 //! may be added to the thread's message or goes unused are the client library's, in [`lithium_client::beside`].
 
-use crate::conversation::Conversation;
+use crate::conversation::{Conversation, SeenThread};
 use crate::daemons::Daemons;
 use crate::feature::{
     Ask, Asked, BarStanding, Confirmation, Features, Heard, KeyState, Opening, PaneBar, Registered, View, Word,
@@ -30,7 +30,6 @@ use lithium_client::link::DROPPED;
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
 use lithium_client::response::Response;
-use lithium_client::revision::Revision;
 use lithium_client::standing::ThreadStanding;
 use lithium_client::unsent::{DraftOf, EDIT_IN_BOX, EditTakenUp};
 use std::sync::Arc;
@@ -47,12 +46,6 @@ pub struct ChildPane {
     deleting: bool,
     /// The last state of this pane's thread observed, so pure open text appends skip redrawing the pane and its bar.
     seen: Option<SeenThread>,
-}
-
-struct SeenThread {
-    revision: Revision,
-    follows: bool,
-    items: usize,
 }
 
 enum Shows {
@@ -106,35 +99,17 @@ impl ChildPane {
     }
 
     fn sync_seen(&mut self, cx: &App) {
-        self.seen = self.of(cx).map(|of| SeenThread {
-            revision: of.revision(),
-            follows: of.follows(),
-            items: of.thread().items.len(),
-        });
+        let of = self.of(cx);
+        SeenThread::sync(&mut self.seen, of.as_deref().map(|of| (self.at, of)));
     }
 
     /// Whether a notice for this pane's thread changed anything the pane or its bar draws, skipping pure open text
     /// appends to replies or thoughts.
     fn thread_changed(&mut self, cx: &App) -> bool {
-        let Some(of) = self.of(cx) else {
-            return self.seen.take().is_some();
-        };
-        let revision = of.revision();
-        let follows = of.follows();
-        let thread = of.thread();
-        let items = thread.items.len();
-        let mut skip = false;
-        if let Some(prev) = &self.seen
-            && prev.follows == follows
-            && prev.items == items
-        {
-            let since = of.since(prev.revision);
-            if crate::conversation::open_text_only(&since, &thread) {
-                skip = true;
-            }
+        match self.of(cx) {
+            Some(of) => SeenThread::open_text_only(&mut self.seen, self.at, &of).is_none(),
+            None => self.seen.take().is_some(),
         }
-        self.seen = Some(SeenThread { revision, follows, items });
-        !skip
     }
 
     /// The library follows the thread while the pane shows it, but opens it only where asked: a subagent's still

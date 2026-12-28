@@ -248,7 +248,10 @@ impl Conversation {
             .and_then(|t| self.rows.item(t, id))
             .and_then(|item| self.rows.code_blocks_for(item).get(at).map(|block| block.written.clone()));
         let Some(written) = written else { return };
-        let Some(said) = self.ensure_reply_said(id, cx) else { return };
+        let Some((said, created)) = self.ensure_reply_said(id, cx) else { return };
+        if created && (self.find.has_item(id) || self.has_link_mark(id)) {
+            self.mark_reply(id, cx);
+        }
         if let Some(shown) = said.read(cx).rendered_text().range_for_source(written) {
             said.update(cx, |said, cx| _ = said.reveal_range(shown, cx));
             return;

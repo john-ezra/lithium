@@ -210,20 +210,25 @@ impl Conversation {
                     find::occurrences(&comments::shown(&item.text), &sought)
                 }
                 ItemKind::AssistantText if item.state != ItemState::Open => {
+                    let mut created_with_link = false;
                     let said = match self.rows.said(item.id).cloned() {
                         Some(said) => said,
                         None if reply_may_match(&item.text, &sought) => {
                             let (said, created) = self.rows.ensure_said_at(row, item, cx);
-                            if created && self.has_link_mark(item.id) {
-                                self.mark_reply(item.id, cx);
-                            }
+                            created_with_link = created && self.has_link_mark(item.id);
                             said
                         }
                         None => continue,
                     };
-                    let said = said.read(cx);
-                    parsing |= said.is_parsing();
-                    find::occurrences(said.rendered_text().as_str(), &sought)
+                    let ranges = {
+                        let said = said.read(cx);
+                        parsing |= said.is_parsing();
+                        find::occurrences(said.rendered_text().as_str(), &sought)
+                    };
+                    if ranges.is_empty() && created_with_link {
+                        self.mark_reply(item.id, cx);
+                    }
+                    ranges
                 }
                 _ => continue,
             };
@@ -290,7 +295,6 @@ impl Conversation {
             self.mark_reply(prev, cx);
         }
         if self.ensure_reply_said(found.item, cx).is_some() {
-            self.find.marked.insert(found.item);
             self.mark_reply(found.item, cx);
         }
         self.reveal_match(at, cx);
@@ -307,7 +311,10 @@ impl Conversation {
             self.reveal(row);
         }
         // A reply is taller than the window may be: the kit brings the line the match is on into sight.
-        if let Some(said) = self.ensure_reply_said(found.item, cx) {
+        if let Some((said, created)) = self.ensure_reply_said(found.item, cx) {
+            if created && (self.find.has_item(found.item) || self.has_link_mark(found.item)) {
+                self.mark_reply(found.item, cx);
+            }
             said.update(cx, |said, cx| {
                 let _ = said.reveal_range(found.range.clone(), cx);
             });
@@ -316,21 +323,24 @@ impl Conversation {
 
     /// The matches in each reply that holds any, marked where they read.
     fn mark_replies(&mut self, cx: &mut Context<Self>) {
-        let mut replies: HashSet<ItemId> = HashSet::new();
-        for &id in self.find.by_item.keys() {
-            if self.rows.said(id).is_some() {
-                replies.insert(id);
-            }
-        }
-        for &id in &replies {
+        let replies: Vec<ItemId> =
+            self.find.by_item.keys().copied().filter(|id| self.rows.said(*id).is_some()).collect();
+        for id in replies {
             self.mark_reply(id, cx);
         }
-        self.find.marked = replies;
     }
 
     /// What is marked in the reply drawn again: find's matches in it, and the link chosen where it is in it.
-    pub(super) fn mark_reply(&self, id: ItemId, cx: &mut Context<Self>) {
-        let Some(said) = self.rows.said(id) else { return };
+    pub(super) fn mark_reply(&mut self, id: ItemId, cx: &mut Context<Self>) {
+        let Some(said) = self.rows.said(id).cloned() else {
+            self.find.marked.remove(&id);
+            return;
+        };
+        if self.find.has_item(id) {
+            self.find.marked.insert(id);
+        } else {
+            self.find.marked.remove(&id);
+        }
         let (found, active) = (marked(false, cx), crate::find_line::marked(true, cx));
         let matches = self.find.in_message(id).into_iter().map(|(range, stepped)| {
             let style = if stepped { active } else { found };
@@ -372,26 +382,70 @@ impl Conversation {
 /// Fast pure-Rust filter for whether an unmaterialized Markdown reply can possibly contain `sought` once rendered,
 /// avoiding creating `TextViewState` entities for non-matching replies while preserving exact rendered offsets on hits.
 pub(super) fn reply_may_match(raw: &str, sought: &[char]) -> bool {
+    if sought.is_empty() {
+        return false;
+    }
     if contains_folded(raw, sought, false) {
+        return true;
+    }
+    // GFM footnotes expand `[^note]` to rendered numbers and back-links, and `<q>` tags synthesize quotation marks,
+    // neither of which appears in the raw source.
+    if raw.contains("[^") || raw.contains("<q") || raw.contains("<Q") {
         return true;
     }
     if !raw.contains('&') && !has_folded_subsequence(raw, sought) {
         return false;
+    }
+    // `words::preview` preserves HTML tags verbatim while the renderer strips them, so any candidate reply with `<`
+    // falls through to exact rendered search.
+    if raw.contains('<') {
+        return true;
     }
     contains_folded(&words::preview(raw), sought, true)
 }
 
 fn contains_folded(text: &str, sought: &[char], loose_ws: bool) -> bool {
     let Some((&first, rest)) = sought.split_first() else { return false };
-    let matches_char =
-        |got: char, want: char| folded(got) == want || (loose_ws && want.is_whitespace() && got.is_whitespace());
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
-        if matches_char(ch, first) {
-            let mut probe = chars.clone();
-            if rest.iter().all(|&want| probe.next().is_some_and(|got| matches_char(got, want))) {
-                return true;
+        let matched_first = if loose_ws && first.is_whitespace() { ch.is_whitespace() } else { folded(ch) == first };
+        if !matched_first {
+            continue;
+        }
+        let mut probe = chars.clone();
+        let mut rest_idx = 0;
+        if loose_ws && first.is_whitespace() {
+            while rest_idx < rest.len() && rest[rest_idx].is_whitespace() {
+                rest_idx += 1;
             }
+            while probe.clone().next().is_some_and(char::is_whitespace) {
+                probe.next();
+            }
+        }
+        let mut ok = true;
+        while rest_idx < rest.len() {
+            let want = rest[rest_idx];
+            if loose_ws && want.is_whitespace() {
+                while rest_idx < rest.len() && rest[rest_idx].is_whitespace() {
+                    rest_idx += 1;
+                }
+                if !probe.next().is_some_and(char::is_whitespace) {
+                    ok = false;
+                    break;
+                }
+                while probe.clone().next().is_some_and(char::is_whitespace) {
+                    probe.next();
+                }
+            } else {
+                if !probe.next().is_some_and(|got| folded(got) == want) {
+                    ok = false;
+                    break;
+                }
+                rest_idx += 1;
+            }
+        }
+        if ok {
+            return true;
         }
     }
     false
@@ -401,7 +455,7 @@ fn has_folded_subsequence(text: &str, sought: &[char]) -> bool {
     let mut want = sought.iter().copied().peekable();
     for ch in text.chars() {
         let Some(&next) = want.peek() else { return true };
-        if folded(ch) == next || (next.is_whitespace() && (ch.is_whitespace() || ch == '|')) {
+        if folded(ch) == next || (next.is_whitespace() && (ch.is_whitespace() || matches!(ch, '|' | '<'))) {
             want.next();
         }
     }
@@ -419,7 +473,14 @@ mod tests {
         assert!(reply_may_match("first line\nsecond line", &sought("line second")));
         assert!(reply_may_match("See [this guide](https://example.com) now", &sought("this guide now")));
         assert!(reply_may_match("Tom &amp; Jerry", &sought("tom & jerry")));
+        assert!(reply_may_match("Press <kbd>Esc</kbd> now", &sought("press esc now")));
+        assert!(reply_may_match("foo<br>bar", &sought("foo bar")));
+        assert!(reply_may_match("Done.  Next", &sought("done. next")));
+        assert!(reply_may_match("`a  b` and `c`", &sought("a  b and c")));
+        assert!(reply_may_match("foo\\_bar", &sought("foo_bar")));
+        assert!(reply_may_match("See[^note]\n\n[^note]: body", &sought("see1")));
         assert!(!reply_may_match("first order of business and really", &sought("foobar")));
         assert!(!reply_may_match("plain reply with nothing related", &sought("workspace")));
+        assert!(!reply_may_match("Vec<Result<String, Error>> is unrelated", &sought("workspace")));
     }
 }

@@ -2,7 +2,7 @@
 //! on the page under it, and its conversation. With no thread there is a new one, which has said nothing yet. A side
 //! chat shows on a page of its own in its pane, made by [`Page::of`].
 
-use crate::conversation::{self, Conversation};
+use crate::conversation::{self, Conversation, SeenThread};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
 use crate::home::Home;
@@ -16,10 +16,9 @@ use gpui::{
     MouseButton, ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, Window, canvas, div, px,
 };
 use lithium_client::client::{Notice, Part};
-use lithium_client::daemons::{NextMessage, Page as Shown};
+use lithium_client::daemons::Page as Shown;
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
-use lithium_client::revision::Revision;
 
 mod about;
 mod bar;
@@ -38,15 +37,6 @@ pub struct Page {
     updates_found: usize,
     /// The last state of the shown thread observed, so pure open text appends do not redraw the page or its bar.
     seen: Option<SeenThread>,
-}
-
-struct SeenThread {
-    at: ThreadAt,
-    revision: Revision,
-    follows: bool,
-    rewinding: bool,
-    next: NextMessage,
-    items: usize,
 }
 
 struct Head {
@@ -102,47 +92,17 @@ impl Page {
     }
 
     fn sync_seen(&mut self, cx: &App) {
-        let at = self.shown(cx).thread();
-        self.seen = at.and_then(|at| {
-            let of = Daemons::global(cx).snapshot().thread(at)?;
-            Some(SeenThread {
-                at,
-                revision: of.revision(),
-                follows: of.follows(),
-                rewinding: of.rewinding(),
-                next: of.runs_next().clone(),
-                items: of.thread().items.len(),
-            })
-        });
+        let of = self.shown(cx).thread().and_then(|at| Daemons::global(cx).snapshot().thread(at).map(|of| (at, of)));
+        SeenThread::sync(&mut self.seen, of.as_ref().map(|(at, of)| (*at, of.as_ref())));
     }
 
     /// Whether a notice for the shown thread changed anything the page's bar or notices draw, skipping pure open text
     /// appends to replies or thoughts.
     fn thread_changed(&mut self, at: ThreadAt, cx: &App) -> bool {
-        let Some(of) = Daemons::global(cx).snapshot().thread(at) else {
-            return self.seen.take().is_some();
-        };
-        let revision = of.revision();
-        let follows = of.follows();
-        let rewinding = of.rewinding();
-        let next = of.runs_next();
-        let thread = of.thread();
-        let items = thread.items.len();
-        let mut skip = false;
-        if let Some(prev) = &self.seen
-            && prev.at == at
-            && prev.follows == follows
-            && prev.rewinding == rewinding
-            && prev.next == *next
-            && prev.items == items
-        {
-            let since = of.since(prev.revision);
-            if conversation::open_text_only(&since, &thread) {
-                skip = true;
-            }
+        match Daemons::global(cx).snapshot().thread(at) {
+            Some(of) => SeenThread::open_text_only(&mut self.seen, at, &of).is_none(),
+            None => self.seen.take().is_some(),
         }
-        self.seen = Some(SeenThread { at, revision, follows, rewinding, next: next.clone(), items });
-        !skip
     }
 
     /// A conversation for the thread the page shows now, where it shows another than before.

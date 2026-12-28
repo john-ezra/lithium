@@ -35,11 +35,11 @@ use gpui::{
 };
 use gpui_component::text::TextViewState;
 use lithium_client::change::ThreadChange;
-use lithium_client::client::{Notice, Part};
+use lithium_client::client::{Notice, OfThread, Part};
 use lithium_client::conversation::Visibility;
 use lithium_client::conversation::commands::{title, toggles_read};
 use lithium_client::conversation::waiting::{self, Waiting};
-use lithium_client::daemons::Since;
+use lithium_client::daemons::{NextMessage, Since};
 use lithium_client::data::{ItemId, ItemKind, ItemState, Thread};
 use lithium_client::listing::settling;
 use lithium_client::machine::ThreadAt;
@@ -67,6 +67,53 @@ pub(crate) fn open_text_only(since: &Since, thread: &Thread) -> bool {
             }),
             _ => false,
         })
+}
+
+/// Last snapshot of a thread observed by a view outside the conversation, so pure open text appends skip redrawing it.
+#[derive(Clone, Debug)]
+pub(crate) struct SeenThread {
+    at: ThreadAt,
+    revision: Revision,
+    follows: bool,
+    rewinding: bool,
+    next: NextMessage,
+    items: usize,
+}
+
+impl SeenThread {
+    fn from_of(at: ThreadAt, of: &OfThread, items: usize) -> Self {
+        Self {
+            at,
+            revision: of.revision(),
+            follows: of.follows(),
+            rewinding: of.rewinding(),
+            next: of.runs_next().clone(),
+            items,
+        }
+    }
+
+    /// Records the current state of `at`, or clears `seen` when the library does not hold the thread.
+    pub(crate) fn sync(seen: &mut Option<Self>, of: Option<(ThreadAt, &OfThread)>) {
+        *seen = of.map(|(at, of)| Self::from_of(at, of, of.thread().items.len()));
+    }
+
+    /// Compares `of` against the previously recorded state and records the new snapshot. Returns `Some(prev_revision)`
+    /// when the thread changed only by open text appends to existing replies or thoughts, and `None` when the view
+    /// should redraw.
+    pub(crate) fn open_text_only(seen: &mut Option<Self>, at: ThreadAt, of: &OfThread) -> Option<Revision> {
+        let thread = of.thread();
+        let next = Self::from_of(at, of, thread.items.len());
+        let skipped = seen.as_ref().and_then(|prev| {
+            let same = prev.at == next.at
+                && prev.follows == next.follows
+                && prev.rewinding == next.rewinding
+                && prev.next == next.next
+                && prev.items == next.items;
+            (same && open_text_only(&of.since(prev.revision), &thread)).then_some(prev.revision)
+        });
+        *seen = Some(next);
+        skipped
+    }
 }
 
 pub struct Conversation {
@@ -135,15 +182,14 @@ impl Conversation {
         self.at
     }
 
-    /// Materializes `said` for an `AssistantText` item on demand and applies any active find/link highlights if it was
-    /// newly created.
-    pub(super) fn ensure_reply_said(&mut self, id: ItemId, cx: &mut Context<Self>) -> Option<Entity<TextViewState>> {
+    /// Materializes `said` for an `AssistantText` item on demand, returning it and whether it was newly created.
+    pub(super) fn ensure_reply_said(
+        &mut self,
+        id: ItemId,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<TextViewState>, bool)> {
         let thread = self.thread.clone()?;
-        let (said, created) = self.rows.ensure_said(&thread, id, cx)?;
-        if created && (self.find.has_item(id) || self.has_link_mark(id)) {
-            self.mark_reply(id, cx);
-        }
-        Some(said)
+        self.rows.ensure_said(&thread, id, cx)
     }
 
     /// What changed of the thread since it last drew, drawn: only the rows each change touched, as a reply streams in
@@ -493,10 +539,12 @@ impl Render for Conversation {
             self.rows.evict(
                 thread,
                 |id, said, cx| {
+                    let view = said.read(cx);
                     find.has_reply(id)
                         || link_item == Some(id)
-                        || said.read(cx).is_selecting()
-                        || said.read(cx).selected_source_range().is_some()
+                        || view.is_parsing()
+                        || view.is_selecting()
+                        || view.selected_source_range().is_some()
                 },
                 cx,
             );
@@ -585,6 +633,7 @@ mod tests {
         assert!(!open_text_only(&Since::Hints(vec![ThreadChange::Item(ItemId(1))]), &thread));
         assert!(!open_text_only(&Since::Hints(vec![ThreadChange::Item(ItemId(4))]), &thread));
         assert!(!open_text_only(&Since::Hints(vec![ThreadChange::Item(ItemId(3)), ThreadChange::Other]), &thread));
+        assert!(!open_text_only(&Since::Hints(vec![]), &thread));
         assert!(!open_text_only(&Since::Nothing, &thread));
         assert!(!open_text_only(&Since::Afresh, &thread));
     }
