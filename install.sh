@@ -1008,10 +1008,11 @@ main() {
             shift ;;
         app)
             # This request comes only from the Mac app, as it opens, from the folder that holds its programs.
-            [ "$0" = ./install.sh ] && [ "$#" = 1 ] && [ -f ./components ] && [ "$(uname -s)" = Darwin ] ||
-                fail "only the Lithium app asks this, as it opens"
             inside=$(pwd -P)
-            case "$inside" in *.app/Contents/Resources) ;; *) fail "only the Lithium app asks this, as it opens" ;; esac
+            case "$0-$#-$inside" in
+                ./install.sh-1-*.app/Contents/Resources) [ -f ./components ] ;;
+                *) false ;;
+            esac || fail "only the Lithium app asks this, as it opens"
             owner=app
             shift ;;
     esac
