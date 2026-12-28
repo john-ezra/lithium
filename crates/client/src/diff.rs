@@ -454,15 +454,16 @@ impl DiffState {
     /// Its own keys, as it shows in a pane `wide` or not, `scrolls` where the change runs past the room it has.
     pub fn hints(&self, wide: bool, scrolls: bool) -> Hints {
         let files = self.files_read();
-        let other_way = if self.side_by_side { Hint::own("s", "one column") } else { Hint::own("s", "side by side") };
+        let other_way =
+            if self.side_by_side { Hint::control("s", "one column") } else { Hint::control("s", "side by side") };
         let marking = match self.marking {
             Some((_, at)) => {
                 let on_comment = self.comment_at(at).is_some();
                 let hints = [
                     Some(Hint::own("↑↓", "line")),
                     Some(Hint::own("shift+↑↓", "more lines")),
-                    Some(Hint::own("enter", "comment")),
-                    on_comment.then_some(Hint::own("x", "remove comment")),
+                    Some(Hint::control("enter", "comment")),
+                    on_comment.then_some(Hint::control("x", "remove comment")),
                 ];
                 hints.into_iter().flatten().collect()
             }

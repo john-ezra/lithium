@@ -282,10 +282,10 @@ impl<T: Copy + Eq> Logins<T> {
         let dialog = self.dialog.as_ref()?;
         let mut hints = Vec::new();
         if self.link().is_some() {
-            hints.push(Hint::own("ctrl+o", "open link"));
+            hints.push(Hint::control("ctrl+o", "open link"));
         }
         let done = matches!(dialog.state, State::Finished(_));
-        hints.push(Hint::own("esc", if done { "back" } else { "cancel" }));
+        hints.push(Hint::control("esc", if done { "back" } else { "cancel" }));
         Some(hints)
     }
 

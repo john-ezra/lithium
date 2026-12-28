@@ -154,13 +154,13 @@ impl<I> Row<I> {
         match self {
             Self::Account(_) => {
                 if account.arguments.is_some() {
-                    keys.push(Hint::own("a", "add preset"));
+                    keys.push(Hint::control("a", "add preset"));
                 }
                 if self.renames(account) {
-                    keys.push(Hint::own("r", "rename"));
+                    keys.push(Hint::control("r", "rename"));
                 }
                 if self.removal(account).is_some() {
-                    keys.push(Hint::own("d", "remove"));
+                    keys.push(Hint::control("d", "remove"));
                 }
             }
             Self::NewAccount(_) => keys.push(Hint::own("enter", "add")),
@@ -175,7 +175,7 @@ impl<I> Row<I> {
                     };
                     keys.push(Hint::own("enter", action));
                     if pref.source == Source::Override {
-                        keys.push(Hint::own("r", "inherit"));
+                        keys.push(Hint::control("r", "inherit"));
                     }
                 }
             }

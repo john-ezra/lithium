@@ -143,7 +143,7 @@ pub struct Doing {
 /// The local keys of a conversation pane when no review or menu has focus.
 pub fn hints(doing: Doing) -> Vec<Hint> {
     let hints = [
-        doing.held.then(|| Hint::own("enter", "open thread")),
+        doing.held.then(|| Hint::control("enter", "open thread")),
         Some(Hint::own("esc", "close")),
         doing.away.then(|| Hint::own("ctrl+end", "latest")),
         doing.scrolls.then(|| Hint::own("pgup pgdn", "scroll")),

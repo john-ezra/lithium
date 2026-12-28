@@ -796,33 +796,33 @@ impl PullRequestState {
         match &self.asking {
             Some(Prompt::Merge { confirming: true, .. } | Prompt::Close) => crate::confirm::KEYS.to_vec(),
             Some(Prompt::Merge { methods, .. }) => [
-                Some(Hint::own("enter", "review")),
+                Some(Hint::control("enter", "review")),
                 (methods.len() > 1).then(|| Hint::own("↑↓", "method")),
-                Some(Hint::own("esc", "cancel")),
+                Some(Hint::control("esc", "cancel")),
             ]
             .into_iter()
             .flatten()
             .collect(),
             Some(Prompt::Write(on)) => vec![
-                Hint::own("enter", if on.is_some() { "reply" } else { "comment" }),
+                Hint::control("enter", if on.is_some() { "reply" } else { "comment" }),
                 Hint::NEWLINE,
-                Hint::own("esc", "cancel"),
+                Hint::control("esc", "cancel"),
             ],
             None => {
                 let offered = self.offered(watch);
                 let hints = [
                     Some(Hint::own("esc", label(self.marked.is_some(), "unmark", "close"))),
-                    offered.write.then(|| Hint::own("enter", label(self.marked.is_some(), "reply", "comment"))),
+                    offered.write.then(|| Hint::control("enter", label(self.marked.is_some(), "reply", "comment"))),
                     (!self.threads().is_empty()).then(|| Hint::own("tab", "review thread")),
-                    offered.resolve.map(|resolve| Hint::own("s", label(resolve, "resolve", "unresolve"))),
-                    offered.merge.then(|| Hint::own("m", "merge")),
-                    offered.ready.map(|ready| Hint::own("d", label(ready, "ready", "draft"))),
-                    offered.close.map(|close| Hint::own("x", label(close, "close", "reopen"))),
-                    offered.rerun.then(|| Hint::own("f", "re-run failed")),
-                    offered.watch.map(|watch| Hint::own("w", label(watch, "watch", "stop watching"))),
-                    offered.hidden.map(|all| Hint::own("h", label(all, "hide finished", "show all"))),
+                    offered.resolve.map(|resolve| Hint::control("s", label(resolve, "resolve", "unresolve"))),
+                    offered.merge.then(|| Hint::control("m", "merge")),
+                    offered.ready.map(|ready| Hint::control("d", label(ready, "ready", "draft"))),
+                    offered.close.map(|close| Hint::control("x", label(close, "close", "reopen"))),
+                    offered.rerun.then(|| Hint::control("f", "re-run failed")),
+                    offered.watch.map(|watch| Hint::control("w", label(watch, "watch", "stop watching"))),
+                    offered.hidden.map(|all| Hint::control("h", label(all, "hide finished", "show all"))),
                     Some(Hint::own("c", "changes")),
-                    Some(Hint::own("r", "read again")),
+                    Some(Hint::control("r", "read again")),
                     scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
                 ];
                 hints.into_iter().flatten().collect()
@@ -835,11 +835,11 @@ impl PullRequestState {
         let own = self.diff.hints(wide, scrolls);
         let hints = [
             Some(Hint::own("esc", "close")),
-            Some(Hint::own("c", "summary")),
+            Some(Hint::control("c", "summary")),
             own.file,
             own.way,
             own.scroll,
-            Some(Hint::own("r", "read again")),
+            Some(Hint::control("r", "read again")),
         ];
         hints.into_iter().flatten().collect()
     }

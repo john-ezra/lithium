@@ -334,20 +334,20 @@ pub fn hints(standing: &Standing) -> Vec<Hint> {
     let read = standing.read;
     let hints = match standing.finding {
         true => vec![
-            Some(Hint::own("esc", "end find")),
-            Some(Hint::own("enter", "next")),
-            Some(Hint::own("shift+enter", "previous")),
+            Some(Hint::control("esc", "end find")),
+            Some(Hint::control("enter", "next")),
+            Some(Hint::control("shift+enter", "previous")),
             read.then(|| Hint::own("↑↓", "scroll")),
         ],
         false => vec![
             Some(Hint::own("esc", "close")),
-            standing.previews.then(|| Hint::own("p", if standing.source { "preview" } else { "source" })),
+            standing.previews.then(|| Hint::control("p", if standing.source { "preview" } else { "source" })),
             standing
                 .previewing()
-                .then(|| Hint::own("w", if standing.readable { "full width" } else { "readable width" })),
+                .then(|| Hint::control("w", if standing.readable { "full width" } else { "readable width" })),
             read.then(|| Hint::own("↑↓", "scroll")),
-            standing.edits.then(|| Hint::own("e", "editor")),
-            Some(Hint::own("r", "read again")),
+            standing.edits.then(|| Hint::control("e", "editor")),
+            Some(Hint::control("r", "read again")),
         ],
     };
     hints.into_iter().flatten().collect()

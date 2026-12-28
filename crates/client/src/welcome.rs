@@ -367,7 +367,7 @@ impl<T: Copy + PartialEq> Welcome<T> {
             Page::FirstAgent => "back",
             Page::Agent => "cancel",
         };
-        hints.push(Hint::own("esc", escape));
+        hints.push(Hint::control("esc", escape));
         hints
     }
 }

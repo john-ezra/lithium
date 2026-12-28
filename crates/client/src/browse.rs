@@ -191,10 +191,12 @@ impl<T: Copy + PartialEq> Browser<T> {
         let adds = if self.creates(value) { "create & add" } else { "add" };
         let browses = typed(value).is_some() && self.can_list(value);
         let keys = match (browses, self.highlighted.is_some()) {
-            (false, _) => vec![Hint::own("enter", adds)],
-            (true, false) => vec![Hint::own("enter", adds), Hint::own("tab", "complete"), Hint::own("↑↓", "choose")],
+            (false, _) => vec![Hint::control("enter", adds)],
+            (true, false) => {
+                vec![Hint::control("enter", adds), Hint::control("tab", "complete"), Hint::own("↑↓", "choose")]
+            }
             (true, true) => {
-                vec![Hint::own("enter", "select"), Hint::local("alt+enter", "p n", adds), Hint::own("↑↓", "choose")]
+                vec![Hint::control("enter", "select"), Hint::local("alt+enter", "p n", adds), Hint::own("↑↓", "choose")]
             }
         };
         keys.into_iter().chain([Hint::own("esc", "cancel")]).collect()

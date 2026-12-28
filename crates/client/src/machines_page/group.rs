@@ -411,19 +411,19 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     pub(super) fn flow_hints(&self) -> Vec<Hint> {
         if self.flow.pending.is_some() {
-            return vec![Hint::own("esc", "cancel request")];
+            return vec![Hint::control("esc", "cancel request")];
         }
         let mut keys = Vec::new();
         if !self.busy() {
             keys.push(Hint::own("enter", if self.cursor == Some(Row::Review) { "confirm" } else { "choose" }));
             if self.flow.accepts_link() {
-                keys.push(Hint::own("p", "paste link"));
+                keys.push(Hint::control("p", "paste link"));
             }
             if matches!(self.flow.stage, Stage::Tailscale) {
-                keys.push(Hint::own("r", "check again"));
+                keys.push(Hint::control("r", "check again"));
             }
             if self.flow.offers_updates() {
-                keys.push(Hint::own("u", "updates"));
+                keys.push(Hint::control("u", "updates"));
             }
         }
         keys.extend(MOVE_KEYS.iter().cloned());

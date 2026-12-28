@@ -295,7 +295,7 @@ pub fn typed_char(key: &Press) -> Option<char> {
 pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
     let single = single(questions);
     let tab = (!single).then(|| Hint::own("⇆", "tab"));
-    let enter = |does| Some(Hint::own("enter", does));
+    let enter = |does| Some(Hint::control("enter", does));
     let hints = match call.question(questions) {
         None => [tab, enter("submit"), Some(BACK), None],
         Some(question) if call.writing() => {
@@ -323,16 +323,19 @@ pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
             && call.mark() != Some(question.choices.len())
         {
             let count = (question.choices.len() + 1).min(9);
-            let key = if count == 1 { "1".into() } else { format!("1-{count}").into() };
-            hints.push(Hint { key, ..Hint::own("", "move to answer") });
+            let mut number = Hint::own("1", "move to answer");
+            if count > 1 {
+                number.key = format!("1-{count}").into();
+            }
+            hints.push(number);
         }
         hints.push(STOP_TURN);
     }
     hints
 }
 
-const BACK: Hint = Hint::own("esc", "back");
-const STOP_TURN: Hint = Hint::own(crate::keys::DISCARD, "stop turn");
+const BACK: Hint = Hint::control("esc", "back");
+const STOP_TURN: Hint = Hint::control(crate::keys::DISCARD, "stop turn");
 
 /// The words of a reply: the labels of the choices picked, or what the user wrote, each made one line by `one_line`.
 pub fn reply_words(question: &Question, reply: &Reply, one_line: impl Fn(&str) -> String) -> String {

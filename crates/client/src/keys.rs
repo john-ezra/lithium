@@ -52,7 +52,7 @@ pub struct Keys {
 }
 
 /// Removes a waiting message being edited, or stops the turn that asks a question: a key of those two views' own,
-/// which each names on its keys line.
+/// listed with the other keys of the current view.
 pub const DISCARD: &str = "ctrl+g";
 
 const MOST_RULES: usize = 256;
@@ -233,7 +233,7 @@ pub struct BoundKey {
     pub when: Option<String>,
 }
 
-/// A key and what it does, as a keys line names it.
+/// A key in the guide for the current view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hint {
     pub key: Cow<'static, str>,
@@ -243,17 +243,29 @@ pub struct Hint {
     /// For a view's own action with a place under the leader: its key pressed on its own, which runs it, and that
     /// place.
     pub local_sequence: Option<(Key, Steps)>,
+    /// The action needs a button of its own for a mouse user.
+    control: bool,
 }
 
 impl Hint {
     pub const NEWLINE: Self = Self::own("shift+enter", "new line");
 
     pub const fn own(key: &'static str, does: &'static str) -> Self {
-        Self { key: Cow::Borrowed(key), does, command: None, local_sequence: None }
+        Self { key: Cow::Borrowed(key), does, command: None, local_sequence: None, control: false }
+    }
+
+    pub const fn control(key: &'static str, does: &'static str) -> Self {
+        let mut hint = Self::own(key, does);
+        hint.control = true;
+        hint
+    }
+
+    pub fn is_control(&self) -> bool {
+        self.control
     }
 
     pub fn command(command: Command, key: String, does: &'static str) -> Self {
-        Self { key: key.into(), does, command: Some(command), local_sequence: None }
+        Self { key: key.into(), does, command: Some(command), local_sequence: None, control: false }
     }
 
     /// A view's own action that the leader reaches too, at `led`: a thing's letter and a letter no command of the
@@ -261,7 +273,7 @@ impl Hint {
     pub fn local(key: &'static str, led: &'static str, does: &'static str) -> Self {
         let steps: Option<Vec<Key>> = led.split(' ').map(Key::parse).collect();
         let steps = steps.and_then(|steps| Steps::new(&steps)).expect("a place under the leader");
-        Self { local_sequence: Some((Key::parse(key).expect("a local shortcut"), steps)), ..Self::own(key, does) }
+        Self { local_sequence: Some((Key::parse(key).expect("a local shortcut"), steps)), ..Self::control(key, does) }
     }
 
     /// The key a click on the hint presses.

@@ -361,7 +361,11 @@ impl<T: Copy + Eq> Environment<T> {
 
     pub fn hints(&self, cursor: Option<Edit>) -> Vec<Hint> {
         if let Some(input) = &self.input {
-            return vec![Hint::own("enter", input.enter()), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")];
+            return vec![
+                Hint::control("enter", input.enter()),
+                Hint::control("esc", "cancel"),
+                Hint::own("ctrl+u", "clear"),
+            ];
         }
         if self.pending.is_some() {
             return vec![Hint::own("esc", "back")];
@@ -387,11 +391,11 @@ impl<T: Copy + Eq> Environment<T> {
                 && self.status.as_ref().is_some_and(|s| s.grouped)
             {
                 let local = self.paths.get(i).is_some_and(|path| self.choices.local.contains(path));
-                hints.push(Hint::own("l", if local { "undo local" } else { "keep local" }));
+                hints.push(Hint::control("l", if local { "undo local" } else { "keep local" }));
             }
         }
         if self.dirty() {
-            hints.push(Hint::own("ctrl+s", "save"));
+            hints.push(Hint::control("ctrl+s", "save"));
         }
         hints.push(Hint::own("esc", if self.dirty() { "cancel" } else { "back" }));
         hints.push(Hint::own("↑↓", "move"));

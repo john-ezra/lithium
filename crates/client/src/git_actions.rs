@@ -435,12 +435,12 @@ impl GitActions {
         let idle = self.acts(reachable);
         if self.reviewing.is_some() {
             return [
-                idle.then_some(Hint::own("enter", "commit")),
+                idle.then_some(Hint::control("enter", "commit")),
                 idle.then_some(Hint::local("alt+n", "g n", "commit on new branch")),
-                Some(if on_files { Hint::own("tab", "message") } else { Hint::own("tab", "files") }),
+                Some(if on_files { Hint::control("tab", "message") } else { Hint::control("tab", "files") }),
                 on_files.then_some(Hint::own("space", "include")),
-                on_files.then_some(Hint::own("a", "all")),
-                Some(Hint::own("esc", "cancel")),
+                on_files.then_some(Hint::control("a", "all")),
+                Some(Hint::control("esc", "cancel")),
                 (!on_files).then_some(Hint::NEWLINE),
             ]
             .into_iter()
@@ -452,7 +452,7 @@ impl GitActions {
         let enabled =
             |at: usize| status.is_some_and(|status| menu(status).get(at).is_some_and(|item| item.1.is_none()));
         [
-            (idle && quick.act.is_some()).then_some(Hint::own("enter", quick.verb)),
+            (idle && quick.act.is_some()).then_some(Hint::control("enter", quick.verb)),
             (idle && enabled(0)).then_some(Hint::own("c", "review commit")),
             (idle && enabled(1)).then_some(Hint::own("p", "push")),
             (idle && enabled(2)).then_some(Hint::own("r", "create pr")),

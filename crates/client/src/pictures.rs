@@ -287,7 +287,7 @@ impl Large {
     /// The keys it names, the most useful first.
     pub fn hints(&self) -> Vec<Hint> {
         let step = self.several().then_some(Hint::own("←→", "previous or next"));
-        let remove = self.draft.then_some(Hint::own("backspace", "remove image"));
+        let remove = self.draft.then_some(Hint::control("backspace", "remove image"));
         step.into_iter().chain(remove).chain([Hint::own("esc", "close")]).collect()
     }
 }

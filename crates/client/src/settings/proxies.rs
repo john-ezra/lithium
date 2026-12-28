@@ -179,7 +179,7 @@ impl<I> Row<I> {
                     return vec![Hint::own("enter", "routing options")];
                 }
                 let turn = if connection.is_some_and(|c| c.enabled) { "turn off" } else { "turn on" };
-                vec![Hint::own("enter", turn), Hint::own("d", "remove")]
+                vec![Hint::own("enter", turn), Hint::control("d", "remove")]
             }
             Self::Name(_) => vec![Hint::own("enter", "rename")],
             Self::Routing(_) | Self::Mode(_, _) => vec![Hint::own("enter", "choose")],

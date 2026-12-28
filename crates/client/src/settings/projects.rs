@@ -324,14 +324,14 @@ pub const SETUP_PLACEHOLDER: &str = "npm ci";
 
 /// The keys of the setup command's page, while the command has them.
 pub const SETUP_COMMAND_KEYS: &[Hint] =
-    &[Hint::own("enter", "save"), Hint::own("↑↓", "field"), Hint::own("esc", "cancel")];
+    &[Hint::control("enter", "save"), Hint::own("↑↓", "field"), Hint::control("esc", "cancel")];
 
 /// The keys of the setup command's page, while the setting beside it has them.
 pub const SETUP_WAITS_KEYS: &[Hint] = &[
-    Hint::own("enter", "save"),
+    Hint::control("enter", "save"),
     Hint::own("space", "on or off"),
     Hint::own("↑↓", "field"),
-    Hint::own("esc", "cancel"),
+    Hint::control("esc", "cancel"),
 ];
 
 /// The title of the setup command's page, of the project named.
