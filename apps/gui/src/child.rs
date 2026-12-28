@@ -354,6 +354,13 @@ impl View for ChildPane {
         beside::hints(doing, |command, does| self.named(command, does, cx))
     }
 
+    fn listed_keys(&self, cx: &App) -> Vec<Hint> {
+        match self.side_chat().and_then(|chat| chat.keyed(cx)) {
+            Some(view) => view.listed_keys(cx),
+            None => self.hints(cx),
+        }
+    }
+
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
         Some(self.writing(cx))
     }
