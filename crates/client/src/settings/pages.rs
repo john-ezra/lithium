@@ -254,7 +254,9 @@ pub fn overview<A: From<Choice>>(
                     lines.push(choice(Choice::Remote(host.machine), &fit.one_line(&host.name), state, false));
                 }
                 if lines.is_empty() {
-                    lines.push(Line::Said("No remote machines. Open Group to form or join a group.".into()));
+                    lines.push(Line::Said(
+                        "No remote machines are enabled. Open Group › Members & roles to add or enable one.".into(),
+                    ));
                 }
                 return lines;
             };

@@ -1504,7 +1504,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 Row::Open(Destination::Member(member.name.clone())),
                 fit.one_line(&member.name),
                 Some(Cell::new(kind_title(member.kind), Tone::Muted)),
-                Some(self.availability(member.availability())),
+                Some(self.member_status(member)),
             );
         }
         lines.drawn.push(Line::Gap);
@@ -1694,7 +1694,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         let name = fit.one_line(&member.name);
         lines.drawn.push(Line::Heading {
             cells: vec![Cell::new(name.clone(), Tone::Foreground), Cell::new(kind_title(member.kind), Tone::Muted)],
-            right: Some(self.availability(member.availability())),
+            right: Some(self.member_status(member)),
         });
         if self.origin == Origin::Connection {
             self.remote_connection(lines, member, down);
@@ -1720,7 +1720,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
                         true => ("Yes", "Switch off here and keep in the group"),
                         false => ("No", "Switch on here to manage this machine"),
                     };
-                    ("Switched on", Some(value), means)
+                    ("Link to this machine", Some(value), means)
                 }
                 Switch::Kind => {
                     let means = self.kind_blocked().unwrap_or_else(|| kind_shortly(member.kind));
@@ -1817,6 +1817,13 @@ impl<T: Copy + Eq> MachinesPage<T> {
         };
         let ticket = asking.startup(machine, enabled);
         self.startup = Some(Startup::Pending(ticket, enabled.is_some()));
+    }
+
+    fn member_status(&self, member: &Member) -> Cell {
+        if member.off {
+            return Cell::new("Off here", Tone::Muted);
+        }
+        self.availability(member.availability())
     }
 
     fn availability(&self, status: Availability) -> Cell {

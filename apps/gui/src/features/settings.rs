@@ -174,7 +174,7 @@ impl Settings {
         let snapshot = Daemons::global(cx).snapshot();
         let on = self.machine();
         if self.remote.is_some() && !snapshot.roster().has(on) && !self.logins.showing() {
-            return vec![Line::Said("This machine is no longer in the group.".into())];
+            return vec![Line::Said("This machine was switched off or removed from the group.".into())];
         }
         if (self.within.is_some() || matches!(page, Section::Threads | Section::Accounts))
             && !self.logins.showing()
@@ -717,7 +717,15 @@ impl View for Settings {
                 }
                 cx.notify();
             }
+            Heard::Notice(Notice::Went(machine)) if self.remote == Some(*machine) => {
+                self.leave_page(cx);
+                self.page = Some(Section::Remote);
+                cx.notify();
+            }
             Heard::Notice(Notice::Dropped { machine, .. }) => {
+                if self.machine() == *machine && (self.within.is_some() || self.page == Some(Section::Threads)) {
+                    self.menu = None;
+                }
                 self.asked.sign_ins.disconnected(*machine);
                 self.follow_logins(cx);
                 cx.notify();
