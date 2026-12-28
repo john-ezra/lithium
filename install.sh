@@ -28,7 +28,7 @@ toggle() {
 # mise holds one where its tools do. With no owner named the holder is the installer's folders before mise. An
 # installation that names an owner takes the programs from the other where it holds them, and anything else is done
 # to the owner named. The Mac app holds one where it is itself, and names itself only from inside: it takes nothing
-# from another owner, and is told here which one holds Lithium.
+# from another owner, and is told here which one holds Lithium. Its own update is of itself, whoever else holds one.
 find_installation() {
     existing=$current/bin
     legacy= was= holder= kept=
@@ -44,6 +44,7 @@ find_installation() {
         *-script) holder=$scripted held= was= ;;
         install-mise|install-app|*-) holder=${scripted:-$mised} ;;
         *-mise) holder=$mised ;;
+        *-app) holder=app ;;
     esac
     # A file manager need not inherit the login shell's PATH.
     if [ -n "$bundle" ] && { [ "$holder" = mise ] || [ -d "$combined" ]; } &&
@@ -51,6 +52,7 @@ find_installation() {
         PATH="$PATH:$HOME/.local/bin"
     fi
     case "$holder" in
+        app) existing=$inside/bin ;;
         mise)
             existing=$installs/lithiumd/latest/bin
             kept=$(mise_declared) || kept=$was ;;
@@ -696,11 +698,11 @@ script_path() {
     esac
 }
 
-# The Mac app carries every program, so nothing is downloaded or selected: its set is the folder this script is in.
-# What is left of an installation is the one command a person types, linked where the installer's own links go. A
+# The Mac app carries every program, so opening it downloads and selects nothing: its set is the folder this script is
+# in. What is left of an installation is the one command a person types, linked where the installer's own links go. A
 # link that leads nowhere is put right, as the app's own is once the app has moved. Anything else of that name is
 # someone else's, and stays.
-app_install() {
+app_link() {
     link=$bin_dir/lithium
     if [ -L "$link" ]; then
         [ "$(readlink "$link")" != "$inside/bin/lithium" ] || return 0
@@ -714,6 +716,58 @@ app_install() {
         return 0
     fi
     { mkdir -p "$bin_dir" && ln -s "$inside/bin/lithium" "$link"; } || printf 'Could not link %s.\n' "$link" >&2
+}
+
+# The app is sealed and replaced whole, so it takes a release only where each of its programs would be that
+# release's: the record of such an app is the release's own, its header and this platform's rows. Anything else keeps
+# the app as it is, as a program asked onto the other channel waits for a release that includes its work.
+app_select() {
+    { head -n 1 "$stage/index"; awk -v platform="$platform" '$5==platform' "$stage/index"; } > "$stage/whole"
+    cmp -s "$stage/selected" "$stage/whole" || cp "$installed" "$stage/selected"
+}
+
+# A release's whole app takes the place of this one. Nothing is changed until the download is known to be that app:
+# the archive whole, the app signed and the same app as this one by this one's own designated requirement, which
+# names its identifier and its team, accepted by Gatekeeper as notarized, and carrying the record that was agreed to.
+# The app that leaves is set aside in the home and not removed, as its programs go on running from it, and macOS
+# faults a running program whose app is gone. It goes once none of them runs. Each move is a rename, which needs the
+# home and the app on one disk, and either all of it happens or the app stays as it was.
+app_install() {
+    [ "$(cat "$stage/selected")" = "${LITHIUM_EXPECTED_COMPONENTS:-}" ] ||
+        fail "the update changed. Check again in Settings or use lithium update"
+    ! cmp -s "$installed" "$stage/selected" || return 0
+    app=${inside%/Contents/Resources}
+    unmoved="cannot move $app: this account may not change the folder it is in. Nothing was changed. Someone who may can replace the app with the new one from https://github.com/$repository/releases"
+    mkdir -p "$home"
+    [ "$(stat -f %d "$home")" = "$(stat -f %d "${app%/*}")" ] ||
+        fail "$app is on another disk than $home, where an update is put together, so it cannot be replaced. Nothing was changed. Download the new app from https://github.com/$repository/releases"
+    # Asked before the download, which would be for nothing.
+    [ -w "${app%/*}" ] || fail "$unmoved"
+    build=$(mktemp -d "$home/.install.XXXXXXXX")
+    archive=lithium-desktop-$platform
+    printf 'Downloading the Lithium app\n' >&2
+    fetch "$base/$release/$archive.tar.gz" "$build/$archive.tar.gz" 1800
+    fetch "$base/$release/$archive.tar.gz.sha256" "$build/$archive.sha256"
+    read -r digest extra < "$build/$archive.sha256" || digest=
+    [ "$(checksum "$build/$archive.tar.gz")" = "$digest" ] || fail "checksum mismatch for $archive. Nothing was changed"
+    tar -xzf "$build/$archive.tar.gz" -C "$build"
+    new=$build/$archive/Lithium.app
+    same=$(codesign -d -r- "$app" 2>/dev/null | sed -n 's/^#\{0,1\} *designated => //p')
+    [ -n "$same" ] || fail "cannot read the signature of $app, so no download can be told to be the same app. Nothing was changed"
+    codesign --verify --deep --strict -R "=$same" "$new" 2>/dev/null ||
+        fail "the download is not signed as the same app as $app. Nothing was changed"
+    spctl --assess --type execute "$new" 2>/dev/null ||
+        fail "macOS does not accept the download as a notarized app. Nothing was changed"
+    cmp -s "$new/Contents/Resources/components" "$stage/selected" ||
+        fail "the download is not the update that was offered. Nothing was changed. Check again in Settings or use lithium update"
+    aside=$home/replaced/${build##*.}
+    mkdir -p "$aside"
+    mv "$app" "$aside/" 2>/dev/null || fail "$unmoved"
+    displaced=$aside/${app##*/}
+    mv "$new" "$app" || fail "cannot put the new app at $app, so the app is as it was"
+    displaced=
+    # Finder and the Dock read an app again where its folder's time has changed.
+    touch "$app"
 }
 
 app_command() {
@@ -731,7 +785,7 @@ app_open() {
         printf 'Another installation holds Lithium on this Mac, so the app sets nothing up.\n'
         return
     fi
-    app_install
+    app_link
     started=$(service_program)
     if [ -n "$started" ]; then
         [ -e "$started" ] || take_service --keep-work
@@ -985,6 +1039,9 @@ cleanup() {
     if [ "$locked" = yes ]; then rmdir "$versions/.switching"; fi
     mise_take_back
     rm -rf "$stage"
+    # An app set aside whose place was not taken goes back to it.
+    if [ -n "$displaced" ] && [ ! -e "$app" ]; then mv "$displaced" "$app"; fi
+    if [ -n "$aside" ]; then rmdir "$aside" "${aside%/*}" 2>/dev/null || :; fi
     if [ -n "$build" ]; then rm -rf "$build"; fi
     # A first installation that failed leaves no folder of versions behind.
     rmdir "$versions" 2>/dev/null || :
@@ -1007,14 +1064,19 @@ main() {
             esac
             shift ;;
         app)
-            # This request comes only from the Mac app, as it opens, from the folder that holds its programs.
+            # This request comes only from the Mac app, from the folder that holds its programs: alone as the app
+            # opens, and with what the daemon asks of every owner for an update.
             inside=$(pwd -P)
-            case "$0-$#-$inside" in
-                ./install.sh-1-*.app/Contents/Resources) [ -f ./components ] ;;
+            case "$0-$inside" in
+                ./install.sh-*.app/Contents/Resources) [ -f ./components ] ;;
                 *) false ;;
-            esac || fail "only the Lithium app asks this, as it opens"
+            esac || fail "only the Lithium app asks this, of itself"
             owner=app
-            shift ;;
+            shift
+            case "$*" in
+                ''|'plan --stable'|'plan --dev'|'upgrade --stable'|'upgrade --dev') ;;
+                *) fail "unexpected options for the Lithium app" ;;
+            esac ;;
     esac
     if [ -z "$bundle" ] && [ "$#" = 0 ] && terminal; then interactive=yes; fi
     for arg do
@@ -1101,9 +1163,9 @@ main() {
             service=$config/systemd/user/$service_name.service ;;
     esac
 
-    undo=no added= fetched= build=
+    undo=no added= fetched= build= aside= displaced=
     find_installation
-    if [ "$owner" = app ]; then
+    if [ "$owner-$action" = app-install ]; then
         app_open
         return
     fi
@@ -1193,7 +1255,7 @@ main() {
     commands=lithiumd
     if [ "$tui" = yes ] || [ "$tui" = keep ]; then commands="$commands lithium"; fi
     if [ "$desktop" = yes ] || [ "$desktop" = keep ]; then
-        require_desktop
+        [ "$owner" = app ] || require_desktop
         commands="$commands lithium-gui"
     fi
     # Each owner's packages, in the rows of a set's components file. The selection is made for the owner that is to
@@ -1206,11 +1268,13 @@ main() {
         mise_rows=$stage/held
     fi
     case "$owner" in
+        app) installed=$inside/components had=/dev/null ;;
         mise) installed=$mise_rows had=$script_rows ;;
         *) installed=$script_rows had=$mise_rows ;;
     esac
     if ! moving; then had=/dev/null; fi
     select_packages
+    if [ "$owner" = app ]; then app_select; fi
     if [ "$action" = plan ]; then cat "$stage/selected"; return; fi
     if [ -n "$legacy" ]; then
         agree_to_migrate

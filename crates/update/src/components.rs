@@ -165,17 +165,19 @@ impl Installer {
     }
 
     fn script_command(&self, action: &str, channel: Channel) -> Result<Command, String> {
-        let (versions, script) = match self {
-            Self::Script { versions, script } => (versions, script),
-            Self::App { .. } => return Err(crate::NO_APP_UPDATE.into()),
+        let mut command = match self {
+            Self::Script { versions, script } => {
+                let mut command = Command::new("sh");
+                command.arg(script).env("LITHIUM_HOME", versions.parent().ok_or("Cannot locate Lithium's home")?);
+                command
+            }
+            Self::App { app } => crate::app_script(app),
             _ => return Err("Use the installer to migrate this installation first".into()),
         };
-        let mut command = Command::new("sh");
-        command.arg(script).arg(action).arg(match channel {
+        command.arg(action).arg(match channel {
             Channel::Stable => "--stable",
             Channel::Dev => "--dev",
         });
-        command.env("LITHIUM_HOME", versions.parent().ok_or("Cannot locate Lithium's home")?);
         Ok(command)
     }
 

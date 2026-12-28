@@ -196,6 +196,28 @@ pub fn take_place(program: &Path, left: &Path, name: &str) -> String {
     format!("cannot run {}: {failed}. {}", program.display(), kept_in(name, left))
 }
 
+/// macOS ends an app from inside the app's own loop, so nothing of the app's runs once it has ended, and it opens an
+/// app itself where a program would be run. So the app starts a waiter before it ends, which outlives it: once this
+/// program is gone, the waiter has macOS open the app that holds `program`, as one more of it, with the file `left`
+/// to it. A program in no app is run as it is.
+#[cfg(target_os = "macos")]
+pub fn take_place_once_ended(program: &Path, left: &Path) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let held = crate::local::canonical(program)?;
+    let app = held.ancestors().find(|folder| folder.extension().is_some_and(|kind| kind == "app"));
+    let mut waiter = Command::new("sh");
+    waiter.args(["-c", r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; shift; exec "$@""#, "sh"]);
+    waiter.arg(std::process::id().to_string());
+    match app {
+        Some(app) => waiter.args(["open", "-n"]).arg(app).arg("--args"),
+        None => waiter.arg(program),
+    };
+    waiter.arg("--resume").arg(left);
+    // In a group of its own, so that what ends the app, a terminal's Ctrl+C included, does not end the waiter.
+    waiter.process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    waiter.spawn().map(drop)
+}
+
 /// What becomes of an app that could not be replaced, for the reason given.
 pub struct NotReplaced {
     /// Why this machine's daemon is given up on, where it runs a newer Lithium, which this app cannot use: the user
