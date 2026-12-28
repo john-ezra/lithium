@@ -572,7 +572,8 @@ mod tests {
     async fn cached_deleted_usage_matches_fresh_read_after_merging_told_costs_in_the_same_hour() {
         let directory = TestDirectory::new();
         let store = started(&directory);
-        // Two threads with provider-told costs in the same hour, so merging changes the proportional split rounding.
+        // Two threads with equal 50/50 listed weights and cost=1 each: separately each rounds input to 0 (sum 0/2),
+        // while merged (cost=2) splits cleanly to 1/1.
         let make = |input: u64, output: u64, cost: u64| {
             let stored = store.create("codex_work", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
             let tokens = Tokens { input, output, ..Tokens::NONE };
@@ -580,13 +581,18 @@ mod tests {
             assert!(stored.journal.used(&Used { at: 6 * HOUR + 1, provider: "codex".to_owned(), counts }));
             stored.thread.id
         };
-        let (first, second) = (make(3, 1, 7), make(1, 2, 11));
+        let (first, second) = (make(5, 1, 1), make(5, 1, 1));
         store.close();
         drop(store);
 
         let store = started(&directory);
         let mut first_stored = store.resume(store.load(first).unwrap());
         let mut second_stored = store.resume(store.load(second).unwrap());
+        let mut separate = Reporting::hourly();
+        separate.add(&first_stored.usage);
+        separate.add(&second_stored.usage);
+        let separate = separate.report();
+
         store.delete(first, &first_stored.journal, &mut first_stored.usage).unwrap();
         // Warm the cache before deleting the second thread into the same hour.
         let mut warm = Reporting::hourly();
@@ -605,6 +611,7 @@ mod tests {
         let fresh = fresh.report();
         store.close();
 
+        assert_ne!(cached, separate, "inputs must distinguish merged rounding from naive additive rounding");
         assert_eq!(cached, fresh);
     }
 }

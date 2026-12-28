@@ -139,19 +139,25 @@ impl Content {
             return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
         }
         let exists = state.files.get(&sha256).is_some_and(|names| names.iter().any(|held| held == &os_name));
-        if exists {
-            let _ = std::fs::remove_file(&incoming);
+        let cleanup = if exists {
+            Some(incoming)
         } else {
             if let Err(error) = std::fs::rename(&incoming, &path) {
+                drop(state);
                 let _ = std::fs::remove_file(&incoming);
                 return Err(error);
             }
             record_file(&mut state.files, sha256, os_name);
             sync_directory(&self.directory)?;
-        }
+            None
+        };
         let State { threads, refcounts, .. } = &mut *state;
         if threads.get_mut(&thread).expect("checked above").insert(sha256) {
             *refcounts.entry(sha256).or_default() += 1;
+        }
+        drop(state);
+        if let Some(incoming) = cleanup {
+            let _ = std::fs::remove_file(&incoming);
         }
         Ok(())
     }
@@ -189,7 +195,10 @@ impl Content {
     fn drop_stale(&self, hash: &ContentHash, stale: &[OsString]) {
         let mut state = self.lock();
         if let Some(names) = state.files.get_mut(hash) {
-            names.retain(|name| !stale.iter().any(|gone| gone == name));
+            names.retain(|name| {
+                !stale.iter().any(|gone| gone == name)
+                    || !matches!(std::fs::exists(self.directory.join(name)), Ok(false))
+            });
             if names.is_empty() {
                 state.files.remove(hash);
             }

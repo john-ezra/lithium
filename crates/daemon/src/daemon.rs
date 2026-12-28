@@ -353,13 +353,16 @@ impl Daemon {
             let kept = stored.kept.get(&name).cloned();
             // A fork with no turn of its own reforks before its first turn, and one with a kept session or a clear
             // needs nothing from its source at startup. Only a fork that already took a turn (or crashed mid-handover)
-            // without keeping a session needs its source's conversation eagerly here.
+            // without a usable kept session needs its source's conversation eagerly here; a rewound 0-turn fork drops
+            // its stale kept session so it never resurrects it if the source is gone or rewound.
+            let unkept_or_rewound = kept.is_none() || stored.thread.turns.is_empty();
             let needs_point =
-                !stored.cleared && kept.is_none() && (!stored.thread.turns.is_empty() || stored.handed.is_some());
+                !stored.cleared && unkept_or_rewound && (!stored.thread.turns.is_empty() || stored.handed.is_some());
             let conversation = match (kept, &source) {
-                (None, Some((src, from))) if needs_point => {
+                (_, Some((src, from))) if needs_point => {
                     src.fork().point_of(from).map_or(Conversation::New, |point| point.conversation(&name))
                 }
+                (_, Some(_)) if !stored.cleared && stored.thread.turns.is_empty() => Conversation::New,
                 (kept, _) => Conversation::kept(kept),
             };
             let forked = source.map(|(src, from)| ForkSource::from_thread(&src, from));
