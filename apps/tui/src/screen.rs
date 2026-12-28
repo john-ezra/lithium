@@ -887,13 +887,6 @@ impl Screen {
         }
         match on {
             Some(Click::Key(key)) => return Some(key),
-            Some(Click::Command(Command::Leader)) => {
-                let leader = self.keys.borrow().leader();
-                match leader {
-                    Some(leader) => self.begin_leader(app, leader, true),
-                    None => self.show_search(app, Command::Keys),
-                }
-            }
             Some(Click::Command(command)) => {
                 if keys::entry_of(command).place.holds(self.stack().place()) && self.works(app, command) {
                     self.run(app, command);
@@ -971,7 +964,6 @@ impl Screen {
         if !self.stack().covered()
             && let Some(pane) = self.pane_at(event)
             && self.laid.area(pane).is_some_and(|area| area.y == event.y)
-            && (self.has_views() || self.panes.has_companions())
         {
             self.keys_to(app, pane);
             return self.pane_menu(app);
@@ -1130,7 +1122,7 @@ impl Screen {
     /// The layout's, which is the shell's own.
     fn shell_works(&self, app: &App, command: Command) -> bool {
         match command {
-            Command::Quit => true,
+            Command::Quit | Command::Leader => true,
             Command::Palette | Command::Commands => {
                 self.stack().dialog() != Some(DialogKind::Search)
                     || self.dialogs.borrow().get(DialogKind::Search).opened_by() != Some(command)
@@ -1157,6 +1149,13 @@ impl Screen {
     fn shell_run(&mut self, app: &App, command: Command, had_keys: Option<Companion>) {
         match command {
             Command::Quit => self.request_quit(app),
+            Command::Leader => {
+                let leader = self.keys.borrow().leader();
+                match leader {
+                    Some(leader) => self.begin_leader(app, leader, true),
+                    None => self.show_search(app, Command::Keys),
+                }
+            }
             Command::Palette | Command::Commands | Command::Keys => self.show_search(app, command),
             Command::PreviousAgents => {
                 self.previous_agents = if self.previous_open() { None } else { self.shown_id() };

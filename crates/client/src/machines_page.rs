@@ -1371,7 +1371,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// The keys the page names now, but while it asks to confirm, when the app names the keys of its choices.
     pub fn hints(&self) -> Vec<Hint> {
         if self.asking.is_some() {
-            return vec![Hint::control("enter", "next"), Hint::control("esc", "cancel"), Hint::own("ctrl+u", "clear")];
+            return vec![
+                Hint::control("enter", "next"),
+                Hint::control("esc", "cancel"),
+                Hint::control("ctrl+u", "clear"),
+            ];
         }
         if self.opened == Some(Destination::Add) {
             return self.flow_hints();

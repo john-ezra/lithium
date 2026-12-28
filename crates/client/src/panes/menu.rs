@@ -185,6 +185,8 @@ pub fn pane_menu(facts: &Facts) -> Menu {
         }
         rows.push(command(Command::ClosePane));
     }
+    // Still reachable with the mouse when the window is too narrow for the projects column.
+    rows.push(command(Command::Leader));
     Menu::new("Pane", rows)
 }
 

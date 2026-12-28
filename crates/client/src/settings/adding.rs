@@ -354,7 +354,11 @@ impl<T: Copy + Eq> Adding<T> {
 
     pub fn hints(&self, cursor: Option<Add>) -> Vec<Hint> {
         if self.typing() {
-            return vec![Hint::control("enter", "use"), Hint::control("esc", "cancel"), Hint::own("ctrl+u", "clear")];
+            return vec![
+                Hint::control("enter", "use"),
+                Hint::control("esc", "cancel"),
+                Hint::control("ctrl+u", "clear"),
+            ];
         }
         let enter = cursor.and_then(|add| match add {
             Add::Go => Some("add"),

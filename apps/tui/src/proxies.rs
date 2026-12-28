@@ -281,7 +281,7 @@ impl Proxies {
             return vec![
                 Hint::control("enter", ask.submit(blank)),
                 Hint::control("esc", "cancel"),
-                Hint::own("ctrl+u", "clear"),
+                Hint::control("ctrl+u", "clear"),
             ];
         }
         let own = self.cursor.connection().and_then(|id| connections.iter().find(|connection| connection.id == *id));

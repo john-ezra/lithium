@@ -491,11 +491,8 @@ impl Shell {
                     div().absolute().top_0().left_0().right_0().h(HEAD).on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |shell, _, window, cx| {
-                            let showing = Showing::global(cx);
-                            if showing.views(cx) || showing.panes().has_companions() {
-                                shell.keys_to(pane, window, cx);
-                                shell.pane_menu(window, cx);
-                            }
+                            shell.keys_to(pane, window, cx);
+                            shell.pane_menu(window, cx);
                         }),
                     )
                 });

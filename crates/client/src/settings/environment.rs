@@ -364,7 +364,7 @@ impl<T: Copy + Eq> Environment<T> {
             return vec![
                 Hint::control("enter", input.enter()),
                 Hint::control("esc", "cancel"),
-                Hint::own("ctrl+u", "clear"),
+                Hint::control("ctrl+u", "clear"),
             ];
         }
         if self.pending.is_some() {

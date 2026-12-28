@@ -255,7 +255,7 @@ impl Accounts {
             return vec![
                 Hint::control("enter", ask.submit(typed.trim().is_empty())),
                 Hint::control("esc", "cancel"),
-                Hint::own("ctrl+u", "clear"),
+                Hint::control("ctrl+u", "clear"),
             ];
         }
         let mut keys = self
