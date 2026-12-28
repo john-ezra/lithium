@@ -10,9 +10,10 @@ mod preview;
 mod source;
 
 use crate::daemons::Daemons;
-use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View, Word};
+use crate::feature::{Ask, BarChoice, BarPart, Heard, KeyState, PaneBar, View, Word};
 use crate::keys::{self, Command, Hint, entry_of};
-use crate::look::{LINE, Look, MARGIN};
+use crate::look::MARGIN;
+use crate::parts;
 use crate::selecting;
 use crate::shown::Showing;
 use finding::Find;
@@ -326,7 +327,9 @@ impl View for Viewer {
     }
 
     /// The file named from its thread's folder where it is inside it, and its machine where that is another than the
-    /// thread shown's, as the terminal's bar names them.
+    /// thread shown's, as the terminal's bar names them. Where Preview is offered, both views are named at the right
+    /// and the one that shows is lit, which a click turns as the key does; the bar then says of the file what it says
+    /// of any other, where the terminal's has room only for the name of the view.
     fn bar(&self, cx: &App) -> Option<PaneBar> {
         let path = self.id.path();
         let snapshot = Daemons::global(cx).snapshot();
@@ -344,9 +347,24 @@ impl View for Viewer {
                 Read::Picture(size.width, size.height)
             }
         };
-        let status = viewer::status(read, &self.standing(cx), on.as_deref(), down);
+        let standing = self.standing(cx);
+        let turns = standing.previews && !standing.finding && down.is_none();
+        // Each view by the word the library's status has for it.
+        let named =
+            |source| viewer::status(Read::Lines(0), &Standing { previews: true, source, ..standing }, None, None);
+        let choice =
+            turns.then(|| BarChoice { values: [named(true), named(false)], in_force: usize::from(!standing.source) });
+        let said = Standing { previews: standing.previews && !turns, ..standing };
+        let status = viewer::status(read, &said, on.as_deref(), down);
         let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
-        Some(PaneBar { title: Some(title), detail: None, parts: parts.into_iter().collect(), asking: false })
+        Some(PaneBar { title: Some(title), parts: parts.into_iter().collect(), choice, ..PaneBar::default() })
+    }
+
+    /// Source is the first of the two the bar offers, and the one clicked is never the one that shows.
+    fn chose(&mut self, value: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if (value == 0) != self.source {
+            self.act(Does::Switch, window, cx);
+        }
     }
 
     /// Find's line while it is up.
@@ -376,10 +394,9 @@ impl View for Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
         let body = match &self.state {
-            State::Reading => said(viewer::READING, colors.muted),
-            State::Refused(why) => said(why.clone(), colors.error),
+            State::Reading => parts::instead(viewer::READING, false, cx).into_any_element(),
+            State::Refused(why) => parts::instead(why.clone(), true, cx).into_any_element(),
             State::Picture(picture) => pictured(picture.clone()),
             State::Read(_) => match self.previewing() {
                 Some(preview) => preview.render(self.readable(cx), cx).into_any_element(),
@@ -411,10 +428,4 @@ fn pictured(picture: Arc<RenderImage>) -> gpui::AnyElement {
     let picture = img(picture).id("picture").max_w(relative(1.)).max_h(relative(1.)).object_fit(ObjectFit::ScaleDown);
     let stage = div().size_full().flex().items_center().justify_center().overflow_hidden().p(MARGIN);
     stage.child(picture).into_any_element()
-}
-
-/// What shows in the file's place while it is not read: muted while it is read, and in the error color where it
-/// could not be.
-fn said(text: impl Into<gpui::SharedString>, color: gpui::Hsla) -> gpui::AnyElement {
-    div().p(MARGIN).line_height(LINE).text_color(color).child(text.into()).into_any_element()
 }

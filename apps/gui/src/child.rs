@@ -1,7 +1,7 @@
 //! A thread in a pane beside the page's, as the terminal interface shows one. A subagent's conversation is there to
-//! read as it streams, and Enter opens it as the page's thread to write to it; its bar names the thread, whose it is and
-//! the agent it runs on, and says how it stands. A side chat lives inside its thread and is never the page's, so it
-//! shows here on a page of its own.
+//! read as it streams, and Enter opens it as the page's thread to write to it; its bar names what it was asked and
+//! whose it is, then the agent it runs on, and says how it stands in a pill behind the mark of that standing. A side
+//! chat lives inside its thread and is never the page's, so it shows here on a page of its own.
 //!
 //! That page is the window's own, each of its views made for the side chat: [`Page`], [`Activity`], [`Request`] and
 //! [`MessageBox`], held as the shell holds the window's, in a [`Features`] that draws them and says which hears a key.
@@ -11,11 +11,12 @@
 use crate::conversation::Conversation;
 use crate::daemons::Daemons;
 use crate::feature::{
-    Ask, Asked, BarPart, Confirmation, Features, Heard, KeyState, Opening, PaneBar, Registered, View, Word,
+    Ask, Asked, BarStanding, Confirmation, Features, Heard, KeyState, Opening, PaneBar, Registered, View, Word,
 };
 use crate::features::{Activity, MessageBox, Page, Request, chooses};
 use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
-use crate::look::{self, Look, MARGIN};
+use crate::look;
+use crate::parts;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EntityId, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke,
@@ -23,10 +24,13 @@ use gpui::{
 };
 use lithium_client::beside::{self, Doing, Pressed};
 use lithium_client::client::{Notice, OfThread, Outcome, Ticket};
+use lithium_client::data::ThreadState;
 use lithium_client::keys::PaneKeys;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::ThreadAt;
+use lithium_client::palette::Tone;
 use lithium_client::response::Response;
+use lithium_client::standing::ThreadStanding;
 use lithium_client::unsent::{DraftOf, EDIT_IN_BOX, EditTakenUp};
 use std::sync::Arc;
 
@@ -384,7 +388,10 @@ impl View for ChildPane {
         }
     }
 
-    /// The thread, whose it is and the agent it runs on, and how it stands.
+    /// What the thread was asked and whose it is, as its title; quiet beside that, the agent it runs on; and at the
+    /// right how it stands, in the library's word for it. The word is in the standing's tone behind its mark where it
+    /// tells of the thread's own standing, and in the warning's where it tells that the thread cannot be followed
+    /// now: its daemon out of reach, or its copy being read again.
     fn bar(&self, cx: &App) -> Option<PaneBar> {
         let daemons = Daemons::global(cx);
         let snapshot = daemons.snapshot();
@@ -394,13 +401,21 @@ impl View for ChildPane {
         let (title, agent) = beside::titled(&snapshot.list(), on, self.at, thread.as_deref());
         let offer = snapshot.offer(self.at.machine);
         let name = |id: &str| offer.as_ref().map_or_else(|| id.to_owned(), |offered| offered.name_of(id));
-        let named = look::one_line(&beside::named(&title, &agent, name));
+        // Each half of how the library names it in one line, the half it leaves out where it has none.
+        let titled = look::one_line(&beside::named(&title, "", name));
+        let agent = look::one_line(&beside::named("", &agent, name));
         let down = daemons.down_word(self.at.machine, cx).map(|(word, _)| word);
         let follows = of.as_ref().is_some_and(|of| of.follows());
         let status = look::one_line(&beside::status(down, thread.as_deref(), follows));
         let asking = thread.as_ref().is_some_and(|thread| beside::asking(thread, down.is_some()));
-        let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
-        Some(PaneBar { title: Some(named), detail: None, parts: parts.into_iter().collect(), asking })
+        let stands = thread.as_deref().filter(|_| down.is_none() && follows).map(ThreadStanding::of);
+        let standing = (!status.is_empty()).then(|| BarStanding {
+            words: status,
+            tone: stands.map_or(Tone::Warning, ThreadStanding::tone),
+            mark: stands.filter(|stands| *stands != ThreadStanding::In(ThreadState::Idle)),
+        });
+        let detail = (!agent.is_empty()).then_some(agent);
+        Some(PaneBar { title: Some(titled), detail, standing, asking, ..PaneBar::default() })
     }
 
     fn shows_page(&self, cx: &App) -> bool {
@@ -437,13 +452,12 @@ impl ChildPane {
 
 impl Render for ChildPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
         let pane = div().track_focus(&self.focus).size_full().flex().flex_col();
         match &self.shows {
-            _ if !self.held(cx) => {
-                let said = self.unopened.clone().unwrap_or_else(|| beside::OPENING.to_owned());
-                pane.child(div().p(MARGIN).text_color(colors.muted).child(said))
-            }
+            _ if !self.held(cx) => match &self.unopened {
+                Some(why) => pane.child(parts::instead(why.clone(), true, cx)),
+                None => pane.child(parts::instead(beside::OPENING, false, cx)),
+            },
             Shows::Reading(conversation) => {
                 pane.child(conversation.view.clone().cached(StyleRefinement::default().size_full()))
             }
