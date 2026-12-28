@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Deserialize)]
 struct Release {
@@ -291,6 +291,17 @@ impl Installer {
             }
         }
         failed
+    }
+
+    /// Has the Mac app set up what an installer sets up as it installs, the command a person types and the login
+    /// service, by the install script the app carries, which says what is the app's to do. Asked each time the app
+    /// opens, as the app can have been moved, and nothing changes where all is in place. Every other owner's
+    /// installer has done it.
+    pub fn set_up(&self) -> Result<(), String> {
+        let Self::App { app } = self else { return Ok(()) };
+        let mut script = Command::new("sh");
+        script.current_dir(app.join(RESOURCES)).arg(format!("./{SCRIPT}")).arg("app").stdin(Stdio::null());
+        components::run(&mut script).map(drop)
     }
 
     /// Whether this is the Mac app, opened where it cannot stay: on its disk image, or in the folder macOS shows a

@@ -452,7 +452,8 @@ impl Listening {
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
         let runtime = runtime.map_err(|error| format!("cannot ask the daemon: {error}"))?;
-        let asked = runtime.block_on(async { tokio::time::timeout(ANSWERED_WITHIN, asked(&socket)).await });
+        let asked =
+            runtime.block_on(async { tokio::time::timeout(ANSWERED_WITHIN, LocalDaemon::stop_offer(&socket)).await });
         let (connection, offer) = match asked {
             Ok(Ok(Some(asked))) => asked,
             Ok(Ok(None)) => return Ok(Self::Nothing),
@@ -519,17 +520,5 @@ impl Running {
                 STOPPED_WITHIN.as_secs()
             )),
         }
-    }
-}
-
-async fn asked(socket: &Path) -> Result<Option<(LocalDaemon, StopOffer)>, String> {
-    let Some((mut daemon, _, machines)) = LocalDaemon::connect(socket).await? else { return Ok(None) };
-    if !machines.can_stop() {
-        return Err("it is from before this command".to_owned());
-    }
-    match daemon.ask(MachinesRequest::Stop { offer: None }).await? {
-        MachinesAnswer::Stop { offer } => Ok(Some((daemon, offer))),
-        MachinesAnswer::Refused { reason } => Err(reason),
-        _ => Err("it answered with what was not asked".to_owned()),
     }
 }

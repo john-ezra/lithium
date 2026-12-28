@@ -50,8 +50,13 @@ pub(super) async fn check(report: &mut Report) {
         }
         None => None,
     };
-    // Only the install script links its commands into a folder of the user's.
-    let bin = matches!(installer, Installer::Script { .. }).then(command_folder).flatten();
+    // The folder of the user's that commands are linked into, and which: the install script links every program, and
+    // the Mac app the one a person types. mise puts its own on PATH.
+    let linked: Option<(PathBuf, &[&str])> = match &installer {
+        Installer::Script { .. } => command_folder().map(|bin| (bin, &PROGRAMS[..])),
+        Installer::App { app } => app_command_folder(app).map(|bin| (bin, &["lithium"][..])),
+        Installer::MisePackages { .. } | Installer::Mise { .. } => None,
+    };
     let without_desktop =
         format!("Run '{} uninstall --desktop' to remove just the desktop app, then reinstall it.", command_name());
     for name in PROGRAMS {
@@ -75,15 +80,22 @@ pub(super) async fn check(report: &mut Report) {
                 continue;
             }
         };
-        if let Some(bin) = &bin
+        if let Some((bin, names)) = &linked
+            && names.contains(&name)
             && path.is_file()
         {
             let command = bin.join(name);
             if !matches!((canonical(&command), canonical(&path)), (Ok(a), Ok(b)) if a == b) {
-                report.problem(
-                    &format!("{} does not point to the selected {name}.", command.display()),
-                    "Check LITHIUM_INSTALL_BIN_DIR and run the installer again to restore missing command links.",
-                );
+                let restore = match installer {
+                    Installer::App { .. } => {
+                        "Open the Lithium app, which links its command. It replaces nothing else of that name: move \
+                         that away first."
+                    }
+                    _ => "Check LITHIUM_INSTALL_BIN_DIR and run the installer again to restore missing command links.",
+                };
+                report.problem(&format!("{} does not point to the selected {name}.", command.display()), restore);
+            } else if matches!(installer, Installer::App { .. }) {
+                off_path(bin, name);
             }
         }
         if name == "lithiumd" {
@@ -107,6 +119,31 @@ fn command_folder() -> Option<PathBuf> {
         return Some(bin.into());
     }
     Some(started_as().ok()?.parent()?.to_owned())
+}
+
+/// Where the Mac app links its command: the folder the install script links into. `lithium` names the folder it was
+/// started from, which is no folder of the user's where that is the app itself.
+fn app_command_folder(app: &Path) -> Option<PathBuf> {
+    let chosen = std::env::var_os("LITHIUM_INSTALL_BIN_DIR").filter(|bin| !bin.is_empty()).map(PathBuf::from);
+    let chosen = chosen.filter(|bin| !canonical(bin).is_ok_and(|bin| bin.starts_with(app)));
+    chosen.or_else(|| Some(lithium_protocol::home()?.join(".local/bin")))
+}
+
+/// Says how a terminal comes to find `name` where its link's folder is not on `PATH`. The app changes no shell's
+/// startup file, so the line is the person's to add.
+fn off_path(bin: &Path, name: &str) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if std::env::split_paths(&path).any(|folder| folder == bin) {
+        return;
+    }
+    let shell = std::env::var_os("SHELL").map(PathBuf::from);
+    let add = match shell.as_deref().and_then(Path::file_name).and_then(|shell| shell.to_str()) {
+        Some("zsh") => format!("Add this line to ~/.zshrc: export PATH=\"$PATH:{}\"", bin.display()),
+        Some("fish") => format!("Run: fish_add_path --append --path {}", bin.display()),
+        _ => format!("Add {} to PATH in the startup file of your shell.", bin.display()),
+    };
+    line("Info", &format!("{} is not on PATH, so a terminal does not find {name} by name.", bin.display()));
+    line("", &format!("{add} Then open a new terminal."));
 }
 
 async fn package(path: &Path, name: &str, expected: Option<&str>) -> Result<String, String> {

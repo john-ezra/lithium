@@ -27,7 +27,8 @@ toggle() {
 # Nothing records who installed Lithium. The installer's own folders hold an installation where their link is, and
 # mise holds one where its tools do. With no owner named the holder is the installer's folders before mise. An
 # installation that names an owner takes the programs from the other where it holds them, and anything else is done
-# to the owner named.
+# to the owner named. The Mac app holds one where it is itself, and names itself only from inside: it takes nothing
+# from another owner, and is told here which one holds Lithium.
 find_installation() {
     existing=$current/bin
     legacy= was= holder= kept=
@@ -41,7 +42,7 @@ find_installation() {
     case "$action-$owner" in
         install-script) holder=${mised:-$scripted} ;;
         *-script) holder=$scripted held= was= ;;
-        install-mise|*-) holder=${scripted:-$mised} ;;
+        install-mise|install-app|*-) holder=${scripted:-$mised} ;;
         *-mise) holder=$mised ;;
     esac
     # A file manager need not inherit the login shell's PATH.
@@ -351,7 +352,7 @@ service_program() {
 # The installed daemon takes the login service over with the settings its file has, on or off at login as it is. The
 # daemon says what became of it.
 take_service() {
-    "$("${owner}_command" lithiumd)" service install --keep-settings
+    "$("${owner}_command" lithiumd)" service install --keep-settings "$@"
 }
 
 # mise's caller names each package it holds with its version and the release it came from. Those releases give the
@@ -695,6 +696,50 @@ script_path() {
     esac
 }
 
+# The Mac app carries every program, so nothing is downloaded or selected: its set is the folder this script is in.
+# What is left of an installation is the one command a person types, linked where the installer's own links go. A
+# link that leads nowhere is put right, as the app's own is once the app has moved. Anything else of that name is
+# someone else's, and stays.
+app_install() {
+    link=$bin_dir/lithium
+    if [ -L "$link" ]; then
+        [ "$(readlink "$link")" != "$inside/bin/lithium" ] || return 0
+        if [ -e "$link" ]; then
+            printf '%s leads elsewhere, so it stays.\n' "$link" >&2
+            return 0
+        fi
+        rm -f "$link"
+    elif [ -e "$link" ]; then
+        printf '%s is not a link of Lithium, so it stays.\n' "$link" >&2
+        return 0
+    fi
+    { mkdir -p "$bin_dir" && ln -s "$inside/bin/lithium" "$link"; } || printf 'Could not link %s.\n' "$link" >&2
+}
+
+app_command() {
+    printf '%s\n' "$inside/bin/$1"
+}
+
+# What the app sets up as it opens, every time, with nobody asked: so an open that finds it all in place changes
+# nothing, and nothing here ends running work. Where another owner holds Lithium the app sets nothing up, as taking
+# an installation over is a move, which a person agrees to. The login service is installed where there is none, as a
+# fresh installation's is. One whose program is gone, as the app's is once the app has moved, is taken over with its
+# settings, unless its daemon has work running: then it stays for a later open. One that starts a program that is
+# there stays as it is, on or off at login as the person has it.
+app_open() {
+    if [ -n "$holder$legacy" ]; then
+        printf 'Another installation holds Lithium on this Mac, so the app sets nothing up.\n'
+        return
+    fi
+    app_install
+    started=$(service_program)
+    if [ -n "$started" ]; then
+        [ -e "$started" ] || take_service --keep-work
+    elif [ ! -e "$service" ] && [ ! -L "$service" ]; then
+        "$(app_command lithiumd)" service install
+    fi
+}
+
 # Put the set in use together again without one interface, downloading nothing. No set changes in
 # place, so the daemon and an open interface keep the files they run from.
 script_remove() {
@@ -961,6 +1006,14 @@ main() {
                 *) fail "unexpected desktop installer options" ;;
             esac
             shift ;;
+        app)
+            # This request comes only from the Mac app, as it opens, from the folder that holds its programs.
+            [ "$0" = ./install.sh ] && [ "$#" = 1 ] && [ -f ./components ] && [ "$(uname -s)" = Darwin ] ||
+                fail "only the Lithium app asks this, as it opens"
+            inside=$(pwd -P)
+            case "$inside" in *.app/Contents/Resources) ;; *) fail "only the Lithium app asks this, as it opens" ;; esac
+            owner=app
+            shift ;;
     esac
     if [ -z "$bundle" ] && [ "$#" = 0 ] && terminal; then interactive=yes; fi
     for arg do
@@ -1049,6 +1102,10 @@ main() {
 
     undo=no added= fetched= build=
     find_installation
+    if [ "$owner" = app ]; then
+        app_open
+        return
+    fi
     if [ "$action" != install ] && [ -z "$holder" ]; then fail "no component installation to update"; fi
     if [ "$action" != install ] && [ -n "$legacy" ]; then fail "no component installation to update"; fi
     if [ -n "$bundle" ] && [ -n "$legacy" ]; then
