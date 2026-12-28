@@ -43,7 +43,6 @@ pub const READING_CODE: Pixels = px(12.5);
 /// Monospace in a note: a path, a count, a commit. Under [`SMALL`] in the same way.
 pub const SMALL_CODE: Pixels = px(11.5);
 /// What is typed at the top of what floats, to find something in it.
-#[expect(dead_code, reason = "the scale is given whole, and nothing the window's frame floats is typed into")]
 pub const FINDING: Pixels = px(15.);
 /// The one large line of a page that has nothing said on it yet, which asks what to say, and how far apart its lines
 /// stand.
@@ -68,6 +67,9 @@ pub const STROKE: Pixels = px(3.);
 pub const ROW: Pixels = px(28.);
 /// How high a line of the details column is, closer than a list's [`ROW`]: it is read more than it is chosen from.
 pub const DETAIL: Pixels = px(24.);
+/// How high a row is where a dialog lists what to choose from: a step over [`ROW`], since each is read before it is
+/// taken.
+pub const CHOICE: Pixels = px(32.);
 /// How high the row along the top of a pane is.
 pub const HEAD: Pixels = px(44.);
 /// An icon's side, and that of one set small beside small text.

@@ -9,13 +9,14 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
-use crate::look::{TEXT, one_line};
+use crate::look::one_line;
+use crate::parts::Icon;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
-    Render, ScrollHandle, Styled, Subscription, Window,
+    Render, ScrollHandle, Subscription, Window,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page;
 use lithium_client::group::PickableProject;
@@ -171,8 +172,8 @@ impl Render for Projects {
             projects.picking.point(row);
             projects.take(Key::Enter, cx);
         };
-        let field = dialog::field(Input::new(&self.input).appearance(false), cx);
+        let field = dialog::field(Icon::Search, &self.input, cx);
         let rows = choices::rows(lines, &self.scroll, true, clicked, cx);
-        dialog::frame(TITLE, None::<&str>, cx).text_size(TEXT).child(field).child(rows)
+        dialog::frame(TITLE, None::<&str>, cx).child(field).child(rows)
     }
 }

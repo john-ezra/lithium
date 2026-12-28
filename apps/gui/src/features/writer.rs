@@ -8,11 +8,11 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, Opening, Place, SaidIn, View, Word};
 use crate::keys::{self, DialogKind, Hint, Owner};
-use crate::look::{TEXT, one_line};
+use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render,
-    ScrollHandle, Styled, Window,
+    ScrollHandle, Window,
 };
 use lithium_client::chooser::STAR;
 use lithium_client::client::{Notice, Outcome, Part, Snapshot, Ticket};
@@ -176,9 +176,6 @@ impl Render for Writer {
             writer.take(Key::Enter, cx);
         };
         let rows = choices::rows(lines, &self.scroll, true, clicked, cx);
-        dialog::frame(self.picker.title(named.as_deref()), None::<&str>, cx)
-            .text_size(TEXT)
-            .track_focus(&self.focus)
-            .child(rows)
+        dialog::frame(self.picker.title(named.as_deref()), None::<&str>, cx).track_focus(&self.focus).child(rows)
     }
 }

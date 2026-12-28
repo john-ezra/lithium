@@ -9,14 +9,15 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
-use crate::look::{Look, TEXT, one_line};
+use crate::look::{Look, one_line};
+use crate::parts::Icon;
 use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
     ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use lithium_client::chooser::{self, Facts, Models, Part, Row, Subject, Taken};
 use lithium_client::client::{Notice, Outcome, Part as Moved, Snapshot, Ticket};
 use lithium_client::daemons::DaemonOffer;
@@ -479,17 +480,12 @@ impl Render for Chooser {
             chooser.choosing.point(choice);
             chooser.choose(window, cx);
         };
-        let field = choosing.searches().then(|| dialog::field(Input::new(&self.input).appearance(false), cx));
+        let field = choosing.searches().then(|| dialog::field(Icon::Search, &self.input, cx));
         let lines = if self.saving.is_some() { vec![Line::Said("Saving permissions…".to_owned())] } else { lines };
         let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
         let refusal = self.refusal.as_ref().map(|reason| {
             dialog::said(reason.clone(), cx).text_color(Look::global(cx).colors.error).whitespace_normal()
         });
-        dialog::frame(title, None::<&str>, cx)
-            .text_size(TEXT)
-            .track_focus(&self.focus)
-            .children(field)
-            .child(rows)
-            .children(refusal)
+        dialog::frame(title, None::<&str>, cx).track_focus(&self.focus).children(field).child(rows).children(refusal)
     }
 }

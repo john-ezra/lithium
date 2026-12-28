@@ -2,7 +2,7 @@
 //! The same script as the terminal install owns package selection, compatibility and startup at login.
 
 use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
-use crate::{Places, dialog};
+use crate::{Places, parts};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, TitlebarOptions, Window, WindowBounds,
@@ -22,7 +22,7 @@ pub fn package() -> Option<PathBuf> {
 }
 
 pub fn open(package: PathBuf) {
-    gpui_platform::application().with_assets(crate::parts::Icons).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(parts::Icons).run(move |cx: &mut App| {
         gpui_component::init(cx);
         look::start(&Places { home: None, state: None }, cx);
         let bounds = Bounds::centered(None, size(px(488.), px(288.)), cx);
@@ -270,7 +270,7 @@ impl Render for Installer {
             }
         };
         let buttons = action.map(|action| {
-            dialog::buttons(
+            parts::buttons(
                 ["Cancel", action],
                 Some(self.selected),
                 |installer: &mut Self, choice, _, cx| installer.choose(choice, cx),

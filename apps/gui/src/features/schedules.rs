@@ -180,8 +180,10 @@ impl Schedules {
                     .child(div().w(STATE).flex_none().text_color(look::tone(tone, cx)).child(state))
                     .child(div().min_w_0().truncate().child(look::one_line(&task.title)));
                 let (said, said_tone) = under(task);
-                let under = dialog::under(look::one_line(said), cx).pl(STATE).text_color(look::tone(said_tone, cx));
                 let chosen = at == self.tasks.cursor();
+                let under = dialog::under(look::one_line(said), dialog::lit(chosen), cx)
+                    .pl(STATE)
+                    .text_color(look::tone(said_tone, cx));
                 dialog::row(("task", at), chosen, name, Some(when(task, &zone, now).into()), cx)
                     .child(under)
                     .on_click(cx.listener(move |schedules, _, window, cx| {

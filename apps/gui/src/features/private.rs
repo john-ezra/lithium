@@ -12,6 +12,7 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Opening, Place, View};
 use crate::keys::{self, DialogKind, Hint, Owner};
 use crate::look::{LINE, Look, MARGIN, UNIT};
+use crate::parts;
 use gpui::{
     App, Context, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, Window, div, point, px,
@@ -155,8 +156,8 @@ impl Feature for Private {
 impl gpui::EventEmitter<Ask> for Private {}
 
 impl Render for Private {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (colors, tones) = (Look::global(cx).colors, Look::global(cx).tones);
         let Some(request) = self.current(cx) else {
             // Nothing typed is kept once there is nothing to send it to.
             self.input.clear();
@@ -172,11 +173,11 @@ impl Render for Private {
         };
         let description = div()
             .id("private")
-            .max_h(window.viewport_size().height * 0.5)
+            .min_h_0()
+            .max_h(dialog::TALL)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .px(MARGIN)
-            .pt(UNIT * 2.)
             .text_color(colors.muted)
             .line_height(LINE)
             .whitespace_normal()
@@ -184,10 +185,10 @@ impl Render for Private {
         let answer = if prompt.secret {
             let (text, color) = match self.input.issue() {
                 Some(why) => (why.to_owned(), colors.error),
-                None if self.input.is_empty() => (format!("› {PASTE_SECRET}"), colors.muted),
-                None => (format!("› {}", self.input.masked(64)), colors.foreground),
+                None if self.input.is_empty() => (PASTE_SECRET.to_owned(), tones.note),
+                None => (self.input.masked(64), colors.foreground),
             };
-            div().truncate().text_color(color).child(text).into_any_element()
+            dialog::hidden(text, color, cx)
         } else {
             let clicked = |private: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| match private
                 .choosing
@@ -196,11 +197,9 @@ impl Render for Private {
                 Some(choice) => private.reply(choice == 1, cx),
                 None => cx.notify(),
             };
-            dialog::buttons(PRIVATE_CHOICES, Some(self.choosing.at()), clicked, cx).into_any_element()
+            parts::buttons(PRIVATE_CHOICES, Some(self.choosing.at()), clicked, cx).flex_none().px(MARGIN)
         };
-        dialog::frame(title, None::<&str>, cx)
-            .track_focus(&self.focus)
-            .child(description)
-            .child(div().px(MARGIN).pt(UNIT * 3.).pb(MARGIN).line_height(LINE).child(answer))
+        let body = dialog::body().gap(UNIT * 3.).child(description).child(answer);
+        dialog::frame(title, None::<&str>, cx).track_focus(&self.focus).child(body)
     }
 }

@@ -9,6 +9,7 @@ use crate::feature::Confirmation;
 use crate::keys::Hint;
 use crate::look::{self, UNIT};
 use crate::measure::Shaped;
+use crate::parts::Lit;
 use gpui::{
     App, Context, Div, FocusHandle, FontWeight, HighlightStyle, Keystroke, ParentElement, Pixels, Styled, StyledText,
     Window, canvas, div, px,
@@ -161,13 +162,21 @@ impl MachinePage for Accounts {
         lines
     }
 
-    fn row(&self, act: Act, name: &str, said: &str, window: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>) {
+    fn row(
+        &self,
+        act: Act,
+        name: &str,
+        said: &str,
+        on: Lit,
+        window: &Window,
+        cx: &Context<Settings>,
+    ) -> (Div, Vec<Div>) {
         let name = match act {
             Act::Account(Row::Account(of)) => self.account(of, name, window, cx),
             Act::Account(row) => {
-                dialog::valued(false, name.to_owned(), said.to_owned(), cx).pl(UNIT * 5. * f32::from(row.depth()))
+                dialog::valued(on, false, name.to_owned(), said.to_owned(), cx).pl(UNIT * 5. * f32::from(row.depth()))
             }
-            _ => dialog::valued(false, name.to_owned(), said.to_owned(), cx),
+            _ => dialog::valued(on, false, name.to_owned(), said.to_owned(), cx),
         };
         (name, Vec::new())
     }

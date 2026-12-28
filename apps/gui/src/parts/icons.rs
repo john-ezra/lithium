@@ -104,6 +104,8 @@ icons! {
     Folded = lucide!("chevron-right"),
     /// A project, and a folder of a machine.
     Folder = lucide!("folder"),
+    /// The value in force, among those a setting can take.
+    InForce = lucide!("check"),
     /// A linked issue.
     Issue = lucide!("circle-check"),
     /// A pull request that was merged.
@@ -132,7 +134,7 @@ icons! {
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
     /// The message box's button, where it saves the edit of a waiting message.
     Save = lucide!("check"),
-    /// The button that opens search.
+    /// The button that opens search, and the field that finds among a dialog's rows as it is typed into.
     Search = lucide!("search"),
     /// The message box's button, where it sends what the box holds.
     Send = lucide!("arrow-up"),
@@ -148,7 +150,7 @@ icons! {
     Stop = own!(r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#),
     /// A terminal's pane, and a thread whose terminal is open.
     Terminal = lucide!("square-terminal"),
-    /// A choice ticked, of a question that takes several.
+    /// A choice ticked, of a question that takes several, and a file a commit takes, among those it may.
     Ticked = lucide!("square-check"),
     /// A row that shows more when chosen, while that shows.
     Unfolded = lucide!("chevron-down"),
@@ -156,7 +158,7 @@ icons! {
     Unknown = lucide!("circle-question-mark"),
     /// A thread with a reply not yet read.
     Unread = own!(r#"<circle cx="8" cy="8" r="3" fill="currentColor" stroke="none"/>"#),
-    /// A choice not ticked, of a question that takes several.
+    /// A choice not ticked, of a question that takes several, and a file a commit leaves out.
     Unticked = lucide!("square"),
     /// The button that opens Usage.
     Usage = lucide!("chart-no-axes-column"),
