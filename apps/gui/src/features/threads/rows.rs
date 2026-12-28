@@ -277,7 +277,7 @@ impl Threads {
                 let asks = stands == ThreadStanding::In(ThreadState::Asking);
                 let tells = stands != ThreadStanding::In(ThreadState::Idle);
                 let stood = (asks || (!narrow && tells)).then(|| parts::tag(stands.tone(), cx).child(stands.word()));
-                let counts = [(Icon::Agents, activity.tasks), (Icon::Terminal, activity.commands)];
+                let counts = [(Icon::Agents, activity.tasks), (Icon::Command, activity.commands)];
                 let counts: Vec<Div> = counts
                     .into_iter()
                     .filter(|(_, count)| *count > 0)
