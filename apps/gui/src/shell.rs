@@ -571,10 +571,7 @@ impl Shell {
         dialog.opened(&opening, window, cx);
         self.dialog = Some(kind);
         self.dialog_layout = match opening {
-            Opening::Palette(..)
-            | Opening::Keybindings
-            | Opening::ProjectMachine(_)
-            | Opening::ProjectFolder { .. } => DialogLayout::Centered,
+            Opening::Palette(..) | Opening::ProjectMachine(_) | Opening::ProjectFolder { .. } => DialogLayout::Centered,
             Opening::Welcome { first: true, .. } | Opening::ResumeSetup | Opening::Plain(DialogKind::Welcome) => {
                 DialogLayout::Welcome
             }

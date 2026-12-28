@@ -24,8 +24,7 @@ struct Pending {
     /// The keys pressed since the leader.
     after: Vec<Key>,
     from_commands: bool,
-    /// The leader pressed again goes to the shell, as it does from a terminal's first list. No row of the list, which
-    /// holds the things alone: the list says so beside Esc.
+    /// The leader pressed again goes to the shell, as the first list says beside Esc.
     to_shell: bool,
     target: palette::SearchTarget,
     heading: String,
@@ -41,6 +40,7 @@ pub(super) struct Guide {
     heading: Text,
     rows: Text,
     named: NamedKeys,
+    controls: NamedKeys,
     pending: Option<Pending>,
 }
 
@@ -51,9 +51,11 @@ impl Guide {
         let rows = Text::new(app, "").wrap(WrapMode::None);
         let named = NamedKeys::new(clicks);
         named.clicked_in(&rows);
+        let controls = NamedKeys::new(clicks);
+        controls.clicked_in(&heading);
         popup.add(&View::new(app).column().child(&heading).child(&rows));
         app.root().add(&popup.view);
-        Self { popup, heading, rows, named, pending: None }
+        Self { popup, heading, rows, named, controls, pending: None }
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -105,19 +107,27 @@ impl Guide {
         let theme = app.theme();
         let paged = (pages > 1).then_some((pending.page, pages));
         let controls = guide::controls(pending.leader, &pending.after, paged, pending.to_shell);
-        let controls = guide::controls_line(&controls);
+        let labels: Vec<_> = controls.iter().map(|row| format!("{} {}", row.keys, row.title)).collect();
+        let buttons = labels.join("   ");
+        let button_width = columns(app, &buttons);
         let pressed = guide::pressed(pending.leader, &pending.after);
         let listed: usize = widths.iter().map(|(_, wide)| wide + BETWEEN).sum::<usize>().saturating_sub(BETWEEN);
-        let least = columns(app, &pressed) + 3 + columns(app, &pending.heading) + 3 + controls.len();
+        let least = columns(app, &pressed) + 3 + columns(app, &pending.heading) + 3 + button_width;
         let inside = listed.max(least.min(room)).max(NARROWEST.min(room));
         self.popup.set_width(inside as u16 + 4);
         self.popup.fit(app, width, height, dialog::Placement::Center);
-        let named = cut_end(app, &pending.heading, inside.saturating_sub(columns(app, &pressed) + 6 + controls.len()));
-        let gap = inside.saturating_sub(columns(app, &pressed) + 3 + columns(app, &named) + controls.len()).max(1);
+        let named = cut_end(app, &pending.heading, inside.saturating_sub(columns(app, &pressed) + 6 + button_width));
+        let start = columns(app, &pressed) + 3 + columns(app, &named);
+        let gap = inside.saturating_sub(start + button_width).max(1);
+        let parts = labels
+            .iter()
+            .zip(&controls)
+            .map(|(label, row)| (label.as_str(), row.press.map(|key| Click::Key(event(key)))));
+        self.controls.show(vec![Line::of(app, start + gap, parts, inside)]);
         self.heading.set_text(vec![
             pressed.fg(theme.foreground).bold(),
             format!("   {named}").fg(theme.foreground),
-            format!("{}{controls}", " ".repeat(gap)).fg(theme.muted),
+            format!("{}{buttons}", " ".repeat(gap)).fg(theme.muted),
         ]);
 
         let mut lines = Vec::new();

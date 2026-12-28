@@ -215,14 +215,14 @@ pub fn named(after: &[Key], on: impl FnOnce(About) -> Option<String>) -> String 
 /// The list's own keys, each with what it does, which the list names quietly beside its heading. `page` is the page
 /// shown of how many, where the list takes more than one, and `to_shell` says the leader pressed again goes to the
 /// shell of the terminal with the keys.
-pub fn controls(leader: Key, after: &[Key], page: Option<(usize, usize)>, to_shell: bool) -> Vec<(String, String)> {
-    let more = page.map(|(at, of)| ("tab".to_owned(), format!("{}/{of}", at + 1)));
-    let shell = to_shell.then(|| (leader.to_string(), "to shell".to_owned()));
+pub fn controls(leader: Key, after: &[Key], page: Option<(usize, usize)>, to_shell: bool) -> Vec<Row> {
+    let button = |code, title| {
+        let key = Key::new(code, Modifiers::NONE);
+        Row { keys: drawn(key), title, works: true, press: Some(key) }
+    };
+    let more = page.map(|(at, of)| button(KeyCode::Tab, format!("{}/{of}", at + 1)));
+    let shell =
+        to_shell.then(|| Row { keys: leader.to_string(), title: "to shell".to_owned(), works: true, press: None });
     let back = if after.is_empty() { "cancel" } else { "back" };
-    more.into_iter().chain(shell).chain([("esc".to_owned(), back.to_owned())]).collect()
-}
-
-/// [`controls`] as a line of text, where the list's heading is one.
-pub fn controls_line(controls: &[(String, String)]) -> String {
-    controls.iter().map(|(key, does)| format!("{key} {does}")).collect::<Vec<_>>().join("   ")
+    more.into_iter().chain(shell).chain([button(KeyCode::Escape, back.to_owned())]).collect()
 }
