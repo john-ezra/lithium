@@ -20,6 +20,7 @@ use lithium_client::link::DROPPED;
 use lithium_client::listing::{self, REMOVE_DROPPED};
 use lithium_client::local::home;
 use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::palette::Tone;
 use lithium_client::response::Response;
 use lithium_client::response::project::ProjectResponse;
 use lithium_client::settings::adding::Add;
@@ -448,17 +449,17 @@ impl Projects {
         let (_, named) = self.removals.remove(at);
         let said = match outcome {
             Outcome::Response(Response::Project(ProjectResponse::Removed)) => {
-                cx.emit(Ask::Say(Word::Say(SaidIn::List, format!("Removed {named}."))));
+                cx.emit(Ask::Say(Word::Say(SaidIn::List(Tone::Muted), format!("Removed {named}."))));
                 return None;
             }
             Outcome::Dropped | Outcome::NotSent(_) => {
-                cx.emit(Ask::Say(Word::Say(SaidIn::List, REMOVE_DROPPED.to_owned())));
+                cx.emit(Ask::Say(Word::Say(SaidIn::List(Tone::Error), REMOVE_DROPPED.to_owned())));
                 return None;
             }
             Outcome::Response(Response::Refused(reason)) => format!("Cannot remove it: {}", one_line(reason)),
             _ => return None,
         };
-        cx.emit(Ask::Say(Word::Say(SaidIn::List, said.clone())));
+        cx.emit(Ask::Say(Word::Say(SaidIn::List(Tone::Error), said.clone())));
         Some(said)
     }
 }
