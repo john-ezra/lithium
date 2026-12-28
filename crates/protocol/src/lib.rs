@@ -3050,14 +3050,20 @@ impl Thread {
         first.map_or(Cow::Borrowed(""), |text| opening_line(text))
     }
 
+    /// Whether nothing works in the thread and its conversation can be set aside by [`Self::rest`].
+    pub fn can_rest(&self) -> bool {
+        matches!(self.state(), ThreadState::Idle | ThreadState::Failed)
+            && self.waiting.is_empty()
+            && !self.items.iter().any(|item| item.state == ItemState::Open)
+    }
+
     /// Sets its conversation aside where nothing works in it: no turn runs, no message waits, no item is open, and
     /// nothing holds it waiting. Its items are then cut to what [`Self::summary`] reads of them, the opening line of
     /// the user's first message and the kind of the last item, so the thread goes on saying of itself what it said
     /// whole, and every change but one to an item applies as before. Whoever holds it so puts the items back before
     /// reading them or applying a change to one. Returns whether it was set aside.
     pub fn rest(&mut self) -> bool {
-        let idle = matches!(self.state(), ThreadState::Idle | ThreadState::Failed) && self.waiting.is_empty();
-        if !idle || self.items.iter().any(|item| item.state == ItemState::Open) {
+        if !self.can_rest() {
             return false;
         }
         let bare = |item: &Item, text: String| Item::new(item.id, item.kind, text, item.state, item.started);

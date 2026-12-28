@@ -3,11 +3,13 @@
 //! written goes through [`Shown`], which no change the file keeps can be made into.
 
 use super::{ListChange, ListSender, Proxied};
+use crate::search::{self, SearchIndex};
 use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
+use lithium_protocol::runs::RestedRuns;
 use lithium_protocol::{
-    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, PoolRecovery, SendId, Source,
-    TerminalActivity, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
+    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, ItemKind, Limits, ModelUsage, PoolRecovery, SendId,
+    Source, TerminalActivity, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
 };
 use std::collections::HashMap;
 use std::io;
@@ -20,6 +22,14 @@ pub(super) struct Log {
     thread: Snapshot,
     /// The thread's items are set aside, as [`Snapshot::rest`] says, and its file holds them all.
     resting: bool,
+    /// Captured right before `rest()` trims `items`, cleared on `bring_back()`, for zero-replay `listed()`.
+    rested_runs: Option<RestedRuns>,
+    /// Shared daemon search index, updated when resting after a message change and cleared on delete.
+    search: Option<SearchIndex>,
+    /// Version returned by `search.update()` for the currently indexed messages, if indexed.
+    index_version: Option<u64>,
+    /// False whenever a search-relevant event has been applied since the last index update.
+    indexed_clean: bool,
     /// How many times they have been set aside, so that a conversation read back outside the lock is known to be the
     /// one still set aside.
     rests: u64,
@@ -119,15 +129,25 @@ impl Followers {
 }
 
 impl Log {
-    pub(super) fn open(stored: StoredThread, list: ListSender) -> Self {
-        let StoredThread { thread, next_item, journal, activity, kept, usage, rested, .. } = stored;
+    pub(super) fn open(stored: StoredThread, list: ListSender, search: Option<SearchIndex>) -> Self {
+        let StoredThread { thread, next_item, journal, activity, kept, usage, rested, search_grams, .. } = stored;
+        let index_version = match (search_grams, &search) {
+            (Some(grams), Some(index)) => Some(index.update(thread.id, grams)),
+            _ => None,
+        };
+        let indexed_clean = index_version.is_some();
+        let resting = rested.is_some();
         let summary = ThreadSummary { active: active(&thread, activity), ..thread.summary() };
         let listed = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
         let (rests, count) = (0, 0);
         Self {
             thread,
-            resting: rested,
+            resting,
+            rested_runs: rested,
+            search,
+            index_version,
+            indexed_clean,
             rests,
             next_item,
             journal,
@@ -141,6 +161,23 @@ impl Log {
             pooled: None,
             usage,
         }
+    }
+
+    pub(super) fn resting(&self) -> bool {
+        self.resting
+    }
+
+    pub(super) fn rested_runs(&self) -> Option<RestedRuns> {
+        self.rested_runs
+    }
+
+    pub(super) fn index_version(&self) -> Option<u64> {
+        self.index_version
+    }
+
+    #[cfg(test)]
+    pub(super) fn rests(&self) -> u64 {
+        self.rests
     }
 
     /// Its conversation may be set aside, as [`Snapshot::rest`] says, until [`Self::bring_back`] has it.
@@ -219,6 +256,9 @@ impl Log {
             return;
         }
         self.count += 1;
+        if affects_search(&event) {
+            self.indexed_clean = false;
+        }
         self.thread.apply(&event);
         // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
         // without building one.
@@ -378,7 +418,20 @@ impl Log {
     /// only whole copy. From then on the file has every item, since each change to one is made with the conversation
     /// read back.
     pub(super) fn rest(&mut self) {
-        if !self.resting && self.journal.caught_up() && self.thread.rest() {
+        if self.resting || self.followers.is_none() || !self.journal.caught_up() || !self.thread.can_rest() {
+            return;
+        }
+        let runs = self.thread.rested_runs();
+        let update_search = !self.indexed_clean && self.search.is_some() && self.thread.delegated_from.is_none();
+        let grams = update_search.then(|| search::grams_of(&self.thread));
+        if self.thread.rest() {
+            if let Some(grams) = grams
+                && let Some(index) = &self.search
+            {
+                self.index_version = Some(index.update(self.thread.id, grams));
+                self.indexed_clean = true;
+            }
+            self.rested_runs = Some(runs);
             (self.resting, self.rests) = (true, self.rests + 1);
         }
     }
@@ -397,6 +450,7 @@ impl Log {
         }
         self.thread.items = read?;
         self.resting = false;
+        self.rested_runs = None;
         Ok(())
     }
 
@@ -407,10 +461,29 @@ impl Log {
             return Err(io::Error::new(io::ErrorKind::NotFound, "it has been deleted already"));
         }
         store.delete(self.thread.id, &self.journal, &mut self.usage)?;
+        if let Some(index) = &self.search {
+            index.remove(self.thread.id);
+        }
+        self.index_version = None;
+        self.indexed_clean = false;
         self.listed = self.list.send(ListChange::Unlisted(self.thread.id));
         self.followers = None;
         Ok(At::of(Source::Workspace, self.listed))
     }
+}
+
+fn affects_search(event: &ThreadEvent) -> bool {
+    matches!(
+        event,
+        ThreadEvent::TurnStarted { .. }
+            | ThreadEvent::Steered { .. }
+            | ThreadEvent::ItemStarted { kind: ItemKind::UserMessage | ItemKind::AssistantText, .. }
+            | ThreadEvent::TextAppended { .. }
+            | ThreadEvent::ItemCompleted { .. }
+            | ThreadEvent::ItemFailed { .. }
+            | ThreadEvent::Rewound { .. }
+            | ThreadEvent::WakeWaiting { .. }
+    )
 }
 
 /// What [`ThreadSummary::active`] says: a thread counts from its last turn's end until the user sends it another.

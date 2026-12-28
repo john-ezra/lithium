@@ -16,6 +16,7 @@ use crate::remembered::Remembered;
 use crate::rereads::Rereads;
 use crate::schedules::Schedules;
 use crate::scratch::{self, Scratch};
+use crate::search::SearchIndex;
 use crate::setup::AskedBy;
 use crate::store::{Kin, NewThread, Origin, Store, StoredThread, Worktree};
 use crate::subagents::{Natives, Relay, SubagentEvent};
@@ -54,6 +55,7 @@ pub(crate) struct Daemon {
     /// outcome. Taken before `threads`, never after.
     starting: Mutex<HashMap<SendId, Arc<PendingStart>>>,
     list: ListSender,
+    search: SearchIndex,
     /// Never taken while `threads` is held, but by [`Self::list`].
     projects: Arc<Projects>,
     pub(crate) adding: Adding,
@@ -209,6 +211,7 @@ struct ThreadServices<'a> {
     threads: &'a Arc<ThreadTable>,
     store: &'a Store,
     list: &'a ListSender,
+    search: &'a SearchIndex,
     git: &'a Git,
     syncing: &'a Arc<SyncQueue>,
     natives: &'a Natives,
@@ -223,7 +226,7 @@ impl ServedThread {
         serving: ThreadServices<'_>,
         setting_up: bool,
     ) -> Self {
-        let ThreadServices { standing, threads, store, list, git, syncing, natives, proxies } = serving;
+        let ThreadServices { standing, threads, store, list, search, git, syncing, natives, proxies } = serving;
         let held = stored.thread.selection.take();
         stored.thread.selection = seated.chooses.then(|| held.unwrap_or_default());
         stored.thread.rewinds = seated.agent.rewinds();
@@ -237,6 +240,7 @@ impl ServedThread {
             seated,
             seating,
             list.clone(),
+            Some(search.clone()),
             captures,
             natives.clone(),
             standing,
@@ -256,6 +260,7 @@ impl Daemon {
         let table = Arc::new(ThreadTable::default());
         let mut threads = table.lock().expect("the thread table is consistent");
         let list = ListSender::new(LIST_BACKLOG);
+        let search = SearchIndex::default();
         let endpoint = agents.linear_endpoint().unwrap_or(linear::ENDPOINT);
         let machines =
             Arc::new(Machines::new(&store, list.clone(), endpoint).with_git(git.clone()).with_threads(&table));
@@ -348,6 +353,7 @@ impl Daemon {
                 threads: &table,
                 store: &store,
                 list: &list,
+                search: &search,
                 git: &git,
                 syncing: &syncing,
                 natives: &natives,
@@ -376,6 +382,7 @@ impl Daemon {
             threads: table,
             starting: Mutex::default(),
             list,
+            search,
             projects,
             adding: Adding::default(),
             accounts,
@@ -977,6 +984,7 @@ impl Daemon {
             threads: &self.threads,
             store: &self.store,
             list: &self.list,
+            search: &self.search,
             git: &self.git,
             syncing: &self.syncing,
             natives: &self.natives,
@@ -1264,6 +1272,10 @@ impl Daemon {
         listed
     }
 
+    pub(crate) fn search(&self) -> SearchIndex {
+        self.search.clone()
+    }
+
     /// Each thread not archived, newest first, as an agent's `thread_list` tells of it: those of `project`, or of every
     /// project where it names none. `None` where the daemon has no such project.
     pub(crate) fn listed(&self, project: Option<ProjectId>) -> Option<Vec<ListedThread>> {
@@ -1272,8 +1284,7 @@ impl Daemon {
         }
         let mut threads = self.threads();
         threads.retain(|thread| project.is_none_or(|project| thread.project() == project));
-        let listed = |thread: &lithium_protocol::Thread| thread.place.archived.is_none().then(|| thread.listed());
-        Some(threads.iter().rev().filter_map(|thread| thread.read(listed)?).collect())
+        Some(threads.iter().rev().filter_map(|thread| thread.listed()).collect())
     }
 
     pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
@@ -1870,5 +1881,107 @@ mod tests {
         ];
         assert_eq!(stands, BTreeMap::from(reviewers));
         assert_eq!(checks_standing(&read.checks), Some(ChecksStanding::Failing(1)));
+    }
+
+    #[test]
+    fn search_index_and_rested_listing_stay_accurate_across_turns_rewinds_archive_delete_and_restart() {
+        let directory = TestDirectory::new();
+        let find = |rt: &tokio::runtime::Runtime, daemon: &Daemon, query: &str| -> Vec<ThreadId> {
+            let (_tx, rx) = tokio::sync::oneshot::channel();
+            let projects = daemon.projects().listed(|| ()).0;
+            let res = rt
+                .block_on(crate::search::search(daemon.threads(), projects, daemon.search(), query.to_owned(), rx))
+                .unwrap();
+            res.threads.into_iter().map(|t| t.thread).chain(res.messages.into_iter().map(|m| m.thread)).collect()
+        };
+
+        let (target_id, bystander_id) = {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _entered = runtime.enter();
+            let (daemon, store, folder) = testing(&directory, || Box::new(TestAgent::new(Duration::ZERO)));
+
+            let target = runtime.block_on(daemon.start(SendId::new().unwrap(), None, &folder, None, None)).unwrap();
+            let bystander = runtime.block_on(daemon.start(SendId::new().unwrap(), None, &folder, None, None)).unwrap();
+
+            // Send messages and wait until both turns complete and rest.
+            target.send(SentMessage::typed("Opening line\nContains alpha設定 and 한글 plus 中a marker")).unwrap();
+            bystander.send(SentMessage::typed("Unrelated bystander conversation")).unwrap();
+            until("initial turns finish and rest", &|| {
+                !target.working()
+                    && !bystander.working()
+                    && target.inspect_for_search(|_, resting, _| resting) == Some(true)
+                    && bystander.inspect_for_search(|_, resting, _| resting) == Some(true)
+            });
+
+            // Searching for target's 2-char CJK/Korean/mixed terms finds target while rested.
+            assert_eq!(find(&runtime, &daemon, "設定"), vec![target.id()]);
+            assert_eq!(find(&runtime, &daemon, "한글"), vec![target.id()]);
+            assert_eq!(find(&runtime, &daemon, "中a"), vec![target.id()]);
+
+            // A second turn updates the index on rest; rewinding removes only the rewound turn's terms.
+            let sent = target.send(SentMessage::typed("Second turn with ephemeral_rewind_token")).unwrap().unwrap();
+            until("second turn finishes and rests", &|| {
+                !target.working() && target.inspect_for_search(|_, resting, _| resting) == Some(true)
+            });
+            assert_eq!(find(&runtime, &daemon, "ephemeral_rewind_token"), vec![target.id()]);
+
+            runtime.block_on(daemon.rewind(target.id(), sent.message, false)).unwrap();
+            until("rewound thread rests", &|| target.inspect_for_search(|_, resting, _| resting) == Some(true));
+            assert!(find(&runtime, &daemon, "ephemeral_rewind_token").is_empty(), "stale term survived rewind");
+            assert_eq!(find(&runtime, &daemon, "設定"), vec![target.id()], "earlier term lost after rewind");
+
+            // Archiving hides target; unarchiving while still rested restores it with zero missed matches.
+            daemon.organize(target.id(), OrganizeAction::Archive).unwrap();
+            assert!(find(&runtime, &daemon, "設定").is_empty(), "archived thread appeared in search");
+            daemon.organize(target.id(), OrganizeAction::Unarchive).unwrap();
+            assert_eq!(find(&runtime, &daemon, "設定"), vec![target.id()], "unarchived rested thread missed");
+
+            // Deleting removes the thread from both search results and the index.
+            let deleted = runtime.block_on(daemon.start(SendId::new().unwrap(), None, &folder, None, None)).unwrap();
+            deleted.send(SentMessage::typed("Temporary thread with delete_sentinel_word")).unwrap();
+            until("deleted thread rests", &|| {
+                !deleted.working() && deleted.inspect_for_search(|_, resting, _| resting) == Some(true)
+            });
+            assert_eq!(find(&runtime, &daemon, "delete_sentinel_word"), vec![deleted.id()]);
+            runtime.block_on(daemon.delete(deleted.id(), false)).unwrap();
+            assert!(find(&runtime, &daemon, "delete_sentinel_word").is_empty());
+            assert!(!daemon.search().contains_thread(deleted.id()), "deleted thread leaked in SearchIndex");
+
+            // Daemon::listed(None) matches full replay.
+            let listed = daemon.listed(None).unwrap();
+            let expected: Vec<ListedThread> =
+                [bystander.read(|t| t.listed()).unwrap(), target.read(|t| t.listed()).unwrap()].to_vec();
+            assert_eq!(listed, expected);
+
+            assert!(store.close());
+            (target.id(), bystander.id())
+        };
+
+        // After restart, threads load rested via Store::load_threads with zero background turn events in flight:
+        // verify exact wake counts (0 wakes on listed or non-matching queries; only matching thread wakes on hit).
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let (daemon, store, _) = testing(&directory, || Box::new(TestAgent::new(Duration::ZERO)));
+        let target = daemon.thread(target_id).unwrap();
+        let bystander = daemon.thread(bystander_id).unwrap();
+        assert_eq!(target.inspect_for_search(|_, resting, _| resting), Some(true));
+        assert_eq!(bystander.inspect_for_search(|_, resting, _| resting), Some(true));
+        assert_eq!((target.rests(), bystander.rests()), (0, 0));
+
+        let listed = daemon.listed(None).unwrap();
+        assert_eq!((target.rests(), bystander.rests()), (0, 0), "listed woke resting threads");
+        assert!(find(&runtime, &daemon, "nonexistent_sentinel").is_empty());
+        assert_eq!((target.rests(), bystander.rests()), (0, 0), "miss query woke resting threads");
+
+        assert_eq!(find(&runtime, &daemon, "設定"), vec![target_id]);
+        assert_eq!(find(&runtime, &daemon, "한글"), vec![target_id]);
+        assert_eq!(find(&runtime, &daemon, "中a"), vec![target_id]);
+        assert_eq!(bystander.rests(), 0, "unrelated resting thread was woken by search");
+        assert_eq!(target.rests(), 3, "matching thread should wake once per matching query");
+
+        let expected: Vec<ListedThread> =
+            [bystander.read(|t| t.listed()).unwrap(), target.read(|t| t.listed()).unwrap()].to_vec();
+        assert_eq!(listed, expected);
+        assert!(store.close());
     }
 }

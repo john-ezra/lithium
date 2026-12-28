@@ -6,9 +6,11 @@ use crate::agent::{self, CANNOT_REWIND, GoesOn, NotRewound, Turn, TurnFailed, Tu
 use crate::checkpoint::Checkpoints;
 use crate::goal;
 use crate::machines::Standing;
+use crate::search::SearchIndex;
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
+use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined,
     OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
@@ -302,7 +304,7 @@ impl Thread {
     #[cfg(test)]
     fn seated(stored: StoredThread, store: Store, seated: Seated, seating: Seating, list: ListSender) -> Self {
         let standing = watch::channel(Standing::default()).1;
-        Self::start_with(stored, store, seated, seating, list, None, Natives::none(), standing, false)
+        Self::start_with(stored, store, seated, seating, list, None, None, Natives::none(), standing, false)
     }
 
     /// With `setting_up`, the project's setup command is about to run, and no message is given to the agent until
@@ -314,6 +316,7 @@ impl Thread {
         seated: Seated,
         seating: Seating,
         list: ListSender,
+        search: Option<SearchIndex>,
         checkpoints: Option<Checkpoints>,
         natives: Natives,
         standing: watch::Receiver<Standing>,
@@ -321,7 +324,7 @@ impl Thread {
     ) -> Self {
         let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.thread.started_by);
         let native_child = stored.thread.delegated_from.as_ref().is_some_and(|from| from.native);
-        let record = Arc::new(Record { natives, ..Record::open(stored, list) });
+        let record = Arc::new(Record { natives, ..Record::open(stored, list, search) });
         {
             let state = &mut *record.peek();
             state.setup.cut_short(&mut state.log, setting_up);
@@ -509,6 +512,33 @@ impl Thread {
     pub(crate) fn glance<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> Option<R> {
         let state = self.record.peek();
         Some(read(state.log.live()?))
+    }
+
+    /// Peeks the live thread together with whether its conversation is set aside and its search-index version.
+    /// `None` once the thread is deleted.
+    pub(crate) fn inspect_for_search<R>(&self, read: impl FnOnce(&Snapshot, bool, Option<u64>) -> R) -> Option<R> {
+        let state = self.record.peek();
+        let thread = state.log.live()?;
+        Some(read(thread, state.log.resting(), state.log.index_version()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rests(&self) -> u64 {
+        self.record.peek().log.rests()
+    }
+
+    /// As [`Snapshot::listed`] gives it, without reading a set-aside conversation back from disk. `None` once the
+    /// thread is deleted or while it is archived.
+    pub(crate) fn listed(&self) -> Option<ListedThread> {
+        let state = self.record.peek();
+        let thread = state.log.live()?;
+        if thread.place.archived.is_some() {
+            return None;
+        }
+        Some(match state.log.rested_runs() {
+            Some(rested) => thread.listed_rested(rested),
+            None => thread.listed(),
+        })
     }
 
     /// Nothing, once the thread is deleted.
@@ -1177,10 +1207,10 @@ impl State {
 }
 
 impl Record {
-    fn open(stored: StoredThread, list: ListSender) -> Self {
+    fn open(stored: StoredThread, list: ListSender, search: Option<SearchIndex>) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
-                log: Log::open(stored, list),
+                log: Log::open(stored, list, search),
                 turn: TurnState::default(),
                 commands: CommandsState::default(),
                 setup: SetupState::default(),
@@ -1462,7 +1492,7 @@ mod tests {
         let store = Store::open(&directory.0).unwrap();
         let send_id = SendId::new().unwrap();
         let record =
-            Arc::new(Record::open(store.create("test", "/", &Origin::default(), send_id).unwrap(), unlisted()));
+            Arc::new(Record::open(store.create("test", "/", &Origin::default(), send_id).unwrap(), unlisted(), None));
         let (_, mut events) = record.subscribe().unwrap();
 
         store.close();
@@ -1638,7 +1668,7 @@ mod tests {
                 let stored = failing_thread(&directory, &store, 1, faults);
                 match fault {
                     Some(_) => {
-                        let record = Record::open(stored, unlisted());
+                        let record = Record::open(stored, unlisted(), None);
                         let (_, mut events) = record.subscribe().unwrap();
                         (
                             record
@@ -1668,7 +1698,7 @@ mod tests {
             };
             let cut_short = !std::fs::read(directory.thread_file(1)).unwrap().ends_with(b"\n");
             let store = Store::open(&directory.0).unwrap();
-            let record = Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted());
+            let record = Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted(), None);
             let again = record
                 .lock()
                 .wait(SentMessage { send_id: first, ..SentMessage::typed("First") })
@@ -1889,7 +1919,8 @@ mod tests {
         let closed = store.close();
         drop((thread, store));
         let store = Store::open(&directory.0).unwrap();
-        let loaded = Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted()).subscribe().unwrap().0;
+        let loaded =
+            Record::open(store.resume(store.load(ThreadId(1)).unwrap()), unlisted(), None).subscribe().unwrap().0;
 
         assert_eq!(*given.lock().unwrap(), ["First", "steered Second", "/compact"]);
         assert_eq!(started, [command.unwrap()], "a turn other than the command's started after the first");
@@ -2783,8 +2814,11 @@ mod tests {
     fn a_title_the_user_gives_while_one_is_written_stands() {
         let directory = TestDirectory::new();
         let store = Store::open(&directory.0).unwrap();
-        let record =
-            Record::open(store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(), unlisted());
+        let record = Record::open(
+            store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap(),
+            unlisted(),
+            None,
+        );
         let sent = SendId::new().unwrap();
         record.lock().wait(SentMessage { send_id: sent, ..SentMessage::typed("Fix the flaky test") }).unwrap();
 

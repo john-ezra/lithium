@@ -7,12 +7,12 @@ use lithium_protocol::matching::{
     own_boundary, places, score_thread, symbol, unwrap_query, word_start,
 };
 use lithium_protocol::{
-    FoundMessage, FoundThread, Head, ItemId, ItemKind, ItemState, Project, ProjectId, Thread as Snapshot, ThreadId,
-    folded,
+    FoundMessage, FoundThread, Head, Item, ItemId, ItemKind, ItemState, Project, ProjectId, Thread as Snapshot,
+    ThreadId, folded,
 };
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, RwLock};
 use tokio::sync::oneshot::{self, error::TryRecvError};
 
 const THREAD_LIMIT: usize = 20;
@@ -52,6 +52,268 @@ impl Subject {
     }
 }
 
+/// A folded 3-gram (bit 63 clear) or CJK/Korean 2-gram (bit 63 set), packed losslessly as 21-bit Unicode scalars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Gram(u64);
+
+impl Gram {
+    const BIGRAM_TAG: u64 = 1 << 63;
+
+    #[inline]
+    fn tri(a: char, b: char, c: char) -> Self {
+        Self((u64::from(a as u32) << 42) | (u64::from(b as u32) << 21) | u64::from(c as u32))
+    }
+
+    #[inline]
+    fn tri_ascii(a: u8, b: u8, c: u8) -> Self {
+        Self((u64::from(a) << 42) | (u64::from(b) << 21) | u64::from(c))
+    }
+
+    #[inline]
+    fn bi(a: char, b: char) -> Self {
+        Self(Self::BIGRAM_TAG | (u64::from(a as u32) << 21) | u64::from(b as u32))
+    }
+}
+
+#[inline]
+fn is_cjk_or_korean(character: char) -> bool {
+    cjk(character) || matches!(u32::from(character), 0xAC00..=0xD7AF)
+}
+
+fn searchable_message(thread: &Snapshot, item: &Item) -> bool {
+    match item.kind {
+        ItemKind::UserMessage => !thread.is_wake(item.id) && !item.requests_compaction(),
+        ItemKind::AssistantText => item.state != ItemState::Open,
+        _ => false,
+    }
+}
+
+/// Sorted, deduplicated folded grams across every searchable message of `thread`.
+pub(crate) fn grams_of(thread: &Snapshot) -> Vec<Gram> {
+    let mut grams = Vec::new();
+    for item in &thread.items {
+        if !searchable_message(thread, item) {
+            continue;
+        }
+        push_text_grams(&item.text, &mut grams);
+        if grams.len() >= 65_536 {
+            grams.sort_unstable();
+            grams.dedup();
+        }
+    }
+    grams.sort_unstable();
+    grams.dedup();
+    grams.shrink_to_fit();
+    grams
+}
+
+fn push_text_grams(text: &str, grams: &mut Vec<Gram>) {
+    if text.is_ascii() {
+        let (mut b2, mut b1) = (0u8, 0u8);
+        let mut run = 0u8;
+        for &b in text.as_bytes() {
+            // Matches char::is_whitespace for all ASCII bytes (HT..=CR and space).
+            if b == b' ' || (0x09..=0x0D).contains(&b) {
+                run = 0;
+                continue;
+            }
+            let b = b.to_ascii_lowercase();
+            if run >= 2 {
+                grams.push(Gram::tri_ascii(b2, b1, b));
+            } else {
+                run += 1;
+            }
+            b2 = b1;
+            b1 = b;
+        }
+        return;
+    }
+    let (mut p2, mut p1) = (None, None);
+    for c in text.chars() {
+        if c.is_whitespace() {
+            (p2, p1) = (None, None);
+            continue;
+        }
+        let c = folded(c);
+        if let Some(a) = p1 {
+            if is_cjk_or_korean(a) || is_cjk_or_korean(c) {
+                grams.push(Gram::bi(a, c));
+            }
+            if let Some(b) = p2 {
+                grams.push(Gram::tri(b, a, c));
+            }
+        }
+        p2 = p1;
+        p1 = Some(c);
+    }
+}
+
+/// In-memory inverted index of folded trigrams and CJK/Korean 2-grams for rested threads.
+/// Rebuilt on startup and updated when a thread sets its conversation aside, never written to disk.
+#[derive(Clone, Default)]
+pub(crate) struct SearchIndex(Arc<RwLock<IndexInner>>);
+
+#[derive(Default)]
+struct IndexInner {
+    /// Incremented on each update so a search knows whether a resting thread was already indexed when its
+    /// candidate set was computed.
+    version: u64,
+    /// Sorted ascending by `ThreadId.0`.
+    postings: HashMap<Gram, Vec<ThreadId>>,
+    /// Sorted unique grams per indexed thread, for diffing on re-rest and cleanup on deletion.
+    by_thread: HashMap<ThreadId, Vec<Gram>>,
+}
+
+struct Candidates {
+    version: u64,
+    /// Sorted ascending by `ThreadId.0`.
+    threads: Vec<ThreadId>,
+}
+
+impl Candidates {
+    fn contains(&self, id: ThreadId) -> bool {
+        self.threads.binary_search_by_key(&id.0, |thread| thread.0).is_ok()
+    }
+}
+
+impl SearchIndex {
+    /// Replaces `id`'s indexed grams with sorted, deduplicated `grams` and returns the new index version.
+    pub(crate) fn update(&self, id: ThreadId, grams: Vec<Gram>) -> u64 {
+        let mut inner = self.0.write().expect("the search index is consistent");
+        let old = inner.by_thread.remove(&id);
+        let postings = &mut inner.postings;
+        match old.as_deref() {
+            None | Some([]) => {
+                for &gram in &grams {
+                    insert_posting(postings, gram, id);
+                }
+            }
+            Some(old) => {
+                let (mut i, mut j) = (0, 0);
+                while i < old.len() && j < grams.len() {
+                    match old[i].cmp(&grams[j]) {
+                        Ordering::Equal => {
+                            i += 1;
+                            j += 1;
+                        }
+                        Ordering::Less => {
+                            remove_posting(postings, old[i], id);
+                            i += 1;
+                        }
+                        Ordering::Greater => {
+                            insert_posting(postings, grams[j], id);
+                            j += 1;
+                        }
+                    }
+                }
+                for &gram in &old[i..] {
+                    remove_posting(postings, gram, id);
+                }
+                for &gram in &grams[j..] {
+                    insert_posting(postings, gram, id);
+                }
+            }
+        }
+        inner.by_thread.insert(id, grams);
+        inner.version += 1;
+        inner.version
+    }
+
+    pub(crate) fn remove(&self, id: ThreadId) {
+        let mut inner = self.0.write().expect("the search index is consistent");
+        if let Some(old) = inner.by_thread.remove(&id) {
+            for gram in old {
+                remove_posting(&mut inner.postings, gram, id);
+            }
+        }
+    }
+
+    fn query(&self, grams: &[Gram]) -> Candidates {
+        let inner = self.0.read().expect("the search index is consistent");
+        let version = inner.version;
+        let mut lists: Vec<&[ThreadId]> = Vec::with_capacity(grams.len());
+        for gram in grams {
+            let Some(list) = inner.postings.get(gram).filter(|list| !list.is_empty()) else {
+                return Candidates { version, threads: Vec::new() };
+            };
+            lists.push(list.as_slice());
+        }
+        if lists.is_empty() {
+            return Candidates { version, threads: Vec::new() };
+        }
+        lists.sort_unstable_by_key(|list| list.len());
+        let mut threads = lists[0].to_vec();
+        for &list in &lists[1..] {
+            if threads.is_empty() {
+                break;
+            }
+            if list.len() > threads.len() * 8 {
+                threads.retain(|id| list.binary_search_by_key(&id.0, |thread| thread.0).is_ok());
+            } else {
+                intersect_sorted(&mut threads, list);
+            }
+        }
+        Candidates { version, threads }
+    }
+
+    /// Fallback for a thread indexed after [`Self::query`] ran, or never indexed at all.
+    fn may_match(&self, id: ThreadId, grams: &[Gram]) -> bool {
+        let inner = self.0.read().expect("the search index is consistent");
+        let Some(thread_grams) = inner.by_thread.get(&id) else { return true };
+        grams.iter().all(|gram| thread_grams.binary_search(gram).is_ok())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_thread(&self, id: ThreadId) -> bool {
+        let inner = self.0.read().expect("the search index is consistent");
+        inner.by_thread.contains_key(&id) || inner.postings.values().any(|list| list.contains(&id))
+    }
+}
+
+fn insert_posting(postings: &mut HashMap<Gram, Vec<ThreadId>>, gram: Gram, id: ThreadId) {
+    let list = postings.entry(gram).or_default();
+    match list.last() {
+        Some(last) if last.0 < id.0 => list.push(id),
+        _ => {
+            if let Err(pos) = list.binary_search_by_key(&id.0, |thread| thread.0) {
+                list.insert(pos, id);
+            }
+        }
+    }
+}
+
+fn remove_posting(postings: &mut HashMap<Gram, Vec<ThreadId>>, gram: Gram, id: ThreadId) {
+    let empty = match postings.get_mut(&gram) {
+        Some(list) => {
+            if let Ok(pos) = list.binary_search_by_key(&id.0, |thread| thread.0) {
+                list.remove(pos);
+            }
+            list.is_empty()
+        }
+        None => false,
+    };
+    if empty {
+        postings.remove(&gram);
+    }
+}
+
+fn intersect_sorted(left: &mut Vec<ThreadId>, right: &[ThreadId]) {
+    let (mut read, mut write, mut other) = (0, 0, 0);
+    while read < left.len() && other < right.len() {
+        match left[read].0.cmp(&right[other].0) {
+            Ordering::Equal => {
+                left[write] = left[read];
+                write += 1;
+                read += 1;
+                other += 1;
+            }
+            Ordering::Less => read += 1,
+            Ordering::Greater => other += 1,
+        }
+    }
+    left.truncate(write);
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SearchResults {
     pub threads: Vec<FoundThread>,
@@ -66,6 +328,7 @@ pub(crate) struct ThreadSearch {
     subjects: Vec<Subject>,
     hits_left: usize,
     best: HashMap<ThreadId, Hit>,
+    folded_buf: Vec<char>,
 }
 
 struct Hit {
@@ -78,10 +341,12 @@ struct Hit {
 }
 
 /// Off the runtime's threads, newest thread first. A conversation set aside is read back only for a thread whose
-/// messages are searched. `None` once the sender of `overtaken` has gone, which stops it between two threads.
+/// indexed grams match the query (or that has yet to be indexed). `None` once the sender of `overtaken` has gone,
+/// which stops it between two threads.
 pub(crate) fn search(
     mut threads: Vec<Arc<Thread>>,
     projects: Vec<Project>,
+    index: SearchIndex,
     query: String,
     mut overtaken: oneshot::Receiver<std::convert::Infallible>,
 ) -> impl Future<Output = Option<SearchResults>> + Send + 'static {
@@ -90,16 +355,46 @@ pub(crate) fn search(
     async move {
         let searched = tokio::task::spawn_blocking(move || {
             let mut searching = ThreadSearch::new(&query);
+            let query_grams = searching.query_grams();
+            let candidates = query_grams.as_deref().map(|grams| index.query(grams));
             for thread in &threads {
                 if overtaken.try_recv() == Err(TryRecvError::Closed) {
                     return None;
                 }
-                let whole = thread.glance(|held| searching.reads_messages_of(held)) == Some(true);
-                let read = |held: &Snapshot| searching.read(held, titles.get(&held.project).map(String::as_str));
-                match whole {
-                    true => thread.read(read),
-                    false => thread.glance(read),
-                };
+                let need_wake = thread.inspect_for_search(|held, resting, index_version| {
+                    if !ThreadSearch::searches(held) {
+                        return false;
+                    }
+                    searching.read_subject(held, titles.get(&held.project).map(String::as_str));
+                    if !searching.wants_messages() {
+                        return false;
+                    }
+                    if !resting {
+                        searching.read_messages(held);
+                        return false;
+                    }
+                    match (&candidates, index_version) {
+                        (Some(candidates), Some(version)) if version <= candidates.version => {
+                            candidates.contains(held.id)
+                        }
+                        _ => true,
+                    }
+                });
+                if need_wake == Some(true) {
+                    let matched = match &query_grams {
+                        Some(grams) if !candidates.as_ref().is_some_and(|c| c.contains(thread.id())) => {
+                            index.may_match(thread.id(), grams)
+                        }
+                        _ => true,
+                    };
+                    if matched {
+                        thread.read(|held| {
+                            if ThreadSearch::searches(held) {
+                                searching.read_messages(held);
+                            }
+                        });
+                    }
+                }
             }
             Some(searching.found())
         });
@@ -117,41 +412,52 @@ impl ThreadSearch {
             _ => MESSAGE_HITS,
         };
         let titles = fold_search_query(&query);
-        Self { titles, matcher, query, subjects: Vec::new(), hits_left, best: HashMap::new() }
+        Self { titles, matcher, query, subjects: Vec::new(), hits_left, best: HashMap::new(), folded_buf: Vec::new() }
     }
 
-    /// Whether [`Self::read`] would read the thread's messages, which only a thread given whole has.
-    pub(crate) fn reads_messages_of(&self, thread: &Snapshot) -> bool {
-        Self::searches(thread) && self.matcher.is_some() && self.hits_left > 0
+    fn wants_messages(&self) -> bool {
+        self.matcher.is_some() && self.hits_left > 0
+    }
+
+    fn query_grams(&self) -> Option<Vec<Gram>> {
+        let matcher = self.matcher.as_ref()?;
+        let mut grams = Vec::new();
+        for token in &matcher.tokens {
+            let chars = &token.chars;
+            if chars.len() >= 3 {
+                for window in chars.windows(3) {
+                    grams.push(Gram::tri(window[0], window[1], window[2]));
+                }
+            } else if chars.len() == 2 && (is_cjk_or_korean(chars[0]) || is_cjk_or_korean(chars[1])) {
+                grams.push(Gram::bi(chars[0], chars[1]));
+            }
+        }
+        grams.sort_unstable();
+        grams.dedup();
+        (!grams.is_empty()).then_some(grams)
     }
 
     fn searches(thread: &Snapshot) -> bool {
         thread.delegated_from.is_none() && thread.place.archived.is_none()
     }
 
-    /// Threads must be given newest first.
-    pub(crate) fn read(&mut self, thread: &Snapshot, project: Option<&str>) {
-        if !Self::searches(thread) {
-            return;
-        }
+    fn read_subject(&mut self, thread: &Snapshot, project: Option<&str>) {
         let branch = match &thread.head {
             Some(Head::Branch(branch)) => Some(branch.clone()),
             _ => None,
         };
         let title = thread.title().into_owned();
         self.subjects.push(Subject { id: thread.id, title, branch, project: project.map(str::to_owned) });
+    }
+
+    fn read_messages(&mut self, thread: &Snapshot) {
         let Some(matcher) = &self.matcher else { return };
-        let messages = thread.items.iter().rev().filter(|item| match item.kind {
-            ItemKind::UserMessage => !thread.is_wake(item.id) && !item.requests_compaction(),
-            ItemKind::AssistantText => item.state != ItemState::Open,
-            _ => false,
-        });
+        let messages = thread.items.iter().rev().filter(|item| searchable_message(thread, item));
         for item in messages {
             if self.hits_left == 0 {
                 return;
             }
-            let folded: Vec<char> = item.text.chars().map(folded).collect();
-            if !matcher.tokens.iter().all(|token| find(&folded, &token.chars, 0).is_some()) {
+            if !matcher.contains_all(&item.text, &mut self.folded_buf) {
                 continue;
             }
             self.hits_left -= 1;
@@ -178,6 +484,16 @@ impl ThreadSearch {
         }
     }
 
+    /// Threads must be given newest first.
+    #[cfg(test)]
+    pub(crate) fn read(&mut self, thread: &Snapshot, project: Option<&str>) {
+        if !Self::searches(thread) {
+            return;
+        }
+        self.read_subject(thread, project);
+        self.read_messages(thread);
+    }
+
     pub(crate) fn found(mut self) -> SearchResults {
         if self.titles.is_empty() {
             return SearchResults::default();
@@ -188,6 +504,8 @@ impl ThreadSearch {
             subjects.iter().filter_map(|subject| Some((subject, subject.score(&self.titles, typos)?))).collect()
         };
         let mut ranked = score(false);
+        // A thread found by its title is listed there, however far down.
+        let exact_titled: HashSet<ThreadId> = ranked.iter().map(|(subject, _)| subject.id).collect();
         // Typos only where nothing matched at a word's start: beside real matches they are noise.
         if !ranked.iter().any(|(_, matched)| matched.strong) {
             ranked = score(true);
@@ -206,14 +524,8 @@ impl ThreadSearch {
             .map(|(subject, matched)| FoundThread { thread: subject.id, hint: matched.hint })
             .collect();
         let Some(matcher) = &self.matcher else { return SearchResults { threads, messages: Vec::new() } };
-        // A thread found by its title is listed there, however far down.
-        let by_title = |id: ThreadId| {
-            subjects
-                .iter()
-                .find(|subject| subject.id == id)
-                .is_none_or(|subject| subject.score(&self.titles, false).is_some())
-        };
-        let mut hits: Vec<(ThreadId, Hit)> = self.best.into_iter().filter(|(id, _)| !by_title(*id)).collect();
+        let mut hits: Vec<(ThreadId, Hit)> =
+            self.best.into_iter().filter(|(id, _)| !exact_titled.contains(id)).collect();
         hits.sort_by(|(left_id, left), (right_id, right)| {
             let word = |hit: &Hit| hit.quality >= MESSAGE_PREFIX;
             let weight = |hit: &Hit| 1.0 + (1.0 + hit.count as f64).log2();
@@ -239,6 +551,8 @@ impl ThreadSearch {
 
 struct MessageToken {
     chars: Vec<char>,
+    /// Lowercase ASCII bytes when every character in `chars` is ASCII, for zero-allocation message filtering.
+    ascii: Option<Vec<u8>>,
     must_start_word: bool,
     /// Long enough to grade a match, rather than only narrow it.
     grades: bool,
@@ -260,8 +574,7 @@ impl Matcher {
             .map(|word| word.chars().map(folded).collect::<Vec<char>>())
             .collect();
         let searchable = |word: &[char]| {
-            let korean = |character: &char| matches!(u32::from(*character), 0xAC00..=0xD7AF);
-            word.len() >= 3 || (word.len() == 2 && word.iter().any(|character| cjk(*character) || korean(character)))
+            word.len() >= 3 || (word.len() == 2 && word.iter().any(|&character| is_cjk_or_korean(character)))
         };
         let long = words.iter().filter(|word| searchable(word)).count();
         if long == 0 {
@@ -273,9 +586,27 @@ impl Matcher {
             .into_iter()
             .map(|word| (word, true))
             .chain(short_words.into_iter().map(|word| (word, false)))
-            .map(|(word, grades)| MessageToken { chars: word.clone(), must_start_word: word.len() < 4, grades })
+            .map(|(word, grades)| MessageToken {
+                ascii: word.iter().all(char::is_ascii).then(|| word.iter().map(|&c| c as u8).collect()),
+                chars: word.clone(),
+                must_start_word: word.len() < 4,
+                grades,
+            })
             .collect();
         Some(Self { tokens, words, exact: is_exact(query), long })
+    }
+
+    fn contains_all(&self, text: &str, folded_buf: &mut Vec<char>) -> bool {
+        if text.is_ascii() {
+            let haystack = text.as_bytes();
+            return self
+                .tokens
+                .iter()
+                .all(|token| token.ascii.as_deref().is_some_and(|needle| contains_ascii_lower(haystack, needle)));
+        }
+        folded_buf.clear();
+        folded_buf.extend(text.chars().map(folded));
+        self.tokens.iter().all(|token| find(folded_buf, &token.chars, 0).is_some())
     }
 
     /// `None` if a word is missing, or a short one is only inside words.
@@ -302,6 +633,26 @@ impl Matcher {
         let near = self.long > 1 && length <= NEAR_SPAN;
         Some((if near { quality + NEAR_BONUS } else { quality }, start))
     }
+}
+
+fn contains_ascii_lower(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let Some((&first, rest)) = needle_lower.split_first() else {
+        return false;
+    };
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - needle_lower.len();
+    for i in 0..=end {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i + 1..i + 1 + rest.len()].iter().zip(rest).all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// True also where the token there opens with punctuation of its own.

@@ -47,6 +47,13 @@ pub struct Run {
     pub items: std::ops::Range<usize>,
 }
 
+/// What [`Thread::listed`] reads of a thread's items, captured before [`Thread::rest`] sets them aside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestedRuns {
+    pub items: usize,
+    pub last_run: Option<(ItemId, RunStatus)>,
+}
+
 /// A thread as `thread_list` tells of it, kept as the thread's daemon read it so that another machine's daemon says
 /// the same of it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,13 +151,31 @@ impl Thread {
         if self.running_turn.is_some() && self.state() == ThreadState::Waiting {
             return Some(RunStatus::Waiting);
         }
-        let runs = self.runs();
+        self.status_from(&self.runs())
+    }
+
+    fn status_from(&self, runs: &[Run]) -> Option<RunStatus> {
+        if self.running_turn.is_some() && self.state() == ThreadState::Waiting {
+            return Some(RunStatus::Waiting);
+        }
         let active = runs.iter().find(|run| matches!(run.status, RunStatus::Running | RunStatus::Waiting));
         let queued = || runs.iter().find(|run| run.status == RunStatus::Queued);
         let latest = runs.iter().rfind(|run| run.status != RunStatus::Queued).map(|run| run.status);
         let held = || (self.tasks_running() > 0 || self.awaits_a_command()).then_some(RunStatus::Waiting);
         let failed = || latest.filter(|status| *status == RunStatus::Failed);
         active.or_else(queued).map(|run| run.status).or_else(failed).or_else(held).or(latest)
+    }
+
+    /// Captures what [`Self::listed`] needs before [`Self::rest`] trims `items`.
+    pub fn rested_runs(&self) -> RestedRuns {
+        let last_run = (!self.turns.is_empty())
+            .then(|| self.items.iter().rposition(|item| self.turns.iter().rev().any(|&turn| turn == item.id)))
+            .flatten()
+            .map(|start| {
+                let id = self.items[start].id;
+                (id, self.run_status(id, &self.items[start..]))
+            });
+        RestedRuns { items: self.items.len(), last_run }
     }
 
     pub fn pending_requests(&self) -> usize {
@@ -167,13 +192,32 @@ impl Thread {
     }
 
     pub fn listed(&self) -> ListedThread {
+        let runs = self.runs();
+        self.listed_with(self.status_from(&runs), self.items.len(), runs.last().map(|run| run.id))
+    }
+
+    /// As [`Self::listed`], for a thread whose conversation was set aside by [`Self::rest`].
+    pub fn listed_rested(&self, rested: RestedRuns) -> ListedThread {
+        debug_assert!(self.running_turn.is_none(), "a rested thread has no running turn");
+        let queued = self.waiting.iter().rev().find(|message| !message.steering).map(|message| message.id);
+        let latest = rested.last_run.map(|(_, status)| status);
+        let status = queued
+            .map(|_| RunStatus::Queued)
+            .or_else(|| latest.filter(|status| *status == RunStatus::Failed))
+            .or_else(|| (self.tasks_running() > 0 || self.awaits_a_command()).then_some(RunStatus::Waiting))
+            .or(latest);
+        let latest_run = queued.or_else(|| rested.last_run.map(|(id, _)| id));
+        self.listed_with(status, rested.items, latest_run)
+    }
+
+    fn listed_with(&self, status: Option<RunStatus>, items: usize, latest_run: Option<ItemId>) -> ListedThread {
         let selection = self.selection.as_ref();
         let model = selection.and_then(|selection| selection.model.as_deref());
         ListedThread {
             id: self.id,
             project: self.project,
             title: self.title().into_owned(),
-            status: self.status(),
+            status,
             activity: self.activity(),
             blocked_on_thread_wait: self.running_turn.is_some() && self.state() == ThreadState::Waiting,
             agent: self.agent.clone(),
@@ -183,8 +227,8 @@ impl Thread {
             settled: self.place.settled.is_some(),
             pinned: self.place.pinned.is_some(),
             parent: self.delegated_from.as_ref().map(|from| from.thread),
-            items: self.items.len(),
-            latest_run: self.runs().last().map(|run| run.id),
+            items,
+            latest_run,
         }
     }
 
@@ -278,5 +322,120 @@ mod tests {
         assert_eq!(thread.runs()[0].items, 0..2);
         thread.apply(&ThreadEvent::TurnCompleted { at: None });
         assert_eq!(standing(&thread), [(0, RunStatus::Completed), (2, RunStatus::Queued)]);
+    }
+
+    #[test]
+    fn rested_listed_matches_whole_listed_across_states() {
+        let make = |events: &[ThreadEvent]| {
+            let mut thread = Thread::new(ThreadId(1), "test", "/");
+            for event in events {
+                thread.apply(event);
+            }
+            thread
+        };
+        let done = |item: u64, kind: ItemKind| {
+            [
+                ThreadEvent::ItemStarted { item: ItemId(item), kind, text: "x".to_owned(), at: None },
+                ThreadEvent::ItemCompleted { item: ItemId(item), at: None },
+            ]
+        };
+        let cases = [
+            make(&[]),
+            make(&[
+                waits(0, "First"),
+                ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+                done(1, ItemKind::AssistantText)[0].clone(),
+                done(1, ItemKind::AssistantText)[1].clone(),
+                ThreadEvent::TurnCompleted { at: None },
+            ]),
+            make(&[
+                waits(0, "Fails"),
+                ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+                done(1, ItemKind::Failure)[0].clone(),
+                done(1, ItemKind::Failure)[1].clone(),
+                ThreadEvent::TurnCompleted { at: None },
+            ]),
+            make(&[
+                waits(0, "Cut"),
+                ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+                done(1, ItemKind::Interruption)[0].clone(),
+                done(1, ItemKind::Interruption)[1].clone(),
+                ThreadEvent::TurnCompleted { at: None },
+            ]),
+            // Multi-turn across agent switch: second turn's completion overrides first turn's failure.
+            make(&[
+                waits(0, "Fail then switch"),
+                ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+                done(1, ItemKind::Failure)[0].clone(),
+                done(1, ItemKind::Failure)[1].clone(),
+                ThreadEvent::TurnCompleted { at: None },
+                ThreadEvent::Switched {
+                    item: ItemId(2),
+                    agent: "other".to_owned(),
+                    selection: None,
+                    rewinds: false,
+                    at: None,
+                },
+                waits(3, "Second"),
+                ThreadEvent::TurnStarted { message: ItemId(3), at: None },
+                done(4, ItemKind::AssistantText)[0].clone(),
+                done(4, ItemKind::AssistantText)[1].clone(),
+                ThreadEvent::TurnCompleted { at: None },
+            ]),
+            // Failed last turn with a trailing Switched item: failure still governs run status.
+            {
+                let mut thread = make(&[
+                    waits(0, "Fail with trailing switch"),
+                    ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+                    done(1, ItemKind::Failure)[0].clone(),
+                    done(1, ItemKind::Failure)[1].clone(),
+                    ThreadEvent::TurnCompleted { at: None },
+                ]);
+                thread.items.push(Item::new(ItemId(2), ItemKind::Switched, String::new(), ItemState::Complete, None));
+                thread
+            },
+            // Cleared after failure: last item in turn is Cleared, so status is Completed.
+            make(&[
+                waits(0, "Fail then clear"),
+                ThreadEvent::TurnStarted { message: ItemId(0), at: None },
+                done(1, ItemKind::Failure)[0].clone(),
+                done(1, ItemKind::Failure)[1].clone(),
+                ThreadEvent::TurnCompleted { at: None },
+                ThreadEvent::Cleared { item: ItemId(2), at: None },
+            ]),
+        ];
+
+        for whole in cases {
+            let rested_runs = whole.rested_runs();
+            let mut aside = whole.clone();
+            assert!(aside.rest(), "expected idle thread to rest: {whole:?}");
+            assert_eq!(aside.listed_rested(rested_runs), whole.listed());
+
+            // Live mutations that can happen while rested without waking items.
+            let mut whole_cmd = whole.clone();
+            let mut aside_cmd = aside.clone();
+            let awaited = ThreadEvent::Commands {
+                commands: vec![crate::BackgroundCommand {
+                    id: Some("c1".into()),
+                    text: "cargo test".into(),
+                    awaited: true,
+                }],
+            };
+            whole_cmd.apply(&awaited);
+            aside_cmd.apply(&awaited);
+            assert_eq!(aside_cmd.listed_rested(rested_runs), whole_cmd.listed(), "after awaited command");
+
+            let wake = ThreadEvent::WakeWaiting {
+                item: ItemId(99),
+                text: "wake".to_owned(),
+                tasks: Vec::new(),
+                news: None,
+                question: None,
+                held: false,
+            };
+            whole_cmd.apply(&wake);
+            aside_cmd.apply(&wake);
+            assert_eq!(aside_cmd.listed_rested(rested_runs), whole_cmd.listed(), "after queued wake");
+        }
     }
 }

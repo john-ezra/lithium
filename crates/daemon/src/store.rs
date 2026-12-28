@@ -11,6 +11,7 @@ pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 use crate::usage::{self, Reporting, Usage, Used};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
+use lithium_protocol::runs::RestedRuns;
 use lithium_protocol::{
     Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId,
     Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private,
@@ -90,7 +91,9 @@ pub(crate) struct LoadedThread {
     pub activity: Activity,
     pub usage: Usage,
     /// As [`StoredThread::rested`] says.
-    pub rested: bool,
+    pub rested: Option<RestedRuns>,
+    /// Extracted from searchable messages before resting; `None` when not rested or delegated.
+    pub search_grams: Option<Vec<crate::search::Gram>>,
     file: ThreadFile,
 }
 
@@ -111,7 +114,9 @@ pub(crate) struct StoredThread {
     pub activity: Activity,
     pub usage: Usage,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
-    pub rested: bool,
+    pub rested: Option<RestedRuns>,
+    /// Extracted from searchable messages before resting; taken once into the daemon's search index.
+    pub search_grams: Option<Vec<crate::search::Gram>>,
     pub journal: Journal,
 }
 
@@ -419,7 +424,14 @@ impl Store {
                 Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
             };
             each(loaded.map(|mut loaded| {
-                loaded.rested = loaded.thread.rest();
+                if loaded.thread.can_rest() {
+                    let runs = loaded.thread.rested_runs();
+                    let grams = loaded.thread.delegated_from.is_none().then(|| crate::search::grams_of(&loaded.thread));
+                    if loaded.thread.rest() {
+                        loaded.rested = Some(runs);
+                        loaded.search_grams = grams;
+                    }
+                }
                 loaded
             }));
         }
@@ -582,7 +594,8 @@ impl Store {
             handed: None,
             activity,
             usage: Usage::default(),
-            rested: false,
+            rested: None,
+            search_grams: None,
             journal: self.journal(open, file),
         })
     }
@@ -611,7 +624,18 @@ impl Store {
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested: false, file })
+        Ok(LoadedThread {
+            thread,
+            next_item,
+            kept,
+            origin,
+            handed,
+            activity,
+            usage,
+            rested: None,
+            search_grams: None,
+            file,
+        })
     }
 
     /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
@@ -622,13 +646,14 @@ impl Store {
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested, file } = loaded;
+        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested, search_grams, file } =
+            loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
         let journal = self.journal(&open, file);
-        StoredThread { thread, next_item, kept, origin, handed, activity, usage, rested, journal }
+        StoredThread { thread, next_item, kept, origin, handed, activity, usage, rested, search_grams, journal }
     }
 
     /// Only a thread the store has made or loaded, and not deleted, keeps content. Blocks on the disk.

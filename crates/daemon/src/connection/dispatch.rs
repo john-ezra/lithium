@@ -430,7 +430,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 // The earlier one, if still unanswered, stops and is answered as overtaken as its sender goes.
                 self.searching = Some(overtaking);
                 let projects = daemon.projects().listed(|| ()).0;
-                let found = crate::search::search(daemon.threads(), projects, asked.query, overtaken);
+                let found = crate::search::search(daemon.threads(), projects, daemon.search(), asked.query, overtaken);
                 Replying::read(reply, async move {
                     match found.await {
                         Some(found) => Ok(Found { threads: found.threads, messages: found.messages }),
