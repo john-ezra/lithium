@@ -374,7 +374,7 @@ impl Shell {
     pub(super) fn remark(&mut self, remark: impl Into<Remark>, window: &mut Window, cx: &mut Context<Self>) {
         let remark = remark.into();
         if self.stack(cx).place() == CommandPlace::List {
-            return self.tell_all(Heard::Word(&Word::Say(SaidIn::List, remark.said)), window, cx);
+            return self.tell_all(Heard::Word(&Word::Say(SaidIn::List(remark.tone), remark.said)), window, cx);
         }
         self.workspace.remark = Some(remark);
         cx.notify();

@@ -3,6 +3,7 @@
 //! it from the page as from the list. Which command works on which row is the client library's
 //! ([`lithium_client::listing::offers`]); so is the order the cycling keys and the numbers go by.
 
+use super::super::projects;
 use super::prompts::Asking;
 use super::{Threads, current_draft};
 use crate::daemons::Daemons;
@@ -46,10 +47,6 @@ pub(super) enum Awaiting {
     /// With the project's name, as the list tells of it once it is gone.
     Remove(String),
     RenameProject,
-    /// With the folder as typed, to ask for again if the daemon does not add it.
-    AddProject(Machine, String, bool),
-    /// The folders of the path typed, which the browser tells apart by their tickets.
-    Browse(Machine),
 }
 
 /// What the list asked to confirm, with its name as the list tells of it once it is gone.
@@ -282,7 +279,7 @@ impl Threads {
         match (command, row) {
             (Command::NewThread, row) => self.new_thread(row, read, cx),
             (Command::ArchiveSettled, _) => self.archive_settled(read, cx),
-            (Command::AddProject, _) => self.ask_to_add(read, window, cx),
+            (Command::AddProject, _) => cx.emit(projects::add_project(read.snapshot())),
             (Command::Delete, Some(Spot::Thread(at))) => self.ask_delete(read, at, cx),
             (Command::Delete, Some(Spot::Draft(id))) => self.ask_discard(read, id, cx),
             (Command::RemoveProject, Some(Spot::Project(key))) => self.ask_removal(read, key, cx),
@@ -517,14 +514,7 @@ impl Threads {
     }
 
     /// What came of something the list asked. Says whether it had asked it.
-    pub(super) fn answered(
-        &mut self,
-        ticket: Ticket,
-        outcome: &Outcome,
-        last: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn answered(&mut self, ticket: Ticket, outcome: &Outcome, last: bool, cx: &mut Context<Self>) -> bool {
         if !self.awaiting.contains_key(&ticket) {
             return false;
         }
@@ -539,10 +529,6 @@ impl Threads {
             _ => None,
         };
         match (awaited, outcome) {
-            (Awaiting::Browse(machine), Outcome::Response(Response::Project(ProjectResponse::Browsed(listed)))) => {
-                self.browsed(machine, ticket, listed.clone());
-            }
-            (Awaiting::Browse(_), _) => {}
             (
                 Awaiting::Organize { thread, change, leaving },
                 Outcome::Response(Response::Thread(ThreadResponse::Organized)),
@@ -615,32 +601,6 @@ impl Threads {
             (Awaiting::RenameProject, outcome) => {
                 if let Some(reason) = refused(outcome) {
                     self.say(format!("Cannot rename it: {reason}"), true);
-                }
-            }
-            (
-                Awaiting::AddProject(machine, _, first),
-                Outcome::Response(Response::Project(ProjectResponse::Made(id))),
-            ) => {
-                let project = ProjectAt::new(machine, *id);
-                let read = Listed::of(cx);
-                let roster = read.snapshot().roster();
-                if !roster.hosts_projects(machine) {
-                    self.cursor = read.snapshot().group_of(project).map(Spot::Project);
-                    self.say(
-                        format!("Added a checkout on {} for delegated work.", one_line(&roster.name(machine))),
-                        false,
-                    );
-                } else if self.keyed {
-                    if first && let Some(added) = read.list().projects.get(&project) {
-                        self.first_permissions(machine, added.folder.clone(), cx);
-                    } else {
-                        cx.emit(Ask::Enter(project));
-                    }
-                }
-            }
-            (Awaiting::AddProject(machine, folder, first), outcome) => {
-                if let Some(reason) = refused(outcome) {
-                    self.not_added(machine, &folder, first, &reason, window, cx);
                 }
             }
             (Awaiting::Worktree(at), outcome) => {

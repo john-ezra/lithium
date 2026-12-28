@@ -126,9 +126,9 @@ impl Shell {
                 if let Some(client) = Daemons::global(cx).client() {
                     client.choose_new_mode(lithium_client::data::RuntimeMode::ApprovalRequired);
                 }
-                Word::FirstFolder(on)
+                return self.put_up(Opening::ProjectFolder { on, first: true }, window, cx);
             }
-            Next::Projects(project) => Word::FirstProject(project),
+            Next::Projects(project) => Word::SelectProject(project),
             Next::Unavailable => return,
         };
         if self.column != Some(Column::Threads) {
