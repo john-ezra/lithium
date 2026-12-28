@@ -113,6 +113,9 @@ impl Act {
 /// the first page shows every section where the window has the room for them.
 const TALL: Pixels = px(560.);
 
+/// The most of a row's width its name takes, so that what is said of it, or its values, keep the rest.
+const NAMED: f32 = 0.5;
+
 type Line = settings::Line<Act>;
 type Mark = settings::Mark<Act>;
 
@@ -523,7 +526,7 @@ impl Settings {
         let named = (!name.is_empty()).then(|| {
             let source = source.map(|source| dialog::beside(source.to_owned(), Lit::No, cx).truncate());
             let name = div().truncate().text_color(tones.rest).child(name.to_owned());
-            div().flex_none().max_w(relative(0.5)).child(name).children(source)
+            div().flex_none().max_w(relative(NAMED)).child(name).children(source)
         });
         let row = div()
             .id(("buttons", at))
@@ -652,7 +655,7 @@ fn status(name: &str, said: &str, cx: &App) -> Div {
         .pr(MARGIN)
         .flex()
         .items_center()
-        .child(div().flex_none().max_w(relative(0.5)).truncate().text_color(rest).child(name.to_owned()))
+        .child(div().flex_none().max_w(relative(NAMED)).truncate().text_color(rest).child(name.to_owned()))
         .child(dialog::giving_way(dialog::beside(said.to_owned(), Lit::No, cx).pl(UNIT * 2.5)))
 }
 

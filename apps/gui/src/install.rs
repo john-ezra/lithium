@@ -126,7 +126,8 @@ impl Installer {
     fn new(package: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        // The desktop says whether it is dark only after the window opens, so the look follows it as the main window's does.
+        // The desktop says whether it is dark only after the window opens, so the look follows it as the main
+        // window's does.
         cx.observe_window_appearance(window, |_, window, cx| look::appeared(window.appearance(), cx)).detach();
         let installer = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {

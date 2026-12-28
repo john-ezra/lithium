@@ -312,7 +312,8 @@ impl Machines {
                 .child(text.clone())
                 .into_any_element(),
             Line::Gap => div().flex_none().h(UNIT * 2.).into_any_element(),
-            // A secret is read as it is printed and copied whole, so it sits in a well, and a click on the well copies it.
+            // A secret is read as it is printed and copied whole, so it sits in a well, and a click on the well copies
+            // it.
             Line::Secret { text, code } => {
                 let copied = text.clone();
                 let secret = parts::well(cx)
