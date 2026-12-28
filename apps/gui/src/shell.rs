@@ -724,9 +724,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// A column, drawn as a cached view, so that it is drawn again only as it says it moved, and under it the projects
-    /// column's keys while it has them, and its buttons. The projects column keeps the window's margin about all of
-    /// it; the details column's view keeps its own.
+    /// The shell adds the margin, prompt keys and buttons around Projects. Details keeps its own margin.
     fn column(&self, column: Column, wide: Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let place = match column {
             Column::Threads => Place::Threads,

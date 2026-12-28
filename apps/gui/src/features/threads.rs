@@ -27,7 +27,6 @@ use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
-use lithium_client::keys::Placed;
 use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::unsent::{DraftOf, has_draft};
@@ -245,17 +244,6 @@ impl Threads {
     fn say(&mut self, text: String, refusing: bool) {
         self.said = Some(Said { text, refusing });
     }
-
-    /// The hint for enter, where enter does something on the row chosen.
-    fn enter_hint(&self, cx: &App) -> Option<&'static str> {
-        match self.cursor {
-            _ if self.archive || Daemons::global(cx).snapshot().list().projects.is_empty() => None,
-            Some(Spot::Project(_)) => Some("open project"),
-            Some(Spot::Settled) if self.settled_open => Some("hide settled"),
-            Some(Spot::Settled) => Some("show settled"),
-            _ => Some("open"),
-        }
-    }
 }
 
 impl View for Threads {
@@ -329,25 +317,12 @@ impl View for Threads {
         }
     }
 
-    /// Enter's own word first, then the commands the table places on the list's keys line.
     fn hints(&self, cx: &App) -> Vec<Hint> {
-        if let Some(asking) = self.asking_hints(cx) {
-            return asking;
-        }
-        let enter = self.enter_hint(cx);
-        let bindings = keys::bindings(cx);
-        let works = |command: Command| self.works(command, cx);
-        let commands = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::List);
-        let commands = commands.filter_map(|entry| {
-            // The list of commands is the shell's to show, whatever row is chosen.
-            let shells = entry.command == Command::Commands;
-            let does = if shells { entry.hint } else { self.word(entry.command, cx)? };
-            (enter != Some(does)).then(|| bindings.hint(entry.command, does, works)).flatten()
-        });
-        let rows = self.archive || !Daemons::global(cx).snapshot().list().projects.is_empty();
-        let before = enter.map(|does| Hint::own("enter", does)).into_iter().chain([Hint::own("esc", "back")]);
-        let after = rows.then(|| Hint::own("↑↓", "choose")).into_iter();
-        before.chain(commands).chain(after).collect()
+        self.asking_hints(cx).unwrap_or_default()
+    }
+
+    fn listed_keys(&self, cx: &App) -> Vec<Hint> {
+        self.asking_hints(cx).unwrap_or_else(|| self.listing(&Listed::of(cx), cx).navigation_keys(self.cursor))
     }
 
     /// The field, while it asks for a name or a folder.
@@ -430,7 +405,6 @@ impl View for Threads {
 impl Feature for Threads {
     const PLACE: Place = Place::Threads;
 
-    /// It hears itself take the keys and give them up, before the shell asks what its keys line names.
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         // GPUI tells of focus while it draws, when a notice to draw again goes unheard, so it is sent once it is done.

@@ -193,14 +193,6 @@ impl Threads {
         listing::title(command, &self.chosen(self.acted_on(command, &read, cx), &read))
     }
 
-    /// The word the keys line names a command of the list's by.
-    pub(super) fn word(&self, command: Command, cx: &App) -> Option<&'static str> {
-        let read = Listed::of(cx);
-        let projects = !read.list().projects.is_empty();
-        let chosen = self.chosen(self.acted_on(command, &read, cx), &read);
-        listing::hint(command, &chosen, projects, self.works(command, cx))
-    }
-
     /// The machine a thread without a project starts on: the page's, unless the page's new thread is starting.
     fn starts_alone(&self, read: &Listed) -> Option<Machine> {
         let new = read.snapshot().new_thread();
