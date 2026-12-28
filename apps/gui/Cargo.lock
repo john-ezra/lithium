@@ -3206,7 +3206,9 @@ dependencies = [
  "gpui-component",
  "gpui-kit-assets",
  "gpui_platform",
+ "image",
  "lithium-client",
+ "notify-rust",
  "opentui",
  "serde_json",
 ]

@@ -1,18 +1,22 @@
-//! The desktop app's place in the desktop's app launcher: a desktop entry in the user's own applications folder, which
-//! starts the app by the path it was listed under. `lithium-gui launcher install` writes it, and whatever removes the
-//! app removes it, each reading the same file here.
+//! The desktop app's entry and icons in the user's XDG data directory. Both ways of uninstalling the app remove
+//! them only where the entry starts the copy being removed.
 
+use lithium_protocol::canonical;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-
-/// Named as the window names itself, so that the desktop matches its windows to the entry.
-const ENTRY: &str = "lithium-gui.desktop";
+use std::time::SystemTime;
 
 pub struct LauncherEntry {
     file: PathBuf,
+    theme: PathBuf,
 }
 
 impl LauncherEntry {
+    /// The desktop matches windows to the entry and the icon by this name.
+    pub const APP_ID: &str = "lithium-gui";
+    pub const ICON: &[u8] = include_bytes!("launcher/lithium-gui.svg");
+
     /// Where the XDG base directories put the user's own entries. `None` where the desktop lists no app by an entry,
     /// or the user's home is not known.
     pub fn of_this_user() -> Option<Self> {
@@ -21,41 +25,106 @@ impl LauncherEntry {
         }
         let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|data| data.is_absolute());
         let data = data.or_else(|| Some(lithium_protocol::home()?.join(".local/share")))?;
-        Some(Self { file: data.join("applications").join(ENTRY) })
+        Some(Self {
+            file: data.join("applications").join(format!("{}.desktop", Self::APP_ID)),
+            theme: data.join("icons/hicolor"),
+        })
     }
 
     pub fn file(&self) -> &Path {
         &self.file
     }
 
-    /// The repository has no icon yet, so the entry names none.
-    pub fn write(&self, program: &Path) -> Result<(), String> {
+    pub fn icon(&self) -> PathBuf {
+        self.theme.join("scalable/apps/lithium-gui.svg")
+    }
+
+    /// The website's mark and its favicon, whose heavier strokes survive at sixteen pixels.
+    fn icons(&self) -> [(PathBuf, &'static [u8]); 2] {
+        [
+            (self.icon(), Self::ICON),
+            (self.theme.join("16x16/apps/lithium-gui.png"), include_bytes!("launcher/lithium-gui-16.png")),
+        ]
+    }
+
+    /// Desktops check the theme directory's modification time to decide whether a cached index still holds.
+    fn icons_changed(&self) -> io::Result<()> {
+        fs::File::open(&self.theme)?.set_modified(SystemTime::now())
+    }
+
+    fn entry(program: &Path) -> Result<String, String> {
         let named = program.to_str().filter(|path| !path.chars().any(char::is_control)).ok_or_else(|| {
             format!("{} cannot be written in a desktop entry: name it by a path of plain text", program.display())
         })?;
-        let text = format!(
+        Ok(format!(
             "[Desktop Entry]\nType=Application\nName=Lithium\nComment=Run coding agents across your machines\n\
-             Exec={}\nTerminal=false\nCategories=Development;\nStartupWMClass=lithium-gui\n",
-            quoted(named)
-        );
-        let folder = self.file.parent().ok_or("the entry is in no folder")?;
-        std::fs::create_dir_all(folder).map_err(|error| format!("cannot make {}: {error}", folder.display()))?;
-        let incoming = folder.join(format!(".{ENTRY}.{}", std::process::id()));
-        std::fs::write(&incoming, text).and_then(|()| std::fs::rename(&incoming, &self.file)).map_err(|error| {
-            let _ = std::fs::remove_file(&incoming);
-            format!("cannot write {}: {error}", self.file.display())
-        })
+             Exec={}\nTerminal=false\nCategories=Development;\nStartupWMClass={}\n",
+            quoted(named),
+            Self::APP_ID
+        ))
+    }
+
+    pub fn write(&self, program: &Path) -> Result<(), String> {
+        let text = format!("{}Icon={}\n", Self::entry(program)?, Self::APP_ID);
+        // Launchers can look up the icon as soon as the entry appears.
+        for (path, icon) in self.icons() {
+            replace(&path, icon)?;
+        }
+        self.icons_changed().map_err(|error| format!("cannot refresh {}: {error}", self.theme.display()))?;
+        replace(&self.file, text.as_bytes())
+    }
+
+    /// An upgrade switches the program behind a stable link without running `launcher install`. Only add the icon
+    /// to an unchanged entry from before the icon shipped, preserving the link the user installed it through.
+    pub fn add_icon(&self, this: &Path) -> Result<(), String> {
+        if let Ok(text) = fs::read_to_string(&self.file)
+            && !text.lines().any(|line| line.starts_with("Icon="))
+            && let Some(program) = program_in(&text)
+            && text == Self::entry(&program)?
+            && canonical(&program).is_ok_and(|path| path == this)
+        {
+            self.write(&program)?;
+        }
+        Ok(())
     }
 
     /// The program the entry starts. `None` where there is no entry, or it is not one [`Self::write`] wrote.
     pub fn program(&self) -> Option<PathBuf> {
-        let text = std::fs::read_to_string(&self.file).ok()?;
-        text.lines().find_map(|line| line.strip_prefix("Exec=")).and_then(unquoted).map(PathBuf::from)
+        program_in(&fs::read_to_string(&self.file).ok()?)
+    }
+
+    /// Leave a user's replacement icon alone.
+    pub fn installed_icons(&self) -> Vec<PathBuf> {
+        self.icons()
+            .into_iter()
+            .filter_map(|(path, icon)| fs::read(&path).is_ok_and(|bytes| bytes == icon).then_some(path))
+            .collect()
     }
 
     pub fn remove(&self) -> io::Result<()> {
-        std::fs::remove_file(&self.file)
+        let icons = self.installed_icons();
+        if !icons.is_empty() {
+            for icon in icons {
+                fs::remove_file(icon)?;
+            }
+            self.icons_changed()?;
+        }
+        fs::remove_file(&self.file)
     }
+}
+
+fn program_in(text: &str) -> Option<PathBuf> {
+    text.lines().find_map(|line| line.strip_prefix("Exec=")).and_then(unquoted).map(PathBuf::from)
+}
+
+fn replace(file: &Path, bytes: &[u8]) -> Result<(), String> {
+    let folder = file.parent().ok_or("the file is in no folder")?;
+    fs::create_dir_all(folder).map_err(|error| format!("cannot make {}: {error}", folder.display()))?;
+    let incoming = folder.join(format!(".lithium-gui.{}", std::process::id()));
+    fs::write(&incoming, bytes).and_then(|()| fs::rename(&incoming, file)).map_err(|error| {
+        let _ = fs::remove_file(&incoming);
+        format!("cannot write {}: {error}", file.display())
+    })
 }
 
 /// An argument of `Exec` as the desktop entry specification has it: quoted, with `"`, `` ` ``, `$` and `\` escaped,

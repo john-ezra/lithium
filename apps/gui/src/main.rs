@@ -41,7 +41,7 @@ mod viewer;
 use gpui::App;
 use lithium_client::launch::Request;
 use lithium_client::local::{
-    Home, hold_set, home, log_panics_by_place_only, refuse_unread_settings, remove_unused_versions,
+    Home, hold_set, home, log_panics_by_place_only, maintain_installation, refuse_unread_settings,
 };
 use lithium_client::reopen::{Left, kept_in};
 use std::path::PathBuf;
@@ -126,7 +126,7 @@ fn main() -> ExitCode {
         }
     };
     let places = Places { home: home(), state: Home::of_this_user().ok().map(|home| home.userdata()) };
-    remove_unused_versions();
+    maintain_installation();
     gpui_platform::application().with_assets(parts::Icons).run(move |cx: &mut App| {
         gpui_component::init(cx);
         reopen::start(&places, resumed, cx);

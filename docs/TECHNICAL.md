@@ -764,7 +764,7 @@ bin/package-gui 0.30.0                     # build target/dist/lithium-gui-<vers
 
 On Linux, `bin/check-gui` drives the app in a headless Wayland session using `sway` or nested Hyprland, `wtype`, and isolated `dbus-daemon` and `dbus-monitor` processes, failing on disallowed file or bus access. CI runs it in `.github/workflows/check-gui.yml` when `apps/gui` or shared crates change.
 
-`lithium-gui launcher install` writes `~/.local/share/applications/lithium-gui.desktop`, honoring `XDG_DATA_HOME`, pointing to the path the command was run through. `lithium-gui launcher uninstall` removes it when it still points to this binary.
+`lithium-gui launcher install` writes `applications/lithium-gui.desktop` and the app icons under `icons/hicolor/` in `$XDG_DATA_HOME` (default `~/.local/share`). The entry points to the path the command was run through. `lithium-gui launcher uninstall` removes the entry and its icons when it still points to this binary.
 
 Contributors working in `apps/gui` can read the shell, view contract, and pane registration rules in [`apps/gui/src/feature.rs`](../apps/gui/src/feature.rs) and [`apps/gui/src/panes.rs`](../apps/gui/src/panes.rs).
 

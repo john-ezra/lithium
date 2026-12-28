@@ -36,8 +36,7 @@ pub fn open(package: PathBuf) {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(LEAST_WIDE, LEAST_TALL)),
             titlebar: Some(TitlebarOptions { title: Some("Install Lithium".into()), ..Default::default() }),
-            app_id: Some("lithium-install".to_owned()),
-            ..Default::default()
+            ..crate::launcher::window(cx)
         };
         cx.open_window(options, move |window, cx| cx.new(|cx| Installer::new(package, window, cx)))
             .detach_and_log_err(cx);

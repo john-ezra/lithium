@@ -365,6 +365,9 @@ impl Installed {
         }
         if let Some(entry) = &self.entry {
             println!("  the launcher entry {}", entry.file().display());
+            for icon in entry.installed_icons() {
+                println!("  the app icon {}", icon.display());
+            }
         }
     }
 
