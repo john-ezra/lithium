@@ -7,13 +7,13 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, KeyState, Opening, Place, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, TEXT, UNIT};
+use crate::look::{Look, UNIT};
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
+    MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window, div,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::InputState;
 use lithium_client::asking::THREAD_CHANGED;
 use lithium_client::daemons::Page;
 use lithium_client::data::{Goal as AgentGoal, GoalStatus, ItemId};
@@ -180,45 +180,30 @@ impl Feature for Goal {
 
 impl Render for Goal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
         let status = self.status();
-        let field = div()
-            .border_b(HAIRLINE)
-            .border_color(if self.row == Row::Input { colors.accent } else { colors.border })
-            .pb(UNIT)
-            .child(Input::new(&self.input).appearance(false));
+        let field = dialog::typed(&self.input, self.row == Row::Input, cx).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                if this.row != Row::Input {
+                    this.choose(Row::Input, window, cx);
+                }
+            }),
+        );
         let row = |row: Row, cx: &mut Context<Self>| {
-            let chosen = self.row == row;
-            div()
-                .id(row.named(status))
-                .line_height(LINE)
-                .px(UNIT * 2.)
-                .cursor_pointer()
-                .text_color(if chosen { colors.foreground } else { colors.muted })
-                .when(chosen, |line| line.bg(colors.highlight))
-                .on_click(cx.listener(move |this, _, window, cx| match this.row == row {
+            dialog::row(row.named(status), self.row == row, row.named(status), None, cx).on_click(cx.listener(
+                move |this, _, window, cx| match this.row == row {
                     true => this.submit(cx),
                     false => this.choose(row, window, cx),
-                }))
-                .child(row.named(status))
+                },
+            ))
         };
         let rows = status.is_some().then(|| [row(Row::Toggle, cx), row(Row::Clear, cx)]);
+        let rows = rows.map(|rows| div().pt(UNIT * 2.).flex().flex_col().children(rows));
         let stops = self.row.stops(status, self.turn.is_some()).then_some(goal::STOPS);
         let said = self.refused.into_iter().chain(stops).collect::<Vec<_>>().join("\n");
-        let body = div().px(MARGIN).pb(MARGIN).flex().flex_col().gap(UNIT * 2.);
-        let body = body
-            .child(field.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if this.row != Row::Input {
-                        this.choose(Row::Input, window, cx);
-                    }
-                }),
-            ))
-            .children(rows.into_iter().flatten())
-            .when(!said.is_empty(), |panel| {
-                panel.child(div().text_color(colors.warning).line_height(LINE).child(said))
-            });
-        dialog::frame(goal::title(status), None::<&str>, cx).text_size(TEXT).child(body)
+        let said =
+            (!said.is_empty()).then(|| dialog::said(said, cx).pb_0().text_color(Look::global(cx).colors.warning));
+        let body = dialog::body().child(field).children(rows).children(said);
+        dialog::frame(goal::title(status), None::<&str>, cx).child(body)
     }
 }

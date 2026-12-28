@@ -58,14 +58,18 @@ macro_rules! icons {
 
 // In the order of the alphabet, so that two added in different changes seldom land on the same line.
 icons! {
+    /// What a thread has running under it: its subagents.
+    Agents = lucide!("corner-down-right"),
     /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
     Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
-    /// A thread that asks, and a request while it does.
+    /// A thread that asks, a request while it does, and a check that waits on someone.
     Asking = lucide!("circle-alert"),
     /// A thread whose terminal waits to be answered, and a notice of what went wrong.
     Blocked = lucide!("triangle-alert"),
     /// A thread's branch.
     Branch = lucide!("git-branch"),
+    /// A check that was cancelled.
+    Cancelled = lucide!("circle-slash"),
     /// The changes pane.
     Changes = lucide!("diff"),
     /// A side chat's pane.
@@ -74,6 +78,8 @@ icons! {
     Check = lucide!("check"),
     /// A command of the agent's: a step that ran one, and one it left running.
     Command = lucide!("terminal"),
+    /// A comment written on the lines of a change.
+    Comment = lucide!("message-square"),
     /// What copies something.
     Copy = lucide!("copy"),
     /// A thread being deleted.
@@ -82,16 +88,28 @@ icons! {
     Doing = own!(
         r#"<circle cx="8" cy="8" r="5.25"/><circle cx="8" cy="8" r="2.25" fill="currentColor" stroke="none"/>"#
     ),
+    /// A new thread not yet started.
+    Draft = lucide!("square-pen"),
     /// A step that changed a file.
     Edit = lucide!("pencil"),
     /// A pane with nothing in it yet.
     Empty = lucide!("square-dashed"),
-    /// A thread that failed, and a step or a turn that did.
+    /// A thread that failed, a step, a turn or a check that did, and what could not be shown.
     Failed = lucide!("circle-x"),
     /// A file's pane.
     File = lucide!("file-text"),
+    /// A file a change adds, one it changes, one whose two sides conflict, one it moves or copies, and one it removes.
+    FileAdded = lucide!("square-plus"),
+    FileChanged = lucide!("square-dot"),
+    FileConflict = lucide!("square-exclamation-point"),
+    FileMoved = lucide!("square-arrow-right"),
+    FileRemoved = lucide!("square-minus"),
     /// What shows more when chosen, while that is hidden, and what opens to something more.
     Folded = lucide!("chevron-right"),
+    /// A project, and a folder of a machine.
+    Folder = lucide!("folder"),
+    /// The value in force, among those a setting can take.
+    InForce = lucide!("check"),
     /// A linked issue.
     Issue = lucide!("circle-check"),
     /// The agent's list of its work.
@@ -100,6 +118,12 @@ icons! {
     Merged = lucide!("git-merge"),
     /// Beside the figure of a limit that is nearly spent, or of a context that is filling.
     Near = lucide!("triangle-alert"),
+    /// A check that ended neither passed nor failed.
+    Neutral = lucide!("circle"),
+    /// The button that starts something new.
+    New = lucide!("plus"),
+    /// A check that passed.
+    Passed = lucide!("circle-check"),
     /// The choice picked, of a question that takes one.
     Picked = lucide!("check"),
     /// A pull request's pane, and a pull request that is open.
@@ -116,10 +140,14 @@ icons! {
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
     /// The message box's button, where it saves the edit of a waiting message.
     Save = lucide!("check"),
+    /// The button that opens search, and the field that finds among a dialog's rows as it is typed into.
+    Search = lucide!("search"),
     /// The message box's button, where it sends what the box holds.
     Send = lucide!("arrow-up"),
     /// The button that opens Settings.
     Settings = lucide!("settings-2"),
+    /// A check that was skipped.
+    Skipped = lucide!("circle-minus"),
     /// Beside the figure of a limit that is spent, or of a context all but full.
     Spent = lucide!("octagon-alert"),
     /// The row that opens a new pane.
@@ -130,7 +158,7 @@ icons! {
     Terminal = lucide!("square-terminal"),
     /// A step the agent thought in.
     Thought = lucide!("lightbulb"),
-    /// A choice ticked, of a question that takes several.
+    /// A choice ticked, of a question that takes several, and a file a commit takes, among those it may.
     Ticked = lucide!("square-check"),
     /// A step that used a tool.
     Tool = lucide!("wrench"),
@@ -140,7 +168,7 @@ icons! {
     Unknown = lucide!("circle-question-mark"),
     /// A thread with a reply not yet read.
     Unread = own!(r#"<circle cx="8" cy="8" r="3" fill="currentColor" stroke="none"/>"#),
-    /// A choice not ticked, of a question that takes several.
+    /// A choice not ticked, of a question that takes several, and a file a commit leaves out.
     Unticked = lucide!("square"),
     /// The button that opens Usage.
     Usage = lucide!("chart-no-axes-column"),

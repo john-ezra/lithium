@@ -7,7 +7,8 @@
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Enlarged, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{LINE, Look, MARGIN, UNIT, one_line};
+use crate::look::{HEAD, Look, MARGIN, UNIT, one_line, round, tabular};
+use crate::parts;
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, ObjectFit, ParentElement,
@@ -51,18 +52,31 @@ impl Large {
 
     /// The marks either side of which of the set shows, each stepping through it when clicked.
     fn steps(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tones = Look::global(cx).tones;
         let step = |id: &'static str, mark: &'static str, on: bool, cx: &mut Context<Self>| {
-            div().id(id).px(UNIT).cursor_pointer().child(mark).on_click(cx.listener(move |large, _, _, cx| {
-                large.large.step(on);
-                cx.notify();
-            }))
+            div()
+                .id(id)
+                .size(UNIT * 6.)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(round::ROW)
+                .cursor_pointer()
+                .hover(|step| step.bg(tones.hover))
+                .child(mark)
+                .on_click(cx.listener(move |large, _, _, cx| {
+                    large.large.step(on);
+                    cx.notify();
+                }))
         };
+        let counted = parts::aside(self.large.counted().unwrap_or_default(), cx).font_features(tabular());
         div()
             .flex()
             .flex_none()
+            .items_center()
             .gap(UNIT)
             .child(step("previous", PREVIOUS, false, cx))
-            .child(self.large.counted().unwrap_or_default())
+            .child(counted)
             .child(step("next", NEXT, true, cx))
     }
 }
@@ -121,17 +135,17 @@ impl Feature for Large {
 
 impl Render for Large {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
+        let (rest, muted) = (Look::global(cx).tones.rest, Look::global(cx).colors.muted);
         let (label, image) = self.shown.pictures.get(self.large.at()).cloned().unwrap_or_default();
         let bar = div()
             .flex()
             .flex_none()
+            .items_center()
             .justify_between()
             .gap(UNIT * 4.)
+            .h(HEAD)
             .px(MARGIN)
-            .pt(MARGIN)
-            .pb(UNIT * 2.)
-            .line_height(LINE)
+            .text_color(rest)
             .child(div().min_w_0().truncate().child(one_line(&label)))
             .children(self.large.several().then(|| self.steps(cx)));
         // Its line of words in its place where it has not come, as in the conversation.
@@ -143,7 +157,7 @@ impl Render for Large {
                 .object_fit(ObjectFit::ScaleDown)
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .into_any_element(),
-            None => div().text_color(colors.muted).child(one_line(&label)).into_any_element(),
+            None => div().text_color(muted).child(one_line(&label)).into_any_element(),
         };
         // A click beside the picture closes it.
         let stage = div()
@@ -157,6 +171,7 @@ impl Render for Large {
             .px(MARGIN)
             .child(picture)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Close)));
-        div().track_focus(&self.focus).size_full().flex().flex_col().bg(colors.background).child(bar).child(stage)
+        // On the ground the shell gives what covers the window.
+        div().track_focus(&self.focus).size_full().flex().flex_col().child(bar).child(stage)
     }
 }

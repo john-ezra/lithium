@@ -109,22 +109,16 @@ impl Shell {
     }
 
     /// The keys of what is over everything, in a footer as wide as its panel was last drawn: the foot of the
-    /// confirmation's floating surface, and joined to the foot of a dialog's own panel.
+    /// floating surface a dialog or the confirmation stands on, or of the window where a picture covers it.
     pub(super) fn dialog_keys(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let Named::Dialog = self.named(cx) else { return None };
         let lines = self.wrapped(self.dialog_wide - MARGIN * 2. - HAIRLINE * 2., window, cx)?;
+        let footer = match self.covers() {
+            true => div().px(MARGIN).py(UNIT * 2.5),
+            false => parts::float_foot(cx),
+        };
         // As wide as the panel, which alone sets how wide the two are.
-        let fitted = |footer: Div| footer.w_0().min_w_full().flex_none().child(lines);
-        if self.confirming.is_some() {
-            return Some(fitted(parts::float_foot(cx)));
-        }
-        let colors = Look::global(cx).colors;
-        let footer = fitted(div().px(MARGIN).py(UNIT * 2.));
-        if self.covers() {
-            return Some(footer.bg(colors.background));
-        }
-        let footer = footer.bg(colors.surface).border_color(colors.border);
-        Some(footer.border_l(HAIRLINE).border_r(HAIRLINE).border_b(HAIRLINE))
+        Some(footer.w_0().min_w_full().flex_none().child(lines))
     }
 
     /// The panel shown over everything, with its keys under it. How wide it was drawn is kept, for the keys to be
@@ -145,16 +139,20 @@ impl Shell {
         )
         .absolute()
         .size_full();
-        // The confirmation is one floating surface with its keys; a dialog draws a panel of its own.
-        let framed = if self.confirming.is_some() { parts::float(cx) } else { div() };
+        // A dialog or the confirmation is one floating surface with its keys; a picture shown large covers the
+        // window instead, on the window's own tone.
+        let framed = match self.covers() {
+            true => div().bg(Look::global(cx).tones.base),
+            false => parts::float(cx),
+        };
         // No wider than the window, so that a dialog narrows with it as the terminal's does.
         let framed = framed.relative().max_w_full().flex().flex_col().child(measured);
-        let framed = match self.covers() {
-            true => framed.size_full().child(div().flex_1().min_h_0().child(panel)),
-            false if self.confirming.as_ref().is_some_and(|c| c.reviewing_updates()) => {
-                framed.max_h_full().child(panel)
-            }
-            false => framed.child(panel),
+        let framed = match &self.confirming {
+            _ if self.covers() => framed.size_full().child(div().flex_1().min_h_0().child(panel)),
+            // A confirmation is as tall as what it asks. A dialog, and the review of an update, are no taller than
+            // the window has room for: what scrolls in them gives way.
+            Some(confirming) if !confirming.reviewing_updates() => framed.child(panel),
+            _ => framed.max_h_full().child(panel),
         };
         framed.children(self.dialog_keys(window, cx))
     }

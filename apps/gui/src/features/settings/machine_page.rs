@@ -10,6 +10,7 @@ use super::{Act, Line, Settings};
 use crate::daemons::Daemons;
 use crate::feature::Confirmation;
 use crate::keys::{self, Hint};
+use crate::parts::Lit;
 use gpui::{App, AppContext, Context, Div, Entity, FocusHandle, Focusable, Keystroke, Window};
 use gpui_component::input::InputState;
 use lithium_client::client::{Outcome, Ticket};
@@ -28,8 +29,16 @@ pub(super) trait MachinePage {
 
     fn lines(&self, cx: &App) -> Vec<Line>;
 
-    /// How the row that does `act` is drawn: its name, with what is said beside it, and the lines under it.
-    fn row(&self, act: Act, name: &str, said: &str, window: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>);
+    /// How the row that does `act` is drawn, lit `on`: its name, with what is said beside it, and the lines under it.
+    fn row(
+        &self,
+        act: Act,
+        name: &str,
+        said: &str,
+        on: Lit,
+        window: &Window,
+        cx: &Context<Settings>,
+    ) -> (Div, Vec<Div>);
 
     /// Enter, or a click, on the row that does `act`.
     fn chose(&mut self, act: Act, window: &mut Window, cx: &mut App);

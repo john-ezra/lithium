@@ -47,7 +47,7 @@ impl Asked for Shell {
                     self.put_away_dialog(window, cx);
                     self.give_keys(window, cx);
                 }
-                if self.works(command, window, cx) {
+                if self.works_asked(command, window, cx) {
                     self.run(command, window, cx);
                 }
             }

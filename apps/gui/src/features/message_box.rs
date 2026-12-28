@@ -836,7 +836,7 @@ impl MessageBox {
         };
         let button = match primary {
             Primary::Halt(_) => parts::button(false, cx),
-            Primary::Idle => parts::button_off(cx),
+            Primary::Idle => parts::button(parts::Lit::Off, cx),
             _ => parts::button(true, cx),
         };
         let button = button.id("send").child(parts::small_icon(drawn, ink)).child(primary.word());

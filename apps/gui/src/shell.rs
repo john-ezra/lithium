@@ -30,7 +30,7 @@ use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
     PageLayer, Routed, Shown, Stack, entry_of,
 };
-use crate::look::{self, HAIRLINE, LINE, Look, TEXT, UNIT};
+use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::parts::{self, Icon, Lit};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
@@ -472,6 +472,14 @@ impl Shell {
         keys::works(command, &Seen { shell: self, window, cx, under_dialog: false })
     }
 
+    /// Whether the command runs now where a view asks for it: it was chosen in what the app draws, a button or a row,
+    /// which addresses the app wherever the keys are, as the leader's lists do. So what works anywhere works from a
+    /// terminal too, where its key pressed on its own would be the shell's.
+    fn works_asked(&self, command: Command, window: &Window, cx: &App) -> bool {
+        let seen = Seen { shell: self, window, cx, under_dialog: false };
+        keys::led(command, &seen).unwrap_or_else(|| keys::works(command, &seen))
+    }
+
     /// In the view that answers the command, found where it was found to work, or the shell's own. As in the terminal,
     /// a command of the page run from the projects list gives the page the keys first, and one of the thread's run from
     /// a pane that lets it through gives the thread's pane the keys.
@@ -811,7 +819,8 @@ impl Shell {
     }
 
     /// The layer over everything: the confirmation asked, or else the dialog shown, over a scrim that dims what it
-    /// covers and keeps the pointer from it.
+    /// covers and keeps the pointer from it. What floats on it stands clear of the window's edges, however small the
+    /// window.
     fn layer(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown: AnyElement = match self.confirmation(window, cx) {
             Some(confirmation) => confirmation.into_any_element(),
@@ -822,6 +831,8 @@ impl Shell {
         let layer = parts::shade("layer", cx)
             .when(self.welcoming, |layer| layer.bg(base))
             .pt(OVER_FROM)
+            .px(MARGIN)
+            .pb(MARGIN)
             .when(self.covers(), |layer| layer.p_0().items_stretch())
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())

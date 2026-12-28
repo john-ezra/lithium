@@ -8,12 +8,12 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::TEXT;
+use crate::parts::Icon;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
-    Render, ScrollHandle, Styled, Subscription, Window,
+    Render, ScrollHandle, Subscription, Window,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use lithium_client::branches::{self, ASKS, Branches, Chosen, Said};
 use lithium_client::chooser::Facts;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
@@ -185,8 +185,8 @@ impl Render for BranchPicker {
             picker.picking.point(row);
             picker.choose(cx);
         };
-        let field = dialog::field(Input::new(&self.input).appearance(false), cx);
+        let field = dialog::field(Icon::Search, &self.input, cx);
         let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
-        dialog::frame(self.picking.title(), None::<&str>, cx).text_size(TEXT).child(field).child(rows)
+        dialog::frame(self.picking.title(), None::<&str>, cx).child(field).child(rows)
     }
 }

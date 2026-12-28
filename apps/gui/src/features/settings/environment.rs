@@ -233,7 +233,7 @@ pub(super) fn field_rows(rows: Vec<InputRow>, field: &Entity<InputState>, cx: &A
     let colors = Look::global(cx).colors;
     let framed = || div().mx(MARGIN).my(UNIT).px(UNIT * 2.).py(UNIT).border(HAIRLINE).border_color(colors.accent);
     let drawn = rows.into_iter().map(|row| match row {
-        InputRow::Heading(heading) => dialog::heading(one_line(&heading)).into_any_element(),
+        InputRow::Heading(heading) => dialog::heading(one_line(&heading), cx).into_any_element(),
         InputRow::Named(named) => dialog::note(one_line(&named), cx).truncate().into_any_element(),
         InputRow::Help(help) => dialog::note(help, cx).into_any_element(),
         InputRow::Field { .. } => framed().child(Input::new(field).appearance(false)).into_any_element(),

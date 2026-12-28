@@ -43,7 +43,6 @@ pub const READING_CODE: Pixels = px(12.5);
 /// Monospace in a note: a path, a count, a commit. Under [`SMALL`] in the same way.
 pub const SMALL_CODE: Pixels = px(11.5);
 /// What is typed at the top of what floats, to find something in it.
-#[expect(dead_code, reason = "the scale is given whole, and nothing the window's frame floats is typed into")]
 pub const FINDING: Pixels = px(15.);
 /// The one large line of a page that has nothing said on it yet, which asks what to say, and how far apart its lines
 /// stand.
@@ -71,6 +70,9 @@ pub const STROKE: Pixels = px(3.);
 pub const ROW: Pixels = px(28.);
 /// How high a line of the details column is, closer than a list's [`ROW`]: it is read more than it is chosen from.
 pub const DETAIL: Pixels = px(24.);
+/// How high a row is where a dialog lists what to choose from: a step over [`ROW`], since each is read before it is
+/// taken.
+pub const CHOICE: Pixels = px(32.);
 /// How high the row along the top of a pane is.
 pub const HEAD: Pixels = px(44.);
 /// How high the row along the top of a card is.
@@ -156,10 +158,11 @@ pub struct Tones {
     /// A note: what is said beside a title, what a key does. A step back from the palette's muted, which labels are in.
     pub note: Hsla,
     /// Under a line of a diff that was added, and under one that was removed.
-    #[expect(dead_code, reason = "the tones are given whole, and the window's frame draws no diff")]
     pub added: Hsla,
-    #[expect(dead_code, reason = "the tones are given whole, and the window's frame draws no diff")]
     pub removed: Hsla,
+    /// Under what changed within such a line, a step stronger, over the line's own tone.
+    pub added_within: Hsla,
+    pub removed_within: Hsla,
     /// Under what Find found, where it reads. The match stepped to is on the palette's warning itself.
     pub found: Hsla,
     /// Over the window, under what floats.
@@ -193,6 +196,8 @@ impl Tones {
                 note: into(palette.muted, 0.68),
                 added: thin(palette.success, 0.11),
                 removed: thin(palette.error, 0.11),
+                added_within: thin(palette.success, 0.2),
+                removed_within: thin(palette.error, 0.22),
                 found: thin(palette.warning, 0.3),
                 scrim: thin(ground, 0.58),
                 shadow: [gpui::black().opacity(0.6), gpui::black().opacity(0.45)],
@@ -215,6 +220,8 @@ impl Tones {
                 note: into(palette.muted, 0.76),
                 added: thin(palette.success, 0.13),
                 removed: thin(palette.error, 0.11),
+                added_within: thin(palette.success, 0.2),
+                removed_within: thin(palette.error, 0.16),
                 found: thin(palette.warning, 0.3),
                 scrim: thin(ink, 0.22),
                 shadow: [thin(ink, 0.22), thin(ink, 0.12)],

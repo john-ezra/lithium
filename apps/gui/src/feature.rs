@@ -98,6 +98,7 @@ use lithium_client::palette::Tone;
 use lithium_client::panes::FileId;
 use lithium_client::search::{KeysOrigin, Offered};
 use lithium_client::settings::Section;
+use lithium_client::standing::ThreadStanding;
 use lithium_client::unsent::DraftOf;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -122,11 +123,11 @@ pub struct KeyState {
 }
 
 /// What a pane's bar says beyond the pane's name, as the terminal interface's panes say it in their bars, given by
-/// [`View::bar`]. The shell draws it along the pane's top, in one line: on the left the title and, after a `·`, the
-/// detail, cut at its start where room runs short so that its end, as a file's name, still shows; on the right the
-/// parts in turn, a `·` between two, each in full where all of them fit beside the title and else each in its short
-/// form. The shell picks the colors, which follow whether the pane has the keys, as the terminal interface's do: the
-/// title in the bar's ink, the parts' words quieter and their keys lit.
+/// [`View::bar`]. The shell draws it along the pane's top, in one line: on the left the title and, quiet beside it,
+/// the detail, cut at its start where room runs short so that its end, as a file's name, still shows; on the right the
+/// parts in turn, each in full where all of them fit beside the title and else each in its short form, then the
+/// choice, and last how what the pane shows stands. The shell picks the colors: the title in the bar's ink, the
+/// parts' words quieter and their keys in chips.
 ///
 /// ```ignore
 /// fn bar(&self, cx: &App) -> Option<PaneBar> {
@@ -134,7 +135,7 @@ pub struct KeyState {
 ///     let close = keys::bindings(cx).key_of(Command::ClosePane, |command| command == Command::ClosePane);
 ///     let part = |key| BarPart { key: Some((key, Command::ClosePane)), words: "close".into(), short: "close".into() };
 ///     let parts = close.map(part).into_iter().collect();
-///     Some(PaneBar { title: None, detail: Some(self.path_as_shown.clone()), parts, asking: false })
+///     Some(PaneBar { detail: Some(self.path_as_shown.clone()), parts, ..PaneBar::default() })
 /// }
 /// ```
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -144,9 +145,32 @@ pub struct PaneBar {
     /// What the pane shows, as a folder or a file's path, already shortened as the app shows paths.
     pub detail: Option<String>,
     pub parts: Vec<BarPart>,
+    /// A choice between two ways the pane shows what it does, both named and the one in force lit.
+    pub choice: Option<BarChoice>,
+    /// How what the pane shows stands, where that is a thread: in a pill at the bar's right, as the page's bar says
+    /// how its thread stands.
+    pub standing: Option<BarStanding>,
     /// Something waits on the user, as the thread's question, which draws the pane's edge and its name in the
     /// warning's color.
     pub asking: bool,
+}
+
+/// A choice at the right of a pane's bar between two ways of showing what the pane does, as a file's Source and its
+/// Preview. A click on the one not in force gives the pane the keys and tells the view which, in [`View::chose`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarChoice {
+    pub values: [String; 2],
+    /// Which of the two is in force, counted from the first.
+    pub in_force: usize,
+}
+
+/// How the thread a pane shows stands, at the right of the pane's bar: the words in the tone, and before them the
+/// mark of the standing, where the words tell of one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarStanding {
+    pub words: String,
+    pub tone: Tone,
+    pub mark: Option<ThreadStanding>,
 }
 
 /// One part on the right of a pane's bar: words alone, as a status, or a key and what it does. A click on a part with a
@@ -424,7 +448,8 @@ pub enum Ask {
     PutUp(Opening),
     /// Asked in a dialog over everything. [`Heard::Confirmed`] comes back with the choice made where the user goes on.
     Confirm(Confirmation),
-    /// The command runs where it works, as its key would: from the palette, once the palette has gone.
+    /// The command runs where it works, as its key would, and from a terminal too where it works anywhere: from the
+    /// palette, once the palette has gone.
     Run(Command),
     /// The page shows the thread, opening it where the library holds no copy of it.
     Open(ThreadAt),
@@ -603,6 +628,10 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         false
     }
 
+    /// Of a view in a pane whose bar gives a [`BarChoice`]: the value at `value`, counted from the first, was clicked
+    /// while another was in force, and the view turns to it.
+    fn chose(&mut self, _value: usize, _window: &mut Window, _cx: &mut Context<Self>) {}
+
     /// Of the page: the paths of the files its replies shown name, in the order they read, which "Show in this pane"
     /// offers as the terminal interface's does. Only the page is asked, as the pane menu opens.
     fn files_named(&self, _cx: &App) -> Vec<String> {
@@ -653,6 +682,7 @@ trait Held {
     fn run(&self, command: Command, window: &mut Window, cx: &mut App);
     fn acts_on(&self, command: Command, cx: &App) -> Option<String>;
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
+    fn chose(&self, value: usize, window: &mut Window, cx: &mut App);
     fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
     fn key_state(&self, cx: &App) -> KeyState;
     fn hints(&self, cx: &App) -> Vec<Hint>;
@@ -690,6 +720,10 @@ impl<V: View> Held for Entity<V> {
 
     fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
         self.update(cx, |view, cx| view.key(keystroke, window, cx))
+    }
+
+    fn chose(&self, value: usize, window: &mut Window, cx: &mut App) {
+        self.update(cx, |view, cx| view.chose(value, window, cx));
     }
 
     fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
@@ -790,6 +824,10 @@ impl Registered {
 
     pub fn key(&self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
         self.held.key(keystroke, window, cx)
+    }
+
+    pub fn chose(&self, value: usize, window: &mut Window, cx: &mut App) {
+        self.held.chose(value, window, cx);
     }
 
     pub fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {

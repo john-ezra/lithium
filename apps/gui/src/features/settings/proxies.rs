@@ -13,6 +13,7 @@ use crate::dialog;
 use crate::feature::Confirmation;
 use crate::keys::Hint;
 use crate::look::{self, LINE, Look, UNIT};
+use crate::parts::Lit;
 use gpui::{App, Context, Div, FocusHandle, Keystroke, ParentElement, Styled, Window, div};
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::data::{ProxyChange, ProxyConnection};
@@ -115,8 +116,8 @@ impl MachinePage for Proxies {
 
     /// A connection's own row is marked while the connection is on, as a provider's is, with what failed at its proxy
     /// under it, and its fields are set in under it.
-    fn row(&self, act: Act, name: &str, said: &str, _: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>) {
-        let valued = |on| dialog::valued(on, look::one_line(name), look::one_line(said), cx);
+    fn row(&self, act: Act, name: &str, said: &str, on: Lit, _: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>) {
+        let valued = |in_force| dialog::valued(on, in_force, look::one_line(name), look::one_line(said), cx);
         match act {
             Act::Proxy(row @ Row::Connection(_)) => {
                 let connections = connections(self.machine, cx);

@@ -1,6 +1,7 @@
 //! What the list asks the user in place, as the terminal's does: a new name for a thread or a project; for a project
 //! added, its machine and then its folder, typed with the folder browser under it, which lists what the machine's
-//! daemon reads, as the app reads no disk; and the actions menu of the row chosen. While it asks, its field types every key but those that run over the list.
+//! daemon reads, as the app reads no disk; and the actions menu of the row chosen. While it asks, its field types every
+//! key but those that run over the list.
 //! What it may ask and what it takes are the client library's ([`lithium_client::asking`]).
 
 use super::Threads;
@@ -10,11 +11,12 @@ use crate::daemons::Daemons;
 use crate::feature::Ask;
 use crate::keys::{self, Command, CommandPlace, Hint, KeyContext, KeyResolution};
 use crate::listing::Listed;
-use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, UNIT, one_line};
+use crate::look::{self, HAIRLINE, MARGIN, ROW, TEXT, UNIT, one_line};
+use crate::parts::{self, Edge, Lit};
 use crate::shown::Showing;
 use gpui::{
-    Anchor, AnchoredPositionMode, AnyElement, App, Bounds, Context, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Styled, Window, anchored, deferred, div, point, prelude::*, px, size,
+    Anchor, AnchoredPositionMode, AnyElement, App, Bounds, Context, Div, InteractiveElement, IntoElement, Keystroke,
+    MouseButton, ParentElement, Pixels, Styled, Window, anchored, deferred, div, point, px, size,
 };
 use gpui_component::input::Input;
 use lithium_client::asking::{self, ADD_FROM, THREAD_ACTIONS};
@@ -45,6 +47,9 @@ impl Asking {
         matches!(self, Self::Thread(_) | Self::Project(_) | Self::Folder(..))
     }
 }
+
+/// The least a row's menu is wide.
+const MENU_LEAST: Pixels = px(200.);
 
 pub(super) const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::own("esc", "cancel")];
 const CHOOSE_KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "cancel"), Hint::own("↑↓", "move")];
@@ -307,7 +312,7 @@ impl Threads {
         Some(keys.to_vec())
     }
 
-    /// Whether a question shows under the bar, which says what it refuses.
+    /// Whether a question shows under the head, which says what it refuses.
     pub(super) fn questioning(&self) -> bool {
         self.asking.is_some_and(|asking| !matches!(asking, Asking::Actions(..)))
     }
@@ -316,11 +321,15 @@ impl Threads {
         self.asking.is_some_and(Asking::types)
     }
 
-    /// The question, under the bar: what it asks and where, the field or the machines to choose among, and what was
-    /// refused.
+    /// Whether a project is being added, when the keys are on the question's own rows and on none of the list's.
+    pub(super) fn adding(&self) -> bool {
+        matches!(self.asking, Some(Asking::Machine(_) | Asking::Folder(..)))
+    }
+
+    /// The question, under the head: what it asks and where, the field or the machines to choose among, what was
+    /// refused, and of a folder the machine's folders, ruled off from the rows under it.
     pub(super) fn question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let asking = self.asking.filter(|asking| !matches!(asking, Asking::Actions(..)))?;
-        let colors = Look::global(cx).colors;
         let read = Listed::of(cx);
         let roster = read.snapshot().roster();
         let (heading, aside) = match asking {
@@ -336,11 +345,11 @@ impl Threads {
             }
             Asking::Actions(..) => return None,
         };
-        let head = div()
-            .flex()
-            .gap(UNIT * 2.)
-            .child(look::heading(heading))
-            .children(aside.map(|aside| div().text_color(colors.muted).child(aside)));
+        // What is said under the field stands in line with what is typed in it.
+        let said = |line: Div| line.px(UNIT * 2.);
+        let head = said(div().h(ROW).flex().items_center().gap(UNIT * 2.))
+            .child(look::heading(heading).flex_none())
+            .children(aside.map(|aside| parts::aside(aside, cx).min_w_0().truncate()));
         let body = match asking {
             Asking::Machine(on) => {
                 let machines = self.add_on(&read);
@@ -351,70 +360,66 @@ impl Threads {
                         let name = roster
                             .paired_name(machine)
                             .map_or_else(|| "This machine".to_owned(), |name| one_line(&name));
-                        div()
+                        parts::row(if machine == on { Lit::Marked } else { Lit::No }, cx)
                             .id(("machine", at))
-                            .px(UNIT * 2.)
-                            .line_height(LINE)
                             .cursor_pointer()
-                            .when(machine == on, |row| row.bg(colors.highlight))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |threads, _, window, cx| {
                                     threads.ask(Asking::Folder(machine, false), ADD_FROM, window, cx)
                                 }),
                             )
-                            .child(name)
+                            .child(div().min_w_0().truncate().child(name))
                     })
                     .collect::<Vec<_>>();
                 div().flex().flex_col().children(rows).into_any_element()
             }
-            _ => div()
-                .bg(colors.raised)
-                .border_l(px(3.))
-                .border_color(colors.accent)
-                .px(UNIT * 2.)
-                .py(UNIT)
-                .child(Input::new(&self.input).appearance(false))
+            // A row high, and what is typed at the size of the rows it is among.
+            _ => parts::field(if self.keyed { Edge::Keyed } else { Edge::Rest }, cx)
+                .h(ROW)
+                .flex()
+                .items_center()
+                .child(
+                    Input::new(&self.input).appearance(false).h_full().px(UNIT * 2. - HAIRLINE).py_0().text_size(TEXT),
+                )
                 .into_any_element(),
         };
-        let said = self.said.as_ref().map(|said| {
-            div().text_color(if said.refusing { colors.error } else { colors.muted }).child(said.text.clone())
-        });
+        let refused = self.said.as_ref().map(|refused| said(self.said_line(&refused.text, refused.refusing, cx)));
         let inherited = match asking {
             Asking::Folder(machine, false) => read.snapshot().offer(machine).map(|offer| {
                 let mode = lithium_client::chooser::mode_name(offer.default_mode);
-                div().text_color(colors.muted).child(format!("{mode} · /permissions in chat"))
+                said(parts::aside(format!("{mode} · /permissions in chat"), cx))
             }),
             _ => None,
         };
+        let without = matches!(asking, Asking::Folder(_, true)).then(|| {
+            let button = parts::button(false, cx)
+                .id("without-project")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|threads, _, window, cx| threads.without_project(window, cx)),
+                )
+                .child("Start without a project");
+            div().flex().child(button)
+        });
         let folders = match asking {
             Asking::Folder(machine, _) => self.folders(machine, cx),
             _ => None,
         };
         Some(
             div()
-                .px(MARGIN)
+                .flex_none()
+                .mb(UNIT * 2.)
                 .flex()
                 .flex_col()
-                .gap(UNIT * 2.)
+                .gap(UNIT * 1.5)
                 .child(head)
                 .child(body)
-                .when(matches!(asking, Asking::Folder(_, true)), |list| {
-                    list.child(
-                        div()
-                            .id("without-project")
-                            .cursor_pointer()
-                            .text_color(colors.muted)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|threads, _, window, cx| threads.without_project(window, cx)),
-                            )
-                            .child("Start without a project"),
-                    )
-                })
+                .children(without)
                 .children(inherited)
-                .children(said)
+                .children(refused)
                 .children(folders)
+                .child(parts::rule(cx).mt(UNIT * 1.5))
                 .into_any_element(),
         )
     }
@@ -426,20 +431,16 @@ impl Threads {
         if row != spot {
             return None;
         }
-        let colors = Look::global(cx).colors;
         let bindings = keys::bindings(cx);
         let entries = self.actions(cx).into_iter().enumerate().map(|(at, command)| {
-            let title = self.titled(command, cx);
-            let key = bindings.key_of(command, |command| self.works(command, cx)).unwrap_or_default();
-            div()
+            let lit = if command == on { Lit::Marked } else { Lit::No };
+            let key = bindings.key_of(command, |command| self.works(command, cx));
+            parts::row(lit, cx)
                 .id(("action", at))
-                .flex()
+                .flex_none()
                 .justify_between()
                 .gap(UNIT * 4.)
-                .px(UNIT * 2.)
-                .line_height(LINE)
                 .cursor_pointer()
-                .when(command == on, |entry| entry.bg(colors.highlight))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |threads, _, window, cx| {
@@ -447,18 +448,19 @@ impl Threads {
                         cx.notify();
                     }),
                 )
-                .child(title)
-                .child(div().text_color(colors.muted).child(key))
+                .child(div().min_w_0().truncate().child(self.titled(command, cx)))
+                .children(key.map(|key| parts::keys_on(&key, lit, cx)))
         });
-        let menu = div()
+        // What floats keeps its rows inside its padding, clear of its round corners.
+        let menu = parts::float(cx)
             .occlude()
-            .min_w(px(200.))
-            .py(UNIT)
-            .bg(colors.raised)
-            .border(HAIRLINE)
-            .border_color(colors.border)
+            .min_w(MENU_LEAST)
+            .p(UNIT * 1.5)
+            .flex()
+            .flex_col()
+            .font_weight(gpui::FontWeight::NORMAL)
             .children(entries.collect::<Vec<_>>());
-        let row = Bounds::new(point(px(0.), px(0.)), size(px(0.), LINE + UNIT));
+        let row = Bounds::new(point(px(0.), px(0.)), size(px(0.), ROW + UNIT));
         let beside = anchored().position_mode(AnchoredPositionMode::Local).attach(row, Anchor::BottomLeft).child(menu);
         let held = div().absolute().top_0().left(MARGIN).child(beside);
         Some(deferred(held).with_priority(1).into_any_element())
