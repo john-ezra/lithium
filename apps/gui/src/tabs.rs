@@ -2,7 +2,7 @@
 //! lit when chosen. The chosen one is told by a quiet fill with a radius and by its weight, never by a filled bar.
 
 use crate::look::{EMPHASIS, Look, UNIT, round};
-use gpui::{App, Div, ElementId, InteractiveElement, ParentElement, Stateful, Styled, div};
+use gpui::{App, Div, ElementId, FontWeight, InteractiveElement, ParentElement, Stateful, Styled, div};
 
 /// A choice among others: chosen, it is in the text's color and weight, and else quiet until the pointer is on it.
 pub fn plain(id: impl Into<ElementId>, name: &'static str, chosen: bool, cx: &App) -> Stateful<Div> {
@@ -20,9 +20,13 @@ pub fn boxed(id: impl Into<ElementId>, name: &'static str, chosen: bool, cx: &Ap
     if chosen { choice.bg(tones.chosen) } else { choice.hover(|choice| choice.bg(tones.hover).text_color(foreground)) }
 }
 
-/// The choice's name: in the text's color and weight where it is the one chosen, and else quiet.
+/// The choice's name: in the text's color and weight where it is the one chosen, and else quiet and in the plain
+/// weight, whatever weight the words around it are in.
 fn named(id: impl Into<ElementId>, name: &'static str, chosen: bool, cx: &App) -> Stateful<Div> {
     let colors = Look::global(cx).colors;
     let choice = div().id(id).cursor_pointer().child(name);
-    if chosen { choice.text_color(colors.foreground).font_weight(EMPHASIS) } else { choice.text_color(colors.muted) }
+    match chosen {
+        true => choice.text_color(colors.foreground).font_weight(EMPHASIS),
+        false => choice.text_color(colors.muted).font_weight(FontWeight::NORMAL),
+    }
 }

@@ -315,12 +315,15 @@ impl Render for Actions {
             for (at, row) in self.actions.menu().into_iter().enumerate() {
                 let key = row.key;
                 let on = if row.enabled { Lit::No } else { Lit::Off };
+                // What is said of a row, such as why it cannot run, has all the room its label leaves.
+                let said = dialog::beside(row.said, on, cx).flex_1().min_w_0().pl(UNIT * 4.).truncate().text_right();
                 let name = div()
                     .flex()
                     .items_center()
                     .child(div().w(KEYS).flex_none().flex().child(parts::keys(row.key, cx)))
-                    .child(div().min_w_0().truncate().child(row.label));
-                let item = dialog::row(("menu", at), on, name, Some(row.said.into()), cx).when(row.enabled, |item| {
+                    .child(div().flex_none().child(row.label))
+                    .child(said);
+                let item = dialog::row(("menu", at), on, name, None, cx).when(row.enabled, |item| {
                     item.on_click(cx.listener(move |this, _, window, cx| this.pressed(key, window, cx)))
                 });
                 rows.push(item.into_any_element());

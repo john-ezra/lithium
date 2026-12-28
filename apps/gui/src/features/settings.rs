@@ -1010,7 +1010,7 @@ impl Render for Settings {
         let marked = self.marked(&lines);
         let rows: Vec<AnyElement> =
             lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, window, cx)).collect();
-        // A field over the rows, as the palette sets its own, with what it asks for said under it.
+        // A field over the rows, with what it asks for said under it.
         let asked = |question: Option<String>, typed: AnyElement, about: Option<&'static str>| {
             let line = div()
                 .flex()

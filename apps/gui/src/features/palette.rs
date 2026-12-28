@@ -151,7 +151,8 @@ impl Palette {
                 let folder = folder_as_shown(&project.folder, self.home.as_deref());
                 let said = [folder.as_str(), &project.on].into_iter().filter(|part| !part.is_empty());
                 let said = said.collect::<Vec<_>>().join(" · ");
-                let named = line(Some(Icon::Folder), project.title.clone(), Some(said.into()), None, on, cx);
+                let said = dialog::giving_way(dialog::beside(said, on, cx));
+                let named = line(Some(Icon::Folder), project.title.clone(), Some(said), None, on, cx);
                 dialog::row(id, chosen, named, None, cx)
             }
             Choice::Key(section, at) => {
@@ -171,17 +172,10 @@ impl Palette {
     }
 }
 
-/// A row's first line: an icon where its kind has one, its name, beside it what is said of it, which gives way to the
-/// name, and at the row's right the keys that run it.
-fn line(
-    icon: Option<Icon>,
-    name: impl IntoElement,
-    said: Option<SharedString>,
-    runs: Option<Div>,
-    on: Lit,
-    cx: &App,
-) -> Div {
-    let said = said.map(|said| dialog::giving_way(dialog::beside(said, on, cx)));
+/// A row's first line: an icon where its kind has one, its name, beside it what is said of it, which the caller makes
+/// give way to the name ([`dialog::giving_way`]) or be given way to ([`dialog::kept`]), and at the row's right the keys
+/// that run it.
+fn line(icon: Option<Icon>, name: impl IntoElement, said: Option<Div>, runs: Option<Div>, on: Lit, cx: &App) -> Div {
     div()
         .flex()
         .items_center()
@@ -194,7 +188,8 @@ fn line(
 }
 
 /// The thread's title and beside it where it is and what runs it; where something found in it says more, its project
-/// beside its title where what matched is not the project, and what matched under that.
+/// beside its title where what matched is not the project, and what matched under that. A long title gives way to
+/// what stands beside it, which is what tells two threads of one title apart.
 fn thread_row(
     id: SharedString,
     choice: &Choice,
@@ -221,12 +216,13 @@ fn thread_row(
             div().flex().child(search::field(found)).child(words(&found.text, &found.marks))
         }
         _ => {
-            let said = SharedString::from(search::described(listed, at).join(" · "));
+            let said = dialog::kept(dialog::beside(search::described(listed, at).join(" · "), on, cx));
             return dialog::row(id, chosen, line(None, title, Some(said), None, on, cx), None, cx);
         }
     };
     let project = summary.and_then(|summary| listed.project_title(ProjectAt::new(at.machine, summary.project)));
-    let project = project.filter(|_| search::beside(choice)).map(SharedString::from);
+    let project = project.filter(|_| search::beside(choice));
+    let project = project.map(|project| dialog::kept(dialog::beside(project, on, cx)));
     dialog::row(id, chosen, line(None, title, project, None, on, cx), None, cx).child(dialog::under(found, on, cx))
 }
 
@@ -237,7 +233,7 @@ fn key_row(id: SharedString, entry: &KeyEntry, chosen: bool, cx: &App) -> AnyEle
         Some(key) => parts::keys_on(key, on, cx),
         None => dialog::beside(UNASSIGNED, on, cx).flex_none(),
     };
-    let place = (!entry.place.is_empty()).then(|| SharedString::from(entry.place.clone()));
+    let place = (!entry.place.is_empty()).then(|| dialog::giving_way(dialog::beside(entry.place.clone(), on, cx)));
     let named = line(None, SharedString::from(entry.does.clone()), place, Some(key), on, cx);
     dialog::row(id, chosen, named, None, cx).cursor_default().into_any_element()
 }

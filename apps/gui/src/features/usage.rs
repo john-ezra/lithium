@@ -464,7 +464,7 @@ impl Render for Usage {
                 cx.notify();
             }
         });
-        // As much of the window as the palette's list takes, where what is longer scrolls.
+        // Six tenths of the window's height at most, where what is longer scrolls.
         let room = window.viewport_size().height * 0.6;
         let body = div()
             .id("usage")

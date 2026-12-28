@@ -141,6 +141,12 @@ pub fn giving_way(beside: Div) -> Div {
     beside.min_w_0().flex_shrink(GIVES_WAY).truncate()
 }
 
+/// What a row holds beside its name that the name gives way to, up to half a dialog's width: what tells the row from
+/// another of the same name.
+pub fn kept(beside: Div) -> Div {
+    beside.flex_none().max_w(WIDE / 2.).truncate()
+}
+
 /// A row's name where the row, lit so, is one of a setting's values: marked where it is the value in force, then
 /// its name, and beside it what is said of it, which gives way first where the two do not fit.
 pub fn valued(on: Lit, in_force: bool, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
@@ -182,7 +188,7 @@ pub fn row(
     cx: &App,
 ) -> Stateful<Div> {
     let on = on.into();
-    let said = said.map(|said| beside(said, on, cx).flex_none().max_w(WIDE / 2.).truncate());
+    let said = said.map(|said| kept(beside(said, on, cx)));
     let first = div()
         .h(CHOICE)
         .flex()
