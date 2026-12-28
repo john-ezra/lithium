@@ -1,10 +1,12 @@
 //! A view supplies the full list of local shortcuts for the guide. Only actions needing their own mouse target
 //! also appear in the view, named by what they do.
 
+mod wrap;
+
 use crate::click::{Click, Clicks};
 use crate::fit::{columns, cut_end};
 use crate::keys;
-use lithium_client::keys::{Hint, line};
+use lithium_client::keys::Hint;
 use lithium_client::search::capitalized;
 use opentui::prelude::{App, Widget};
 use opentui::style::Span;
@@ -84,7 +86,7 @@ pub fn controls(app: &App, hints: &[Hint], room: usize, margin: usize) -> Contro
     let controls: Vec<_> = hints.iter().filter(|hint| hint.is_control()).cloned().collect();
     let width = |hint: &Hint| columns(app, &capitalized(hint.does));
     let fit = controls.iter().all(|hint| width(hint) <= room);
-    let rows = line::wrapped(&controls, room, |row| {
+    let rows = wrap::wrapped(&controls, room, |row| {
         row.iter().map(|hint| width(hint)).sum::<usize>() + 3 * row.len().saturating_sub(1)
     });
     let rows = rows

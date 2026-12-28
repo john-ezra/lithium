@@ -4,7 +4,7 @@ use super::Hint;
 
 /// Broken as narrow as takes no more lines, so that the lines hold about as many actions each and the last is not left
 /// with one or two. A hint wider than `room` has a line of its own, where the app cuts it.
-pub fn wrapped(hints: &[Hint], room: usize, wide: impl Fn(&[&Hint]) -> usize) -> Vec<Vec<&Hint>> {
+pub(super) fn wrapped(hints: &[Hint], room: usize, wide: impl Fn(&[&Hint]) -> usize) -> Vec<Vec<&Hint>> {
     let rows = broken(hints, room, &wide).len();
     // A narrower line never takes fewer lines, so the narrowest that takes no more is found by halving.
     let (mut narrowest, mut wider) = (1, room);

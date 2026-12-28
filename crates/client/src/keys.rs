@@ -8,7 +8,6 @@ mod focus;
 pub mod guide;
 mod key;
 mod leader;
-pub mod line;
 pub mod map;
 mod route;
 mod table;
