@@ -2,7 +2,7 @@
 
 use super::{Act, Choice, DesktopFit, Hint, Line, Machine, Mark, Settings, View, hosts, settings};
 use crate::dialog;
-use crate::look::{CHOICE, HAIRLINE, LINE, Look, MARGIN, ROW, SMALL_LINE, UNIT, round};
+use crate::look::{CHOICE, HAIRLINE, ICON, LINE, Look, MARGIN, ROW, SMALL_LINE, UNIT, round};
 use crate::parts::{self, Icon, Lit};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -10,6 +10,7 @@ use gpui::{
     MouseButton, ParentElement, ScrollHandle, Stateful, StatefulInteractiveElement, Styled, Window, anchored, deferred,
     div, point, px, relative, size,
 };
+use lithium_client::settings::proxies;
 
 fn name(label: &str, source: Option<&str>, on: Lit, cx: &App) -> Div {
     let source = source.map(|text| {
@@ -63,18 +64,18 @@ pub(in crate::features) trait Menus: View {
         hints
     }
 
-    fn open_menu(&mut self, row: Mark, highlighted: Mark, lines: &[Line]) {
+    fn open_menu(&mut self, row: Mark, lines: &[Line]) {
         let Some(Line::Select { options, .. }) = lines.iter().find(|line| line.holds(row)) else { return };
-        let Some(at) = options.iter().position(|(mark, _)| *mark == highlighted) else { return };
+        let Some(at) = options.iter().position(|(mark, _)| *mark == row) else { return };
         let scroll = ScrollHandle::new();
         scroll.scroll_to_item(at);
-        *self.menu_mut() = Some(Menu { row, highlighted, scroll });
+        *self.menu_mut() = Some(Menu { row, highlighted: row, scroll });
     }
 
     fn open_machines(&mut self, machine: Machine, cx: &mut Context<Self>) {
         let row = Mark::Act(Choice::Remote(machine).into());
         let switcher = settings::switcher(machine, &hosts(cx), &DesktopFit);
-        self.open_menu(row, row, &[switcher]);
+        self.open_menu(row, &[switcher]);
         cx.notify();
     }
 
@@ -139,13 +140,24 @@ pub(in crate::features) trait Menus: View {
             .map(|(at, (mark, label))| {
                 let mark = *mark;
                 let on = dialog::lit(mark == menu.highlighted);
-                let title = dialog::valued(on, *in_force == Some(at), label.clone(), "", cx);
-                parts::row(on, cx)
+                let title = dialog::valued(on, *in_force == Some(at), label.clone(), "", cx).h(CHOICE);
+                let about = match mark {
+                    Mark::Act(Act::Proxy(proxies::Row::Mode(_, mode))) => Some(
+                        dialog::beside(proxies::about(mode), on, cx)
+                            .text_color(Look::global(cx).colors.muted)
+                            .line_height(SMALL_LINE)
+                            .pl(ICON + UNIT)
+                            .mt(-UNIT)
+                            .pb(UNIT * 1.5),
+                    ),
+                    _ => None,
+                };
+                parts::entry(on, cx)
                     .id(("settings-option", at))
                     .flex_none()
-                    .h(CHOICE)
                     .cursor_pointer()
                     .child(title)
+                    .children(about)
                     .on_click(cx.listener(move |settings, _, window, cx| {
                         cx.stop_propagation();
                         settings.pick(mark, window, cx);
@@ -260,8 +272,9 @@ impl Settings {
             Line::Switch { name, source, on, .. } => (name, source, parts::switch(*on, cx)),
             _ => unreachable!(),
         };
-        let title = name(label, source.as_deref(), on, cx);
         let mark = settings::first(&Line::stops(std::slice::from_ref(line)));
+        let field = matches!(mark, Some(Mark::Act(Act::Proxy(_))));
+        let title = name(label, source.as_deref(), on, cx).when(field, |title| title.pl(ICON + UNIT * 6.));
         parts::row(on, cx)
             .id(("setting", at))
             .flex_none()

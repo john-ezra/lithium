@@ -38,6 +38,11 @@ pub(super) trait MachinePage {
         cx: &Context<Settings>,
     ) -> (Div, Vec<Div>);
 
+    /// A shortcut to a menu on another row, such as a proxy whose routing prevents switching it off.
+    fn opens_menu(&self, _act: Act, _cx: &App) -> Option<Act> {
+        None
+    }
+
     /// Enter, or a click, on the row that does `act`.
     fn chose(&mut self, act: Act, window: &mut Window, cx: &mut App);
 

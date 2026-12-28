@@ -234,8 +234,14 @@ impl Settings {
                 if self.page.is_none() {
                     self.enter(self.section(), window, cx);
                 }
+                let menu = self.within.as_ref().and_then(|page| page.opens_menu(act, cx));
+                let act = menu.unwrap_or(act);
+                let mark = Mark::Act(act);
                 self.cursor = Some(act);
                 let lines = self.lines(cx);
+                if menu.is_some() {
+                    self.reveal(&lines, mark, false, cx);
+                }
                 let stops = Line::stops(&lines);
                 if matches!(act, Act::Chose(Choice::ResetPreference(_)))
                     && let Some(Mark::Act(control)) = settings::stepped(&stops, Some(mark), -1)
@@ -243,7 +249,7 @@ impl Settings {
                     self.cursor = Some(control);
                 }
                 if let Some(highlighted) = settings::dropdown(&stops, mark) {
-                    self.open_menu(mark, highlighted, &lines);
+                    self.open_menu(highlighted, &lines);
                 } else {
                     self.act(act, window, cx);
                 }
