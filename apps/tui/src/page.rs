@@ -1005,7 +1005,10 @@ impl Page {
         self.refusal.visible(!about.is_empty()).set_text(about_shown(app, about, room, usize::from(given.refusal)));
         self.updates.visible(show_updates);
         if show_updates {
-            let key = facts.key(Command::Updates).unwrap_or_else(|| "Settings > Updates".into());
+            let key = facts.key(Command::Updates).unwrap_or_else(|| {
+                let page = crate::settings::updates_section(model);
+                format!("Settings > {} > {}", page.root(None).name(), page.name())
+            });
             let (notice, short) = found(facts.updates, &key);
             let notice = if columns(app, &notice) <= room { notice } else { short };
             self.updates.fg(app.theme().accent).set_text(cut_end(app, &notice, room));
