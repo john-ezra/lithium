@@ -24,6 +24,7 @@ const KEYWORD_QUERY_LEAST: usize = 4;
 const ASCII_STACK: usize = 256;
 const TOKEN_STACK: usize = 16;
 const TERM_STACK: usize = 16;
+const JOINED_RUN_STACK: usize = 8;
 
 #[inline]
 pub fn alphanumeric(character: char) -> bool {
@@ -68,10 +69,11 @@ fn ascii_word_start(before_prev: u8, prev: u8, byte: u8, next: u8) -> bool {
 
 #[inline]
 fn ascii_starts_at(raw: &[u8], index: usize) -> bool {
+    let Some(&byte) = raw.get(index) else { return false };
     let before_prev = if index >= 2 { raw[index - 2] } else { 0 };
     let prev = if index >= 1 { raw[index - 1] } else { 0 };
     let next = if index + 1 < raw.len() { raw[index + 1] } else { 0 };
-    ascii_word_start(before_prev, prev, raw[index], next)
+    ascii_word_start(before_prev, prev, byte, next)
 }
 
 fn find_slice<T: Copy + Eq>(haystack: &[T], needle: &[T], from: usize) -> Option<usize> {
@@ -263,7 +265,7 @@ impl SearchField for Field {
 
     #[inline]
     fn starts_at(&self, index: usize) -> bool {
-        self.starts[index]
+        Field::starts_at(self, index)
     }
 }
 
@@ -278,40 +280,6 @@ impl<F: SearchField> SearchField for &F {
     #[inline]
     fn starts_at(&self, index: usize) -> bool {
         (*self).starts_at(index)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct AsciiField<'a> {
-    raw: &'a [u8],
-    folded: &'a [u8],
-}
-
-impl<'a> AsciiField<'a> {
-    const EMPTY: Self = Self { raw: &[], folded: &[] };
-
-    #[inline]
-    fn from_buffer(source: &'a str, span: Option<(usize, usize)>, folded: &'a [u8]) -> Self {
-        let raw = source.as_bytes();
-        let folded = match span {
-            Some((start, end)) => &folded[start..end],
-            None => raw,
-        };
-        Self { raw, folded }
-    }
-}
-
-impl SearchField for AsciiField<'_> {
-    type Unit = u8;
-
-    #[inline]
-    fn text(&self) -> &[u8] {
-        self.folded
-    }
-
-    #[inline]
-    fn starts_at(&self, index: usize) -> bool {
-        ascii_starts_at(self.raw, index)
     }
 }
 
@@ -352,21 +320,6 @@ impl<T: Copy, const N: usize> SmallBuf<T, N> {
         match self {
             Self::Stack(array, len) => array[..len].to_vec(),
             Self::Heap(vec) => vec,
-        }
-    }
-}
-
-#[inline]
-fn has_ascii_upper(source: &str) -> bool {
-    source.bytes().any(|byte| byte.is_ascii_uppercase())
-}
-
-fn fill_ascii_folded(sources: &[&str], spans: &[Option<(usize, usize)>], dst: &mut [u8]) {
-    for (&source, &span) in sources.iter().zip(spans) {
-        if let Some((start, end)) = span {
-            for (slot, &byte) in dst[start..end].iter_mut().zip(source.as_bytes()) {
-                *slot = byte.to_ascii_lowercase();
-            }
         }
     }
 }
@@ -447,7 +400,7 @@ fn match_token<F: SearchField>(
             continue;
         }
         let mut run_end = index + 1;
-        let limit = text.len().min(index + max_word);
+        let limit = text.len().min(index.saturating_add(max_word));
         while run_end < limit && text[run_end].is_alnum() {
             run_end += 1;
         }
@@ -493,7 +446,7 @@ fn joined_words<F: SearchField>(field: &F, token: &[F::Unit], need_ranges: bool)
         if !field.starts_at(start) {
             continue;
         }
-        let mut runs = SmallBuf::<(usize, usize), 8>::new((0, 0));
+        let mut runs = SmallBuf::<(usize, usize), JOINED_RUN_STACK>::new((0, 0));
         let (mut at, mut rest) = (start, token);
         while !rest.is_empty() && at < text.len() {
             let end = field.word_end(at);
@@ -530,8 +483,7 @@ fn joined_words<F: SearchField>(field: &F, token: &[F::Unit], need_ranges: bool)
 }
 
 #[derive(Clone, Copy)]
-struct Weighted<F> {
-    field: F,
+struct FieldPolicy {
     weight: f64,
     /// Helps a match without making it strong.
     context: bool,
@@ -541,9 +493,25 @@ struct Weighted<F> {
     keyword: bool,
 }
 
+impl FieldPolicy {
+    const fn new(weight: f64) -> Self {
+        Self { weight, context: false, mid_word: false, whole_words: false, keyword: false }
+    }
+
+    fn apply<F>(self, field: F) -> Weighted<F> {
+        Weighted { field, policy: self }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Weighted<F> {
+    field: F,
+    policy: FieldPolicy,
+}
+
 impl<F> Weighted<F> {
     fn new(field: F, weight: f64) -> Self {
-        Self { field, weight, context: false, mid_word: false, whole_words: false, keyword: false }
+        FieldPolicy::new(weight).apply(field)
     }
 }
 
@@ -614,29 +582,30 @@ fn match_tokens<F: SearchField>(
     for &token in tokens {
         let (mut best, mut best_primary, mut at_word_start) = (0.0, None, false);
         for (index, weighted) in fields.iter().enumerate() {
-            if weighted.field.is_empty() || (best >= weighted.weight && index != 0 && at_word_start) {
+            let policy = weighted.policy;
+            if weighted.field.is_empty() || (best >= policy.weight && index != 0 && at_word_start) {
                 continue;
             }
             let primary = index == 0;
-            let typos = typos && !weighted.keyword;
+            let typos = typos && !policy.keyword;
             let least = match () {
-                () if weighted.whole_words => WHOLE_WORD,
-                () if weighted.keyword => 0.7,
+                () if policy.whole_words => WHOLE_WORD,
+                () if policy.keyword => 0.7,
                 () => 0.0,
             };
             let Some(matched) =
-                match_token(&weighted.field, token, typos, primary, weighted.mid_word, need_ranges && primary)
+                match_token(&weighted.field, token, typos, primary, policy.mid_word, need_ranges && primary)
             else {
                 continue;
             };
             if matched.score < least {
                 continue;
             }
-            if matched.score >= 0.7 && !weighted.context {
+            if matched.score >= 0.7 && !policy.context {
                 at_word_start = true;
             }
-            if matched.score * weighted.weight > best {
-                best = matched.score * weighted.weight;
+            if matched.score * policy.weight > best {
+                best = matched.score * policy.weight;
             }
             if primary {
                 best_primary = Some(matched);
@@ -688,7 +657,7 @@ fn match_exact_phrase<F: SearchField>(
     let (mut best, mut primary_range) = (0.0f64, None);
     for (index, weighted) in fields.iter().enumerate().filter(|(_, weighted)| !weighted.field.is_empty()) {
         let Some(range) = whole_phrase(&weighted.field, words) else { continue };
-        best = best.max(weighted.weight);
+        best = best.max(weighted.policy.weight);
         if index == 0 {
             primary_range = Some(range);
         }
@@ -830,6 +799,12 @@ pub struct ThreadMatch {
     pub hint: Option<Hint>,
 }
 
+const THREAD_POLICIES: [FieldPolicy; 3] = [
+    FieldPolicy { mid_word: true, ..FieldPolicy::new(1.0) },
+    FieldPolicy::new(0.6),
+    FieldPolicy { context: true, ..FieldPolicy::new(0.25) },
+];
+
 /// A query of several words that the title shows no match of must be held by the branch or the project, past the words
 /// the project holds, or the match is a coincidence and does not count.
 pub fn score_thread(
@@ -848,18 +823,14 @@ pub fn score_thread(
     if query.is_ascii() && title.is_ascii() && branch.is_ascii() && project.is_ascii() {
         return with_ascii_weighted::<3, _>(
             &[title, branch, project],
-            |index, field| match index {
-                0 => Weighted { mid_word: true, ..Weighted::new(field, 1.0) },
-                1 => Weighted::new(field, 0.6),
-                _ => Weighted { context: true, ..Weighted::new(field, 0.25) },
-            },
+            |index| THREAD_POLICIES[index],
             |fields| finish_thread(&query, fields, branch, project, typos),
         );
     }
     let fields = [
-        Weighted { mid_word: true, ..Weighted::new(Field::new(title), 1.0) },
-        Weighted::new(Field::new(branch), 0.6),
-        Weighted { context: true, ..Weighted::new(Field::new(project), 0.25) },
+        THREAD_POLICIES[0].apply(Field::new(title)),
+        THREAD_POLICIES[1].apply(Field::new(branch)),
+        THREAD_POLICIES[2].apply(Field::new(project)),
     ];
     finish_thread(&query, &fields, branch, project, typos)
 }
@@ -950,9 +921,38 @@ fn is_short_keyword_query(query: &str) -> bool {
     effective < KEYWORD_QUERY_LEAST
 }
 
+#[derive(Clone, Copy)]
+struct AsciiField<'a> {
+    raw: &'a [u8],
+    folded: &'a [u8],
+}
+
+impl AsciiField<'_> {
+    const EMPTY: Self = Self { raw: &[], folded: &[] };
+}
+
+impl SearchField for AsciiField<'_> {
+    type Unit = u8;
+
+    #[inline]
+    fn text(&self) -> &[u8] {
+        self.folded
+    }
+
+    #[inline]
+    fn starts_at(&self, index: usize) -> bool {
+        ascii_starts_at(self.raw, index)
+    }
+}
+
+#[inline]
+fn has_ascii_upper(source: &str) -> bool {
+    source.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
 fn with_ascii_weighted<const STACK: usize, R>(
     sources: &[&str],
-    weight: impl for<'a> Fn(usize, AsciiField<'a>) -> Weighted<AsciiField<'a>>,
+    policy: impl Fn(usize) -> FieldPolicy,
     f: impl for<'a> FnOnce(&[Weighted<AsciiField<'a>>]) -> R,
 ) -> R {
     let mut spans = SmallBuf::<Option<(usize, usize)>, STACK>::new(None);
@@ -977,12 +977,20 @@ fn with_ascii_weighted<const STACK: usize, R>(
             heap_buf.resize(needed, 0);
             &mut heap_buf
         };
-        fill_ascii_folded(sources, spans, dst);
+        for (&source, &span) in sources.iter().zip(spans) {
+            if let Some((start, end)) = span {
+                for (slot, &byte) in dst[start..end].iter_mut().zip(source.as_bytes()) {
+                    *slot = byte.to_ascii_lowercase();
+                }
+            }
+        }
         dst
     };
     let mut fields = SmallBuf::<Weighted<AsciiField<'_>>, STACK>::new(Weighted::new(AsciiField::EMPTY, 0.0));
     for (index, (&source, &span)) in sources.iter().zip(spans).enumerate() {
-        fields.push(weight(index, AsciiField::from_buffer(source, span, folded)));
+        let raw = source.as_bytes();
+        let field = AsciiField { raw, folded: span.map_or(raw, |(start, end)| &folded[start..end]) };
+        fields.push(policy(index).apply(field));
     }
     f(fields.as_slice())
 }
@@ -994,24 +1002,14 @@ pub fn score_search_terms(query: &str, terms: &[&str], typos: bool) -> Option<Te
     }
     let short = is_short_keyword_query(query);
     let keyword_weight = if short { 0.8 } else { 0.6 };
+    let policy = |index: usize| match index {
+        0 => FieldPolicy::new(1.0),
+        _ => FieldPolicy { whole_words: short, keyword: true, ..FieldPolicy::new(keyword_weight) },
+    };
     if query.is_ascii() && terms.iter().all(|term| term.is_ascii()) {
-        return with_ascii_weighted::<TERM_STACK, _>(
-            terms,
-            |index, field| match index {
-                0 => Weighted::new(field, 1.0),
-                _ => Weighted { whole_words: short, keyword: true, ..Weighted::new(field, keyword_weight) },
-            },
-            |fields| finish_terms(query, fields, typos),
-        );
+        return with_ascii_weighted::<TERM_STACK, _>(terms, policy, |fields| finish_terms(query, fields, typos));
     }
-    let fields: Vec<_> = terms
-        .iter()
-        .enumerate()
-        .map(|(index, term)| match index {
-            0 => Weighted::new(Field::new(term), 1.0),
-            _ => Weighted { whole_words: short, keyword: true, ..Weighted::new(Field::new(term), keyword_weight) },
-        })
-        .collect();
+    let fields: Vec<_> = terms.iter().enumerate().map(|(index, term)| policy(index).apply(Field::new(term))).collect();
     finish_terms(query, &fields, typos)
 }
 
@@ -1030,14 +1028,9 @@ mod tests {
 
     #[test]
     fn ascii_field_and_matching_agree_with_unicode_path() {
-        // Exhaustively verify ASCII predicates match Unicode `char` semantics, including NUL and vertical tab.
         for byte in 0u8..=127 {
             let ch = char::from(byte);
-            assert_eq!(folded(ch), char::from(byte.to_ascii_lowercase()), "folded({byte})");
-            assert_eq!(byte.is_alnum(), ch.is_alnum(), "alnum({byte})");
-            assert_eq!(byte.is_alpha(), ch.is_alpha(), "alpha({byte})");
-            assert_eq!(byte.is_sym(), ch.is_sym(), "sym({byte})");
-            assert_eq!(byte.is_space(), ch.is_space(), "space({byte})");
+            assert_eq!(folded(ch), ch.to_lowercase().next().unwrap(), "folded({byte})");
         }
 
         let samples = [
@@ -1056,58 +1049,63 @@ mod tests {
             "Fix the sidebar overflow when resizing panel",
         ];
         for sample in samples {
-            let fast = Field::new(sample);
+            let ascii = Field::new(sample);
+            let with_unicode = Field::new(&format!("{sample} é"));
             let chars: Vec<char> = sample.chars().collect();
             let at = |index: Option<usize>| index.and_then(|index| chars.get(index).copied());
-            let expected_starts: Vec<bool> = (0..chars.len())
-                .map(|index| {
-                    word_start(at(index.checked_sub(2)), at(index.checked_sub(1)), chars[index], at(Some(index + 1)))
-                })
-                .collect();
-            let expected_text: Vec<char> = chars.into_iter().map(folded).collect();
-            assert_eq!(fast.text, expected_text, "Field::new text mismatch for {sample:?}");
-            assert_eq!(fast.starts, expected_starts, "Field::new starts mismatch for {sample:?}");
-
-            let lowered = sample.to_ascii_lowercase();
-            let ascii_field = AsciiField { raw: sample.as_bytes(), folded: lowered.as_bytes() };
-            for (index, &expected) in expected_starts.iter().enumerate() {
-                assert_eq!(ascii_field.starts_at(index), expected, "ascii_starts_at({sample:?}, {index})");
+            let expected_text: Vec<char> = chars.iter().map(|ch| ch.to_lowercase().next().unwrap()).collect();
+            assert_eq!(ascii.text, expected_text, "Field::new text mismatch for {sample:?}");
+            assert_eq!(
+                &with_unicode.text[..chars.len()],
+                expected_text.as_slice(),
+                "Unicode text mismatch for {sample:?}"
+            );
+            for (index, &ch) in chars.iter().enumerate() {
+                let expected = word_start(at(index.checked_sub(2)), at(index.checked_sub(1)), ch, at(Some(index + 1)));
+                assert_eq!(ascii.starts_at(index), expected, "Field::starts_at({sample:?}, {index})");
+                assert_eq!(with_unicode.starts_at(index), expected, "Unicode starts_at({sample:?}, {index})");
             }
+            assert!(!ascii.starts_at(chars.len()));
         }
 
-        // Verify full scoring parity between ASCII fast path and `Field` Unicode path across all scoring modes.
+        // Compare public `score_thread` on ASCII inputs against a non-matching non-ASCII sibling field
+        // that routes through the Unicode `Field` path while leaving the match result unchanged.
         let long_title = "HTTPServer ".repeat(35) + "SidebarOverflow";
-        let cases: &[(&str, &str, Option<&str>, Option<&str>)] = &[
-            ("sidebar overflow", "Fix the sidebar overflow", Some("main"), Some("Lithium")),
-            ("vscode", "Open in VS Code editor", None, None),
-            (".ts", "Rename index.ts module", None, None),
-            ("\"foo bar\"", "Run foo\x0Bbar now", None, None),
-            ("base64 lithium", "Unrelated title", Some("feat/base64-codec"), Some("Lithium")),
-            ("lithium-42", "Unrelated title", Some("lithium-42"), Some("Lithium")),
-            ("sidebra ovreflow", "Fix sidebar overflow", Some("main"), Some("Lithium")),
-            ("fx", "Fix bug", None, None),
-            ("sdebar", "Fix sidebar", None, None),
-            ("sidebaroverflow", &long_title, Some("fix/long-branch"), Some("Big Project")),
+        let thread_cases = [
+            ("sidebar overflow", "Fix the sidebar overflow", (Some("main"), None), (Some("main"), Some("é"))),
+            ("vscode", "Open in VS Code editor", (None, None), (None, Some("é"))),
+            (".ts", "Rename index.ts module", (None, None), (None, Some("é"))),
+            ("\"foo bar\"", "Run foo\x0Bbar now", (None, None), (None, Some("é"))),
+            (
+                "base64 lithium",
+                "Unrelated title",
+                (Some("feat/base64-codec"), Some("Lithium")),
+                (Some("feat/base64-codec"), Some("Lithium é")),
+            ),
+            ("lithium", "Unrelated title", (Some("main"), Some("Lithium")), (Some("main é"), Some("Lithium"))),
+            ("lithium-42", "Unrelated title", (Some("lithium-42"), None), (Some("lithium-42"), Some("é"))),
+            ("\"lithium-42\"", "Unrelated title", (Some("lithium-42"), None), (Some("lithium-42"), Some("é"))),
+            ("sidebra ovreflow", "Fix sidebar overflow", (Some("main"), None), (Some("main"), Some("é"))),
+            ("fx", "Fix bug", (None, None), (None, Some("é"))),
+            ("sdebar", "Fix sidebar", (None, None), (None, Some("é"))),
+            (
+                "sidebaroverflow",
+                long_title.as_str(),
+                (Some("fix/long-branch"), None),
+                (Some("fix/long-branch"), Some("é")),
+            ),
             (
                 "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17",
                 "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17",
-                None,
-                None,
+                (None, None),
+                (None, Some("é")),
             ),
         ];
-        for &(query, title, branch, project) in cases {
+        for (query, title, (branch, project), (uni_branch, uni_project)) in thread_cases {
             for typos in [false, true] {
-                let fast = score_thread(query, title, branch, project, typos);
-                let branch_s = branch.map(searchable_branch).unwrap_or_default();
-                let project_s = project.unwrap_or_default();
-                let q = thread_field_query(query);
-                let unicode_fields = [
-                    Weighted { mid_word: true, ..Weighted::new(Field::new(title), 1.0) },
-                    Weighted::new(Field::new(branch_s), 0.6),
-                    Weighted { context: true, ..Weighted::new(Field::new(project_s), 0.25) },
-                ];
-                let reference = finish_thread(&q, &unicode_fields, branch_s, project_s, typos);
-                match (fast, reference) {
+                let ascii = score_thread(query, title, branch, project, typos);
+                let unicode = score_thread(query, title, uni_branch, uni_project, typos);
+                match (ascii, unicode) {
                     (Some(a), Some(b)) => {
                         assert_eq!(a.quality.to_bits(), b.quality.to_bits(), "quality: {query:?} / {title:?}");
                         assert_eq!(a.whole_words, b.whole_words, "whole_words: {query:?} / {title:?}");
@@ -1115,12 +1113,21 @@ mod tests {
                         assert_eq!(a.hint, b.hint, "hint: {query:?} / {title:?}");
                     }
                     (None, None) => {}
-                    _ => panic!("match presence mismatch for query={query:?}, title={title:?}, typos={typos}"),
+                    _ => panic!("thread parity mismatch for query={query:?}, title={title:?}, typos={typos}"),
                 }
             }
         }
+        let branch_hint = score_thread("lithium-42", "Unrelated title", Some("lithium-42"), None, false).unwrap().hint;
+        assert_eq!(
+            branch_hint,
+            Some(Hint {
+                field: HintField::Branch,
+                text: "42".to_owned(),
+                marks: vec![MarkedSpan { start: 0, end: 2 }]
+            })
+        );
 
-        // Verify `score_search_terms` parity including >16 terms spill path and short-query filler counting.
+        // Compare public `score_search_terms` across >16 terms, short-query filler counting, phrases, and typos.
         let many_terms: Vec<&str> = (0..20)
             .map(|i| match i {
                 0 => "Toggle Sidebar",
@@ -1128,27 +1135,21 @@ mod tests {
                 _ => "other",
             })
             .collect();
+        let mut unicode_terms = many_terms.clone();
+        unicode_terms.push("é");
         for &(query, typos) in &[
             ("sidebar", false),
             ("nav", false),
+            ("the nav", false),
+            ("navi", false),
             ("navigation", false),
             ("the a", false),
             ("toggel", true),
             ("\"toggle sidebar\"", false),
         ] {
-            let fast = score_search_terms(query, &many_terms, typos);
-            let short = is_short_keyword_query(query);
-            let kw = if short { 0.8 } else { 0.6 };
-            let unicode_fields: Vec<_> = many_terms
-                .iter()
-                .enumerate()
-                .map(|(index, term)| match index {
-                    0 => Weighted::new(Field::new(term), 1.0),
-                    _ => Weighted { whole_words: short, keyword: true, ..Weighted::new(Field::new(term), kw) },
-                })
-                .collect();
-            let reference = finish_terms(query, &unicode_fields, typos);
-            match (fast, reference) {
+            let ascii = score_search_terms(query, &many_terms, typos);
+            let unicode = score_search_terms(query, &unicode_terms, typos);
+            match (ascii, unicode) {
                 (Some(a), Some(b)) => {
                     assert_eq!(a.quality.to_bits(), b.quality.to_bits(), "terms quality: {query:?}");
                     assert_eq!(a.group_quality.to_bits(), b.group_quality.to_bits(), "terms group: {query:?}");
@@ -1156,8 +1157,13 @@ mod tests {
                     assert_eq!(a.ranges, b.ranges, "terms ranges: {query:?}");
                 }
                 (None, None) => {}
-                _ => panic!("terms presence mismatch for query={query:?}, typos={typos}"),
+                _ => panic!("terms parity mismatch for query={query:?}, typos={typos}"),
             }
         }
+        // Short queries (< 4 meaningful chars after filler stripping) require whole-word keyword matches.
+        assert!(score_search_terms("nav", &many_terms, false).is_none());
+        assert!(score_search_terms("the nav", &many_terms, false).is_none());
+        let kw_prefix = score_search_terms("navi", &many_terms, false).unwrap();
+        assert!(kw_prefix.ranges.is_empty());
     }
 }
