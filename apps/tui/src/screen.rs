@@ -505,6 +505,18 @@ pub fn build(
     message.focus();
 }
 
+#[derive(PartialEq, Eq)]
+struct SilentState {
+    thread_list: Revision,
+    group_told: (Revision, Revision),
+    grouping: (Revision, Revision),
+    models: Revision,
+    commands: Revision,
+    configuration: Revision,
+    offers: Revision,
+    threads: Vec<(ThreadAt, bool, Revision)>,
+}
+
 /// Which of a feature's kind answers: where the keys are, or what the page itself shows.
 #[derive(Clone, Copy)]
 enum Seat {
@@ -656,13 +668,12 @@ impl Screen {
                 }
             }
         }
+        // Schedules and Branches depend on `schedules.revision()` and `git_revision()`, which are `pub(crate)` in
+        // `lithium-client`, so keep refreshing while either dialog is open.
         if saw_output
             && !saw_other
             && after_last_output == self.daemons.revision()
-            && !matches!(
-                self.stack().dialog(),
-                Some(DialogKind::Schedules | DialogKind::Branches | DialogKind::Chooser)
-            )
+            && !matches!(self.stack().dialog(), Some(DialogKind::Schedules | DialogKind::Branches))
             && snapshot_before.is_some_and(|before| before == self.silent_state())
         {
             self.page_drawn = self.daemons.revision();
@@ -692,23 +703,24 @@ impl Screen {
         }
     }
 
-    #[allow(clippy::type_complexity)]
-    fn silent_state(&self) -> (Revision, (Revision, Revision), Revision, Revision, Revision, Revision, Vec<Revision>) {
-        let threads = self
+    fn silent_state(&self) -> SilentState {
+        let mut threads: Vec<(ThreadAt, bool, Revision)> = self
             .daemons
             .followed()
             .into_iter()
-            .filter_map(|id| self.daemons.copy(id).map(|copy| copy.revision()))
+            .filter_map(|id| self.daemons.copy(id).map(|copy| (id, self.daemons.follows(id), copy.revision())))
             .collect();
-        (
-            self.daemons.thread_list().revision(),
-            self.daemons.group_told(),
-            self.daemons.models().revision(),
-            self.daemons.commands_revision(),
-            self.daemons.configuration_revision(),
-            self.daemons.offers().revision(),
+        threads.sort_unstable_by_key(|(id, _, _)| (id.machine, id.id.0));
+        SilentState {
+            thread_list: self.daemons.thread_list().revision(),
+            group_told: self.daemons.group_told(),
+            grouping: self.daemons.grouping().revision(),
+            models: self.daemons.models().revision(),
+            commands: self.daemons.commands_revision(),
+            configuration: self.daemons.configuration_revision(),
+            offers: self.daemons.offers().revision(),
             threads,
-        )
+        }
     }
 
     fn flush_if_pending(&mut self, app: &App) {

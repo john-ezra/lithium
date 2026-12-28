@@ -9,7 +9,8 @@ use std::ops::Range;
 
 /// OpenTUI's Markdown follows CommonMark with GitHub's tables, strikethrough, and task lists, so the same text read
 /// with those has the same blocks at its top, in the same order, which is the order of its `block_rows`.
-const READ_AS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
+pub(crate) const READ_AS: Options =
+    Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
 /// The language of the code block that stands in a reply as drawn where pictures hang. Its code is which of the
 /// reply's galleries, counted from nought. A reply that writes such a block itself has it drawn as that gallery.

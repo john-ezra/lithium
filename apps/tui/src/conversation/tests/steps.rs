@@ -312,7 +312,7 @@ fn stepping_find_across_duplicate_paragraphs_highlights_only_the_active_match() 
     app.type_text("needle");
     app.advance(crate::find::PAUSE);
 
-    let active_bg = app.app().theme().warning;
+    let active_bg = crate::find::FindStyles::new(&app.app().theme()).active.bg.expect("active find bg");
     let active_rows = || {
         let frame = app.render();
         (0..frame.height)
@@ -327,6 +327,8 @@ fn stepping_find_across_duplicate_paragraphs_highlights_only_the_active_match() 
         visited.push(rows[0]);
         app.press("enter");
     }
+    let wrapped = active_rows();
+    assert_eq!(wrapped, vec![visited[0]], "expected step 4 to wrap back to first match row");
     visited.sort_unstable();
     visited.dedup();
     assert_eq!(visited.len(), 3, "expected 3 distinct highlighted rows across steps: {visited:?}");

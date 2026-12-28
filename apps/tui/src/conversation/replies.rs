@@ -44,8 +44,13 @@ impl Replies {
         });
         finding.hooked.push(id);
         let counted = finding.marking.borrow_mut().counting.take();
-        let found = counted.map(|counted| counted.found).unwrap_or_default();
-        finding.matches.extend(found.into_iter().map(|(offset, block)| Match { item: id, offset, block: Some(block) }));
+        if let Some(counted) = counted {
+            let counts = &counted.occurrences;
+            finding.matches.extend(counted.found.into_iter().map(|(offset, mut block)| {
+                block.occurrences = counts.get(&block.source).copied().unwrap_or(1).max(1);
+                Match { item: id, offset, block: Some(block) }
+            }));
+        }
     }
 }
 
@@ -166,7 +171,17 @@ impl Conversation {
 
     fn draw_link(&self, place: &links::LinkPlace) {
         if let Some(Message::Reply(markdown)) = self.items.message(place.item) {
+            self.reset_find_occurrences();
             markdown.rerun_inline_hook(|source| LinkContext::holds(place, source));
+            self.reset_find_occurrences();
+        }
+    }
+
+    fn reset_find_occurrences(&self) {
+        if let Some(finding) = &self.replies.finding
+            && let Some(active) = &mut finding.marking.borrow_mut().active
+        {
+            active.seen_occurrences = 0;
         }
     }
 
@@ -377,13 +392,9 @@ impl Conversation {
                 text.set_text(pieces);
             }
             Some(Message::Reply(markdown)) if finding.hooked.contains(&id) => {
-                if let Some(active) = &mut finding.marking.borrow_mut().active {
-                    active.seen_occurrences = 0;
-                }
+                self.reset_find_occurrences();
                 markdown.rerun_inline_hook(|source| Some(source) == was_source || Some(source) == now_source);
-                if let Some(active) = &mut finding.marking.borrow_mut().active {
-                    active.seen_occurrences = 0;
-                }
+                self.reset_find_occurrences();
             }
             _ => {}
         }
@@ -440,6 +451,7 @@ struct Match {
 struct BlockMatch {
     source: String,
     occurrence: usize,
+    occurrences: usize,
     local_nth: usize,
 }
 
@@ -486,9 +498,11 @@ fn mark_reply(
         let at =
             text.get(counting.from..).and_then(|rest| rest.find(source)).map_or(counting.from, |at| counting.from + at);
         counting.from = at;
-        let occurrence = *counting.occurrences.entry(source.to_owned()).and_modify(|n| *n += 1).or_insert(0);
+        let entry = counting.occurrences.entry(source.to_owned()).or_insert(0);
+        let occurrence = *entry;
+        *entry += 1;
         for local_nth in 0..ranges.len() {
-            counting.found.push((at, BlockMatch { source: source.to_owned(), occurrence, local_nth }));
+            counting.found.push((at, BlockMatch { source: source.to_owned(), occurrence, occurrences: 1, local_nth }));
         }
     }
     let active = match &mut marking.active {
@@ -497,7 +511,7 @@ fn mark_reply(
                 && block.source == source
             {
                 let occurrence = active.seen_occurrences;
-                active.seen_occurrences += 1;
+                active.seen_occurrences = (occurrence + 1) % block.occurrences;
                 (occurrence == block.occurrence).then_some(block.local_nth)
             } else {
                 None

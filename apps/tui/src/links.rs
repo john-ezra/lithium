@@ -9,12 +9,10 @@ use lithium_client::data::ItemId;
 use lithium_client::pictures;
 use opentui::style::Style;
 use opentui::widget::InlineSpan;
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Weak;
-
-const READ_AS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
 
 /// What a reply's hook reads: the thread's folder and whether it is on this machine, for the terminal's own links, and
 /// the link chosen.
@@ -73,7 +71,7 @@ impl LinkContext {
 /// Produces [`LinkPlace`] values that match [`LinkContext::holds`] and [`linked`] across paragraphs, headings,
 /// lists, blockquotes, tables, bare URLs, inline images, and duplicate paragraphs.
 pub fn extract(item: ItemId, markdown: &str, folder: &str) -> Vec<FoundLink> {
-    if !markdown.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'`' | b':')) {
+    if !markdown.as_bytes().iter().any(|byte| matches!(byte, b'[' | b'`' | b':')) && !markdown.contains("www.") {
         return Vec::new();
     }
     let skipped: Vec<Range<usize>> = if blocks::has_image_syntax(markdown.as_bytes()) {
@@ -92,7 +90,7 @@ pub fn extract(item: ItemId, markdown: &str, folder: &str) -> Vec<FoundLink> {
     let mut active_target_link = false;
     let mut leaf: Option<Leaf> = None;
 
-    for (event, range) in Parser::new_ext(markdown, READ_AS).into_offset_iter() {
+    for (event, range) in Parser::new_ext(markdown, blocks::READ_AS).into_offset_iter() {
         if skip_depth > 0 {
             match event {
                 Event::Start(_) => skip_depth += 1,
@@ -138,7 +136,8 @@ pub fn extract(item: ItemId, markdown: &str, folder: &str) -> Vec<FoundLink> {
                     Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } if code_block_depth == 0 => {
                         let current = ensure_leaf(&mut leaf, item_depth, blockquote_depth);
                         if let Some(current) = current {
-                            current.record_span(&range);
+                            current.flush_text();
+                            current.record_span(markdown, &range);
                             if within_link == 0 {
                                 if let Some(target) =
                                     lithium_client::conversation::links::target(Some(&dest_url), None, folder)
@@ -154,7 +153,8 @@ pub fn extract(item: ItemId, markdown: &str, folder: &str) -> Vec<FoundLink> {
                     }
                     Tag::Emphasis | Tag::Strong | Tag::Strikethrough if code_block_depth == 0 => {
                         if let Some(current) = ensure_leaf(&mut leaf, item_depth, blockquote_depth) {
-                            current.record_span(&range);
+                            current.flush_text();
+                            current.record_span(markdown, &range);
                         }
                     }
                     _ => {}
@@ -183,12 +183,18 @@ pub fn extract(item: ItemId, markdown: &str, folder: &str) -> Vec<FoundLink> {
                             active_target_link = false;
                         }
                     }
+                    TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough if code_block_depth == 0 => {
+                        if let Some(current) = leaf.as_mut() {
+                            current.flush_text();
+                        }
+                    }
                     _ => {}
                 }
             }
             Event::Code(code) if code_block_depth == 0 => {
                 if let Some(current) = ensure_leaf(&mut leaf, item_depth, blockquote_depth) {
-                    current.record_span(&range);
+                    current.flush_text();
+                    current.record_span(markdown, &range);
                     if within_link == 0 {
                         match lithium_client::conversation::links::target(None, Some(&code), folder) {
                             Some(target) => current.push_target(target),
@@ -201,15 +207,9 @@ pub fn extract(item: ItemId, markdown: &str, folder: &str) -> Vec<FoundLink> {
             }
             Event::Text(text) if code_block_depth == 0 => {
                 if let Some(current) = ensure_leaf(&mut leaf, item_depth, blockquote_depth) {
-                    current.record_span(&range);
+                    current.record_span(markdown, &range);
                     if within_link == 0 {
-                        scan_bare_urls(&text, |piece, is_url| {
-                            if is_url && let Some(target) = address(piece) {
-                                current.push_target(target);
-                            } else {
-                                current.non_link_text(piece);
-                            }
-                        });
+                        current.pending_text.push_str(&text);
                     } else if !active_target_link {
                         current.non_link_text(&text);
                     }
@@ -217,7 +217,8 @@ pub fn extract(item: ItemId, markdown: &str, folder: &str) -> Vec<FoundLink> {
             }
             Event::InlineHtml(html) if code_block_depth == 0 => {
                 if let Some(current) = ensure_leaf(&mut leaf, item_depth, blockquote_depth) {
-                    current.record_span(&range);
+                    current.flush_text();
+                    current.record_span(markdown, &range);
                     if within_link == 0 || !active_target_link {
                         current.non_link_text(&html);
                     }
@@ -225,7 +226,8 @@ pub fn extract(item: ItemId, markdown: &str, folder: &str) -> Vec<FoundLink> {
             }
             Event::SoftBreak | Event::HardBreak if code_block_depth == 0 => {
                 if let Some(current) = ensure_leaf(&mut leaf, item_depth, blockquote_depth) {
-                    current.record_span(&range);
+                    current.flush_text();
+                    current.record_span(markdown, &range);
                 }
             }
             Event::Rule => flush_leaf(&mut leaf, item, markdown, &mut found),
@@ -242,17 +244,38 @@ struct Leaf {
     table_cell: bool,
     links: Vec<Target>,
     before: Option<Target>,
+    pending_text: String,
 }
 
 impl Leaf {
     fn new(blockquote_depth: usize, table_cell: bool) -> Self {
-        Self { span: None, blockquote_depth, table_cell, links: Vec::new(), before: None }
+        Self { span: None, blockquote_depth, table_cell, links: Vec::new(), before: None, pending_text: String::new() }
     }
 
-    fn record_span(&mut self, range: &Range<usize>) {
+    fn record_span(&mut self, markdown: &str, range: &Range<usize>) {
+        // `pulldown-cmark` reports an escaped character's offset past its leading `\`, whereas OpenTUI's
+        // `read_source` keeps the `\`. Step back across a leading backslash at the start of the leaf.
+        let mut start = range.start;
+        if start > 0 && markdown.as_bytes()[start - 1] == b'\\' {
+            start -= 1;
+        }
         self.span = Some(match &self.span {
-            Some(existing) => existing.start.min(range.start)..existing.end.max(range.end),
-            None => range.clone(),
+            Some(existing) => existing.start.min(start)..existing.end.max(range.end),
+            None => start..range.end,
+        });
+    }
+
+    fn flush_text(&mut self) {
+        if self.pending_text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_text);
+        scan_bare_urls(&text, |piece, url| {
+            if let Some(target) = url.as_deref().and_then(address) {
+                self.push_target(target);
+            } else {
+                self.non_link_text(piece);
+            }
         });
     }
 
@@ -278,7 +301,8 @@ fn ensure_leaf(leaf: &mut Option<Leaf>, item_depth: usize, blockquote_depth: usi
 }
 
 fn flush_leaf(leaf: &mut Option<Leaf>, item: ItemId, markdown: &str, found: &mut Vec<FoundLink>) {
-    let Some(leaf) = leaf.take() else { return };
+    let Some(mut leaf) = leaf.take() else { return };
+    leaf.flush_text();
     if leaf.links.is_empty() {
         return;
     }
@@ -315,8 +339,8 @@ fn same_source(normalized: &str, raw: &str) -> bool {
     normalized == raw || normalized.lines().eq(raw.lines().map(str::trim))
 }
 
-fn scan_bare_urls(mut text: &str, mut visit: impl FnMut(&str, bool)) {
-    while let Some(at) = find_http_scheme(text) {
+fn scan_bare_urls(mut text: &str, mut visit: impl FnMut(&str, Option<std::borrow::Cow<'_, str>>)) {
+    while let Some((at, prefix_len, is_www)) = find_bare_url_start(text) {
         let valid_before = at == 0
             || text[..at]
                 .chars()
@@ -325,35 +349,63 @@ fn scan_bare_urls(mut text: &str, mut visit: impl FnMut(&str, bool)) {
         let candidate = &text[at..];
         let raw_end = candidate.find(|ch: char| ch.is_whitespace() || ch == '<').unwrap_or(candidate.len());
         let url_end = if valid_before { trim_url_end(&candidate[..raw_end]) } else { 0 };
-        let scheme_len = if candidate.starts_with("https://") { 8 } else { 7 };
-        if url_end > scheme_len && has_domain(&candidate[scheme_len..url_end]) {
+        let valid_host = if is_www {
+            url_end > prefix_len && has_www_domain(&candidate[prefix_len..url_end])
+        } else {
+            url_end > prefix_len && has_domain(&candidate[prefix_len..url_end])
+        };
+        if valid_host {
             if at > 0 {
-                visit(&text[..at], false);
+                visit(&text[..at], None);
             }
-            visit(&candidate[..url_end], true);
+            let slice = &candidate[..url_end];
+            let url = if is_www {
+                std::borrow::Cow::Owned(format!("http://{slice}"))
+            } else {
+                std::borrow::Cow::Borrowed(slice)
+            };
+            visit(slice, Some(url));
             text = &candidate[url_end..];
         } else {
-            let advance = at + scheme_len;
-            visit(&text[..advance], false);
+            let advance = at + prefix_len;
+            visit(&text[..advance], None);
             text = &text[advance..];
         }
     }
     if !text.is_empty() {
-        visit(text, false);
+        visit(text, None);
     }
 }
 
-fn find_http_scheme(text: &str) -> Option<usize> {
+fn find_bare_url_start(text: &str) -> Option<(usize, usize, bool)> {
+    let http = find_http_scheme(text);
+    let www = text.find("www.").map(|pos| (pos, 4, true));
+    match (http, www) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
+fn find_http_scheme(text: &str) -> Option<(usize, usize, bool)> {
     let mut offset = 0;
     while let Some(pos) = text[offset..].find("http") {
         let start = offset + pos;
         let rest = &text[start..];
-        if rest.starts_with("http://") || rest.starts_with("https://") {
-            return Some(start);
+        if rest.starts_with("https://") {
+            return Some((start, 8, false));
+        }
+        if rest.starts_with("http://") {
+            return Some((start, 7, false));
         }
         offset = start + 4;
     }
     None
+}
+
+fn has_www_domain(rest: &str) -> bool {
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or(host);
+    !host.is_empty() && !host.starts_with('.') && !host.ends_with('.') && host.contains('.')
 }
 
 fn trim_url_end(raw: &str) -> usize {
@@ -475,6 +527,12 @@ Setext with `src/setext.rs`
 Plain paragraph with [Notes](./notes.md), `src/main.rs:12`,
 wrapped line with https://bare.example.com/path and <https://auto.example.com>.
 
+Split bare URLs: https://example.com/docs/_index.html and https://example.com/~user/page and https://example.com/api?a[0]=1 and www.example.com.
+
+\\[Note\\] see `src/esc.rs`.
+
+1\\. see `src/esc2.rs`.
+
 Paragraph with [**bold** label](src/bold.rs) and [same](src/x.rs) [same2](src/x.rs).
 
 > Quoted line 1 with `src/q1.rs`
@@ -564,5 +622,12 @@ Ref link [RefLabel][r1].
             doc.rerun_inline_hook(|source| LinkContext::holds(&found.place, source));
             assert!(*highlighted.borrow() > 0, "link {:?} failed to highlight", found.target);
         }
+
+        // Fast-skip must not miss a reply containing only a bare `www.` autolink (no `[`, `` ` ``, or `:`).
+        let www_only = extract(item_id, "Visit www.example.com/docs today.", folder);
+        assert_eq!(
+            www_only.into_iter().map(|found| found.target).collect::<Vec<_>>(),
+            vec![Target::Web("http://www.example.com/docs".to_owned())]
+        );
     }
 }
