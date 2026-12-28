@@ -244,6 +244,8 @@ For remote updates, keep the hub online. Each machine checks its own channel and
 
 Lithium checks only the packages installed on each machine and verifies protocol compatibility before installing. An interface update leaves the daemon, running turns, and thread terminals alone. Open copies of the updated interface replace themselves through a private handoff file, `userdata/left-<pid>.json`, so unsent drafts carry over. If reopening fails, recover drafts with `lithium --resume <file>` or `lithium-gui --resume <file>`. A daemon update asks before restarting because restarting ends running turns and thread terminal processes.
 
+Copy unsent work before switching off a machine or removing it from the group. Its threads disappear from the list. If the desktop app still holds a draft for that connection, it stays open after an update and explains why it could not reopen. Enabling the machine again creates a fresh connection that cannot take over the old draft.
+
 Lithium removes unused version sets, or unused mise versions of Lithium's tools, when `lithiumd` starts or an interface opens, once no running process still uses them.
 
 ### Uninstalling

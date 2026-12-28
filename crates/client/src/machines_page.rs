@@ -1196,15 +1196,15 @@ impl<T: Copy + Eq> MachinesPage<T> {
                 match switch {
                     Switch::On => (
                         format!("Switch off {name}?"),
-                        "Tasks delegated there from this machine are told to stop, and its threads no longer show \
-                         here."
+                        "Copy any drafts on its threads first. Its threads disappear here and tasks delegated to it \
+                         from this machine are told to stop."
                             .to_owned(),
                         "Switch off",
                     ),
                     Switch::Kind => return None,
                     Switch::Remove => {
-                        let removes = "It is removed for every machine in the group, each link to it ends, and it \
-                                       keeps a group of itself alone.";
+                        let removes = "Copy any drafts on its threads first. Every machine in the group loses its link \
+                                       to this machine, which keeps a group of its own.";
                         let says = match shown.is_some_and(|member| is_on(member, Switch::On)) {
                             true => format!("{removes} Switch it off instead to keep it."),
                             false => removes.to_owned(),
