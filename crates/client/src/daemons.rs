@@ -25,10 +25,10 @@ use crate::thread_list::ListCopy;
 use crate::unsent::{Draft, DraftOf, Edit, EditEnd, EditTakenUp, Parked, Start, StartChoice, Unsent, above};
 use lithium_protocol::machines::{MachineKind, MachinesRequest, ReachableBy};
 use lithium_protocol::{
-    Account, BranchList, CachedListing, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure,
-    Favorites, GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
+    Account, BranchList, Call, ClientLine, ClientMessage, CommandList, DaemonLine, Defaults, Failure, Favorites,
+    GitStanding, ItemId, ModelList, Project, ProjectId, ProjectRepository, ProxyConnection, ProxyRouting,
     RememberedChoice, Replied, RequestId, RuntimeMode, ScheduledTask, Selection, SendId, Thread, ThreadEvent, ThreadId,
-    Upload, Writer, request,
+    ThreadSummary, Upload, Writer, request,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
@@ -89,6 +89,17 @@ pub struct Daemons {
     configuration_revision: Revision,
     /// Of every machine's Git heads and branches.
     git_revision: Revision,
+    /// Of in-flight Git switches and head queries.
+    git_pending_revision: Cell<Revision>,
+    /// Of every machine's link state: outages, dormancy, updates, and known machines.
+    link_revision: Cell<Revision>,
+    /// Of refused actions, unsettled sends, and opening side chats.
+    drafts_revision: Revision,
+    /// Of in-flight project removals.
+    removing_revision: Cell<Revision>,
+    /// Of everything outside a thread's own copy that [`crate::client::OfThread`] reads: followed set, streams,
+    /// choices, submitted messages, and in-flight rewinds.
+    standing_revision: Cell<Revision>,
     shown: Shown,
     /// What was shown, and the revision, as the library last followed it.
     followed: Option<(Shown, Revision)>,
@@ -96,11 +107,21 @@ pub struct Daemons {
     revision: Revision,
 }
 
+fn bump_cell(revision: &Cell<Revision>) {
+    let mut next = revision.get();
+    next.bump();
+    revision.set(next);
+}
+
 #[derive(Default)]
 struct Daemon {
     down: Option<Disconnected>,
     heads: HashMap<String, GitStanding>,
     branches: HashMap<String, BranchList>,
+    /// The `Repositories` request currently in flight, if any.
+    asking_repositories: Option<Ticket>,
+    /// Another project folder change or snapshot arrived while `asking_repositories` was in flight.
+    repositories_dirty: bool,
     /// Each thread the app needs followed, by what is held of it and the current connection's stream of it.
     threads: HashMap<ThreadId, Followed>,
     /// The current connection's stream of the workspace.
@@ -214,9 +235,10 @@ impl Daemon {
     }
 
     /// A choice carried by a message the daemon took is from then what the thread runs on, so it is no longer held
-    /// here.
-    fn settle(&mut self, thread: ThreadId, holds: impl Fn(SendId) -> bool) {
-        let Some(submitted) = self.submitted.get_mut(&thread) else { return };
+    /// here. Returns whether any submitted message or pending choice was removed.
+    fn settle(&mut self, thread: ThreadId, holds: impl Fn(SendId) -> bool) -> bool {
+        let Some(submitted) = self.submitted.get_mut(&thread) else { return false };
+        let before = submitted.len();
         let chosen = self.chosen.get(&thread);
         let mut carried = false;
         submitted.retain(|submitted| {
@@ -224,9 +246,11 @@ impl Daemon {
             carried |= taken && chosen.is_some() && submitted.choice().as_ref() == chosen;
             !taken
         });
+        let changed = submitted.len() != before;
         if carried {
             self.chosen.remove(&thread);
         }
+        changed || carried
     }
 }
 
@@ -438,7 +462,18 @@ impl ThreadCopy {
 
     fn replace(&self, thread: &Thread) {
         let mut held = self.0.borrow_mut();
-        Arc::make_mut(&mut held.thread).clone_from(thread);
+        match Arc::get_mut(&mut held.thread) {
+            Some(existing) => existing.clone_from(thread),
+            None => held.thread = Arc::new(thread.clone()),
+        }
+        held.revision.bump();
+        held.whole = held.revision;
+        held.hints.clear();
+    }
+
+    fn replace_owned(&self, thread: Thread) {
+        let mut held = self.0.borrow_mut();
+        held.thread = Arc::new(thread);
         held.revision.bump();
         held.whole = held.revision;
         held.hints.clear();
@@ -744,6 +779,11 @@ impl Daemons {
             group_told: Default::default(),
             configuration_revision: Revision::default(),
             git_revision: Revision::default(),
+            git_pending_revision: Cell::default(),
+            link_revision: Cell::default(),
+            drafts_revision: Revision::default(),
+            removing_revision: Cell::default(),
+            standing_revision: Cell::default(),
             shown: Shown::default(),
             followed: None,
             revision: Revision::default(),
@@ -754,8 +794,48 @@ impl Daemons {
         daemons
     }
 
+    pub(super) fn bump_link(&self) {
+        bump_cell(&self.link_revision);
+    }
+
+    pub(super) fn bump_standing(&self) {
+        bump_cell(&self.standing_revision);
+    }
+
+    pub(crate) fn link_revision(&self) -> Revision {
+        self.link_revision.get()
+    }
+
+    pub(crate) fn drafts_revision(&self) -> Revision {
+        self.drafts_revision
+    }
+
+    pub(crate) fn removing_revision(&self) -> Revision {
+        self.removing_revision.get()
+    }
+
+    pub(crate) fn git_pending_revision(&self) -> Revision {
+        self.git_pending_revision.get()
+    }
+
+    pub(crate) fn standing_revision(&self) -> Revision {
+        self.standing_revision.get()
+    }
+
+    fn note_awaited(&self, awaited: &Awaited) {
+        match awaited {
+            Awaited::Removing(_) => bump_cell(&self.removing_revision),
+            Awaited::Switch { .. } | Awaited::Head(_) => bump_cell(&self.git_pending_revision),
+            Awaited::Rewind(_) => self.bump_standing(),
+            Awaited::Call(_) | Awaited::EditWaiting { .. } | Awaited::Branches(_) | Awaited::Models(_) => {}
+        }
+    }
+
     fn register(&mut self, machine: Machine) {
-        self.each.entry(machine).or_default();
+        if let Entry::Vacant(vacant) = self.each.entry(machine) {
+            vacant.insert(Daemon::default());
+            self.bump_link();
+        }
         if self.transport.get_mut().carries(machine) {
             self.follow_workspace(machine);
         }
@@ -773,6 +853,7 @@ impl Daemons {
     pub fn connect(&self, machine: Machine) {
         if self.dormant(machine) {
             self.transport.borrow_mut().link(machine, &self.machines.name(machine));
+            self.bump_link();
             self.follow_workspace(machine);
         }
     }
@@ -846,7 +927,9 @@ impl Daemons {
                 }
                 Heard::Machines(MachinesReply { request, answer }) => {
                     let ticket = Ticket::apart(RequestId(request));
-                    self.updating.remove(&ticket);
+                    if self.updating.remove(&ticket).is_some() {
+                        self.bump_link();
+                    }
                     Notice::Response { ticket, response: response::machines::read(answer) }
                 }
             });
@@ -939,6 +1022,7 @@ impl Daemons {
 
     /// What the reply folds into the copy, and what is told of it.
     fn replied(&mut self, ticket: Ticket, awaited: Awaited, replied: Replied) -> Option<Response> {
+        self.note_awaited(&awaited);
         let machine = ticket.machine;
         match awaited {
             Awaited::Call(read) => read(self, ticket, replied),
@@ -1043,6 +1127,7 @@ impl Daemons {
     fn awaiting(&self, machine: Machine, message: ClientMessage, asked: Asked) -> Option<RequestId> {
         let id = self.sent(machine, message)?;
         self.offers.know(machine);
+        self.note_awaited(&asked.awaited);
         self.asked.borrow_mut().entry(machine).or_default().insert(id, asked);
         Some(id)
     }
@@ -1054,7 +1139,13 @@ impl Daemons {
 
     fn daemon(&mut self, machine: Machine) -> &mut Daemon {
         self.offers.know(machine);
-        self.each.entry(machine).or_default()
+        match self.each.entry(machine) {
+            Entry::Occupied(occupied) => occupied.into_mut(),
+            Entry::Vacant(vacant) => {
+                bump_cell(&self.link_revision);
+                vacant.insert(Daemon::default())
+            }
+        }
     }
 
     pub(crate) fn listed_models(&mut self, machine: Machine, agent: String, models: ModelList) {
@@ -1101,21 +1192,25 @@ impl Daemons {
         self.told.push_back(Notice::NotChanged { at, item });
     }
 
-    pub(crate) fn list_project(&mut self, machine: Machine, project: &Project) {
-        self.list.change(|list| list.list_project(machine, project));
+    pub(crate) fn list_project(&mut self, machine: Machine, project: Project) -> bool {
+        self.list.list_project(machine, project)
+    }
+
+    pub(crate) fn list_thread(&mut self, machine: Machine, thread: ThreadSummary) {
+        self.list.list(machine, thread);
     }
 
     pub(crate) fn unlist(&mut self, machine: Machine, thread: ThreadId) {
-        self.list.change(|list| list.unlist(machine, thread));
+        self.list.unlist(machine, thread);
     }
 
     fn unlist_project(&mut self, machine: Machine, project: ProjectId) {
-        self.list.change(|list| list.unlist_project(machine, project));
+        self.list.unlist_project(machine, project);
     }
 
-    fn remember_projects(&self, machine: Machine, listing: &CachedListing) {
-        self.grouping.remember(machine, &listing.repositories);
-        self.offers.change(machine, |offered| offered.scratch.clone_from(&listing.scratch));
+    fn remember_projects(&self, machine: Machine, repositories: &[ProjectRepository], scratch: &Option<String>) {
+        self.grouping.remember(machine, repositories);
+        self.offers.change(machine, |offered| offered.scratch.clone_from(scratch));
     }
 
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
@@ -1123,7 +1218,7 @@ impl Daemons {
         let disconnected =
             Disconnected { reason: format!("this machine no longer reaches {name}"), outage: Outage::Refused };
         let dropped = self.disconnected(machine, disconnected.clone());
-        self.list.change(|list| list.forget(machine));
+        self.list.forget(machine);
         Gone { machine, disconnected, dropped }
     }
 
@@ -1133,12 +1228,14 @@ impl Daemons {
         let models = self.models.clone();
         let asked = self.asked.get_mut().remove(&machine).unwrap_or_default();
         let streams = self.streams.get_mut().remove(&machine).unwrap_or_default();
-        if let Some(listing) = self.list.change(|list| list.dropped(machine)) {
-            self.remember_projects(machine, &listing);
+        if let Some(meta) = self.list.dropped(machine) {
+            self.remember_projects(machine, &meta.repositories, &meta.scratch);
         }
         let daemon = self.daemon(machine);
         let ends = disconnected.outage.ends();
         daemon.down = Some(disconnected);
+        daemon.asking_repositories = None;
+        daemon.repositories_dirty = false;
         daemon.threads.retain(|_, followed| {
             followed.stream = None;
             followed.copy.is_some()
@@ -1151,11 +1248,17 @@ impl Daemons {
             true => Vec::new(),
             false => daemon.submitted.drain().collect(),
         };
+        self.bump_link();
+        self.bump_standing();
+        if !side_chats.is_empty() || !unsent.is_empty() {
+            self.drafts_revision.bump();
+        }
         unsent.sort_by_key(|(thread, _)| thread.0);
         let mut unanswered = Vec::new();
         let read = streams.into_iter().filter(|(_, following)| following.told);
         unanswered.extend(read.map(|(stream, _)| Ticket::of(machine, stream)));
         for (id, Asked { awaited, told, held }) in asked {
+            self.note_awaited(&awaited);
             if told {
                 unanswered.push(Ticket::of(machine, id));
             }
@@ -1181,7 +1284,7 @@ impl Daemons {
             thread
         });
         let given_back = given_back.collect();
-        let start_given_back = !ends && self.unsent.starting.as_ref().is_some_and(|start| start.machine == machine);
+        let start_given_back = !ends && self.unsent.starting_ref().is_some_and(|start| start.machine == machine);
         if start_given_back {
             self.give_start_back();
         }
@@ -1204,6 +1307,7 @@ impl Daemons {
         for SubmittedMessage { text, files: sent_files, contexts: sent_contexts, command, .. } in unsent {
             if command {
                 self.refused_actions.insert(DraftOf::Thread(id), text);
+                self.drafts_revision.bump();
                 continue;
             }
             texts.push(text);
@@ -1216,9 +1320,10 @@ impl Daemons {
     }
 
     fn give_start_back(&mut self) {
-        let Some(Start { first, files, contexts, command, .. }) = self.unsent.starting.take() else { return };
+        let Some(Start { first, files, contexts, command, .. }) = self.unsent.take_starting() else { return };
         if command {
             self.refused_actions.insert(DraftOf::New, first);
+            self.drafts_revision.bump();
         } else {
             self.unsent.put(DraftOf::New, vec![first], files, contexts);
         }
@@ -1227,7 +1332,7 @@ impl Daemons {
     /// The new thread is asked of the connection that came back, with the same identifiers, so that the daemon makes
     /// it once.
     fn ask_start(&mut self, machine: Machine) {
-        let Some(start) = self.unsent.starting.as_ref().filter(|start| start.machine == machine) else { return };
+        let Some(start) = self.unsent.starting_ref().filter(|start| start.machine == machine) else { return };
         match start.choice.handoff {
             Some(thread) => {
                 let (send_id, agent) = (start.send_id, start.choice.agent.clone());
@@ -1244,6 +1349,7 @@ impl Daemons {
         if let Some(daemon) = self.each.get_mut(&machine) {
             daemon.down = None;
         }
+        self.bump_link();
         self.follow_workspace(machine);
         let first = self.shown.page.thread().filter(|shown| shown.machine == machine).map(|shown| shown.id);
         self.follow_again(machine, first);
@@ -1263,6 +1369,7 @@ impl Daemons {
 
     fn hold(&mut self, id: ThreadAt, thread: Thread) {
         self.daemon(id.machine).threads.entry(id.id).or_default().copy = Some(ThreadCopy::new(thread));
+        self.bump_standing();
     }
 
     /// Every thread a copy is held of.
@@ -1283,9 +1390,13 @@ impl Daemons {
         let daemon = self.each.get_mut(&id.machine)?;
         daemon.not_reopened.remove(&id.id);
         daemon.chosen.remove(&id.id);
-        daemon.submitted.remove(&id.id);
+        let had_submitted = daemon.submitted.remove(&id.id).is_some_and(|sent| !sent.is_empty());
         let Followed { copy: held, stream } = daemon.threads.remove(&id.id).unwrap_or_default();
-        self.refused_actions.remove(&DraftOf::Thread(id));
+        let had_refused = self.refused_actions.remove(&DraftOf::Thread(id)).is_some();
+        if had_submitted || had_refused {
+            self.drafts_revision.bump();
+        }
+        self.bump_standing();
         self.unsent.remove(id);
         if let Some(stream) = stream {
             self.leave_stream(id.machine, stream.request);
@@ -1312,6 +1423,8 @@ impl Daemons {
     fn hand(&mut self, id: ThreadAt, mut submitted: SubmittedMessage) {
         submitted.handed = self.hand_over(id, submitted.send_id, submitted.message(id.id));
         self.daemon(id.machine).submitted.entry(id.id).or_default().push(submitted);
+        self.drafts_revision.bump();
+        self.bump_standing();
     }
 
     /// Whether it was handed to the link. Not kept, it goes back to the thread's box, with why.
@@ -1364,7 +1477,9 @@ impl Daemons {
     fn outgoing(&mut self, of: DraftOf, action: Option<String>) -> Draft {
         match action {
             Some(text) => {
-                self.refused_actions.remove(&of);
+                if self.refused_actions.remove(&of).is_some() {
+                    self.drafts_revision.bump();
+                }
                 Draft { text, ..Draft::default() }
             }
             None => self.unsent.take(of),
@@ -1405,7 +1520,7 @@ impl Daemons {
     }
 
     pub fn project(&self, at: ProjectAt) -> Option<Project> {
-        self.list.read().projects.get(&at).cloned()
+        self.list.read().projects.get(&at).map(|project| (**project).clone())
     }
 
     /// Include alternate checkouts even if the preferred machine is no longer in view.
@@ -1466,7 +1581,7 @@ impl Daemons {
         let key = self.grouping.key_of(at, folder);
         let mut members: Vec<(ProjectAt, &Project)> = (list.projects.iter())
             .filter(|(at, project)| self.grouping.key_of(**at, &project.folder) == key)
-            .map(|(at, project)| (*at, project))
+            .map(|(at, project)| (*at, project.as_ref()))
             .collect();
         members.sort_unstable_by_key(|(at, project)| (project.checkout, *at));
         let mut folders: Vec<FolderAt> = Vec::new();
@@ -1532,7 +1647,7 @@ impl Daemons {
     /// The branch the new thread's worktree would start from, on `machine`.
     pub fn new_base(&self, machine: Machine) -> Option<String> {
         let new = self.unsent.new_thread();
-        new.base(self.branches(machine, &new.folder).as_ref())
+        new.base(self.branches_ref(machine, &new.folder))
     }
 
     /// The new thread moves to `folder` on `machine`, keeping what was chosen of the agents its daemon runs.
@@ -1578,14 +1693,23 @@ impl Daemons {
             folder: new.folder.clone(),
             agent: self.new_agent(machine),
             selection,
-            worktree: new.worktree(self.branches(machine, &new.folder).as_ref()),
+            worktree: new.worktree(self.branches_ref(machine, &new.folder)),
             alone,
         };
         let command = action.is_some();
         let Draft { text: first, files, contexts, .. } = self.outgoing(DraftOf::New, action);
         self.start_refused = None;
-        self.unsent.starting =
-            Some(Start { machine, send_id, choice, defaults, first_id, first, files, contexts, command });
+        self.unsent.set_starting(Start {
+            machine,
+            send_id,
+            choice,
+            defaults,
+            first_id,
+            first,
+            files,
+            contexts,
+            command,
+        });
         self.ask_start(machine);
         Ok(())
     }
@@ -1594,7 +1718,7 @@ impl Daemons {
     /// on, and its first message is handed to the daemon.
     fn started(&mut self, id: ThreadAt) {
         let Some(Start { choice, defaults, first_id, first, files, contexts, command, .. }) =
-            self.unsent.starting.take()
+            self.unsent.take_starting()
         else {
             return;
         };
@@ -1713,6 +1837,8 @@ impl Daemons {
         };
         let Some(at) = submitted.iter().position(|submitted| submitted.send_id == send_id) else { return false };
         let unsent = submitted.remove(at);
+        self.drafts_revision.bump();
+        self.bump_standing();
         self.give_back(id, vec![unsent]);
         true
     }
@@ -1791,7 +1917,9 @@ impl Daemons {
 
     /// The page shows a new thread starting with `new`, whose box holds what it held.
     pub fn open_new_thread(&mut self, new: NewThread) {
-        self.refused_actions.remove(&DraftOf::New);
+        if self.refused_actions.remove(&DraftOf::New).is_some() {
+            self.drafts_revision.bump();
+        }
         self.unsent.open_new(new);
     }
 
@@ -1799,7 +1927,9 @@ impl Daemons {
     /// and it is put aside under its place where it holds anything or, `asked`, the user asked for it. Its row in the
     /// list, where it was put aside.
     pub fn leave_new(&mut self, machine: Machine, asked: bool) -> Option<DraftId> {
-        self.refused_actions.remove(&DraftOf::New);
+        if self.refused_actions.remove(&DraftOf::New).is_some() {
+            self.drafts_revision.bump();
+        }
         self.unsent.leave_new(machine, asked)
     }
 
@@ -1816,7 +1946,9 @@ impl Daemons {
     /// The new thread put aside becomes the page's own, once the page has left the one it showed; the machine it would
     /// start on, which the page shows.
     pub fn take_up_parked(&mut self, id: DraftId) -> Option<Machine> {
-        self.refused_actions.remove(&DraftOf::New);
+        if self.refused_actions.remove(&DraftOf::New).is_some() {
+            self.drafts_revision.bump();
+        }
         self.unsent.take_up(id)
     }
 
@@ -1966,6 +2098,7 @@ impl Daemons {
     /// The thread's next message runs on `agent` as `selection` says, and the thread goes on with it from there.
     pub fn choose(&mut self, id: ThreadAt, agent: String, selection: Selection) {
         self.daemon(id.machine).chosen.insert(id.id, Choice { agent: Some(agent), selection });
+        self.bump_standing();
     }
 
     /// What the chooser took goes to the thread it chose for, while a copy of it is held, or else, of `part`, to the
@@ -2005,6 +2138,9 @@ impl Daemons {
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
         self.each.remove(&machine);
+        self.bump_link();
+        self.drafts_revision.bump();
+        self.bump_standing();
         self.forget_workspace(machine);
         self.machines.forget(machine);
     }
@@ -2039,6 +2175,7 @@ impl Daemons {
 
     pub(crate) fn installing(&mut self, machine: Machine, asked: Ticket) {
         self.updating.insert(asked, machine);
+        self.bump_link();
     }
 
     /// Whether an update asked for here is being installed on the machine, whose link drops as its daemon restarts. One
@@ -2104,11 +2241,35 @@ impl Daemons {
     }
 
     /// Asks the machine's daemon which repository each of its projects is of, which [`Self::grouping`] then follows.
-    fn ask_repositories(&self, machine: Machine) {
+    /// Coalesces concurrent requests so at most one is in flight per machine, re-asking once on completion if another
+    /// folder change or snapshot arrived mid-flight.
+    fn ask_repositories(&mut self, machine: Machine) {
+        if let Some(in_flight) = self.daemon(machine).asking_repositories {
+            if self.awaits(in_flight) {
+                self.daemon(machine).repositories_dirty = true;
+                return;
+            }
+            self.daemon(machine).asking_repositories = None;
+        }
+        self.daemon(machine).repositories_dirty = false;
         let listed = move |daemons: &mut Daemons, ticket, listed: Result<Vec<ProjectRepository>, Failure>| {
+            let reask = {
+                let daemon = daemons.daemon(machine);
+                if daemon.asking_repositories == Some(ticket) {
+                    daemon.asking_repositories = None;
+                    std::mem::take(&mut daemon.repositories_dirty)
+                } else {
+                    false
+                }
+            };
             daemons.grouping.answered(machine, ticket, &listed.unwrap_or_default());
+            if reask {
+                daemons.ask_repositories(machine);
+            }
         };
-        self.grouping.asking(machine, self.call_quietly(machine, request::Repositories {}, listed).ok());
+        let ticket = self.call_quietly(machine, request::Repositories {}, listed).ok();
+        self.daemon(machine).asking_repositories = ticket;
+        self.grouping.asking(machine, ticket);
     }
 
     /// Shared with whatever names a machine.
@@ -2207,7 +2368,11 @@ impl Daemons {
     }
 
     pub fn branches(&self, machine: Machine, folder: &str) -> Option<BranchList> {
-        self.each.get(&machine)?.branches.get(folder).cloned()
+        self.branches_ref(machine, folder).cloned()
+    }
+
+    pub fn branches_ref(&self, machine: Machine, folder: &str) -> Option<&BranchList> {
+        self.each.get(&machine)?.branches.get(folder)
     }
 
     pub fn ask_branches(&mut self, machine: Machine, folder: String) {
@@ -2276,7 +2441,7 @@ impl Daemons {
         branch: String,
         create: bool,
     ) -> Result<Ticket, NotSent> {
-        let to = match self.branches(machine, &folder) {
+        let to = match self.branches_ref(machine, &folder) {
             Some(BranchList::Listed { branches }) => {
                 branches.iter().find(|listed| listed.name == branch).map(|listed| listed.local_name().to_owned())
             }

@@ -85,7 +85,7 @@ impl Daemons {
             let draft = self.unsent().draft(DraftOf::New);
             (Arc::unwrap_or_clone(self.unsent().new_thread()), Arc::unwrap_or_clone(draft))
         });
-        let starting = self.unsent().starting.clone();
+        let starting = self.unsent().starting_ref().cloned();
         let side_chats = self.each.iter().flat_map(|(&machine, daemon)| {
             daemon.side_chats.values().map(move |chat| (self.machines().paired_name(machine), chat.clone()))
         });
@@ -106,12 +106,18 @@ impl Daemons {
             let id = ThreadAt::new(machine, thread);
             self.unsent.hold(id, draft);
             let daemon = self.daemon(machine);
+            let mut stood = false;
             if let Some(selection) = chosen {
                 daemon.chosen.insert(thread, Choice { agent, selection });
+                stood = true;
             }
             if !sent.is_empty() {
                 daemon.submitted.insert(thread, sent);
+                self.drafts_revision.bump();
+                self.bump_standing();
                 self.follow_sent(id);
+            } else if stood {
+                self.bump_standing();
             }
         }
         for (machine, chat) in side_chats {
@@ -126,7 +132,7 @@ impl Daemons {
         if let Some(Starting { machine, start }) = starting
             && let Some(machine) = self.machines().of_paired(machine.as_deref())
         {
-            self.unsent.starting = Some(Start { machine, ..start });
+            self.unsent.set_starting(Start { machine, ..start });
             self.ask_start(machine);
         }
     }

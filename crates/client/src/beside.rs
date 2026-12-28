@@ -37,7 +37,8 @@ impl ThreadList {
     }
 
     fn for_parent(&self, on: Machine, title: String, parent: Option<ThreadId>) -> String {
-        let parent = parent.and_then(|parent| self.threads.get(&ThreadAt::new(on, parent))).map(listed_title);
+        let parent =
+            parent.and_then(|parent| self.threads.get(&ThreadAt::new(on, parent))).map(|summary| listed_title(summary));
         match parent.filter(|parent| !parent.is_empty()) {
             Some(parent) => format!("{title} · for {parent}"),
             None => title,

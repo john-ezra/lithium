@@ -185,7 +185,7 @@ pub(crate) fn earlier() -> Thread {
         watch_wakes: Vec::new(),
         question_wakes: Vec::new(),
         items: vec![
-            Item {
+            Item::from(lithium_protocol::ItemData {
                 switch: None,
                 id: ItemId(0),
                 kind: ItemKind::UserMessage,
@@ -200,8 +200,8 @@ pub(crate) fn earlier() -> Thread {
                 scheduled_task: None,
                 started: None,
                 ended: None,
-            },
-            Item {
+            }),
+            Item::from(lithium_protocol::ItemData {
                 switch: None,
                 id: ItemId(1),
                 kind: ItemKind::AssistantText,
@@ -216,7 +216,7 @@ pub(crate) fn earlier() -> Thread {
                 scheduled_task: None,
                 started: None,
                 ended: None,
-            },
+            }),
         ],
         waiting: Vec::new(),
         running_turn: None,

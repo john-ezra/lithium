@@ -265,8 +265,8 @@ impl List {
         listing::asking_besides(&self.copy.read(), family, besides)
     }
 
-    pub fn family(&self) -> Family {
-        Family::of(&self.copy.read().threads, &self.machines.read())
+    pub fn family(&self) -> std::sync::Arc<Family> {
+        self.copy.family(&self.machines)
     }
 
     pub fn choose_project(&mut self, id: ProjectAt) {
@@ -371,7 +371,7 @@ impl List {
         list: &'a ThreadList,
     ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
         let family = self.family();
-        list.threads.iter().filter_map(move |(&at, thread)| family.lists(at, thread).then_some((at, thread)))
+        list.threads.iter().filter_map(move |(&at, thread)| family.lists(at, thread).then_some((at, thread.as_ref())))
     }
 
     /// Marks a thread or draft for its actions menu.

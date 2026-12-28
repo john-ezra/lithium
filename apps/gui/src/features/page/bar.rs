@@ -47,7 +47,7 @@ fn said(page: Page, cx: &App) -> Said {
         Page::Thread(at) => {
             // Not yet held, as while the app catches up: the list still names it.
             let Some(of) = snapshot.thread(at) else {
-                let title = list.threads.get(&at).map(listed_title).unwrap_or_default().to_owned();
+                let title = list.threads.get(&at).map(|summary| listed_title(summary)).unwrap_or_default().to_owned();
                 return Said { title, catching_up: true, ..Said::default() };
             };
             let thread = of.thread();

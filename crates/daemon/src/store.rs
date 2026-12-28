@@ -1007,7 +1007,7 @@ pub(crate) mod tests {
             watch_wakes: Vec::new(),
             question_wakes: Vec::new(),
             items: vec![
-                Item {
+                Item::from(lithium_protocol::ItemData {
                     switch: None,
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
@@ -1022,8 +1022,8 @@ pub(crate) mod tests {
                     scheduled_task: None,
                     started: Some(1764547200000),
                     ended: Some(1764547200000),
-                },
-                Item {
+                }),
+                Item::from(lithium_protocol::ItemData {
                     switch: None,
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
@@ -1038,7 +1038,7 @@ pub(crate) mod tests {
                     scheduled_task: None,
                     started: Some(1764547201500),
                     ended: Some(1764547204000),
-                },
+                }),
             ],
             waiting: Vec::new(),
             running_turn: None,

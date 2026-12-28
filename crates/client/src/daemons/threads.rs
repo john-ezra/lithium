@@ -113,6 +113,7 @@ impl Daemons {
             let chat = SideChat { parent: parent.id, send_id, first, resuming };
             if let Some(ticket) = ticket {
                 self.daemon(parent.machine).side_chats.insert(RequestId(ticket.request), chat);
+                self.drafts_revision.bump();
             } else if resuming {
                 self.give_side_chat_back(parent.machine, chat, &NotSent::Down.to_string());
             }
@@ -146,7 +147,10 @@ impl Daemons {
     /// By the thread's copy, as its daemon has just sent it.
     fn settle_sent(&mut self, id: ThreadAt) {
         let Some(thread) = self.thread(id) else { return };
-        self.daemon(id.machine).settle(id.id, |send_id| thread.holds(send_id));
+        if self.daemon(id.machine).settle(id.id, |send_id| thread.holds(send_id)) {
+            self.drafts_revision.bump();
+            self.bump_standing();
+        }
         self.resend(id);
     }
 
@@ -156,6 +160,7 @@ impl Daemons {
         if let Ok(ticket) = self.follow_thread(id.machine, asked, Opening::Again(id.id), false) {
             let stream = ThreadStream { request: RequestId(ticket.request), opened: false };
             self.daemon(id.machine).threads.entry(id.id).or_default().stream = Some(stream);
+            self.bump_standing();
         }
     }
 
@@ -192,6 +197,7 @@ impl Daemons {
         let ticket = self.follow_thread(id.machine, request::Open { thread: id.id }, Opening::Open, told).ok()?;
         let stream = ThreadStream { request: RequestId(ticket.request), opened: false };
         let replaced = self.daemon(id.machine).threads.entry(id.id).or_default().stream.replace(stream);
+        self.bump_standing();
         if let Some(replaced) = replaced {
             self.leave_stream(id.machine, replaced.request);
         }
@@ -204,6 +210,7 @@ impl Daemons {
         let followed =
             Followed { copy: Some(copy.clone()), stream: Some(ThreadStream { request: stream, opened: true }) };
         self.daemon(id.machine).threads.insert(id.id, followed);
+        self.bump_standing();
         let read = reader(thread_reader(None, Some(id.id)));
         self.read_stream(id.machine, stream, Some(number), Reading { told: false, held: true }, read);
         copy
@@ -217,7 +224,11 @@ impl Daemons {
     /// No longer drawn from: its copy goes, and its stream ends where the current connection follows it.
     pub(super) fn leave(&mut self, id: ThreadAt) {
         let Some(daemon) = self.each.get_mut(&id.machine) else { return };
-        let stream = daemon.threads.remove(&id.id).and_then(|followed| followed.stream);
+        let removed = daemon.threads.remove(&id.id);
+        if removed.is_some() {
+            self.bump_standing();
+        }
+        let stream = removed.and_then(|followed| followed.stream);
         if let Some(stream) = stream {
             self.leave_stream(id.machine, stream.request);
         }
@@ -227,11 +238,21 @@ impl Daemons {
     /// message.
     fn unopened(&mut self, machine: Machine, stream: RequestId) -> Option<SideChat> {
         let daemon = self.daemon(machine);
+        let mut changed = false;
         daemon.threads.retain(|_, followed| {
+            let had = followed.stream.is_some();
             followed.stream = followed.stream.filter(|asked| asked.request != stream);
+            changed |= had != followed.stream.is_some();
             followed.copy.is_some() || followed.stream.is_some()
         });
-        daemon.side_chats.remove(&stream)
+        let chat = daemon.side_chats.remove(&stream);
+        if changed {
+            self.bump_standing();
+        }
+        if chat.is_some() {
+            self.drafts_revision.bump();
+        }
+        chat
     }
 
     /// Held and followed, as the stream's first snapshot shows it. A stream it was opened on before is left.
@@ -242,6 +263,7 @@ impl Daemons {
         if let Some(earlier) = followed.stream.replace(ThreadStream { request: stream, opened: true }) {
             self.leave_stream(machine, earlier.request);
         }
+        self.bump_standing();
         let daemon = self.daemon(machine);
         if let Opening::Again(_) = opening
             && let Some(held) = daemon.copy(thread.id)
@@ -251,18 +273,21 @@ impl Daemons {
                 self.told.push_back(Notice::NotReopened(id));
                 return None;
             }
-            held.replace(&thread);
+            held.replace_owned(thread);
             self.settle_sent(id);
             self.drafts_take(id);
             self.told.push_back(Notice::Reopened(id));
             return None;
         }
-        match daemon.copy(thread.id) {
-            Some(held) => held.replace(&thread),
-            None => self.hold(id, thread.clone()),
+        let thread_id = thread.id;
+        match daemon.copy(thread_id) {
+            Some(held) => held.replace_owned(thread),
+            None => self.hold(id, thread),
         }
         if let Some(chat) = side_chat {
-            self.daemon(machine).submitted.entry(thread.id).or_default().push(chat.first);
+            self.daemon(machine).submitted.entry(thread_id).or_default().push(chat.first);
+            self.drafts_revision.bump();
+            self.bump_standing();
         }
         self.settle_sent(id);
         if let Opening::Start = opening {
@@ -271,7 +296,7 @@ impl Daemons {
             self.told.push_back(Notice::Started(id));
             return None;
         }
-        Some(Response::Thread(response::thread::ThreadResponse::Opened(thread.id)))
+        Some(Response::Thread(response::thread::ThreadResponse::Opened(thread_id)))
     }
 
     /// Refused before it sent its thread.
@@ -312,7 +337,11 @@ impl Daemons {
         }
         let Some(held) = daemon.copy(thread.id) else { return };
         held.replace(thread);
-        daemon.settle(thread.id, |send_id| thread.holds(send_id));
+        let settled = daemon.settle(thread.id, |send_id| thread.holds(send_id));
+        if settled {
+            self.drafts_revision.bump();
+            self.bump_standing();
+        }
         let at = ThreadAt::new(machine, thread.id);
         self.drafts_take(at);
     }
@@ -321,13 +350,19 @@ impl Daemons {
         let Some(daemon) = self.each.get_mut(&machine) else { return };
         // Besides the daemon's whole copy, only a waiting message settles what was handed to the daemon, whichever of
         // the thread's streams says so.
-        if let ThreadEvent::MessageWaiting { send_id: Some(taken), .. } = event {
-            daemon.settle(thread, |send_id| send_id == *taken);
+        let settled = match event {
+            ThreadEvent::MessageWaiting { send_id: Some(taken), .. } => {
+                daemon.settle(thread, |send_id| send_id == *taken)
+            }
+            _ => false,
+        };
+        let followed = daemon.following(thread) == Some(stream);
+        let held = followed.then(|| daemon.copy(thread).cloned()).flatten();
+        if settled {
+            self.drafts_revision.bump();
+            self.bump_standing();
         }
-        if daemon.following(thread) != Some(stream) {
-            return;
-        }
-        if let Some(held) = daemon.copy(thread) {
+        if let Some(held) = held {
             held.apply(event);
             self.drafts_take(ThreadAt::new(machine, thread));
         }
@@ -342,9 +377,11 @@ impl Daemons {
         }
         let Some(followed) = daemon.threads.get_mut(&thread) else { return };
         followed.stream = None;
+        let has_copy = followed.copy.is_some();
+        self.bump_standing();
         if let Ended::Deleted = end {
             self.told.push_back(Notice::Gone(ThreadAt::new(machine, thread)));
-        } else if followed.copy.is_some() {
+        } else if has_copy {
             self.reopen(ThreadAt::new(machine, thread));
         }
     }

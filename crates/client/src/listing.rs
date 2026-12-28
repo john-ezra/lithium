@@ -128,7 +128,8 @@ impl Listing {
                 Self::Archive => thread.place.archived.is_some() && family.parent(at).is_none(),
                 Self::Projects { .. } => family.lists(at, thread),
             };
-            (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project))).then_some((at, thread))
+            (member && list.projects.contains_key(&ProjectAt::new(at.machine, thread.project)))
+                .then_some((at, thread.as_ref()))
         })
     }
 
@@ -298,7 +299,7 @@ pub fn after(rows: &[Spot], row: Option<ThreadAt>) -> Vec<ThreadAt> {
 /// The first of `among` that is neither settled nor archived.
 pub fn first_open(list: &ThreadList, among: &[ThreadAt]) -> Option<ThreadAt> {
     let open = |thread: &ThreadSummary| thread.place.settled.is_none() && thread.place.archived.is_none();
-    among.iter().copied().find(|at| list.threads.get(at).is_some_and(open))
+    among.iter().copied().find(|at| list.threads.get(at).is_some_and(|thread| open(thread)))
 }
 
 /// The next of `len` after `current`, or before it, round from the other end; none where there is nowhere to go.
@@ -414,7 +415,7 @@ pub fn project_starts(list: &ThreadList, family: &Family, group: &Group, at: Thr
         let project = ProjectAt::new(at.machine, thread.project);
         group.members().any(|(member, _)| member == project).then_some(thread.started_by).flatten()
     };
-    let starts: Vec<SendId> = list.threads.iter().filter_map(of_group).collect();
+    let starts: Vec<SendId> = list.threads.iter().filter_map(|(at, thread)| of_group((at, thread))).collect();
     (!starts.is_empty()).then_some(starts)
 }
 
@@ -596,7 +597,7 @@ pub fn deleted_with(list: &ThreadList, id: ThreadAt) -> usize {
             (child.machine == id.machine && summary.parent == Some(at) && !found.contains(&child.id))
                 .then_some(child.id)
         };
-        let children: Vec<_> = list.threads.iter().filter_map(under).collect();
+        let children: Vec<_> = list.threads.iter().filter_map(|(child, summary)| under((child, summary))).collect();
         found.extend(children);
         next += 1;
     }

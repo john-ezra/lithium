@@ -21,7 +21,7 @@ impl Listing for OnMachine<'_> {
     }
 
     fn summary(&self, at: ThreadAt) -> Option<&ThreadSummary> {
-        self.copy.threads.get(&at)
+        self.copy.threads.get(&at).map(Arc::as_ref)
     }
 
     fn listed(&self) -> Vec<(ThreadAt, &ThreadSummary)> {
@@ -59,11 +59,11 @@ impl OnMachine<'_> {
     }
 
     pub fn summary(&self, id: ThreadId) -> Option<&ThreadSummary> {
-        self.copy.threads.get(&ThreadAt::new(self.machine, id))
+        self.copy.threads.get(&ThreadAt::new(self.machine, id)).map(Arc::as_ref)
     }
 
     pub fn project(&self, id: ProjectId) -> Option<&Project> {
-        self.copy.projects.get(&ProjectAt::new(self.machine, id))
+        self.copy.projects.get(&ProjectAt::new(self.machine, id)).map(Arc::as_ref)
     }
 
     /// The name of the project the folder is or is a checkout of, as its home has it.

@@ -108,7 +108,8 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// A distribution build compiles one program at a time, including the libraries it identifies itself through.
 pub const PACKAGE_VERSION: &str = match option_env!("LITHIUM_PACKAGE_VERSION") {
@@ -2238,8 +2239,14 @@ impl WaitingMessage {
     }
 }
 
+/// One entry of a thread's conversation, structurally shared across snapshots so cloning a thread copies only an `Arc`
+/// pointer per unchanged item.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Item(Arc<ItemData>);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Item {
+pub struct ItemData {
     pub id: ItemId,
     pub kind: ItemKind,
     /// Complete or as far as it has streamed, in the form its [`ItemKind`] gives.
@@ -2274,6 +2281,40 @@ pub struct Item {
     /// `None` while open. An item that joins the conversation complete ends as it starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<u64>,
+}
+
+impl std::fmt::Debug for Item {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, formatter)
+    }
+}
+
+impl PartialEq for Item {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for Item {}
+
+impl Deref for Item {
+    type Target = ItemData;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Item {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<ItemData> for Item {
+    fn from(data: ItemData) -> Self {
+        Self(Arc::new(data))
+    }
 }
 
 impl Item {
@@ -2319,9 +2360,9 @@ impl Item {
         }
     }
 
-    fn new(id: ItemId, kind: ItemKind, text: String, state: ItemState, at: Option<u64>) -> Self {
+    fn new_data(id: ItemId, kind: ItemKind, text: String, state: ItemState, at: Option<u64>) -> ItemData {
         let ended = at.filter(|_| state != ItemState::Open);
-        Self {
+        ItemData {
             id,
             kind,
             text,
@@ -2337,6 +2378,10 @@ impl Item {
             started: at,
             ended,
         }
+    }
+
+    fn new(id: ItemId, kind: ItemKind, text: String, state: ItemState, at: Option<u64>) -> Self {
+        Self::from(Self::new_data(id, kind, text, state, at))
     }
 }
 
@@ -2773,11 +2818,11 @@ impl Thread {
                 self.items.push(Item::new(*item, *kind, text.clone(), ItemState::Open, *at));
             }
             ThreadEvent::Asked { item, text, call, input, takes, at } => {
-                self.items.push(Item {
+                self.items.push(Item::from(ItemData {
                     attachments: input.iter().cloned().collect(),
                     request: Some(Request { call: *call, answer: None, takes: *takes }),
-                    ..Item::new(*item, ItemKind::PermissionRequest, text.clone(), ItemState::Open, *at)
-                });
+                    ..Item::new_data(*item, ItemKind::PermissionRequest, text.clone(), ItemState::Open, *at)
+                }));
             }
             ThreadEvent::TextAppended { item, text } => {
                 if let Some(item) = self.item_mut(*item) {
@@ -2825,10 +2870,10 @@ impl Thread {
                 }
             }
             ThreadEvent::Questioned { item, questions, at } => {
-                self.items.push(Item {
+                self.items.push(Item::from(ItemData {
                     questions: Some(Questions { asked: questions.clone(), replies: Vec::new() }),
-                    ..Item::new(*item, ItemKind::Question, String::new(), ItemState::Open, *at)
-                });
+                    ..Item::new_data(*item, ItemKind::Question, String::new(), ItemState::Open, *at)
+                }));
             }
             ThreadEvent::Replied { item, reply, at } => {
                 if let Some(item) = self.item_mut(*item)
@@ -2845,11 +2890,12 @@ impl Thread {
 
     fn switch(&mut self, item: ItemId, agent: &str, at: Option<u64>) {
         let left = std::mem::replace(&mut self.agent, agent.to_owned());
-        let from = self.switching.take().and_then(|switching| switching.switch).map_or(left, |switch| switch.from);
+        let from =
+            self.switching.take().and_then(|switching| switching.switch.clone()).map_or(left, |switch| switch.from);
         self.switching = (from != agent).then(|| {
             let switch = Some(Switch { from, to: agent.to_owned() });
-            let switched = Item::new(item, ItemKind::Switched, String::new(), ItemState::Complete, at);
-            Box::new(Item { switch, ..switched })
+            let switched = Item::new_data(item, ItemKind::Switched, String::new(), ItemState::Complete, at);
+            Box::new(Item::from(ItemData { switch, ..switched }))
         });
     }
 
@@ -2872,8 +2918,8 @@ impl Thread {
     fn join(&mut self, message: ItemId, at: Option<u64>) {
         let Some(position) = self.waiting.iter().position(|waiting| waiting.id == message) else { return };
         let WaitingMessage { id, text, send_id, attachments, scheduled_task, .. } = self.waiting.remove(position);
-        let joined = Item::new(id, ItemKind::UserMessage, text, ItemState::Complete, at);
-        self.items.push(Item { attachments, send_id, scheduled_task, ..joined });
+        let joined = Item::new_data(id, ItemKind::UserMessage, text, ItemState::Complete, at);
+        self.items.push(Item::from(ItemData { attachments, send_id, scheduled_task, ..joined }));
     }
 
     fn hold(&mut self, items: &[ItemId], held: bool) {
@@ -3015,9 +3061,9 @@ impl Thread {
         self.task(wake.task)
     }
 
-    fn item_mut(&mut self, id: ItemId) -> Option<&mut Item> {
-        // Events almost always concern the newest items.
-        self.items.iter_mut().rev().find(|item| item.id == id)
+    fn item_mut(&mut self, id: ItemId) -> Option<&mut ItemData> {
+        // Events almost always concern the newest items. Check `id` through `Deref` so only the matched item clones.
+        self.items.iter_mut().rev().find(|item| item.id == id).map(|item| Arc::make_mut(&mut item.0))
     }
 
     pub fn holds(&self, send_id: SendId) -> bool {

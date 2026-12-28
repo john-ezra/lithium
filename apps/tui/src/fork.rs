@@ -231,15 +231,16 @@ mod tests {
     use super::*;
     use crate::testing::*;
     use lithium_protocol::request;
-    use lithium_protocol::{ClientMessage, ForkedFrom, Item, ItemKind};
+    use lithium_protocol::{ClientMessage, ForkedFrom, ItemKind};
 
     fn two_turns() -> Thread {
         let mut thread = earlier();
-        let item = |id: u64, kind: ItemKind, text: &str| Item {
-            id: ItemId(id),
-            kind,
-            text: text.to_owned(),
-            ..thread.items[0].clone()
+        let item = |id: u64, kind: ItemKind, text: &str| {
+            let mut item = thread.items[0].clone();
+            item.id = ItemId(id);
+            item.kind = kind;
+            item.text = text.to_owned();
+            item
         };
         thread.items.extend([
             item(2, ItemKind::UserMessage, "Second question"),

@@ -78,11 +78,12 @@ impl Daemons {
             WorkspaceUpdate::Commands { agent, folder, commands } => {
                 self.listed_commands(FolderAt { machine, folder }, agent, commands);
             }
-            WorkspaceUpdate::Listed { thread } => self.list.change(|list| list.list(machine, &thread)),
+            WorkspaceUpdate::Listed { thread } => self.list_thread(machine, thread),
             WorkspaceUpdate::Unlisted { thread } => self.unlist(machine, thread),
             WorkspaceUpdate::ProjectListed { project } => {
-                self.list_project(machine, &project);
-                self.ask_repositories(machine);
+                if self.list_project(machine, project) {
+                    self.ask_repositories(machine);
+                }
             }
             WorkspaceUpdate::ProjectUnlisted { project } => self.unlist_project(machine, project),
         }
@@ -146,7 +147,7 @@ impl Daemons {
         });
         self.ask_repositories(machine);
         self.offered_mut(machine, |offered| offered.scratch = scratch);
-        self.list.change(|list| list.not_loaded(machine, &not_loaded));
+        self.list.not_loaded(machine, &not_loaded);
     }
 
     fn favorites(&self, machine: Machine, favorites: Favorites) {
@@ -185,15 +186,10 @@ impl Daemons {
                 if !allowed {
                     return;
                 }
-                self.list.change(|list| {
-                    for listing in &listings {
-                        let Some(machine) = self.machines.named(&listing.machine) else { continue };
-                        if list.remember(machine, listing) {
-                            self.remember_projects(machine, listing);
-                        }
-                    }
-                    list.reporting(&listings, &self.machines);
-                });
+                for (machine, index) in self.list.catalogue(&listings, &self.machines) {
+                    let listing = &listings[index];
+                    self.remember_projects(machine, &listing.repositories, &listing.scratch);
+                }
             }
             GroupUpdate::Reachability { needs_kind, kind, by, lan, listening } => {
                 self.machines.here_is(kind);
@@ -226,6 +222,7 @@ impl Daemons {
                 }
             } else if self.down(machine).is_some_and(|down| matches!(down.outage, Outage::Newer | Outage::Refused)) {
                 self.transport.get_mut().link(machine, &self.machines.name(machine));
+                self.bump_link();
                 if access_changed {
                     // A suspended link was removed. The first connection needs a fresh subscription.
                     self.reconnected(machine);
@@ -244,7 +241,7 @@ impl Daemons {
             let gone = self.went(machine, &self.machines.name(machine));
             self.went.push_back(gone);
         } else {
-            self.list.change(|list| list.forget(machine));
+            self.list.forget(machine);
         }
         self.forget_workspace(machine);
         // A held thread carries the start identifier checked before a draft can be sent on a new connection.
@@ -252,5 +249,117 @@ impl Daemons {
             daemon.heads.clear();
             daemon.branches.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemons::Shown;
+    use crate::inbox::{Inbox, Waker};
+    use crate::link::{Heard, Listener, Transport};
+    use crate::machine::Machines;
+    use lithium_protocol::{
+        At, ClientLine, ClientMessage, DaemonLine, Project, ProjectId, ProjectRepository, Replied, StreamLine,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct QuietWaker;
+    impl Waker for QuietWaker {
+        fn wake(&self) -> bool {
+            true
+        }
+    }
+
+    struct Recording(Arc<Mutex<Vec<ClientLine>>>);
+    impl Transport for Recording {
+        fn send(&mut self, _machine: Machine, line: ClientLine) -> bool {
+            self.0.lock().unwrap().push(line);
+            true
+        }
+        fn link(&mut self, _machine: Machine, _name: &str) {}
+        fn unlink(&mut self, _machine: Machine) {}
+        fn reconnected(&mut self, _machine: Machine) {}
+        fn ask_machines(&mut self, _request: u64, _asked: lithium_protocol::machines::MachinesRequest) {}
+    }
+
+    fn project(id: u64, folder: &str, active: Option<u64>) -> Project {
+        Project {
+            id: ProjectId(id),
+            title: format!("proj-{id}"),
+            folder: folder.into(),
+            added: Some(1),
+            active,
+            defaults: Default::default(),
+            actions: Vec::new(),
+            checkout: false,
+        }
+    }
+
+    #[test]
+    fn project_listed_skips_repository_queries_unless_folder_changes_and_coalesces_bursts() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let inbox = Inbox::new(Arc::new(QuietWaker));
+        let mut daemons = Daemons::new(Box::new(Recording(sent.clone())), inbox.clone(), Machines::new(Vec::new()));
+        let ws = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|line| matches!(line.message, ClientMessage::Workspace(_)).then_some(line.id))
+            .unwrap();
+        let repos_sent = || -> Vec<RequestId> {
+            sent.lock()
+                .unwrap()
+                .iter()
+                .filter_map(|line| matches!(line.message, ClientMessage::Repositories(_)).then_some(line.id))
+                .collect()
+        };
+        let push = |number: u64, update: WorkspaceUpdate| {
+            let line = DaemonLine::Stream {
+                stream: ws,
+                line: StreamLine::Item { number, value: serde_json::value::to_raw_value(&update).unwrap() },
+            };
+            inbox.hear(Machine::HERE, Heard::Said(Box::new(line)));
+        };
+
+        // First new project asks once; two more mid-flight coalesce into one pending re-ask.
+        push(1, WorkspaceUpdate::ProjectListed { project: project(1, "/a", Some(1)) });
+        push(2, WorkspaceUpdate::ProjectListed { project: project(2, "/b", Some(1)) });
+        push(3, WorkspaceUpdate::ProjectListed { project: project(3, "/c", Some(1)) });
+        while daemons.notice(&Shown::default()).is_some() {}
+        assert_eq!(repos_sent().len(), 1);
+
+        // Answering the in-flight request triggers exactly one follow-up for the coalesced folders.
+        let first = repos_sent()[0];
+        let reply = Replied {
+            request: first,
+            at: At::default(),
+            result: Ok(serde_json::value::to_raw_value(&Vec::<ProjectRepository>::new()).unwrap()),
+        };
+        inbox.hear(Machine::HERE, Heard::Said(Box::new(DaemonLine::Reply(reply))));
+        while daemons.notice(&Shown::default()).is_some() {}
+        assert_eq!(repos_sent().len(), 2);
+
+        // Answering the follow-up leaves nothing in flight.
+        let second = repos_sent()[1];
+        let reply = Replied {
+            request: second,
+            at: At::default(),
+            result: Ok(serde_json::value::to_raw_value(&Vec::<ProjectRepository>::new()).unwrap()),
+        };
+        inbox.hear(Machine::HERE, Heard::Said(Box::new(DaemonLine::Reply(reply))));
+        while daemons.notice(&Shown::default()).is_some() {}
+        assert_eq!(repos_sent().len(), 2);
+
+        // Active-only and title-only updates on an existing folder send zero repository queries.
+        push(4, WorkspaceUpdate::ProjectListed { project: project(1, "/a", Some(2)) });
+        push(5, WorkspaceUpdate::ProjectListed { project: project(1, "/a", Some(3)) });
+        while daemons.notice(&Shown::default()).is_some() {}
+        assert_eq!(repos_sent().len(), 2);
+
+        // Changing a project's folder asks again.
+        push(6, WorkspaceUpdate::ProjectListed { project: project(1, "/a-moved", Some(4)) });
+        while daemons.notice(&Shown::default()).is_some() {}
+        assert_eq!(repos_sent().len(), 3);
     }
 }

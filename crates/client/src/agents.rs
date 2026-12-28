@@ -11,6 +11,8 @@ use crate::models::provider_name;
 use crate::palette::Tone;
 use crate::standing::ThreadStanding;
 use crate::thread_list::ThreadList;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 // Codex names a subagent by its path. Keep the ancestry below the common root.
 pub(crate) fn agent_name(title: &str) -> &str {
@@ -193,13 +195,8 @@ impl Lineage {
             .forked_from
             .as_ref()
             .and_then(|from| related(from.thread, if from.is_handoff() { "handoff ←" } else { "forked from" }));
-        let handoffs = listed
-            .threads
-            .iter()
-            .filter_map(|(at, summary)| {
-                (at.machine == on && summary.handed_off_from == Some(thread.id)).then_some(at.id)
-            })
-            .filter_map(|id| related(id, "handoff →"));
+        let handoffs =
+            listed.handoffs(ThreadAt::new(on, thread.id)).into_iter().filter_map(|(at, _)| related(at.id, "handoff →"));
         let side_chats = listed.side_chats(ThreadAt::new(on, thread.id));
         let side_chats = side_chats.into_iter().filter_map(|(at, summary)| {
             let state = if listed.activity_current(at.machine) && summary.state == ThreadState::Asking {
@@ -212,15 +209,24 @@ impl Lineage {
         let related = parent.into_iter().chain(source).chain(handoffs).chain(side_chats).collect();
 
         // A later task for the same child replaces its status without moving its place in the list.
-        let mut children: Vec<&Task> = Vec::new();
+        #[derive(Hash, PartialEq, Eq)]
+        enum ChildKey<'a> {
+            Member(ThreadId, &'a str),
+            Machine(ThreadId, Option<&'a str>),
+        }
+        let mut children: Vec<&Task> = Vec::with_capacity(thread.tasks.len());
+        let mut positions: HashMap<ChildKey<'_>, usize> = HashMap::with_capacity(thread.tasks.len());
         for task in &thread.tasks {
-            match children.iter_mut().find(|child| {
-                child.child == task.child
-                    && child.member == task.member
-                    && (task.member.is_some() || child.machine == task.machine)
-            }) {
-                Some(child) => *child = task,
-                None => children.push(task),
+            let key = match task.member.as_ref() {
+                Some(member) => ChildKey::Member(task.child, &member.0),
+                None => ChildKey::Machine(task.child, task.machine.as_deref()),
+            };
+            match positions.entry(key) {
+                Entry::Occupied(entry) => children[*entry.get()] = task,
+                Entry::Vacant(entry) => {
+                    entry.insert(children.len());
+                    children.push(task);
+                }
             }
         }
         let now_ms = now.saturating_mul(1000);

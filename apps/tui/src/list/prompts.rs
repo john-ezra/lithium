@@ -244,9 +244,10 @@ impl List {
     fn start_from(&self, machine: Machine) -> Option<String> {
         let (page, list) = (&self.page, self.copy.read());
         let project = match page.machine == machine {
-            true => {
-                page.project.and_then(|id| list.projects.get(&id)).or_else(|| list.project_in(machine, &page.folder))
-            }
+            true => page
+                .project
+                .and_then(|id| list.projects.get(&id).map(|project| project.as_ref()))
+                .or_else(|| list.project_in(machine, &page.folder)),
             false => None,
         };
         project.map(|project| project.folder.clone())

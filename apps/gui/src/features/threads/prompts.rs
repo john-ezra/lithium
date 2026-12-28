@@ -269,7 +269,7 @@ impl Threads {
         let project = match Showing::global(cx).page() {
             Page::Thread(at) if at.machine == machine => {
                 let thread = read.list().threads.get(&at)?;
-                read.list().projects.get(&ProjectAt::new(machine, thread.project))
+                read.list().projects.get(&ProjectAt::new(machine, thread.project)).map(|project| project.as_ref())
             }
             Page::New(on) if on == machine => {
                 read.list().project_in(machine, &read.snapshot().new_thread().choices.folder)

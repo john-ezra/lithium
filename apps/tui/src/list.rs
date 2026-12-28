@@ -586,7 +586,7 @@ impl List {
     /// The row chosen, as its commands act on it.
     fn chosen_for<'a>(&self, spot: Option<Spot>, list: &'a ThreadList) -> Chosen<'a> {
         let thread = match spot {
-            Some(Spot::Thread(id)) => list.threads.get(&id).map(|thread| (id, thread)),
+            Some(Spot::Thread(id)) => list.threads.get(&id).map(|thread| (id, thread.as_ref())),
             _ => None,
         };
         Chosen {

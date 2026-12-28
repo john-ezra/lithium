@@ -98,8 +98,8 @@ impl Client {
     /// What the library lists of this machine, in increasing order of id.
     fn held_list(&self) -> (Vec<Project>, Vec<ThreadSummary>) {
         let list = self.daemons.thread_list().read();
-        let mut projects: Vec<Project> = list.projects.values().cloned().collect();
-        let mut threads: Vec<ThreadSummary> = list.threads.values().cloned().collect();
+        let mut projects: Vec<Project> = list.projects.values().map(|project| (**project).clone()).collect();
+        let mut threads: Vec<ThreadSummary> = list.threads.values().map(|thread| (**thread).clone()).collect();
         projects.sort_by_key(|project| project.id);
         threads.sort_by_key(|thread| thread.id.0);
         (projects, threads)

@@ -12,6 +12,7 @@ use crate::machine::{Machine, Machines, ThreadAt};
 use crate::reopen::Typed;
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
+use crate::response::terminal::TerminalResponse;
 use crate::response::thread::ThreadResponse;
 use crate::revision::Revision;
 use crate::unsent::Draft;
@@ -122,6 +123,21 @@ pub(super) struct Owner {
     outcomes: Vec<Notice>,
     /// Of each thread a copy was ever published of.
     copies: HashMap<ThreadAt, Kept>,
+    /// Input revisions last checked by [`Self::publish`], so unchanged parts skip recomputation.
+    checked: Checked,
+}
+
+type ListInputs = ((Revision, (Revision, Revision), Revision), Revision);
+type NewThreadInputs = (Machine, Revision, Revision, (Revision, Revision), Revision, Revision, Revision);
+
+#[derive(Default)]
+struct Checked {
+    machines: Option<(Revision, Revision)>,
+    list: Option<ListInputs>,
+    drafts: Option<(Revision, Revision)>,
+    new_thread: Option<NewThreadInputs>,
+    git: Option<(Revision, Revision)>,
+    standing: Option<Revision>,
 }
 
 /// What was last published of a thread's copy.
@@ -182,6 +198,7 @@ pub(super) fn start(
         heard: HashMap::new(),
         outcomes: Vec::new(),
         copies: HashMap::new(),
+        checked: Checked::default(),
     };
     typed.take_up(&mut owner.daemons);
     owner.daemons.show(owner.shown.clone());
@@ -195,9 +212,13 @@ impl Owner {
     /// could not be asked for.
     pub(super) fn run(mut self, posts: &Receiver<Post>) {
         while let Ok(mut post) = posts.recv() {
+            let mut ran_command = false;
             loop {
                 match post {
-                    Post::Run(run) => run(&mut self),
+                    Post::Run(run) => {
+                        ran_command = true;
+                        run(&mut self);
+                    }
                     Post::Wake => {}
                     Post::End => return,
                 }
@@ -206,7 +227,9 @@ impl Owner {
                     Err(_) => break,
                 }
             }
-            self.settle();
+            if ran_command {
+                self.settle();
+            }
             while let Some(notice) = self.daemons.notice(&self.shown) {
                 self.heard(notice);
             }
@@ -377,7 +400,13 @@ impl Owner {
     }
 
     fn tell(&mut self, notice: Notice) {
-        self.publish(true);
+        let pure_terminal_stream = matches!(
+            notice,
+            Notice::Answered { outcome: Outcome::Response(Response::Terminal(TerminalResponse::Event(_))), .. }
+        );
+        if !pure_terminal_stream {
+            self.publish(true);
+        }
         self.observer.notice(notice);
     }
 
@@ -386,21 +415,57 @@ impl Owner {
         let before = read(&self.published);
         let mut after = Snapshot::clone(&before);
         let mut moved = Vec::new();
+        let list = self.daemons.thread_list();
+        let machines_rev = self.daemons.machines().revision();
+        let link_rev = self.daemons.link_revision();
+        let grouping_rev = self.daemons.grouping().revision();
+        let git_rev = self.daemons.git_revision();
+
+        let machines_inputs = (machines_rev, link_rev);
+        let list_inputs = ((list.revision(), grouping_rev, machines_rev), self.daemons.removing_revision());
+        let drafts_inputs = (self.daemons.unsent().drafts_revision(), self.daemons.drafts_revision());
+        let new_thread_inputs = (
+            self.shown.page.machine(),
+            self.daemons.unsent().new_thread_revision(),
+            list.projects_revision(),
+            grouping_rev,
+            machines_rev,
+            link_rev,
+            git_rev,
+        );
+        let git_inputs = (git_rev, self.daemons.git_pending_revision());
+
         let mut parts = Parts { daemons: &self.daemons, shown: &self.shown, moved: &mut moved };
-        parts.read(&mut after.machines);
+        if self.checked.machines != Some(machines_inputs) {
+            self.checked.machines = Some(machines_inputs);
+            parts.read(&mut after.machines);
+        }
         parts.read(&mut after.group);
-        parts.read(&mut after.list);
+        if self.checked.list != Some(list_inputs) {
+            self.checked.list = Some(list_inputs);
+            parts.read(&mut after.list);
+        }
         parts.read(&mut after.offers);
         parts.read(&mut after.models);
         parts.read(&mut after.commands);
-        parts.read(&mut after.drafts);
-        parts.read(&mut after.new_thread);
-        parts.read(&mut after.git);
+        if self.checked.drafts != Some(drafts_inputs) {
+            self.checked.drafts = Some(drafts_inputs);
+            parts.read(&mut after.drafts);
+        }
+        if self.checked.new_thread != Some(new_thread_inputs) {
+            self.checked.new_thread = Some(new_thread_inputs);
+            parts.read(&mut after.new_thread);
+        }
+        if self.checked.git != Some(git_inputs) {
+            self.checked.git = Some(git_inputs);
+            parts.read(&mut after.git);
+        }
         parts.read(&mut after.schedules);
 
-        let threads = self.threads(&before);
-        moved.extend(threads.moved.into_iter().map(Notice::Thread));
-        after.threads = Arc::new(threads.held);
+        if let Some(threads) = self.threads(&before) {
+            moved.extend(threads.moved.into_iter().map(Notice::Thread));
+            after.threads = Arc::new(threads.held);
+        }
 
         if moved.is_empty() {
             return;
@@ -413,8 +478,34 @@ impl Owner {
         }
     }
 
-    /// Each thread a copy is held of, and those that moved: changed, newly held, or let go.
-    fn threads(&mut self, before: &Snapshot) -> Threads {
+    /// Each thread a copy is held of, and those that moved: changed, newly held, or let go. Returns `None` when no
+    /// followed thread moved, reusing `before.threads` without allocating.
+    fn threads(&mut self, before: &Snapshot) -> Option<Threads> {
+        let standing_rev = self.daemons.standing_revision();
+        if self.checked.standing == Some(standing_rev) {
+            let mut changed = Vec::new();
+            for (&at, kept) in &mut self.copies {
+                let Some(copy) = &kept.copy else { continue };
+                let revision = kept.base.past(copy.revision());
+                if revision != kept.revision {
+                    kept.revision = revision;
+                    changed.push((at, kept.base, copy.clone()));
+                }
+            }
+            if changed.is_empty() {
+                return None;
+            }
+            let mut held = HashMap::clone(&before.threads);
+            let mut moved = Vec::with_capacity(changed.len());
+            for (at, base, copy) in changed {
+                let standing = Standing::read(&self.daemons, at);
+                held.insert(at, Arc::new(OfThread::new(copy.snapshot(), base, standing)));
+                moved.push(at);
+            }
+            return Some(Threads { held, moved });
+        }
+
+        self.checked.standing = Some(standing_rev);
         let mut threads = Threads { held: HashMap::new(), moved: Vec::new() };
         for at in self.daemons.followed() {
             let Some(copy) = self.daemons.copy(at) else { continue };
@@ -441,7 +532,7 @@ impl Owner {
                 threads.moved.push(*at);
             }
         }
-        threads
+        (!threads.moved.is_empty()).then_some(threads)
     }
 }
 

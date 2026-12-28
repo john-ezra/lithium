@@ -4,6 +4,7 @@
 use super::snapshot::Read;
 use super::{Client, Part, Snapshot, Ticket};
 use crate::daemons::{Daemons, Shown};
+use crate::family::Family;
 use crate::group::GroupKey;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::revision::Revision;
@@ -67,6 +68,11 @@ impl Snapshot {
         self.list.told.list.clone()
     }
 
+    /// The parent/child grouping of the listed threads, as the daemons last told them.
+    pub fn family(&self) -> Arc<Family> {
+        self.list.told.family.clone()
+    }
+
     /// Of the times the machine's daemon listed its threads and projects anew, in place of all that was held of them.
     pub fn relisted(&self, machine: Machine) -> Revision {
         self.list.told.relisted.get(&machine).copied().unwrap_or_default()
@@ -108,6 +114,7 @@ struct Told {
     /// Of the list, of which projects are one, and of the machines, which say where projects may be.
     revisions: (Revision, (Revision, Revision), Revision),
     list: Arc<ThreadList>,
+    family: Arc<Family>,
     relisted: HashMap<Machine, Revision>,
     groups: HashMap<ProjectAt, GroupKey>,
     any_project: bool,
@@ -118,9 +125,9 @@ impl Read for Listed {
     const PART: Part = Part::List;
 
     fn read(daemons: &Daemons, _: &Shown, before: &Self) -> Option<Self> {
-        let list = daemons.thread_list();
+        let list_copy = daemons.thread_list();
         let (grouping, machines) = (daemons.grouping(), daemons.machines());
-        let revisions = (list.revision(), grouping.revision(), machines.revision());
+        let revisions = (list_copy.revision(), grouping.revision(), machines.revision());
         let removing = daemons.every_removing();
         if (revisions, &removing) == (before.told.revisions, &before.removing) {
             return None;
@@ -128,10 +135,14 @@ impl Read for Listed {
         let told = match revisions == before.told.revisions {
             true => before.told.clone(),
             false => {
-                let (relisted, list) = (list.every_relisted(), list.read());
+                let (relisted, list) = (list_copy.every_relisted(), list_copy.read());
+                let family = match (revisions.0, revisions.2) == (before.told.revisions.0, before.told.revisions.2) {
+                    true => before.told.family.clone(),
+                    false => list_copy.family(&machines),
+                };
                 let groups = list.projects.iter().map(|(at, project)| (*at, grouping.key_of(*at, &project.folder)));
                 let groups = groups.collect();
-                Arc::new(Told { revisions, list, relisted, groups, any_project: daemons.any_project() })
+                Arc::new(Told { revisions, list, family, relisted, groups, any_project: daemons.any_project() })
             }
         };
         Some(Self { told, removing })

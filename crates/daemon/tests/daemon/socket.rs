@@ -299,7 +299,7 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
 
 fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
     let text = text.to_owned();
-    Item {
+    Item::from(lithium_protocol::ItemData {
         switch: None,
         id: ItemId(id),
         kind,
@@ -314,7 +314,7 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
         scheduled_task: None,
         started: None,
         ended: None,
-    }
+    })
 }
 
 fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
@@ -329,17 +329,33 @@ fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
 }
 
 fn said(id: u64, text: &str, send_id: SendId) -> Item {
-    Item { send_id: Some(send_id), ..item(id, ItemKind::UserMessage, text, Complete) }
+    let mut item = item(id, ItemKind::UserMessage, text, Complete);
+    item.send_id = Some(send_id);
+    item
 }
 
 /// The daemon's clock sets these, which a test cannot know.
 fn untimed(items: &[Item]) -> Vec<Item> {
-    items.iter().map(|item| Item { started: None, ended: None, ..item.clone() }).collect()
+    items
+        .iter()
+        .map(|item| {
+            let mut item = item.clone();
+            item.started = None;
+            item.ended = None;
+            item
+        })
+        .collect()
 }
 
 /// A test that sent them by [`Client::exchange`] cannot know what they were named by.
 fn unnamed(items: &[Item]) -> Vec<Item> {
-    untimed(items).into_iter().map(|item| Item { send_id: None, ..item }).collect()
+    untimed(items)
+        .into_iter()
+        .map(|mut item| {
+            item.send_id = None;
+            item
+        })
+        .collect()
 }
 
 fn after_one_exchange(thread: &Thread, message: &str, send_id: SendId) -> Thread {

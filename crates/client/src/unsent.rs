@@ -4,6 +4,7 @@ use crate::comments::{self, Comment, MessageContext, ThreadReference};
 use crate::listing::DraftId;
 use crate::machine::{Machine, ThreadAt};
 use crate::new_thread::NewThread;
+use crate::revision::Revision;
 use lithium_protocol::request;
 use lithium_protocol::{Defaults, ItemId, NewWorktree, RuntimeMode, Selection, SendId, ThreadId, Upload};
 use serde::{Deserialize, Serialize};
@@ -147,10 +148,39 @@ pub struct Unsent {
     new: Arc<Draft>,
     new_thread: Arc<NewThread>,
     aside: Arc<Aside>,
-    pub(crate) starting: Option<Start>,
+    starting: Option<Start>,
+    /// Rises on any change to drafts, `new`, `starting`, or `aside` (everything `Drafts::read` and `has_input` read).
+    drafts_revision: Revision,
+    /// Rises on any change to `new_thread`, `starting`, or `aside` (everything `NewThreadState::read` reads from here).
+    new_thread_revision: Revision,
 }
 
 impl Unsent {
+    pub(crate) fn drafts_revision(&self) -> Revision {
+        self.drafts_revision
+    }
+
+    pub(crate) fn new_thread_revision(&self) -> Revision {
+        self.new_thread_revision
+    }
+
+    pub(crate) fn starting_ref(&self) -> Option<&Start> {
+        self.starting.as_ref()
+    }
+
+    pub(crate) fn set_starting(&mut self, start: Start) {
+        self.starting = Some(start);
+        self.drafts_revision.bump();
+        self.new_thread_revision.bump();
+    }
+
+    pub(crate) fn take_starting(&mut self) -> Option<Start> {
+        let taken = self.starting.take()?;
+        self.drafts_revision.bump();
+        self.new_thread_revision.bump();
+        Some(taken)
+    }
+
     pub(crate) fn has_input(&self) -> bool {
         !self.new.is_empty() || self.starting() || self.threads().next().is_some() || !self.aside.parked.is_empty()
     }
@@ -177,9 +207,11 @@ impl Unsent {
     /// In place of whatever the thread's box held.
     pub(crate) fn hold(&mut self, id: ThreadAt, draft: Draft) {
         self.drafts.insert(id, Arc::new(draft));
+        self.drafts_revision.bump();
     }
 
     fn change<T>(&mut self, of: DraftOf, change: impl FnOnce(&mut Draft) -> T) -> T {
+        self.drafts_revision.bump();
         let draft = match of {
             DraftOf::Thread(id) => self.drafts.entry(id).or_default(),
             DraftOf::New => &mut self.new,
@@ -279,7 +311,9 @@ impl Unsent {
     }
 
     pub(crate) fn remove(&mut self, id: ThreadAt) {
-        self.drafts.remove(&id);
+        if self.drafts.remove(&id).is_some() {
+            self.drafts_revision.bump();
+        }
     }
 
     /// The choices as they stand, which no later change alters.
@@ -295,10 +329,12 @@ impl Unsent {
     /// The page shows a new thread starting with `new`, whose box holds what it held.
     pub(crate) fn open_new(&mut self, new: NewThread) {
         self.new_thread = Arc::new(new);
+        self.new_thread_revision.bump();
     }
 
     pub(crate) fn change_new(&mut self, change: impl FnOnce(&mut NewThread)) {
         change(Arc::make_mut(&mut self.new_thread));
+        self.new_thread_revision.bump();
     }
 
     pub(crate) fn choose_model(&mut self, agent: String, selection: Selection) {
@@ -332,12 +368,14 @@ impl Unsent {
     /// box is empty for the next.
     pub(crate) fn carry_new(&mut self, id: ThreadAt) {
         let Draft { text, files, contexts, .. } = Arc::unwrap_or_clone(std::mem::take(&mut self.new));
+        self.drafts_revision.bump();
         if !text.is_empty() || !files.is_empty() || !contexts.is_empty() {
             self.put(DraftOf::Thread(id), vec![text], files, contexts);
         }
     }
 
     pub(crate) fn replace_new(&mut self, draft: Arc<Draft>) -> Arc<Draft> {
+        self.drafts_revision.bump();
         std::mem::replace(&mut self.new, draft)
     }
 
@@ -359,11 +397,16 @@ impl Unsent {
     }
 
     pub(crate) fn park(&mut self, parked: Parked) -> DraftId {
+        self.drafts_revision.bump();
+        self.new_thread_revision.bump();
         Arc::make_mut(&mut self.aside).park(parked)
     }
 
     pub(crate) fn take_parked(&mut self, id: DraftId) -> Option<Parked> {
-        Arc::make_mut(&mut self.aside).take(id)
+        let taken = Arc::make_mut(&mut self.aside).take(id)?;
+        self.drafts_revision.bump();
+        self.new_thread_revision.bump();
+        Some(taken)
     }
 
     /// The new thread put aside becomes the page's own, with what its box held; the machine it would start on.
@@ -374,9 +417,15 @@ impl Unsent {
     }
 
     pub(crate) fn forget_machine(&mut self, machine: Machine) {
+        let before = self.drafts.len();
         self.drafts.retain(|id, _| id.machine != machine);
+        if self.drafts.len() != before {
+            self.drafts_revision.bump();
+        }
         if self.aside.parked.iter().any(|(_, parked)| parked.machine == machine) {
             Arc::make_mut(&mut self.aside).forget(machine);
+            self.drafts_revision.bump();
+            self.new_thread_revision.bump();
         }
     }
 }
