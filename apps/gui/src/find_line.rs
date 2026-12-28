@@ -5,16 +5,20 @@
 //! count reads are the library's [`lithium_client::find`].
 
 use crate::look::{LINE, Look, ROW, SMALL, UNIT};
-use crate::parts;
+use crate::parts::{self, Edge};
 use gpui::{
-    App, AppContext, Context, Div, Entity, FocusHandle, Focusable, HighlightStyle, InteractiveElement, ParentElement,
-    Styled, Subscription, Window, div,
+    App, AppContext, Context, Div, Entity, FocusHandle, Focusable, HighlightStyle, ParentElement, Styled, Subscription,
+    Window, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use std::cell::Cell;
+use std::rc::Rc;
 
 pub struct FindLine {
     input: Entity<InputState>,
-    _typed: Subscription,
+    /// Whether its field has the keys, kept as they come and go: what draws the line has no window to ask.
+    keyed: Rc<Cell<bool>>,
+    _kept: [Subscription; 3],
 }
 
 impl FindLine {
@@ -37,7 +41,17 @@ impl FindLine {
                 typed(view, cx);
             }
         });
-        Self { input, _typed: typed }
+        let (focus, keyed) = (input.read(cx).focus_handle(cx), Rc::new(Cell::new(false)));
+        let follow = |has: bool| {
+            let keyed = keyed.clone();
+            move |_: &mut V, _: &mut Window, cx: &mut Context<V>| {
+                keyed.set(has);
+                cx.notify();
+            }
+        };
+        let came = cx.on_focus(&focus, window, follow(true));
+        let went = cx.on_blur(&focus, window, follow(false));
+        Self { input, keyed, _kept: [typed, came, went] }
     }
 
     pub fn focus(&self, cx: &App) -> FocusHandle {
@@ -63,9 +77,8 @@ impl FindLine {
         let count = count.map(|(said, none)| {
             div().flex_none().text_size(SMALL).text_color(if none { colors.error } else { tones.note }).child(said)
         });
-        let field = parts::field(cx)
-            .track_focus(&self.focus(cx))
-            .focus(|typed_into| parts::keyed(typed_into, cx))
+        let edge = if self.keyed.get() { Edge::Keyed } else { Edge::Rest };
+        let field = parts::field(edge, cx)
             .h(ROW)
             .px(UNIT * 2.5)
             .flex()

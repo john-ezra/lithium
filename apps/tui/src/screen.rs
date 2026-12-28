@@ -1906,7 +1906,7 @@ impl Screen {
         let placement = match dialog {
             Some(DialogKind::Settings) => dialogs.settings.navigation.placement(app, None),
             _ if section.is_some() => dialogs.settings.navigation.placement(app, section),
-            Some(DialogKind::Keys) => dialog::Placement::Center,
+            Some(DialogKind::Search | DialogKind::Keys) => dialog::Placement::Center,
             Some(DialogKind::Large) => dialog::Placement::FullScreen,
             _ => dialog::Placement::Top,
         };

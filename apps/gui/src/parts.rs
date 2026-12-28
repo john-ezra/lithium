@@ -7,18 +7,21 @@
 //! - [`hint`] and [`hint_wide`]: a key and what it does, as a keys line names them.
 //! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
 //! - [`pill`]: a few words in an outline.
-//! - [`button`] and [`buttons`]: a button, filled where it is the one Enter takes, and a row of them.
-//! - [`row`]: a row of a list, with its tone under the pointer and its fill where it is set apart ([`Lit`], whose
-//!   [`Lit::ink`] is what an icon on the row is given). [`ROW_SIDE`] and [`ROW_WORDS`] say how far in it sets what
-//!   it holds, for what has to stand in line with that.
+//! - [`button`], [`button_off`] and [`buttons`]: a button, filled where it is the one Enter takes, one that does
+//!   nothing as things stand, and a row of them.
+//! - [`row`] and [`row_tall`]: a row of a list, with its tone under the pointer and its fill where it is set apart
+//!   ([`Lit`], whose [`Lit::ink`] is what an icon on the row is given), and one that holds more than a line.
+//!   [`ROW_SIDE`] and [`ROW_WORDS`] say how far in a row sets what it holds, for what has to stand in line with that.
 //! - [`rule`]: a hairline across.
 //! - [`meter`]: how much of something is used.
 //! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
+//! - [`field`] and [`message_field`]: the surface of where typing goes, a line's and the message box's, whose
+//!   [`Edge`] tells that it has the keys as a pane's does. [`ring`] is the soft ring about one that has them, for
+//!   what else the keys are on.
 //! - [`float`], [`float_foot`] and [`shade`]: the surface of what floats over the window, the foot of one, and what
 //!   dims the window under it.
 //! - [`mark`] and [`small_mark`]: how a thread stands.
 //! - [`well`]: the surface of what is sunk into a pane, a piece of code or what a command printed.
-//! - [`field`] and [`keyed`]: where typing goes, and the edge and glow of what has the keys.
 //! - [`card`], [`card_head`] and [`card_action`]: a block of its own set in what is read, the row along its top that
 //!   says what it is, and what that row offers at its end.
 //!
@@ -41,7 +44,7 @@ use lithium_client::limits::filled;
 use lithium_client::palette::Tone;
 
 pub use card::{card, card_action, card_head};
-pub use field::{field, keyed};
+pub use field::{field, message_field, ring};
 pub use icons::{Icon, Icons, icon, small_icon};
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
@@ -145,7 +148,23 @@ pub fn pill(cx: &App) -> Div {
 pub fn button(taken: bool, cx: &App) -> Div {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
-    let button = div()
+    let button = button_shape().cursor_pointer();
+    match taken {
+        true => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill).font_weight(STRONG),
+        false => button.border_color(tones.edge).text_color(colors.foreground).hover(|button| button.bg(tones.hover)),
+    }
+}
+
+/// A [`button`] that does nothing as things stand, as [`Lit::Off`] is of a row: outlined, its words quiet, and unmoved
+/// by the pointer. An icon on it is given the note tone, which its words are in.
+pub fn button_off(cx: &App) -> Div {
+    let tones = Look::global(cx).tones;
+    button_shape().border_color(tones.line).text_color(tones.note)
+}
+
+/// What every button has, whatever it is drawn as.
+fn button_shape() -> Div {
+    div()
         .flex_none()
         .h(UNIT * 6.5)
         .px(UNIT * 2.5)
@@ -156,11 +175,6 @@ pub fn button(taken: bool, cx: &App) -> Div {
         .border(HAIRLINE)
         .text_size(SMALL)
         .whitespace_nowrap()
-        .cursor_pointer();
-    match taken {
-        true => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill).font_weight(STRONG),
-        false => button.border_color(tones.edge).text_color(colors.foreground).hover(|button| button.bg(tones.hover)),
-    }
 }
 
 /// A [`button`] for each choice, side by side, the one `taken` filled. A click on one tells `clicked` which, counted
@@ -231,6 +245,12 @@ pub fn row(lit: Lit, cx: &App) -> Div {
         Lit::Marked => row.bg(colors.highlight),
         Lit::Off => row,
     }
+}
+
+/// A [`row`] that holds more than a line, as a choice with what is said of it under its name: as high as what it
+/// holds, which starts at its top, where a row of one line would have it.
+pub fn row_tall(lit: Lit, cx: &App) -> Div {
+    row(lit, cx).h_auto().min_h(ROW).py((ROW - look::LINE) / 2.).items_start()
 }
 
 /// A hairline across, between two things one above the other.

@@ -45,6 +45,10 @@ pub const SMALL_CODE: Pixels = px(11.5);
 /// What is typed at the top of what floats, to find something in it.
 #[expect(dead_code, reason = "the scale is given whole, and nothing the window's frame floats is typed into")]
 pub const FINDING: Pixels = px(15.);
+/// The one large line of a page that has nothing said on it yet, which asks what to say, and how far apart its lines
+/// stand.
+pub const HEADLINE: Pixels = px(18.);
+pub const HEADLINE_LINE: Pixels = px(26.);
 /// A key in its chip.
 pub const KEY: Pixels = px(11.);
 /// The weight that sets text apart from what is around it: a title, a heading, the chosen row. The face has no
@@ -127,7 +131,6 @@ pub struct Tones {
     /// Where typing goes, and what the user wrote.
     pub field: Hsla,
     /// The message box.
-    #[expect(dead_code, reason = "the tones are given whole, and the message box is no part of the window's frame")]
     pub message_box: Hsla,
     /// What floats over the window.
     pub float: Hsla,
@@ -401,7 +404,7 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, scrim: Hsla, sans
     kit.border = colors.border;
     kit.input = colors.border;
     kit.ring = colors.accent;
-    kit.caret = colors.foreground;
+    kit.caret = colors.accent;
     kit.selection = colors.selection;
     kit.muted = colors.raised;
     kit.muted_foreground = colors.muted;
