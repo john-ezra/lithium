@@ -8,13 +8,19 @@ pub use lithium_protocol::{
 };
 pub use lithium_update::{LauncherEntry, hold_set};
 
-/// Run as an app opens, on a thread of its own, as removing a version takes a moment and mise is asked where it
-/// holds the packages. An app cannot know that no older daemon runs.
-pub fn remove_unused_versions() {
+/// Finish an upgrade as an installed app opens. Removing unused versions can take a moment, so the window need
+/// not wait for it. An app cannot know that no older daemon runs.
+pub fn maintain_installation() {
     std::thread::spawn(|| {
         if let Ok(program) = std::env::current_exe().and_then(canonical)
             && let Some(installer) = lithium_update::Installer::at(&program)
         {
+            if program.ends_with(LauncherEntry::APP_ID)
+                && let Some(entry) = LauncherEntry::of_this_user()
+                && let Err(error) = entry.add_icon(&program)
+            {
+                eprintln!("Could not add Lithium's launcher icon: {error}");
+            }
             installer.remove_unused(false);
         }
     });

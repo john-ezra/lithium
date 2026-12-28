@@ -51,6 +51,8 @@ gpui-base = "=1.1.0"
 # through the kit, and its own asset source, which would ship every icon, stays off.
 gpui-kit-assets = { version = "=1.1.0", default-features = false }
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+# GPUI takes the X11 window icon as an RGBA image. Already in the build through GPUI.
+image = { version = "0.25", default-features = false }
 lithium-client = { path = "../../crates/client" }
 # The terminal interface's terminal emulator, used without its drawing: it keeps a terminal's screen and history and
 # encodes keys and pastes, and the app draws the screen. It loads OpenTUI's native library, which bin/fetch-opentui
@@ -58,6 +60,10 @@ lithium-client = { path = "../../crates/client" }
 opentui = { version = "=0.9.9", default-features = false }
 # Writes Lithium's code colors in the form the kit reads its highlight theme from.
 serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The same local notification service GPUI uses, with the icon and desktop entry supplied to the server.
+notify-rust = "4.19"
 
 # The build of an install, which bin/package-gui makes, kept apart from target/release, whose program finds OpenTUI's
 # library in the repository.

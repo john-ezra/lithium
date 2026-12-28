@@ -67,9 +67,8 @@ pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some("Lithium".into()), ..Default::default() }),
-        app_id: Some("lithium-gui".to_owned()),
         window_min_size: Some(size(px(480.), px(320.))),
-        ..Default::default()
+        ..crate::launcher::window(cx)
     };
     cx.open_window(options, move |window, cx| {
         let shell = cx.new(|cx| Shell::new(state.as_deref(), request, window, cx));

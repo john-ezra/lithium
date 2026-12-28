@@ -88,8 +88,8 @@ use lithium_client::inbox::Inbox;
 use lithium_client::launch::Request;
 use lithium_client::link::{Link, Links};
 use lithium_client::local::{
-    Home, canonical, hold_set, home, local_socket_path, log_panics_by_place_only, refuse_unread_settings,
-    remove_unused_versions, started_as,
+    Home, canonical, hold_set, home, local_socket_path, log_panics_by_place_only, maintain_installation,
+    refuse_unread_settings, started_as,
 };
 use lithium_client::machine::{Machine, Machines};
 use lithium_client::settings::StoredToolCalls;
@@ -383,7 +383,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     links.push((named, link));
 
     let app = App::new(screen::app_options())?;
-    remove_unused_versions();
+    maintain_installation();
     let home = home().and_then(|home| home.into_os_string().into_string().ok());
     let own = UserPlaces { home, state, interface, left };
     show(&app, Linked { runtime, links }, machines, started_on, path, start, own);

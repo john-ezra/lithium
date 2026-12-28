@@ -7,8 +7,7 @@ use gpui::{Context, Window};
 impl Shell {
     pub(super) fn open_chosen(window: &mut Window, cx: &mut Context<Self>) {
         let (shell, handle) = (cx.weak_entity(), window.window_handle());
-        cx.on_system_notification_response(move |response, cx| {
-            let Some(at) = notify::chosen(&response.tag, cx) else { return };
+        notify::listen(cx, move |at, cx| {
             let _ = handle.update(cx, |_, window, cx| {
                 window.activate_window();
                 shell.update(cx, |shell, cx| shell.open(at, None, window, cx))
