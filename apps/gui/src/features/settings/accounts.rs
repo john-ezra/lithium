@@ -1,6 +1,6 @@
 //! Launch options stay on the selected machine as conversations and connections change.
 
-use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED, titled};
+use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED};
 use super::{Act, Line, Mark, Settings};
 use crate::conversation::now_ms;
 use crate::daemons::Daemons;
@@ -140,8 +140,8 @@ impl MachinePage for Accounts {
         Choice::Accounts(self.machine)
     }
 
-    fn title(&self, cx: &App) -> String {
-        titled("Launch options", self.machine, cx)
+    fn title(&self) -> &'static str {
+        "Launch options"
     }
 
     fn lines(&self, cx: &App) -> Vec<Line> {
