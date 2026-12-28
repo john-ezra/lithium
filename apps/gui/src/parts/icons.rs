@@ -60,9 +60,9 @@ macro_rules! icons {
 icons! {
     /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
     Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
-    /// A thread that asks.
+    /// A thread that asks, and a request while it does.
     Asking = lucide!("circle-alert"),
-    /// A thread whose terminal waits to be answered.
+    /// A thread whose terminal waits to be answered, and a notice of what went wrong.
     Blocked = lucide!("triangle-alert"),
     /// A thread's branch.
     Branch = lucide!("git-branch"),
@@ -70,22 +70,42 @@ icons! {
     Changes = lucide!("diff"),
     /// A side chat's pane.
     Chat = lucide!("messages-square"),
+    /// What is folded shut, and what opens to something more.
+    Closed = lucide!("chevron-right"),
+    /// What copies something.
+    Copy = lucide!("copy"),
+    /// The thing at hand in the agent's list of its work.
+    Current = lucide!("circle-dot"),
     /// A thread being deleted.
     Deleting = lucide!("trash"),
+    /// What is done: a thing in the agent's list, a copy just taken.
+    Done = lucide!("check"),
+    /// A step that changed a file.
+    Edit = lucide!("pencil"),
     /// A pane with nothing in it yet.
     Empty = lucide!("square-dashed"),
-    /// A thread that failed.
+    /// A thread that failed, and a step or a turn that did.
     Failed = lucide!("circle-x"),
     /// A file's pane.
     File = lucide!("file-text"),
+    /// The agent's list of its work.
+    List = lucide!("list-todo"),
+    /// What is folded open.
+    Opened = lucide!("chevron-down"),
+    /// A thing in the agent's list not yet begun.
+    Pending = lucide!("circle"),
     /// A pull request's pane.
     PullRequest = lucide!("git-pull-request"),
     /// The ring a working thread's arc turns on.
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
     /// The button that opens Settings.
     Settings = lucide!("settings-2"),
-    /// A terminal's pane, and a thread whose terminal is open.
+    /// A terminal's pane, a thread whose terminal is open, and a step that ran a command.
     Terminal = lucide!("square-terminal"),
+    /// A step the agent thought in.
+    Thought = lucide!("lightbulb"),
+    /// A step that used a tool.
+    Tool = lucide!("wrench"),
     /// A thread whose standing is not known.
     Unknown = lucide!("circle-question-mark"),
     /// A thread with a reply not yet read.

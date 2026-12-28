@@ -9,7 +9,8 @@
 //! than [`MOST_HELD`]; one let go of is asked for again when next drawn.
 
 use crate::daemons::Daemons;
-use crate::look::{LINE, Look};
+use crate::look::{HAIRLINE, LINE, Look, UNIT, round};
+use crate::parts;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Pixels, Size, Styled, StyledImage as _,
@@ -182,10 +183,12 @@ impl Pictures {
 }
 
 /// The picture as `standing` has it, in the room `shape` gives it no wider than `room`, with `label` in its place
-/// until it has come, and for good where it cannot be shown. Marked, a bar down its edge shows it, as the terminal's.
+/// until it has come, and for good where it cannot be shown. It stands in a hairline with a row's corners; marked, in
+/// the edge of what has the keys.
 pub fn drawn(standing: Standing, shape: Shape, room: Pixels, label: &str, marked: bool, cx: &App) -> AnyElement {
-    let colors = Look::global(cx).colors;
-    let line = || div().line_height(LINE).text_color(colors.muted).child(label.to_owned());
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
+    let line = || div().px(UNIT * 2.).line_height(LINE).text_color(colors.muted).child(label.to_owned());
     let (high, fits) = match shape {
         Shape::Within(rows) => (LINE * f32::from(rows), ObjectFit::Contain),
         Shape::Filling(rows) | Shape::Square(rows) => (LINE * f32::from(rows), ObjectFit::Cover),
@@ -195,12 +198,10 @@ pub fn drawn(standing: Standing, shape: Shape, room: Pixels, label: &str, marked
         Shape::Filling(_) => Some((high * FILLING as f32).min(room)),
         Shape::Square(_) => Some(high.min(room)),
     };
-    let frame = div().flex_none().overflow_hidden().border_l(px(2.)).border_color(if marked {
-        colors.accent
-    } else {
-        gpui::transparent_black()
-    });
-    let held = |image: Arc<Image>| img(image).size_full().object_fit(fits);
+    let frame = div().flex_none().overflow_hidden().rounded(round::ROW).border(HAIRLINE).border_color(tones.line);
+    let frame = if marked { parts::keyed(frame, cx) } else { frame };
+    // The frame clips to a rectangle, so the picture rounds its own corners to lie inside the frame's.
+    let held = |image: Arc<Image>| img(image).size_full().object_fit(fits).rounded(round::ROW - HAIRLINE);
     let element = match (standing, wide) {
         // Its line for good, in a line's room, unless it has a box of its own to keep among the others.
         (Standing::Failed, Some(wide)) if matches!(shape, Shape::Filling(_)) => frame.w(wide).h(high).child(line()),

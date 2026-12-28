@@ -9,6 +9,7 @@
 
 mod cards;
 mod choosing;
+mod code;
 mod commands;
 mod finding;
 mod folding;
@@ -16,7 +17,7 @@ mod gallery;
 mod linking;
 mod rows;
 
-pub(crate) use rows::held;
+pub(crate) use rows::{held, note};
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View};

@@ -1,14 +1,15 @@
 //! The fixed line under the conversation, which says what the agent is doing, as the library's activity rule says it:
 //! thinking while a turn runs and nothing of it shows yet, compacting context, or what the thread waits on between
-//! turns, led by the mark of how the thread stands and followed by how long the turn has run. It keeps its row when there is
-//! nothing to say, so that the message box never moves. Under Zen, which hides the work, the opening of what the agent
-//! last thought or said shows above it. A side chat's pane has a line of its own, made by [`Activity::of`].
+//! turns, led by the mark of how the thread stands and followed, a step quieter, by how long the turn has run. It keeps
+//! its row when there is nothing to say, so that the message box never moves. Under Zen, which hides the work, the
+//! opening of what the agent last thought or said shows above it. A side chat's pane has a line of its own, made by
+//! [`Activity::of`].
 
 use crate::conversation::{now_ms, tool_calls};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, Place, View, Word};
-use crate::look::{LINE, Look, MARGIN, UNIT};
-use crate::parts;
+use crate::look::{self, INSET, LINE, Look, MARGIN, ROW, UNIT};
+use crate::parts::{self, Icon};
 use crate::preferences;
 use crate::shown::Showing;
 use gpui::{App, Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Task, Window, div};
@@ -113,30 +114,33 @@ impl Feature for Activity {
 
 impl Render for Activity {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = Look::global(cx).colors.muted;
-        let lane = div().w_full().max_w(preferences::lane(cx)).flex().flex_col().line_height(LINE).text_color(muted);
+        let look = Look::global(cx);
+        let (muted, quiet) = (look.colors.muted, look.tones.note);
+        let lane = div().w_full().max_w(preferences::lane(cx)).flex().flex_col().px(INSET).line_height(LINE);
         let preview = self.now.as_ref().and_then(|now| now.preview.clone());
         let preview = preview.map(|preview| {
-            let opening = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-            div().pl(UNIT * 3.).line_clamp(THOUGHT_ROWS).child(format!("∴ {opening}"))
+            let opening = div().min_w_0().line_clamp(THOUGHT_ROWS).child(look::one_line(&preview));
+            let thought = div().flex_none().h(LINE).flex().items_center().child(parts::icon(Icon::Thought, muted));
+            div().flex().gap(UNIT * 2.).child(thought).child(opening)
         });
         let line = self.now.as_ref().map(|now| {
             let time = now.since.map(|since| elapsed(now_ms().saturating_sub(since)));
-            let said = match (&now.said, &time) {
-                (Some(said), Some(_)) => Some(format!("{said} ·")),
-                (said, _) => said.clone(),
-            };
+            let between =
+                (now.said.is_some() && time.is_some()).then(|| div().flex_none().text_color(quiet).child("·"));
+            let time = time.map(|time| div().flex_none().font_features(look::tabular()).text_color(quiet).child(time));
             div()
+                .h_full()
                 .flex()
                 .items_center()
                 .gap(UNIT * 2.)
-                .pl(UNIT * 3.)
                 .child(parts::mark(now.stands, cx))
-                .children(said.map(|said| div().min_w_0().truncate().child(said)))
-                .children(time.map(|time| div().flex_none().child(time)))
+                .children(now.said.clone().map(|said| div().min_w_0().truncate().child(said)))
+                .children(between)
+                .children(time)
         });
-        let line = div().h(LINE).children(line);
-        div().w_full().flex().justify_center().px(MARGIN * 2.).py(UNIT).child(lane.children(preview).child(line))
+        let line = div().h(ROW).children(line);
+        let lane = lane.text_color(muted).children(preview).child(line);
+        div().w_full().flex().justify_center().px(MARGIN * 2.).pb(UNIT).child(lane)
     }
 }
 

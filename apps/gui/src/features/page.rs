@@ -2,12 +2,13 @@
 //! on the page under it, and its conversation. With no thread there is a new one, which has said nothing yet. A side
 //! chat shows on a page of its own in its pane, made by [`Page::of`].
 
-use crate::conversation::Conversation;
+use crate::conversation::{self, Conversation};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
 use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
 use crate::look::{self, UNIT};
+use crate::parts::Icon;
 use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
@@ -17,6 +18,7 @@ use gpui::{
 use lithium_client::client::{Notice, Part};
 use lithium_client::daemons::Page as Shown;
 use lithium_client::machine::ThreadAt;
+use lithium_client::palette::Tone;
 
 mod about;
 mod bar;
@@ -199,11 +201,13 @@ impl Render for Page {
         .size_full();
         let side_chat = self.side_chat.is_some();
         let head = div().relative().flex_none().child(measure).child(bar::bar(shown, side_chat, self.wide, window, cx));
-        let about = about::about(self.side_chat, self.updates_found, cx)
-            .into_iter()
-            .map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
+        // What tells of something gone wrong is led by an icon in that tone, so that the tone alone never tells it.
+        let about = about::about(self.side_chat, self.updates_found, cx).into_iter().map(|(said, tone)| match tone {
+            Tone::Error => conversation::note(said, Some((Icon::Blocked, look::tone(tone, cx))), cx),
+            tone => conversation::note(said, None, cx).text_color(look::tone(tone, cx)),
+        });
         let said = Showing::global(cx).notes(shown);
-        let notes: Vec<_> = about.chain(said.iter().map(|note| look::note(note.clone(), cx))).collect();
+        let notes: Vec<_> = about.chain(said.iter().map(|note| conversation::note(note.clone(), None, cx))).collect();
         // What is said on the page stands under its head, in the lane the conversation keeps to.
         let notes = (!notes.is_empty())
             .then(|| look::in_lane(div().flex().flex_col().gap(UNIT).children(notes), cx).flex_none().pt(UNIT * 3.));

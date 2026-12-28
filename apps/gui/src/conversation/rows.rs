@@ -1,32 +1,39 @@
-//! A row for each item of the thread, in its order, drawn as the terminal interface draws the item: the user's messages
-//! on a bar, replies as Markdown, the agent's steps a line each that opens to the whole step, and notes on a bar of
-//! their own. A row holds only what the item draws from between frames, a reply's parsed Markdown, which the kit's text
-//! view keeps and adds to as the reply streams; the rest it draws from the thread each time it shows.
+//! A row for each item of the thread, in its order: the user's messages each in a block of its own, replies as Markdown
+//! with their code in cards, the agent's steps a line each that opens to the whole step, and what the thread says of
+//! itself as quiet notes. A row holds only what the item draws from between frames, a reply's parsed Markdown, which the
+//! kit's text view keeps and adds to as the reply streams; the rest it draws from the thread each time it shows.
 
 use super::Conversation;
 use super::cards;
 use super::choosing::Mark;
+use super::code;
 use super::finding::Find;
 use super::folding::Folding;
 use super::gallery;
 use crate::find_line::marked;
-use crate::look::{self, LINE, Look, SMALL, UNIT, one_line};
+use crate::look::{
+    self, CODE, EMPHASIS, HAIRLINE, ICON, INSET, LINE, Look, MARGIN, READING_CODE, SMALL, SMALL_CODE, SMALL_LINE, TEXT,
+    UNIT, one_line, round,
+};
+use crate::parts::{self, Icon, Lit, ROW_SIDE, ROW_WORDS};
 use crate::pictures::Pictures;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, FontWeight, Hsla, ImageCacheError, ImageSource, InteractiveElement,
-    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, StyledText,
-    div, px,
+    AnyElement, App, AppContext, Context, Div, Entity, HighlightStyle, Hsla, ImageCacheError, ImageSource,
+    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, StyleRefinement,
+    Styled, StyledText, div, px, rems,
 };
+use gpui_base::text::CodeBlock;
 use gpui_component::text::{TextView, TextViewState, TextViewStyle};
 use lithium_client::comments;
 use lithium_client::conversation::steps::{self, Fold, Run};
 use lithium_client::conversation::waiting::Waiting;
 use lithium_client::conversation::words::{self, size_in_words};
 use lithium_client::conversation::{input, todos};
-use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread};
+use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread, ThreadState, TodoState};
 use lithium_client::machine::ThreadAt;
 use lithium_client::review::{self, RowSaid, question};
+use lithium_client::standing::ThreadStanding;
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -59,9 +66,9 @@ pub(super) struct Drawing<'a> {
 }
 
 impl Drawing<'_> {
-    /// The marked line's background, which shows where the choosing is.
-    pub fn chosen(&self, mark: Mark, cx: &Context<Conversation>) -> Option<Hsla> {
-        (self.marked == Some(mark)).then(|| Look::global(cx).colors.highlight)
+    /// How what `mark` names is lit: as the one the keys are on, while the choosing rests on it.
+    pub fn lit(&self, mark: Mark) -> Lit {
+        if self.marked == Some(mark) { Lit::Marked } else { Lit::No }
     }
 }
 
@@ -122,15 +129,15 @@ impl Rows {
         let mut blocks: Vec<AnyElement> = Vec::new();
         if let Some((run, opened)) = &place.run {
             let line = run_line(run, *opened, drawing, cx);
-            let head = (*opened && shown).then(|| div().pl(UNIT * 4.).child(body(item, said, drawing, cx)));
+            let head = (*opened && shown).then(|| div().pl(UNDER).child(body(item, said, false, drawing, cx)));
             blocks.push(div().child(line).children(head).into_any_element());
         } else if shown && place.in_run {
-            blocks.push(div().pl(UNIT * 4.).child(body(item, said, drawing, cx)).into_any_element());
+            blocks.push(div().pl(UNDER).child(body(item, said, true, drawing, cx)).into_any_element());
         } else if shown {
-            blocks.push(body(item, said, drawing, cx));
+            blocks.push(body(item, said, false, drawing, cx));
         }
         if let Some(hanging) = gallery::returned_at(at, drawing.thread, drawing.folding) {
-            let indent = if place.last_in_run { UNIT * 11. } else { UNIT * 7. };
+            let indent = STEPS + ROW_WORDS + if place.in_run { UNDER } else { px(0.) };
             let pictures = div().pl(indent).child(gallery::draw(&hanging, drawing, cx));
             let together = div().flex().flex_col().gap(UNIT * 2.).children(blocks.pop()).child(pictures);
             blocks.push(together.into_any_element());
@@ -145,10 +152,27 @@ impl Rows {
             return div().into_any_element();
         }
         // The steps of an open run show together, one under another; anything else stands apart.
-        let within_run = place.in_run && place.run.is_none() && !place.last_in_run;
-        let row = div().flex().flex_col().gap(LINE).children(blocks);
-        if within_run { row } else { row.pb(LINE) }.into_any_element()
+        let within_run = place.in_run && !place.last_in_run;
+        let row = div().flex().flex_col().gap(MARGIN).children(blocks);
+        if within_run { row } else { row.pb(MARGIN) }.into_any_element()
     }
+}
+
+/// How far the lines of the agent's steps stand in from the lane's edge: a row's side short of [`INSET`], so that
+/// their icons stand in line with what is read above and under them.
+const STEPS: Pixels = px(6.);
+
+/// How far the steps of an open run stand in under its line: under its words.
+const UNDER: Pixels = px(24.);
+
+/// The block a message of the user's is read in: where typing goes, in a hairline. `edited`, its edge is that of what
+/// has the keys, since the message box holds it.
+fn message(lit: Lit, edited: bool, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
+    let block = parts::card(cx).px(INSET).py(UNIT * 2.25);
+    let block = block.bg(if lit == Lit::Marked { colors.highlight } else { tones.field });
+    block.when(edited, |block| block.border_color(tones.keyed))
 }
 
 /// Notifications keep their place among the messages waiting their turn.
@@ -156,28 +180,23 @@ pub(super) fn foot(waiting: &[Waiting], drawing: &Drawing, cx: &mut Context<Conv
     if waiting.is_empty() {
         return div().into_any_element();
     }
-    let colors = Look::global(cx).colors;
+    let look = Look::global(cx);
+    let (muted, quiet) = (look.colors.muted, look.tones.note);
     let messages = waiting.iter().map(|waiting| {
         if waiting.wake {
-            return note(waiting.said.clone(), colors.muted, colors.muted);
+            return note(waiting.said.clone(), None, cx);
         }
         let carried = carried(&waiting.message.attachments, gallery::Hangs::Waiting(waiting.message.id), drawing, cx);
-        let message = div()
-            .border_l(px(2.))
-            .border_color(if waiting.edited { colors.accent } else { colors.muted })
-            .bg(colors.surface)
-            .px(UNIT * 3.)
-            .py(UNIT * 2.)
-            .line_height(LINE)
-            .text_color(colors.muted)
-            .children(waiting.sent_by.clone().map(|sender| div().italic().child(sender)))
-            .children((!waiting.said.is_empty()).then(|| div().child(waiting.said.clone())))
-            .children(carried);
         let word = (!waiting.word.is_empty())
-            .then(|| div().pl(UNIT * 3.).line_height(LINE).italic().text_color(colors.muted).child(waiting.word));
-        div().child(message).children(word)
+            .then(|| div().text_size(SMALL).line_height(SMALL_LINE).text_color(quiet).child(waiting.word));
+        message(Lit::No, waiting.edited, cx)
+            .text_color(muted)
+            .children(waiting.sent_by.clone().map(|sender| sent_by(sender, cx)))
+            .children((!waiting.said.is_empty()).then(|| div().child(waiting.said.clone())))
+            .children(carried)
+            .children(word)
     });
-    div().flex().flex_col().gap(LINE).pb(LINE).children(messages).into_any_element()
+    div().flex().flex_col().gap(MARGIN).pb(MARGIN).children(messages).into_any_element()
 }
 
 fn markdown(text: &str, cx: &mut Context<Conversation>) -> (Entity<TextViewState>, usize) {
@@ -205,33 +224,29 @@ pub(super) fn shows(item: &Item, thread: &Thread) -> bool {
     }
 }
 
+/// `joined` is whether the item is a step that follows another of its run, which a rail joins it to.
 fn body(
     item: &Item,
     said: Option<&Entity<TextViewState>>,
+    joined: bool,
     drawing: &Drawing,
     cx: &mut Context<Conversation>,
 ) -> AnyElement {
-    let colors = Look::global(cx).colors;
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
     let thread = drawing.thread;
+    let step = |line: AnyElement| div().px(STEPS).child(line).into_any_element();
     match item.kind {
         ItemKind::UserMessage if item.requests_compaction() => {
-            note(words::note(item, one_line).unwrap_or_default(), colors.muted, colors.muted).into_any_element()
+            note(words::note(item, one_line).unwrap_or_default(), None, cx).into_any_element()
         }
         ItemKind::UserMessage if thread.is_wake(item.id) => {
-            let woke = words::wake(thread, item.id, one_line).unwrap_or_default();
-            note(woke, colors.muted, colors.muted).into_any_element()
+            note(words::wake(thread, item.id, one_line).unwrap_or_default(), None, cx).into_any_element()
         }
         ItemKind::UserMessage => {
-            let sender = words::sent_by(thread, item, one_line)
-                .map(|sender| div().italic().text_color(colors.muted).child(sender));
+            let sender = words::sent_by(thread, item, one_line).map(|sender| sent_by(sender, cx));
             let typed = comments::shown(&item.text);
-            div()
-                .border_l(px(2.))
-                .border_color(colors.accent)
-                .bg(drawing.chosen(Mark::Message(item.id), cx).unwrap_or(colors.surface))
-                .px(UNIT * 3.)
-                .py(UNIT * 2.)
-                .line_height(LINE)
+            message(drawing.lit(Mark::Message(item.id)), false, cx)
                 .children(sender)
                 .children((!typed.is_empty()).then(|| div().child(found_in(typed, item.id, drawing, cx))))
                 .children(attached(item, drawing, cx))
@@ -243,39 +258,75 @@ fn body(
                 let id = item.id;
                 cx.listener(move |conversation, click, _, cx| conversation.click_reply(id, click, cx))
             })
-            .pl(UNIT * 3.)
-            .when_some(drawing.chosen(Mark::Message(item.id), cx), |said, chosen| said.bg(chosen))
+            .px(INSET)
+            .rounded(round::BLOCK)
+            .when(drawing.lit(Mark::Message(item.id)) == Lit::Marked, |said| said.bg(colors.highlight))
             .children(said.map(|said| reply(item, said, drawing, cx)))
             .children(attached(item, drawing, cx))
             .into_any_element(),
         ItemKind::Thinking => {
-            let line = step_line(item.id, ("∴", colors.muted), &steps::opening(&item.text), colors.muted, drawing, cx);
             let opened = drawing.folding.opened(item.id);
+            let line = Line::new(drawing.lit(Mark::Step(item.id)), opened, joined, cx);
+            let row = line.row(Icon::Thought, cx).child(line.said(&steps::opening(&item.text)));
+            let row = row.children(opened.then(|| line.opened()));
             let whole = said.filter(|_| opened).map(|said| {
-                div().pl(UNIT * 4.).text_color(colors.muted).child(markdown_view(said, gallery::Images::none()))
+                // The view takes its words' tone itself: given a style, it follows none its container sets.
+                let thought = read(markdown_view(said, gallery::Images::none()), cx)
+                    .text_color(colors.muted)
+                    .code_block_actions(|block, _, cx| code::across(code::head(language(block), None::<Div>, cx)));
+                div().pl(ROW_WORDS).pt(UNIT).pb(UNIT * 2.).text_size(TEXT).line_height(LINE).child(thought)
             });
-            div().pl(UNIT * 3.).child(line).children(whole).into_any_element()
+            step(div().child(toggles_step(row, item.id, cx)).children(whole).into_any_element())
         }
         ItemKind::ToolCall => match open_request_about(thread, item.id) {
-            Some(request) => div().pl(UNIT * 3.).child(request_line(request, thread, cx)).into_any_element(),
-            None => div().pl(UNIT * 3.).child(call(item, drawing, cx)).into_any_element(),
+            Some(request) => div().px(INSET).child(request_line(request, thread, cx)).into_any_element(),
+            None => step(call(item, joined, drawing, cx)),
         },
-        ItemKind::Todos => div().pl(UNIT * 3.).child(todo_list(item, drawing, cx)).into_any_element(),
-        ItemKind::Setup => div().pl(UNIT * 3.).child(setup(item, drawing, cx)).into_any_element(),
+        ItemKind::Todos => step(todo_list(item, joined, drawing, cx)),
+        ItemKind::Setup => step(setup(item, joined, drawing, cx)),
         // Answered where they are asked, in the request over the message box; here, what they ask and how it ended.
-        ItemKind::PermissionRequest => quoted(item, thread, request_line(item, thread, cx), cx),
-        ItemKind::Question => quoted(item, thread, questions(item, thread, cx), cx),
-        ItemKind::Notice => note(item.text.clone(), colors.warning, colors.warning).into_any_element(),
-        ItemKind::Failure => note(words::failure(thread, item), colors.error, colors.error).into_any_element(),
+        ItemKind::PermissionRequest => div().px(INSET).child(request_line(item, thread, cx)).into_any_element(),
+        ItemKind::Question => div().px(INSET).child(questions(item, thread, cx)).into_any_element(),
+        ItemKind::Notice => note(item.text.clone(), Some((Icon::Blocked, colors.warning)), cx).into_any_element(),
+        ItemKind::Failure => {
+            note(words::failure(thread, item), Some((Icon::Failed, colors.error)), cx).into_any_element()
+        }
         ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction | ItemKind::Cleared | ItemKind::Switched => {
             let said = words::note(item, one_line).unwrap_or_else(|| item.text.clone());
-            note(said, colors.muted, colors.muted).children(attached(item, drawing, cx)).into_any_element()
+            note(said, None, cx).text_color(tones.note).children(attached(item, drawing, cx)).into_any_element()
         }
     }
 }
 
-/// A reply as Markdown. Once it has ended, each code block at its top carries, beside its language, a word that copies
-/// it, as choosing it and pressing enter does, which shows where the choosing rests on the block.
+/// What is said over a message no person typed into the thread.
+fn sent_by(sender: String, cx: &App) -> Div {
+    div().text_size(SMALL).line_height(SMALL_LINE).italic().text_color(Look::global(cx).tones.note).child(sender)
+}
+
+/// The Markdown of a reply or a thought as the look reads it: paragraphs a little apart, code in a line of text on a
+/// chip, a block of code as a card, a list's marks and a quote quiet, and a table in a block's corners.
+fn read(view: TextView, cx: &App) -> TextView {
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
+    let chip = HighlightStyle { background_color: Some(tones.chosen), ..HighlightStyle::default() };
+    let style = TextViewStyle::default()
+        .paragraph_gap(rems(0.625))
+        .heading_font_size(|level, _| look::reading_heading(level))
+        .code_block(code::block(cx))
+        .inline_code(chip)
+        .table(StyleRefinement::default().rounded(round::BLOCK).border_color(tones.line))
+        .table_head(StyleRefinement::default().bg(tones.hover).text_color(colors.muted).font_weight(EMPHASIS))
+        .table_cell(StyleRefinement::default().px(UNIT * 3.).py(UNIT * 1.5));
+    let code = StyleRefinement::default().px(UNIT * 1.25).rounded(round::CHIP).text_size(READING_CODE);
+    view.style(style)
+        .inline_code_style(code)
+        .list_style(StyleRefinement::default().text_color(tones.note))
+        .blockquote_style(StyleRefinement::default().border_color(tones.edge).text_color(colors.muted))
+}
+
+/// A reply as Markdown. Each block of code has a head, which names its language; once the reply has ended, the head
+/// of each block at the reply's top offers to copy it, as choosing it and pressing enter does, and is lit where the
+/// choosing rests on the block.
 fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut Context<Conversation>) -> TextView {
     let conversation = cx.weak_entity();
     let view = markdown_view(said, gallery::Images::of(item, drawing, cx)).on_link_click(move |url, _, _, cx| {
@@ -285,38 +336,26 @@ fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut 
         ItemState::Open => Vec::new(),
         _ => words::code_blocks(&item.text).into_iter().map(|block| block.written.start).collect(),
     };
-    if starts.is_empty() {
-        return view;
-    }
-    let (id, marked, copied, colors) = (item.id, drawing.marked, drawing.copied, Look::global(cx).colors);
+    let (id, marked, copied) = (item.id, drawing.marked, drawing.copied);
     let conversation = cx.weak_entity();
-    // The room above the code the kit keeps for the language it names there, so that the first line stays clear.
-    let corner = TextViewStyle::default().code_block(StyleRefinement::default().pt(px(28.)));
-    view.style(corner).code_block_actions(move |block, _, _| {
+    read(view, cx).code_block_actions(move |block, _, cx| {
         let at = block.span.and_then(|span| starts.iter().position(|start| *start == span.start));
         let copy = at.map(|at| {
             let mark = Mark::Code(id, at);
             let conversation = conversation.clone();
-            div()
-                .id(("copy", at))
-                .px(UNIT)
-                .cursor_pointer()
-                .when(marked == Some(mark), |word| word.bg(colors.highlight).text_color(colors.foreground))
-                .child(if copied == Some(mark) { "copied" } else { "copy" })
-                .on_click(move |_, _, cx| {
-                    _ = conversation.update(cx, |conversation, cx| conversation.copy_code(id, at, cx));
-                })
+            let lit = if marked == Some(mark) { Lit::Marked } else { Lit::No };
+            let (drawn, word) = if copied == Some(mark) { (Icon::Done, "copied") } else { (Icon::Copy, "copy") };
+            parts::card_action(drawn, word, lit, cx).id(("copy", at)).on_click(move |_, _, cx| {
+                _ = conversation.update(cx, |conversation, cx| conversation.copy_code(id, at, cx));
+            })
         });
-        let language = block.lang().filter(|language| !language.is_empty());
-        div()
-            .flex()
-            .gap(UNIT * 2.)
-            .text_size(SMALL)
-            .text_color(colors.muted)
-            .children(language)
-            .children(copy)
-            .into_any_element()
+        code::across(code::head(language(block), copy, cx))
     })
+}
+
+/// The language a block of code names, where it names one.
+fn language(block: &CodeBlock) -> Option<SharedString> {
+    block.lang().filter(|language| !language.is_empty())
 }
 
 /// A message's text, with what find found in it marked.
@@ -339,62 +378,73 @@ fn asks_now(item: &Item, thread: &Thread) -> bool {
     review::asking(thread).is_some_and(|asking| asking.id == item.id)
 }
 
-/// A request on a bar, which stands out while it asks.
-fn quoted(item: &Item, thread: &Thread, inside: Div, cx: &Context<Conversation>) -> AnyElement {
-    let colors = Look::global(cx).colors;
-    let bar = if asks_now(item, thread) { colors.warning } else { colors.muted };
-    div().border_l(px(2.)).border_color(bar).pl(UNIT * 3.).child(inside).into_any_element()
-}
-
 /// An approval's line: its mark, what it asks, and how it stands; once answered, what it held.
 fn request_line(request: &Item, thread: &Thread, cx: &Context<Conversation>) -> Div {
-    let colors = Look::global(cx).colors;
+    let muted = Look::global(cx).colors.muted;
     let said = review::approval_row(request, asks_now(request, thread));
     let line = said_line(&said, &request.text, cx);
-    let held = if request.state == ItemState::Open { Vec::new() } else { attachments(request, colors.muted) };
-    div().child(line).children(held)
+    let held = if request.state == ItemState::Open { Vec::new() } else { attachments(request, muted) };
+    div().child(line).child(div().pl(ICON + UNIT * 2.).children(held))
 }
 
 /// Each question whole, with its reply under it; questions that ended without one say each was not answered.
 fn questions(item: &Item, thread: &Thread, cx: &Context<Conversation>) -> Div {
-    let colors = Look::global(cx).colors;
+    let muted = Look::global(cx).colors.muted;
     let Some(asked) = &item.questions else { return div() };
     let asks = asks_now(item, thread);
     let each = asked.asked.iter().enumerate().map(|(at, question)| {
         let (said, reply) = review::question_row(item, at, asks);
         let reply = reply.map(|reply| {
             let words = question::reply_words(question, reply, one_line);
-            div().pl(UNIT * 4.).line_height(LINE).text_color(colors.muted).child(words)
+            div().pl(ICON + UNIT * 2.).line_height(LINE).text_color(muted).child(words)
         });
         div().child(said_line(&said, &question.text, cx)).children(reply)
     });
     div().flex().flex_col().gap(UNIT).children(each)
 }
 
-/// A request's mark, bold in the warning color while it asks, then what it asks, and after it how it stands.
+/// A request's line: the mark of one that asks, in the warning tone while it does, then what it asks, and after it
+/// how it stands.
 fn said_line(said: &RowSaid, text: &str, cx: &Context<Conversation>) -> Div {
-    let colors = Look::global(cx).colors;
-    let (mark, color) = if said.asks { (colors.warning, colors.foreground) } else { (colors.muted, colors.muted) };
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
+    let (mark, color) = if said.asks { (colors.warning, colors.foreground) } else { (tones.note, colors.muted) };
+    // While it has yet to end, the library's mark is a question mark, which the icon is here.
+    let ended = said.after.is_empty().then(|| div().flex_none().text_color(colors.muted).child(said.mark));
     let after =
-        (!said.after.is_empty()).then(|| div().flex_none().text_color(colors.muted).child(format!("· {}", said.after)));
+        (!said.after.is_empty()).then(|| div().flex_none().text_color(tones.note).child(format!("· {}", said.after)));
     div()
         .flex()
         .gap(UNIT * 2.)
+        .text_size(TEXT)
         .line_height(LINE)
-        .child(
-            div()
-                .flex_none()
-                .text_color(mark)
-                .when(said.asks, |mark| mark.font_weight(FontWeight::BOLD))
-                .child(said.mark),
-        )
+        .child(leading(parts::icon(Icon::Asking, mark)))
+        .children(ended)
         .child(div().min_w_0().text_color(color).child(one_line(text)))
         .children(after)
 }
 
-/// On a bar of its color, as the terminal quotes a note.
-pub(super) fn note(said: impl Into<SharedString>, bar: Hsla, color: Hsla) -> Div {
-    div().border_l(px(2.)).border_color(bar).pl(UNIT * 3.).line_height(LINE).text_color(color).child(said.into())
+/// An icon before words that may run to several lines, in the middle of the first of them.
+fn leading(icon: impl IntoElement) -> Div {
+    div().flex_none().h(LINE).flex().items_center().child(icon)
+}
+
+/// What the thread says of itself between its messages: quiet words in the lane, led where it tells of something gone
+/// wrong by an icon in the tone of that, so that the tone alone never tells it.
+pub(crate) fn note(said: impl Into<SharedString>, told: Option<(Icon, Hsla)>, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let color = if told.is_some() { look.tones.rest } else { look.colors.muted };
+    let icon = told.map(|(drawn, tone)| leading(parts::icon(drawn, tone)));
+    let words = div().flex_1().min_w_0().child(said.into());
+    div()
+        .px(INSET)
+        .flex()
+        .gap(UNIT * 2.)
+        .text_size(TEXT)
+        .line_height(LINE)
+        .text_color(color)
+        .children(icon)
+        .child(words)
 }
 
 /// What the item carries: each picture in a row of them where the first is, and the rest each a line of what it is.
@@ -457,61 +507,163 @@ pub(crate) fn held(attachment: &Attachment) -> Result<String, String> {
     }
 }
 
-/// A line that gives way at its end, led by a mark.
-pub(super) fn mark_line(mark: (&'static str, Hsla), text: &str, color: Hsla) -> Div {
-    div()
-        .flex()
-        .gap(UNIT * 2.)
-        .line_height(LINE)
-        .child(div().flex_none().text_color(mark.1).child(mark.0))
-        .child(div().flex_1().min_w_0().truncate().text_color(color).child(one_line(text)))
+/// A line among the agent's steps, which is a row of a list: quiet at rest, a step brighter while it is open or at
+/// work, and lit while the keys are on it. The line of a step that follows another of its run is joined to that one
+/// by a rail between their icons.
+pub(super) struct Line {
+    lit: Lit,
+    words: Hsla,
+    aside: Hsla,
+    joined: bool,
 }
 
-/// A step's line, which opens the step whole when clicked, and closes it again.
-fn step_line(
-    id: ItemId,
-    mark: (&'static str, Hsla),
-    text: &str,
-    color: Hsla,
-    drawing: &Drawing,
-    cx: &mut Context<Conversation>,
-) -> AnyElement {
-    mark_line(mark, text, color)
-        .when_some(drawing.chosen(Mark::Step(id), cx), |line, chosen| line.bg(chosen))
-        .id(("step", id.0))
+/// How long the rail between two steps is, which stands half in each one's row.
+const RAIL: Pixels = px(6.);
+
+impl Line {
+    pub(super) fn new(lit: Lit, bright: bool, joined: bool, cx: &App) -> Self {
+        let look = Look::global(cx);
+        let (colors, tones) = (look.colors, look.tones);
+        let (words, aside) = match (lit, bright) {
+            (Lit::Marked, _) => (colors.foreground, colors.foreground),
+            (_, true) => (tones.rest, colors.muted),
+            (_, false) => (colors.muted, tones.note),
+        };
+        Self { lit, words, aside, joined }
+    }
+
+    /// The row, led by its icon.
+    pub(super) fn row(&self, icon: Icon, cx: &App) -> Div {
+        self.led(parts::icon(icon, self.words), cx)
+    }
+
+    /// The row, led by what stands where its icon would.
+    pub(super) fn led(&self, by: impl IntoElement, cx: &App) -> Div {
+        let rail = self.joined.then(|| {
+            let middle = ROW_SIDE + (ICON - HAIRLINE) / 2.;
+            div().absolute().left(middle).top(-RAIL / 2.).w(HAIRLINE).h(RAIL).bg(Look::global(cx).tones.edge)
+        });
+        parts::row(self.lit, cx).text_size(TEXT).line_height(LINE).text_color(self.words).children(rail).child(by)
+    }
+
+    /// What the line says, which gives way at its end.
+    pub(super) fn said(&self, text: &str) -> Div {
+        div().min_w_0().truncate().child(one_line(text))
+    }
+
+    /// What the line says beside that, a step quieter.
+    pub(super) fn aside(&self, text: impl Into<SharedString>) -> Div {
+        div().flex_none().text_size(SMALL).text_color(self.aside).child(text.into())
+    }
+
+    /// What a step acted on, small and in monospace, which gives way at its end: quieter than the name it follows,
+    /// and in the line's own tone where it is all the line says.
+    fn acted_on(&self, text: &str, follows: bool, cx: &App) -> Div {
+        let mono = Look::global(cx).mono.clone();
+        let color = if follows { self.aside } else { self.words };
+        div().min_w_0().truncate().font_family(mono).text_size(SMALL_CODE).text_color(color).child(one_line(text))
+    }
+
+    /// The mark after the words of a line that is open.
+    pub(super) fn opened(&self) -> gpui::Svg {
+        parts::small_icon(Icon::Opened, self.aside)
+    }
+
+    /// The icon that leads a line which opens to more: folded shut, or open.
+    pub(super) fn fold(opened: bool) -> Icon {
+        if opened { Icon::Opened } else { Icon::Closed }
+    }
+}
+
+/// What says after a line's words that the step failed: its icon and the word, so that its tone alone never tells it.
+fn failed(cx: &App) -> Div {
+    let error = Look::global(cx).colors.error;
+    let said = div().flex_none().flex().items_center().gap(UNIT).text_size(SMALL).text_color(error);
+    said.child(parts::small_icon(Icon::Failed, error)).child("failed")
+}
+
+/// The mark after the words of a step still at work.
+fn at_work(cx: &App) -> Div {
+    parts::small_mark(ThreadStanding::In(ThreadState::Working), cx)
+}
+
+/// A step's line opens the step whole when clicked, and closes it again.
+fn toggles_step(row: Div, id: ItemId, cx: &mut Context<Conversation>) -> AnyElement {
+    row.id(("step", id.0))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_step(id, cx)))
         .into_any_element()
 }
 
+/// What a step printed, or was given, in a well under its line: in monospace, as it was written.
+fn printed(cx: &App) -> Div {
+    let look = Look::global(cx);
+    let well = parts::well(cx).ml(ROW_WORDS).mt(UNIT).mb(UNIT * 2.).px(UNIT * 3.).py(UNIT * 2.);
+    well.font_family(look.mono.clone()).text_size(CODE).line_height(SMALL_LINE).text_color(look.colors.muted)
+}
+
+/// The icon of a call, by what the thread holds of what it was given: a command, a change to files, or a tool.
+fn call_icon(call: &Item) -> Icon {
+    match call.input {
+        Some(Input::Command { .. }) => Icon::Terminal,
+        Some(Input::Edit { .. }) => Icon::Edit,
+        Some(Input::Tool { .. }) | None => Icon::Tool,
+    }
+}
+
+/// A call's line in two: the tool's name, which is the first word of it, and what the tool was given. A command's
+/// line is all what it was given, whatever word leads it.
+fn worded(call: &Item) -> (&str, &str) {
+    let text = call.text.trim();
+    match call.input {
+        Some(Input::Command { .. }) => ("", text),
+        _ => text.split_once(char::is_whitespace).unwrap_or((text, "")),
+    }
+}
+
+/// A call's row: its icon, its name and what it acted on, and after them how it stands where that is not done.
+fn call_row(call: &Item, line: &Line, opened: bool, cx: &App) -> Div {
+    let (name, on) = worded(call);
+    line.row(call_icon(call), cx)
+        .children((!name.is_empty()).then(|| div().flex_none().child(name.to_owned())))
+        .children((!on.is_empty()).then(|| line.acted_on(on, !name.is_empty(), cx)))
+        .children(opened.then(|| line.opened()))
+        .children((call.state == ItemState::Open).then(|| at_work(cx)))
+        .children((call.state == ItemState::Failed).then(|| failed(cx)))
+}
+
 /// A finished run says in a line what its steps did; a live one shows the step at hand, and under it the opening of
 /// what the agent last thought.
 fn run_line(run: &Run, opened: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
-    let colors = Look::global(cx).colors;
     let steps: Vec<&Item> = run.steps.iter().filter_map(|step| item(drawing.thread, *step)).collect();
-    let line = if !run.live {
+    let head = run.head();
+    let lit = drawing.lit(Mark::Run(head));
+    let (row, under) = if !run.live {
         let last_call = steps.iter().rfind(|step| step.kind == ItemKind::ToolCall);
-        let failed = last_call.is_some_and(|call| call.state == ItemState::Failed);
-        let mark = (if opened { "▾" } else { "▸" }, if failed { colors.error } else { colors.muted });
-        mark_line(mark, &steps::summary(&steps), colors.muted)
+        let failed_last = last_call.is_some_and(|call| call.state == ItemState::Failed);
+        let line = Line::new(lit, opened, false, cx);
+        let row = line.row(Line::fold(opened), cx).child(line.said(&steps::summary(&steps)));
+        (row.children(failed_last.then(|| failed(cx))), None)
     } else {
         let Some(now) = steps::now(&steps) else { return div().into_any_element() };
+        let line = Line::new(lit, true, false, cx);
         let thought = steps::last_thought(&steps).filter(|_| !opened).map(steps::preview);
-        let (lead, under) = match now.kind {
+        match now.kind {
             ItemKind::Thinking => {
-                (mark_line(("∴", colors.muted), thought.as_deref().unwrap_or("Thought"), colors.muted), None)
+                (line.row(Icon::Thought, cx).child(line.said(thought.as_deref().unwrap_or("Thought"))), None)
             }
-            _ => (mark_line(call_mark(now.state, cx), &now.text, colors.foreground), thought),
-        };
-        let under = under.map(|under| {
-            div().pl(UNIT * 4.).line_clamp(THOUGHT_ROWS).line_height(LINE).text_color(colors.muted).child(under)
-        });
-        div().child(lead).children(under)
+            _ => (call_row(now, &line, false, cx), thought),
+        }
     };
-    let head = run.head();
+    let muted = Look::global(cx).colors.muted;
+    let under = under.map(|under| {
+        let thought = div().pl(ROW_WORDS).line_clamp(THOUGHT_ROWS).text_size(TEXT).line_height(LINE);
+        thought.text_color(muted).child(under)
+    });
     div()
-        .pl(UNIT * 3.)
-        .child(line.when_some(drawing.chosen(Mark::Run(head), cx), |line, chosen| line.bg(chosen)))
+        .px(STEPS)
+        .child(row)
+        .children(under)
         .id(("run", head.0))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_run(head, cx)))
@@ -522,109 +674,103 @@ fn run_line(run: &Run, opened: bool, drawing: &Drawing, cx: &mut Context<Convers
 const THOUGHT_ROWS: usize = 2;
 
 fn fold_line(fold: &Fold, opened: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
-    let colors = Look::global(cx).colors;
     let under = fold.under;
-    let line = mark_line((if opened { "▾" } else { "▸" }, colors.muted), &fold.label(), colors.muted);
+    let line = Line::new(drawing.lit(Mark::Fold(under)), opened, false, cx);
     div()
-        .pl(UNIT * 3.)
-        .child(line.when_some(drawing.chosen(Mark::Fold(under), cx), |line, chosen| line.bg(chosen)))
+        .px(STEPS)
+        .child(line.row(Line::fold(opened), cx).child(line.said(&fold.label())))
         .id(("fold", under.0))
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_fold(under, cx)))
         .into_any_element()
 }
 
-fn call_mark(state: ItemState, cx: &Context<Conversation>) -> (&'static str, Hsla) {
+/// A call's line, and opened, the whole of it in a well: what it was given and what it gave back.
+fn call(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let colors = Look::global(cx).colors;
-    match state {
-        ItemState::Open => ("○", colors.muted),
-        ItemState::Complete => ("✓", colors.success),
-        ItemState::Failed => ("✗", colors.error),
+    let opened = drawing.folding.opened(item.id);
+    let line = Line::new(drawing.lit(Mark::Step(item.id)), opened || item.state == ItemState::Open, joined, cx);
+    let row = toggles_step(call_row(item, &line, opened, cx), item.id, cx);
+    if !opened {
+        return row;
     }
-}
-
-/// A call's line, and opened, the whole of it: what it was given and what it gave back.
-fn call(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
-    let look = Look::global(cx);
-    let (colors, mono) = (look.colors, look.mono.clone());
-    let mark = call_mark(item.state, cx);
-    if !drawing.folding.opened(item.id) {
-        let color = if item.state == ItemState::Open { colors.foreground } else { colors.muted };
-        return step_line(item.id, mark, &item.text, color, drawing, cx);
-    }
-    let output_color = if item.state == ItemState::Failed { colors.error } else { colors.muted };
     let given = item.input.as_ref().map(|given| input::lines(given, &drawing.thread.folder, held));
-    let given = given.into_iter().flatten().map(|input::Line { muted, rest }| {
-        div().flex().child(div().text_color(colors.muted).child(muted)).child(div().child(rest))
-    });
+    let given: Vec<Div> = given
+        .into_iter()
+        .flatten()
+        .map(|input::Line { muted, rest }| {
+            div()
+                .flex()
+                .child(div().text_color(colors.muted).child(muted))
+                .child(div().text_color(colors.foreground).child(rest))
+        })
+        .collect();
+    // With nothing held of what it was given, its line whole is all there is to say of that.
+    let said = given.is_empty().then(|| div().text_color(colors.foreground).child(item.text.clone()));
     let mut output: Vec<String> =
         item.attachments.iter().map(|attachment| held(attachment).unwrap_or_else(|e| e)).collect();
     if output.is_empty() {
         output.push("No output.".to_owned());
     }
-    let id = item.id;
-    let whole = div()
-        .flex()
-        .gap(UNIT * 2.)
-        .line_height(LINE)
-        .child(div().flex_none().text_color(mark.1).child(mark.0))
-        .child(div().flex_1().min_w_0().child(item.text.clone()))
-        .when_some(drawing.chosen(Mark::Step(id), cx), |line, chosen| line.bg(chosen))
-        .id(("step", id.0))
-        .cursor_pointer()
-        .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_step(id, cx)));
-    let unfolded = div()
-        .pl(UNIT * 4.)
-        .font_family(mono)
-        .text_size(SMALL)
-        .line_height(LINE)
-        .children(given)
-        .child(div().text_color(output_color).child(output.join("\n")));
-    div().child(whole).child(unfolded).into_any_element()
+    let output_color = if item.state == ItemState::Failed { colors.error } else { colors.muted };
+    let whole =
+        printed(cx).children(said).children(given).child(div().text_color(output_color).child(output.join("\n")));
+    div().child(row).child(whole).into_any_element()
+}
+
+/// The icon of a thing in the agent's list, by how it stands.
+fn todo_icon(state: TodoState) -> Icon {
+    match state {
+        TodoState::Done => Icon::Done,
+        TodoState::InProgress => Icon::Current,
+        TodoState::Pending => Icon::Pending,
+    }
 }
 
 /// How many are done and the one at hand, opening to every one.
-fn todo_list(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
-    let colors = Look::global(cx).colors;
+fn todo_list(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let list = &item.todos;
-    let mut said = format!("{} {}/{}", todos::HEADING, todos::done(list), list.len());
-    if let Some(current) = todos::current(list) {
-        said = format!("{said} · {}", current.text);
-    }
-    let line = step_line(item.id, ("≡", colors.muted), &said, colors.muted, drawing, cx);
-    let every = drawing.folding.opened(item.id).then(|| {
-        div().pl(UNIT * 4.).line_height(LINE).children(list.iter().map(|todo| {
-            let (mark, mark_tone) = todos::mark(todo.state);
+    let opened = drawing.folding.opened(item.id);
+    let line = Line::new(drawing.lit(Mark::Step(item.id)), opened, joined, cx);
+    let counted = format!("{} {}/{}", todos::HEADING, todos::done(list), list.len());
+    let current = todos::current(list).map(|current| {
+        let at_hand = format!("· {}", one_line(&current.text));
+        div().min_w_0().truncate().text_size(SMALL).text_color(line.aside).child(at_hand)
+    });
+    let row = line.row(Icon::List, cx).child(div().flex_none().child(counted)).children(current);
+    let row = toggles_step(row.children(opened.then(|| line.opened())), item.id, cx);
+    let every = opened.then(|| {
+        div().pl(ROW_WORDS).pt(UNIT).pb(UNIT * 2.).text_size(TEXT).line_height(LINE).children(list.iter().map(|todo| {
+            let (_, mark_tone) = todos::mark(todo.state);
             let (mark_color, color) = (look::tone(mark_tone, cx), look::tone(todos::tone(todo.state), cx));
             div()
                 .flex()
                 .gap(UNIT * 2.)
-                .child(div().flex_none().text_color(mark_color).child(mark))
+                .child(leading(parts::small_icon(todo_icon(todo.state), mark_color)))
                 .child(div().flex_1().min_w_0().text_color(color).child(one_line(&todo.text)))
         }))
     });
-    div().child(line).children(every).into_any_element()
+    div().child(row).children(every).into_any_element()
 }
 
 /// What is running, the last lines it printed while it runs, and why it failed where it did. Opened once it has ended,
 /// it shows the command and all it printed.
-fn setup(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
-    let look = Look::global(cx);
-    let (colors, mono) = (look.colors, look.mono.clone());
+fn setup(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
+    let colors = Look::global(cx).colors;
     let command = match &item.input {
         Some(Input::Command { command: Attachment::Inline { text, .. } }) => text.trim(),
         _ => "",
     };
     // A running one has nothing kept to show whole yet, so it shows what it prints as it runs.
     let whole = drawing.folding.opened(item.id) && item.state != ItemState::Open;
-    let mut line = if command.is_empty() || whole { item.text.clone() } else { format!("{} · {command}", item.text) };
-    let failed = if item.state == ItemState::Failed { colors.error } else { colors.muted };
+    let mut said = if command.is_empty() || whole { item.text.clone() } else { format!("{} · {command}", item.text) };
+    let failed_tone = if item.state == ItemState::Failed { colors.error } else { colors.muted };
     let (under, color): (Vec<String>, Hsla) = match item.state {
         _ if whole => {
-            (item.attachments.iter().map(|attachment| held(attachment).unwrap_or_else(|e| e)).collect(), failed)
+            (item.attachments.iter().map(|attachment| held(attachment).unwrap_or_else(|e| e)).collect(), failed_tone)
         }
         ItemState::Open => {
-            line = format!("{line} · running");
+            said = format!("{said} · running");
             let printed = drawing.thread.setup_printed.iter().filter(|printed| !printed.trim().is_empty());
             (printed.cloned().collect(), colors.muted)
         }
@@ -646,13 +792,15 @@ fn setup(item: &Item, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyE
         }
         ItemState::Complete => (Vec::new(), colors.muted),
     };
-    let color_of_line = if item.state == ItemState::Complete { colors.muted } else { colors.foreground };
-    let line = step_line(item.id, call_mark(item.state, cx), &line, color_of_line, drawing, cx);
-    let under = (!under.is_empty()).then(|| {
-        let printed = div().pl(UNIT * 4.).font_family(mono).text_size(SMALL).line_height(LINE);
-        printed.text_color(color).child(under.join("\n"))
-    });
-    div().child(line).children(under).into_any_element()
+    let line = Line::new(drawing.lit(Mark::Step(item.id)), item.state != ItemState::Complete, joined, cx);
+    let row = line
+        .row(Icon::Terminal, cx)
+        .child(line.said(&said))
+        .children(whole.then(|| line.opened()))
+        .children((item.state == ItemState::Open).then(|| at_work(cx)))
+        .children((item.state == ItemState::Failed).then(|| failed(cx)));
+    let under = (!under.is_empty()).then(|| printed(cx).text_color(color).child(under.join("\n")));
+    div().child(toggles_step(row, item.id, cx)).children(under).into_any_element()
 }
 
 const SETUP_LINES: usize = 4;

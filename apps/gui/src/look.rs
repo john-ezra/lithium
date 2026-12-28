@@ -41,7 +41,6 @@ pub const CODE: Pixels = px(12.);
 /// Code where a conversation is read, under [`READING`] as [`CODE`] is under [`TEXT`].
 pub const READING_CODE: Pixels = px(12.5);
 /// Monospace in a note: a path, a count, a commit. Under [`SMALL`] in the same way.
-#[expect(dead_code, reason = "the scale is given whole, and the window's frame sets no monospace in a note")]
 pub const SMALL_CODE: Pixels = px(11.5);
 /// What is typed at the top of what floats, to find something in it.
 #[expect(dead_code, reason = "the scale is given whole, and nothing the window's frame floats is typed into")]
@@ -57,6 +56,9 @@ pub const STRONG: FontWeight = FontWeight::SEMIBOLD;
 pub const UNIT: Pixels = px(4.);
 /// A column's margin, and the page's.
 pub const MARGIN: Pixels = px(16.);
+/// The room at each side of what stands in the lane a conversation is read in: a message's words in its block, a
+/// reply, a step's row.
+pub const INSET: Pixels = px(14.);
 /// A hairline: the edge of a panel, a rule between two things.
 pub const HAIRLINE: Pixels = px(1.);
 /// A meter's thickness, and that of a line drawn as one.
@@ -65,6 +67,8 @@ pub const STROKE: Pixels = px(3.);
 pub const ROW: Pixels = px(28.);
 /// How high the row along the top of a pane is.
 pub const HEAD: Pixels = px(44.);
+/// How high the row along the top of a card is.
+pub const CARD_HEAD: Pixels = px(32.);
 /// An icon's side, and that of one set small beside small text.
 pub const ICON: Pixels = px(16.);
 pub const SMALL_ICON: Pixels = px(14.);
@@ -81,7 +85,6 @@ pub mod round {
     /// A row, a button and a pill.
     pub const ROW: Pixels = px(6.);
     /// A block set in what is read: a message, a card, a piece of code.
-    #[expect(dead_code, reason = "the scale is given whole, and nothing in the window's frame is a block")]
     pub const BLOCK: Pixels = px(8.);
     /// A pane's panel, and what is as large within one.
     pub const PANE: Pixels = px(10.);
@@ -120,10 +123,8 @@ pub struct Tones {
     /// A pane's panel.
     pub pane: Hsla,
     /// What is sunk into a pane: a piece of code, a terminal's screen.
-    #[expect(dead_code, reason = "the tones are given whole, and the window's frame sinks nothing into a pane")]
     pub well: Hsla,
     /// Where typing goes, and what the user wrote.
-    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
     pub field: Hsla,
     /// The message box.
     #[expect(dead_code, reason = "the tones are given whole, and the message box is no part of the window's frame")]
@@ -141,8 +142,7 @@ pub struct Tones {
     pub chosen: Hsla,
     /// The edge of what has the keys.
     pub keyed: Hsla,
-    /// The glow outside that edge, around what is typed into.
-    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
+    /// The glow outside that edge, around what is typed into, and around a picture the keys are on.
     pub glow: Hsla,
     /// A row's words at rest, a step back from the foreground that the chosen row is drawn in.
     pub rest: Hsla,
@@ -153,6 +153,8 @@ pub struct Tones {
     pub added: Hsla,
     #[expect(dead_code, reason = "the tones are given whole, and the window's frame draws no diff")]
     pub removed: Hsla,
+    /// Under what Find found, where it reads. The match stepped to is on the palette's warning itself.
+    pub found: Hsla,
     /// Over the window, under what floats.
     pub scrim: Hsla,
     /// The shadow of what floats, the wide one and the close one.
@@ -183,6 +185,7 @@ impl Tones {
                 note: into(palette.muted, 0.68),
                 added: thin(palette.success, 0.11),
                 removed: thin(palette.error, 0.11),
+                found: thin(palette.warning, 0.3),
                 scrim: thin(ground, 0.58),
                 shadow: [gpui::black().opacity(0.6), gpui::black().opacity(0.45)],
             },
@@ -203,6 +206,7 @@ impl Tones {
                 note: into(palette.muted, 0.76),
                 added: thin(palette.success, 0.13),
                 removed: thin(palette.error, 0.11),
+                found: thin(palette.warning, 0.3),
                 scrim: thin(ink, 0.22),
                 shadow: [thin(ink, 0.22), thin(ink, 0.12)],
             },
@@ -419,6 +423,17 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, scrim: Hsla, sans
     kit.warning = colors.warning;
     kit.success = colors.success;
     kit.overlay = scrim;
+}
+
+/// A heading in what is read, by its level: the first three each a step over [`READING`], and any deeper at its
+/// size, set apart by weight alone.
+pub fn reading_heading(level: u8) -> Pixels {
+    match level {
+        1 => px(18.),
+        2 => px(16.),
+        3 => px(15.),
+        _ => READING,
+    }
 }
 
 /// A heading in a column or a dialog: the size of what is under it, set apart by weight alone.

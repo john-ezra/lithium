@@ -9,20 +9,28 @@
 //! - [`pill`]: a few words in an outline.
 //! - [`button`] and [`buttons`]: a button, filled where it is the one Enter takes, and a row of them.
 //! - [`row`]: a row of a list, with its tone under the pointer and its fill where it is set apart ([`Lit`], whose
-//!   [`Lit::ink`] is what an icon on the row is given).
+//!   [`Lit::ink`] is what an icon on the row is given). [`ROW_SIDE`] and [`ROW_WORDS`] say how far in it sets what
+//!   it holds, for what has to stand in line with that.
 //! - [`rule`]: a hairline across.
 //! - [`meter`]: how much of something is used.
 //! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
 //! - [`float`], [`float_foot`] and [`shade`]: the surface of what floats over the window, the foot of one, and what
 //!   dims the window under it.
 //! - [`mark`] and [`small_mark`]: how a thread stands.
+//! - [`well`]: the surface of what is sunk into a pane, a piece of code or what a command printed.
+//! - [`field`] and [`keyed`]: where typing goes, and the edge and glow of what has the keys.
+//! - [`card`], [`card_head`] and [`card_action`]: a block of its own set in what is read, the row along its top that
+//!   says what it is, and what that row offers at its end.
 //!
 //! GPUI clips to rectangles, never to a rounded corner, so each rounded part that holds others says beside it what
 //! keeps a square corner from showing past its round one.
 
+mod card;
+mod field;
 mod icons;
 mod pane;
 mod standing;
+mod well;
 
 use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_LINE, STROKE, STRONG, UNIT, round};
 use gpui::{
@@ -32,9 +40,12 @@ use gpui::{
 use lithium_client::limits::filled;
 use lithium_client::palette::Tone;
 
+pub use card::{card, card_action, card_head};
+pub use field::{field, keyed};
 pub use icons::{Icon, Icons, icon, small_icon};
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
+pub use well::well;
 
 /// A chip's height, the room at each side of its key, the room between two chips of a run, and between a run and
 /// what it does.
@@ -200,13 +211,19 @@ impl Lit {
     }
 }
 
+/// The room at each side of a [`row`], and between two things it holds.
+pub const ROW_SIDE: Pixels = px(8.);
+const ROW_GAP: Pixels = px(8.);
+/// How far in from a [`row`]'s edge its words stand where an icon leads it: its side, the icon, and the gap after.
+pub const ROW_WORDS: Pixels = px(32.);
+
 /// A row of a list: its height, its rounding and the room at its sides, its words in the tone of a row at rest and
 /// its ground lit under the pointer; set apart, its words in the foreground on a fill. It lays what it holds in a
 /// line, an icon's gap apart.
 pub fn row(lit: Lit, cx: &App) -> Div {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
-    let row = div().h(ROW).px(UNIT * 2.).flex().items_center().gap(UNIT * 2.).rounded(round::ROW);
+    let row = div().h(ROW).px(ROW_SIDE).flex().items_center().gap(ROW_GAP).rounded(round::ROW);
     let row = row.text_color(lit.ink(cx));
     match lit {
         Lit::No => row.hover(|row| row.bg(tones.hover)),
