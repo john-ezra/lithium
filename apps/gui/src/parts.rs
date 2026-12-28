@@ -7,15 +7,17 @@
 //! - [`hint`] and [`hint_wide`]: a key and what it does, as a keys line names them.
 //! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
 //! - [`pill`]: a few words in an outline.
-//! - [`button`], [`buttons`] and [`values`]: a button, filled where it is the one Enter takes, a row of them, and a
-//!   row of them that are a setting's values, the one in force told apart.
-//! - [`row`] and [`tall_row`]: a row of a list, with its tone under the pointer and its fill where it is set apart
-//!   ([`Lit`], whose [`Lit::ink`] is what an icon on the row is given and [`Lit::quiet`] what is said beside its
-//!   words), and one that holds more than a line.
+//! - [`button`], [`buttons`] and [`values`]: a button, lit as it stands among those beside it ([`Lit`]): filled where
+//!   it is the one Enter takes, quiet where it does nothing as things stand. A row of them, and a row of them that
+//!   are a setting's values, the one in force told apart.
+//! - [`row`], [`row_tall`] and [`entry`]: a row of a list, with its tone under the pointer and its fill where it is
+//!   set apart ([`Lit`], whose [`Lit::ink`] is what an icon on the row is given and [`Lit::quiet`] what is said
+//!   beside its words), one that holds more than a line, and an entry of lines one under another.
 //! - [`rule`]: a hairline across.
-//! - [`field`]: the ground and edge of where typing goes.
 //! - [`meter`]: how much of something is used.
 //! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
+//! - [`field`] and [`message_field`]: the surface of where typing goes, a line's and the message box's, whose
+//!   [`Edge`] tells that it has the keys as a pane's does.
 //! - [`float`], [`float_head`], [`float_foot`] and [`shade`]: the surface of what floats over the window, the head
 //!   and the foot of one, and what dims the window under it.
 //! - [`mark`] and [`small_mark`]: how a thread stands.
@@ -36,7 +38,7 @@ use gpui::{
 use lithium_client::limits::filled;
 use lithium_client::palette::Tone;
 
-pub use field::field;
+pub use field::{field, message_field};
 pub use icons::{Icon, Icons, icon, small_icon};
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
@@ -140,8 +142,9 @@ const IN_FORCE: f32 = 0.5;
 /// A button, lit as it stands among those beside it. The one Enter takes ([`Lit::Marked`], or a plain `true`) is
 /// filled in the accent. The value in force ([`Lit::Chosen`]) is filled half as strongly, so that where the keys are
 /// on another it tells from that one and from the rest. Any other is outlined and quiet until the pointer is on it,
-/// and one that does nothing as things stand ([`Lit::Off`]) stays quiet under it. Its label is added to it, and an
-/// icon before that where it has one, in the color of its words.
+/// and one that does nothing as things stand ([`Lit::Off`]) is outlined with its words quiet, unmoved by the pointer.
+/// Its label is added to it, and an icon before that where it has one, in the color of its words: the note tone on one
+/// that does nothing.
 pub fn button(lit: impl Into<Lit>, cx: &App) -> Div {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
@@ -253,26 +256,28 @@ impl Lit {
 /// its ground lit under the pointer; set apart, its words in the foreground on a fill. It lays what it holds in a
 /// line, an icon's gap apart.
 pub fn row(lit: Lit, cx: &App) -> Div {
-    lighted(div().h(ROW).flex().items_center().gap(UNIT * 2.), lit, cx)
+    entry(lit, cx).h(ROW).flex().items_center().gap(UNIT * 2.)
 }
 
-/// A [`row`] that holds more than a line, such as a name with what was found of it under it: rounded and lit as a
-/// row, with a row's room at its sides, and as tall as its lines, which it lays one under another.
-pub fn tall_row(lit: Lit, cx: &App) -> Div {
-    lighted(div().flex().flex_col(), lit, cx)
-}
-
-/// A row's sides and rounding, and its ink and ground lit so.
-fn lighted(row: Div, lit: Lit, cx: &App) -> Div {
+/// An entry of a list that takes more than a line, such as a name with what was found of it under it: a [`row`]'s
+/// rounding, the room at its sides, its words and its ground, as high as what it holds, which it lays one under
+/// another.
+pub fn entry(lit: Lit, cx: &App) -> Div {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
-    let row = row.px(UNIT * 2.).rounded(round::ROW).text_color(lit.ink(cx));
+    let entry = div().px(UNIT * 2.).rounded(round::ROW).text_color(lit.ink(cx));
     match lit {
-        Lit::No => row.hover(|row| row.bg(tones.hover)),
-        Lit::Chosen => row.bg(tones.chosen),
-        Lit::Marked => row.bg(colors.highlight),
-        Lit::Off => row,
+        Lit::No => entry.hover(|entry| entry.bg(tones.hover)),
+        Lit::Chosen => entry.bg(tones.chosen),
+        Lit::Marked => entry.bg(colors.highlight),
+        Lit::Off => entry,
     }
+}
+
+/// A [`row`] that holds more than a line, as a choice with what is said of it under its name: as high as what it
+/// holds, which starts at its top, where a row of one line would have it.
+pub fn row_tall(lit: Lit, cx: &App) -> Div {
+    row(lit, cx).h_auto().min_h(ROW).py((ROW - look::LINE) / 2.).items_start()
 }
 
 /// A hairline across, between two things one above the other.

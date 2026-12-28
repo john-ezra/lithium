@@ -84,17 +84,29 @@ icons! {
     Folder = lucide!("folder"),
     /// The value in force, among those a setting can take.
     InForce = lucide!("check"),
+    /// The choice picked, of a question that takes one.
+    Picked = lucide!("check"),
     /// A pull request's pane.
     PullRequest = lucide!("git-pull-request"),
+    /// What takes a thing off a draft.
+    Remove = lucide!("x"),
+    /// The message box's button, where it has the daemon go on with the messages it holds.
+    Resume = lucide!("play"),
     /// The ring a working thread's arc turns on.
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
+    /// The message box's button, where it saves the edit of a waiting message.
+    Save = lucide!("check"),
     /// The field that finds among a dialog's rows as it is typed into.
     Search = lucide!("search"),
+    /// The message box's button, where it sends what the box holds.
+    Send = lucide!("arrow-up"),
     /// The button that opens Settings.
     Settings = lucide!("settings-2"),
+    /// The message box's button, where it stops the turn.
+    Stop = own!(r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#),
     /// A terminal's pane, and a thread whose terminal is open.
     Terminal = lucide!("square-terminal"),
-    /// A file a commit takes, among those it may.
+    /// A choice ticked, of a question that takes several, and a file a commit takes, among those it may.
     Ticked = lucide!("square-check"),
     /// A group of rows shown, which a click puts away.
     Unfolded = lucide!("chevron-down"),
@@ -102,7 +114,7 @@ icons! {
     Unknown = lucide!("circle-question-mark"),
     /// A thread with a reply not yet read.
     Unread = own!(r#"<circle cx="8" cy="8" r="3" fill="currentColor" stroke="none"/>"#),
-    /// A file a commit leaves out.
+    /// A choice not ticked, of a question that takes several, and a file a commit leaves out.
     Unticked = lucide!("square"),
     /// The button that opens Usage.
     Usage = lucide!("chart-no-axes-column"),

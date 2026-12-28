@@ -191,7 +191,7 @@ pub fn row(
         .gap(UNIT * 4.)
         .child(div().min_w_0().flex_1().truncate().child(name))
         .children(said);
-    let row = parts::tall_row(on, cx).id(id).flex_none().mx(INSET).child(first);
+    let row = parts::entry(on, cx).id(id).flex_none().mx(INSET).child(first);
     if on == Lit::Off { row } else { row.cursor_pointer() }
 }
 
