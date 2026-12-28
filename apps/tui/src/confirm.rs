@@ -7,7 +7,7 @@ use crate::click::Click;
 use crate::fit::columns;
 use crate::keys::{key_named, press};
 use crate::keys_line::{self, KeysLine, Line};
-use crate::theme::{fill, mixed, painted};
+use crate::theme::{fill, mixed};
 use lithium_client::confirm::Choosing;
 pub use lithium_client::confirm::KEYS;
 use opentui::input::{KeyEvent, KeyEventKind};
@@ -42,7 +42,7 @@ pub struct Fills {
 
 impl Fills {
     pub fn of(theme: &Theme) -> Self {
-        let (ground, text, fill) = (painted(theme).background, theme.foreground, fill());
+        let (ground, text, fill) = (theme.background, theme.foreground, fill());
         Self {
             marked: Style::new().fg(fill.ink).bg(fill.ground),
             other: Style::new().fg(text).bg(mixed(ground, text, FILL)),

@@ -920,7 +920,7 @@ impl Page {
         };
         let theme::Fill { ground: fill, ink } = match primary {
             // The theme keeps the error color legible on the page, so the page's color is legible on it.
-            Primary::Halt(_) => theme::Fill { ground: theme.error, ink: theme::painted(&theme).background },
+            Primary::Halt(_) => theme::Fill { ground: theme.error, ink: theme.background },
             _ => theme::fill(),
         };
         // A send that cannot go yet is the same button faded into the box.

@@ -501,10 +501,7 @@ fn show(
     };
     let keys = state.as_deref().map_or_else(lithium_client::keys::Keys::defaults, lithium_client::keys::Keys::in_state);
     let visibility = state.as_deref().map_or_else(StoredToolCalls::kept_nowhere, StoredToolCalls::in_state);
-    let look = match &state {
-        Some(state) => theme::Look::in_state(state, home.as_deref().map(Path::new)),
-        None => theme::Look::kept_nowhere(),
-    };
+    let look = theme::Look::new(theme::Display::Terminal, state.as_deref(), home.as_deref().map(Path::new));
     screen::build(
         app,
         on,

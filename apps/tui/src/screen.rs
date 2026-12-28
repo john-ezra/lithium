@@ -96,8 +96,6 @@ pub enum StartPage {
 /// keyboard to the next widget while the keys stay where they were, is never wanted: Tab is what has the keys takes it.
 pub fn app_options() -> AppOptions {
     let mut options = AppOptions::default().with_title("Lithium");
-    // Asked for before the interface starts, so that its first frame is drawn in them.
-    options.palette_size = theme::COLORS;
     options.tab_focus = false;
     // Quit goes through the key table and the unsent work check, including after a shell exits.
     options.exit_on_ctrl_c = false;
@@ -419,8 +417,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, _, _| screen.borrow_mut().redraw(cx.app())
     });
-    app.on_color_scheme(|cx| cx.app().refresh_palette());
-    app.on_palette({
+    app.on_theme_mode({
         let screen = screen.clone();
         move |cx, _| screen.borrow_mut().retheme(cx.app())
     });

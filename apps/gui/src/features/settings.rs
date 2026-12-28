@@ -209,7 +209,6 @@ impl Settings {
                 let page = General {
                     theme,
                     themes: &themes,
-                    own_colors: "Desktop",
                     notifications,
                     profile,
                     presets: &presets,
