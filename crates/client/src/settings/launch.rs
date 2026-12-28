@@ -94,7 +94,7 @@ fn launch_label(account: &Account) -> String {
 }
 
 /// What is said of an entry that is a proxy connection's: it has no login or arguments of its own, and is named,
-/// switched and removed as its connection is, under Settings > Providers > Proxies.
+/// switched and removed as its connection is, under Proxies in the machine’s settings.
 pub const THROUGH: &str = "Runs through a proxy";
 
 fn removal_question(account: &Account) -> String {

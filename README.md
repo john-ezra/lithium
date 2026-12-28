@@ -34,7 +34,7 @@ Your installer fails on macOS. You have a copy of the repository on your Linux d
 
 ## On one machine or several
 
-- **Provider accounts.** Add separate Claude and Codex logins and reconnect them on any linked machine from [Settings > Accounts](docs/TECHNICAL.md#choosing-providers).
+- **Provider accounts.** Add separate Claude and Codex logins and reconnect them on any linked machine from [Accounts in the machine’s settings](docs/TECHNICAL.md#choosing-providers).
 - **Proxy routing.** [Connect a proxy](docs/TECHNICAL.md#choosing-providers) on each machine. Choose it per thread, prefer it for new threads or require it for all Claude and Codex model requests.
 - **Skills & Instructions.** Share one [agent library](docs/TECHNICAL.md#agent-configuration) across machines and link it into each enabled provider's native paths.
 - **Work in parallel.** Give each conversation its own Git worktree with an optional setup command.
@@ -116,12 +116,12 @@ In the message box, type `/` for conversation commands (`/model`, `/side`, `/com
 
 ## Connect your machines
 
-Open **Settings > Machines**, or search with `Leader f f`, to form a group with another computer or join an existing group.
+Open **Settings > Group > Members & roles**, or search with `Leader f f`, to form a group with another computer or join an existing group.
 
 Connect only your own machines: full members can run agents with the accounts signed in on other machines, and [Anthropic's terms](https://www.anthropic.com/legal/consumer-terms) forbid letting anyone else use yours.
 
 - **Hub.** Pick a machine that usually stays online. It manages group settings, passes along update requests and introduces machines for direct work. Open connections stay usable if the hub goes offline.
-- **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account. To join a group, request access once. Approve the device and its role in **Settings > Machines** on any Controller or machine set to Both. Pairing finishes automatically.
+- **Tailscale.** Recommended. Finds Lithium on devices signed in to your own Tailscale account. To join a group, request access once. Approve the device and its role in **Settings > Group > Members & roles** on any Controller or machine set to Both. Pairing finishes automatically.
 - **Local network.** Shares a one-time pairing link valid for five minutes via **Create pairing link** in search.
 - **Machine kinds.** New members default to **Worker**. Set a laptop to **Controller** to send work without local agents, a build box to **Worker** for delegated tasks, or **Both** to host projects and start threads. See [machine kinds](docs/TECHNICAL.md#what-a-machine-is-for).
 
@@ -131,7 +131,7 @@ Connect only your own machines: full members can run agents with the accounts si
 - Fork from a reply, open a side chat, or switch providers mid-thread with conversation handoff.
 - Track usage limits, loaded skills, and [tokens and estimated API cost](docs/TECHNICAL.md#tokens-and-cost) across machines with `/usage`.
 - Split, resize, move, and zoom panes per thread under `Leader w`, and run multiple persistent terminals per thread.
-- Connect Linear once for the group in **Settings > Linear** to link and manage issues.
+- Connect Linear once for the group in **Settings > Group > Linear** to link and manage issues.
 - Add a project to another machine with its private files and setup command, from the machine picker of a new thread.
 - Sync selected Git-ignored project files across checkouts and store missing secrets through a masked dialog in **Settings > Projects**.
 - Schedule recurring agent prompts in **Settings > Scheduled tasks**.

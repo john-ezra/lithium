@@ -401,7 +401,10 @@ impl Owner {
                 self.discard(at);
                 Notice::Gone { at, last }
             }
-            daemons::Notice::Went(machine) => Notice::Went(machine),
+            daemons::Notice::Went(machine) => {
+                self.daemons.retire(machine);
+                Notice::Went(machine)
+            }
         };
         self.tell(told);
     }

@@ -1063,7 +1063,7 @@ main() {
         if [ -n "$bundle" ]; then
             fail "this machine follows $kept. Download its $kept desktop installer or change channels in Settings first."
         elif moving || [ "$owner" != mise ]; then
-            fail "this machine follows $kept. Use the $kept install command or choose $channel in Settings > Updates first."
+            fail "this machine follows $kept. Use the $kept install command or choose $channel in Settings > This machine > Updates first."
         fi
     fi
     if [ "$owner" = mise ] && [ "$action" != plan ]; then
@@ -1195,7 +1195,7 @@ Check the error above, then run this again or $daemon service install --keep-set
     fi
     awk 'NR>1 { print "  " $1 " " $2 }' "$stage/selected"
     if changing_channel; then
-        printf 'Settings > Updates and lithium update install each package from a %s release that comes after it.\n' "$channel"
+        printf 'Settings > This machine > Updates and lithium update install each package from a %s release that comes after it.\n' "$channel"
     fi
     if moving; then
         printf 'Lithium is held by %s now, and no longer by %s.\n' "$(named "$owner")" "$(named "$holder")"

@@ -23,6 +23,8 @@ mod limits;
 mod listing;
 mod look;
 mod measure;
+#[cfg(target_os = "macos")]
+mod menu;
 mod notify;
 mod opener;
 mod panes;
@@ -129,6 +131,8 @@ fn main() -> ExitCode {
     maintain_installation();
     gpui_platform::application().with_assets(parts::Icons).run(move |cx: &mut App| {
         gpui_component::init(cx);
+        #[cfg(target_os = "macos")]
+        menu::start(cx);
         reopen::start(&places, resumed, cx);
         look::start(&places, cx);
         preferences::start(places.state.as_deref(), cx);

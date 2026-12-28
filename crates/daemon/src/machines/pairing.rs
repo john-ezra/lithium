@@ -30,7 +30,7 @@ pub(super) async fn connect(address: SocketAddr) -> Result<TcpStream, String> {
 // A peer that speaks an older pairing protocol also closes without a reply.
 pub(super) fn no_reply(address: SocketAddr, check: &str) -> String {
     format!(
-        "{address} closed the connection. Compare the running versions in Settings > Updates. \
+        "{address} closed the connection. Compare versions under Updates in each machine’s settings. \
          Stable and Dev can be incompatible. After changing channels, install the update. {check}"
     )
 }

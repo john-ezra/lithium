@@ -1,8 +1,9 @@
-use super::{List, ListChoice, Page, PageContext, Parked};
+use super::{List, ListChoice, Page, PageContext, Parked, Presentation};
 use crate::click::RowClick;
 use lithium_client::data::{ThreadPlace, ThreadSummary};
 use lithium_client::family::Family;
 use lithium_client::group::GroupKey;
+use lithium_client::keys::Hint;
 use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot, first, row_shown};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;
@@ -192,10 +193,6 @@ impl List {
         self.window.follow();
     }
 
-    pub(super) fn cursor(&self) -> Option<Spot> {
-        self.rows.cursor
-    }
-
     pub(super) fn current_draft(&self) -> DraftId {
         self.rows.aside.current
     }
@@ -212,14 +209,11 @@ impl List {
         chosen.and_then(choice)
     }
 
-    pub(super) fn enter_hint(&self) -> Option<&'static str> {
-        match self.rows.cursor {
-            _ if self.rows.archive || !self.lists_projects() => None,
-            Some(Spot::Project(_)) => Some("open project"),
-            Some(Spot::Settled) if self.rows.settled_open => Some("hide settled"),
-            Some(Spot::Settled) => Some("show settled"),
-            _ => Some("open"),
+    pub fn listed_keys(&self) -> Vec<Hint> {
+        if matches!(self.live(), Presentation::Prompt | Presentation::Confirmation) {
+            return self.named.all();
         }
+        self.rows.listing(&self.copy.read(), &self.family()).navigation_keys(self.rows.cursor)
     }
 
     pub(super) fn point_row(&mut self, row: RowClick) -> bool {

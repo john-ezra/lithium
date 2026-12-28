@@ -5,14 +5,13 @@
 //! run from the page; the row actions and their answers are in [`actions`].
 
 mod actions;
-mod browse;
 mod prompts;
 mod rename;
 mod rows;
 
 use crate::daemons::{Daemons, Link};
 use crate::feature::KeyState;
-use crate::feature::{Ask, Feature, Heard, Place, View, Word};
+use crate::feature::{Ask, Feature, Heard, Place, Remark, SaidIn, View, Word};
 use crate::keys::{self, Command, Hint};
 use crate::listing::Listed;
 use crate::look::{self, UNIT};
@@ -23,11 +22,10 @@ use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
     MouseButton, ParentElement, Pixels, Render, ScrollHandle, Styled, Subscription, Window, canvas, div, px,
 };
-use gpui_component::input::{InputEvent, InputState};
+use gpui_component::input::InputState;
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
-use lithium_client::keys::Placed;
 use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::unsent::{DraftOf, has_draft};
@@ -45,15 +43,13 @@ pub struct Threads {
     chosen_place: Option<(ThreadAt, ThreadPlace)>,
     archive: bool,
     settled_open: bool,
-    said: Option<Said>,
+    said: Option<Remark>,
     awaiting: HashMap<Ticket, Awaiting>,
     /// The threads asked to be deleted, until their daemon answers.
     deleting: HashSet<ThreadAt>,
     /// The settled threads archived together, told of in one line once each has its answer.
     shelving: Option<lithium_client::listing::Shelving>,
     scroll: ScrollHandle,
-    /// Of the folders listed under the field of a project being added.
-    folders: ScrollHandle,
     /// The column's width as last laid out, which says whether a row's state is told in a word beside its mark.
     wide: Pixels,
     /// Whether it has the keys.
@@ -65,18 +61,10 @@ pub struct Threads {
     /// Whether it took the keys from the page for one menu or question, as the terminal's screen covers the page with
     /// it, and so gives them back once that is answered.
     acting: bool,
-    /// What it asks the user in place, and the field a name or a folder is typed into.
+    /// What it asks the user in place, and the field a name is typed into.
     asking: Option<Asking>,
     input: Entity<InputState>,
-    /// The folders of the machine a project is being added on, under the field its path is typed into.
-    browser: Option<browse::Browser>,
-    _focus: [Subscription; 3],
-}
-
-/// What its status line says, at its foot.
-struct Said {
-    text: String,
-    refusing: bool,
+    _focus: [Subscription; 2],
 }
 
 /// How wide the column is for each state to be told in a word beside its mark: the terminal's 48 columns.
@@ -243,18 +231,7 @@ impl Threads {
     }
 
     fn say(&mut self, text: String, refusing: bool) {
-        self.said = Some(Said { text, refusing });
-    }
-
-    /// The hint for enter, where enter does something on the row chosen.
-    fn enter_hint(&self, cx: &App) -> Option<&'static str> {
-        match self.cursor {
-            _ if self.archive || Daemons::global(cx).snapshot().list().projects.is_empty() => None,
-            Some(Spot::Project(_)) => Some("open project"),
-            Some(Spot::Settled) if self.settled_open => Some("hide settled"),
-            Some(Spot::Settled) => Some("show settled"),
-            _ => Some("open"),
-        }
+        self.said = Some(if refusing { text.into() } else { Remark::done(text) });
     }
 }
 
@@ -329,28 +306,15 @@ impl View for Threads {
         }
     }
 
-    /// Enter's own word first, then the commands the table places on the list's keys line.
-    fn hints(&self, cx: &App) -> Vec<Hint> {
-        if let Some(asking) = self.asking_hints(cx) {
-            return asking;
-        }
-        let enter = self.enter_hint(cx);
-        let bindings = keys::bindings(cx);
-        let works = |command: Command| self.works(command, cx);
-        let commands = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::List);
-        let commands = commands.filter_map(|entry| {
-            // The list of commands is the shell's to show, whatever row is chosen.
-            let shells = entry.command == Command::Commands;
-            let does = if shells { entry.hint } else { self.word(entry.command, cx)? };
-            (enter != Some(does)).then(|| bindings.hint(entry.command, does, works)).flatten()
-        });
-        let rows = self.archive || !Daemons::global(cx).snapshot().list().projects.is_empty();
-        let before = enter.map(|does| Hint::own("enter", does)).into_iter().chain([Hint::own("esc", "back")]);
-        let after = rows.then(|| Hint::own("↑↓", "choose")).into_iter();
-        before.chain(commands).chain(after).collect()
+    fn hints(&self, _cx: &App) -> Vec<Hint> {
+        self.asking_hints().unwrap_or_default()
     }
 
-    /// The field, while it asks for a name or a folder.
+    fn listed_keys(&self, cx: &App) -> Vec<Hint> {
+        self.asking_hints().unwrap_or_else(|| self.listing(&Listed::of(cx), cx).navigation_keys(self.cursor))
+    }
+
+    /// The field, while it asks for a name.
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
         Some(if self.typing() { self.input.focus_handle(cx) } else { self.focus.clone() })
     }
@@ -359,9 +323,8 @@ impl View for Threads {
         KeyState { asking: self.asking.is_some(), ..KeyState::default() }
     }
 
-    /// A name or a folder asked for, as the terminal's list counts what it asks.
     fn has_input(&self, _cx: &App) -> bool {
-        self.asking.is_some_and(|asking| asking.types())
+        self.typing()
     }
 
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
@@ -382,7 +345,7 @@ impl View for Threads {
                 cx.notify();
             }
             Heard::Notice(Notice::Answered { ticket, outcome, last }) => {
-                if self.answered(*ticket, outcome, *last, window, cx) {
+                if self.answered(*ticket, outcome, *last, cx) {
                     cx.notify();
                 }
             }
@@ -390,8 +353,7 @@ impl View for Threads {
                 self.rows_moved(cx);
                 cx.notify();
             }
-            Heard::Word(Word::FirstFolder(on)) => self.first_folder(*on, window, cx),
-            Heard::Word(Word::FirstProject(project)) => {
+            Heard::Word(Word::SelectProject(project)) => {
                 let read = Listed::of(cx);
                 let group = project.map_or(lithium_client::group::GroupKey::NoProject, |at| read.group_of(at));
                 self.cursor = Some(Spot::Project(group));
@@ -416,8 +378,8 @@ impl View for Threads {
                 }
                 cx.notify();
             }
-            Heard::Word(Word::Say(crate::feature::SaidIn::List, said)) => {
-                self.say(said.clone(), true);
+            Heard::Word(Word::Say(SaidIn::List(tone), said)) => {
+                self.said = Some(Remark { said: said.clone(), tone: *tone });
                 cx.notify();
             }
             Heard::Word(Word::Organize(at, change)) => self.organize_one(*at, change.clone(), cx),
@@ -430,7 +392,6 @@ impl View for Threads {
 impl Feature for Threads {
     const PLACE: Place = Place::Threads;
 
-    /// It hears itself take the keys and give them up, before the shell asks what its keys line names.
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         // GPUI tells of focus while it draws, when a notice to draw again goes unheard, so it is sent once it is done.
@@ -454,16 +415,11 @@ impl Feature for Threads {
             threads.said = None;
             threads.acting &= threads.questioned;
             if !threads.questioned {
-                (threads.asking, threads.browser) = (None, None);
+                threads.asking = None;
             }
             cx.defer_in(window, |_, _, cx| cx.notify());
         });
         let input = cx.new(|cx| InputState::new(window, cx));
-        let typed = cx.subscribe_in(&input, window, |threads, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                threads.typed(window, cx);
-            }
-        });
         Self {
             focus,
             cursor: None,
@@ -476,16 +432,14 @@ impl Feature for Threads {
             deleting: HashSet::new(),
             shelving: None,
             scroll: ScrollHandle::new(),
-            folders: ScrollHandle::new(),
             wide: px(0.),
             keyed: false,
             confirming: None,
             questioned: false,
             acting: false,
             asking: None,
-            browser: None,
             input,
-            _focus: [taken, given, typed],
+            _focus: [taken, given],
         }
     }
 }

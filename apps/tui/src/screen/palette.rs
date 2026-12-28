@@ -91,7 +91,7 @@ impl Screen {
         if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
             self.put_away(app);
         }
-        // The keys view lists the keys of what it goes over as they are drawn.
+        // The keys view needs the current selection and any keys a prompt displays.
         self.flush(app);
         // Asked before the view covers it, since what works depends on what has the keyboard.
         let (which, palette) = if command == Command::Keys {
@@ -129,7 +129,7 @@ impl Screen {
     pub(super) fn keys_here(&self) -> KeysOrigin {
         let (heading, hints) = match self.stack().keys() {
             Layer::Dialog(kind) => self.dialogs.borrow().get(kind).keys(),
-            Layer::Column(Column::Threads) => (Here::List.heading(), self.list.named.all()),
+            Layer::Column(Column::Threads) => (Here::List.heading(), self.list.listed_keys()),
             Layer::Column(Column::Details) => (Here::Details.heading(), details::HINTS.to_vec()),
             Layer::Pane(Companion::Child(id))
                 if let Some(child) = self.child(id)
