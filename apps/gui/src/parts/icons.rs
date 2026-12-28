@@ -70,16 +70,18 @@ icons! {
     Changes = lucide!("diff"),
     /// A side chat's pane.
     Chat = lucide!("messages-square"),
-    /// What is folded shut, and what opens to something more.
-    Closed = lucide!("chevron-right"),
+    /// A task that is done, and a copy just taken.
+    Check = lucide!("check"),
+    /// A command of the agent's: a step that ran one, and one it left running.
+    Command = lucide!("terminal"),
     /// What copies something.
     Copy = lucide!("copy"),
-    /// The thing at hand in the agent's list of its work.
-    Current = lucide!("circle-dot"),
     /// A thread being deleted.
     Deleting = lucide!("trash"),
-    /// What is done: a thing in the agent's list, a copy just taken.
-    Done = lucide!("check"),
+    /// The task being done: [`Icon::Ring`] with a dot in it.
+    Doing = own!(
+        r#"<circle cx="8" cy="8" r="5.25"/><circle cx="8" cy="8" r="2.25" fill="currentColor" stroke="none"/>"#
+    ),
     /// A step that changed a file.
     Edit = lucide!("pencil"),
     /// A pane with nothing in it yet.
@@ -88,21 +90,29 @@ icons! {
     Failed = lucide!("circle-x"),
     /// A file's pane.
     File = lucide!("file-text"),
+    /// What shows more when chosen, while that is hidden, and what opens to something more.
+    Folded = lucide!("chevron-right"),
+    /// A linked issue.
+    Issue = lucide!("circle-check"),
     /// The agent's list of its work.
     List = lucide!("list-todo"),
-    /// What is folded open.
-    Opened = lucide!("chevron-down"),
-    /// A thing in the agent's list not yet begun.
-    Pending = lucide!("circle"),
+    /// A pull request that was merged.
+    Merged = lucide!("git-merge"),
+    /// Beside the figure of a limit that is nearly spent, or of a context that is filling.
+    Near = lucide!("triangle-alert"),
     /// The choice picked, of a question that takes one.
     Picked = lucide!("check"),
-    /// A pull request's pane.
+    /// A pull request's pane, and a pull request that is open.
     PullRequest = lucide!("git-pull-request"),
+    /// A pull request that was closed unmerged.
+    PullRequestClosed = lucide!("git-pull-request-closed"),
+    /// A pull request still a draft.
+    PullRequestDraft = lucide!("git-pull-request-draft"),
     /// What takes a thing off a draft.
     Remove = lucide!("x"),
     /// The message box's button, where it has the daemon go on with the messages it holds.
     Resume = lucide!("play"),
-    /// The ring a working thread's arc turns on.
+    /// The ring a working thread's arc turns on, and a task yet to start.
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
     /// The message box's button, where it saves the edit of a waiting message.
     Save = lucide!("check"),
@@ -110,9 +120,13 @@ icons! {
     Send = lucide!("arrow-up"),
     /// The button that opens Settings.
     Settings = lucide!("settings-2"),
+    /// Beside the figure of a limit that is spent, or of a context all but full.
+    Spent = lucide!("octagon-alert"),
+    /// The row that opens a new pane.
+    Split = lucide!("columns-2"),
     /// The message box's button, where it stops the turn.
     Stop = own!(r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#),
-    /// A terminal's pane, a thread whose terminal is open, and a step that ran a command.
+    /// A terminal's pane, and a thread whose terminal is open.
     Terminal = lucide!("square-terminal"),
     /// A step the agent thought in.
     Thought = lucide!("lightbulb"),
@@ -120,6 +134,8 @@ icons! {
     Ticked = lucide!("square-check"),
     /// A step that used a tool.
     Tool = lucide!("wrench"),
+    /// What shows more when chosen, while that shows.
+    Unfolded = lucide!("chevron-down"),
     /// A thread whose standing is not known.
     Unknown = lucide!("circle-question-mark"),
     /// A thread with a reply not yet read.

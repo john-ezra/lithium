@@ -344,7 +344,7 @@ fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut 
             let mark = Mark::Code(id, at);
             let conversation = conversation.clone();
             let lit = if marked == Some(mark) { Lit::Marked } else { Lit::No };
-            let (drawn, word) = if copied == Some(mark) { (Icon::Done, "copied") } else { (Icon::Copy, "copy") };
+            let (drawn, word) = if copied == Some(mark) { (Icon::Check, "copied") } else { (Icon::Copy, "copy") };
             parts::card_action(drawn, word, lit, cx).id(("copy", at)).on_click(move |_, _, cx| {
                 _ = conversation.update(cx, |conversation, cx| conversation.copy_code(id, at, cx));
             })
@@ -566,12 +566,12 @@ impl Line {
 
     /// The mark after the words of a line that is open.
     pub(super) fn opened(&self) -> gpui::Svg {
-        parts::small_icon(Icon::Opened, self.aside)
+        parts::small_icon(Icon::Unfolded, self.aside)
     }
 
     /// The icon that leads a line which opens to more: folded shut, or open.
     pub(super) fn fold(opened: bool) -> Icon {
-        if opened { Icon::Opened } else { Icon::Closed }
+        if opened { Icon::Unfolded } else { Icon::Folded }
     }
 }
 
@@ -605,7 +605,7 @@ fn printed(cx: &App) -> Div {
 /// The icon of a call, by what the thread holds of what it was given: a command, a change to files, or a tool.
 fn call_icon(call: &Item) -> Icon {
     match call.input {
-        Some(Input::Command { .. }) => Icon::Terminal,
+        Some(Input::Command { .. }) => Icon::Command,
         Some(Input::Edit { .. }) => Icon::Edit,
         Some(Input::Tool { .. }) | None => Icon::Tool,
     }
@@ -721,9 +721,9 @@ fn call(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversat
 /// The icon of a thing in the agent's list, by how it stands.
 fn todo_icon(state: TodoState) -> Icon {
     match state {
-        TodoState::Done => Icon::Done,
-        TodoState::InProgress => Icon::Current,
-        TodoState::Pending => Icon::Pending,
+        TodoState::Done => Icon::Check,
+        TodoState::InProgress => Icon::Doing,
+        TodoState::Pending => Icon::Ring,
     }
 }
 
@@ -794,7 +794,7 @@ fn setup(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversa
     };
     let line = Line::new(drawing.lit(Mark::Step(item.id)), item.state != ItemState::Complete, joined, cx);
     let row = line
-        .row(Icon::Terminal, cx)
+        .row(Icon::Command, cx)
         .child(line.said(&said))
         .children(whole.then(|| line.opened()))
         .children((item.state == ItemState::Open).then(|| at_work(cx)))

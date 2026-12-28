@@ -73,7 +73,7 @@ fn card(task: &Task, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyEl
         Lit::Marked => (colors.foreground, colors.foreground, colors.foreground),
         _ => (tones.rest, colors.muted, tones.note),
     };
-    let opens = child.map(|_| parts::small_icon(Icon::Closed, note));
+    let opens = child.map(|_| parts::small_icon(Icon::Folded, note));
     let head = parts::card_head(cx)
         .child(parts::mark(stands(task), cx))
         .child(
