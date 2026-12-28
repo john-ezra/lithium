@@ -354,15 +354,36 @@ impl Projects {
 
     /// The repository on GitHub of each project's folder, where it has one.
     pub(crate) fn repositories(&self, git: &Git) -> impl Future<Output = Vec<ProjectRepository>> + Send + 'static {
+        const CONCURRENT: usize = 16;
         let (projects, ()) = self.listed(|| ());
         let git = git.clone();
         async move {
-            let mut repositories = Vec::with_capacity(projects.len());
-            for project in projects {
-                let repository = git.repository(Path::new(&project.folder)).await;
-                repositories.push(ProjectRepository { project: project.id, repository });
+            let count = projects.len();
+            if count == 0 {
+                return Vec::new();
             }
-            repositories
+            let mut results: Vec<Option<ProjectRepository>> = (0..count).map(|_| None).collect();
+            let mut pending = projects.into_iter().enumerate();
+            let mut running = tokio::task::JoinSet::new();
+            let spawn = |running: &mut tokio::task::JoinSet<_>, index, project: Project| {
+                let git = git.clone();
+                running.spawn(async move {
+                    let repository = git.repository(Path::new(&project.folder)).await;
+                    (index, ProjectRepository { project: project.id, repository })
+                });
+            };
+            for (index, project) in pending.by_ref().take(CONCURRENT) {
+                spawn(&mut running, index, project);
+            }
+            while let Some(joined) = running.join_next().await {
+                if let Ok((index, entry)) = joined {
+                    results[index] = Some(entry);
+                }
+                if let Some((index, project)) = pending.next() {
+                    spawn(&mut running, index, project);
+                }
+            }
+            results.into_iter().flatten().collect()
         }
     }
 
@@ -516,5 +537,38 @@ mod tests {
 
         assert_eq!((loaded.title.as_str(), loaded.added, loaded.active), ("site", None, None));
         assert!(reopened.active.is_some_and(|active| active > 0), "{reopened:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repositories_resolves_projects_in_their_original_order() {
+        let directory = TestDirectory::new();
+        let standing = watch::channel(Standing::default()).1;
+        let projects = Projects::open(directory.beside("projects.json"), ListSender::new(16), standing).unwrap();
+        let mut folders = Vec::new();
+        for index in 0..6 {
+            let folder = directory.beside(&format!("p-{index}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let folder = lithium_protocol::canonical(folder).unwrap();
+            if index % 2 == 0 {
+                crate::git::tests::git(&folder, &["init", "--quiet", "--initial-branch=main"]);
+                crate::git::tests::git(
+                    &folder,
+                    &["remote", "add", "origin", &format!("https://github.com/org/repo-{index}.git")],
+                );
+            }
+            folders.push(folder.to_str().unwrap().to_owned());
+        }
+        let (created, _) = projects.of_folders(folders.iter().map(String::as_str)).unwrap();
+
+        let resolved = projects.repositories(&Git::with_settings("/dev/null")).await;
+
+        let expected: Vec<(ProjectId, Option<String>)> = created
+            .iter()
+            .enumerate()
+            .map(|(index, project)| (project.id, (index % 2 == 0).then(|| format!("github.com/org/repo-{index}"))))
+            .collect();
+        let actual: Vec<(ProjectId, Option<String>)> =
+            resolved.into_iter().map(|entry| (entry.project, entry.repository)).collect();
+        assert_eq!(actual, expected);
     }
 }

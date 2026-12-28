@@ -113,6 +113,8 @@ struct Connection<'d, W> {
     /// Held by the search last asked for; the next one asked drops it, which stops the earlier and replies to it as
     /// overtaken.
     searching: Option<oneshot::Sender<std::convert::Infallible>>,
+    /// Held by the file listing last asked for; the next one asked drops it, which replies to the earlier as overtaken.
+    listing_files: Option<oneshot::Sender<std::convert::Infallible>>,
 }
 
 /// A start carried out on its own, and the thread made or why not.
@@ -163,6 +165,7 @@ impl<'d, W> Connection<'d, W> {
             reading: JoinSet::new(),
             diffing: None,
             searching: None,
+            listing_files: None,
         }
     }
 

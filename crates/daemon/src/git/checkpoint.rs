@@ -5,6 +5,7 @@
 use super::diff::Deadline;
 use super::{CommandOutput, Git, PRINTED, Purpose, STATUS_PRINTED, actions::Scratch};
 use lithium_protocol::os_string;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 #[cfg(test)]
@@ -14,7 +15,7 @@ use std::time::{Duration, SystemTime};
 const CHECKPOINT_LIMIT: Duration = Duration::from_secs(30);
 
 /// Nothing that would tie this index to the user's, or hide a file's change from `git add -A`.
-const INDEX_SETTINGS: [&str; 10] = [
+pub(super) const INDEX_SETTINGS: [&str; 10] = [
     "-c",
     "sparse.expectFilesOutsideOfPatterns=false",
     "-c",
@@ -189,10 +190,17 @@ impl Git {
     }
 
     pub(crate) async fn forget_checkpoints(&self, folder: &Path, references: &[String]) {
-        for reference in references {
-            let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
-            let _ = self.run(folder, purpose, PRINTED, ["update-ref", "-d", reference]).await;
-        }
+        let mut seen = HashSet::new();
+        let deleting: String = references
+            .iter()
+            .filter(|reference| {
+                reference.starts_with("refs/lithium/checkpoints/")
+                    && !reference.contains(['\0', '\n'])
+                    && seen.insert(reference.as_str())
+            })
+            .map(|reference| format!("delete {reference}\0\0"))
+            .collect();
+        self.delete_checkpoints(folder, &deleting).await;
     }
 
     pub(crate) async fn forget_all_checkpoints(&self, places: &[&Path], prefix: &str) {
@@ -210,16 +218,21 @@ impl Git {
                 .filter(|reference| reference.strip_prefix(prefix).is_some_and(named))
                 .map(|reference| format!("delete {reference}\0\0"))
                 .collect();
-            if deleting.is_empty() {
-                return;
-            }
-            let Ok(scratch) = Scratch::new() else { return };
-            let file = scratch.0.join("deleting");
-            let Ok(input) = std::fs::write(&file, deleting).and_then(|()| std::fs::File::open(&file)) else { return };
-            let deletion = ["update-ref", "--no-deref", "-z", "--stdin"];
-            let _ = self.output_fed(place, purpose(), PRINTED, deletion, &[], Some(input)).await;
+            self.delete_checkpoints(place, &deleting).await;
             return;
         }
+    }
+
+    async fn delete_checkpoints(&self, folder: &Path, deleting: &str) {
+        if deleting.is_empty() {
+            return;
+        }
+        let Ok(scratch) = Scratch::new() else { return };
+        let file = scratch.0.join("deleting");
+        let Ok(input) = std::fs::write(&file, deleting).and_then(|()| std::fs::File::open(&file)) else { return };
+        let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
+        let deletion = ["update-ref", "--no-deref", "-z", "--stdin"];
+        let _ = self.output_fed(folder, purpose, PRINTED, deletion, &[], Some(input)).await;
     }
 }
 
@@ -246,7 +259,7 @@ fn removed(printed: &str, mark: &str) -> bool {
 
 /// The copy's time is a whole second before the index's own, so that Git still reads a file changed in the same second
 /// as changed.
-fn reusable(index: &Path, own: &Path) -> Option<SystemTime> {
+pub(super) fn reusable(index: &Path, own: &Path) -> Option<SystemTime> {
     let modified = std::fs::metadata(index).and_then(|metadata| metadata.modified()).ok()?;
     let millis = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis().checked_sub(1)?;
     let seconds = u64::try_from(millis / 1000).ok().filter(|seconds| *seconds > 0)?;
@@ -254,7 +267,7 @@ fn reusable(index: &Path, own: &Path) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
-fn stamped(own: &Path, stamp: SystemTime) -> bool {
+pub(super) fn stamped(own: &Path, stamp: SystemTime) -> bool {
     std::fs::File::options().write(true).open(own).and_then(|file| file.set_modified(stamp)).is_ok()
 }
 
@@ -349,5 +362,26 @@ mod tests {
         assert_eq!(diff.since, Since::Turn(ItemId(5)));
         let files: Vec<(&str, Change)> = diff.files.iter().map(|file| (file.path.as_str(), file.change)).collect();
         assert_eq!(files, [("work/second.txt", Change::Added)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn forgetting_checkpoints_batches_deletions_tolerates_missing_and_duplicates_and_leaves_branches() {
+        let directory = TestDirectory::new();
+        let (top, work) = repository(&directory);
+        let git_runs = Git::with_settings("/dev/null");
+        let kept = "refs/lithium/checkpoints/other/1".to_owned();
+        let first = "refs/lithium/checkpoints/test/1".to_owned();
+        let second = "refs/lithium/checkpoints/test/2".to_owned();
+        let missing = "refs/lithium/checkpoints/test/99".to_owned();
+        for reference in [&kept, &first, &second] {
+            git(&top, &["update-ref", reference, "HEAD"]);
+        }
+
+        git_runs
+            .forget_checkpoints(&work, &[first.clone(), first, missing, second, "refs/heads/main".to_owned()])
+            .await;
+
+        assert_eq!(git(&top, &["for-each-ref", "--format=%(refname)", "refs/lithium/checkpoints/"]), kept);
+        assert_eq!(git(&top, &["for-each-ref", "--format=%(refname)", "refs/heads/"]), "refs/heads/main");
     }
 }

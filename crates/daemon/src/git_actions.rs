@@ -8,8 +8,8 @@ use crate::sync::SyncQueue;
 use crate::thread::Thread;
 use crate::writer::{WriteRequest, Writers};
 use lithium_protocol::{
-    Ended, Failure, GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, PullRequestLink, PullRequestState,
-    Streamed, Thread as Snapshot,
+    ChangedFile, Ended, Failure, GitAct, GitAction, GitDone, GitStatus, ItemKind, LinkSource, PullRequestLink,
+    PullRequestState, Streamed, Thread as Snapshot,
 };
 use prompts::{CommitAsked, PrAsked, Style};
 use std::path::{Path, PathBuf};
@@ -56,7 +56,7 @@ pub(crate) async fn tell_status(
     let told = |said| drop(tell.send(said));
     let failed = |reason| Streamed::End(Ended::Failed(Failure::failed(reason)));
     let refreshing = git.refresh_upstream(folder).await;
-    let first = match status(git, folder, syncing).await {
+    let first = match status(git, folder, syncing, None).await {
         Ok(first) => first,
         Err(reason) => return told(failed(reason)),
     };
@@ -64,7 +64,8 @@ pub(crate) async fn tell_status(
     if let Some(refreshing) = refreshing
         && refreshing.landed().await
     {
-        match status(git, folder, syncing).await {
+        // `git fetch` only updates remote refs and never modifies working-tree files, so reuse the first pass's files.
+        match status(git, folder, syncing, Some(first.files.clone())).await {
             Ok(after) if after != first => told(Streamed::Item(after)),
             Ok(_) => {}
             Err(reason) => return told(failed(reason)),
@@ -76,22 +77,36 @@ pub(crate) async fn tell_status(
 /// A branch whose commit is the head of a pull request merged into the default branch counts nothing ahead of it, since
 /// a squash or a rebase merge never makes the commit part of the default branch. GitHub not answering leaves the pull
 /// request unknown.
-async fn status(git: &Git, folder: &Path, syncing: &SyncQueue) -> Result<GitStatus, String> {
-    let mut status = git.action_status(folder).await?;
-    let (Some(branch), Some(remote)) = (status.branch.clone(), git.primary_remote(folder).await) else {
-        return Ok(status);
+async fn status(
+    git: &Git,
+    folder: &Path,
+    syncing: &SyncQueue,
+    known_files: Option<Vec<ChangedFile>>,
+) -> Result<GitStatus, String> {
+    let mut info = match known_files {
+        Some(files) => {
+            let mut info = git.branch_state_info(folder).await?;
+            info.status.files = files;
+            info
+        }
+        None => git.action_status_info(folder).await?,
     };
-    if status.upstream.is_none() && !git.has(folder, &format!("refs/remotes/{remote}/{branch}")).await {
-        return Ok(status);
+    let status = &mut info.status;
+    let Some(branch) = status.branch.clone() else { return Ok(info.status) };
+    if info.remote.is_none() {
+        return Ok(info.status);
     }
-    let Ok(Some(found)) = github::branch_pull_request(git, folder, &branch).await else { return Ok(status) };
+    if status.upstream.is_none() && !info.remote_branch_exists {
+        return Ok(info.status);
+    }
+    let Ok(Some(found)) = github::branch_pull_request(git, folder, &branch).await else { return Ok(info.status) };
     let snapshot = found.snapshot;
     syncing.looked_up(&found.url, snapshot.state, snapshot.is_draft);
     if status.default_branch && snapshot.state != PullRequestState::Open {
-        return Ok(status);
+        return Ok(info.status);
     }
-    if snapshot.state == PullRequestState::Merged && found.head.is_some() && found.head == git.commit(folder).await {
-        let merged_into_default = match git.default_branch(folder, &remote).await {
+    if snapshot.state == PullRequestState::Merged && found.head.is_some() && found.head == info.head {
+        let merged_into_default = match info.default_branch.as_deref() {
             Some(default) => snapshot.base_branch == default,
             None => DEFAULT_BRANCHES.contains(&snapshot.base_branch.as_str()),
         };
@@ -103,7 +118,7 @@ async fn status(git: &Git, folder: &Path, syncing: &SyncQueue) -> Result<GitStat
         }
     }
     status.pull_request = Some(snapshot.state);
-    Ok(status)
+    Ok(info.status)
 }
 
 struct Run<'a> {
@@ -249,7 +264,8 @@ impl Action<'_> {
         with_branch: bool,
     ) -> Result<Option<Suggestion>, String> {
         let written = message.and_then(own_message);
-        let Some(staged) = self.git.draft(self.folder, files, written.is_none()).await? else { return Ok(None) };
+        let generate = written.is_none();
+        let Some(staged) = self.git.draft(self.folder, files, generate, generate).await? else { return Ok(None) };
         if let Some((subject, body)) = written {
             let branch = with_branch.then(|| feature_branch_name(&subject));
             return Ok(Some(Suggestion { subject, body, branch }));

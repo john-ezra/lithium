@@ -405,10 +405,17 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             }
             ClientMessage::Files(asked) => {
                 let (reply, git) = (asked.replier(request), daemon.git().clone());
+                let (overtaking, overtaken) = oneshot::channel::<std::convert::Infallible>();
+                // The earlier one, if still unanswered, stops and is answered as overtaken as its sender goes.
+                self.listing_files = Some(overtaking);
                 let request::Files { folder, query } = asked;
                 Replying::read(reply, async move {
-                    let (entries, truncated) = crate::files::find(&git, Path::new(&folder), &query).await;
-                    Ok(FileMatches { entries, truncated })
+                    tokio::select! {
+                        (entries, truncated) = crate::files::find(&git, Path::new(&folder), &query) => {
+                            Ok(FileMatches { entries, truncated })
+                        }
+                        _ = overtaken => Err(Failure::overtaken("a newer file search was asked for")),
+                    }
                 })
             }
             ClientMessage::Head(asked) => {

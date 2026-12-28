@@ -373,17 +373,25 @@ impl Context {
         let named = number(arguments, "projectId")?.map(ProjectId);
         let project = named.or_else(|| caller.daemon.thread(caller.thread).map(|thread| thread.project()));
         let daemon = &caller.daemon;
-        let projects = if arguments.contains_key("url") {
-            daemon.projects().repositories(daemon.git()).await
-        } else {
-            Vec::from_iter(with_repository(daemon, project).await)
-        };
-        let connected = match daemon.linear().connected(&projects) {
-            Ok(connected) => Some(connected),
+        let connect = |projects: &[ProjectRepository]| match daemon.linear().connected(projects) {
+            Ok(connected) => Ok(Some(connected)),
             // With no key kept, no project is bound to a team either.
-            Err(refusal) if refusal.reason == Reason::Unauthenticated => None,
-            Err(refusal) => return Err(refused("scope", refusal)),
+            Err(refusal) if refusal.reason == Reason::Unauthenticated => Ok(None),
+            Err(refusal) => Err(refused("scope", refusal)),
         };
+        let own = Vec::from_iter(with_repository(daemon, project).await);
+        let mut connected = connect(&own)?;
+        if let Some(url) = trimmed(arguments, "url", usize::MAX)?
+            && let Some((_, team, _)) = issues::parse_url(&url)
+            && let Some(held) = &connected
+        {
+            let matched = project
+                .is_some_and(|project| held.teams_of(project).iter().any(|bound| bound.eq_ignore_ascii_case(&team)));
+            if !matched {
+                let all = daemon.projects().repositories(daemon.git()).await;
+                connected = connect(&all)?;
+            }
+        }
         Ok(Self { connected, project })
     }
 

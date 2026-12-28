@@ -4,15 +4,17 @@ use crate::daemons::{Daemons, NotSent, Ticket};
 use crate::machine::{FolderAt, Machine, ThreadAt};
 use crate::response::files::FilesResponse;
 use crate::response::{self, Response};
-use lithium_protocol::{ContentHash, FileMatches, request};
+use lithium_protocol::{ContentHash, FailureKind, FileMatches, request};
 
 impl Daemons {
-    /// The folder's files that match `query`, best first, without what Git ignores.
+    /// The folder's files that match `query`, best first, without what Git ignores. A newer one overtakes any earlier
+    /// one still unanswered on the link, of which nothing is then told.
     pub fn find_files(&self, at: FolderAt, query: String) -> Result<Ticket, NotSent> {
-        self.call(at.machine, request::Files { folder: at.folder, query }, |_, _, found| {
-            Some(response::read(found, |FileMatches { entries, truncated }| {
+        self.call(at.machine, request::Files { folder: at.folder, query }, |_, _, found| match found {
+            Err(failure) if failure.kind == FailureKind::Overtaken => None,
+            found => Some(response::read(found, |FileMatches { entries, truncated }| {
                 Response::Files(FilesResponse::Files { entries, truncated })
-            }))
+            })),
         })
     }
 

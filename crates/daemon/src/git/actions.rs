@@ -1,9 +1,10 @@
 //! Only [`Git::push`] and [`Git::pull`] reach a remote; every other `git` here reaches none. A draft is staged in an
 //! index and object store of the daemon's own, so that reading it changes nothing of the repository.
 
-use super::{CommandOutput, Git, PRINTED, Purpose, STATUS_PRINTED};
+use super::{CommandOutput, Git, PRINTED, Purpose, STATUS_PRINTED, checkpoint};
 use crate::child::group::{CapturedOutput, OutputLimits, RunningGroup};
 use lithium_protocol::{ChangedFile, GitStatus, ThreadId};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,11 +20,19 @@ const PROGRAM_PRINTED: usize = 1024 * 1024;
 /// pushed, never cloned.
 pub(crate) const DEFAULT_BRANCHES: [&str; 2] = ["main", "master"];
 
-/// `patch` is empty unless asked for.
+/// `summary` and `patch` are empty unless asked for.
 pub(crate) struct StagedChanges {
     pub(crate) files: Vec<ChangedFile>,
     pub(crate) summary: String,
     pub(crate) patch: String,
+}
+
+pub(crate) struct BranchState {
+    pub(crate) status: GitStatus,
+    pub(crate) head: Option<String>,
+    pub(crate) remote: Option<String>,
+    pub(crate) default_branch: Option<String>,
+    pub(crate) remote_branch_exists: bool,
 }
 
 pub(crate) struct Range {
@@ -47,20 +56,28 @@ pub(crate) struct PullOutcome {
 }
 
 impl Git {
-    pub(crate) async fn action_status(&self, folder: &Path) -> Result<GitStatus, String> {
-        let mut read = self.branch_state(folder).await?;
-        read.files = self.draft(folder, None, false).await?.map(|staged| staged.files).unwrap_or_default();
-        Ok(read)
+    pub(crate) async fn action_status_info(&self, folder: &Path) -> Result<BranchState, String> {
+        let (branch, drafted) = tokio::join!(self.branch_state_info(folder), self.draft(folder, None, false, false));
+        let mut info = branch?;
+        info.status.files = drafted?.map(|staged| staged.files).unwrap_or_default();
+        Ok(info)
     }
 
     pub(crate) async fn branch_state(&self, folder: &Path) -> Result<GitStatus, String> {
+        self.branch_state_info(folder).await.map(|info| info.status)
+    }
+
+    pub(crate) async fn branch_state_info(&self, folder: &Path) -> Result<BranchState, String> {
         let status = ["status", "--porcelain=v2", "--branch", "--untracked-files=no"];
         let status = self.run(folder, Purpose::Read, STATUS_PRINTED, status).await?;
         let status = status.succeeded("Git cannot say where the thread's folder stands")?;
         let mut read = GitStatus::default();
+        let mut head = None;
         for line in status.stdout.lines() {
-            if let Some(head) = line.strip_prefix("# branch.head ") {
-                read.branch = (head != "(detached)").then(|| head.to_owned());
+            if let Some(oid) = line.strip_prefix("# branch.oid ") {
+                head = (oid != "(initial)").then(|| oid.to_owned());
+            } else if let Some(branch) = line.strip_prefix("# branch.head ") {
+                read.branch = (branch != "(detached)").then(|| branch.to_owned());
             } else if let Some(upstream) = line.strip_prefix("# branch.upstream ") {
                 read.upstream = Some(upstream.to_owned());
             } else if let Some(counts) = line.strip_prefix("# branch.ab ") {
@@ -69,63 +86,137 @@ impl Git {
                     (counts.next().flatten().unwrap_or(0), counts.next().flatten().unwrap_or(0));
             }
         }
-        let remote = self.primary_remote(folder).await;
-        read.primary_remote = remote.is_some();
-        let Some(branch) = read.branch.clone() else { return Ok(read) };
-        let default = match &remote {
-            Some(remote) => self.default_branch(folder, remote).await,
-            None => None,
+        let Some(branch) = read.branch.clone() else {
+            let remote = self.primary_remote(folder).await;
+            read.primary_remote = remote.is_some();
+            return Ok(BranchState { status: read, head, remote, default_branch: None, remote_branch_exists: false });
         };
+        let merge_base_key = format!("branch.{branch}.gh-merge-base");
+        let (remote, recorded) = tokio::join!(self.primary_remote(folder), self.setting(folder, &merge_base_key));
+        read.primary_remote = remote.is_some();
+
+        let mut patterns: Vec<String> = Vec::new();
+        let mut push_unique = |reference: String| {
+            if !patterns.contains(&reference) {
+                patterns.push(reference);
+            }
+        };
+        let remote_head = remote.as_deref().map(|remote| format!("refs/remotes/{remote}/HEAD"));
+        let remote_branch = remote
+            .as_deref()
+            .filter(|_| read.upstream.is_none())
+            .map(|remote| format!("refs/remotes/{remote}/{branch}"));
+        if let Some(reference) = &remote_head {
+            push_unique(reference.clone());
+        }
+        if let Some(reference) = &remote_branch {
+            push_unique(reference.clone());
+        }
+        for candidate in
+            recorded.as_deref().into_iter().chain(DEFAULT_BRANCHES).filter(|candidate| *candidate != branch)
+        {
+            if let Some(remote) = remote.as_deref() {
+                push_unique(format!("refs/remotes/{remote}/{candidate}"));
+            }
+            push_unique(format!("refs/heads/{candidate}"));
+        }
+
+        let mut commits: HashSet<String> = HashSet::new();
+        let mut default = None;
+        if !patterns.is_empty() {
+            const FORMAT: &str =
+                "--format=%(refname)%09%(symref)%09%(if)%(*objecttype)%(then)%(*objecttype)%(else)%(objecttype)%(end)";
+            let mut args = Vec::with_capacity(patterns.len() + 3);
+            args.extend(["for-each-ref", FORMAT, "--"]);
+            args.extend(patterns.iter().map(String::as_str));
+            if let Ok(listed) = self.run(folder, Purpose::Read, STATUS_PRINTED, args).await
+                && listed.code == Some(0)
+            {
+                let remote_prefix = remote.as_deref().map(|remote| format!("refs/remotes/{remote}/"));
+                for line in listed.stdout.lines() {
+                    let mut fields = line.splitn(3, '\t');
+                    let (Some(refname), Some(symref), Some(kind)) = (fields.next(), fields.next(), fields.next())
+                    else {
+                        continue;
+                    };
+                    if kind != "commit" {
+                        continue;
+                    }
+                    commits.insert(refname.to_owned());
+                    if remote_head.as_deref() == Some(refname)
+                        && !symref.is_empty()
+                        && let Some(prefix) = remote_prefix.as_deref()
+                        && let Some(name) = symref.strip_prefix(prefix)
+                    {
+                        default = Some(name.to_owned());
+                        // `refs/remotes/<remote>/HEAD` resolved to a commit, so its target ref exists as a commit too.
+                        commits.insert(symref.to_owned());
+                    }
+                }
+            }
+        }
+
+        let remote_branch_exists = remote_branch.as_deref().is_some_and(|reference| commits.contains(reference));
         read.default_branch = match &default {
             Some(default) => branch == *default,
             None => DEFAULT_BRANCHES.contains(&branch.as_str()),
         };
-        let against_base = match self.comparison_base(folder, &branch, remote.as_deref(), default.as_deref()).await {
-            Some(base) => {
-                let range = format!("{base}..HEAD");
-                let ahead =
-                    self.run(folder, Purpose::Read, PRINTED, ["rev-list", "--count", "--end-of-options", &range]);
-                let ahead = ahead.await.ok().filter(|ran| ran.code == Some(0));
-                ahead.and_then(|ran| ran.value().parse().ok()).unwrap_or(0)
+
+        let against_base = if read.default_branch && read.upstream.is_some() {
+            0
+        } else {
+            let candidates = recorded.as_deref().into_iter().chain(default.as_deref()).chain(DEFAULT_BRANCHES);
+            let base = candidates.filter(|candidate| *candidate != branch).find_map(|candidate| {
+                let tracking = remote.as_deref().map(|remote| format!("refs/remotes/{remote}/{candidate}"));
+                tracking.into_iter().chain([format!("refs/heads/{candidate}")]).find(|r| commits.contains(r))
+            });
+            match base {
+                Some(base) => {
+                    let range = format!("{base}..HEAD");
+                    let ahead =
+                        self.run(folder, Purpose::Read, PRINTED, ["rev-list", "--count", "--end-of-options", &range]);
+                    let ahead = ahead.await.ok().filter(|ran| ran.code == Some(0));
+                    ahead.and_then(|ran| ran.value().parse().ok()).unwrap_or(0)
+                }
+                None => 0,
             }
-            None => 0,
         };
         if read.upstream.is_none() {
             read.ahead = against_base;
         }
         read.ahead_of_default = Some(if read.default_branch { 0 } else { against_base });
-        Ok(read)
-    }
-
-    async fn comparison_base(
-        &self,
-        folder: &Path,
-        branch: &str,
-        remote: Option<&str>,
-        default: Option<&str>,
-    ) -> Option<String> {
-        let recorded = self.setting(folder, &format!("branch.{branch}.gh-merge-base")).await;
-        let candidates = recorded.as_deref().into_iter().chain(default).chain(DEFAULT_BRANCHES);
-        for candidate in candidates.filter(|candidate| *candidate != branch) {
-            let tracking = remote.map(|remote| format!("refs/remotes/{remote}/{candidate}"));
-            for reference in tracking.into_iter().chain([format!("refs/heads/{candidate}")]) {
-                if self.has(folder, &reference).await {
-                    return Some(reference);
-                }
-            }
-        }
-        None
+        Ok(BranchState { status: read, head, remote, default_branch: default, remote_branch_exists })
     }
 
     pub(crate) async fn draft(
         &self,
         folder: &Path,
         files: Option<&[String]>,
+        summary: bool,
         patch: bool,
     ) -> Result<Option<StagedChanges>, String> {
-        let objects = ["rev-parse", "--path-format=absolute", "--git-path", "objects"];
-        let objects = self.run(folder, Purpose::Read, PRINTED, objects).await?;
-        let objects = objects.succeeded("Git cannot find the repository's objects")?.value().to_owned();
+        let paths = ["rev-parse", "--path-format=absolute", "--git-path", "objects", "--git-path", "index"];
+        let paths = self.run(folder, Purpose::Read, PRINTED, paths).await?;
+        let paths = paths.succeeded("Git cannot find the repository's objects")?;
+        let lines: Vec<&str> = paths.value().split('\n').collect();
+        let (objects, repo_index) = if lines.len() == 2 {
+            (lines[0].to_owned(), lines[1].to_owned())
+        } else {
+            // Repository path holds a line break; ask for each path on its own.
+            let objects = self
+                .run(folder, Purpose::Read, PRINTED, ["rev-parse", "--path-format=absolute", "--git-path", "objects"])
+                .await?
+                .succeeded("Git cannot find the repository's objects")?
+                .value()
+                .to_owned();
+            let index = self
+                .run(folder, Purpose::Read, PRINTED, ["rev-parse", "--path-format=absolute", "--git-path", "index"])
+                .await?
+                .succeeded("Git cannot find the repository's objects")?
+                .value()
+                .to_owned();
+            (objects, index)
+        };
         let scratch =
             Scratch::new().map_err(|error| format!("the daemon cannot make a folder to stage in: {error}"))?;
         let (index, own) = (scratch.0.join("index"), scratch.0.join("objects"));
@@ -137,18 +228,30 @@ impl Git {
             ("GIT_OBJECT_DIRECTORY", own.as_os_str()),
             ("GIT_ALTERNATE_OBJECT_DIRECTORIES", OsStr::new(&objects)),
         ];
-        let has_head = self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
-        let from = if has_head.code == Some(0) { vec!["read-tree", "HEAD"] } else { vec!["read-tree", "--empty"] };
-        ran(self.output_given(folder, Purpose::Draft, PRINTED, from, &given).await?)
-            .succeeded("Git cannot read the commit the folder is at")?;
+        let run_index = async |args: Vec<&str>, context: &str| -> Result<CommandOutput, String> {
+            let args: Vec<&str> = checkpoint::INDEX_SETTINGS.into_iter().chain(args).collect();
+            ran(self.output_given(folder, Purpose::Draft, PRINTED, args, &given).await?).succeeded(context)
+        };
+        let reused = match checkpoint::reusable(Path::new(&repo_index), &index) {
+            Some(stamp) => {
+                run_index(vec!["read-tree", "--reset", "HEAD"], "").await.is_ok() && checkpoint::stamped(&index, stamp)
+            }
+            None => false,
+        };
+        if !reused {
+            let _ = std::fs::remove_file(&index);
+            let has_head =
+                self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+            let from = if has_head.code == Some(0) { vec!["read-tree", "HEAD"] } else { vec!["read-tree", "--empty"] };
+            run_index(from, "Git cannot read the commit the folder is at").await?;
+        }
         let mut adding = vec!["add", "-A", "--"];
         let specs = files.map(pathspecs).unwrap_or_default();
         match files {
             Some(_) => adding.extend(specs.iter().map(String::as_str)),
             None => adding.push(":/"),
         }
-        ran(self.output_given(folder, Purpose::Draft, PRINTED, adding, &given).await?)
-            .succeeded("Git cannot stage the changes")?;
+        run_index(adding, "Git cannot stage the changes").await?;
         let counted = vec!["-c", "diff.relative=false", "diff", "--cached", "--numstat", "-z", "--no-renames"];
         let counted = ran(self.output_given(folder, Purpose::Draft, STATUS_PRINTED, counted, &given).await?)
             .succeeded("Git cannot count the changes")?;
@@ -156,10 +259,16 @@ impl Git {
         if files.is_empty() {
             return Ok(None);
         }
-        let summary = vec!["-c", "diff.relative=false", "diff", "--cached", "--name-status"];
-        let summary = ran(self.output_given(folder, Purpose::Draft, STATUS_PRINTED, summary, &given).await?)
-            .succeeded("Git cannot list the changes")?;
-        let mut staged = StagedChanges { files, summary: summary.value().to_owned(), patch: String::new() };
+        let summary_text = if summary {
+            let args = vec!["-c", "diff.relative=false", "diff", "--cached", "--name-status"];
+            ran(self.output_given(folder, Purpose::Draft, STATUS_PRINTED, args, &given).await?)
+                .succeeded("Git cannot list the changes")?
+                .value()
+                .to_owned()
+        } else {
+            String::new()
+        };
+        let mut staged = StagedChanges { files, summary: summary_text, patch: String::new() };
         if patch {
             let args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--cached", "--patch", "--minimal"];
             let args: Vec<&str> = ["-c", "diff.relative=false"].into_iter().chain(args).collect();
@@ -294,6 +403,15 @@ impl Git {
     }
 
     pub(super) async fn primary_url(&self, folder: &Path) -> Option<String> {
+        let asked = ["config", "--show-scope", "-z", "--get-regexp", r"^remote\..*\.url$"];
+        let read = self.run(folder, Purpose::Read, PRINTED, asked).await.ok()?;
+        if read.code == Some(0) {
+            let (in_repo, url) = primary_remote_url(&read.stdout);
+            if in_repo {
+                return url;
+            }
+        }
+        // Fallback for legacy `.git/remotes/` or remote URLs defined only outside local/worktree config.
         let remote = self.primary_remote(folder).await?;
         self.setting(folder, &format!("remote.{remote}.url")).await
     }
@@ -406,7 +524,8 @@ impl Git {
     /// Where the branch takes a new upstream, the one it tracked before is recorded as its pull request base under
     /// `gh-merge-base`, the setting `gh` reads.
     pub(crate) async fn push(&self, folder: &Path, branch: &str) -> Result<PushOutcome, String> {
-        let status = self.branch_state(folder).await?;
+        let info = self.branch_state_info(folder).await?;
+        let status = info.status;
         let remote = self.setting(folder, &format!("branch.{branch}.remote")).await;
         let merge = self.setting(folder, &format!("branch.{branch}.merge")).await;
         let merge = merge.as_deref().and_then(|merge| merge.strip_prefix("refs/heads/")).map(str::to_owned);
@@ -418,7 +537,7 @@ impl Git {
                 (remote, merge, None)
             }
             (_, remote, merge) => {
-                let Some(primary) = self.primary_remote(folder).await else {
+                let Some(primary) = info.remote else {
                     return Err("Cannot push because no git remote is configured for this repository.".to_owned());
                 };
                 let base = merge.filter(|merge| branch != merge || remote.as_deref() == Some("."));
@@ -584,6 +703,33 @@ fn numstat(listed: &str) -> Vec<ChangedFile> {
         .collect()
 }
 
+/// Parses `git config --show-scope -z --get-regexp '^remote\..*\.url$'`. Keeps the last URL per remote in config
+/// order, prefers `origin` then the first remote, and notes whether any entry came from local or worktree config so a
+/// non-repository folder never reads a global remote.
+fn primary_remote_url(listed: &str) -> (bool, Option<String>) {
+    let mut in_repo = false;
+    let mut remotes: Vec<(&str, &str)> = Vec::new();
+    let mut fields = listed.split('\0');
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        if matches!(scope, "local" | "worktree") {
+            in_repo = true;
+        }
+        let Some((key, value)) = entry.split_once('\n') else { continue };
+        let Some(name) = key.strip_prefix("remote.").and_then(|rest| rest.strip_suffix(".url")) else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        if let Some((_, held)) = remotes.iter_mut().find(|(held, _)| *held == name) {
+            *held = value;
+        } else {
+            remotes.push((name, value));
+        }
+    }
+    let chosen = remotes.iter().find(|(name, _)| *name == "origin").or_else(|| remotes.first());
+    let url = chosen.map(|(_, url)| *url).filter(|url| !url.is_empty()).map(str::to_owned);
+    (in_repo, url)
+}
+
 /// As `host/path` in lowercase, without the user, a trailing `.git`, or slashes at either end. An address that is a
 /// path on this machine names none, since one such path names unrelated repositories on two machines.
 pub(super) fn repository_of(url: &str) -> Option<String> {
@@ -706,5 +852,95 @@ mod tests {
         let status = Git::with_settings("/dev/null").branch_state(&folder).await.unwrap();
 
         assert_eq!((status.default_branch, status.ahead, status.ahead_of_default), (false, 0, Some(1)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn draft_detects_same_second_same_size_edits_isolates_selected_files_and_handles_unborn_repos() {
+        let directory = TestDirectory::new();
+        let unborn = directory.beside("unborn");
+        std::fs::create_dir_all(&unborn).unwrap();
+        let unborn = lithium_protocol::canonical(unborn).unwrap();
+        git(&unborn, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(unborn.join("first.txt"), "hello\n").unwrap();
+        git(&unborn, &["add", "first.txt"]);
+        let git_runs = Git::with_settings("/dev/null");
+        let staged = git_runs.draft(&unborn, None, false, false).await.unwrap().unwrap();
+        assert_eq!(staged.files.len(), 1);
+        assert_eq!(staged.files[0].path, "first.txt");
+        assert!(staged.summary.is_empty());
+
+        git(&unborn, &["config", "user.name", "Test"]);
+        git(&unborn, &["config", "user.email", "test@example.com"]);
+        std::fs::write(unborn.join("other.txt"), "alpha\n").unwrap();
+        git(&unborn, &["add", "."]);
+        git(&unborn, &["commit", "--quiet", "-m", "First"]);
+        // Same-second, same-byte-length overwrite right after commit: stat-cache reuse must still re-hash it.
+        std::fs::write(unborn.join("first.txt"), "world\n").unwrap();
+        // Stage an unrelated edit in the user's index; selective draft must ignore it.
+        std::fs::write(unborn.join("other.txt"), "omega\n").unwrap();
+        git(&unborn, &["add", "other.txt"]);
+
+        let selected = git_runs.draft(&unborn, Some(&["first.txt".to_owned()]), true, false).await.unwrap().unwrap();
+        let paths: Vec<&str> = selected.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["first.txt"]);
+        assert!(selected.summary.contains("first.txt"), "{}", selected.summary);
+        assert!(selected.patch.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn primary_url_handles_dotted_remote_names_last_value_wins_and_non_repositories() {
+        let parsed = primary_remote_url(concat!(
+            "global\0remote.origin.url\nhttps://global.example/a/b.git\0",
+            "local\0remote.my.remote.url\nhttps://example.com/first/one.git\0",
+            "local\0remote.my.remote.url\nhttps://example.com/first/two.git\0",
+            "local\0remote.origin.url\nhttps://example.com/org/repo.git\0",
+        ));
+        assert_eq!(parsed, (true, Some("https://example.com/org/repo.git".to_owned())));
+        assert_eq!(
+            primary_remote_url("global\0remote.origin.url\nhttps://global.example/a/b.git\0"),
+            (false, Some("https://global.example/a/b.git".to_owned())),
+        );
+
+        let directory = TestDirectory::new();
+        let plain = directory.beside("plain");
+        let repo = directory.beside("repo");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let (plain, repo) = (lithium_protocol::canonical(plain).unwrap(), lithium_protocol::canonical(repo).unwrap());
+        git(&repo, &["init", "--quiet", "--initial-branch=main"]);
+        git(&repo, &["remote", "add", "my.dot.remote", "https://github.com/owner/dotted.git"]);
+
+        let git_runs = Git::with_settings("/dev/null");
+        assert_eq!(git_runs.primary_url(&plain).await, None);
+        assert_eq!(git_runs.primary_url(&repo).await.as_deref(), Some("https://github.com/owner/dotted.git"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn branch_state_resolves_custom_default_branch_and_remote_branch_existence() {
+        let directory = TestDirectory::new();
+        let folder = directory.beside("custom-default");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = lithium_protocol::canonical(folder).unwrap();
+        git(&folder, &["init", "--quiet", "--initial-branch=develop"]);
+        git(&folder, &["config", "user.name", "Test"]);
+        git(&folder, &["config", "user.email", "test@example.com"]);
+        std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+        git(&folder, &["add", "."]);
+        git(&folder, &["commit", "--quiet", "-m", "Base"]);
+        git(&folder, &["remote", "add", "origin", "https://github.com/owner/repo.git"]);
+        git(&folder, &["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+        git(&folder, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]);
+        git(&folder, &["switch", "--quiet", "-c", "feature"]);
+        std::fs::write(folder.join("a.txt"), "two\n").unwrap();
+        git(&folder, &["commit", "--quiet", "-am", "Change"]);
+        git(&folder, &["update-ref", "refs/remotes/origin/feature", "HEAD"]);
+
+        let info = Git::with_settings("/dev/null").branch_state_info(&folder).await.unwrap();
+
+        assert_eq!(info.default_branch.as_deref(), Some("develop"));
+        assert_eq!(info.status.ahead_of_default, Some(1));
+        assert_eq!(info.status.ahead, 1);
+        assert!(info.remote_branch_exists);
+        assert_eq!(info.head.as_deref(), Some(git(&folder, &["rev-parse", "HEAD"]).as_str()));
     }
 }

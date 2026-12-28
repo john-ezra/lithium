@@ -138,6 +138,7 @@ pub struct Git {
     read_limit: Duration,
     diff_limit: Duration,
     refreshes: Arc<upstream::Refreshes>,
+    file_index: Arc<crate::files::Cache>,
 }
 
 impl Default for Git {
@@ -152,6 +153,7 @@ impl Default for Git {
             read_limit: READ_LIMIT,
             diff_limit: diff::DIFF_LIMIT,
             refreshes: Arc::default(),
+            file_index: Arc::default(),
         }
     }
 }
@@ -261,6 +263,10 @@ impl Git {
     pub fn kill_now(&self) {
         self.groups.kill_all();
         self.undoing.kill_all();
+    }
+
+    pub(crate) fn file_index(&self) -> &crate::files::Cache {
+        &self.file_index
     }
 
     pub(crate) async fn head(&self, folder: &Path) -> Option<Head> {
