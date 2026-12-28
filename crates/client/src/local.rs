@@ -26,6 +26,13 @@ pub fn maintain_installation() {
     });
 }
 
+/// Whether this program is in the Mac app and the app is where it cannot stay, so that nothing it would set up from
+/// its own place would last: see [`lithium_update::Installer::misplaced`].
+pub fn misplaced() -> bool {
+    let installer = std::env::current_exe().and_then(canonical).ok().and_then(|p| lithium_update::Installer::at(&p));
+    installer.is_some_and(|installer| installer.misplaced())
+}
+
 /// A folder as an app names it to the user: from `~` where it is in their home.
 pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
     // A home of only slashes is the root, from which folders show as they are rather than from a `~`.

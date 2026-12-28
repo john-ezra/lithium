@@ -41,19 +41,28 @@ impl Interface {
 
 impl Installer {
     /// `Err` names the tool that removes the programs, where that is not Lithium's to do: the install script set up
-    /// its own folders and mise's separate packages, and the combined package was given to mise by hand.
+    /// its own folders and mise's separate packages, the combined package was given to mise by hand, and the Mac app
+    /// is the person's own to move to the Trash.
     pub fn removes(&self) -> Result<(), String> {
-        let Self::Mise { tool, .. } = self else { return Ok(()) };
-        Err(format!(
-            "mise installed this copy of Lithium, as {tool}, and removes its programs: use mise unuse or mise \
-             uninstall. lithium service uninstall removes the login service."
-        ))
+        match self {
+            Self::App { app } => Err(format!(
+                "This copy of Lithium is the app {}, so this command removes nothing. To remove Lithium, move the \
+                 app to the Trash.",
+                app.display()
+            )),
+            Self::Mise { tool, .. } => Err(format!(
+                "mise installed this copy of Lithium, as {tool}, and removes its programs: use mise unuse or mise \
+                 uninstall. lithium service uninstall removes the login service."
+            )),
+            Self::MisePackages { .. } | Self::Script { .. } => Ok(()),
+        }
     }
 
-    /// Whether `path` leads into this installation: it lies among its versions, itself or through links, or it is the
-    /// install script's link to a program of the version in use.
+    /// Whether `path` leads into this installation: it lies among its versions or in the app, itself or through
+    /// links, or it is the install script's link to a program of the version in use.
     pub fn holds(&self, path: &Path) -> bool {
         match self {
+            Self::App { app } => canonical(path).is_ok_and(|path| path.starts_with(app)),
             Self::Mise { .. } => false,
             Self::MisePackages { installs, .. } => mise::holds(installs, path),
             Self::Script { versions, .. } => {
@@ -86,10 +95,11 @@ impl Installer {
 
     /// The folders that hold the installed programs, each with what it is in words for the user. The install script's
     /// are every version, and what an install that was cut short left beside them, and everything else in the home is
-    /// the user's. mise's are its tools that hold a package of Lithium's.
+    /// the user's. mise's are its tools that hold a package of Lithium's. None are Lithium's to remove where
+    /// [`Installer::removes`] says so.
     pub fn folders(&self) -> Result<Vec<(String, PathBuf)>, String> {
         let versions = match self {
-            Self::Mise { .. } => return Ok(Vec::new()),
+            Self::Mise { .. } | Self::App { .. } => return Ok(Vec::new()),
             Self::MisePackages { installs, .. } => {
                 let tool = |(name, folder)| (format!("mise's tool {name}, with its configuration,"), folder);
                 return Ok(mise::tools(installs)?.into_iter().map(tool).collect());
@@ -121,7 +131,7 @@ impl Installer {
     /// running from theirs. mise removes the interface's tool, which leaves the daemon's as it is.
     pub fn remove_interface(&self, interface: Interface) -> Result<(), String> {
         match self {
-            Self::Mise { .. } => return self.removes(),
+            Self::Mise { .. } | Self::App { .. } => return self.removes(),
             Self::MisePackages { installs, .. } => mise::remove(installs, Some(interface))?,
             Self::Script { versions, script } => {
                 let mut remove = Command::new("sh");

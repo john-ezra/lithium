@@ -25,6 +25,8 @@ mod look;
 mod measure;
 #[cfg(target_os = "macos")]
 mod menu;
+#[cfg(target_os = "macos")]
+mod misplaced;
 mod notify;
 mod opener;
 mod panes;
@@ -101,6 +103,11 @@ fn main() -> ExitCode {
     }
     if args.iter().any(|arg| matches!(*arg, "-V" | "--version")) {
         println!("lithium-gui {}", lithium_client::VERSION);
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(target_os = "macos")]
+    if lithium_client::local::misplaced() {
+        misplaced::open();
         return ExitCode::SUCCESS;
     }
     let (on, request) = match Request::from_args(&args) {

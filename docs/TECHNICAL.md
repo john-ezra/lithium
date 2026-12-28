@@ -760,7 +760,7 @@ bin/package lithium 0.30.0         # single package archive
 Supported targets are `linux-x64`, `linux-arm64`, `macos-arm64`, and a combined archive for `windows-x64`.
 
 - **Crate notices.** `bin/crate-notices` reads Cargo compiler-artifact JSON on stdin, collects third-party notices offline, and emits MPL source locations automatically from `Cargo.toml` and `.cargo_vcs_info.json`. When a crate omits its top-level license file, add it at `licenses/<crate>-<version>` with the upstream source URL on line 1.
-- **macOS signing and notarization.** `bin/package` wraps `lithiumd` inside `lib/Lithium.app` so macOS keeps folder permissions across upgrades and shows **Lithium** in Login Items. `bin/archive`, which every package ends with, signs each library, each program in `bin`, and each app it finds in the package. Set `LITHIUM_MAC_SIGN_IDENTITY` to sign with a Developer ID instead of ad hoc, and optionally set `LITHIUM_MAC_NOTARY_PROFILE` to an `xcrun notarytool` keychain profile.
+- **macOS signing and notarization.** `bin/package` wraps `lithiumd` inside `lib/Lithium.app` so macOS keeps folder permissions across upgrades and shows **Lithium** in Login Items. `bin/archive`, which every package ends with, signs each library, each program in a `bin` folder, and each app it finds in the package, an app inside another first. Set `LITHIUM_MAC_SIGN_IDENTITY` to sign with a Developer ID instead of ad hoc, and optionally set `LITHIUM_MAC_NOTARY_PROFILE` to an `xcrun notarytool` keychain profile. A notarized app at the top of its package has its ticket stapled to it.
 
 ### Checking
 
@@ -801,7 +801,37 @@ lithium-gui-<version>-macos-arm64/
     Resources/opentui/           # OpenTUI's licenses and FFmpeg source notice
 ```
 
-The app connects to a daemon already on the Mac. To replace OpenTUI's library, swap `Frameworks/libopentui.dylib` and sign the app again with `codesign --force --sign - --entitlements bin/package.entitlements Lithium.app`.
+That app alone connects to a daemon already on the Mac. To replace OpenTUI's library, swap `Frameworks/libopentui.dylib` and sign the app again with `codesign --force --sign - --entitlements bin/package.entitlements Lithium.app`.
+
+`bin/mac-app` builds the whole of Lithium for a Mac as one `Lithium.app`, from the three packages unpacked, and signs it as `bin/package` signs:
+
+```sh
+bin/mac-app <lithium-gui package> <lithiumd package> <lithium package>   # build target/dist/lithium-app-<version>-macos-arm64.tar.gz
+```
+
+The app is the desktop app's own, with the other two packages in `Contents/Resources`, laid out as the install script lays out a version set:
+
+```text
+lithium-app-<version>-macos-arm64/
+  Lithium.app/Contents/
+    MacOS/lithium-gui
+    Frameworks/libopentui.dylib
+    Resources/
+      bin/lithium
+      bin/lithiumd -> ../lib/Lithium.app/Contents/MacOS/lithiumd
+      bin/lithium-gui -> ../../MacOS/lithium-gui
+      lib/Lithium.app/           # the daemon's app, null.lithium
+      lib/opentui/               # the terminal interface's library and its notices
+      licenses/lithiumd/
+      licenses/lithium/
+      install.sh
+      components                 # the packages the app carries
+      in-use
+```
+
+An installation in such an app belongs to the app, as others belong to the install script or to mise. Opened where no daemon answers, the app starts the one inside it. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings say that updates are not available for the app yet, and `lithium uninstall` removes nothing: move the app to the Trash. `components` from `bin/mac-app` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
+
+Opened from its disk image, or from where macOS runs a download that Finder has not moved, the app only says that it must be moved to the Applications folder. It tells either by the volume being read-only.
 
 The app's Mac icon is `apps/gui/macos/Lithium.icns`, built from the master drawing `Lithium.svg` beside it: the logo's tile as an 824-point rounded square on a 1024-point canvas, which is Apple's icon grid. After changing the master, rebuild the icon on a Mac and commit both:
 
