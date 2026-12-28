@@ -91,14 +91,16 @@ fn searchable_message(thread: &Snapshot, item: &Item) -> bool {
 /// Sorted, deduplicated folded grams across every searchable message of `thread`.
 pub(crate) fn grams_of(thread: &Snapshot) -> Vec<Gram> {
     let mut grams = Vec::new();
+    let mut compact_at = 65_536usize;
     for item in &thread.items {
         if !searchable_message(thread, item) {
             continue;
         }
         push_text_grams(&item.text, &mut grams);
-        if grams.len() >= 65_536 {
+        if grams.len() >= compact_at {
             grams.sort_unstable();
             grams.dedup();
+            compact_at = grams.len().saturating_mul(2).max(65_536);
         }
     }
     grams.sort_unstable();

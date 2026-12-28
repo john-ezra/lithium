@@ -20,10 +20,9 @@ const EVENT_BACKLOG: usize = 1024;
 
 pub(super) struct Log {
     thread: Snapshot,
-    /// The thread's items are set aside, as [`Snapshot::rest`] says, and its file holds them all.
-    resting: bool,
-    /// Captured right before `rest()` trims `items`, cleared on `bring_back()`, for zero-replay `listed()`.
-    rested_runs: Option<RestedRuns>,
+    /// `Some` while the thread's items are set aside, as [`Snapshot::rest`] says, holding the metadata captured before
+    /// trimming `items` for zero-replay `listed()`.
+    rested: Option<RestedRuns>,
     /// Shared daemon search index, updated when resting after a message change and cleared on delete.
     search: Option<SearchIndex>,
     /// Version returned by `search.update()` for the currently indexed messages, if indexed.
@@ -136,15 +135,13 @@ impl Log {
             _ => None,
         };
         let indexed_clean = index_version.is_some();
-        let resting = rested.is_some();
         let summary = ThreadSummary { active: active(&thread, activity), ..thread.summary() };
         let listed = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
         let (rests, count) = (0, 0);
         Self {
             thread,
-            resting,
-            rested_runs: rested,
+            rested,
             search,
             index_version,
             indexed_clean,
@@ -164,11 +161,11 @@ impl Log {
     }
 
     pub(super) fn resting(&self) -> bool {
-        self.resting
+        self.rested.is_some()
     }
 
     pub(super) fn rested_runs(&self) -> Option<RestedRuns> {
-        self.rested_runs
+        self.rested
     }
 
     pub(super) fn index_version(&self) -> Option<u64> {
@@ -418,7 +415,7 @@ impl Log {
     /// only whole copy. From then on the file has every item, since each change to one is made with the conversation
     /// read back.
     pub(super) fn rest(&mut self) {
-        if self.resting || self.followers.is_none() || !self.journal.caught_up() || !self.thread.can_rest() {
+        if self.rested.is_some() || self.followers.is_none() || !self.journal.caught_up() || !self.thread.can_rest() {
             return;
         }
         let runs = self.thread.rested_runs();
@@ -431,26 +428,24 @@ impl Log {
                 self.index_version = Some(index.update(self.thread.id, grams));
                 self.indexed_clean = true;
             }
-            self.rested_runs = Some(runs);
-            (self.resting, self.rests) = (true, self.rests + 1);
+            (self.rested, self.rests) = (Some(runs), self.rests + 1);
         }
     }
 
     /// `None` unless the conversation is set aside and the thread not deleted, whose file is gone.
     pub(super) fn aside(&self) -> Option<SetAside> {
-        let aside = self.resting && self.followers.is_some();
+        let aside = self.rested.is_some() && self.followers.is_some();
         aside.then(|| SetAside { id: self.thread.id, rests: self.rests, lines: self.journal.whole_lines() })
     }
 
     /// Puts back what `aside` read, unless the conversation was read back meanwhile, perhaps to change and be set aside
     /// again since. The error is the read's, where it still counts.
     pub(super) fn bring_back(&mut self, aside: &SetAside, read: Result<Vec<Item>, String>) -> Result<(), String> {
-        if !self.resting || self.followers.is_none() || self.rests != aside.rests {
+        if self.rested.is_none() || self.followers.is_none() || self.rests != aside.rests {
             return Ok(());
         }
         self.thread.items = read?;
-        self.resting = false;
-        self.rested_runs = None;
+        self.rested = None;
         Ok(())
     }
 
@@ -482,7 +477,6 @@ fn affects_search(event: &ThreadEvent) -> bool {
             | ThreadEvent::ItemCompleted { .. }
             | ThreadEvent::ItemFailed { .. }
             | ThreadEvent::Rewound { .. }
-            | ThreadEvent::WakeWaiting { .. }
     )
 }
 
