@@ -328,9 +328,8 @@ impl Threads {
 
     /// The question, under the head: what it asks and where, the field or the machines to choose among, what was
     /// refused, and of a folder the machine's folders, ruled off from the rows under it.
-    pub(super) fn question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn question(&self, read: &Listed, cx: &mut Context<Self>) -> Option<AnyElement> {
         let asking = self.asking.filter(|asking| !matches!(asking, Asking::Actions(..)))?;
-        let read = Listed::of(cx);
         let roster = read.snapshot().roster();
         let (heading, aside) = match asking {
             Asking::Thread(_) => ("Rename thread", None),
@@ -352,7 +351,7 @@ impl Threads {
             .children(aside.map(|aside| parts::aside(aside, cx).min_w_0().truncate()));
         let body = match asking {
             Asking::Machine(on) => {
-                let machines = self.add_on(&read);
+                let machines = self.add_on(read);
                 let rows = machines
                     .into_iter()
                     .enumerate()

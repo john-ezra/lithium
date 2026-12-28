@@ -12,10 +12,12 @@ use crate::look::{
 };
 use crate::parts::{self, Edge, Icon, Lit};
 use gpui::{
-    App, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Svg, Window, div, px, relative,
+    AnyElement, App, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement, ListSizingBehavior,
+    ListState, ParentElement, Pixels, ScrollHandle, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Svg, UniformListScrollHandle, Window, div, px, relative,
 };
 use gpui_component::input::{Input, InputState};
+use std::ops::Range;
 
 /// How wide a dialog of rows is.
 pub const WIDE: Pixels = px(640.);
@@ -131,6 +133,37 @@ pub fn list(id: impl Into<ElementId>, scroll: &ScrollHandle) -> Stateful<Div> {
         .pb(UNIT * 1.5)
         .flex()
         .flex_col()
+}
+
+/// A virtualized dialog list for variable-height rows, sizing to its content up to [`TALL`] before scrolling.
+pub fn virtual_list(
+    state: ListState,
+    render_item: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+) -> gpui::List {
+    gpui::list(state, render_item)
+        .with_sizing_behavior(ListSizingBehavior::Infer)
+        .w_full()
+        .min_h_0()
+        .max_h(TALL)
+        .pt(UNIT)
+        .pb(UNIT * 1.5)
+}
+
+/// A virtualized dialog list for uniform-height rows, sizing to its content up to [`TALL`] before scrolling.
+pub fn uniform_rows<R: IntoElement>(
+    id: impl Into<ElementId>,
+    count: usize,
+    scroll: &UniformListScrollHandle,
+    render_range: impl 'static + Fn(Range<usize>, &mut Window, &mut App) -> Vec<R>,
+) -> gpui::UniformList {
+    gpui::uniform_list(id, count, render_range)
+        .track_scroll(scroll)
+        .with_sizing_behavior(ListSizingBehavior::Infer)
+        .w_full()
+        .min_h_0()
+        .max_h(TALL)
+        .pt(UNIT)
+        .pb(UNIT * 1.5)
 }
 
 /// The share of the window's height a page's rows run down before they scroll: what shows as many rows, now that a
@@ -292,4 +325,42 @@ pub fn listing<V: 'static>(
         .track_focus(focus)
         .child(said(says, cx).pb_0())
         .child(list("lines", scroll).children(rows))
+}
+
+/// Virtualized version of [`listing`] for uniform-height rows, constructing elements only for the visible range.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors listing with a zero-copy row accessor and uniform scroll handle"
+)]
+pub fn uniform_listing<V: 'static>(
+    title: &'static str,
+    says: &'static str,
+    count: usize,
+    line_at: impl Fn(&V, usize) -> Option<&str> + 'static,
+    cursor: usize,
+    (focus, scroll, follow): (&gpui::FocusHandle, &UniformListScrollHandle, bool),
+    clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> Div {
+    if follow && count > 0 {
+        scroll.scroll_to_item(cursor.min(count - 1), ScrollStrategy::Nearest);
+    }
+    let rows = uniform_rows(
+        "lines",
+        count,
+        scroll,
+        cx.processor(move |view: &mut V, shown: Range<usize>, _window, cx| {
+            shown
+                .filter_map(|at| {
+                    let text = line_at(view, at)?;
+                    let clicked = clicked.clone();
+                    Some(
+                        row(("line", at), at == cursor, look::one_line(text), None, cx)
+                            .on_click(cx.listener(move |view, _, window, cx| clicked(view, at, window, cx))),
+                    )
+                })
+                .collect()
+        }),
+    );
+    frame(title, None::<SharedString>, cx).track_focus(focus).child(said(says, cx).pb_0()).child(rows)
 }

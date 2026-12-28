@@ -12,16 +12,128 @@ use gpui::{
     App, AppContext, Context, HighlightStyle, IntoElement, ListAlignment, ListOffset, ListState, ParentElement, Styled,
     StyledText, Task, Window, combine_highlights, div, list, px,
 };
-use gpui_component::highlighter::SyntaxHighlighter;
+use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_component::input::Rope;
 use lithium_client::viewer::{FileText, Scroll, shown_at};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
+
+/// Lines highlighted in a single tree-sitter query pass and cached together.
+const HIGHLIGHT_CHUNK_LINES: usize = 128;
+
+/// Maximum cached chunks per viewer before clearing, bounding memory on very large files.
+const MAX_CACHED_CHUNKS: usize = 64;
+
+type LineSpans = Vec<(Range<usize>, HighlightStyle)>;
+
+#[derive(Default)]
+struct LineHighlightCache {
+    theme: Option<Arc<HighlightTheme>>,
+    chunks: HashMap<usize, Vec<LineSpans>>,
+}
+
+impl LineHighlightCache {
+    fn clear(&mut self) {
+        self.theme = None;
+        self.chunks.clear();
+    }
+
+    fn spans_for(
+        &mut self,
+        file: &FileText,
+        colors: &SyntaxHighlighter,
+        theme: &Arc<HighlightTheme>,
+        line: usize,
+    ) -> &[(Range<usize>, HighlightStyle)] {
+        if line >= file.count() {
+            return &[];
+        }
+        if !self.theme.as_ref().is_some_and(|cached| Arc::ptr_eq(cached, theme)) {
+            self.chunks.clear();
+            self.theme = Some(theme.clone());
+        }
+        let chunk_ix = line / HIGHLIGHT_CHUNK_LINES;
+        let offset = line - chunk_ix * HIGHLIGHT_CHUNK_LINES;
+        if !self.chunks.contains_key(&chunk_ix) {
+            if self.chunks.len() >= MAX_CACHED_CHUNKS {
+                self.chunks.clear();
+            }
+            let first = chunk_ix * HIGHLIGHT_CHUNK_LINES;
+            let end = (first + HIGHLIGHT_CHUNK_LINES).min(file.count());
+            let chunk_bytes = file.bytes(first).start..file.bytes(end - 1).end;
+            let styles = colors.styles(&chunk_bytes, &**theme);
+            let chunk = split_chunk_styles(file, first..end, styles);
+            self.chunks.insert(chunk_ix, chunk);
+        }
+        self.chunks.get(&chunk_ix).and_then(|chunk| chunk.get(offset)).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Splits one chunk's syntax spans across its lines, converting file byte offsets to each line's shown byte offsets.
+fn split_chunk_styles(
+    file: &FileText,
+    lines: Range<usize>,
+    styles: Vec<(Range<usize>, HighlightStyle)>,
+) -> Vec<LineSpans> {
+    let mut chunk_lines = Vec::with_capacity(lines.len());
+    let mut styles = styles.into_iter().peekable();
+    for number in lines {
+        let bytes = file.bytes(number);
+        let raw = &file.text()[bytes.clone()];
+        let ascii_plain = raw.bytes().all(|byte| (0x20..0x7f).contains(&byte));
+        let mut raw_cursor = 0usize;
+        let mut shown_cursor = 0usize;
+        let mut to_shown = |offset: usize| -> usize {
+            if ascii_plain {
+                return offset;
+            }
+            if offset >= raw_cursor {
+                shown_cursor += shown_at(&raw[raw_cursor..], offset - raw_cursor);
+                raw_cursor = offset;
+                shown_cursor
+            } else {
+                shown_at(raw, offset)
+            }
+        };
+        let mut line_spans = Vec::new();
+        while let Some((range, style)) = styles.peek() {
+            if range.end <= bytes.start || range.is_empty() {
+                styles.next();
+                continue;
+            }
+            if range.start >= bytes.end {
+                break;
+            }
+            let raw_from = range.start.max(bytes.start) - bytes.start;
+            let raw_to = range.end.min(bytes.end) - bytes.start;
+            let style = *style;
+            let crosses_line = range.end > bytes.end;
+            if raw_from < raw_to && style != HighlightStyle::default() {
+                let from = to_shown(raw_from);
+                let to = to_shown(raw_to);
+                if from < to {
+                    line_spans.push((from..to, style));
+                }
+            }
+            if crosses_line {
+                break;
+            }
+            styles.next();
+        }
+        chunk_lines.push(line_spans);
+    }
+    chunk_lines
+}
 
 pub(super) struct Source {
     list: ListState,
     /// What colors the file, once found apart from the app; until then it shows in one color.
     colors: Option<Arc<SyntaxHighlighter>>,
     coloring: Option<Task<()>>,
+    /// Per-chunk syntax spans cached across frames so scrolling and repaints avoid per-line tree-sitter queries.
+    cache: RefCell<LineHighlightCache>,
     /// A line, counted from nothing, to bring into sight once the rows are laid out: with a third of them above it,
     /// or with `top`, at the top.
     reveal: Option<(usize, bool)>,
@@ -32,7 +144,14 @@ pub(super) struct Source {
 impl Source {
     pub fn new(cx: &mut Context<Viewer>) -> Self {
         let (list, selecting) = (ListState::new(0, ListAlignment::Top, px(400.)), selecting("".into(), cx));
-        Self { list, colors: None, coloring: None, reveal: None, selecting }
+        Self {
+            list,
+            colors: None,
+            coloring: None,
+            cache: RefCell::new(LineHighlightCache::default()),
+            reveal: None,
+            selecting,
+        }
     }
 
     /// The file read, or read again, where the rows were. Colored apart from the app, since a large file takes a
@@ -42,6 +161,7 @@ impl Source {
         self.list.reset(file.count());
         self.list.scroll_to(ListOffset { item_ix: top.item_ix.min(file.count() - 1), ..top });
         (self.colors, self.coloring) = (None, None);
+        self.cache.borrow_mut().clear();
         self.selecting = selecting(file.text().clone(), cx);
         if !file.formatted() {
             return;
@@ -56,6 +176,7 @@ impl Source {
             let colors = parsing.await;
             let _ = viewer.update(cx, |viewer, cx| {
                 viewer.rows.colors = Some(Arc::new(colors));
+                viewer.rows.cache.borrow_mut().clear();
                 cx.notify();
             });
         }));
@@ -142,34 +263,31 @@ fn row(viewer: &Viewer, number: usize, cx: &App) -> Option<gpui::AnyElement> {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
     let bytes = file.bytes(number);
-    let raw = &file.text()[bytes.clone()];
     let shown = file.line(number);
-    let at = |byte: usize| shown_at(raw, byte.clamp(bytes.start, bytes.end) - bytes.start);
     let syntax: Vec<_> = viewer.rows.colors.as_ref().map_or_else(Vec::new, |colors| {
         let theme = gpui_component::Theme::global(cx).highlight_theme.clone();
-        let styles = colors.styles(&bytes, &*theme);
-        styles.into_iter().map(|(range, style)| (at(range.start)..at(range.end), style)).collect()
+        viewer.rows.cache.borrow_mut().spans_for(file, colors, &theme, number).to_vec()
     });
-    let (found, active): (Vec<(std::ops::Range<usize>, HighlightStyle)>, _) = match &viewer.find {
+    let highlights: Vec<_> = match &viewer.find {
         Some(find) => {
             let (ranges, active) = find.finding.in_line(file, number);
             let stepped = active.and_then(|at| ranges.get(at).cloned());
-            let styles = ranges.into_iter().enumerate();
-            (styles.map(|(at, range)| (range, marked(active == Some(at), cx))).collect(), stepped)
+            let found: Vec<(Range<usize>, HighlightStyle)> =
+                ranges.into_iter().enumerate().map(|(at, range)| (range, marked(active == Some(at), cx))).collect();
+            // GPUI merges overlapping styles in no set order, so the match stepped to takes its ink over the code's colors here.
+            let ink = marked(true, cx).color;
+            combine_highlights(syntax, found)
+                .filter(|(range, _)| !range.is_empty())
+                .map(|(range, mut style)| {
+                    if stepped.as_ref().is_some_and(|active| active.contains(&range.start)) {
+                        style.color = ink;
+                    }
+                    (range, style)
+                })
+                .collect()
         }
-        None => (Vec::new(), None),
+        None => syntax,
     };
-    // GPUI merges overlapping styles in no set order, so the match stepped to takes its ink over the code's colors here.
-    let ink = marked(true, cx).color;
-    let highlights: Vec<_> = combine_highlights(syntax, found)
-        .filter(|(range, _)| !range.is_empty())
-        .map(|(range, mut style)| {
-            if active.as_ref().is_some_and(|active| active.contains(&range.start)) {
-                style.color = ink;
-            }
-            (range, style)
-        })
-        .collect();
     let text = StyledText::new(shown).with_highlights(highlights);
     let text = viewer.rows.selecting.line(bytes, None, text, viewer.rows.selecting.chosen(cx).as_ref());
     let here = viewer.line.is_some_and(|line| line as usize == number + 1);
@@ -233,4 +351,53 @@ pub(super) fn colored(text: &str, colors: &SyntaxHighlighter, cx: &App) -> Style
     let theme = gpui_component::Theme::global(cx).highlight_theme.clone();
     let styles = colors.styles(&(0..text.len()), &*theme);
     StyledText::new(text.to_owned()).with_highlights(styles.into_iter().filter(|(range, _)| !range.is_empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chunked syntax highlighting must match per-line queries byte for byte across tabs, control characters, UTF-8,
+    /// empty lines, and multiline block comments that cross the 128-line chunk boundary.
+    #[test]
+    fn chunk_highlight_matches_per_line_across_boundaries() {
+        let mut text = String::new();
+        for i in 0..125 {
+            text.push_str(&format!("\tlet v_{i} = \"café\u{7}_{i}\"; // note {i}\n"));
+        }
+        text.push_str("/* block comment\n");
+        text.push('\n');
+        text.push_str("\tinside comment across chunk boundary\n");
+        text.push_str("still inside chunk 1\n");
+        text.push_str("*/\n");
+        text.push_str("pub fn after_comment(x: usize) -> usize { x + 1 }\n");
+
+        let file = FileText::new(&text);
+        let mut colors = SyntaxHighlighter::new("rust");
+        colors.update(None, &Rope::from_str(file.text()), None);
+        let dark: Arc<HighlightTheme> = HighlightTheme::default_dark().clone();
+        let light: Arc<HighlightTheme> = HighlightTheme::default_light().clone();
+        let mut cache = LineHighlightCache::default();
+
+        for number in [0, 124, 125, 126, 127, 128, 129, 130] {
+            let bytes = file.bytes(number);
+            let raw = &file.text()[bytes.clone()];
+            let at = |byte: usize| shown_at(raw, byte.clamp(bytes.start, bytes.end) - bytes.start);
+            let expected: Vec<_> = colors
+                .styles(&bytes, &*dark)
+                .into_iter()
+                .filter_map(|(range, style)| {
+                    let span = at(range.start)..at(range.end);
+                    (!span.is_empty() && style != HighlightStyle::default()).then_some((span, style))
+                })
+                .collect();
+            assert_eq!(cache.spans_for(&file, &colors, &dark, number), expected.as_slice(), "line {number}");
+        }
+        assert_eq!(cache.chunks.len(), 2);
+
+        // Switching the highlight theme Arc must invalidate cached chunks.
+        let light_spans = cache.spans_for(&file, &colors, &light, 130).to_vec();
+        assert_eq!(cache.chunks.len(), 1);
+        assert!(!light_spans.is_empty());
+    }
 }

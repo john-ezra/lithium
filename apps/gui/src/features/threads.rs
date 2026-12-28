@@ -21,7 +21,8 @@ use crate::shown::Showing;
 use actions::Awaiting;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Pixels, Render, ScrollHandle, Styled, Subscription, Window, canvas, div, px,
+    ListAlignment, ListState, MouseButton, ParentElement, Pixels, Render, Styled, Subscription,
+    UniformListScrollHandle, Window, canvas, div, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
@@ -34,6 +35,7 @@ use lithium_client::unsent::{DraftOf, has_draft};
 use prompts::Asking;
 pub use rename::Rename;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 pub struct Threads {
     focus: FocusHandle,
@@ -51,9 +53,15 @@ pub struct Threads {
     deleting: HashSet<ThreadAt>,
     /// The settled threads archived together, told of in one line once each has its answer.
     shelving: Option<lithium_client::listing::Shelving>,
-    scroll: ScrollHandle,
+    rows_list: ListState,
+    /// Shape of row heights last synced into `rows_list` (total count, apart-padded indices, settled index and spacer).
+    rows_shape: rows::RowsShape,
+    /// Measured viewport height of the rows list, used to push the Settled shelf to the foot when rows are short.
+    rows_height: Pixels,
+    /// Whether the cursor row should be scrolled into view after syncing `rows_list` on next render.
+    follow: bool,
     /// Of the folders listed under the field of a project being added.
-    folders: ScrollHandle,
+    folders: UniformListScrollHandle,
     /// The column's width as last laid out, which says whether a row's state is told in a word beside its mark.
     wide: Pixels,
     /// Whether it has the keys.
@@ -187,10 +195,8 @@ impl Threads {
         }
     }
 
-    fn follow_cursor(&self) {
-        if let Some(at) = self.seen.iter().position(|row| Some(*row) == self.cursor) {
-            self.scroll.scroll_to_item(at);
-        }
+    fn follow_cursor(&mut self) {
+        self.follow = true;
     }
 
     /// Enter on the row chosen: a thread opens, a project opens on its thread, the page's new thread shows, and the
@@ -475,8 +481,11 @@ impl Feature for Threads {
             awaiting: HashMap::new(),
             deleting: HashSet::new(),
             shelving: None,
-            scroll: ScrollHandle::new(),
-            folders: ScrollHandle::new(),
+            rows_list: ListState::new(0, ListAlignment::Top, px(400.)),
+            rows_shape: rows::RowsShape::default(),
+            rows_height: px(0.),
+            follow: false,
+            folders: UniformListScrollHandle::new(),
             wide: px(0.),
             keyed: false,
             confirming: None,
@@ -493,26 +502,38 @@ impl Feature for Threads {
 impl Render for Threads {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keyed = self.keyed;
+        let read = Rc::new(Listed::of(cx));
         let daemons = Daemons::global(cx);
         // The library keeps its copy through a drop, as the terminal interface lists it; before the daemon first
         // answers there is nothing to list, and the page says why.
         let body = match daemons.link() {
-            _ if daemons.client().is_some() => self.rows(keyed, cx).into_any_element(),
+            _ if daemons.client().is_some() => self.rows(Rc::clone(&read), keyed, cx).into_any_element(),
             Link::Starting => look::note("Linking to the daemon", cx).px(UNIT * 2.).into_any_element(),
             Link::Down(_) | Link::Linked => div().into_any_element(),
         };
-        let measured = cx.entity().downgrade();
+        let measured_width = cx.entity().downgrade();
+        let measured_height = cx.entity().downgrade();
         // GPUI does not hear a notice to draw again while it draws, so the rows are drawn again once it is done.
         let measure = canvas(
             move |bounds, window, cx| {
-                _ = measured.update(cx, |threads, cx| {
+                _ = measured_width.update(cx, |threads, cx| {
                     if threads.wide != bounds.size.width {
                         threads.wide = bounds.size.width;
                         cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 });
             },
-            |_, _, _, _| {},
+            move |_, _, window, cx| {
+                _ = measured_height.update(cx, |threads, cx| {
+                    let height = threads.rows_list.viewport_bounds().size.height;
+                    if threads.rows_height != height {
+                        threads.rows_height = height;
+                        if threads.rows_shape.settled.is_some() {
+                            cx.defer_in(window, |_, _, cx| cx.notify());
+                        }
+                    }
+                });
+            },
         )
         .absolute()
         .size_full();
@@ -526,8 +547,8 @@ impl Render for Threads {
             .flex_col()
             .on_mouse_down(MouseButton::Left, cx.listener(|threads, _, window, cx| window.focus(&threads.focus, cx)))
             .child(measure)
-            .child(self.head(cx))
-            .children(self.question(cx))
+            .child(self.head(&read, cx))
+            .children(self.question(&read, cx))
             .child(body)
             .children(self.foot(keyed, cx))
     }

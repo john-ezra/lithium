@@ -8,14 +8,14 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
-use crate::look::{Look, SMALL_CODE, STRONG, UNIT};
+use crate::look::{CHOICE, Look, SMALL_CODE, STRONG, UNIT};
 use crate::parts::{self, Icon, Lit};
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    IntoElement, Keystroke, ParentElement, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, StyledText, Subscription, Window, div,
+    IntoElement, Keystroke, ListAlignment, ListSizingBehavior, ListState, ParentElement, Render, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, Window, div,
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
@@ -27,6 +27,12 @@ use lithium_client::response::Response;
 use lithium_client::response::search::SearchResponse;
 use lithium_client::search::{self, Choice, ChoiceKey, Chosen, KeyEntry, Listing, UNASSIGNED};
 use lithium_client::settings::Section;
+use std::rc::Rc;
+
+enum PaletteRow {
+    Heading(&'static str),
+    Item { choice: Choice, key: ChoiceKey, chosen: bool },
+}
 
 pub struct Palette {
     palette: search::Palette,
@@ -37,7 +43,11 @@ pub struct Palette {
     asked: Option<Ticket>,
     /// Counts each change of what is typed, so that only the last one asks once typing pauses.
     typed: u64,
-    scroll: ScrollHandle,
+    list: ListState,
+    /// Row height discriminants last synced into `list`, preserving scroll across arrow-key moves.
+    list_shape: Vec<u8>,
+    follow: bool,
+    reset_scroll: bool,
     /// The user's home, from which folders are named.
     home: Option<String>,
     _typing: Subscription,
@@ -52,7 +62,8 @@ impl Palette {
         self.palette.typed(&text);
         self.asked = None;
         self.typed += 1;
-        self.scroll.scroll_to_item(0);
+        self.reset_scroll = true;
+        self.follow = false;
         let typed = self.typed;
         cx.spawn(async move |palette, cx| {
             cx.background_executor().timer(search::PAUSE).await;
@@ -99,25 +110,6 @@ impl Palette {
         };
         cx.emit(Ask::Close);
         cx.emit(ask);
-    }
-
-    /// Keeps the chosen row in view.
-    fn follow(&self, cx: &App) {
-        let listed = Listed::of(cx);
-        let sections = self.palette.sections(&listed);
-        let choices: Vec<Choice> = sections.iter().flat_map(|(_, rows)| rows.iter().cloned()).collect();
-        let Some(at) = self.palette.at(&choices, &listed) else { return };
-        // Each section's heading is a child before its rows.
-        let mut child = 0;
-        let mut seen = 0;
-        for (_, rows) in sections.iter().filter(|(_, rows)| !rows.is_empty()) {
-            child += 1;
-            if at < seen + rows.len() {
-                return self.scroll.scroll_to_item(child + at - seen);
-            }
-            child += rows.len();
-            seen += rows.len();
-        }
     }
 
     fn row(
@@ -263,11 +255,16 @@ impl View for Palette {
         match keystroke.key.as_str() {
             "escape" => cx.emit(Ask::Close),
             "enter" => self.choose(cx),
-            "up" => self.palette.up(&Listed::of(cx)),
-            "down" => self.palette.down(&Listed::of(cx)),
+            "up" => {
+                self.palette.up(&Listed::of(cx));
+                self.follow = true;
+            }
+            "down" => {
+                self.palette.down(&Listed::of(cx));
+                self.follow = true;
+            }
             _ => return false,
         }
-        self.follow(cx);
         cx.notify();
         true
     }
@@ -326,7 +323,9 @@ impl View for Palette {
             input.set_value(typed, window, cx);
             input.set_placeholder(asks, window, cx);
         });
-        self.scroll.scroll_to_item(0);
+        self.reset_scroll = true;
+        self.follow = false;
+        self.list_shape.clear();
         cx.notify();
     }
 }
@@ -347,7 +346,10 @@ impl Feature for Palette {
             input,
             asked: None,
             typed: 0,
-            scroll: ScrollHandle::new(),
+            list: ListState::new(0, ListAlignment::Top, dialog::TALL),
+            list_shape: Vec::new(),
+            follow: false,
+            reset_scroll: false,
             home: home().map(|home| home.to_string_lossy().into_owned()),
             _typing: typing,
         }
@@ -359,31 +361,73 @@ impl Render for Palette {
         // The keys view lists anew, so that a key the keybindings file has just rebound is named as it is bound now.
         self.palette.relist(&keys::bindings(cx));
         let colors = Look::global(cx).colors;
-        let listed = Listed::of(cx);
-        let sections = self.palette.sections(&listed);
+        let listed = Rc::new(Listed::of(cx));
+        let listed_ref = listed.as_ref();
+        let sections = self.palette.sections(listed_ref);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, rows)| rows.iter().cloned()).collect();
-        let chosen = self.palette.at(&choices, &listed).map(|at| self.palette.choice_key(&choices[at], &listed));
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for (heading, choices) in sections.iter().filter(|(_, rows)| !rows.is_empty()) {
-            rows.push(dialog::heading(*heading, cx).into_any_element());
-            for choice in choices {
-                let key = self.palette.choice_key(choice, &listed);
-                rows.push(self.row(choice, key, Some(key) == chosen, &listed, cx));
+        let chosen_key =
+            self.palette.at(&choices, listed_ref).map(|at| self.palette.choice_key(&choices[at], listed_ref));
+        let mut entries: Vec<PaletteRow> = Vec::with_capacity(choices.len() + sections.len());
+        let mut shape: Vec<u8> = Vec::with_capacity(choices.len() + sections.len());
+        let mut chosen_row = None;
+        for (heading, section_choices) in sections.into_iter().filter(|(_, rows)| !rows.is_empty()) {
+            entries.push(PaletteRow::Heading(heading));
+            shape.push(0);
+            for choice in section_choices {
+                let key = self.palette.choice_key(&choice, listed_ref);
+                let is_chosen = Some(key) == chosen_key;
+                if is_chosen {
+                    chosen_row = Some(entries.len());
+                }
+                let two_lines = match &choice {
+                    Choice::Command(at) => self.palette.offered()[*at].unavailable.is_some(),
+                    Choice::Message(_) | Choice::Thread(_, Some(_)) => true,
+                    _ => false,
+                };
+                shape.push(if two_lines { 2 } else { 1 });
+                entries.push(PaletteRow::Item { choice, key, chosen: is_chosen });
             }
         }
-        let nothing = rows.is_empty().then(|| self.palette.nothing()).flatten().map(|said| dialog::said(said, cx));
+        let is_keys = self.palette.is_keys();
+        if self.reset_scroll || shape != self.list_shape {
+            self.list.reset_with_uniform_height(entries.len(), CHOICE);
+            self.list_shape = shape;
+            self.reset_scroll = false;
+        }
+        if std::mem::take(&mut self.follow)
+            && let Some(at) = chosen_row
+        {
+            self.list.scroll_to_reveal_item(at);
+        }
+        let nothing = entries.is_empty().then(|| self.palette.nothing()).flatten().map(|said| dialog::said(said, cx));
         let said = self.palette.said().map(|said| dialog::said(said.to_owned(), cx).text_color(colors.error));
         let field = dialog::field(Icon::Search, &self.input, cx);
-        // The keys view is as tall with few keys found as with many, so that it stays where it is as it is typed in.
-        let list = dialog::list("palette-rows", &self.scroll)
-            .when(self.palette.is_keys(), |list| list.h(dialog::TALL))
-            .children(rows)
-            .children(nothing);
         // What the chosen command acts on, in a pill that gives way where the bar has no room for all of it.
-        let target = self.palette.target(&listed).map(|target| {
+        let target = self.palette.target(listed_ref).map(|target| {
             parts::pill(cx).min_w_0().child(div().min_w_0().truncate().child(SharedString::from(target)))
         });
         let title = if self.by == Command::Commands { "Commands" } else { self.palette.title() };
-        dialog::frame(title, target, cx).child(field).child(list).children(said)
+        // The keys view is as tall with few keys found as with many, so that it stays where it is as it is typed in.
+        let body: AnyElement = if entries.is_empty() {
+            div()
+                .min_h_0()
+                .max_h(dialog::TALL)
+                .pt(UNIT)
+                .pb(UNIT * 1.5)
+                .when(is_keys, |box_| box_.h(dialog::TALL))
+                .children(nothing)
+                .into_any_element()
+        } else {
+            let entries = Rc::new(entries);
+            let render_row = cx.processor(move |palette: &mut Self, at: usize, _window, cx| match entries.get(at) {
+                Some(PaletteRow::Heading(heading)) => dialog::heading(*heading, cx).into_any_element(),
+                Some(PaletteRow::Item { choice, key, chosen }) => palette.row(choice, *key, *chosen, &listed, cx),
+                None => div().into_any_element(),
+            });
+            let list = dialog::virtual_list(self.list.clone(), move |at, window, cx| render_row(at, window, cx));
+            let list = if is_keys { list.with_sizing_behavior(ListSizingBehavior::Auto).h(dialog::TALL) } else { list };
+            list.into_any_element()
+        };
+        dialog::frame(title, target, cx).child(field).child(body).children(said)
     }
 }

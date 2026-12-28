@@ -8,10 +8,11 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
+use crate::look::UNIT;
 use crate::parts::Icon;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
-    Render, ScrollHandle, Subscription, Window,
+    Render, ScrollStrategy, Styled, Subscription, UniformListScrollHandle, Window, div,
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::branches::{self, ASKS, Branches, Chosen, Said};
@@ -21,11 +22,13 @@ use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::git::GitResponse;
 use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
 
 pub struct BranchPicker {
     input: Entity<InputState>,
     picking: Branches,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     /// Whether the row under the cursor is to scroll into view when next drawn.
     follow: bool,
     /// Each switch asked for and not yet answered, by its ticket, with the folder it moves. Heard after the picker is put
@@ -131,7 +134,7 @@ impl View for BranchPicker {
         self.picking = Branches::open(&page);
         let (on, folder) = (page.on(), page.new_thread().folder.clone());
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
-        (self.scroll, self.follow) = (ScrollHandle::new(), true);
+        (self.scroll, self.follow) = (UniformListScrollHandle::new(), true);
         if let Some(client) = Daemons::global(cx).client() {
             client.ask_branches(on, folder);
         }
@@ -154,7 +157,7 @@ impl Feature for BranchPicker {
         Self {
             input,
             picking: Branches::default(),
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             follow: false,
             switching: HashMap::new(),
             _typed: typed,
@@ -164,21 +167,19 @@ impl Feature for BranchPicker {
 
 impl Render for BranchPicker {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let listed = branches::listed(&Page::of(None, cx));
-        let listed = listed.as_ref();
-        let rows = self.picking.rows(listed);
+        let listed = Rc::new(branches::listed(&Page::of(None, cx)));
+        let rows = Rc::new(self.picking.rows(listed.as_ref().as_ref()));
         let at = self.picking.at(&rows);
-        let mut lines: Vec<Line> = match self.picking.said(listed) {
-            Some(Said::Unsaid(reason)) => vec![Line::Refused(reason)],
-            Some(said) => vec![Line::Said(said.words().to_owned())],
-            None => Vec::new(),
+        let note = match self.picking.said(listed.as_ref().as_ref()) {
+            Some(Said::Unsaid(reason)) => Some(Line::Refused(reason)),
+            Some(said) => Some(Line::Said(said.words().to_owned())),
+            None => None,
         };
-        lines.extend(rows.iter().enumerate().map(|(number, row)| {
-            let (name, badge) = self.picking.named(row, listed);
-            let beside = badge.map(str::to_owned);
-            Line::Choice { name, description: String::new(), beside, chosen: false, on_cursor: Some(number) == at }
-        }));
         let follow = std::mem::take(&mut self.follow);
+        let count = rows.len();
+        if follow && count > 0 {
+            self.scroll.scroll_to_item(at.unwrap_or(0), ScrollStrategy::Nearest);
+        }
         let clicked = move |picker: &mut Self, number: usize, _: &mut Window, cx: &mut Context<Self>| {
             let listed = branches::listed(&Page::of(None, cx));
             let Some(row) = picker.picking.rows(listed.as_ref()).into_iter().nth(number) else { return };
@@ -186,7 +187,40 @@ impl Render for BranchPicker {
             picker.choose(cx);
         };
         let field = dialog::field(Icon::Search, &self.input, cx);
-        let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
-        dialog::frame(self.picking.title(), None::<&str>, cx).child(field).child(rows)
+        let has_note = note.is_some();
+        let note = note.map(|line| {
+            let drawn = choices::draw_line(0, 0, line, |_: &mut Self, _, _, _| {}, cx);
+            let box_ = div().flex_none().pt(UNIT).child(drawn);
+            if count == 0 { box_.pb(UNIT * 1.5) } else { box_ }
+        });
+        let list = (count > 0).then(|| {
+            let list = dialog::uniform_rows(
+                "rows",
+                count,
+                &self.scroll,
+                cx.processor(move |picker: &mut Self, shown: Range<usize>, _window, cx| {
+                    let listed_ref = listed.as_ref().as_ref();
+                    shown
+                        .filter_map(|number| {
+                            let row = rows.get(number)?;
+                            let (name, badge) = picker.picking.named(row, listed_ref);
+                            let beside = badge.map(str::to_owned);
+                            Some(choices::choice_row(
+                                number,
+                                name,
+                                String::new(),
+                                beside,
+                                false,
+                                Some(number) == at,
+                                clicked,
+                                cx,
+                            ))
+                        })
+                        .collect()
+                }),
+            );
+            if has_note { list.pt_0() } else { list }
+        });
+        dialog::frame(self.picking.title(), None::<&str>, cx).child(field).children(note).children(list)
     }
 }

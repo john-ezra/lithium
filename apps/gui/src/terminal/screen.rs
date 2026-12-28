@@ -1,19 +1,103 @@
-//! A terminal's screen drawn with GPUI: a grid of cells in the monospace face, each run of cells alike in color and
-//! style shaped and set at its first cell's column, so that the columns hold whatever the face's glyphs measure. The
-//! cell is the face's advance across and its height down, measured as the screen is laid out.
+//! A terminal's screen drawn with GPUI: a grid of cells in the monospace face, consecutive non-wide cells batched into
+//! multi-run lines shaped with fixed cell width and cached per row across frames, while wide characters are shaped
+//! individually at their column so that what follows keeps exact column alignment. The cell is the face's advance
+//! across and its height down, measured as the screen is laid out.
 
-use super::emulator::{Cell, CursorShape, Grid};
+use super::emulator::{CursorShape, Grid, Row, TextStyle};
 use crate::look::{CODE, hsla};
 use gpui::{
-    App, Bounds, Font, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Point, Size, StrikethroughStyle, Styled,
-    TextAlign, TextRun, UnderlineStyle, Window, canvas, fill, font, outline, point, px, size,
+    App, Bounds, Font, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Point, ShapedLine, SharedString, Size,
+    StrikethroughStyle, Styled, TextAlign, TextRun, UnderlineStyle, Window, canvas, fill, font, outline, point, px,
+    size,
 };
 use lithium_client::data::TerminalSize;
 use lithium_client::palette::Rgb;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+/// Consecutive unstyled blank cells that split a row into separate text segments, avoiding shaping wide empty spans.
+const BLANK_SPLIT: usize = 4;
+
+#[derive(Clone, PartialEq)]
+struct CacheKey {
+    mono: SharedString,
+    cell: Size<Pixels>,
+    background: Rgb,
+}
+
+#[derive(Clone, Copy)]
+struct BgRun {
+    from: u16,
+    len: u16,
+    color: Hsla,
+}
+
+struct ShapedSegment {
+    col: u16,
+    shaped: ShapedLine,
+}
+
+struct CachedRow {
+    row: Arc<Row>,
+    bgs: Vec<BgRun>,
+    segments: Vec<ShapedSegment>,
+}
+
+impl CachedRow {
+    fn matches(&self, row: &Arc<Row>) -> bool {
+        Arc::ptr_eq(&self.row, row) || *self.row == **row
+    }
+}
+
+/// Two-frame cache of shaped terminal rows keyed by row content hash, keeping unchanged and scrolled rows warm while
+/// evicting dead rows after a frame.
+#[derive(Default)]
+pub struct ScreenCache {
+    key: Option<CacheKey>,
+    previous: HashMap<u64, CachedRow>,
+    current: HashMap<u64, CachedRow>,
+}
+
+impl ScreenCache {
+    fn begin_frame(&mut self, mono: &SharedString, cell: Size<Pixels>, background: Rgb) {
+        let key = CacheKey { mono: mono.clone(), cell, background };
+        if self.key.as_ref() != Some(&key) {
+            self.previous.clear();
+            self.current.clear();
+            self.key = Some(key);
+        } else {
+            self.previous = std::mem::take(&mut self.current);
+        }
+    }
+
+    fn get_or_shape(
+        &mut self,
+        row: &Arc<Row>,
+        face: &Font,
+        cell_width: Pixels,
+        background: Rgb,
+        window: &Window,
+    ) -> &CachedRow {
+        let hash = row.hash;
+        if self.current.get(&hash).is_some_and(|cached| cached.matches(row)) {
+            return &self.current[&hash];
+        }
+        if let Some(cached) = self.previous.remove(&hash)
+            && cached.matches(row)
+        {
+            return self.current.entry(hash).or_insert(cached);
+        }
+        let built = shape_row(row, face, cell_width, background, window);
+        self.current.insert(hash, built);
+        &self.current[&hash]
+    }
+}
 
 /// The face's advance across, and its height from the top of its tallest glyph to the foot of its lowest, so that the
 /// lines a program draws with box-drawing characters meet.
-pub fn cell(mono: &gpui::SharedString, window: &Window) -> Size<Pixels> {
+pub fn cell(mono: &SharedString, window: &Window) -> Size<Pixels> {
     let text = window.text_system();
     let id = text.resolve_font(&font(mono.clone()));
     let width = text.advance(id, CODE, 'm').map_or(CODE * 0.6, |advance| advance.width);
@@ -24,9 +108,10 @@ pub fn cell(mono: &gpui::SharedString, window: &Window) -> Size<Pixels> {
 
 /// The screen, which says where it was laid out and how many cells it holds each time it is.
 pub fn screen(
-    grid: Grid,
+    grid: Option<Arc<Grid>>,
+    cache: Rc<RefCell<ScreenCache>>,
     cell: Size<Pixels>,
-    mono: gpui::SharedString,
+    mono: SharedString,
     [_, background, cursor_color]: [Rgb; 3],
     focused: bool,
     laid_out: impl FnOnce(Point<Pixels>, Option<TerminalSize>, &mut App) + 'static,
@@ -39,28 +124,21 @@ pub fn screen(
             laid_out(bounds.origin, room, cx);
         },
         move |bounds, (), window, cx| {
-            let face = font(mono);
-            for row in 0..grid.rows {
-                let top = bounds.origin.y + cell.height * f32::from(row);
-                let cells = grid.row(row);
-                for (from, until, bg) in runs(cells, |cell| cell.bg) {
-                    if bg != background {
-                        let at = point(bounds.origin.x + cell.width * from as f32, top);
-                        window.paint_quad(fill(
-                            Bounds::new(at, size(cell.width * (until - from) as f32, cell.height)),
-                            hsla(bg),
-                        ));
-                    }
+            let Some(grid) = grid.as_ref().filter(|grid| grid.rows > 0) else { return };
+            let face = font(mono.clone());
+            let mut cache = cache.borrow_mut();
+            cache.begin_frame(&mono, cell, background);
+            for (row_ix, row) in grid.lines.iter().enumerate() {
+                let top = bounds.origin.y + cell.height * row_ix as f32;
+                let cached = cache.get_or_shape(row, &face, cell.width, background, window);
+                for bg in &cached.bgs {
+                    let at = point(bounds.origin.x + cell.width * f32::from(bg.from), top);
+                    window
+                        .paint_quad(fill(Bounds::new(at, size(cell.width * f32::from(bg.len), cell.height)), bg.color));
                 }
-                for (from, until, _) in runs(cells, Style::of) {
-                    let text: String = cells[from..until].iter().map(|cell| cell.text.as_str()).collect();
-                    if text.trim().is_empty() && !cells[from].underline && !cells[from].strike {
-                        continue;
-                    }
-                    let run = run_of(&cells[from], &face, text.len());
-                    let shaped = window.text_system().shape_line(text.into(), CODE, &[run], None);
-                    let at = point(bounds.origin.x + cell.width * from as f32, top);
-                    _ = shaped.paint(at, cell.height, TextAlign::Left, None, window, cx);
+                for segment in &cached.segments {
+                    let at = point(bounds.origin.x + cell.width * f32::from(segment.col), top);
+                    _ = segment.shaped.paint(at, cell.height, TextAlign::Left, None, window, cx);
                 }
             }
             let Some(cursor) = grid.cursor.filter(|_| focused) else { return };
@@ -72,11 +150,20 @@ pub fn screen(
             match cursor.shape {
                 CursorShape::Block => {
                     window.paint_quad(fill(Bounds::new(at, cell), color));
-                    let under = grid.row(cursor.row).get(usize::from(cursor.col));
-                    if let Some(under) = under.filter(|under| !under.text.trim().is_empty()) {
-                        let run = TextRun { color: hsla(background), ..run_of(under, &face, under.text.len()) };
-                        let shaped = window.text_system().shape_line(under.text.clone().into(), CODE, &[run], None);
-                        _ = shaped.paint(at, cell.height, TextAlign::Left, None, window, cx);
+                    if let Some(row) = grid.row(cursor.row) {
+                        let col = usize::from(cursor.col);
+                        if col < row.cols() {
+                            let text = row.cell_text(col);
+                            if !text.trim().is_empty() {
+                                let run = TextRun {
+                                    color: hsla(background),
+                                    ..run_of(row.styles[col].text_style(), &face, text.len())
+                                };
+                                let shaped =
+                                    window.text_system().shape_line(text.to_owned().into(), CODE, &[run], None);
+                                _ = shaped.paint(at, cell.height, TextAlign::Left, None, window, cx);
+                            }
+                        }
                     }
                 }
                 CursorShape::Bar => window.paint_quad(fill(Bounds::new(at, size(px(2.), cell.height)), color)),
@@ -93,45 +180,165 @@ pub fn screen(
     .size_full()
 }
 
-/// What a run of text is drawn alike in.
-#[derive(Clone, Copy, PartialEq)]
-struct Style {
-    fg: Rgb,
-    bold: bool,
-    dim: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
+struct TextSegment {
+    col: u16,
+    text: String,
+    runs: Vec<TextRun>,
+    force_width: bool,
 }
 
-impl Style {
-    fn of(cell: &Cell) -> Self {
-        let Cell { fg, bold, dim, italic, underline, strike, .. } = *cell;
-        Self { fg, bold, dim, italic, underline, strike }
-    }
+fn shape_row(row: &Arc<Row>, face: &Font, cell_width: Pixels, background: Rgb, window: &Window) -> CachedRow {
+    let (bgs, text_segments) = build_row_runs(row, face, background);
+    let text_system = window.text_system();
+    let segments = text_segments
+        .into_iter()
+        .map(|segment| {
+            let force = segment.force_width.then_some(cell_width);
+            let shaped = text_system.shape_line(segment.text.into(), CODE, &segment.runs, force);
+            ShapedSegment { col: segment.col, shaped }
+        })
+        .collect();
+    CachedRow { row: Arc::clone(row), bgs, segments }
 }
 
-/// Each run of cells alike by `key`, as the columns it spans. A wide character, and the half after it, are each a run
-/// of their own, so that what follows is set at its own column whatever the wide glyph measures.
-fn runs<K: PartialEq>(cells: &[Cell], key: impl Fn(&Cell) -> K) -> Vec<(usize, usize, K)> {
-    let alone = |at: usize| cells[at].text.is_empty() || cells.get(at + 1).is_some_and(|next| next.text.is_empty());
-    let mut runs: Vec<(usize, usize, K)> = Vec::new();
-    for (at, cell) in cells.iter().enumerate() {
-        let next = key(cell);
-        match runs.last_mut() {
-            Some((_, until, last)) if *last == next && !alone(at) && !alone(at - 1) => *until = at + 1,
-            _ => runs.push((at, at + 1, next)),
+/// Coalesces non-default background runs and batches consecutive non-wide cells into multi-`TextRun` segments,
+/// splitting around wide characters and long blank spans so column alignment stays exact.
+fn build_row_runs(row: &Row, face: &Font, background: Rgb) -> (Vec<BgRun>, Vec<TextSegment>) {
+    let cols = row.cols();
+    let mut bgs: Vec<BgRun> = Vec::new();
+    let mut col = 0;
+    while col < cols {
+        let bg = row.styles[col].bg;
+        let start = col;
+        col += 1;
+        while col < cols && row.styles[col].bg == bg {
+            col += 1;
+        }
+        if bg != background {
+            bgs.push(BgRun { from: start as u16, len: (col - start) as u16, color: hsla(bg) });
         }
     }
-    runs
+
+    let is_blank = |at: usize| {
+        let style = row.styles[at];
+        !style.underline() && !style.strike() && row.cell_text(at).trim().is_empty()
+    };
+    let is_wide_start = |at: usize| at + 1 < cols && row.is_empty_cell(at + 1);
+
+    let mut segments: Vec<TextSegment> = Vec::new();
+    let mut seg_start: Option<usize> = None;
+    let mut seg_text = String::new();
+    let mut seg_runs: Vec<TextRun> = Vec::new();
+    let mut seg_last_style: Option<TextStyle> = None;
+    let mut pending_blanks: usize = 0;
+
+    let push_cell =
+        |at: usize, seg_text: &mut String, seg_runs: &mut Vec<TextRun>, seg_last_style: &mut Option<TextStyle>| {
+            let cell_text = row.cell_text(at);
+            let style = row.styles[at].text_style();
+            seg_text.push_str(cell_text);
+            if *seg_last_style == Some(style)
+                && let Some(last) = seg_runs.last_mut()
+            {
+                last.len += cell_text.len();
+            } else {
+                seg_runs.push(run_of(style, face, cell_text.len()));
+                *seg_last_style = Some(style);
+            }
+        };
+
+    let flush = |seg_start: &mut Option<usize>,
+                 seg_text: &mut String,
+                 seg_runs: &mut Vec<TextRun>,
+                 seg_last_style: &mut Option<TextStyle>,
+                 pending_blanks: &mut usize,
+                 segments: &mut Vec<TextSegment>| {
+        if let Some(start) = seg_start.take() {
+            if !seg_text.is_empty() {
+                segments.push(TextSegment {
+                    col: start as u16,
+                    text: std::mem::take(seg_text),
+                    runs: std::mem::take(seg_runs),
+                    force_width: true,
+                });
+            } else {
+                seg_runs.clear();
+            }
+        }
+        *seg_last_style = None;
+        *pending_blanks = 0;
+    };
+
+    for at in 0..cols {
+        if row.is_empty_cell(at) {
+            flush(
+                &mut seg_start,
+                &mut seg_text,
+                &mut seg_runs,
+                &mut seg_last_style,
+                &mut pending_blanks,
+                &mut segments,
+            );
+            continue;
+        }
+        if is_wide_start(at) {
+            flush(
+                &mut seg_start,
+                &mut seg_text,
+                &mut seg_runs,
+                &mut seg_last_style,
+                &mut pending_blanks,
+                &mut segments,
+            );
+            if !is_blank(at) {
+                let text = row.cell_text(at);
+                let run = run_of(row.styles[at].text_style(), face, text.len());
+                segments.push(TextSegment {
+                    col: at as u16,
+                    text: text.to_owned(),
+                    runs: vec![run],
+                    force_width: false,
+                });
+            }
+            continue;
+        }
+        if is_blank(at) {
+            if seg_start.is_some() {
+                pending_blanks += 1;
+                if pending_blanks >= BLANK_SPLIT {
+                    flush(
+                        &mut seg_start,
+                        &mut seg_text,
+                        &mut seg_runs,
+                        &mut seg_last_style,
+                        &mut pending_blanks,
+                        &mut segments,
+                    );
+                }
+            }
+            continue;
+        }
+        if seg_start.is_none() {
+            seg_start = Some(at);
+        } else if pending_blanks > 0 {
+            for blank_at in (at - pending_blanks)..at {
+                push_cell(blank_at, &mut seg_text, &mut seg_runs, &mut seg_last_style);
+            }
+            pending_blanks = 0;
+        }
+        push_cell(at, &mut seg_text, &mut seg_runs, &mut seg_last_style);
+    }
+    flush(&mut seg_start, &mut seg_text, &mut seg_runs, &mut seg_last_style, &mut pending_blanks, &mut segments);
+
+    (bgs, segments)
 }
 
-fn run_of(cell: &Cell, face: &Font, len: usize) -> TextRun {
-    let color: Hsla = hsla(cell.fg);
-    let color = if cell.dim { color.opacity(0.6) } else { color };
+fn run_of(style: TextStyle, face: &Font, len: usize) -> TextRun {
+    let color: Hsla = hsla(style.fg);
+    let color = if style.dim() { color.opacity(0.6) } else { color };
     let font = Font {
-        weight: if cell.bold { FontWeight::BOLD } else { FontWeight::NORMAL },
-        style: if cell.italic { FontStyle::Italic } else { FontStyle::Normal },
+        weight: if style.bold() { FontWeight::BOLD } else { FontWeight::NORMAL },
+        style: if style.italic() { FontStyle::Italic } else { FontStyle::Normal },
         ..face.clone()
     };
     TextRun {
@@ -139,7 +346,62 @@ fn run_of(cell: &Cell, face: &Font, len: usize) -> TextRun {
         font,
         color,
         background_color: None,
-        underline: cell.underline.then(|| UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
-        strikethrough: cell.strike.then(|| StrikethroughStyle { thickness: px(1.), color: Some(color) }),
+        underline: style.underline().then(|| UnderlineStyle { thickness: px(1.), color: Some(color), wavy: false }),
+        strikethrough: style.strike().then(|| StrikethroughStyle { thickness: px(1.), color: Some(color) }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::emulator::{ATTR_BOLD, ATTR_UNDERLINE, CellStyle};
+
+    fn make_row(cells: &[(&str, CellStyle)]) -> Row {
+        let mut text = String::new();
+        let mut ends = Vec::with_capacity(cells.len());
+        let mut styles = Vec::with_capacity(cells.len());
+        for (sym, style) in cells {
+            text.push_str(sym);
+            ends.push(text.len() as u32);
+            styles.push(*style);
+        }
+        Row { text, ends, styles, hash: 0 }
+    }
+
+    /// Batching must combine adjacent style transitions into one multi-run segment, isolate wide characters with their
+    /// trailing empty cell, skip wide unstyled blank gaps at exact column offsets, and preserve underlined spaces.
+    #[test]
+    fn row_batching_preserves_columns_around_wide_chars_and_blanks() {
+        let bg = Rgb { r: 20, g: 20, b: 24 };
+        let fg1 = Rgb { r: 220, g: 220, b: 220 };
+        let fg2 = Rgb { r: 100, g: 200, b: 100 };
+        let plain = CellStyle { fg: fg1, bg, attrs: 0 };
+        let bold = CellStyle { fg: fg2, bg, attrs: ATTR_BOLD };
+        let underlined = CellStyle { fg: fg1, bg, attrs: ATTR_UNDERLINE };
+
+        let row = make_row(&[
+            (" ", plain),
+            ("a", plain),
+            ("b", bold),
+            (" ", plain),
+            ("c", plain),
+            ("日", plain),
+            ("", plain),
+            ("x", plain),
+            (" ", plain),
+            (" ", plain),
+            (" ", plain),
+            (" ", plain),
+            (" ", underlined),
+            ("z", plain),
+        ]);
+        let (_, segments) = build_row_runs(&row, &font("monospace"), bg);
+
+        assert_eq!(segments.len(), 4);
+        assert_eq!((segments[0].col, segments[0].text.as_str(), segments[0].force_width), (1, "ab c", true));
+        assert_eq!(segments[0].runs.len(), 3);
+        assert_eq!((segments[1].col, segments[1].text.as_str(), segments[1].force_width), (5, "日", false));
+        assert_eq!((segments[2].col, segments[2].text.as_str(), segments[2].force_width), (7, "x", true));
+        assert_eq!((segments[3].col, segments[3].text.as_str(), segments[3].force_width), (12, " z", true));
     }
 }

@@ -21,8 +21,8 @@ use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, div, point, prelude::FluentBuilder, px,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, Window, canvas, div, prelude::FluentBuilder, px,
 };
 use gpui_component::input::{Copy, InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextViewState;
@@ -39,8 +39,9 @@ use lithium_client::pull_request::{
 };
 use lithium_client::response::Response;
 use lithium_client::response::pull_request::{DiffPage, PullRequestResponse};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use summary::SummaryItem;
 
 /// How often it looks whether it is due to be read again.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -48,10 +49,18 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Lines of the box a comment is written in, as the terminal's three inside its border.
 const WRITING_LINES: usize = 3;
 
+/// The subset of thread state that the pull request pane observes, used to ignore unrelated thread updates.
+#[derive(Clone, Default, PartialEq)]
+struct ThreadSeen {
+    readings: Readings,
+    watch: Option<bool>,
+}
+
 pub struct PullRequest {
     state: PullRequestState,
     focus: FocusHandle,
-    scroll: ScrollHandle,
+    summary_list: ListState,
+    summary_items: Vec<SummaryItem>,
     writing: Entity<TextareaState>,
     /// The latest read.
     asked: Option<Ticket>,
@@ -64,19 +73,149 @@ pub struct PullRequest {
     /// What going on with the confirmation it asked sends.
     confirming: Option<PullRequestAct>,
     prose: Prose,
+    /// Incremented whenever a fresh `PullRequestDetail` arrives, gating prose sync across non-poll frames.
+    read_generation: u64,
+    thread_seen: ThreadSeen,
     /// Whether the summary runs past its room, as last laid out.
     scrolls: bool,
     _subscriptions: Vec<Subscription>,
     _again: Task<()>,
 }
 
-/// The pull request's prose parsed, as the conversation parses a reply, for the reading it was parsed from: its
-/// description, and each remark's body by its discussion and its place there.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DiscussionKey {
+    Thread(String),
+    General { author: Option<String>, at: Option<u64>, ordinal: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RemarkKey {
+    discussion: DiscussionKey,
+    remark: usize,
+}
+
 #[derive(Default)]
-struct Prose {
-    of: Option<PullRequestDetail>,
-    description: Option<Entity<TextViewState>>,
-    remarks: HashMap<(usize, usize), Entity<TextViewState>>,
+struct ProseSync {
+    synced_poll: bool,
+    description_changed: bool,
+    changed_discussions: Vec<usize>,
+}
+
+/// The pull request's prose parsed, as the conversation parses a reply: description and per-remark bodies diffed by
+/// stable discussion/remark identity so unchanged remarks keep their `TextViewState` across polls, with remark views
+/// materialized lazily when visible.
+#[derive(Default)]
+pub(super) struct Prose {
+    description: Option<(String, Entity<TextViewState>)>,
+    remarks: HashMap<RemarkKey, (String, Entity<TextViewState>)>,
+    discussion_keys: Vec<DiscussionKey>,
+    /// Per-discussion `(remark_count, has_more)` from the last synced reading so appended replies trigger remeasurement.
+    discussion_counts: Vec<(usize, bool)>,
+    synced_generation: u64,
+}
+
+impl Prose {
+    fn sync(&mut self, read: &PullRequestDetail, generation: u64, cx: &mut App) -> ProseSync {
+        if self.synced_generation == generation && self.description.is_some() {
+            return ProseSync::default();
+        }
+        self.synced_generation = generation;
+        let mut result = ProseSync { synced_poll: true, ..ProseSync::default() };
+        let description = if read.body.trim().is_empty() { NO_DESCRIPTION } else { read.body.as_str() };
+        match &mut self.description {
+            Some((cached, _)) if cached == description => {}
+            Some((cached, entity)) => {
+                entity.update(cx, |state, cx| state.set_text(description, cx));
+                *cached = description.to_owned();
+                result.description_changed = true;
+            }
+            None => {
+                let text = description.to_owned();
+                self.description = Some((text.clone(), cx.new(|cx| TextViewState::markdown(&text, cx))));
+                result.description_changed = true;
+            }
+        }
+        let prev_counts = std::mem::take(&mut self.discussion_counts);
+        self.discussion_keys = discussion_keys(read);
+        self.discussion_counts = read.discussions.iter().map(|d| (d.remarks.len(), d.more)).collect();
+        let has_cached_remarks = !self.remarks.is_empty();
+        let mut live: HashSet<RemarkKey> = HashSet::new();
+        for (held_at, (discussion, disc_key)) in read.discussions.iter().zip(&self.discussion_keys).enumerate() {
+            let mut discussion_changed = prev_counts.get(held_at) != Some(&(discussion.remarks.len(), discussion.more));
+            if has_cached_remarks {
+                for (at, remark) in discussion.remarks.iter().enumerate() {
+                    if remark.body.trim().is_empty() {
+                        continue;
+                    }
+                    let key = RemarkKey { discussion: disc_key.clone(), remark: at };
+                    if let Some((cached, entity)) = self.remarks.get_mut(&key)
+                        && *cached != remark.body
+                    {
+                        let body = remark.body.clone();
+                        entity.update(cx, |state, cx| state.set_text(&body, cx));
+                        *cached = body;
+                        discussion_changed = true;
+                    }
+                    live.insert(key);
+                }
+            }
+            if discussion_changed {
+                result.changed_discussions.push(held_at);
+            }
+        }
+        if has_cached_remarks {
+            self.remarks.retain(|key, _| live.contains(key));
+        }
+        result
+    }
+
+    pub(super) fn description(&self) -> Option<&Entity<TextViewState>> {
+        self.description.as_ref().map(|(_, entity)| entity)
+    }
+
+    pub(super) fn remark(
+        &mut self,
+        held_at: usize,
+        remark_ix: usize,
+        body: &str,
+        cx: &mut App,
+    ) -> Option<Entity<TextViewState>> {
+        if body.trim().is_empty() {
+            return None;
+        }
+        let disc_key = self.discussion_keys.get(held_at)?.clone();
+        let key = RemarkKey { discussion: disc_key, remark: remark_ix };
+        if let Some((cached, entity)) = self.remarks.get_mut(&key) {
+            if cached != body {
+                entity.update(cx, |state, cx| state.set_text(body, cx));
+                *cached = body.to_owned();
+            }
+            return Some(entity.clone());
+        }
+        let text = body.to_owned();
+        let entity = cx.new(|cx| TextViewState::markdown(&text, cx));
+        self.remarks.insert(key, (text, entity.clone()));
+        Some(entity)
+    }
+}
+
+fn discussion_keys(read: &PullRequestDetail) -> Vec<DiscussionKey> {
+    let mut seen: HashMap<(Option<&str>, Option<u64>), usize> = HashMap::new();
+    read.discussions
+        .iter()
+        .map(|discussion| match &discussion.id {
+            Some(id) => DiscussionKey::Thread(id.clone()),
+            None => {
+                let first = discussion.remarks.first();
+                let author = first.and_then(|remark| remark.author.as_deref());
+                let at = first.and_then(|remark| remark.at);
+                let ordinal = seen.entry((author, at)).or_insert(0);
+                let key = DiscussionKey::General { author: author.map(str::to_owned), at, ordinal: *ordinal };
+                *ordinal += 1;
+                key
+            }
+        })
+        .collect()
 }
 
 impl EventEmitter<Ask> for PullRequest {}
@@ -125,7 +264,8 @@ impl PullRequest {
         let mut pane = Self {
             state: PullRequestState::new(id),
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            summary_list: ListState::new(0, ListAlignment::Top, px(600.)),
+            summary_items: Vec::new(),
             writing,
             asked: None,
             acting: None,
@@ -134,14 +274,21 @@ impl PullRequest {
             changes: DiffView::default(),
             confirming: None,
             prose: Prose::default(),
+            read_generation: 0,
+            thread_seen: ThreadSeen::default(),
             scrolls: false,
             _subscriptions: vec![typing, returning],
             _again: again,
         };
         // Read anew as it opens, it weighs what the thread holds from then on.
-        pane.state.opened(pane.readings(cx));
+        pane.thread_seen = pane.thread_seen(cx);
+        pane.state.opened(pane.thread_seen.readings.clone());
         pane.read(cx);
         pane
+    }
+
+    fn thread_seen(&self, cx: &App) -> ThreadSeen {
+        ThreadSeen { readings: self.readings(cx), watch: self.watch(cx) }
     }
 
     fn readings(&self, cx: &App) -> Readings {
@@ -231,6 +378,7 @@ impl PullRequest {
             self.asked = None;
             match response {
                 Some(PullRequestResponse::Detail(read)) => {
+                    self.read_generation = self.read_generation.wrapping_add(1);
                     if self.state.answered(read.as_deref().map_err(String::as_str), &line) {
                         self.read_changes(None, cx);
                     }
@@ -309,46 +457,60 @@ impl PullRequest {
     }
 
     fn scroll_by(&self, scrolled: Scrolled) {
-        let (offset, most) = (self.scroll.offset(), self.scroll.max_offset());
-        let page = (self.scroll.bounds().size.height - LINE * 2.).max(LINE);
-        let to = match scrolled {
-            Scrolled::Up => offset.y + LINE,
-            Scrolled::Down => offset.y - LINE,
-            Scrolled::PageUp => offset.y + page,
-            Scrolled::PageDown => offset.y - page,
-            Scrolled::Top => px(0.),
-            Scrolled::Bottom => -most.y,
-        };
-        self.scroll.set_offset(point(offset.x, to.clamp(-most.y, px(0.))));
-    }
-
-    /// The review thread marked, which the summary draws as a child of its own, is brought into sight.
-    fn reveal(&self, thread: &str) {
-        if let Some(at) = summary::child_of(&self.state, thread) {
-            self.scroll.scroll_to_item(at);
+        let page = (self.summary_list.viewport_bounds().size.height - LINE * 2.).max(LINE);
+        let first = ListOffset { item_ix: 0, offset_in_item: px(0.) };
+        match scrolled {
+            Scrolled::Up => self.summary_list.scroll_by(-LINE),
+            Scrolled::Down => self.summary_list.scroll_by(LINE),
+            Scrolled::PageUp => self.summary_list.scroll_by(-page),
+            Scrolled::PageDown => self.summary_list.scroll_by(page),
+            Scrolled::Top => self.summary_list.scroll_to(first),
+            Scrolled::Bottom => self.summary_list.scroll_to_end(),
         }
     }
 
-    /// The prose of what was read, parsed again only once a new reading holds other words.
-    fn parse_prose(&mut self, cx: &mut Context<Self>) {
-        let Some(read) = self.state.read() else { return };
-        if self.prose.of.as_ref() == Some(read) {
+    /// The review thread marked, which the summary draws as a list item of its own, is brought into sight.
+    fn reveal(&mut self, thread: &str, cx: &mut Context<Self>) {
+        self.sync_summary(cx);
+        if let Some(at) = summary::item_of_thread(&self.summary_items, &self.state, thread) {
+            self.summary_list.scroll_to_reveal_item(at);
+        }
+    }
+
+    /// Synchronizes cached prose and the virtualized summary item list with the latest reading.
+    fn sync_summary(&mut self, cx: &mut Context<Self>) {
+        let generation = self.read_generation;
+        let prose_sync = self.state.read().map(|read| self.prose.sync(read, generation, cx)).unwrap_or_default();
+        let next_items = summary::items(&self.state);
+        if next_items != self.summary_items {
+            let had_read = self.summary_items.iter().any(|item| matches!(item, SummaryItem::Head));
+            let top = self.summary_list.logical_scroll_top();
+            self.summary_list.reset(next_items.len());
+            if had_read && !next_items.is_empty() {
+                self.summary_list.scroll_to(ListOffset { item_ix: top.item_ix.min(next_items.len() - 1), ..top });
+            }
+            self.summary_items = next_items;
             return;
         }
-        let read = read.clone();
-        let parsed = |text: &str, cx: &mut Context<Self>| {
-            let text = text.to_owned();
-            cx.new(|cx| TextViewState::markdown(&text, cx))
-        };
-        let description = if read.body.trim().is_empty() { NO_DESCRIPTION } else { read.body.as_str() };
-        self.prose.description = Some(parsed(description, cx));
-        self.prose.remarks.clear();
-        for (discussion, held) in read.discussions.iter().enumerate() {
-            for (at, remark) in held.remarks.iter().enumerate().filter(|(_, remark)| !remark.body.trim().is_empty()) {
-                self.prose.remarks.insert((discussion, at), parsed(&remark.body, cx));
+        if prose_sync.synced_poll {
+            for target in
+                [SummaryItem::Head, SummaryItem::Facts, SummaryItem::ChecksHeading, SummaryItem::CommentsHeading]
+            {
+                if let Some(at) = self.summary_items.iter().position(|item| *item == target) {
+                    self.summary_list.remeasure_items(at..at + 1);
+                }
             }
         }
-        self.prose.of = Some(read);
+        if prose_sync.description_changed
+            && let Some(at) = self.summary_items.iter().position(|item| *item == SummaryItem::Description)
+        {
+            self.summary_list.remeasure_items(at..at + 1);
+        }
+        for held_at in prose_sync.changed_discussions {
+            if let Some(at) = self.summary_items.iter().position(|item| *item == SummaryItem::Discussion(held_at)) {
+                self.summary_list.remeasure_items(at..at + 1);
+            }
+        }
     }
 
     /// A review thread clicked is marked, as Tab marks it; a way of merging clicked is chosen, as Enter chooses it.
@@ -411,7 +573,7 @@ impl View for PullRequest {
             self.scroll_by(scrolled);
         }
         if let Some(thread) = &pressed.reveal {
-            self.reveal(thread);
+            self.reveal(thread, cx);
         }
         if let Some(asks) = pressed.asks {
             self.asked_for(asks, window, cx);
@@ -468,11 +630,15 @@ impl View for PullRequest {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => self.answered(*ticket, outcome, window, cx),
             // The daemon reads it apart from the pane, and it is read again where that says what its own does not.
             Heard::Notice(Notice::Thread(at)) if shown(cx) == Some(*at) => {
-                let readings = self.readings(cx);
-                if self.state.weigh(&readings, self.asked.is_some()) {
-                    self.read(cx);
+                let seen = self.thread_seen(cx);
+                if seen != self.thread_seen {
+                    self.thread_seen = seen;
+                    if self.state.weigh(&self.thread_seen.readings, self.asked.is_some()) {
+                        self.read(cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
-                cx.notify();
             }
             Heard::Notice(Notice::Reconnected(_)) => self.read(cx),
             Heard::Link => cx.notify(),
@@ -488,16 +654,28 @@ impl View for PullRequest {
 
 impl Render for PullRequest {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.parse_prose(cx);
-        let scrolls = self.scroll.max_offset().y > px(0.);
-        if scrolls != self.scrolls {
-            self.scrolls = scrolls;
-            cx.defer_in(window, |_, _, cx| cx.notify());
-        }
+        self.sync_summary(cx);
         let look = Look::global(cx);
         let (colors, tones, sans) = (look.colors, look.tones, look.sans.clone());
+        let this = cx.entity();
+        let measure = canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                this.update(cx, |pane, cx| {
+                    let scrolls = pane.summary_list.max_offset_for_scrollbar().y > px(0.);
+                    if scrolls != pane.scrolls {
+                        pane.scrolls = scrolls;
+                        cx.defer_in(window, |_, _, cx| cx.notify());
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full();
         let body = match self.state.face() {
-            Face::Summary => summary::draw(self, cx).into_any_element(),
+            Face::Summary => {
+                div().relative().size_full().child(measure).child(summary::draw(self, cx)).into_any_element()
+            }
             Face::Changes => self.changes.draw(&self.state.diff, window, cx),
         };
         let said = self.state.said().map(|said| {

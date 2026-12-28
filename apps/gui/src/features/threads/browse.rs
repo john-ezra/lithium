@@ -9,14 +9,15 @@ use crate::daemons::Daemons;
 use crate::look::{EMPHASIS, ROW, UNIT};
 use crate::parts::{self, Icon, Lit};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, Context, InteractiveElement, IntoElement, Keystroke, ListSizingBehavior, MouseButton, ParentElement,
+    ScrollStrategy, Styled, Window, div, uniform_list,
 };
 use lithium_client::browse::{Key, Line, Step};
 use lithium_client::client::Ticket;
 use lithium_client::data::FolderListing;
 use lithium_client::keys::Hint;
 use lithium_client::machine::Machine;
+use std::rc::Rc;
 
 pub(super) type Browser = lithium_client::browse::Browser<Ticket>;
 
@@ -98,7 +99,8 @@ impl Threads {
             Line::Folder { on_cursor, .. } => Some(on_cursor),
             _ => None,
         });
-        self.folders.scroll_to_item(folders.into_iter().position(|chosen| chosen).unwrap_or(0));
+        let at = folders.into_iter().position(|chosen| chosen).unwrap_or(0);
+        self.folders.scroll_to_item(at, ScrollStrategy::Nearest);
     }
 
     pub(super) fn folder_hints(&self, cx: &gpui::App) -> Option<Vec<Hint>> {
@@ -114,44 +116,50 @@ impl Threads {
         }
         // In line with what is typed in the field over them.
         let said = |said: String, cx: &gpui::App| parts::aside(said, cx).flex_none().px(UNIT * 2.);
-        let (mut told, mut rows): (Vec<AnyElement>, Vec<AnyElement>) = (Vec::new(), Vec::new());
+        let (mut told, mut entries): (Vec<AnyElement>, Vec<(String, bool)>) = (Vec::new(), Vec::new());
         for line in lines {
             match line {
                 Line::Said(words) => told.push(said(words, cx).into_any_element()),
                 Line::Heading(heading) => told.push(said(heading, cx).font_weight(EMPHASIS).into_any_element()),
-                Line::Folder { name, on_cursor } => {
-                    let at = rows.len();
-                    let lit = if on_cursor { Lit::Marked } else { Lit::No };
-                    let row = parts::row(lit, cx)
-                        .id(("folder", at))
-                        .flex_none()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |threads, _, window, cx| {
-                                if let Some(browser) = &mut threads.browser {
-                                    browser.highlight(at);
-                                }
-                                let enter = Keystroke::parse("enter").expect("enter is a key");
-                                threads.folder_key(&enter, machine, window, cx);
-                            }),
-                        )
-                        .child(parts::icon(Icon::Folder, lit.note(cx)))
-                        .child(div().min_w_0().truncate().child(name));
-                    rows.push(row.into_any_element());
-                }
+                Line::Folder { name, on_cursor } => entries.push((name, on_cursor)),
             }
         }
-        let folders = (!rows.is_empty()).then(|| {
-            div()
-                .id("folders")
-                .max_h((ROW + BETWEEN) * SHOWN)
-                .overflow_y_scroll()
-                .track_scroll(&self.folders)
-                .flex()
-                .flex_col()
-                .gap(BETWEEN)
-                .children(rows)
+        let count = entries.len();
+        let entries = Rc::new(entries);
+        let folders = (count > 0).then(|| {
+            uniform_list(
+                "folders",
+                count,
+                cx.processor(move |_threads: &mut Threads, shown: std::ops::Range<usize>, _window, cx| {
+                    shown
+                        .filter_map(|at| {
+                            let (name, on_cursor) = entries.get(at)?;
+                            let lit = if *on_cursor { Lit::Marked } else { Lit::No };
+                            let row = parts::row(lit, cx)
+                                .id(("folder", at))
+                                .flex_none()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |threads, _, window, cx| {
+                                        if let Some(browser) = &mut threads.browser {
+                                            browser.highlight(at);
+                                        }
+                                        let enter = Keystroke::parse("enter").expect("enter is a key");
+                                        threads.folder_key(&enter, machine, window, cx);
+                                    }),
+                                )
+                                .child(parts::icon(Icon::Folder, lit.note(cx)))
+                                .child(div().min_w_0().truncate().child(name.clone()));
+                            Some(div().w_full().pb(BETWEEN).child(row))
+                        })
+                        .collect()
+                }),
+            )
+            .track_scroll(&self.folders)
+            .with_sizing_behavior(ListSizingBehavior::Infer)
+            .w_full()
+            .max_h((ROW + BETWEEN) * SHOWN)
         });
         Some(div().flex().flex_col().gap(BETWEEN).children(told).children(folders).into_any_element())
     }

@@ -17,19 +17,93 @@ use opentui::native::{
     TerminalKey, TerminalMouse, TerminalMouseAction, TerminalMouseButton, WidthMethod,
 };
 use opentui::style::Attributes;
+use std::cell::{Cell as StdCell, RefCell};
+use std::sync::Arc;
 
-/// One cell of the screen as shown: the history where the view is scrolled back, with the selection drawn in.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Cell {
-    /// Its character, or empty for the right half of a wide one.
-    pub text: String,
+pub const ATTR_BOLD: u8 = 1 << 0;
+pub const ATTR_DIM: u8 = 1 << 1;
+pub const ATTR_ITALIC: u8 = 1 << 2;
+pub const ATTR_UNDERLINE: u8 = 1 << 3;
+pub const ATTR_STRIKE: u8 = 1 << 4;
+
+/// Compact visual style of one cell on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellStyle {
     pub fg: Rgb,
     pub bg: Rgb,
-    pub bold: bool,
-    pub dim: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub strike: bool,
+    pub attrs: u8,
+}
+
+/// Foreground and text decoration style shared across cells in a shaped run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextStyle {
+    pub fg: Rgb,
+    pub attrs: u8,
+}
+
+impl TextStyle {
+    pub fn bold(self) -> bool {
+        self.attrs & ATTR_BOLD != 0
+    }
+
+    pub fn dim(self) -> bool {
+        self.attrs & ATTR_DIM != 0
+    }
+
+    pub fn italic(self) -> bool {
+        self.attrs & ATTR_ITALIC != 0
+    }
+
+    pub fn underline(self) -> bool {
+        self.attrs & ATTR_UNDERLINE != 0
+    }
+
+    pub fn strike(self) -> bool {
+        self.attrs & ATTR_STRIKE != 0
+    }
+}
+
+impl CellStyle {
+    pub fn text_style(self) -> TextStyle {
+        TextStyle { fg: self.fg, attrs: self.attrs }
+    }
+
+    pub fn underline(self) -> bool {
+        self.attrs & ATTR_UNDERLINE != 0
+    }
+
+    pub fn strike(self) -> bool {
+        self.attrs & ATTR_STRIKE != 0
+    }
+}
+
+/// One row of the screen stored in a flat buffer instead of one heap string per cell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Row {
+    pub text: String,
+    /// Byte end offset in `text` for each column (`ends.len() == cols`). An empty slice marks the right half of a wide
+    /// character.
+    pub ends: Vec<u32>,
+    pub styles: Vec<CellStyle>,
+    /// Content hash of `(text, ends, styles)` used for fast cross-frame row cache lookup.
+    pub hash: u64,
+}
+
+impl Row {
+    pub fn cols(&self) -> usize {
+        self.styles.len()
+    }
+
+    pub fn cell_text(&self, col: usize) -> &str {
+        let start = if col == 0 { 0 } else { self.ends[col - 1] as usize };
+        let end = self.ends[col] as usize;
+        &self.text[start..end]
+    }
+
+    pub fn is_empty_cell(&self, col: usize) -> bool {
+        let start = if col == 0 { 0 } else { self.ends[col - 1] };
+        start == self.ends[col]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,20 +122,18 @@ pub struct Cursor {
     pub color: Option<Rgb>,
 }
 
-/// The screen as shown, row by row.
+/// The screen as shown, row by row, sharing unchanged rows across captures.
 #[derive(Clone, Debug, Default)]
 pub struct Grid {
-    pub cols: u16,
     pub rows: u16,
-    pub cells: Vec<Cell>,
+    pub lines: Vec<Arc<Row>>,
     /// Where the program shows it and the view is on the live screen.
     pub cursor: Option<Cursor>,
 }
 
 impl Grid {
-    pub fn row(&self, row: u16) -> &[Cell] {
-        let start = usize::from(row) * usize::from(self.cols);
-        self.cells.get(start..start + usize::from(self.cols)).unwrap_or_default()
+    pub fn row(&self, row: u16) -> Option<&Arc<Row>> {
+        self.lines.get(usize::from(row))
     }
 }
 
@@ -102,11 +174,21 @@ pub struct Viewport {
     pub visible: u32,
 }
 
+#[derive(Default)]
+struct RowScratch {
+    text: String,
+    ends: Vec<u32>,
+    styles: Vec<CellStyle>,
+}
+
 pub struct Emulator {
     terminal: EmbeddedTerminal,
     /// What the screen is composed into, kept between compositions, which redraw only the rows that changed.
     buffer: Buffer,
     size: TerminalSize,
+    dirty: StdCell<bool>,
+    cached: RefCell<Arc<Grid>>,
+    scratch: RefCell<RowScratch>,
 }
 
 impl Emulator {
@@ -118,7 +200,14 @@ impl Emulator {
             EmbeddedTerminalOptions { cols: size.cols, rows: size.rows, ..EmbeddedTerminalOptions::default() };
         let terminal = EmbeddedTerminal::new(&context, options).map_err(failed)?;
         let buffer = Buffer::new(&context, size.cols.into(), size.rows.into(), WidthMethod::Unicode).map_err(failed)?;
-        let emulator = Self { terminal, buffer, size };
+        let emulator = Self {
+            terminal,
+            buffer,
+            size,
+            dirty: StdCell::new(true),
+            cached: RefCell::new(Arc::new(Grid::default())),
+            scratch: RefCell::new(RowScratch::default()),
+        };
         emulator.colors(colors);
         Ok(emulator)
     }
@@ -130,11 +219,13 @@ impl Emulator {
         self.write((osc(10, foreground) + &osc(11, background) + &osc(12, cursor)).as_bytes());
         // Every row again, as the colors it drew in are gone.
         _ = self.terminal.invalidate();
+        self.dirty.set(true);
     }
 
     /// What the shell wrote. A sequence may be split across writes.
     pub fn write(&self, bytes: &[u8]) {
         _ = self.terminal.write(bytes);
+        self.dirty.set(true);
     }
 
     /// What the emulator owes the programs, such as the answer to where the cursor is, to send them as a reply.
@@ -152,13 +243,17 @@ impl Emulator {
         _ = self.buffer.resize(cols.into(), rows.into());
         _ = self.terminal.invalidate();
         self.size = TerminalSize { cols, rows };
+        self.dirty.set(true);
     }
 
-    pub fn grid(&self) -> Grid {
-        if self.terminal.compose(&self.buffer, 0, 0).is_err() {
-            return Grid::default();
+    pub fn grid(&self) -> Arc<Grid> {
+        if !self.dirty.get() {
+            return Arc::clone(&self.cached.borrow());
         }
-        let Ok(capture) = self.buffer.capture() else { return Grid::default() };
+        if self.terminal.compose(&self.buffer, 0, 0).is_err() {
+            return Arc::new(Grid::default());
+        }
+        let Ok(capture) = self.buffer.capture() else { return Arc::new(Grid::default()) };
         let cursor = self.terminal.cursor().ok().filter(|cursor| cursor.visible).and_then(|cursor| {
             let (col, row) = cursor.position?;
             let shape = match cursor.shape {
@@ -170,7 +265,11 @@ impl Emulator {
             let color = cursor.color.map(|color| Rgb { r: color.r, g: color.g, b: color.b });
             Some(Cursor { col: col.saturating_sub(u16::from(cursor.wide_tail)), row, shape, color })
         });
-        grid_of(&capture, cursor)
+        let prev = Arc::clone(&self.cached.borrow());
+        let grid = Arc::new(grid_of(capture, cursor, &prev, &mut self.scratch.borrow_mut()));
+        *self.cached.borrow_mut() = Arc::clone(&grid);
+        self.dirty.set(false);
+        grid
     }
 
     pub fn viewport(&self) -> Viewport {
@@ -184,15 +283,18 @@ impl Emulator {
             Some(rows) => self.terminal.scroll(rows),
             None => self.terminal.scroll_to_bottom(),
         };
+        self.dirty.set(true);
     }
 
     /// From one cell to another of the screen as shown, both in, in reading order.
     pub fn select(&self, from: (u16, u16), to: (u16, u16)) {
         _ = self.terminal.set_selection(from, to);
+        self.dirty.set(true);
     }
 
     pub fn clear_selection(&self) {
         _ = self.terminal.clear_selection();
+        self.dirty.set(true);
     }
 
     pub fn selected_text(&self) -> String {
@@ -326,25 +428,80 @@ impl Emulator {
     }
 }
 
-fn grid_of(capture: &Capture, cursor: Option<Cursor>) -> Grid {
+fn grid_of(capture: Capture, cursor: Option<Cursor>, prev: &Grid, scratch: &mut RowScratch) -> Grid {
     let rgb = |color: opentui::style::Color| Rgb { r: color.r, g: color.g, b: color.b };
-    let cells = capture
-        .cells
-        .iter()
-        .map(|cell| {
-            let has = |attribute: Attributes| cell.attributes.bits() & attribute.bits() != 0;
-            Cell {
-                text: cell.symbol.clone(),
-                fg: rgb(cell.fg),
-                bg: rgb(cell.bg),
-                bold: has(Attributes::BOLD),
-                dim: has(Attributes::DIM),
-                italic: has(Attributes::ITALIC),
-                underline: has(Attributes::UNDERLINE),
-                strike: has(Attributes::STRIKETHROUGH),
-            }
-        })
-        .collect();
     let (cols, rows) = (capture.width as u16, capture.height as u16);
-    Grid { cols, rows, cells, cursor }
+    let col_count = usize::from(cols);
+    let row_count = usize::from(rows);
+    let mut lines = Vec::with_capacity(row_count);
+    let mut cells = capture.cells.into_iter();
+    for row_ix in 0..row_count {
+        scratch.text.clear();
+        scratch.ends.clear();
+        scratch.styles.clear();
+        scratch.ends.reserve(col_count);
+        scratch.styles.reserve(col_count);
+        for cell in cells.by_ref().take(col_count) {
+            scratch.text.push_str(&cell.symbol);
+            scratch.ends.push(scratch.text.len() as u32);
+            let bits = cell.attributes.bits();
+            let mut attrs = 0u8;
+            if bits & Attributes::BOLD.bits() != 0 {
+                attrs |= ATTR_BOLD;
+            }
+            if bits & Attributes::DIM.bits() != 0 {
+                attrs |= ATTR_DIM;
+            }
+            if bits & Attributes::ITALIC.bits() != 0 {
+                attrs |= ATTR_ITALIC;
+            }
+            if bits & Attributes::UNDERLINE.bits() != 0 {
+                attrs |= ATTR_UNDERLINE;
+            }
+            if bits & Attributes::STRIKETHROUGH.bits() != 0 {
+                attrs |= ATTR_STRIKE;
+            }
+            scratch.styles.push(CellStyle { fg: rgb(cell.fg), bg: rgb(cell.bg), attrs });
+        }
+        let hash = row_hash(&scratch.text, &scratch.ends, &scratch.styles);
+        let reused = prev.lines.get(row_ix).filter(|existing| {
+            existing.hash == hash
+                && existing.text == scratch.text
+                && existing.ends == scratch.ends
+                && existing.styles == scratch.styles
+        });
+        match reused {
+            Some(existing) => lines.push(Arc::clone(existing)),
+            None => lines.push(Arc::new(Row {
+                text: scratch.text.clone(),
+                ends: scratch.ends.clone(),
+                styles: scratch.styles.clone(),
+                hash,
+            })),
+        }
+    }
+    Grid { rows, lines, cursor }
+}
+
+fn row_hash(text: &str, ends: &[u32], styles: &[CellStyle]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mix = |hash: &mut u64, byte: u8| {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    };
+    for &byte in text.as_bytes() {
+        mix(&mut hash, byte);
+    }
+    mix(&mut hash, 0xff);
+    for &end in ends {
+        for byte in end.to_ne_bytes() {
+            mix(&mut hash, byte);
+        }
+    }
+    for style in styles {
+        for byte in [style.fg.r, style.fg.g, style.fg.b, style.bg.r, style.bg.g, style.bg.b, style.attrs] {
+            mix(&mut hash, byte);
+        }
+    }
+    hash
 }

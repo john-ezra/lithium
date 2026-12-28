@@ -276,8 +276,15 @@ impl View for Changes {
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => self.answered(*ticket, outcome, window, cx),
-            Heard::Notice(Notice::Thread(_) | Notice::Reconnected(_) | Notice::Changed(Part::Machines))
-            | Heard::Link => {
+            Heard::Notice(Notice::Thread(at)) => {
+                if let Some(thread) = self.state.thread()
+                    && at.machine == thread.machine
+                    && (*at == thread || Daemons::global(cx).snapshot().delegated(thread).contains(&at.id))
+                {
+                    self.refresh(window, cx);
+                }
+            }
+            Heard::Notice(Notice::Reconnected(_) | Notice::Changed(Part::Machines)) | Heard::Link => {
                 self.refresh(window, cx);
                 cx.notify();
             }

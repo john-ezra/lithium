@@ -8,7 +8,7 @@ use crate::dialog;
 use crate::feature::{Ask, Confirmation, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::shown::Showing;
-use gpui::{App, Context, EventEmitter, FocusHandle, IntoElement, Keystroke, Render, ScrollHandle, Window};
+use gpui::{App, Context, EventEmitter, FocusHandle, IntoElement, Keystroke, Render, UniformListScrollHandle, Window};
 use lithium_client::client::{Notice, Outcome, Ticket};
 use lithium_client::data::ItemId;
 use lithium_client::machine::ThreadAt;
@@ -19,7 +19,7 @@ use lithium_client::unsent::DraftOf;
 
 pub struct Rewind {
     focus: FocusHandle,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     follow: bool,
     /// The thread whose messages it lists, as its chat showed it when put up, and whether its edits can be undone too.
     thread: Option<(ThreadAt, bool)>,
@@ -102,6 +102,7 @@ impl View for Rewind {
         let thread = at.and_then(|at| Daemons::global(cx).snapshot().thread(at)).map(|of| of.thread());
         self.thread = at.zip(thread.as_ref().map(|thread| rewind::reverts(thread)));
         self.messages = thread.as_ref().map(|thread| rewind::messages(thread)).unwrap_or_default();
+        self.scroll = UniformListScrollHandle::new();
         (self.cursor, self.asking, self.follow) = (self.messages.len().saturating_sub(1), None, true);
         self.focus.focus(window, cx);
         cx.notify();
@@ -167,7 +168,7 @@ impl Feature for Rewind {
     fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             follow: false,
             thread: None,
             messages: Vec::new(),
@@ -183,6 +184,15 @@ impl Render for Rewind {
         let follow = std::mem::take(&mut self.follow);
         let held = (&self.focus, &self.scroll, follow);
         let clicked = |this: &mut Self, at, _: &mut Window, cx: &mut Context<Self>| this.clicked(at, cx);
-        dialog::listing(TITLE, SAID, &self.messages, self.cursor, held, clicked, cx)
+        dialog::uniform_listing(
+            TITLE,
+            SAID,
+            self.messages.len(),
+            |this: &Self, at| this.messages.get(at).map(|(_, text)| text.as_str()),
+            self.cursor,
+            held,
+            clicked,
+            cx,
+        )
     }
 }

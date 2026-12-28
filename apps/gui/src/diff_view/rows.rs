@@ -13,8 +13,8 @@ use gpui::{
     AnyElement, App, ClickEvent, Context, Div, HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
 };
+use gpui_component::Rope;
 use gpui_component::highlighter::{HighlightTheme, SyntaxHighlighter};
-use gpui_component::{ActiveTheme, Rope};
 use lithium_client::comments::{Comment, Side};
 use lithium_client::data::{Contents, FileDiff};
 use lithium_client::diff::{self, Half, Kind, Number, Row};
@@ -25,6 +25,13 @@ use std::sync::Arc;
 /// What a click on a line does.
 pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
+/// Syntax coloring work dispatched to a background thread.
+pub(super) struct ColorJob {
+    pub hunks: Arc<str>,
+    pub path: String,
+    pub code: Arc<HighlightTheme>,
+}
+
 /// The chosen file's change as laid out, kept until the file, the way it shows, its comments or the code colors
 /// change.
 pub struct Laid {
@@ -33,9 +40,10 @@ pub struct Laid {
     pub side_by_side: bool,
     pub comments: Vec<Comment>,
     code: Arc<HighlightTheme>,
+    said: Option<String>,
     digits: usize,
     pub rows: Vec<Row>,
-    /// Each of the hunk's lines' colors, by its place among them.
+    /// Each of the hunk's lines' colors, by its place among them, filled once background highlighting finishes.
     colors: Vec<LineColors>,
     /// What changed within each of the hunk's lines that was rewritten in place, as the bytes of the line as it shows.
     within: Vec<Option<Range<usize>>>,
@@ -57,49 +65,98 @@ pub fn selecting<V: 'static>(file: &FileDiff, cx: &mut Context<V>) -> Selecting 
     Selecting::new(hunks(file).into(), |hunks, chosen| diff::selected(hunks, chosen.side, &chosen.bytes), cx)
 }
 
+pub(super) fn color_job(file: &FileDiff, code: Arc<HighlightTheme>) -> Option<ColorJob> {
+    match &file.contents {
+        Contents::Hunks(hunks) if !hunks.is_empty() && diff::said(file).is_none() => {
+            Some(ColorJob { hunks: Arc::from(hunks.as_str()), path: file.path.clone(), code })
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn color_hunks(job: &ColorJob) -> Vec<LineColors> {
+    let hunked: Vec<_> = diff::lines(&job.hunks).map(|(_, line)| line).collect();
+    color(&hunked, &job.path, &job.code)
+}
+
 #[derive(Default)]
-struct LineColors {
+pub(super) struct LineColors {
     old: Vec<(Range<usize>, HighlightStyle)>,
     new: Vec<(Range<usize>, HighlightStyle)>,
 }
 
 impl Laid {
-    pub fn of(
+    /// Builds layout, byte ranges, and within-line diffs synchronously while deferring tree-sitter syntax highlighting
+    /// to a background [`ColorJob`].
+    pub(super) fn uncolored(
         file: &FileDiff,
         number: usize,
         side_by_side: bool,
         comments: Vec<Comment>,
         selecting: Selecting,
-        cx: &App,
-    ) -> Self {
-        let code = cx.theme().highlight_theme.clone();
+        code: Arc<HighlightTheme>,
+    ) -> (Self, Option<ColorJob>) {
+        let said = diff::said(file);
         let laid_out = diff::lay_out(file, side_by_side, &comments);
-        let (bytes, colors, within) = match &file.contents {
-            Contents::Hunks(hunks) if diff::said(file).is_none() => {
+        let (bytes, within, job) = match &file.contents {
+            Contents::Hunks(hunks) if said.is_none() => {
                 let (bytes, hunked): (Vec<_>, Vec<_>) = diff::lines(hunks).unzip();
-                (bytes, color(&hunked, &file.path, &code), within(&hunked))
+                let job =
+                    Some(ColorJob { hunks: Arc::from(hunks.as_str()), path: file.path.clone(), code: code.clone() });
+                (bytes, within(&hunked), job)
             }
-            _ => (Vec::new(), Vec::new(), Vec::new()),
+            _ => (Vec::new(), Vec::new(), None),
         };
-        Self {
+        let laid = Self {
             file: number,
             path: file.path.clone(),
             side_by_side,
             comments,
             code,
+            said,
             digits: laid_out.digits,
             rows: laid_out.rows,
-            colors,
+            colors: Vec::new(),
             within,
             bytes,
             selecting,
-        }
+        };
+        (laid, job)
+    }
+
+    /// Recomputes only the cheap row layout when comments or side-by-side mode changed for the exact same file hunks,
+    /// preserving syntax colors, within-line diffs, and byte ranges.
+    pub(super) fn relayout(&mut self, file: &FileDiff, number: usize, side_by_side: bool, comments: Vec<Comment>) {
+        let laid_out = diff::lay_out(file, side_by_side, &comments);
+        self.file = number;
+        self.side_by_side = side_by_side;
+        self.comments = comments;
+        self.digits = laid_out.digits;
+        self.rows = laid_out.rows;
+    }
+
+    pub(super) fn set_colors(&mut self, colors: Vec<LineColors>) {
+        self.colors = colors;
+    }
+
+    pub(super) fn reset_code(&mut self, code: Arc<HighlightTheme>) {
+        self.code = code;
+        self.colors.clear();
+    }
+
+    pub(super) fn has_code(&self, code: &Arc<HighlightTheme>) -> bool {
+        Arc::ptr_eq(&self.code, code)
     }
 
     /// Whether it still shows the file as it is to show now.
-    pub fn fresh(&self, file: usize, side_by_side: bool, comments: &[Comment], cx: &App) -> bool {
+    pub fn fresh(&self, file: usize, side_by_side: bool, comments: &[Comment], code: &Arc<HighlightTheme>) -> bool {
         (self.file, self.side_by_side, self.comments.as_slice()) == (file, side_by_side, comments)
-            && Arc::ptr_eq(&self.code, &cx.theme().highlight_theme)
+            && Arc::ptr_eq(&self.code, code)
+    }
+
+    /// Whether the file's path, hunks, and non-hunk notice are byte-for-byte identical to what this layout holds.
+    pub fn same_contents(&self, file: &FileDiff) -> bool {
+        self.path == file.path && self.said == diff::said(file) && self.selecting.is_of(hunks(file))
     }
 
     /// Whether what is selected in it is still what `file` shows: the same file shown the same way, its hunks byte for
@@ -365,6 +422,9 @@ fn color(hunked: &[diff::HunkLine], path: &str, code: &HighlightTheme) -> Vec<Li
     for old in [true, false] {
         let (at, lines): (Vec<usize>, Vec<String>) =
             diff::side(hunked, old).map(|(at, text)| (at, shown(text))).unzip();
+        if lines.is_empty() {
+            continue;
+        }
         let text = lines.join("\n");
         let mut highlighter = SyntaxHighlighter::new(&language);
         highlighter.update(None, &Rope::from(text.as_str()), None);

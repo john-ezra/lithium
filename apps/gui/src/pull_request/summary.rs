@@ -1,23 +1,25 @@
 //! The pull request summarized, as the terminal's pane lays it out top down: why it could not be read, its head, its
-//! facts, its description, its checks, and its comments, newest first, each discussion a child of its own so that the
-//! one marked can be brought into sight. Every word is the client library's [`words`]; prose is drawn as the
+//! facts, its description, its checks, and its comments, newest first, virtualized in a list so large PRs only lay out
+//! the checks and discussions currently in sight. Every word is the client library's [`words`]; prose is drawn as the
 //! conversation draws a reply.
 //!
 //! Its head says how it stands in a pill, behind a drawing of that standing; each check is a line behind a mark for
 //! how it went, the one that runs turning; and each discussion is a block, whose edge is lit while it is the one
 //! marked.
 
-use super::{Prose, PullRequest, line};
+use super::{PullRequest, line};
 use crate::look::{
     EMPHASIS, HAIRLINE, Look, MARGIN, READING, READING_LINE, SMALL, SMALL_CODE, UNIT, heading, round, tone,
 };
 use crate::parts::{self, Icon};
 use gpui::{
     AnyElement, App, Context, Div, HighlightStyle, InteractiveElement, IntoElement, ParentElement, Pixels,
-    StatefulInteractiveElement, Styled, StyledText, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, StyledText, div, list, prelude::FluentBuilder, px,
 };
 use gpui_component::text::TextView;
-use lithium_client::data::{CheckStatus, Discussion, PullRequestDetail, PullRequestStanding, ThreadState};
+use lithium_client::data::{
+    CheckStatus, Discussion, PullRequestCheck, PullRequestDetail, PullRequestStanding, ThreadState,
+};
 use lithium_client::pull_request::words::{self, Run};
 use lithium_client::pull_request::{self as shared, PullRequestState};
 use lithium_client::standing::ThreadStanding;
@@ -25,70 +27,126 @@ use lithium_client::standing::ThreadStanding;
 /// The width the name of a fact is given, as the terminal pads it to ten columns.
 const FACT: Pixels = px(88.);
 
-/// The children before the first discussion: why it could not be read, the head, the facts, the description, the
-/// checks, the comments' heading, and the note that only part of them was read.
-fn before_discussions(state: &PullRequestState, read: &PullRequestDetail) -> usize {
-    usize::from(state.failed().is_some()) + 5 + usize::from(read.discussions_cut)
+/// One virtualized item of the pull request summary list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SummaryItem {
+    Failed,
+    Reading,
+    Head,
+    Facts,
+    Description,
+    ChecksHeading,
+    Check(usize),
+    CommentsHeading,
+    DiscussionsCut,
+    /// Original index in `read.discussions`.
+    Discussion(usize),
 }
 
-/// Which child of the summary the review thread is.
-pub(super) fn child_of(state: &PullRequestState, thread: &str) -> Option<usize> {
+/// Builds the flat item sequence for the virtualized summary list in O(checks + discussions).
+pub(super) fn items(state: &PullRequestState) -> Vec<SummaryItem> {
+    let mut items = Vec::new();
+    if state.failed().is_some() {
+        items.push(SummaryItem::Failed);
+    }
+    match state.read() {
+        None if state.failed().is_none() => items.push(SummaryItem::Reading),
+        None => {}
+        Some(read) => {
+            items.push(SummaryItem::Head);
+            items.push(SummaryItem::Facts);
+            items.push(SummaryItem::Description);
+            items.push(SummaryItem::ChecksHeading);
+            items.extend((0..read.checks.len()).map(SummaryItem::Check));
+            items.push(SummaryItem::CommentsHeading);
+            if read.discussions_cut {
+                items.push(SummaryItem::DiscussionsCut);
+            }
+            let all = state.all();
+            items.extend(
+                read.discussions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, discussion)| all || shared::kept(discussion))
+                    .rev()
+                    .map(|(held_at, _)| SummaryItem::Discussion(held_at)),
+            );
+        }
+    }
+    items
+}
+
+/// Which item of the virtualized summary the review thread is.
+pub(super) fn item_of_thread(items: &[SummaryItem], state: &PullRequestState, thread: &str) -> Option<usize> {
     let read = state.read()?;
-    let at = shared::shown(read, state.all()).position(|discussion| discussion.id.as_deref() == Some(thread))?;
-    Some(before_discussions(state, read) + at)
+    items.iter().position(|item| match *item {
+        SummaryItem::Discussion(held_at) => {
+            read.discussions.get(held_at).and_then(|discussion| discussion.id.as_deref()) == Some(thread)
+        }
+        _ => false,
+    })
 }
 
 pub(super) fn draw(pane: &PullRequest, cx: &mut Context<PullRequest>) -> impl IntoElement + use<> {
+    let row = cx.processor(|pane: &mut PullRequest, at: usize, _window, cx| draw_item(pane, at, cx));
+    list(pane.summary_list.clone(), move |at, window, cx| row(at, window, cx)).size_full()
+}
+
+fn draw_item(pane: &mut PullRequest, at: usize, cx: &mut Context<PullRequest>) -> AnyElement {
+    let Some(&item) = pane.summary_items.get(at) else { return div().into_any_element() };
+    let last = at + 1 == pane.summary_items.len();
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
-    let state = &pane.state;
-    let mut children: Vec<AnyElement> = Vec::new();
     // What is said in place of the summary, or over one read before, stands at the margin the summary keeps.
     let instead = |said: &str, fault: bool, cx: &App| parts::instead(said.to_owned(), fault, cx).p_0();
-    if let Some(failed) = state.failed() {
-        children.push(instead(failed, true, cx).into_any_element());
-    }
-    match state.read() {
-        None if state.failed().is_none() => children.push(instead(words::READING, false, cx).into_any_element()),
-        None => {}
-        Some(read) => {
-            let now = super::now();
-            children.push(head(read, pane.synced_lines(cx), now, cx).into_any_element());
-            children.push(facts(read, cx).into_any_element());
-            children.push(
-                section(words::DESCRIPTION, None, cx)
-                    .children(prose(pane.prose.description.as_ref()))
-                    .into_any_element(),
-            );
-            children.push(section(words::CHECKS, None, cx).child(checks(read, cx)).into_any_element());
-            let said = words::comments(read, state.all());
-            let comments = section(&said.heading, said.hidden, cx)
-                .when_some(said.none, |section, none| section.child(div().text_color(tones.note).child(none)));
-            children.push(comments.into_any_element());
-            if read.discussions_cut {
-                let cut = div().text_size(SMALL).text_color(colors.warning).child(words::CUT);
-                children.push(cut.into_any_element());
-            }
-            debug_assert_eq!(children.len(), before_discussions(state, read));
-            let held =
-                |shown: &Discussion| read.discussions.iter().position(|discussion| std::ptr::eq(discussion, shown));
-            for discussion in shared::shown(read, state.all()) {
-                let at = held(discussion).unwrap_or_default();
-                children.push(self::discussion(discussion, at, &pane.prose, state, now, cx));
-            }
+    let content: AnyElement = match item {
+        SummaryItem::Failed => pane
+            .state
+            .failed()
+            .map_or_else(|| div().into_any_element(), |failed| instead(failed, true, cx).into_any_element()),
+        SummaryItem::Reading => instead(words::READING, false, cx).into_any_element(),
+        SummaryItem::Head => match pane.state.read() {
+            Some(read) => head(read, pane.synced_lines(cx), super::now(), cx).into_any_element(),
+            None => div().into_any_element(),
+        },
+        SummaryItem::Facts => match pane.state.read() {
+            Some(read) => facts(read, cx).into_any_element(),
+            None => div().into_any_element(),
+        },
+        SummaryItem::Description => {
+            section(words::DESCRIPTION, None, cx).children(prose(pane.prose.description())).into_any_element()
         }
-    }
-    div()
-        .id("summary")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .track_scroll(&pane.scroll)
-        .p(MARGIN)
-        .flex()
-        .flex_col()
-        .gap(UNIT * 3.)
-        .children(children)
+        SummaryItem::ChecksHeading => match pane.state.read() {
+            Some(read) => section(words::CHECKS, None, cx)
+                .when(read.checks.is_empty(), |sec| sec.child(div().text_color(tones.note).child(words::NO_CHECKS)))
+                .into_any_element(),
+            None => div().into_any_element(),
+        },
+        SummaryItem::Check(index) => match pane.state.read().and_then(|read| read.checks.get(index)) {
+            Some(check) => check_row(check, cx).into_any_element(),
+            None => div().into_any_element(),
+        },
+        SummaryItem::CommentsHeading => match pane.state.read() {
+            Some(read) => {
+                let said = words::comments(read, pane.state.all());
+                section(&said.heading, said.hidden, cx)
+                    .when_some(said.none, |sec, none| sec.child(div().text_color(tones.note).child(none)))
+                    .into_any_element()
+            }
+            None => div().into_any_element(),
+        },
+        SummaryItem::DiscussionsCut => {
+            div().text_size(SMALL).text_color(colors.warning).child(words::CUT).into_any_element()
+        }
+        SummaryItem::Discussion(held_at) => discussion_item(pane, held_at, super::now(), cx),
+    };
+    let top_gap = match (at, item) {
+        (0, _) => MARGIN,
+        (_, SummaryItem::Check(0)) => UNIT * 2.,
+        (_, SummaryItem::Check(_)) => px(0.),
+        _ => UNIT * 3.,
+    };
+    div().w_full().px(MARGIN).pt(top_gap).when(last, |row| row.pb(MARGIN)).child(content).into_any_element()
 }
 
 impl PullRequest {
@@ -198,57 +256,59 @@ fn prose(parsed: Option<&gpui::Entity<gpui_component::text::TextViewState>>) -> 
     parsed.map(|parsed| div().text_size(READING).line_height(READING_LINE).child(TextView::new(parsed)))
 }
 
-/// Each check by its mark and name, with its word at the right, in its tone.
-fn checks(read: &PullRequestDetail, cx: &App) -> Div {
+/// One check by its mark and name, with its word at the right, in its tone.
+fn check_row(check: &PullRequestCheck, cx: &App) -> Div {
     let tones = Look::global(cx).tones;
-    if read.checks.is_empty() {
-        return div().text_color(tones.note).child(words::NO_CHECKS);
-    }
-    let rows = read.checks.iter().map(|check| {
-        let (_, said, toned) = words::check(check.status);
-        let color = tone(toned, cx);
-        let drawn = |drawn: Icon| div().flex_none().child(parts::small_icon(drawn, color));
-        let mark = match check.status {
-            CheckStatus::Pending => parts::small_mark(ThreadStanding::In(ThreadState::Working), cx),
-            CheckStatus::ActionRequired => drawn(Icon::Asking),
-            CheckStatus::Success => drawn(Icon::Passed),
-            CheckStatus::Failure => drawn(Icon::Failed),
-            CheckStatus::Cancelled => drawn(Icon::Cancelled),
-            CheckStatus::Skipped => drawn(Icon::Skipped),
-            CheckStatus::Neutral => drawn(Icon::Neutral),
-        };
-        div()
-            .h(UNIT * 6.)
-            .flex()
-            .items_center()
-            .gap(UNIT * 2.)
-            .child(mark)
-            .child(div().flex_1().min_w_0().truncate().text_color(tones.rest).child(line(&check.name)))
-            .child(div().flex_none().text_size(SMALL).text_color(color).child(said))
-    });
-    div().flex().flex_col().children(rows.collect::<Vec<_>>())
+    let (_, said, toned) = words::check(check.status);
+    let color = tone(toned, cx);
+    let drawn = |drawn: Icon| div().flex_none().child(parts::small_icon(drawn, color));
+    let mark = match check.status {
+        CheckStatus::Pending => parts::small_mark(ThreadStanding::In(ThreadState::Working), cx),
+        CheckStatus::ActionRequired => drawn(Icon::Asking),
+        CheckStatus::Success => drawn(Icon::Passed),
+        CheckStatus::Failure => drawn(Icon::Failed),
+        CheckStatus::Cancelled => drawn(Icon::Cancelled),
+        CheckStatus::Skipped => drawn(Icon::Skipped),
+        CheckStatus::Neutral => drawn(Icon::Neutral),
+    };
+    div()
+        .h(UNIT * 6.)
+        .flex()
+        .items_center()
+        .gap(UNIT * 2.)
+        .child(mark)
+        .child(div().flex_1().min_w_0().truncate().text_color(tones.rest).child(line(&check.name)))
+        .child(div().flex_none().text_size(SMALL).text_color(color).child(said))
 }
 
 /// A discussion in a block, its replies set in under its first remark; a review thread can be clicked to mark it, and
 /// the one marked has its edge lit, as what has the keys has, so that marking moves nothing.
-fn discussion(
-    discussion: &Discussion,
-    held_at: usize,
-    prose: &Prose,
-    state: &PullRequestState,
-    now: u64,
-    cx: &mut Context<PullRequest>,
-) -> AnyElement {
+fn discussion_item(pane: &mut PullRequest, held_at: usize, now: u64, cx: &mut Context<PullRequest>) -> AnyElement {
+    let Some(discussion): Option<&Discussion> = pane.state.read().and_then(|read| read.discussions.get(held_at)) else {
+        return div().into_any_element();
+    };
+    let marked = discussion.id.as_deref().is_some_and(|id| pane.state.marked() == Some(id));
+    let id = discussion.id.clone();
+    let more = discussion.more;
+    // Prepare heads and lazily materialize markdown TextViewStates only for this visible discussion.
+    let remark_count = discussion.remarks.len();
+    let mut prepared = Vec::with_capacity(remark_count);
+    for at in 0..remark_count {
+        let head = words::remark_head(discussion, at, now, &line);
+        let body = discussion.remarks[at].body.clone();
+        prepared.push((head, body));
+    }
+    let remarks: Vec<Div> = prepared
+        .into_iter()
+        .enumerate()
+        .map(|(at, (head, body))| {
+            let parsed = pane.prose.remark(held_at, at, &body, cx);
+            // The block gathers a remark's words under who said them, so only a reply steps in.
+            div().when(at > 0, |remark| remark.pl(UNIT * 4.)).child(runs(head, cx)).children(prose(parsed.as_ref()))
+        })
+        .collect();
     let tones = Look::global(cx).tones;
-    let marked = discussion.id.as_deref().is_some_and(|id| state.marked() == Some(id));
-    let remarks = discussion.remarks.iter().enumerate().map(|(at, _)| {
-        // The block gathers a remark's words under who said them, so only a reply steps in.
-        div()
-            .when(at > 0, |remark| remark.pl(UNIT * 4.))
-            .child(runs(words::remark_head(discussion, at, now, &line), cx))
-            .children(self::prose(prose.remarks.get(&(held_at, at))))
-    });
-    let more = discussion.more.then(|| parts::aside(words::MORE_REPLIES, cx).pl(UNIT * 4.));
+    let more = more.then(|| parts::aside(words::MORE_REPLIES, cx).pl(UNIT * 4.));
     // Rounded, it clips nothing, and what it holds keeps inside its padding.
     let view = div()
         .px(UNIT * 3.)
@@ -259,9 +319,9 @@ fn discussion(
         .flex()
         .flex_col()
         .gap(UNIT * 2.)
-        .children(remarks.collect::<Vec<_>>())
+        .children(remarks)
         .children(more);
-    match discussion.id.clone() {
+    match id {
         Some(id) => view
             .id(gpui::SharedString::from(format!("thread {id}")))
             .cursor_pointer()

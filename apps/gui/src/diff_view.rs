@@ -14,13 +14,14 @@ pub use rows::one_line;
 use crate::look::{CODE, HAIRLINE, LINE, Look, MARGIN, ROW, SMALL, SMALL_LINE, UNIT};
 use crate::parts;
 use gpui::{
-    AnyElement, App, Bounds, Context, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
-    MouseButton, ParentElement, Pixels, ScrollStrategy, Styled, UniformListScrollHandle, Window, canvas, div, font,
-    list, px, uniform_list,
+    AnyElement, App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ListAlignment, ListOffset,
+    ListState, MouseButton, ParentElement, Pixels, ScrollStrategy, Styled, Task, UniformListScrollHandle, Window,
+    canvas, div, font, list, px, uniform_list,
 };
+use gpui_component::ActiveTheme;
 use lithium_client::diff::{DiffState, Moved, SIDE_BY_SIDE_LEAST, Scrolled, Tone};
 use lithium_client::keys::Press;
-use rows::{Laid, OnClick};
+use rows::{ColorJob, Laid, OnClick};
 
 /// A view that shows a diff through a [`DiffView`] of its own, and hears a file pressed or a line clicked.
 pub trait ShowsDiff: 'static + Sized {
@@ -35,6 +36,10 @@ pub struct DiffView {
     change: ListState,
     /// The chosen file's change as last laid out, kept while the diff is read again.
     laid: Option<Laid>,
+    /// In-flight background syntax highlighting for `laid`, dropped on file switch or hunk change.
+    coloring: Option<Task<()>>,
+    /// Monotonic token matching async highlight results to the layout that requested them.
+    color_generation: u64,
     /// The room it is given, and how wide a column of the monospace face is, as it last drew.
     room: Bounds<Pixels>,
     column: Pixels,
@@ -52,6 +57,8 @@ impl Default for DiffView {
             files: UniformListScrollHandle::new(),
             change: ListState::new(0, ListAlignment::Top, px(600.)),
             laid: None,
+            coloring: None,
+            color_generation: 0,
             room: Bounds::default(),
             column: px(8.),
             scrolls: false,
@@ -62,6 +69,30 @@ impl Default for DiffView {
 }
 
 impl DiffView {
+    fn cancel_coloring(&mut self) {
+        self.color_generation = self.color_generation.wrapping_add(1);
+        self.coloring = None;
+    }
+
+    fn spawn_coloring<V: ShowsDiff>(&mut self, job: Option<ColorJob>, cx: &mut Context<V>) {
+        self.cancel_coloring();
+        let Some(job) = job else { return };
+        let generation = self.color_generation;
+        let task = cx.background_spawn(async move { rows::color_hunks(&job) });
+        self.coloring = Some(cx.spawn(async move |shows, cx| {
+            let colors = task.await;
+            let _ = shows.update(cx, |shows, cx| {
+                let (view, _) = shows.diff_parts();
+                if view.color_generation == generation
+                    && let Some(laid) = &mut view.laid
+                {
+                    laid.set_colors(colors);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Whether two sides fit.
     pub fn wide(&self) -> bool {
         self.room.size.width >= self.column * f32::from(SIDE_BY_SIDE_LEAST)
@@ -80,6 +111,7 @@ impl DiffView {
     /// Back to the first file and its change's start, forgetting where a file was scrolled to and what was selected, as
     /// other changes show.
     pub fn afresh(&mut self) {
+        self.cancel_coloring();
         self.laid = None;
         self.kept = None;
         self.scroll(Scrolled::Afresh);
@@ -99,6 +131,7 @@ impl DiffView {
             return;
         }
         let Some(file) = diff.chosen_file() else {
+            self.cancel_coloring();
             if let Some(before) = self.laid.take() {
                 self.kept = Some((before.path, self.change.logical_scroll_top()));
             }
@@ -108,28 +141,64 @@ impl DiffView {
             return;
         };
         let (side_by_side, comments) = (diff.shows_side_by_side(self.wide()), diff.chosen_comments());
-        let fresh = self.laid.as_ref().is_some_and(|laid| laid.fresh(diff.chosen(), side_by_side, &comments, cx));
+        let theme = cx.theme().highlight_theme.clone();
+        let fresh = self.laid.as_ref().is_some_and(|laid| laid.fresh(diff.chosen(), side_by_side, &comments, &theme));
         if fresh && !self.reread {
             return;
         }
         self.reread = false;
-        let (before, selecting) = match self.laid.take() {
-            Some(before) => {
-                let same = before.selects_in(file, side_by_side);
-                (Some((before.path, self.change.logical_scroll_top())), same.then_some(before.selecting))
+        if self.laid.as_ref().is_some_and(|before| before.same_contents(file)) {
+            let same_layout = self
+                .laid
+                .as_ref()
+                .is_some_and(|before| before.side_by_side == side_by_side && before.comments == comments);
+            let same_code = self.laid.as_ref().is_some_and(|before| before.has_code(&theme));
+            if same_layout && same_code {
+                if let Some(before) = &mut self.laid {
+                    before.file = diff.chosen();
+                }
+                return;
             }
-            None => (None, None),
-        };
-        let selecting = selecting.unwrap_or_else(|| rows::selecting(file, cx));
-        let laid = Laid::of(file, diff.chosen(), side_by_side, comments, selecting, cx);
+            if !same_layout {
+                let top = self.change.logical_scroll_top();
+                let keep_selecting = self.laid.as_ref().is_some_and(|before| before.selects_in(file, side_by_side));
+                let new_selecting = (!keep_selecting).then(|| rows::selecting(file, cx));
+                if let Some(before) = &mut self.laid {
+                    if let Some(selecting) = new_selecting {
+                        before.selecting = selecting;
+                    }
+                    before.relayout(file, diff.chosen(), side_by_side, comments);
+                    let count = before.rows.len();
+                    self.change.reset(count);
+                    if count > 0 {
+                        self.change.scroll_to(ListOffset { item_ix: top.item_ix.min(count - 1), ..top });
+                    }
+                }
+            } else if let Some(before) = &mut self.laid {
+                before.file = diff.chosen();
+            }
+            if !same_code {
+                if let Some(before) = &mut self.laid {
+                    before.reset_code(theme.clone());
+                }
+                self.spawn_coloring(rows::color_job(file, theme), cx);
+            }
+            return;
+        }
+        let before = self.laid.take().map(|before| (before.path, self.change.logical_scroll_top()));
+        let selecting = rows::selecting(file, cx);
+        let (laid, job) = Laid::uncolored(file, diff.chosen(), side_by_side, comments, selecting, theme);
         let kept = before.or_else(|| self.kept.take());
-        self.change.reset(laid.rows.len());
+        let count = laid.rows.len();
+        self.change.reset(count);
         if let Some((path, top)) = kept
             && path == laid.path
+            && count > 0
         {
-            self.change.scroll_to(top);
+            self.change.scroll_to(ListOffset { item_ix: top.item_ix.min(count - 1), ..top });
         }
         self.laid = Some(laid);
+        self.spawn_coloring(job, cx);
     }
 
     pub fn scroll(&mut self, scrolled: Scrolled) {

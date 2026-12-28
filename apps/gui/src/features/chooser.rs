@@ -9,13 +9,13 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
-use crate::look::{Look, one_line};
+use crate::look::{CHOICE, Look, one_line};
 use crate::parts::Icon;
 use crate::preferences;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
-    ParentElement, Render, ScrollHandle, Styled, Subscription, Window,
+    ListAlignment, ListState, ParentElement, Render, Styled, Subscription, Window, div,
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::chooser::{self, Facts, Models, Part, Row, Subject, Taken};
@@ -29,6 +29,7 @@ use lithium_client::new_thread::NewThread;
 use lithium_client::response::Response;
 use lithium_client::response::agent::AgentResponse;
 use lithium_client::revision::Revision;
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub struct Chooser {
@@ -38,7 +39,9 @@ pub struct Chooser {
     choosing: chooser::Chooser,
     /// Where the models stood as it last placed its cursor.
     drawn: Revision,
-    scroll: ScrollHandle,
+    list: ListState,
+    /// Discriminants and wrapping lengths of rows last synced into `list`, skipping resets on cursor moves.
+    list_shape: Vec<(u8, usize)>,
     /// Whether the row under the cursor is to scroll into view when next drawn, as after a key moved it.
     follow: bool,
     /// The tickets that a project's defaults set come back under.
@@ -201,7 +204,8 @@ impl Chooser {
                 if let Some(client) = client {
                     client.apply_choice(self.choosing.thread(), agent, selection, Part::Model);
                 }
-                self.scroll = ScrollHandle::new();
+                self.list.reset(0);
+                self.list_shape.clear();
                 self.follow = true;
                 // The field it searched by is gone, and the keyboard with it.
                 window.focus(&self.focus, cx);
@@ -256,7 +260,9 @@ impl Chooser {
         self.choosing.show(snapshot, project.machine, Some(project), subject, offered.as_ref());
         self.defaults = Some(project);
         self.drawn = snapshot.revision();
-        (self.scroll, self.follow) = (ScrollHandle::new(), true);
+        self.list.reset(0);
+        self.list_shape.clear();
+        self.follow = true;
         if let Some(client) = Daemons::global(cx).client() {
             for agent in self.choosing.agents() {
                 client.refresh_models(project.machine, agent.clone());
@@ -406,7 +412,9 @@ impl View for Chooser {
             return;
         }
         self.drawn = models.revision();
-        (self.scroll, self.follow) = (ScrollHandle::new(), true);
+        self.list.reset(0);
+        self.list_shape.clear();
+        self.follow = true;
         let Some(client) = Daemons::global(cx).client() else { return };
         if *command == Command::Mode && page.shown.is_none() && preferences::permissions_due(cx) {
             self.choosing.first_permissions(&one_line(&page.machine_name(page.on())));
@@ -444,7 +452,8 @@ impl Feature for Chooser {
             input,
             choosing: chooser::Chooser::default(),
             drawn: Revision::default(),
-            scroll: ScrollHandle::new(),
+            list: ListState::new(0, ListAlignment::Top, dialog::TALL),
+            list_shape: Vec::new(),
             follow: false,
             setting: Vec::new(),
             saving: None,
@@ -458,31 +467,66 @@ impl Feature for Chooser {
 impl Render for Chooser {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let models = Self::models(cx);
-        let choosing = &self.choosing;
-        let lines: Vec<Line> = choosing
-            .rows(models)
-            .into_iter()
-            .map(|row| match row {
-                Row::Heading(heading) => Line::Heading(heading),
-                Row::Agent(name) => Line::Under(name),
-                Row::Said(said) => Line::Said(said),
-                Row::Choice(choice) => {
-                    let (name, description) = choosing.named(models, &choice);
-                    let chosen = choosing.chosen(models, &choice);
-                    Line::Choice { name, description, beside: None, chosen, on_cursor: choosing.on_cursor(&choice) }
-                }
-            })
-            .collect();
-        let title = choosing.title(models);
+        let title = self.choosing.title(models);
+        let searches = self.choosing.searches();
         let follow = std::mem::take(&mut self.follow);
+        let raw_rows: Vec<Row> = if self.saving.is_some() {
+            vec![Row::Said("Saving permissions…".to_owned())]
+        } else {
+            self.choosing.rows(models)
+        };
+        let mut choice_ordinals = Vec::with_capacity(raw_rows.len());
+        let mut shape = Vec::with_capacity(raw_rows.len());
+        let mut choice_count = 0usize;
+        let mut cursor = None;
+        for (at, row) in raw_rows.iter().enumerate() {
+            choice_ordinals.push(choice_count);
+            match row {
+                Row::Heading(_) => shape.push((0, 0)),
+                Row::Agent(_) => shape.push((1, 0)),
+                Row::Said(said) => shape.push((2, said.len())),
+                Row::Choice(choice) => {
+                    if self.choosing.on_cursor(choice) {
+                        cursor = Some(at);
+                    }
+                    choice_count += 1;
+                    shape.push((3, 0));
+                }
+            }
+        }
+        if shape != self.list_shape {
+            self.list.reset_with_uniform_height(raw_rows.len(), CHOICE);
+            self.list_shape = shape;
+        }
+        if follow && let Some(at) = cursor {
+            self.list.scroll_to_reveal_item(at);
+        }
         let clicked = |chooser: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
             let Some(choice) = chooser.choosing.choices(Self::models(cx)).into_iter().nth(at) else { return };
             chooser.choosing.point(choice);
             chooser.choose(window, cx);
         };
-        let field = choosing.searches().then(|| dialog::field(Icon::Search, &self.input, cx));
-        let lines = if self.saving.is_some() { vec![Line::Said("Saving permissions…".to_owned())] } else { lines };
-        let rows = choices::rows(lines, &self.scroll, follow, clicked, cx);
+        let raw_rows = Rc::new(raw_rows);
+        let choice_ordinals = Rc::new(choice_ordinals);
+        let render_row = cx.processor(move |chooser: &mut Self, at: usize, _window, cx| {
+            let Some(row) = raw_rows.get(at) else { return div().into_any_element() };
+            let number = choice_ordinals[at];
+            let line = match row {
+                Row::Heading(heading) => Line::Heading(heading.clone()),
+                Row::Agent(name) => Line::Under(name.clone()),
+                Row::Said(said) => Line::Said(said.clone()),
+                Row::Choice(choice) => {
+                    let models = Self::models(cx);
+                    let (name, description) = chooser.choosing.named(models, choice);
+                    let chosen = chooser.choosing.chosen(models, choice);
+                    let on_cursor = chooser.choosing.on_cursor(choice);
+                    Line::Choice { name, description, beside: None, chosen, on_cursor }
+                }
+            };
+            choices::draw_line(at, number, line, clicked, cx)
+        });
+        let field = searches.then(|| dialog::field(Icon::Search, &self.input, cx));
+        let rows = dialog::virtual_list(self.list.clone(), move |at, window, cx| render_row(at, window, cx));
         let refusal = self.refusal.as_ref().map(|reason| {
             dialog::said(reason.clone(), cx).text_color(Look::global(cx).colors.error).whitespace_normal()
         });

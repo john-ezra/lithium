@@ -25,7 +25,7 @@ use gpui::{
 use lithium_client::beside;
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::commands::terminal::TerminalAt;
-use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize};
+use lithium_client::data::{TerminalEvent, TerminalHint, TerminalNumber, TerminalSize};
 use lithium_client::keys::{PaneKeys, Reach};
 use lithium_client::local::{folder_as_shown, home};
 use lithium_client::machine::{Machine, ThreadAt};
@@ -33,9 +33,19 @@ use lithium_client::palette::Rgb;
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
 use lithium_client::terminal_pane::{self, BarKeys, Closing, Session, Typing};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Rows one step of the wheel scrolls the history, as the terminal interface's emulator scrolls it.
 const WHEEL_ROWS: i32 = 3;
+
+/// The subset of thread state that `Terminal::bar` actually displays, used to ignore unrelated thread updates.
+#[derive(Clone, PartialEq, Eq)]
+struct BarSeen {
+    asking: bool,
+    hint: TerminalHint,
+    folder: String,
+}
 
 pub struct Terminal {
     number: TerminalNumber,
@@ -47,6 +57,8 @@ pub struct Terminal {
     following: Option<Ticket>,
     session: Option<Session<Keystroke>>,
     emulator: Option<Emulator>,
+    /// Row-level shaped text cache persisted across renders of this terminal's canvas.
+    cache: Rc<RefCell<screen::ScreenCache>>,
     /// The colors the emulator was given, so that it is given them again as the look changes.
     colors: [Rgb; 3],
     /// Where the screen lies, and the size of a cell, as last laid out.
@@ -58,6 +70,7 @@ pub struct Terminal {
     /// Wheel travel not yet a whole row.
     wheel: f32,
     home: Option<String>,
+    bar_seen: Option<BarSeen>,
     _focus: [Subscription; 2],
 }
 
@@ -76,19 +89,23 @@ impl Terminal {
         let focus = cx.focus_handle();
         let focused = cx.on_focus_in(&focus, window, |terminal: &mut Self, _, cx| terminal.focus_moved(true, cx));
         let left = cx.on_focus_out(&focus, window, |terminal: &mut Self, _, _, cx| terminal.focus_moved(false, cx));
+        let at = Showing::global(cx).page().thread();
+        let bar_seen = bar_seen(at, number, cx);
         Self {
             number,
-            at: Showing::global(cx).page().thread(),
+            at,
             focus,
             following: None,
             session: None,
             emulator: None,
+            cache: Rc::new(RefCell::new(screen::ScreenCache::default())),
             colors: colors_of(cx),
             laid: Laid::default(),
             told_focus: false,
             anchor: None,
             wheel: 0.,
             home: home().map(|home| home.to_string_lossy().into_owned()),
+            bar_seen,
             _focus: [focused, left],
         }
     }
@@ -376,6 +393,14 @@ fn down(machine: Machine, cx: &App) -> Option<&'static str> {
     }
 }
 
+fn bar_seen(at: Option<ThreadAt>, number: TerminalNumber, cx: &App) -> Option<BarSeen> {
+    let at = at?;
+    let snapshot = Daemons::global(cx).snapshot();
+    let thread = snapshot.thread(at)?.thread();
+    let asking = beside::asking(&thread, down(at.machine, cx).is_some());
+    Some(BarSeen { asking, hint: thread.terminal_hint(number), folder: thread.folder.clone() })
+}
+
 /// Foreground, background and cursor, as the terminal interface gives its emulator its theme.
 fn colors_of(cx: &App) -> [Rgb; 3] {
     let palette = &Look::global(cx).palette;
@@ -466,10 +491,20 @@ impl View for Terminal {
             }
             Heard::Notice(Notice::Reopened(at)) if self.at == Some(*at) => {
                 self.follow_again(cx);
+                self.bar_seen = bar_seen(self.at, self.number, cx);
                 cx.notify();
             }
-            Heard::Notice(Notice::Thread(at)) if self.at == Some(*at) => cx.notify(),
-            Heard::Notice(Notice::Changed(Part::Machines)) | Heard::Link | Heard::Shown => cx.notify(),
+            Heard::Notice(Notice::Thread(at)) if self.at == Some(*at) => {
+                let seen = bar_seen(self.at, self.number, cx);
+                if seen != self.bar_seen {
+                    self.bar_seen = seen;
+                    cx.notify();
+                }
+            }
+            Heard::Notice(Notice::Changed(Part::Machines)) | Heard::Link | Heard::Shown => {
+                self.bar_seen = bar_seen(self.at, self.number, cx);
+                cx.notify();
+            }
             Heard::Confirmed(_) => {
                 if let (Some(at), Some(client)) = (self.terminal_at(), Daemons::global(cx).client())
                     && self.reachable(cx)
@@ -523,12 +558,12 @@ impl Render for Terminal {
         let (well, mono) = (look.tones.well, look.mono.clone());
         let cell = screen::cell(&mono, window);
         let shows = self.session.as_ref().is_some_and(Session::shows_screen);
-        let grid = self.emulator.as_ref().filter(|_| shows).map(Emulator::grid).unwrap_or_default();
+        let grid = self.emulator.as_ref().filter(|_| shows).map(Emulator::grid);
         let said = self.session.as_ref().and_then(Session::said);
         // The cursor is the shell's, so none shows once the shell has ended.
         let focused = self.focus.is_focused(window) && self.session.as_ref().is_some_and(Session::runs);
         let view = cx.entity();
-        let drawn = screen::screen(grid, cell, mono, colors, focused, move |laid_at, room, cx| {
+        let drawn = screen::screen(grid, self.cache.clone(), cell, mono, colors, focused, move |laid_at, room, cx| {
             view.update(cx, |terminal, cx| terminal.laid_out(Laid { origin: laid_at, cell, room }, cx));
         });
         div()
