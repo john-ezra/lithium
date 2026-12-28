@@ -94,7 +94,7 @@ fn lacks(command: Command, standing: &Standing) -> &'static str {
         | Command::Issues
         | Command::Usage => RECONNECT,
 
-        Command::Project => on_new_thread(UNPLACED),
+        Command::Project => STARTING,
         Command::Host => on_new_thread("No other machine to choose"),
         Command::Branch | Command::Worktree => on_new_thread("Choose a project in a Git repository first"),
         Command::OpenImage => "Attach an image first",

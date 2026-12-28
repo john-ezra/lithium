@@ -1,8 +1,9 @@
-//! The project dialog switches a draft to an existing project or adds a folder on a chosen machine.
-//! The two paths share a field, a scrolling list and the shell's dialog lifecycle.
+//! The project dialog resumes a project, moves an unstarted draft or adds a folder on a chosen machine.
+//! The picker and folder browser share a field, a scrolling list and the shell's dialog lifecycle.
 
 mod browse;
 
+use super::chooser::Page;
 use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::dialog;
@@ -11,7 +12,6 @@ use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
 use crate::look::one_line;
 use crate::parts::Icon;
-use crate::shown::Showing;
 use browse::Folder;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
@@ -19,9 +19,8 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Snapshot};
-use lithium_client::daemons::Page;
 use lithium_client::group::PickableProject;
-use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::machine::Machine;
 use lithium_client::project_picker::{self, ASKS, Chosen, Key, NONE_FOUND, ProjectPicker, Row, TITLE};
 
 pub struct Projects {
@@ -53,13 +52,9 @@ fn machines(snapshot: &Snapshot) -> Vec<Machine> {
     lithium_client::asking::add_on(&snapshot.roster(), |machine| !snapshot.up(machine))
 }
 
-/// The projects offered, the new thread's own first.
 fn offered_now(cx: &App) -> Vec<PickableProject> {
     let read = Listed::of(cx);
-    let Page::New(machine) = Showing::global(cx).page() else { return read.pickable_from(None) };
-    let folder = read.snapshot().new_thread().choices.folder;
-    let own = read.list().projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
-    read.pickable_from(own.map(|(at, _)| *at))
+    read.pickable_from(read.current_group(cx))
 }
 
 impl Projects {
@@ -68,26 +63,22 @@ impl Projects {
     }
 
     fn take(&mut self, key: Key, cx: &mut Context<Self>) {
-        let offered = offered_now(cx);
-        let rows = self.rows(&offered, cx);
         let Mode::Pick(picking) = &mut self.mode else { return };
-        match picking.key(key, &rows) {
+        let typed = self.input.read(cx).value();
+        match picking.key(key, &typed, &offered_now(cx), &Page::of(None, cx)) {
             None => {}
             Some(Chosen::Back) => cx.emit(Ask::Close),
-            Some(Chosen::Project(at)) => {
+            Some(Chosen::Resume { at, .. }) => {
                 cx.emit(Ask::Close);
-                Self::move_to(at, cx);
+                cx.emit(Ask::Enter(at));
+            }
+            Some(Chosen::MoveNew { machine, folder }) => {
+                cx.emit(Ask::Close);
+                cx.emit(Ask::MoveNew { machine, folder });
             }
             Some(Chosen::Add) => cx.emit(Ask::Run(Command::AddProject)),
         }
         cx.notify();
-    }
-
-    fn move_to(at: ProjectAt, cx: &mut Context<Self>) {
-        let list = Daemons::global(cx).snapshot().list();
-        if let Some(project) = list.projects.get(&at) {
-            cx.emit(Ask::MoveNew { machine: at.machine, folder: project.folder.clone() });
-        }
     }
 }
 
@@ -97,8 +88,7 @@ impl View for Projects {
     const OWNERS: &[Owner] = &[Owner::Dialog(DialogKind::Projects)];
 
     fn available(&self, _command: Command, cx: &App) -> bool {
-        let shows_thread = Showing::global(cx).page().thread().is_some();
-        project_picker::available(shows_thread, Daemons::global(cx).snapshot().new_thread().starting)
+        project_picker::available(&Page::of(None, cx))
     }
 
     fn run(&mut self, _command: Command, _window: &mut Window, cx: &mut Context<Self>) {
