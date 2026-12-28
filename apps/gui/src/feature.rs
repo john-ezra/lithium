@@ -376,15 +376,23 @@ pub enum Opening {
     /// With each command listed as it stands under the palette, and the keys of what had them. The shell makes this
     /// of the command run, or of [`Opening::Plain`] with [`DialogKind::Search`] or [`DialogKind::Keys`].
     Palette(Command, Vec<Offered>, KeysOrigin),
+    /// The keys list reached from Settings. Escape returns to the Keybindings row.
+    Keybindings,
     /// The chooser, choosing what the command chooses, for the thread named or else the page's.
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
     Settings(Section),
-    /// Settings > Updates, at the page of the member named.
-    MachineUpdates(String),
+    /// The update command checks releases. Opening the page only reads installed versions.
+    CheckUpdates,
+    /// Return from a settings dialog that also lets the user choose the machine.
+    SettingsBack(Machine),
+    /// Startup and connectivity for one machine.
+    Connection(Machine),
+    /// The provider that writes titles and summaries for one machine.
+    Writer(Machine),
     /// Sign in to the account the conversation uses.
     SignIn(Machine, String),
-    /// Issues, at the personal API key that connects Linear, as Settings > Linear opens it.
+    /// Issues, at the personal API key that connects Linear, as Settings > Group > Linear opens it.
     LinearKey,
     /// First launch offers where to work. Other openings go straight to the agent picker.
     Welcome { on: Machine, first: bool },
@@ -422,14 +430,18 @@ impl Opening {
     pub fn kind(&self) -> DialogKind {
         match self {
             Self::Plain(kind) => *kind,
-            Self::Palette(Command::Keys, ..) => DialogKind::Keys,
+            Self::Palette(Command::Keys, ..) | Self::Keybindings => DialogKind::Keys,
             Self::Palette(..) => DialogKind::Search,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
-            Self::Settings(_) | Self::MachineUpdates(_) | Self::SignIn(..) | Self::Project(_) | Self::AddProject(_) => {
-                DialogKind::Settings
-            }
+            Self::Settings(_)
+            | Self::CheckUpdates
+            | Self::SettingsBack(_)
+            | Self::SignIn(..)
+            | Self::Project(_)
+            | Self::AddProject(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
-            Self::Pairing(_) => DialogKind::Machines,
+            Self::Pairing(_) | Self::Connection(_) => DialogKind::Machines,
+            Self::Writer(_) => DialogKind::Writer,
             Self::Private(..) => DialogKind::Private,
             Self::Agents(_) => DialogKind::Agents,
             Self::LinearKey => DialogKind::Issues,

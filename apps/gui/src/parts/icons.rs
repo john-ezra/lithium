@@ -116,6 +116,7 @@ icons! {
     Folder = lucide!("folder"),
     /// The value in force, among those a setting can take.
     InForce = lucide!("check"),
+    Group = lucide!("network"),
     /// The section of Settings for how the app looks and tells of things.
     Interface = lucide!("palette"),
     /// A linked issue.
@@ -152,6 +153,7 @@ icons! {
     PullRequestDraft = lucide!("git-pull-request-draft"),
     /// What takes a thing off a draft.
     Remove = lucide!("x"),
+    Remote = lucide!("server"),
     /// The message box's button, where it has the daemon go on with the messages it holds.
     Resume = lucide!("play"),
     /// The ring a working thread's arc turns on, and a task yet to start.

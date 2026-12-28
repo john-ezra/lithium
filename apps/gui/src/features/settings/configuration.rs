@@ -73,9 +73,9 @@ impl Configuration {
     }
 
     /// The page opens, reading this machine's library, or the group's machines where there is a group.
-    pub fn open(&mut self, cx: &mut Context<Settings>) {
+    pub fn open(&mut self, action: Action, cx: &mut Context<Settings>) {
         self.confirming = None;
-        self.with(cx, |model, reaching| model.run(Action::Open, reaching));
+        self.with(cx, |model, reaching| model.run(action, reaching));
     }
 
     pub fn lines(&self, hosts: &[Host]) -> Vec<Line> {

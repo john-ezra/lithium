@@ -6,7 +6,7 @@
 //!
 //! A management key is the secret this page asks for, typed as [`Typing`] takes one, and told to the machine once.
 
-use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED, titled};
+use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED};
 use super::{Act, Line, Mark, Settings, switched};
 use crate::daemons::Daemons;
 use crate::dialog;
@@ -90,8 +90,8 @@ impl MachinePage for Proxies {
         Choice::Proxies(self.machine)
     }
 
-    fn title(&self, cx: &App) -> String {
-        titled("Proxies", self.machine, cx)
+    fn title(&self) -> &'static str {
+        "Proxies"
     }
 
     fn lines(&self, cx: &App) -> Vec<Line> {
