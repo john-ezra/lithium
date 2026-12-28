@@ -228,7 +228,7 @@ impl List {
         let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
         let body = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
         let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
-        let named = KeysLine::new(&bindings, clicks);
+        let named = KeysLine::new(clicks);
         let popup = Layer::new(app, clicks, dialog::QUESTION);
         let question = Question::new(app, clicks, &popup, &named);
         let menu = AnchoredPopup::new(app, clicks);
@@ -623,7 +623,7 @@ impl List {
         self.menu.view.visible(false);
         let marked = self.draw_rows(app, model, presentation);
         if presentation == Presentation::Menu {
-            self.draw_menu(app, model, marked);
+            self.draw_menu(app, marked);
         }
     }
 

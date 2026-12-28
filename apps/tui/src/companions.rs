@@ -20,13 +20,13 @@ use crate::terminal::TerminalPage;
 use crate::viewer::{self, FilePane};
 use lithium_client::daemons::Daemons;
 use lithium_client::data::TerminalNumber;
-use lithium_client::keys::{self, Command, Hint, Keys, PageLayer, Reach};
+use lithium_client::keys::{Hint, PageLayer, Reach};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::panes::{Companion, FileId, PullRequestId};
 use opentui::input::KeyEvent;
 use opentui::prelude::*;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -161,12 +161,8 @@ impl<'a> PaneSurroundings<'a> {
     }
 }
 
-/// What only the screen as a whole can say, for a pane to draw: which of its commands work, for the keys a pane's bar
-/// names, and what a new pane could show.
+/// What the panes draw from the rest of the screen.
 pub struct PaneDrawFacts {
-    pub keys: Rc<RefCell<Keys>>,
-    /// Of the commands whose keys reach a pane.
-    pub works: HashSet<Command>,
     pub offers: Vec<Offer>,
     /// How many terminals' panes are open.
     pub terminals: usize,
@@ -177,21 +173,6 @@ pub struct PaneDrawFacts {
     pub named: HashMap<ThreadAt, (String, String)>,
     /// What each side chat's page draws from, as the page of the thread shown does.
     pub side_chats: HashMap<ThreadAt, PageFacts>,
-}
-
-impl PaneDrawFacts {
-    pub fn works(&self, command: Command) -> bool {
-        self.works.contains(&command)
-    }
-
-    pub fn hint(&self, command: Command, does: &'static str) -> Option<Hint> {
-        self.keys.borrow().hint(command, does, |command| self.works(command))
-    }
-
-    /// Named as the keys view names it.
-    pub fn key(&self, command: Command) -> Option<Hint> {
-        self.hint(command, keys::entry_of(command).hint)
-    }
 }
 
 /// One pane from its opening to its closing, so that what was asked of a pane since closed reaches no other in its
@@ -220,7 +201,6 @@ pub struct Companions {
     /// closing them.
     pull_requests_closed: HashMap<PullRequestId, PullRequestPane>,
     files: HashMap<FileId, FilePane>,
-    keys: Rc<RefCell<Keys>>,
     clicks: Clicks,
     /// The interface's, by which a terminal's pane shows its folder.
     home: Option<String>,
@@ -229,8 +209,8 @@ pub struct Companions {
 }
 
 impl Companions {
-    pub fn new(app: &App, height: u16, keys: &Rc<RefCell<Keys>>, clicks: &Clicks, home: Option<String>) -> Self {
-        let changes = Changes::new(app, &Room::new(0, height), KeysLine::new(keys, clicks), clicks);
+    pub fn new(app: &App, height: u16, clicks: &Clicks, home: Option<String>) -> Self {
+        let changes = Changes::new(app, &Room::new(0, height), KeysLine::new(clicks), clicks);
         Self {
             opened: HashMap::new(),
             kept: HashMap::new(),
@@ -242,7 +222,6 @@ impl Companions {
             pull_requests: HashMap::new(),
             pull_requests_closed: HashMap::new(),
             files: HashMap::new(),
-            keys: keys.clone(),
             clicks: clicks.clone(),
             home,
             main: None,
@@ -341,7 +320,7 @@ impl Companions {
     /// What a companion needs, once among the panes, to show what it shows; [`Companions::release`] undoes it. Every
     /// opening of a pane begins here. A terminal opens as it is drawn with room.
     pub fn engage(&mut self, app: &App, companion: Companion, around: &mut PaneSurroundings) {
-        let named = || KeysLine::new(&self.keys, &self.clicks);
+        let named = || KeysLine::new(&self.clicks);
         let serial = self.kept.remove(&companion).unwrap_or_else(|| {
             self.openings += 1;
             self.openings
@@ -356,7 +335,7 @@ impl Companions {
                 Some(view)
             }
             Companion::Child(id) => {
-                let pane = ChildPane::new(app, id, &self.keys, &self.clicks);
+                let pane = ChildPane::new(app, id, &self.clicks);
                 let view = pane.view.clone();
                 self.children.insert(id, pane);
                 Some(view)

@@ -1,6 +1,6 @@
 //! The same wrapping and choices determine the room requested, the visible rows and their click targets.
 use super::*;
-use crate::keys_line::{self, Line, NamedKeys};
+use crate::keys_line::{self, NamedKeys};
 use crate::theme::BLOCK_SIDES;
 use lithium_client::review::question::{self, PICKED, TICKED, UNTICKED};
 use lithium_client::review::{Call, NOT_ANSWERED, OWN_ANSWER, PRIVATE_REQUEST, SUBMIT, WHY_DENY, unanswered};
@@ -60,13 +60,13 @@ impl Review {
     fn summary(&self, app: &App, reachable: bool, title: &str, room: usize) -> Vec<Span<'static>> {
         let theme = theme::in_room(app.theme(), &self.room);
         let action = if !reachable {
-            "offline".to_owned()
+            "offline"
         } else if self.core.asking().is_some() && self.too_small == Some(self.room.size()) {
-            "enlarge to review".to_owned()
+            "enlarge to review"
         } else {
-            self.review_hint.as_ref().map_or_else(|| "Review".to_owned(), ToString::to_string)
+            "review"
         };
-        let action = cut_end(app, &action, room);
+        let action = cut_end(app, action, room);
         let left = room.saturating_sub(columns(app, &action) + 3);
         let title = if left == 0 { String::new() } else { format!("{} · ", cut_end(app, title, left)) };
         vec![title.fg(theme.foreground), action.fg(theme.warning).bold()]
@@ -84,9 +84,7 @@ impl Review {
         app: &App,
         requests: &Requests,
         contents: &HashMap<ContentHash, FetchState>,
-        hint: Option<Hint>,
     ) -> Option<page::RequestRows> {
-        self.review_hint = hint;
         if !self.core.reviewing() {
             let pending = self.core.asking().is_some() || self.core.private(&requests.thread).is_some();
             return pending.then_some(page::RequestRows { line: 1, ..Default::default() });
@@ -103,11 +101,10 @@ impl Review {
                 let glanced = glance.lines.len().min(GLANCE_LINES) + usize::from(glance.more());
                 let line = glance.heading.len();
                 let buttons = buttons(app, approval, room);
-                let named = glance.hints(approval);
-                let whole = buttons.iter().all(|row| row.fits(room))
-                    && named.iter().all(|hint| hint.to_string().chars().count() <= room);
+                let controls = keys_line::controls(app, &glance.hints(approval), room, 0);
+                let whole = buttons.iter().all(|row| row.fits(room)) && controls.fit;
                 let keys = if requests.reachable && whole {
-                    buttons.len() + hint_rows(&named, room).len() + usize::from(approval.writing)
+                    buttons.len() + controls.rows.len() + usize::from(approval.writing)
                 } else {
                     0
                 };
@@ -126,9 +123,12 @@ impl Review {
                 let question = call.question(questions);
                 let line = question_line_rows(app, room, heading.is_empty(), question);
                 let lead = if heading.is_empty() || question.is_none() { 1 } else { 2 };
-                let hints = question::hint_sets(questions);
-                let whole = hints.iter().flatten().all(|hint| hint.to_string().chars().count() <= room);
-                let keys = if requests.reachable && whole { answer_rows(call, questions, room) } else { 0 };
+                let controls = keys_line::controls(app, &question::hints(call, questions), room, 0);
+                let keys = if requests.reachable && controls.fit {
+                    answer_rows(call, questions, controls.rows.len())
+                } else {
+                    0
+                };
                 page::RequestRows { line: rows(line), lead, keys: rows(keys), ..Default::default() }
             }
         };
@@ -214,18 +214,14 @@ impl Review {
             }
         };
         let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click(at)));
-        let named = hint_rows(&hints, room);
-        let hints = named.iter().map(|row| {
-            let (line, keys) = keys_line::naming(row, "");
-            (keys_line::lit(&line, &line, &keys, theme), Line::naming(app, 0, row, room))
-        });
-        let (spans, lines) = buttons.chain(hints).unzip();
+        let controls = keys_line::controls(app, &hints, room, 0);
+        let (spans, lines) = buttons.chain(controls.rows).unzip();
         let keys = keys_line::stacked(spans);
         panel.named.show(lines);
         panel.lines.line.set_text(line).height(rows.line);
         panel.lines.under.height(rows.glance).visible(rows.glance > 0);
         panel.block.border_color(theme.warning).bg(theme.surface).padding_y(padding);
-        // A question's choices and keys are set off from its text and from each other.
+        // A question's choices and buttons are set off from its text and from each other.
         let apart = u16::from(padding > 0);
         panel.choices.padding_edge(Edge::Top, apart);
         // NamedKeys measures clicks from the text's own top edge.
@@ -273,22 +269,6 @@ impl Review {
         }
         panel.rows.row(&number, at);
     }
-}
-
-fn hint_rows(hints: &[Hint], width: usize) -> Vec<Vec<&Hint>> {
-    let mut rows: Vec<Vec<&Hint>> = Vec::new();
-    for hint in hints {
-        match rows.last_mut() {
-            // Every hint is of characters one column wide.
-            Some(row)
-                if keys_line::naming(row, "").0.chars().count() + 3 + hint.to_string().chars().count() <= width =>
-            {
-                row.push(hint)
-            }
-            _ => rows.push(vec![hint]),
-        }
-    }
-    rows
 }
 
 /// Above the question: whose it is where it is a task's, and then its header where it is alone, or else a tab for each
@@ -448,17 +428,16 @@ fn review_shown(
 const REVIEW_NAME_MOST: usize = 42;
 
 /// The rows of a question's answers, or of the review: a row kept clear above them, the choices' rows and that of the
-/// user's own answer, or a row for each question; a row kept clear; the keys; and the rows kept clear inside the panel
+/// user's own answer, or a row for each question; a row kept clear; the buttons; and the rows kept clear inside the panel
 /// above and below.
-fn answer_rows(call: &Call, questions: &[Question], room: usize) -> usize {
+fn answer_rows(call: &Call, questions: &[Question], controls: usize) -> usize {
     let answers = match call.question(questions) {
         Some(question) => {
             question.choices.iter().map(|choice| 1 + usize::from(!choice.description.is_empty())).sum::<usize>() + 1
         }
         None => questions.len(),
     };
-    let hints = question::hint_sets(questions).iter().map(|hints| hint_rows(hints, room).len()).max();
-    1 + answers + 1 + hints.unwrap_or_default() + usize::from(QUESTION_PADDING) * 2
+    1 + answers + 1 + controls + usize::from(QUESTION_PADDING) * 2
 }
 
 /// Above and below inside the panel, as the message box it stands in for has.

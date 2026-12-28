@@ -151,7 +151,7 @@ impl Guide {
 }
 
 impl Screen {
-    pub(super) fn begin_leader(&mut self, app: &App, leader: Key) {
+    pub(super) fn begin_leader(&mut self, app: &App, leader: Key, at_once: bool) {
         // A menu leaves shortcuts to the selection underneath it.
         let from_commands = self.stack().dialog() == Some(DialogKind::Search)
             && self.seen(app).opened_by(DialogKind::Search) == Some(Command::Commands);
@@ -171,7 +171,7 @@ impl Screen {
         }
         // A folder picker or a commit review can change its own hints in the same batch of input.
         self.flush(app);
-        self.await_key(app, leader, Vec::new(), from_commands, false);
+        self.await_key(app, leader, Vec::new(), from_commands, at_once);
     }
 
     /// Waits for the next key after those pressed, showing their list once the pause is over, or at once where the

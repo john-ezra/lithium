@@ -242,7 +242,7 @@ impl Dialog for ThreadEdit {
         let notice = self.error.as_deref().into_iter().chain(warning).collect::<Vec<_>>().join("\n");
         self.notice.fg(theme.warning).visible(!notice.is_empty()).set_text(notice);
         let save = if rename { "rename" } else { self.row.enter(status) };
-        let mut hints = vec![Hint::own("enter", save), Hint::own("esc", "cancel")];
+        let mut hints = vec![Hint::control("enter", save), Hint::control("esc", "cancel")];
         if status.is_some() {
             hints.push(Hint::own("↑↓", "action"));
         }

@@ -279,8 +279,8 @@ impl Proxies {
         if let Some((Prompt::Edit(ask, _), typed)) = &self.asking {
             let blank = if ask.masked() { self.secret.is_blank() } else { typed.trim().is_empty() };
             return vec![
-                Hint::own("enter", ask.submit(blank)),
-                Hint::own("esc", "cancel"),
+                Hint::control("enter", ask.submit(blank)),
+                Hint::control("esc", "cancel"),
                 Hint::own("ctrl+u", "clear"),
             ];
         }

@@ -6,8 +6,8 @@ use crate::feature::{Ask, Context, Keyed, Model};
 use crate::fit::{columns, cut_end};
 use crate::frame::Room;
 use crate::window::Window;
-use lithium_client::keys::{Command, Hint, Reach};
-pub use lithium_client::panes::offers::{Aside, Offer};
+use lithium_client::keys::{Hint, Reach};
+pub use lithium_client::panes::offers::Offer;
 use lithium_client::panes::offers::{Launcher as Choosing, LauncherChoice};
 use lithium_client::revision::Revision;
 use opentui::input::KeyEvent;
@@ -40,13 +40,12 @@ impl Launcher {
         Self { view, bar, title, list, room: room.clone(), offered, choosing: Choosing::default(), window, drawn }
     }
 
-    pub fn draw(&mut self, app: &App, offers: Vec<Offer>, lit: bool, search: Option<String>) {
+    pub fn draw(&mut self, app: &App, offers: Vec<Offer>, lit: bool) {
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, height) = self.room.size();
         self.bar.bg(fill);
-        let title = search.map_or_else(|| "New pane".to_owned(), |key| format!("New pane    {key} search"));
-        self.title.fg(words).set_text(cut_end(app, &title, usize::from(width).saturating_sub(2)));
+        self.title.fg(words).set_text(cut_end(app, "New pane", usize::from(width).saturating_sub(2)));
         let mark = self.choosing.marked(offers.len());
         let longest = offers.iter().map(|offer| columns(app, &offer.name) + 1 + offer.aside.said().len());
         let row = (longest.max().unwrap_or_default() + 2).clamp(ROW, usize::from(width).saturating_sub(2).max(ROW));
@@ -59,7 +58,7 @@ impl Launcher {
             let aside = offer.aside.said();
             let name = cut_end(app, &offer.name, row.saturating_sub(aside.len() + 3));
             let gap = " ".repeat(row.saturating_sub(columns(app, &name) + aside.len() + 2));
-            let quiet = if matches!(offer.aside, Aside::Letter(_)) || marked { words } else { theme.muted };
+            let quiet = if marked { words } else { theme.muted };
             let text = vec![format!(" {name}{gap}").fg(words), aside.fg(quiet), " ".into()];
             let line = Text::new(app, "").wrap(WrapMode::None).bg(fill).set_text(text);
             self.window.row(&line, at);
@@ -88,7 +87,7 @@ impl CompanionPane for Launcher {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in the new pane", Vec::new())
+        ("Here, in the new pane", lithium_client::panes::offers::hints(&self.offered))
     }
 
     fn kind(&self) -> Reach {
@@ -112,13 +111,7 @@ impl CompanionPane for Launcher {
     }
 
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
-        Launcher::draw(
-            self,
-            app,
-            drawing.offers.clone(),
-            model.has_keys(),
-            drawing.key(Command::ChoosePane).map(|hint| hint.key.into_owned()),
-        );
+        Launcher::draw(self, app, drawing.offers.clone(), model.has_keys());
     }
 }
 

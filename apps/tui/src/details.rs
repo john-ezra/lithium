@@ -18,7 +18,7 @@ use crate::todos;
 use lithium_client::data::Todo;
 use lithium_client::details::{self, Choice, Cost, Fact, Facts, Issue, Listed, PullRequest, Running};
 use lithium_client::details::{PaneRow, Section as Said, Skill, Terminal};
-use lithium_client::keys::{Command, Hint, Keys};
+use lithium_client::keys::{Command, Hint};
 use lithium_client::machine::ThreadAt;
 use lithium_client::meters::{Meter, Shows};
 use lithium_client::palette::Tone;
@@ -37,8 +37,6 @@ pub struct DetailsContent<'a> {
     pub turn: usize,
     /// Whether the ended agents list under their row.
     pub previous_open: bool,
-    /// The keys bound, said beside what each pane's command opens.
-    pub keys: &'a Keys,
 }
 
 /// What a click on a row does.
@@ -306,7 +304,7 @@ impl Pen<'_> {
         let one = |section: Section| vec![section];
         match section {
             Said::Title(title) => one(self.title(&title)),
-            Said::Panes(rows) => self.panes(rows, said.keys).into_iter().collect(),
+            Said::Panes(rows) => self.panes(rows).into_iter().collect(),
             Said::Issues(issues) => one(self.issues(heading, issues)),
             Said::Commands(commands) => one(self.commands(heading, commands)),
             Said::Terminals(terminals) => one(self.terminals(heading, terminals)),
@@ -341,14 +339,12 @@ impl Pen<'_> {
         Section::whole(rows.into_iter().map(|row| vec![row.fg(self.theme.foreground).bold()]).collect(), false)
     }
 
-    /// One that is open is lit, and each names the key that does what a click on it does.
-    fn panes(&self, panes: Vec<PaneRow>, keys: &Keys) -> Option<Section> {
+    fn panes(&self, panes: Vec<PaneRow>) -> Option<Section> {
         let theme = self.theme;
         let entry = |pane: &PaneRow| {
             let name = pane.name.clone();
             let name = if pane.open { name.fg(theme.accent).bold() } else { name.fg(theme.foreground) };
-            let key = keys.key_of(pane.command, |other| other == pane.command);
-            vec![self.spread(name, key.map(|key| key.fg(theme.muted)))]
+            vec![vec![name]]
         };
         let entries: Vec<Vec<Line>> = panes.iter().map(entry).collect();
         let presses = panes.iter().map(|pane| Some(DetailsAction::Run(pane.command))).collect();

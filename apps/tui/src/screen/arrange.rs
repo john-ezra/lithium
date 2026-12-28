@@ -74,8 +74,7 @@ impl Controls {
                 }
                 for row in found.into_iter().skip(start).take(limit) {
                     self.visible.push(row.action);
-                    let key = row.key.as_deref().unwrap_or_default();
-                    lines.push(format!("{:<26}{key}", row.label).trim_end().to_owned());
+                    lines.push(row.label.clone());
                 }
             }
         }
@@ -108,10 +107,8 @@ impl Screen {
 
     /// What the menu is made from as the screen stands, given to `made`.
     fn menu_facts<R>(&self, app: &App, made: impl FnOnce(&Facts) -> R) -> R {
-        let command = |command: Command| {
-            let key = self.keys.borrow().key_of(command, |_| true);
-            Row { label: self.command_title(app, command).to_owned(), key, action: Action::Run(command) }
-        };
+        let command =
+            |command: Command| Row { label: self.command_title(app, command).to_owned(), action: Action::Run(command) };
         let runs = |number| self.companions.terminals().get(&number).is_some_and(TerminalPage::may_run);
         made(&Facts {
             panes: &self.panes.current,

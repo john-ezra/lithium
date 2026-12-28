@@ -418,7 +418,7 @@ impl FilePane {
 
     fn body_rows(&self) -> usize {
         let finding = usize::from(self.finding.is_some());
-        usize::from(self.room.height()).saturating_sub(1 + self.named.rows().max(1) + finding)
+        usize::from(self.room.height()).saturating_sub(1 + self.named.rows() + finding)
     }
 
     fn rows_of(&self, app: &App, read: &LoadedFile, number: usize) -> usize {
@@ -533,11 +533,9 @@ impl FilePane {
         let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
         self.title.fg(words).set_text(crate::fit::cut_start(app, title, room));
         self.status.fg(words).set_text(status);
-        let [threads, find, next] =
-            [Command::Threads, Command::Find, Command::NextPane].map(|command| drawing.key(command));
         self.lane.fit(self.room.size(), readable);
         self.lane.paint(&theme);
-        let hints = viewer::hints(&standing, find, threads, next);
+        let hints = viewer::hints(&standing);
         let keys = self.named.row(app, hints, usize::from(self.lane.room.width()));
         self.keys.fg(theme.muted).set_text(keys);
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
