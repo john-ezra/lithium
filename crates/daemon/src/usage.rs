@@ -11,8 +11,9 @@ use lithium_protocol::{Cost, ModelUsage, PeriodThreads, PeriodUsage, Tokens, Usa
 pub use prices::Speed;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 const HOUR: u64 = 60 * 60 * 1000;
@@ -52,33 +53,32 @@ pub(crate) struct Used {
 }
 
 /// Whatever is priced alike, and shown apart.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Slot {
     /// Counted from the Unix epoch.
     hour: u64,
     provider: String,
     model: String,
-    #[serde(default, skip_serializing_if = "Speed::is_standard")]
     speed: Speed,
     /// The prompt length past which the list had the model cost more, where the requests were longer.
-    #[serde(default, skip_serializing_if = "is_zero")]
     above: u64,
     /// The provider said what it cost.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     told: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Sum {
     tokens: Tokens,
-    #[serde(default, skip_serializing_if = "is_zero")]
     hour_writes: u64,
     /// As the provider said it, and 0 where it did not.
-    #[serde(default, skip_serializing_if = "is_zero")]
     cost: u64,
 }
 
 impl Slot {
+    fn min_for_hour(hour: u64) -> Self {
+        Self { hour, provider: String::new(), model: String::new(), speed: Speed::Standard, above: 0, told: false }
+    }
+
     /// Where the provider said what it costs, the list says only how that divides. `None` where neither has a price.
     fn cost(&self, sum: &Sum) -> Option<Cost> {
         let listed = prices::cost(&self.model, self.speed, self.above, &sum.tokens, sum.hour_writes);
@@ -134,12 +134,15 @@ impl Usage {
     }
 }
 
+type ModelTotals = BTreeMap<String, (Tokens, Option<Cost>)>;
+type ProviderModels = BTreeMap<String, ModelTotals>;
+
 /// Adds up what threads used by the period, the provider, and the model.
 pub(crate) struct Reporting {
     /// Without a requested calendar the period is the UTC hour itself, for the shared catalogue.
     starts: Option<Vec<u64>>,
-    used: BTreeMap<(usize, String, String), (Tokens, Option<Cost>)>,
-    threads: BTreeMap<(usize, String), u64>,
+    used: BTreeMap<usize, ProviderModels>,
+    threads: BTreeMap<usize, BTreeMap<String, u64>>,
 }
 
 impl Reporting {
@@ -179,21 +182,14 @@ impl Reporting {
         }
     }
 
-    /// Those in the file [`keep`] writes. Blocks on the disk.
-    pub(crate) fn add_deleted(&mut self, path: &Path) -> io::Result<()> {
-        let kept = Kept::read(path)?;
-        for KeptThreads { hour, provider, threads } in kept.threads {
-            self.add_threads(hour, &provider, threads);
-        }
-        for KeptUse { slot, sum } in kept.used {
-            self.add_sum(&slot, &sum);
-        }
-        Ok(())
-    }
-
     fn add_threads(&mut self, last_used: u64, provider: &str, threads: u64) {
-        if let Some(period) = self.period(last_used) {
-            *self.threads.entry((period, provider.to_owned())).or_default() += threads;
+        let Some(period) = self.period(last_used) else { return };
+        let providers = self.threads.entry(period).or_default();
+        match providers.get_mut(provider) {
+            Some(held) => *held += threads,
+            None => {
+                providers.insert(provider.to_owned(), threads);
+            }
         }
     }
 
@@ -203,32 +199,218 @@ impl Reporting {
     }
 
     fn add_model(&mut self, period: usize, provider: &str, model: &str, count: Tokens, price: Option<Cost>) {
-        let of = (period, provider.to_owned(), model.to_owned());
-        let (tokens, cost) = self.used.entry(of).or_insert((Tokens::NONE, None));
-        *tokens += count;
-        if let Some(more) = price {
-            *cost.get_or_insert_default() += more;
-        }
+        let providers = self.used.entry(period).or_default();
+        add_model_in(providers, provider, model, count, price);
+    }
+
+    fn first_hour(&self) -> u64 {
+        self.starts.as_deref().and_then(|starts| starts.first()).map_or(0, |first| *first / HOUR)
     }
 
     pub(crate) fn report(self) -> UsageReport {
-        let said = |((period, provider, model), (tokens, cost))| PeriodUsage { period, provider, model, tokens, cost };
-        let last_used = |((period, provider), threads)| PeriodThreads { period, provider, threads };
-        UsageReport {
-            used: self.used.into_iter().map(said).collect(),
-            threads: self.threads.into_iter().map(last_used).collect(),
-            cached: Vec::new(),
+        let used = self
+            .used
+            .into_iter()
+            .flat_map(|(period, providers)| {
+                providers.into_iter().flat_map(move |(provider, models)| {
+                    models.into_iter().map(move |(model, (tokens, cost))| PeriodUsage {
+                        period,
+                        provider: provider.clone(),
+                        model,
+                        tokens,
+                        cost,
+                    })
+                })
+            })
+            .collect();
+        let threads = self
+            .threads
+            .into_iter()
+            .flat_map(|(period, providers)| {
+                providers.into_iter().map(move |(provider, threads)| PeriodThreads { period, provider, threads })
+            })
+            .collect();
+        UsageReport { used, threads, cached: Vec::new() }
+    }
+}
+
+/// Cached totals of deleted threads in `usage.json`, lazily loaded on first read or deletion.
+pub(crate) struct DeletedUsage {
+    path: PathBuf,
+    removals: u64,
+    loaded: Option<LoadedDeleted>,
+}
+
+struct HourlyModel {
+    provider: String,
+    model: String,
+    tokens: Tokens,
+    cost: Option<Cost>,
+}
+
+struct LoadedDeleted {
+    usage: Usage,
+    threads: BTreeMap<(u64, String), u64>,
+    /// Pre-priced hourly rollup grouped by UTC hour. Recomputed only for hours touched by a new deletion.
+    hourly: BTreeMap<u64, Vec<HourlyModel>>,
+}
+
+impl LoadedDeleted {
+    fn from_kept(kept: Kept) -> Self {
+        let mut usage = Usage::default();
+        for used in kept.used {
+            let (slot, sum) = used.into_parts();
+            usage.sum(slot, sum);
         }
+        let mut threads = BTreeMap::new();
+        for KeptThreads { hour, provider, threads: count } in kept.threads {
+            *threads.entry((hour, provider)).or_default() += count;
+        }
+        let mut hourly: BTreeMap<u64, Vec<HourlyModel>> = BTreeMap::new();
+        // `usage.0` is ordered by `(hour, provider, model, ...)`, so slots for one hour and model are adjacent.
+        for (slot, sum) in &usage.0 {
+            push_hourly(hourly.entry(slot.hour).or_default(), slot, sum);
+        }
+        Self { usage, threads, hourly }
+    }
+
+    fn recompute_hour(&mut self, hour: u64) {
+        let upper = match hour.checked_add(1) {
+            Some(next) => Bound::Excluded(Slot::min_for_hour(next)),
+            None => Bound::Unbounded,
+        };
+        let mut models = Vec::new();
+        for (slot, sum) in self.usage.0.range((Bound::Included(Slot::min_for_hour(hour)), upper)) {
+            push_hourly(&mut models, slot, sum);
+        }
+        if models.is_empty() {
+            self.hourly.remove(&hour);
+        } else {
+            self.hourly.insert(hour, models);
+        }
+    }
+}
+
+fn push_hourly(models: &mut Vec<HourlyModel>, slot: &Slot, sum: &Sum) {
+    let price = slot.cost(sum);
+    if let Some(last) = models.last_mut().filter(|last| last.provider == slot.provider && last.model == slot.model) {
+        last.tokens += sum.tokens;
+        if let Some(more) = price {
+            *last.cost.get_or_insert_default() += more;
+        }
+        return;
+    }
+    models.push(HourlyModel {
+        provider: slot.provider.clone(),
+        model: slot.model.clone(),
+        tokens: sum.tokens,
+        cost: price,
+    });
+}
+
+fn add_model_in(providers: &mut ProviderModels, provider: &str, model: &str, count: Tokens, price: Option<Cost>) {
+    let models = match providers.get_mut(provider) {
+        Some(models) => models,
+        None => providers.entry(provider.to_owned()).or_default(),
+    };
+    let (tokens, cost) = match models.get_mut(model) {
+        Some(entry) => entry,
+        None => models.entry(model.to_owned()).or_insert((Tokens::NONE, None)),
+    };
+    *tokens += count;
+    if let Some(more) = price {
+        *cost.get_or_insert_default() += more;
+    }
+}
+
+impl DeletedUsage {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, removals: 0, loaded: None }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn removals(&self) -> u64 {
+        self.removals
+    }
+
+    pub(crate) fn note_removal(&mut self) {
+        self.removals += 1;
+    }
+
+    fn load(&mut self) -> io::Result<&mut LoadedDeleted> {
+        if self.loaded.is_none() {
+            let kept = Kept::read(&self.path)?;
+            self.loaded = Some(LoadedDeleted::from_kept(kept));
+        }
+        Ok(self.loaded.as_mut().expect("loaded above"))
+    }
+
+    /// Blocks on the disk on first load; serves from the pre-priced hourly cache thereafter.
+    pub(crate) fn add_to(&mut self, reporting: &mut Reporting) -> io::Result<()> {
+        let loaded = self.load()?;
+        let first_hour = reporting.first_hour();
+        for ((hour, provider), &threads) in loaded.threads.range((first_hour, String::new())..) {
+            reporting.add_threads(*hour, provider, threads);
+        }
+        for (&hour, models) in loaded.hourly.range(first_hour..) {
+            let Some(period) = reporting.period(hour) else { continue };
+            let providers = reporting.used.entry(period).or_default();
+            for model in models {
+                add_model_in(providers, &model.provider, &model.model, model.tokens, model.cost);
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a deleted thread's to the totals in the file. The error leaves the file as it was. Blocks on the disk.
+    pub(crate) fn keep(&mut self, of: Usage) -> io::Result<()> {
+        let Some((last, _)) = of.0.last_key_value() else { return Ok(()) };
+        let (hour, provider) = (last.hour, last.provider.clone());
+        let touched: BTreeSet<u64> = of.0.keys().map(|slot| slot.hour).collect();
+        let loaded = self.load()?;
+        for (slot, sum) in of.0 {
+            loaded.usage.sum(slot, sum);
+        }
+        *loaded.threads.entry((hour, provider)).or_default() += 1;
+        let used: Vec<KeptUseRef<'_>> = loaded.usage.0.iter().map(|(slot, sum)| KeptUseRef::of(slot, *sum)).collect();
+        let threads: Vec<KeptThreadsRef<'_>> = loaded
+            .threads
+            .iter()
+            .map(|((hour, provider), &threads)| KeptThreadsRef { hour: *hour, provider, threads })
+            .collect();
+        let serialized = serde_json::to_vec(&KeptRef { version: VERSION, used, threads });
+        let written = serialized.map_err(io::Error::from).and_then(|bytes| crate::store::replace(&self.path, &bytes));
+        if let Err(error) = written {
+            // The file on disk is unchanged, so drop the mutated in-memory view to stay consistent with it.
+            self.loaded = None;
+            return Err(error);
+        }
+        if let Some(loaded) = self.loaded.as_mut() {
+            for hour in touched {
+                loaded.recompute_hour(hour);
+            }
+        }
+        Ok(())
     }
 }
 
 /// What every deleted thread used, by the hour and the model, and how many threads they were. Nothing in it says which
 /// thread any of it was, and nothing finer than the hour.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Kept {
     version: u32,
     used: Vec<KeptUse>,
     threads: Vec<KeptThreads>,
+}
+
+#[derive(Serialize)]
+struct KeptRef<'a> {
+    version: u32,
+    used: Vec<KeptUseRef<'a>>,
+    threads: Vec<KeptThreadsRef<'a>>,
 }
 
 const VERSION: u32 = 1;
@@ -249,37 +431,79 @@ impl Kept {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// Explicit flat layout matching the historical `#[serde(flatten)]` JSON of `Slot` and `Sum` byte for byte.
+#[derive(Deserialize)]
 struct KeptUse {
-    #[serde(flatten)]
-    slot: Slot,
-    #[serde(flatten)]
-    sum: Sum,
+    hour: u64,
+    provider: String,
+    model: String,
+    #[serde(default)]
+    speed: Speed,
+    #[serde(default)]
+    above: u64,
+    #[serde(default)]
+    told: bool,
+    tokens: Tokens,
+    #[serde(default)]
+    hour_writes: u64,
+    #[serde(default)]
+    cost: u64,
+}
+
+impl KeptUse {
+    fn into_parts(self) -> (Slot, Sum) {
+        let Self { hour, provider, model, speed, above, told, tokens, hour_writes, cost } = self;
+        (Slot { hour, provider, model, speed, above, told }, Sum { tokens, hour_writes, cost })
+    }
+}
+
+#[derive(Serialize)]
+struct KeptUseRef<'a> {
+    hour: u64,
+    provider: &'a str,
+    model: &'a str,
+    #[serde(skip_serializing_if = "Speed::is_standard")]
+    speed: Speed,
+    #[serde(skip_serializing_if = "is_zero")]
+    above: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    told: bool,
+    tokens: Tokens,
+    #[serde(skip_serializing_if = "is_zero")]
+    hour_writes: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    cost: u64,
+}
+
+impl<'a> KeptUseRef<'a> {
+    fn of(slot: &'a Slot, sum: Sum) -> Self {
+        Self {
+            hour: slot.hour,
+            provider: &slot.provider,
+            model: &slot.model,
+            speed: slot.speed,
+            above: slot.above,
+            told: slot.told,
+            tokens: sum.tokens,
+            hour_writes: sum.hour_writes,
+            cost: sum.cost,
+        }
+    }
 }
 
 /// Each thread counts once, in the last hour it was used in, so that those used since any hour are the sum from there.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct KeptThreads {
     hour: u64,
     provider: String,
     threads: u64,
 }
 
-/// Adds a deleted thread's to the totals in the file. The error leaves the file as it was. Blocks on the disk.
-pub(crate) fn keep(path: &Path, of: Usage) -> io::Result<()> {
-    let Some((last, _)) = of.0.last_key_value() else { return Ok(()) };
-    let (hour, provider) = (last.hour, last.provider.clone());
-    let mut kept = Kept::read(path)?;
-    let mut totals = of;
-    for KeptUse { slot, sum } in std::mem::take(&mut kept.used) {
-        totals.sum(slot, sum);
-    }
-    kept.used = totals.0.into_iter().map(|(slot, sum)| KeptUse { slot, sum }).collect();
-    match kept.threads.iter_mut().find(|held| held.hour == hour && held.provider == provider) {
-        Some(held) => held.threads += 1,
-        None => kept.threads.push(KeptThreads { hour, provider, threads: 1 }),
-    }
-    crate::store::replace(path, &serde_json::to_vec(&kept)?)
+#[derive(Serialize)]
+struct KeptThreadsRef<'a> {
+    hour: u64,
+    provider: &'a str,
+    threads: u64,
 }
 
 fn is_zero(count: &u64) -> bool {
@@ -337,9 +561,50 @@ mod tests {
         let mut after = Reporting::new(starts);
         store.add_deleted_usage(&mut after).unwrap();
 
-        let last_used = [0, 1].map(|period| ((period, "codex".to_owned()), 1));
-        assert_eq!((&before.threads, &after.threads), (&last_used.clone().into(), &last_used.into()));
+        let last_used: BTreeMap<usize, BTreeMap<String, u64>> =
+            [0, 1].map(|period| (period, BTreeMap::from([("codex".to_owned(), 1)]))).into();
+        assert_eq!((&before.threads, &after.threads), (&last_used, &last_used));
         let expected = (vec![(0, 100), (1, 3)], Some(2 * 1_000_003));
         assert_eq!((reported(before), reported(after)), (expected.clone(), expected));
+    }
+
+    #[tokio::test]
+    async fn cached_deleted_usage_matches_fresh_read_after_merging_told_costs_in_the_same_hour() {
+        let directory = TestDirectory::new();
+        let store = started(&directory);
+        // Two threads with provider-told costs in the same hour, so merging changes the proportional split rounding.
+        let make = |input: u64, output: u64, cost: u64| {
+            let stored = store.create("codex_work", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+            let tokens = Tokens { input, output, ..Tokens::NONE };
+            let counts = vec![Count { cost: Some(cost), ..Count::of("gpt-6.2-sol", tokens) }];
+            assert!(stored.journal.used(&Used { at: 6 * HOUR + 1, provider: "codex".to_owned(), counts }));
+            stored.thread.id
+        };
+        let (first, second) = (make(3, 1, 7), make(1, 2, 11));
+        store.close();
+        drop(store);
+
+        let store = started(&directory);
+        let mut first_stored = store.resume(store.load(first).unwrap());
+        let mut second_stored = store.resume(store.load(second).unwrap());
+        store.delete(first, &first_stored.journal, &mut first_stored.usage).unwrap();
+        // Warm the cache before deleting the second thread into the same hour.
+        let mut warm = Reporting::hourly();
+        store.add_deleted_usage(&mut warm).unwrap();
+        store.delete(second, &second_stored.journal, &mut second_stored.usage).unwrap();
+
+        let mut cached = Reporting::hourly();
+        store.add_deleted_usage(&mut cached).unwrap();
+        let cached = cached.report();
+        store.close();
+        drop(store);
+
+        let store = started(&directory);
+        let mut fresh = Reporting::hourly();
+        store.add_deleted_usage(&mut fresh).unwrap();
+        let fresh = fresh.report();
+        store.close();
+
+        assert_eq!(cached, fresh);
     }
 }

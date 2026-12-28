@@ -13,9 +13,19 @@ const SIDE_CHAT: &str = "Side chat";
 /// What a fork shows ahead of its own items, unless it is a side chat, which shows none: those of the thread it was
 /// forked from, through the end of the turn it was forked at, read whenever they are shown, so that they are kept once,
 /// in that thread's file, and go with it.
-pub(super) struct ForkSource {
+pub(crate) struct ForkSource {
     source: Arc<Record>,
     from: ForkedFrom,
+}
+
+impl ForkSource {
+    pub(crate) fn from_point(point: &ForkPoint) -> Self {
+        Self { source: point.source.clone(), from: point.from.clone() }
+    }
+
+    pub(crate) fn from_thread(source: &Thread, from: ForkedFrom) -> Self {
+        Self { source: source.record.clone(), from }
+    }
 }
 
 /// How a fork is asked for.
@@ -126,9 +136,10 @@ fn through(record: &Record, turn: ItemId) -> Option<InheritedItems> {
     let thread = state.log.live()?;
     let (at, end) = (thread.turns.iter().position(|opening| *opening == turn)?, turn_end(thread, turn)?);
     let turns = &thread.turns[..=at];
+    let kept_turns: HashSet<ItemId> = turns.iter().copied().collect();
     shown.items.extend_from_slice(&thread.items[..end]);
     shown.turns.extend_from_slice(turns);
-    shown.turn_ends.extend(thread.turn_ends.iter().filter(|end| turns.contains(&end.turn)).cloned());
+    shown.turn_ends.extend(thread.turn_ends.iter().filter(|end| kept_turns.contains(&end.turn)).cloned());
     Some(shown)
 }
 
@@ -184,16 +195,27 @@ fn side_chat_from(record: &Record) -> Result<ForkedFrom, String> {
 
 /// As `from` says, from this thread as it stands now.
 fn point(record: &Arc<Record>, from: ForkedFrom) -> Option<ForkPoint> {
-    let items = match from.turn {
-        Some(turn) => through(record, turn)?.items,
-        None => Vec::new(),
-    };
-    let since = match from.side_chat {
-        true => Some(since(record, from.turn)?),
-        false => None,
-    };
+    // Read any ancestor items before taking `record`'s lock so locks are never nested across threads.
+    let inherited_items = if from.turn.is_some() || from.side_chat { inherited(record).items } else { Vec::new() };
     let state = record.lock();
     let thread = state.log.live()?;
+    let (items, since) = match from.turn {
+        Some(turn) => {
+            let end = turn_end(thread, turn)?;
+            let mut items = inherited_items;
+            items.extend_from_slice(&thread.items[..end]);
+            let since = from.side_chat.then(|| thread.items[end..].to_vec());
+            (items, since)
+        }
+        None => {
+            let since = from.side_chat.then(|| {
+                let mut since = inherited_items;
+                since.extend_from_slice(&thread.items);
+                since
+            });
+            (Vec::new(), since)
+        }
+    };
     let native = from.turn.and_then(|turn| {
         let (opening, agent) = thread.items_by_agent().find(|(item, _)| item.id == turn)?;
         // Nothing said on other agents goes ahead of a turn the agent woke for, so its conversation may lack some.
@@ -219,23 +241,6 @@ fn point(record: &Arc<Record>, from: ForkedFrom) -> Option<ForkPoint> {
         project: thread.project,
         selection: thread.selection.clone(),
     })
-}
-
-/// What it shows after the end of the turn `turn` opened, or, with no turn, all it shows; `None` once it is deleted, or
-/// where it has no such turn.
-fn since(record: &Record, turn: Option<ItemId>) -> Option<Vec<Item>> {
-    let mut since = match turn {
-        Some(_) => Vec::new(),
-        None => inherited(record).items,
-    };
-    let state = record.lock();
-    let thread = state.log.live()?;
-    let start = match turn {
-        Some(turn) => turn_end(thread, turn)?,
-        None => 0,
-    };
-    since.extend_from_slice(&thread.items[start..]);
-    Some(since)
 }
 
 /// The thread as forking reaches it, from either end: as the thread forked from, and as the fork.
@@ -280,6 +285,7 @@ impl Forks<'_> {
 
     /// Set once, as this fork is served: from then on it shows what it was forked with ahead of its own items, and its
     /// agent carries on from there whenever it is about to take its first turn of its own.
+    #[cfg(test)]
     pub(crate) fn carry_on_from(&self, point: &ForkPoint) {
         let forked = ForkSource { source: point.source.clone(), from: point.from.clone() };
         let _ = self.0.record.forked.set(forked);

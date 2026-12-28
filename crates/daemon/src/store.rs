@@ -8,20 +8,22 @@ mod journal;
 
 pub(crate) use journal::{Journal, RecordFailure, WholeLines};
 
-use crate::usage::{self, Reporting, Usage, Used};
+use crate::usage::{DeletedUsage, Reporting, Usage, Used};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
-    Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId,
-    Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private,
-    private_file, private_folder, unfollowed,
+    Attachment, Bytes, ContentHash, DecodeError, DelegatedFrom, ForkedFrom, Home, Item, ItemId, ItemKind,
+    NotLoadedReason, ProjectId, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode,
+    encode, make_private, private_file, private_folder, unfollowed,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 const FORMAT: &str = "lithium-thread";
@@ -57,8 +59,8 @@ struct Inner {
     defaults: PathBuf,
     writer: PathBuf,
     schedules: PathBuf,
-    /// File of deleted threads' totals and count of removals during this run.
-    used: Mutex<(PathBuf, u64)>,
+    /// Cached totals of deleted threads in `usage.json` and count of removals during this run.
+    used: Mutex<DeletedUsage>,
     content: Content,
     next_thread: AtomicU64,
     last_thread: (PathBuf, Mutex<u64>),
@@ -89,9 +91,21 @@ pub(crate) struct LoadedThread {
     pub handed: Option<ItemId>,
     pub activity: Activity,
     pub usage: Usage,
+    /// Whether the un-rested conversation contains an [`ItemKind::Cleared`] marker.
+    pub cleared: bool,
     /// As [`StoredThread::rested`] says.
     pub rested: bool,
     file: ThreadFile,
+}
+
+struct ReadThread {
+    mentions: Option<HashSet<ContentHash>>,
+    loaded: Result<LoadedThread, LoadError>,
+}
+
+enum LoadOutcome {
+    Abandoned,
+    Read(Box<ReadThread>),
 }
 
 impl LoadedThread {
@@ -110,6 +124,8 @@ pub(crate) struct StoredThread {
     pub handed: Option<ItemId>,
     pub activity: Activity,
     pub usage: Usage,
+    /// Whether the un-rested conversation contains an [`ItemKind::Cleared`] marker.
+    pub cleared: bool,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
     pub rested: bool,
     pub journal: Journal,
@@ -238,7 +254,7 @@ struct Identity {
     version: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum Change {
     Thread(ThreadEvent),
@@ -246,6 +262,91 @@ pub(crate) enum Change {
     HandedOver(HandedOver),
     Activity(Activity),
     Used(Used),
+}
+
+/// Cold-path tag extractor when `"type"` is not the first unescaped field of a JSON object line.
+#[derive(Deserialize)]
+struct ChangeKind {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// Direct single-pass layouts for the most frequent `ThreadEvent` lines, avoiding serde's internally-tagged DOM buffer.
+/// Exhaustive struct-variant construction in [`decode_change`] ensures the compiler catches any schema drift.
+#[derive(Deserialize)]
+struct TextAppendedLine {
+    item: ItemId,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct ItemStartedLine {
+    item: ItemId,
+    kind: ItemKind,
+    text: String,
+    #[serde(default)]
+    at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ItemCompletedLine {
+    item: ItemId,
+    #[serde(default)]
+    at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TurnStartedLine {
+    message: ItemId,
+    #[serde(default)]
+    at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct TurnCompletedLine {
+    #[serde(default)]
+    at: Option<u64>,
+}
+
+/// Extracts the `"type"` value when it is the first field of a JSON object and contains no backslash escapes.
+fn first_type_tag(line: &str) -> Option<&str> {
+    let rest = line.trim_start().strip_prefix('{')?.trim_start();
+    let rest = rest.strip_prefix("\"type\"")?.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let bytes = rest.as_bytes();
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'\\' {
+            return None;
+        }
+        if byte == b'"' {
+            return Some(&rest[..i]);
+        }
+    }
+    None
+}
+
+fn decode_change(line: &str) -> Result<Change, DecodeError> {
+    let kind = match first_type_tag(line) {
+        Some(kind) => Cow::Borrowed(kind),
+        None => Cow::Owned(decode::<ChangeKind>(line)?.kind),
+    };
+    match kind.as_ref() {
+        "agent_kept" => decode(line).map(Change::Kept),
+        "handed_over" => decode(line).map(Change::HandedOver),
+        "settling" => decode(line).map(Change::Activity),
+        "used" => decode(line).map(Change::Used),
+        "text_appended" => decode::<TextAppendedLine>(line)
+            .map(|TextAppendedLine { item, text }| Change::Thread(ThreadEvent::TextAppended { item, text })),
+        "item_started" => decode::<ItemStartedLine>(line).map(|ItemStartedLine { item, kind, text, at }| {
+            Change::Thread(ThreadEvent::ItemStarted { item, kind, text, at })
+        }),
+        "item_completed" => decode::<ItemCompletedLine>(line)
+            .map(|ItemCompletedLine { item, at }| Change::Thread(ThreadEvent::ItemCompleted { item, at })),
+        "turn_started" => decode::<TurnStartedLine>(line)
+            .map(|TurnStartedLine { message, at }| Change::Thread(ThreadEvent::TurnStarted { message, at })),
+        "turn_completed" => decode::<TurnCompletedLine>(line)
+            .map(|TurnCompletedLine { at }| Change::Thread(ThreadEvent::TurnCompleted { at })),
+        _ => decode(line).map(Change::Thread),
+    }
 }
 
 /// Kept by the agent the thread is on at that line. Only the daemon reads it. Each replaces the one that agent kept
@@ -374,7 +475,7 @@ impl Store {
             defaults,
             writer,
             schedules,
-            used: Mutex::new((used, 0)),
+            used: Mutex::new(DeletedUsage::new(used)),
             content,
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
@@ -401,32 +502,75 @@ impl Store {
 
     /// Must be called before any thread is deleted, since it ends by removing content no thread file refers to. A file
     /// this daemon cannot load, as one of a later version, still keeps what it refers to, and one it cannot read keeps
-    /// all content. Each thread comes with its conversation set aside where nothing works in it, so that no more than
-    /// one is held whole at a time. Blocks on the disk.
+    /// all content. Each thread comes with its conversation set aside where nothing works in it, so that at most one
+    /// per worker thread is held whole at a time. Blocks on the disk.
     pub(crate) fn load_threads(&self, mut each: impl FnMut(Result<LoadedThread, LoadError>)) -> io::Result<()> {
-        for id in thread_ids(&self.0.threads)? {
-            let path = self.thread_path(id);
-            let read = self.read(&path);
-            // A crash during creation can leave the empty reservation and its unfinished replacement.
-            if read.as_ref().is_ok_and(Vec::is_empty) && incoming(&path).is_file() {
-                let _ = std::fs::remove_file(incoming(&path));
-                let _ = std::fs::remove_file(&path);
-                continue;
+        let ids = thread_ids(&self.0.threads)?;
+        let workers = std::thread::available_parallelism().map(NonZeroUsize::get).unwrap_or(1).min(ids.len());
+        if workers <= 1 {
+            for id in ids {
+                if let LoadOutcome::Read(read) = self.load_one(id) {
+                    let ReadThread { mentions, loaded } = *read;
+                    self.0.content.note(id, mentions);
+                    each(loaded);
+                }
             }
-            self.0.content.note(id, read.as_deref().ok().map(content::mentions));
-            let loaded = match read {
-                Ok(bytes) => Self::loaded(id, path, bytes),
-                Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
+        } else {
+            let next = AtomicUsize::new(0);
+            let work = || {
+                let mut local = Vec::new();
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&id) = ids.get(index) else { break };
+                    local.push((index, self.load_one(id)));
+                }
+                local
             };
-            each(loaded.map(|mut loaded| {
-                loaded.rested = loaded.thread.rest();
-                loaded
-            }));
+            let mut ordered: Vec<Option<LoadOutcome>> = (0..ids.len()).map(|_| None).collect();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (1..workers).map(|_| scope.spawn(work)).collect();
+                for (index, item) in work() {
+                    ordered[index] = Some(item);
+                }
+                for handle in handles {
+                    for (index, item) in handle.join().expect("thread loader did not panic") {
+                        ordered[index] = Some(item);
+                    }
+                }
+            });
+            for (id, entry) in ids.into_iter().zip(ordered) {
+                if let LoadOutcome::Read(read) = entry.expect("every thread file was processed") {
+                    let ReadThread { mentions, loaded } = *read;
+                    self.0.content.note(id, mentions);
+                    each(loaded);
+                }
+            }
         }
         if let Err(error) = self.sweep() {
             eprintln!("lithiumd: cannot remove the stored content no thread refers to: {error}");
         }
         Ok(())
+    }
+
+    fn load_one(&self, id: ThreadId) -> LoadOutcome {
+        let path = self.thread_path(id);
+        let read = self.read(&path);
+        // A crash during creation can leave the empty reservation and its unfinished replacement.
+        if read.as_ref().is_ok_and(Vec::is_empty) && incoming(&path).is_file() {
+            let _ = std::fs::remove_file(incoming(&path));
+            let _ = std::fs::remove_file(&path);
+            return LoadOutcome::Abandoned;
+        }
+        let mentions = read.as_deref().ok().map(content::mentions);
+        let loaded = match read {
+            Ok(bytes) => Self::loaded(id, path, bytes),
+            Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
+        }
+        .map(|mut loaded| {
+            loaded.rested = loaded.thread.rest();
+            loaded
+        });
+        LoadOutcome::Read(Box::new(ReadThread { mentions, loaded }))
     }
 
     pub(crate) fn machines(&self) -> &Path {
@@ -582,6 +726,7 @@ impl Store {
             handed: None,
             activity,
             usage: Usage::default(),
+            cleared: false,
             rested: false,
             journal: self.journal(open, file),
         })
@@ -607,11 +752,11 @@ impl Store {
         if id.0 > MAX_ID {
             return Err(refuse(format!("its id is above the largest a thread may have, {MAX_ID}").into()));
         }
-        let ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, whole } =
+        let ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cleared, whole } =
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested: false, file })
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, cleared, rested: false, file })
     }
 
     /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
@@ -622,13 +767,13 @@ impl Store {
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested, file } = loaded;
+        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, cleared, rested, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
         let journal = self.journal(&open, file);
-        StoredThread { thread, next_item, kept, origin, handed, activity, usage, rested, journal }
+        StoredThread { thread, next_item, kept, origin, handed, activity, usage, cleared, rested, journal }
     }
 
     /// Only a thread the store has made or loaded, and not deleted, keeps content. Blocks on the disk.
@@ -686,20 +831,20 @@ impl Store {
         }
         self.0.content.forget(id);
         let mut used = self.0.used.lock().expect("the totals are consistent");
-        used.1 += 1;
-        if let Err(error) = usage::keep(&used.0, std::mem::take(usage)) {
-            eprintln!("lithiumd: cannot keep what a deleted thread used in {}: {error}", used.0.display());
+        used.note_removal();
+        if let Err(error) = used.keep(std::mem::take(usage)) {
+            eprintln!("lithiumd: cannot keep what a deleted thread used in {}: {error}", used.path().display());
         }
         Ok(())
     }
 
-    /// Blocks on the disk.
+    /// Blocks on the disk on first load; serves from the cached hourly rollup thereafter.
     pub(crate) fn add_deleted_usage(&self, reporting: &mut Reporting) -> io::Result<()> {
-        reporting.add_deleted(&self.0.used.lock().expect("the totals are consistent").0)
+        self.0.used.lock().expect("the totals are consistent").add_to(reporting)
     }
 
     pub(crate) fn removals(&self) -> u64 {
-        self.0.used.lock().expect("the totals are consistent").1
+        self.0.used.lock().expect("the totals are consistent").removals()
     }
 
     fn write_last_thread(&self) -> io::Result<()> {
@@ -816,6 +961,7 @@ struct ReplayedThread {
     handed: Option<ItemId>,
     activity: Activity,
     usage: Usage,
+    cleared: bool,
     whole: usize,
 }
 
@@ -854,7 +1000,7 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
     let mut activity = Activity { made: header.made, ..Activity::default() };
     let mut usage = Usage::default();
     for (number, line) in (2..).zip(lines) {
-        let change: Change = decode(line).map_err(|error| format!("line {number} is {error}"))?;
+        let change = decode_change(line).map_err(|error| format!("line {number} is {error}"))?;
         match change {
             Change::Thread(
                 ThreadEvent::ItemStarted { item, .. }
@@ -903,8 +1049,9 @@ fn replay(id: ThreadId, contents: &[u8]) -> Result<ReplayedThread, Refusal> {
         thread.seen = thread.ended;
     }
     thread.usage = usage.by_model();
+    let cleared = thread.items.iter().any(|item| item.kind == ItemKind::Cleared);
     let handed = handed.filter(|handed| thread.waiting.iter().any(|message| message.id == *handed));
-    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, whole })
+    Ok(ReplayedThread { thread, next_item, kept, origin, handed, activity, usage, cleared, whole })
 }
 
 fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
@@ -1542,5 +1689,33 @@ pub(crate) mod tests {
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().thread.id,
             ThreadId(13)
         );
+    }
+
+    #[test]
+    fn a_rested_thread_retains_whether_it_was_cleared() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let (changes, _) = one_exchange();
+        let cleared = "{\"type\":\"cleared\",\"item\":2}\n";
+        let after = [
+            "{\"type\":\"message_waiting\",\"item\":3,\"text\":\"Fresh\"}\n",
+            "{\"type\":\"turn_started\",\"message\":3}\n",
+            "{\"type\":\"item_started\",\"item\":4,\"kind\":\"assistant_text\",\"text\":\"Ok\"}\n",
+            "{\"type\":\"item_completed\",\"item\":4}\n",
+            "{\"type\":\"turn_completed\"}\n",
+        ]
+        .concat();
+        std::fs::write(directory.thread_file(1), header(1, VERSION) + &changes + cleared + &after).unwrap();
+
+        let mut loaded = Vec::new();
+        store.load_threads(|thread| loaded.push(thread.unwrap())).unwrap();
+
+        let [thread] = &loaded[..] else { panic!("expected one thread") };
+        assert!(thread.rested, "idle thread was not rested");
+        assert!(
+            !thread.thread.items.iter().any(|item| item.kind == ItemKind::Cleared),
+            "rest should have dropped the middle Cleared item"
+        );
+        assert!(thread.cleared, "rested thread lost that it had been cleared");
     }
 }

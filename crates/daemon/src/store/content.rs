@@ -1,9 +1,11 @@
 use lithium_protocol::{Attachment, ContentHash, ThreadId, Upload, private_file};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 pub(crate) const INLINE_LIMIT: usize = 8 * 1024;
@@ -17,42 +19,62 @@ const INCOMING: &str = ".incoming-";
 /// path reads it as the kind of file it is.
 pub(super) struct Content {
     directory: PathBuf,
-    /// Held from finding a content's file missing until it is on disk and its thread noted as referring to it, and
-    /// while an unreferred file is removed, so that no content is removed that a thread has just been handed.
+    /// Names each `.incoming-<n>` file written outside [`Self::state`].
+    next: AtomicU64,
+    /// Held while publishing a content file and recording its thread reference, and while an unreferred file is
+    /// removed, so that no content is removed that a thread has just been handed.
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
-    next: u64,
     /// An unreadable journal may refer to any file until the next startup can read it.
     incomplete: bool,
     /// A thread that is not here, such as one deleted, keeps nothing.
     threads: HashMap<ThreadId, HashSet<ContentHash>>,
+    /// Number of threads in [`Self::threads`] that refer to each hash.
+    refcounts: HashMap<ContentHash, usize>,
+    /// Stored filenames for each hash in [`Content::directory`]; a bare `<sha256>` comes first when present.
+    files: HashMap<ContentHash, Vec<OsString>>,
 }
 
 impl State {
     fn unreferenced(&self, hash: &ContentHash) -> bool {
-        !self.incomplete && self.threads.values().all(|referred| !referred.contains(hash))
+        !self.incomplete && self.refcounts.get(hash).copied().unwrap_or(0) == 0
     }
 }
 
 impl Content {
     /// Only the store's holder may call it, so that no other daemon is writing there.
     pub(super) fn open(directory: PathBuf) -> io::Result<Self> {
+        let mut state = State::default();
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
-            if entry.file_name().to_str().is_some_and(|name| name.starts_with(INCOMING)) {
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else { continue };
+            if text.starts_with(INCOMING) {
                 std::fs::remove_file(entry.path())?;
+                continue;
+            }
+            if let Some(hash) = text.split('.').next().and_then(|stem| stem.parse::<ContentHash>().ok()) {
+                record_file(&mut state.files, hash, name);
             }
         }
-        Ok(Self { directory, state: Mutex::new(State::default()) })
+        Ok(Self { directory, next: AtomicU64::new(0), state: Mutex::new(state) })
     }
 
     pub(super) fn note(&self, thread: ThreadId, referred: Option<HashSet<ContentHash>>) {
         let mut state = self.lock();
         match referred {
-            Some(hashes) => state.threads.entry(thread).or_default().extend(hashes),
+            Some(hashes) => {
+                let State { threads, refcounts, .. } = &mut *state;
+                let entry = threads.entry(thread).or_default();
+                for hash in hashes {
+                    if entry.insert(hash) {
+                        *refcounts.entry(hash).or_default() += 1;
+                    }
+                }
+            }
             None => state.incomplete = true,
         }
     }
@@ -92,16 +114,45 @@ impl Content {
     }
 
     fn hold(&self, thread: ThreadId, sha256: ContentHash, name: &str, bytes: &[u8]) -> io::Result<()> {
-        let path = self.directory.join(name);
-        let mut state = self.lock();
-        let State { next, threads, .. } = &mut *state;
-        let Some(referred) = threads.get_mut(&thread) else {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
-        };
-        if !path.exists() {
-            self.write(next, &path, bytes)?;
+        let os_name = OsString::from(name);
+        {
+            let mut state = self.lock();
+            if !state.threads.contains_key(&thread) {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
+            }
+            let exists = state.files.get(&sha256).is_some_and(|names| names.iter().any(|held| held == &os_name));
+            if exists {
+                let State { threads, refcounts, .. } = &mut *state;
+                if threads.get_mut(&thread).expect("checked above").insert(sha256) {
+                    *refcounts.entry(sha256).or_default() += 1;
+                }
+                return Ok(());
+            }
         }
-        referred.insert(sha256);
+        // Write and sync the staged file outside the mutex so concurrent threads do not serialize on disk I/O.
+        let incoming = self.write_incoming(bytes)?;
+        let path = self.directory.join(&os_name);
+        let mut state = self.lock();
+        if !state.threads.contains_key(&thread) {
+            drop(state);
+            let _ = std::fs::remove_file(&incoming);
+            return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation has been deleted"));
+        }
+        let exists = state.files.get(&sha256).is_some_and(|names| names.iter().any(|held| held == &os_name));
+        if exists {
+            let _ = std::fs::remove_file(&incoming);
+        } else {
+            if let Err(error) = std::fs::rename(&incoming, &path) {
+                let _ = std::fs::remove_file(&incoming);
+                return Err(error);
+            }
+            record_file(&mut state.files, sha256, os_name);
+            sync_directory(&self.directory)?;
+        }
+        let State { threads, refcounts, .. } = &mut *state;
+        if threads.get_mut(&thread).expect("checked above").insert(sha256) {
+            *refcounts.entry(sha256).or_default() += 1;
+        }
         Ok(())
     }
 
@@ -112,81 +163,119 @@ impl Content {
 
     /// Blocks on the disk.
     pub(super) fn read(&self, hash: &ContentHash) -> io::Result<Vec<u8>> {
-        let name = hash.to_string();
-        match std::fs::read(self.directory.join(&name)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            read => return read,
-        }
-        // A file the user attached keeps its name's extension, which the hash alone does not say.
-        for entry in std::fs::read_dir(&self.directory)? {
-            let path = entry?.path();
-            if path.file_stem().and_then(|stem| stem.to_str()) == Some(&name) {
-                return std::fs::read(path);
+        let candidates: Vec<OsString> = {
+            let state = self.lock();
+            state.files.get(hash).cloned().unwrap_or_default()
+        };
+        let mut stale = Vec::new();
+        for name in candidates {
+            match std::fs::read(self.directory.join(&name)) {
+                Ok(bytes) => {
+                    if !stale.is_empty() {
+                        self.drop_stale(hash, &stale);
+                    }
+                    return Ok(bytes);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => stale.push(name),
+                Err(error) => return Err(error),
             }
         }
+        if !stale.is_empty() {
+            self.drop_stale(hash, &stale);
+        }
         Err(io::ErrorKind::NotFound.into())
+    }
+
+    fn drop_stale(&self, hash: &ContentHash, stale: &[OsString]) {
+        let mut state = self.lock();
+        if let Some(names) = state.files.get_mut(hash) {
+            names.retain(|name| !stale.iter().any(|gone| gone == name));
+            if names.is_empty() {
+                state.files.remove(hash);
+            }
+        }
     }
 
     /// Blocks on the disk.
     pub(super) fn forget(&self, thread: ThreadId) {
         let mut state = self.lock();
-        let referred = state.threads.remove(&thread).unwrap_or_default();
-        let unreferred: HashSet<ContentHash> = referred.into_iter().filter(|hash| state.unreferenced(hash)).collect();
-        self.remove(unreferred);
+        let Some(referred) = state.threads.remove(&thread) else { return };
+        let mut unreferred = Vec::new();
+        for hash in referred {
+            if let Some(count) = state.refcounts.get_mut(&hash) {
+                *count -= 1;
+                if *count == 0 {
+                    state.refcounts.remove(&hash);
+                    if !state.incomplete {
+                        unreferred.push(hash);
+                    }
+                }
+            }
+        }
+        self.remove_hashes(&mut state, unreferred);
     }
 
     /// Blocks on the disk.
     pub(super) fn sweep(&self) -> io::Result<()> {
-        let state = self.lock();
-        self.remove_where(|hash| state.unreferenced(hash))
-    }
-
-    /// Called with the content store held.
-    fn remove(&self, contents: HashSet<ContentHash>) {
-        if contents.is_empty() {
-            return;
+        let mut state = self.lock();
+        if state.incomplete {
+            return Ok(());
         }
-        if let Err(error) = self.remove_where(|hash| contents.contains(hash)) {
-            eprintln!("lithiumd: cannot list the content directory to remove what no thread refers to: {error}");
-        }
-    }
-
-    /// Called with the content store held.
-    fn remove_where(&self, unreferred: impl Fn(&ContentHash) -> bool) -> io::Result<()> {
-        for entry in std::fs::read_dir(&self.directory)? {
-            let path = entry?.path();
-            let hash = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.split('.').next());
-            let Some(hash) = hash.and_then(|hash| hash.parse::<ContentHash>().ok()) else { continue };
-            if !unreferred(&hash) {
-                continue;
-            }
-            match std::fs::remove_file(&path) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    eprintln!("lithiumd: cannot remove {}, which no thread refers to: {error}", path.display());
-                }
-                _ => {}
-            }
-        }
+        let unreferred: Vec<ContentHash> =
+            state.files.keys().copied().filter(|hash| state.unreferenced(hash)).collect();
+        self.remove_hashes(&mut state, unreferred);
         Ok(())
     }
 
-    /// `path` never names less than all of `bytes`, and is on disk before any conversation refers to it, even across a
-    /// power cut.
-    fn write(&self, next: &mut u64, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        let incoming = self.directory.join(format!("{INCOMING}{next}"));
-        *next += 1;
+    /// Called with the content store held.
+    fn remove_hashes(&self, state: &mut State, hashes: Vec<ContentHash>) {
+        for hash in hashes {
+            let Some(names) = state.files.remove(&hash) else { continue };
+            let mut remaining = Vec::new();
+            for name in names {
+                let path = self.directory.join(&name);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        eprintln!("lithiumd: cannot remove {}, which no thread refers to: {error}", path.display());
+                        remaining.push(name);
+                    }
+                }
+            }
+            if !remaining.is_empty() {
+                state.files.insert(hash, remaining);
+            }
+        }
+    }
+
+    /// Writes and syncs `bytes` to a private `.incoming-<n>` file before renaming it into place.
+    fn write_incoming(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let incoming = self.directory.join(format!("{INCOMING}{number}"));
         let written = private_file()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&incoming)
-            .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()))
-            .and_then(|()| std::fs::rename(&incoming, path));
+            .and_then(|mut file| file.write_all(bytes).and_then(|()| file.sync_all()));
         if let Err(error) = written {
             let _ = std::fs::remove_file(&incoming);
             return Err(error);
         }
-        sync_directory(&self.directory)
+        Ok(incoming)
+    }
+}
+
+fn record_file(files: &mut HashMap<ContentHash, Vec<OsString>>, hash: ContentHash, name: OsString) {
+    let names = files.entry(hash).or_default();
+    if names.iter().any(|existing| existing == &name) {
+        return;
+    }
+    if name.len() == 64 {
+        names.insert(0, name);
+    } else {
+        names.push(name);
     }
 }
 

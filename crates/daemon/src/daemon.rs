@@ -21,7 +21,7 @@ use crate::store::{Kin, NewThread, Origin, Store, StoredThread, Worktree};
 use crate::subagents::{Natives, Relay, SubagentEvent};
 use crate::sync::SyncQueue;
 use crate::terminal::{Histories, Terminals, ThreadTerminals};
-use crate::thread::{ForkAt, HeldSummary, ListChanges, ListSender, Seated, Seating, SentMessage, Thread};
+use crate::thread::{ForkAt, ForkSource, HeldSummary, ListChanges, ListSender, Seated, Seating, SentMessage, Thread};
 use crate::usage::Reporting;
 use crate::writer::Writers;
 use lithium_protocol::runs::ListedThread;
@@ -172,24 +172,44 @@ fn restorable(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> bool {
     })
 }
 
-/// The threads inside `id`: its side chats and the threads of its subagents, a provider's own included, and theirs in
-/// turn. Parents come before their children.
-fn within(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> Vec<ThreadId> {
+/// Maps each parent thread to its direct children (delegated subagents and side chats), sorted by ascending id.
+fn children_by_parent(threads: &HashMap<ThreadId, ServedThread>) -> HashMap<ThreadId, Vec<ThreadId>> {
     let parent = |thread: &lithium_protocol::Thread| {
         thread.delegated_from.as_ref().map(|from| from.thread).or(thread.side_chat_of())
     };
-    let mut inside: Vec<(ThreadId, ThreadId)> =
-        threads.iter().filter_map(|(child, served)| Some((*child, served.thread.glance(parent)??))).collect();
-    inside.sort_unstable_by_key(|(child, _)| child.0);
+    let mut by_parent: HashMap<ThreadId, Vec<ThreadId>> = HashMap::new();
+    for (&child, served) in threads {
+        if let Some(parent) = served.thread.glance(parent).flatten() {
+            by_parent.entry(parent).or_default().push(child);
+        }
+    }
+    for children in by_parent.values_mut() {
+        children.sort_unstable_by_key(|child| child.0);
+    }
+    by_parent
+}
+
+fn within_map(by_parent: &HashMap<ThreadId, Vec<ThreadId>>, id: ThreadId) -> Vec<ThreadId> {
     let mut found = vec![id];
+    let mut seen = HashSet::from([id]);
     let mut next = 0;
     while let Some(&at) = found.get(next) {
-        let children = inside.iter().filter(|(child, parent)| *parent == at && !found.contains(child));
-        let children: Vec<ThreadId> = children.map(|(child, _)| *child).collect();
-        found.extend(children);
+        if let Some(children) = by_parent.get(&at) {
+            for &child in children {
+                if seen.insert(child) {
+                    found.push(child);
+                }
+            }
+        }
         next += 1;
     }
     found.split_off(1)
+}
+
+/// The threads inside `id`: its side chats and the threads of its subagents, a provider's own included, and theirs in
+/// turn. Parents come before their children.
+fn within(threads: &HashMap<ThreadId, ServedThread>, id: ThreadId) -> Vec<ThreadId> {
+    within_map(&children_by_parent(threads), id)
 }
 
 /// A thread as the daemon serves it, with what it keeps beside it.
@@ -222,6 +242,7 @@ impl ServedThread {
         seating: Seating,
         serving: ThreadServices<'_>,
         setting_up: bool,
+        forked: Option<ForkSource>,
     ) -> Self {
         let ThreadServices { standing, threads, store, list, git, syncing, natives, proxies } = serving;
         let held = stored.thread.selection.take();
@@ -241,6 +262,7 @@ impl ServedThread {
             natives.clone(),
             standing,
             setting_up,
+            forked,
         ));
         crate::sync::follow(&thread, syncing);
         let head = crate::head::follow(&thread, git.clone(), Arc::downgrade(threads));
@@ -322,18 +344,25 @@ impl Daemon {
         for stored in stored {
             let name = stored.thread.agent.clone();
             let seating = seating(&agents, &accounts, &stored.thread.folder);
-            let forked = stored.thread.forked_from.as_ref().and_then(|from| {
-                threads.get(&from.thread).and_then(|source: &ServedThread| source.thread.fork().point_of(from))
-            });
-            // A fork with no turn of its own, as one rewound to its start, carries on from where it was forked, unless
-            // its conversation was cleared, after which it has none but what it kept since.
-            let cleared = stored.thread.items.iter().any(|item| item.kind == ItemKind::Cleared);
-            let conversation = match (stored.kept.get(&name).cloned(), &forked) {
-                (kept, Some(point)) if !cleared && (kept.is_none() || stored.thread.turns.is_empty()) => {
-                    point.conversation(&name)
+            let source = stored
+                .thread
+                .forked_from
+                .as_ref()
+                .filter(|from| !from.is_handoff())
+                .and_then(|from| threads.get(&from.thread).map(|served| (served.thread.clone(), from.clone())));
+            let kept = stored.kept.get(&name).cloned();
+            // A fork with no turn of its own reforks before its first turn, and one with a kept session or a clear
+            // needs nothing from its source at startup. Only a fork that already took a turn (or crashed mid-handover)
+            // without keeping a session needs its source's conversation eagerly here.
+            let needs_point =
+                !stored.cleared && kept.is_none() && (!stored.thread.turns.is_empty() || stored.handed.is_some());
+            let conversation = match (kept, &source) {
+                (None, Some((src, from))) if needs_point => {
+                    src.fork().point_of(from).map_or(Conversation::New, |point| point.conversation(&name))
                 }
                 (kept, _) => Conversation::kept(kept),
             };
+            let forked = source.map(|(src, from)| ForkSource::from_thread(&src, from));
             let mut seated = seating(&name, conversation).unwrap_or_else(|| {
                 let label = lithium_protocol::Account::label_from_id(&name).expect("only recognized agents are loaded");
                 Seated::removed(label)
@@ -353,10 +382,7 @@ impl Daemon {
                 natives: &natives,
                 proxies: &proxies,
             };
-            let served = ServedThread::taken_up(stored, seated, seating, serving, false);
-            if let Some(point) = &forked {
-                served.thread.fork().carry_on_from(point);
-            }
+            let served = ServedThread::taken_up(stored, seated, seating, serving, false, forked);
             threads.insert(id, served);
         }
         let loaded: Vec<Arc<Thread>> = threads.values().map(|served: &ServedThread| served.thread.clone()).collect();
@@ -535,7 +561,7 @@ impl Daemon {
         };
         let mut starting = self.starting();
         let mut threads = self.lock();
-        let served = ServedThread::taken_up(stored, seated, seating, self.serving(), setup.is_some());
+        let served = ServedThread::taken_up(stored, seated, seating, self.serving(), setup.is_some(), None);
         served.head.read();
         let thread = served.thread.clone();
         if let Some((worktree, branch, project)) = renaming {
@@ -579,7 +605,8 @@ impl Daemon {
         let id = stored.thread.id;
         let mut starting = self.starting();
         let mut threads = self.lock();
-        let served = ServedThread::taken_up(stored, seated, seating, self.serving(), false);
+        let forked = (!point.from.is_handoff()).then(|| ForkSource::from_point(&point));
+        let served = ServedThread::taken_up(stored, seated, seating, self.serving(), false, forked);
         if point.from.is_handoff() {
             // A watch still wakes the original thread alone.
             for mut link in source.pull_requests().links() {
@@ -589,8 +616,6 @@ impl Daemon {
             for link in source.issues().links() {
                 served.thread.issues().link(link).ok_or("Lithium is stopping, so the link was not kept.")?;
             }
-        } else {
-            served.thread.fork().carry_on_from(&point);
         }
         served.head.read();
         let thread = served.thread.clone();
@@ -708,7 +733,7 @@ impl Daemon {
             }
         };
         let mut threads = self.lock();
-        let served = ServedThread::taken_up(stored, seated, seating, self.serving(), setup.is_some());
+        let served = ServedThread::taken_up(stored, seated, seating, self.serving(), setup.is_some(), None);
         served.head.read();
         let thread = served.thread.clone();
         threads.insert(child, served);
@@ -856,21 +881,48 @@ impl Daemon {
     }
 
     async fn remove_project_here(&self, id: ProjectId, archives: &mut Archives) -> Result<At, String> {
-        let mut threads: Vec<ThreadId> = self
-            .lock()
-            .iter()
-            .filter(|(_, served)| served.thread.hold_summary().is_some() && served.thread.project() == id)
-            .map(|(thread, _)| *thread)
-            .collect();
+        let (mut threads, by_parent) = {
+            let table = self.lock();
+            let by_parent = children_by_parent(&table);
+            let threads: Vec<ThreadId> = table
+                .iter()
+                .filter(|(_, served)| served.thread.hold_summary().is_some() && served.thread.project() == id)
+                .map(|(thread, _)| *thread)
+                .collect();
+            (threads, by_parent)
+        };
         // Newest first, so that a child goes before the thread it was delegated from.
         threads.sort_unstable_by_key(|thread| std::cmp::Reverse(thread.0));
+        let mut deleted_here = HashSet::new();
         let mut at = At::default();
         for thread in threads {
-            match self.delete_tree(thread, false, archives).await {
+            if deleted_here.contains(&thread) {
+                continue;
+            }
+            let inside: Vec<ThreadId> =
+                within_map(&by_parent, thread).into_iter().filter(|child| !deleted_here.contains(child)).collect();
+            match self.delete_one(thread, archives).await {
                 // One another client deleted meanwhile is gone already.
-                Err(_) if self.thread(thread).is_none() => {}
+                Err(_) if self.thread(thread).is_none() => continue,
                 Err(reason) => return Err(format!("thread {} was not deleted, nor the project: {reason}", thread.0)),
-                Ok((_, deleted)) => at = at.and(deleted),
+                Ok((_, deleted)) => {
+                    deleted_here.insert(thread);
+                    at = at.and(deleted);
+                }
+            }
+            for child in inside {
+                if deleted_here.contains(&child) {
+                    continue;
+                }
+                match self.delete_one(child, archives).await {
+                    Ok((_, unlisted)) => {
+                        deleted_here.insert(child);
+                        at = at.and(unlisted);
+                    }
+                    Err(why) => {
+                        eprintln!("lithiumd: thread {} of deleted thread {} not deleted: {why}", child.0, thread.0)
+                    }
+                }
             }
         }
         let gone = self.projects.remove(id).await?;
@@ -1006,6 +1058,9 @@ impl Daemon {
     /// A task can finish with other work still running. Check that work here, including side chats, since
     /// ordinary archiving tears down terminals, ends watches and prevents scheduled messages from arriving.
     pub(crate) fn archive_subagents(&self, threads: Vec<ThreadId>) -> At {
+        if threads.is_empty() {
+            return At::default();
+        }
         let scheduled = self.schedules.enabled_threads();
         let idle = |thread: &Thread| {
             !scheduled.contains(&thread.id())
@@ -1017,15 +1072,32 @@ impl Daemon {
                         && t.watched().next().is_none()
                 }) == Some(true)
         };
+        let wanted: HashSet<ThreadId> = threads.iter().copied().collect();
+        let (targets, side_chats) = {
+            let table = self.lock();
+            let mut targets = HashMap::with_capacity(wanted.len());
+            let mut side_chats: HashMap<ThreadId, Vec<Arc<Thread>>> = HashMap::new();
+            for (&tid, served) in &*table {
+                if wanted.contains(&tid) {
+                    targets.insert(tid, served.thread.clone());
+                }
+                if let Some(parent) = served.thread.glance(|t| t.side_chat_of()).flatten()
+                    && wanted.contains(&parent)
+                {
+                    side_chats.entry(parent).or_default().push(served.thread.clone());
+                }
+            }
+            (targets, side_chats)
+        };
         let mut at = At::default();
         for id in threads {
-            let Some(thread) = self.thread(id) else { continue };
-            if !idle(&thread) {
+            let Some(thread) = targets.get(&id) else { continue };
+            if !idle(thread) {
                 continue;
             }
-            let chats = self.side_chats_of(id);
+            let chats = side_chats.get(&id).cloned().unwrap_or_default();
             if chats.iter().all(|chat| idle(chat))
-                && let Ok(archived) = self.organize_with_chats(&thread, chats, OrganizeAction::Archive)
+                && let Ok(archived) = self.organize_with_chats(thread, chats, OrganizeAction::Archive)
             {
                 at = at.and(archived);
             }

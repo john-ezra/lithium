@@ -440,6 +440,7 @@ pub(super) mod tests {
                 handed: None,
                 activity: Activity::default(),
                 usage: Usage::default(),
+                cleared: false,
                 rested: false,
                 file,
             }),

@@ -39,8 +39,8 @@ mod turn;
 pub(crate) use branch::FirstMessage;
 use branch::{Branch, BranchState};
 use commands::{Commands, CommandsState};
-pub(crate) use fork::{ForkAt, ForkPoint, Forks};
-use fork::{ForkSource, InheritedItems};
+use fork::InheritedItems;
+pub(crate) use fork::{ForkAt, ForkPoint, ForkSource, Forks};
 pub(crate) use links::{Issues, PullRequests};
 use log::{Log, Shown};
 use seats::{Attendance, Heard, Seats};
@@ -302,7 +302,7 @@ impl Thread {
     #[cfg(test)]
     fn seated(stored: StoredThread, store: Store, seated: Seated, seating: Seating, list: ListSender) -> Self {
         let standing = watch::channel(Standing::default()).1;
-        Self::start_with(stored, store, seated, seating, list, None, Natives::none(), standing, false)
+        Self::start_with(stored, store, seated, seating, list, None, Natives::none(), standing, false, None)
     }
 
     /// With `setting_up`, the project's setup command is about to run, and no message is given to the agent until
@@ -318,10 +318,14 @@ impl Thread {
         natives: Natives,
         standing: watch::Receiver<Standing>,
         setting_up: bool,
+        forked: Option<ForkSource>,
     ) -> Self {
         let (id, handed, started_by) = (stored.thread.id, stored.handed, stored.thread.started_by);
         let native_child = stored.thread.delegated_from.as_ref().is_some_and(|from| from.native);
         let record = Arc::new(Record { natives, ..Record::open(stored, list) });
+        if let Some(forked) = forked {
+            let _ = record.forked.set(forked);
+        }
         {
             let state = &mut *record.peek();
             state.setup.cut_short(&mut state.log, setting_up);
