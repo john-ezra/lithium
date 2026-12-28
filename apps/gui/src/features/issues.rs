@@ -143,7 +143,7 @@ impl Issues {
                 // An issue that is closed is told by where it stands, at its right, and by its words, which are quiet.
                 let name = div()
                     .flex()
-                    .when(closed, |name| name.text_color(on.quiet(cx)))
+                    .when(closed, |name| name.text_color(on.note(cx)))
                     .child(div().w(KEY).flex_none().font_features(tabular()).child(key))
                     .child(div().min_w_0().truncate().child(title));
                 dialog::row(("issue", at), on, name, Some(end.into()), cx)

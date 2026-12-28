@@ -133,7 +133,7 @@ pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
 /// What is said of a row lit so on it, beside its name or at its right: small, and in the tone that reads on the
 /// row.
 pub fn beside(text: impl Into<SharedString>, on: Lit, cx: &App) -> Div {
-    div().text_size(SMALL).text_color(on.quiet(cx)).child(text.into())
+    div().text_size(SMALL).text_color(on.note(cx)).child(text.into())
 }
 
 /// What a row holds beside its name, which gives way first where the two do not fit the row.
@@ -208,7 +208,7 @@ pub fn under(text: impl IntoElement, on: Lit, cx: &App) -> Div {
         .text_size(SMALL)
         .line_height(SMALL_LINE)
         .truncate()
-        .text_color(on.quiet(cx))
+        .text_color(on.note(cx))
         .child(text)
 }
 

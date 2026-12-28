@@ -41,8 +41,11 @@
 //!    `PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),`
 //!    or, for a kind that carries nothing, `PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),`
 //!
-//! Nothing else changes: not the shell, the traits, the layout or the keys. The `match` names every kind, so a new kind
-//! of pane does not compile until it has its arm.
+//! 4. Add its arm to the `match` in [`icon`], with the drawing that stands for the kind in a pane's head and in a
+//!    new pane's list.
+//!
+//! Nothing else changes: not the shell, the traits, the layout or the keys. Each `match` names every kind, so a new
+//! kind of pane does not compile until it has its arms.
 //!
 //! A subagent's pane, [`ChildPane`], holds the conversation made for its thread. A side chat's holds the whole page made
 //! for its thread, the same features the shell holds for the main one, and says so with [`View::shows_page`]. Either
@@ -92,6 +95,7 @@ mod launcher;
 use crate::changes::Changes;
 use crate::child::ChildPane;
 use crate::feature::{Asked, Registered, View};
+use crate::parts::Icon;
 use crate::pull_request::PullRequest;
 use crate::shown::PaneOf;
 #[cfg(doc)]
@@ -111,6 +115,18 @@ pub fn view_of<S: Asked>(of: PaneOf, window: &mut Window, cx: &mut Context<S>) -
         PaneOf::Child(at) => pane(cx.new(|cx| ChildPane::new(at, window, cx)), window, cx),
         PaneOf::PullRequest(id) => pane(cx.new(|cx| PullRequest::new(id, window, cx)), window, cx),
         PaneOf::File(id) => pane(cx.new(|cx| Viewer::new(id, cx)), window, cx),
+    }
+}
+
+/// The drawing that stands for what a pane shows, in the pane's head and where a new pane offers it.
+pub fn icon(of: PaneOf) -> Icon {
+    match of {
+        PaneOf::Changes => Icon::Changes,
+        PaneOf::Terminal(_) => Icon::Terminal,
+        PaneOf::Launcher(_) => Icon::Empty,
+        PaneOf::File(_) => Icon::File,
+        PaneOf::Child(_) => Icon::Chat,
+        PaneOf::PullRequest(_) => Icon::PullRequest,
     }
 }
 

@@ -514,15 +514,9 @@ impl Pen<'_, '_> {
     /// in that.
     fn quiet(&self, tone: Tone, lit: Lit) -> Hsla {
         match tone {
-            Tone::Muted => self.note(lit),
+            Tone::Muted => lit.note(self.cx),
             told => look::tone(told, self.cx),
         }
-    }
-
-    /// What a note on a row lit so is drawn in: on the highlight the note tone is too faint to read.
-    fn note(&self, lit: Lit) -> Hsla {
-        let look = Look::global(self.cx);
-        if lit == Lit::Marked { look.colors.muted } else { look.tones.note }
     }
 
     /// How many rows are drawn, which is the place the next takes among them.
@@ -659,7 +653,7 @@ impl Pen<'_, '_> {
 
     /// What is said under a line of an entry lit so: small and quiet, in line with the words after the line's icon.
     fn under(&self, text: impl Into<SharedString>, lit: Lit) -> Div {
-        parts::aside(text, self.cx).pl(ICON + UNIT * 2.).pb(UNIT / 2.).truncate().text_color(self.note(lit))
+        parts::aside(text, self.cx).pl(ICON + UNIT * 2.).pb(UNIT / 2.).truncate().text_color(lit.note(self.cx))
     }
 
     /// Beside a limit's name: muted, and whole.

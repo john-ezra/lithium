@@ -3,10 +3,10 @@
 //! it and sends what it asks through the client, asks the shell to confirm a merge or a close, and reads it again by
 //! itself as often as the library says while the window is in front.
 //!
-//! Under the shell's bar it says what the pull request is and how it stands, then its summary, which scrolls: its head,
+//! The shell's bar says what the pull request is and how it stands; under it is its summary, which scrolls: its head,
 //! its facts, its description, its checks and its comments, the prose drawn as the conversation draws a reply. Under
-//! the summary, how the last act went, a merge's choice of ways, and the box a comment or reply is written in. On its
-//! other face it shows its changes as the changes pane shows a thread's, through the same [`DiffView`], a page of
+//! the summary, how the last act went, a merge's choice of ways, and the field a comment or reply is written in. On
+//! its other face it shows its changes as the changes pane shows a thread's, through the same [`DiffView`], a page of
 //! files at a time.
 
 mod summary;
@@ -15,7 +15,8 @@ use crate::daemons::Daemons;
 use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, Hint, entry_of};
-use crate::look::{LINE, Look, MARGIN, SMALL, UNIT, note, one_line, tone};
+use crate::look::{HAIRLINE, LINE, Look, MARGIN, UNIT, one_line, tone};
+use crate::parts::{self, Edge, Lit};
 use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
@@ -427,8 +428,6 @@ impl View for PullRequest {
         KeyState { pane: Some(pane), ..KeyState::default() }
     }
 
-    /// The pane's own keys, then those of the table the terminal names beside them while it asks nothing: the
-    /// projects and the next pane.
     /// As the terminal's bar: its number and title, by what the daemon last synced until it is read, in place of the
     /// pane's name, and at its right how it stands, or that its daemon cannot be reached.
     fn bar(&self, cx: &App) -> Option<PaneBar> {
@@ -444,9 +443,11 @@ impl View for PullRequest {
         let down = Daemons::global(cx).down_word(Showing::global(cx).machine(), cx).map(|(word, _)| word);
         let status = words::bar_status(down, self.state.changes_status(), standing);
         let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
-        Some(PaneBar { title: Some(title), detail: None, parts: parts.into_iter().collect(), asking: false })
+        Some(PaneBar { title: Some(title), parts: parts.into_iter().collect(), ..PaneBar::default() })
     }
 
+    /// The pane's own keys, then those of the table the terminal names beside them while it asks nothing: the
+    /// projects and the next pane.
     fn hints(&self, cx: &App) -> Vec<Hint> {
         let own = match self.state.face() {
             Face::Summary => self.state.hints(self.watch(cx), self.scrolls),
@@ -494,7 +495,7 @@ impl Render for PullRequest {
             cx.defer_in(window, |_, _, cx| cx.notify());
         }
         let look = Look::global(cx);
-        let (colors, sans) = (look.colors, look.sans.clone());
+        let (colors, tones, sans) = (look.colors, look.tones, look.sans.clone());
         let body = match self.state.face() {
             Face::Summary => summary::draw(self, cx).into_any_element(),
             Face::Changes => self.changes.draw(&self.state.diff, window, cx),
@@ -502,9 +503,10 @@ impl Render for PullRequest {
         let said = self.state.said().map(|said| {
             div()
                 .flex_none()
-                .px(UNIT * 2.)
-                .pt(UNIT)
-                .line_height(LINE)
+                .px(MARGIN)
+                .py(UNIT * 2.)
+                .border_t(HAIRLINE)
+                .border_color(tones.line)
                 .text_color(tone(said.tone, cx))
                 .child(said.words.clone())
         });
@@ -522,7 +524,7 @@ impl Render for PullRequest {
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .children(said)
             .children(self.asking(cx))
-            .when(self.state.writes(), |pane| pane.child(self.writing(cx)))
+            .when(self.state.writes(), |pane| pane.child(self.writing(window, cx)))
     }
 }
 
@@ -531,41 +533,39 @@ impl PullRequest {
     fn asking(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let Some(Prompt::Merge { methods, at, .. }) = self.state.prompt() else { return None };
         let read = self.state.read()?;
-        let colors = Look::global(cx).colors;
+        let look = Look::global(cx);
+        let (colors, tones) = (look.colors, look.tones);
         let ways = methods.iter().enumerate().map(|(index, method)| {
-            div()
+            parts::row(if index == *at { Lit::Marked } else { Lit::No }, cx)
                 .id(("method", index))
-                .px(UNIT * 2.)
                 .cursor_pointer()
-                .when(index == *at, |row| row.bg(colors.highlight))
                 .on_click(cx.listener(move |pane, _, window, cx| pane.click_method(index, window, cx)))
-                .child(format!("{} {}", if index == *at { "›" } else { " " }, words::method(*method)))
+                .child(words::method(*method))
         });
+        let question = div().px(UNIT * 2.).py(UNIT).text_color(colors.warning);
         Some(
             div()
                 .flex_none()
-                .pt(UNIT)
-                .pb(UNIT * 2.)
-                .child(div().px(UNIT * 2.).text_color(colors.warning).child(words::merge_question(read, &line)))
+                .p(UNIT * 1.5)
+                .border_t(HAIRLINE)
+                .border_color(tones.line)
+                .child(question.child(words::merge_question(read, &line)))
                 .children(ways.collect::<Vec<_>>()),
         )
     }
 
-    /// The box a comment or reply is written in, titled with what it replies on.
-    fn writing(&self, cx: &App) -> impl IntoElement {
-        let look = Look::global(cx);
+    /// The field a comment or reply is written in, titled with what it replies on.
+    fn writing(&self, window: &Window, cx: &App) -> impl IntoElement {
         let on: SharedString = self.state.writing_title(&line).unwrap_or_default().into();
-        div()
-            .flex_none()
-            .m(UNIT * 2.)
-            .p(UNIT * 2.)
-            .border_1()
-            .border_color(look.colors.border)
+        let keyed = self.writing.focus_handle(cx).is_focused(window);
+        let field = parts::field(if keyed { Edge::Keyed } else { Edge::Rest }, cx)
+            .px(UNIT / 2.)
+            .pt(UNIT * 2.)
+            .pb(UNIT / 2.)
             .flex()
             .flex_col()
-            .gap(UNIT)
-            .child(note(on, cx).text_size(SMALL).truncate())
-            .child(Textarea::new(&self.writing).appearance(false))
-            .pb(MARGIN / 2.)
+            .child(parts::aside(on, cx).px(UNIT * 2.5).truncate())
+            .child(Textarea::new(&self.writing).appearance(false));
+        div().flex_none().p(UNIT * 3.).child(field)
     }
 }

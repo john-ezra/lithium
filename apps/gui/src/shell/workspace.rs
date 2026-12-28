@@ -15,7 +15,7 @@ use crate::frame::EDGE;
 use crate::keys::{Column, Command, CommandPlace, PaneDirection};
 use crate::look::{self, EMPHASIS, HAIRLINE, HEAD, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::panes;
-use crate::parts::{self, Edge, Icon};
+use crate::parts::{self, Edge};
 use crate::shown::{PaneOf, Showing};
 use gpui::{
     AnyElement, App, Context, Div, EntityId, Font, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
@@ -28,7 +28,7 @@ use lithium_client::panes::kept::{self, Layouts};
 use lithium_client::panes::layout::{self, PaneLayout};
 use lithium_client::panes::menu::{self, Action};
 use lithium_client::panes::{
-    Adjustment, Arrangement, Axis, Companion, Focus, Measures, Pane, Panes, PullRequestId, Space, Standing,
+    Adjustment, Arrangement, Axis, Focus, Measures, Pane, Panes, PullRequestId, Space, Standing,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -447,7 +447,8 @@ impl Shell {
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
-            .map(|(pane, area)| {
+            .enumerate()
+            .map(|(at, (pane, area))| {
                 let pane = *pane;
                 let said = match pane {
                     Pane::Thread => None,
@@ -464,7 +465,9 @@ impl Shell {
                 };
                 let foot = self.pane_keys(pane, pane == footed, area, window, cx);
                 let width = px(f32::from(area.width));
-                let holds = div().relative().size_full().flex().flex_col();
+                // What the shell draws in a pane, its head and its keys, is named apart from the same in the next
+                // pane, or a click on a key or a choice would reach only the pane drawn first.
+                let holds = div().id(("pane", at)).relative().size_full().flex().flex_col();
                 let holds = match pane {
                     Pane::Thread => {
                         let holds = holds.child(self.features.page());
@@ -523,10 +526,20 @@ impl Shell {
         }
     }
 
+    /// A click on a value of the choice in the pane's head: the pane takes the keys and its view turns to the value.
+    fn choose_in(&mut self, pane: PaneOf, value: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.keys_to(Pane::Companion(pane), window, cx);
+        if let Some(view) = self.workspace.view(pane) {
+            view.chose(value, window, cx);
+        }
+    }
+
     /// The head of a pane beside the thread: its kind's icon, its name, what its view says of it, and at the right
-    /// what its view says there, a key in its chip. A name too long for the head gives way to them, down to a least,
-    /// and then they are left out from the last. One that asks is named in the warning's color. A click on it gives
-    /// the pane the keys, and on a key does what the key does; a right click opens its pane menu.
+    /// what its view says there, a key in its chip, then the choice its view offers and how what it shows stands. A
+    /// name too long for the head gives way to them, down to a least, and then what is said is left out from the
+    /// last; the choice and the standing stay, the standing's words cut where they would take the name's least. One
+    /// that asks is named in the warning's color. A click on it gives the pane the keys, on a key does what the key
+    /// does, and on the choice turns the view to the value clicked; a right click opens its pane menu.
     fn head(&self, pane: PaneOf, said: PaneBar, width: Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let look = Look::global(cx);
         let (colors, sans) = (look.colors, look.sans.clone());
@@ -540,10 +553,21 @@ impl Shell {
             let run = TextRun { len: title.len(), font: face, ..TextRun::default() };
             window.text_system().shape_line(title.clone().into(), TEXT, &[run], None).width
         };
-        // What the head has for the parts at its right, beside its own room and the icon: `room` beside the whole
-        // title, and `most` once the title has given way as far as it does.
         let (gap, between) = (UNIT * 2.5, UNIT * 3.);
-        let room = width - MARGIN - UNIT * 3. - look::ICON - titled - gap * 2.;
+        // What the head has beside its own room and the icon.
+        let within = width - MARGIN - UNIT * 3. - look::ICON - gap * 2.;
+        // The choice and the standing, which always show, each with the room before it. The standing has at most what
+        // the title at its least and the choice leave, and its words are cut to that, as a thread waiting on a long
+        // command's are.
+        let choice = said.choice.as_ref().map(|choice| parts::choice_wide(&choice.values, window, cx) + between);
+        let choice = choice.unwrap_or_default();
+        let standing_most = (within - titled.min(TITLE_LEAST) - choice - between).max(px(0.));
+        let standing = said.standing.as_ref();
+        let standing = standing.map(|stands| parts::pill_wide(&stands.words, stands.mark.is_some(), window, cx));
+        let stays = choice + standing.map_or(px(0.), |wide| wide.min(standing_most) + between);
+        // What that leaves for the parts at the head's right: `room` beside the whole title, and `most` once the
+        // title has given way as far as it does.
+        let room = within - titled - stays;
         let most = room + titled - titled.min(TITLE_LEAST);
         let wide = |part: &BarPart, words: &str| match &part.key {
             Some((key, _)) => parts::hint_wide(key, words, window, cx),
@@ -591,10 +615,24 @@ impl Shell {
             .when(detail.is_some(), |title| title.flex_none())
             .child(title);
         let named = div().flex_1().min_w_0().overflow_hidden().flex().items_center().gap(gap);
+        let choice = said.choice.map(|choice| {
+            let shell = cx.weak_entity();
+            let clicked = move |value, window: &mut Window, cx: &mut App| {
+                _ = shell.update(cx, |shell, cx| shell.choose_in(pane, value, window, cx));
+            };
+            parts::choice(&choice.values, choice.in_force, clicked, cx)
+        });
+        let standing = said.standing.map(|stands| {
+            parts::pill(cx)
+                .max_w(standing_most)
+                .children(stands.mark.map(|mark| parts::small_mark(mark, cx)))
+                .child(div().min_w_0().truncate().text_color(look::tone(stands.tone, cx)).child(stands.words))
+        });
+        let stated = div().flex_none().flex().items_center().gap(between).children(stated);
         parts::head(cx)
-            .child(parts::icon(kind(pane), quiet))
+            .child(parts::icon(panes::icon(pane), quiet))
             .child(named.child(title).children(detail))
-            .child(div().flex_none().flex().items_center().gap(between).children(stated))
+            .child(stated.children(choice).children(standing))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |shell, _, window, cx| shell.keys_to(Pane::Companion(pane), window, cx)),
@@ -606,18 +644,6 @@ impl Shell {
                     shell.pane_menu(window, cx);
                 }),
             )
-    }
-}
-
-/// The icon of what a pane beside the thread shows.
-fn kind(pane: PaneOf) -> Icon {
-    match pane {
-        Companion::Changes => Icon::Changes,
-        Companion::Terminal(_) => Icon::Terminal,
-        Companion::Launcher(_) => Icon::Empty,
-        Companion::File(_) => Icon::File,
-        Companion::Child(_) => Icon::Chat,
-        Companion::PullRequest(_) => Icon::PullRequest,
     }
 }
 

@@ -6,16 +6,21 @@
 //! - [`keys`], [`keys_on`] and [`keys_wide`]: a run of keys, each chord in a chip, and how wide the run is drawn.
 //! - [`hint`] and [`hint_wide`]: a key and what it does, as a keys line names them.
 //! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
-//! - [`pill`]: a few words in an outline.
+//! - [`pill`] and [`pill_wide`]: a few words in an outline.
+//! - [`tag`]: a word that has to be seen, in its tone on a tint of it.
 //! - [`button`], [`buttons`] and [`values`]: a button, lit as it stands among those beside it ([`Lit`]): filled where
 //!   it is the one Enter takes, quiet where it does nothing as things stand. A row of them, and a row of them that
 //!   are a setting's values, the one in force told apart.
+//! - [`icon_button`] and [`tip`]: a button that is an icon alone, and what says in words what an icon stands for.
+//! - [`choice`] and [`choice_wide`]: a few values that all show, the one in force lit.
 //! - [`entry`], [`row`] and [`row_tall`]: what a list is made of, with its tone under the pointer and its fill
-//!   where it is set apart ([`Lit`], whose [`Lit::ink`] is what an icon on it is given and [`Lit::quiet`] what is
-//!   said beside its words): an entry as high as what it holds, laid one thing under another; a row of one line; and
-//!   a row that holds more than a line.
+//!   where it is set apart ([`Lit`], whose [`Lit::ink`] is what an icon on it is given, and [`Lit::note`] what is
+//!   said beside its words): an entry as high as what it holds, laid one thing under another; a row of one line;
+//!   and a row that holds more than a line.
 //! - [`rule`]: a hairline across.
 //! - [`meter`]: how much of something is used.
+//! - [`counts`]: the lines a change adds and removes.
+//! - [`instead`]: what a pane says in place of what it shows.
 //! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
 //! - [`field`] and [`message_field`]: the surface of where typing goes, a line's and the message box's, whose
 //!   [`Edge`] tells that it has the keys as a pane's does.
@@ -26,12 +31,18 @@
 //! GPUI clips to rectangles, never to a rounded corner, so each rounded part that holds others says beside it what
 //! keeps a square corner from showing past its round one.
 
+mod choice;
+mod counts;
 mod field;
+mod icon_button;
 mod icons;
+mod instead;
 mod pane;
 mod standing;
+mod tag;
+mod tip;
 
-use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_LINE, STROKE, STRONG, UNIT, round};
+use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_ICON, SMALL_LINE, STROKE, STRONG, UNIT, round};
 use gpui::{
     App, BoxShadow, Context, Div, Hsla, InteractiveElement, ParentElement, Pixels, SharedString, Stateful,
     StatefulInteractiveElement, Styled, TextRun, Window, div, font, point, px, relative,
@@ -39,10 +50,16 @@ use gpui::{
 use lithium_client::limits::filled;
 use lithium_client::palette::Tone;
 
+pub use choice::{choice, choice_wide};
+pub use counts::counts;
 pub use field::{field, message_field};
+pub use icon_button::icon_button;
 pub use icons::{Icon, Icons, icon, small_icon};
+pub use instead::instead;
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
+pub use tag::tag;
+pub use tip::tip;
 
 /// A chip's height, the room at each side of its key, the room between two chips of a run, and between a run and
 /// what it does.
@@ -50,6 +67,10 @@ const CHIP: Pixels = px(18.);
 const CHIP_SIDE: Pixels = px(5.);
 const CHIP_GAP: Pixels = px(3.);
 const HINT_GAP: Pixels = px(6.);
+
+/// The room at each side of a pill's words, and between them and a mark before them.
+const PILL_SIDE: Pixels = px(8.);
+const PILL_GAP: Pixels = px(6.);
 
 /// A key's chip: one chord, in the keys' face, in a box of its own. On the row the keys are on it is drawn in outline,
 /// in the row's own ink, since that row is filled already.
@@ -125,16 +146,22 @@ pub fn pill(cx: &App) -> Div {
     div()
         .flex_none()
         .h(UNIT * 6.)
-        .px(UNIT * 2.)
+        .px(PILL_SIDE)
         .flex()
         .items_center()
-        .gap(UNIT * 1.5)
+        .gap(PILL_GAP)
         .rounded(round::ROW)
         .border(HAIRLINE)
         .border_color(look.tones.line)
         .text_size(SMALL)
         .text_color(look.colors.muted)
         .whitespace_nowrap()
+}
+
+/// How wide [`pill`] draws those words, behind a small mark or icon where it is `marked`.
+pub fn pill_wide(words: &str, marked: bool, window: &Window, cx: &App) -> Pixels {
+    let mark = if marked { SMALL_ICON + PILL_GAP } else { px(0.) };
+    aside_wide(words, window, cx) + mark + (PILL_SIDE + HAIRLINE) * 2.
 }
 
 /// How strongly the button of a value in force is filled, of the fill of the one Enter takes.
@@ -242,9 +269,9 @@ impl Lit {
         }
     }
 
-    /// What is said beside the words of a row lit so is drawn in: a note's tone, and on the row the keys are on a
-    /// label's, since a note does not read on that row's fill.
-    pub fn quiet(self, cx: &App) -> Hsla {
+    /// What is said beside the words of a row lit so, quieter than they are: a note, and on the fill of the row the
+    /// keys are on the tone that still reads there.
+    pub fn note(self, cx: &App) -> Hsla {
         let look = Look::global(cx);
         match self {
             Lit::Marked => look.colors.muted,

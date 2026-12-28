@@ -13,7 +13,8 @@ mod screen;
 use crate::daemons::{Daemons, Link};
 use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, KeyContext};
-use crate::look::{CODE, Look, UNIT};
+use crate::look::{CODE, Look, MARGIN, UNIT};
+use crate::parts;
 use crate::shown::{PaneOf, Showing};
 use emulator::{Emulator, Pointer, PointerAction, PointerButton};
 use gpui::{
@@ -504,7 +505,8 @@ impl View for Terminal {
             .map(|(full, short)| BarPart { key: full.key, words: full.words, short: short.words })
             .collect();
         let folder = folder_as_shown(&thread.folder, self.home.as_deref());
-        Some(PaneBar { title: Some(terminal_pane::name(self.number)), detail: Some(folder), parts, asking })
+        let title = Some(terminal_pane::name(self.number));
+        Some(PaneBar { title, detail: Some(folder), parts, asking, ..PaneBar::default() })
     }
 }
 
@@ -518,8 +520,7 @@ impl Render for Terminal {
             }
         }
         let look = Look::global(cx);
-        let (background, muted, error, mono) =
-            (look.colors.background, look.colors.muted, look.colors.error, look.mono.clone());
+        let (well, mono) = (look.tones.well, look.mono.clone());
         let cell = screen::cell(&mono, window);
         let shows = self.session.as_ref().is_some_and(Session::shows_screen);
         let grid = self.emulator.as_ref().filter(|_| shows).map(Emulator::grid).unwrap_or_default();
@@ -534,8 +535,9 @@ impl Render for Terminal {
             .track_focus(&self.focus)
             .size_full()
             .relative()
-            .bg(background)
-            .p(UNIT * 2.)
+            .bg(well)
+            .px(MARGIN)
+            .py(UNIT * 3.)
             .text_size(CODE)
             .on_mouse_down(
                 MouseButton::Left,
@@ -555,9 +557,6 @@ impl Render for Terminal {
             .on_mouse_up(MouseButton::Right, cx.listener(|terminal, event, _, cx| terminal.released(event, cx)))
             .on_scroll(cx.listener(|terminal, event, _, cx| terminal.wheeled(event, cx)))
             .child(drawn)
-            .children(said.map(|said| {
-                let color = if said.fault { error } else { muted };
-                div().absolute().top(UNIT * 2.).left(UNIT * 2.).right(UNIT * 2.).text_color(color).child(said.text)
-            }))
+            .children(said.map(|said| parts::instead(said.text, said.fault, cx).absolute().top_0().left_0().right_0()))
     }
 }

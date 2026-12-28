@@ -135,7 +135,7 @@ impl Palette {
                 let offered = &self.palette.offered()[*at];
                 let slash = offered.slash.map(|name| {
                     let face = Look::global(cx).mono.clone();
-                    div().font_family(face).text_size(SMALL_CODE).text_color(on.quiet(cx)).child(format!("/{name}"))
+                    div().font_family(face).text_size(SMALL_CODE).text_color(on.note(cx)).child(format!("/{name}"))
                 });
                 let keys = offered.key.as_deref().map(|keys| parts::keys_on(keys, on, cx));
                 let runs = div().flex_none().flex().items_center().gap(UNIT * 1.5).children(slash).children(keys);
@@ -186,7 +186,7 @@ fn line(
         .flex()
         .items_center()
         .gap(UNIT * 2.5)
-        .children(icon.map(|icon| parts::icon(icon, on.quiet(cx))))
+        .children(icon.map(|icon| parts::icon(icon, on.note(cx))))
         .child(div().min_w_0().truncate().child(name))
         .children(said)
         .child(div().flex_1())
@@ -244,7 +244,7 @@ fn key_row(id: SharedString, entry: &KeyEntry, chosen: bool, cx: &App) -> AnyEle
 
 /// The words found on a row lit so, what matched in the foreground and weighted, the rest quiet.
 fn marked(text: &str, marks: &[MarkedSpan], on: Lit, cx: &App) -> StyledText {
-    let (found, rest) = (Look::global(cx).colors.foreground, on.quiet(cx));
+    let (found, rest) = (Look::global(cx).colors.foreground, on.note(cx));
     let (mut whole, mut highlights) = (String::new(), Vec::new());
     for (piece, marked) in search::marked(text, marks) {
         let range = whole.len()..whole.len() + piece.len();

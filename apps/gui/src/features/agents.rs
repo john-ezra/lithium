@@ -92,14 +92,14 @@ impl Agents {
             },
             AgentRow::Previous => {
                 let open = self.list.previous_open();
-                let fold = parts::icon(if open { Icon::Unfolded } else { Icon::Folded }, on.quiet(cx));
+                let fold = parts::icon(if open { Icon::Unfolded } else { Icon::Folded }, on.note(cx));
                 let said = self.list.agents().previous_said(open).into_iter();
                 let said =
                     said.map(|(said, tone)| dialog::beside(said, on, cx).flex_none().text_color(look::tone(tone, cx)));
-                let name = div().flex_1().min_w_0().truncate().text_color(on.quiet(cx)).child(PREVIOUS);
+                let name = div().flex_1().min_w_0().truncate().text_color(on.note(cx)).child(PREVIOUS);
                 line.gap(UNIT * 2.).child(fold).child(name).children(said)
             }
-            AgentRow::More(group) => line.text_color(on.quiet(cx)).child(self.list.more_said(group)),
+            AgentRow::More(group) => line.text_color(on.note(cx)).child(self.list.more_said(group)),
         };
         dialog::row(("agent", at), on, line, None, cx)
             .on_click(cx.listener(move |view, _, _, cx| {

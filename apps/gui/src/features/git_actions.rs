@@ -337,7 +337,7 @@ impl Render for Actions {
             for (at, file) in files.rows.into_iter().enumerate() {
                 let on = dialog::lit(file.on_cursor);
                 // A file the commit leaves out is told by its box and by its words, which are quiet.
-                let ink = if file.included == Some(false) { on.quiet(cx) } else { on.ink(cx) };
+                let ink = if file.included == Some(false) { on.note(cx) } else { on.ink(cx) };
                 let ticked = file
                     .included
                     .map(|included| parts::icon(if included { Icon::Ticked } else { Icon::Unticked }, ink));
