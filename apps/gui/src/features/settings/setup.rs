@@ -3,15 +3,15 @@
 //! two, Space or a click switches the second, Enter saves, and Escape goes back unsaved. What is kept of the project's
 //! actions is the client library's ([`lithium_client::settings::projects::setup_actions`]).
 
-use super::Settings;
+use super::{Settings, switched};
 use crate::dialog;
 use crate::keys::Hint;
-use crate::look::{HAIRLINE, Look, MARGIN, UNIT};
+use crate::look::UNIT;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
     ParentElement, StatefulInteractiveElement, Styled, Window, div,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::InputState;
 use lithium_client::data::{Project, ProjectAction};
 use lithium_client::machine::ProjectAt;
 use lithium_client::settings::projects::{
@@ -111,16 +111,9 @@ impl Setup {
     }
 
     pub fn body(&self, cx: &mut Context<Settings>) -> AnyElement {
-        let colors = Look::global(cx).colors;
-        let field = div()
-            .mx(MARGIN)
-            .px(UNIT * 2.)
-            .py(UNIT)
-            .border(HAIRLINE)
-            .border_color(if self.on_waits { colors.border } else { colors.accent })
-            .child(Input::new(&self.field).appearance(false));
-        let name = dialog::valued(dialog::lit(self.on_waits), self.waits, SETUP_WAITS, "", cx);
-        let waits = dialog::row("setup-waits", self.on_waits, name, None, cx).on_click(cx.listener(
+        let on = dialog::lit(self.on_waits);
+        let name = switched(div().truncate().child(SETUP_WAITS), self.waits, cx);
+        let waits = dialog::row("setup-waits", on, name, None, cx).on_click(cx.listener(
             |settings: &mut Settings, _, window, cx| {
                 if let Some(setup) = settings.projects.setup_mut() {
                     setup.waits = !setup.waits;
@@ -136,12 +129,11 @@ impl Setup {
             cx.notify();
         }));
         div()
-            .pb(UNIT * 2.)
             .flex()
             .flex_col()
             .gap(UNIT * 2.)
-            .child(dialog::note(SETUP_SAID, cx).pl(MARGIN))
-            .child(command.child(field))
+            .child(dialog::said(SETUP_SAID, cx).py_0())
+            .child(command.child(dialog::typed(&self.field, !self.on_waits, cx)))
             .child(waits)
             .into_any_element()
     }

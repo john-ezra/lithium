@@ -7,7 +7,7 @@
 //! A management key is the secret this page asks for, typed as [`Typing`] takes one, and told to the machine once.
 
 use super::machine_page::{DROPPED, Keyed, MachinePage, Prompt, Typing, UNREACHED, titled};
-use super::{Act, Line, Mark, Settings};
+use super::{Act, Line, Mark, Settings, switched};
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::Confirmation;
@@ -114,8 +114,8 @@ impl MachinePage for Proxies {
         lines
     }
 
-    /// A connection's own row is marked while the connection is on, as a provider's is, with what failed at its proxy
-    /// under it, and its fields are set in under it.
+    /// A connection's own row has a switch that says whether the connection is on, as a provider's has, with what
+    /// failed at its proxy under it, and its fields are set in under it.
     fn row(&self, act: Act, name: &str, said: &str, on: Lit, _: &Window, cx: &Context<Settings>) -> (Div, Vec<Div>) {
         let valued = |in_force| dialog::valued(on, in_force, look::one_line(name), look::one_line(said), cx);
         match act {
@@ -127,7 +127,7 @@ impl MachinePage for Proxies {
                     .failed
                     .into_iter()
                     .map(|why| div().pl(UNIT * 5.).line_height(LINE).text_color(error).child(look::one_line(&why)));
-                (valued(connection.enabled), failed.collect())
+                (switched(valued(false), connection.enabled, cx), failed.collect())
             }
             Act::Proxy(row @ Row::Mode(_, mode)) => {
                 let active = own(row, &connections(self.machine, cx)).is_some_and(|c| c.routing == mode);

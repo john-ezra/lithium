@@ -33,6 +33,7 @@
 //! - [`well`]: the surface of what is sunk into a pane, a piece of code or what a command printed.
 //! - [`card`], [`card_head`] and [`card_action`]: a block of its own set in what is read, the row along its top that
 //!   says what it is, and what that row offers at its end.
+//! - [`switch`]: a setting that is on or off.
 //!
 //! GPUI clips to rectangles, never to a rounded corner, so each rounded part that holds others says beside it what
 //! keeps a square corner from showing past its round one.
@@ -46,6 +47,7 @@ mod icons;
 mod instead;
 mod pane;
 mod standing;
+mod switch;
 mod tag;
 mod tip;
 mod well;
@@ -67,6 +69,7 @@ pub use icons::{Icon, Icons, icon, leading, small_icon};
 pub use instead::instead;
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
+pub use switch::switch;
 pub use tag::tag;
 pub use tip::tip;
 pub use well::well;

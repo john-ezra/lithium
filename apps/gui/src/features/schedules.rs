@@ -7,9 +7,9 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Confirmation, Feature, Heard, Opening, Place, View};
 use crate::keys::{self, DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
+use crate::look::{self, Look, MARGIN, TEXT, UNIT};
+use crate::parts::{self, Edge, Icon, Lit};
 use crate::shown::Showing;
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     Keystroke, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, div, px,
@@ -20,6 +20,7 @@ use lithium_client::daemons::Page;
 use lithium_client::data::{Project, ScheduleAct, ScheduleId};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::palette::Tone;
 use lithium_client::response::Response;
 use lithium_client::response::schedule::ScheduleResponse;
 use lithium_client::schedules::{
@@ -29,10 +30,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How often the times said of the tasks are said again, as the terminal ages them.
 const AGES_EVERY: Duration = Duration::from_secs(30);
-/// The word of a task's last run, its longest and a gap.
-const STATE: Pixels = px(88.);
 /// A field's name, beside its value.
 const LABEL: Pixels = px(96.);
+/// The field a count of minutes is typed in.
+const EVERY: Pixels = px(72.);
 
 pub struct Schedules {
     focus: FocusHandle,
@@ -174,17 +175,20 @@ impl Schedules {
         let tasks = self.tasks.tasks().iter().enumerate();
         tasks
             .map(|(at, task)| {
+                let on = dialog::lit(at == self.tasks.cursor());
+                // How its last run went, where it has run: a word that has to be seen, in the tone it is told in.
                 let (state, tone) = last_run(task);
+                let state = (!state.is_empty()).then(|| parts::tag(tone, cx).child(state));
                 let name = div()
                     .flex()
-                    .child(div().w(STATE).flex_none().text_color(look::tone(tone, cx)).child(state))
-                    .child(div().min_w_0().truncate().child(look::one_line(&task.title)));
+                    .items_center()
+                    .gap(UNIT * 2.)
+                    .child(div().min_w_0().truncate().child(look::one_line(&task.title)))
+                    .children(state);
                 let (said, said_tone) = under(task);
-                let chosen = at == self.tasks.cursor();
-                let under = dialog::under(look::one_line(said), dialog::lit(chosen), cx)
-                    .pl(STATE)
-                    .text_color(look::tone(said_tone, cx));
-                dialog::row(("task", at), chosen, name, Some(when(task, &zone, now).into()), cx)
+                let under = dialog::under(look::one_line(said), on, cx);
+                let under = if said_tone == Tone::Muted { under } else { under.text_color(look::tone(said_tone, cx)) };
+                dialog::row(("task", at), on, name, Some(when(task, &zone, now).into()), cx)
                     .child(under)
                     .on_click(cx.listener(move |schedules, _, window, cx| {
                         schedules.tasks.point(at);
@@ -196,42 +200,59 @@ impl Schedules {
             .collect()
     }
 
+    /// The form's fields, one under another: each named at the left, and at the right what it holds. What is typed
+    /// stands in a text field, and so does a value the keys turn, between the marks of that while it has the keys; the
+    /// field the keys are on has the edge that tells so.
     fn form(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(form) = self.tasks.form() else { return Vec::new() };
-        let colors = Look::global(cx).colors;
+        let look = Look::global(cx);
+        let (colors, tones) = (look.colors, look.tones);
         let projects = projects(self.on(), cx);
         let mut rows: Vec<AnyElement> = form
             .fields()
             .into_iter()
             .map(|field| {
                 let chosen = field == form.field();
+                let boxed = || {
+                    let edge = if chosen { Edge::Keyed } else { Edge::Rest };
+                    dialog::line(edge, cx).gap(UNIT * 2.)
+                };
+                let typed = |input: &Entity<InputState>| {
+                    div().flex_1().min_w_0().child(Input::new(input).appearance(false).px_0())
+                };
                 let value: AnyElement = match (field, self.input(field)) {
                     (Field::Days, _) => self.days(cx).into_any_element(),
                     (Field::Every, Some(input)) => div()
                         .flex()
                         .items_center()
-                        .child(div().w(px(64.)).child(Input::new(input).appearance(false).px_0()))
-                        .child(div().text_color(colors.muted).child("minutes"))
+                        .gap(UNIT * 2.)
+                        .child(boxed().w(EVERY).child(typed(input)))
+                        .child(div().text_color(tones.note).child("minutes"))
                         .into_any_element(),
-                    (_, Some(input)) => Input::new(input).appearance(false).px_0().into_any_element(),
+                    (_, Some(input)) => boxed().child(typed(input)).into_any_element(),
                     (_, None) => {
                         let value = form.value(field, &projects, look::one_line).unwrap_or_default();
-                        div().child(if chosen { format!("‹ {value} ›") } else { value }).into_any_element()
+                        let turn = |turns: Icon| chosen.then(|| parts::small_icon(turns, colors.muted));
+                        boxed()
+                            .children(turn(Icon::Earlier))
+                            .child(div().min_w_0().truncate().child(value))
+                            .children(turn(Icon::Later))
+                            .into_any_element()
                     }
                 };
                 let label = div()
                     .w(LABEL)
                     .flex_none()
-                    .text_color(if chosen { colors.foreground } else { colors.muted })
+                    .text_color(if chosen { colors.foreground } else { tones.note })
                     .child(field.label());
                 div()
                     .id(("field", field as usize))
+                    .flex_none()
                     .px(MARGIN)
-                    .min_h(LINE + UNIT * 2.)
+                    .py(UNIT)
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .when(chosen, |row| row.bg(colors.highlight))
                     .child(label)
                     .child(div().flex_1().min_w_0().child(value))
                     .on_click(cx.listener(move |schedules, _, window, cx| {
@@ -255,19 +276,24 @@ impl Schedules {
         rows
     }
 
-    /// Each day, bright where it is on, the one the keys are on lit while the days are chosen. A click turns one on or
-    /// off.
+    /// Each day, ticked and bright where it is on, the one the keys are on lit while the days are chosen. A click turns
+    /// one on or off.
     fn days(&self, cx: &mut Context<Self>) -> Div {
-        let colors = Look::global(cx).colors;
         let Some(form) = self.tasks.form() else { return div() };
         let on_days = form.field() == Field::Days;
         let days = WEEKDAYS.iter().enumerate().map(|(day, name)| {
-            div()
+            let lit = if on_days && day == form.day() { Lit::Marked } else { Lit::No };
+            let (tick, ink) = match form.day_on(day) {
+                true => (Icon::Ticked, lit.ink(cx)),
+                false => (Icon::Unticked, lit.note(cx)),
+            };
+            parts::row(lit, cx)
                 .id(("day", day))
-                .px(UNIT * 2.)
+                .flex_none()
+                .gap(UNIT * 1.5)
                 .cursor_pointer()
-                .text_color(if form.day_on(day) { colors.foreground } else { colors.muted })
-                .when(on_days && day == form.day(), |day| day.bg(colors.raised))
+                .text_color(ink)
+                .child(parts::small_icon(tick, ink))
                 .child(*name)
                 .on_click(cx.listener(move |schedules, _, window, cx| {
                     if let Some(form) = schedules.tasks.form_mut()
@@ -279,7 +305,7 @@ impl Schedules {
                     cx.notify();
                 }))
         });
-        div().flex().gap(UNIT).children(days)
+        div().flex().flex_wrap().children(days)
     }
 }
 
@@ -408,17 +434,10 @@ impl Feature for Schedules {
 impl gpui::EventEmitter<Ask> for Schedules {}
 
 impl Render for Schedules {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
         let rows = if self.tasks.form().is_some() { self.form(cx) } else { self.list(cx) };
-        let list = div()
-            .id("schedules")
-            .max_h(window.viewport_size().height * 0.6)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pt(UNIT)
-            .pb(UNIT * 2.)
-            .children(rows);
+        let list = dialog::list("schedules", &self.scroll).children(rows);
         let said = self.tasks.said().map(|said| dialog::said(said.to_owned(), cx).text_color(colors.error));
         dialog::frame(self.title(cx), Some(self.beside(cx)), cx)
             .track_focus(&self.focus)

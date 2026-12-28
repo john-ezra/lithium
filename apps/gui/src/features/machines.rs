@@ -12,12 +12,12 @@ use crate::daemons::{Daemons, Link};
 use crate::dialog;
 use crate::feature::{Ask, Confirmation, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
+use crate::look::{self, CHOICE, DETAIL, LINE, Look, MARGIN, TEXT, UNIT};
+use crate::parts::{self, Lit};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, Keystroke, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task,
-    Window, div, px,
+    AnyElement, App, ClipboardItem, Context, Div, EventEmitter, FocusHandle, InteractiveElement, IntoElement,
+    Keystroke, ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use lithium_client::client::{Client, Notice, Outcome, Part, Snapshot, Ticket};
 use lithium_client::daemons::{MachinesListed, Reachability};
@@ -27,6 +27,7 @@ use lithium_client::keys::{Key, KeyCode, Modifiers, Press};
 use lithium_client::link::Disconnected;
 use lithium_client::machine::Machine;
 use lithium_client::machines_page::{self, Asked, Asking, Cell, Leave, Line, Mark};
+use lithium_client::palette::Tone;
 use lithium_client::revision::Revision;
 use lithium_client::settings::{Fit, Section};
 use lithium_client::welcome::Setup;
@@ -217,8 +218,8 @@ impl Machines {
     }
 
     fn line(&self, at: usize, line: &Line, cx: &mut Context<Self>) -> AnyElement {
-        let colors = Look::global(cx).colors;
-        let cell = |cell: &Cell| div().flex_none().text_color(look::tone(cell.tone, cx)).child(cell.text.clone());
+        let look = Look::global(cx);
+        let (colors, tones) = (look.colors, look.tones);
         let row = |mark: &Mark, chosen: bool, name: AnyElement, cx: &mut Context<Self>| {
             let mark = mark.clone();
             dialog::row(("machines", at), chosen, name, None, cx)
@@ -232,86 +233,119 @@ impl Machines {
         };
         match line {
             Line::Machine { mark, chosen, name, beside, right } => {
+                let on = dialog::lit(*chosen && mark.is_some());
+                let name = div()
+                    .flex()
+                    .items_center()
+                    .gap(UNIT * 4.)
+                    .child(div().w(NAMES).flex_none().truncate().child(name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().children(beside.as_ref().map(|said| cell(said, on, cx))))
+                    .children(right.as_ref().map(|stands| parts::tag(stands.tone, cx).child(stands.text.clone())))
+                    .into_any_element();
+                match mark {
+                    Some(mark) => row(mark, *chosen, name, cx),
+                    None => {
+                        let unmarked =
+                            div().flex_none().h(CHOICE).px(MARGIN).flex().items_center().text_color(tones.rest);
+                        unmarked.child(div().flex_1().min_w_0().child(name)).into_any_element()
+                    }
+                }
+            }
+            Line::Setting { mark, chosen, name, cells, .. } => {
+                let on = dialog::lit(*chosen);
+                let cells = cells.iter().map(|each| cell(each, on, cx).truncate());
                 let name = div()
                     .flex()
                     .gap(UNIT * 4.)
                     .child(div().w(NAMES).flex_none().truncate().child(name.clone()))
-                    .child(div().flex_1().min_w_0().truncate().children(beside.as_ref().map(cell)))
-                    .children(right.as_ref().map(cell))
-                    .into_any_element();
-                match mark {
-                    Some(mark) => row(mark, *chosen, name, cx),
-                    None => div().px(MARGIN).py(UNIT / 2.).line_height(LINE).child(name).into_any_element(),
-                }
-            }
-            Line::Setting { mark, chosen, name, cells, .. } => {
-                let name = div()
-                    .flex()
-                    .gap(UNIT * 4.)
-                    .child(div().w(NAMES).flex_none().child(name.clone()))
-                    .child(
-                        div().flex().min_w_0().gap(UNIT * 4.).children(cells.iter().map(|each| cell(each).truncate())),
-                    )
+                    .child(div().flex().min_w_0().gap(UNIT * 4.).children(cells))
                     .into_any_element();
                 row(mark, *chosen, name, cx)
             }
             Line::Detail { name, value } => div()
-                .pl(MARGIN + UNIT * 5.)
+                .flex_none()
+                .pl(dialog::set_in())
                 .pr(MARGIN)
                 .flex()
                 .gap(UNIT * 4.)
-                .line_height(LINE)
-                .child(div().w(NAMES - UNIT * 5.).flex_none().text_color(colors.muted).child(name.clone()))
-                .child(div().min_w_0().truncate().child(value.clone()))
+                .line_height(DETAIL)
+                .child(
+                    div().w(NAMES - dialog::set_in() + MARGIN).flex_none().text_color(tones.note).child(name.clone()),
+                )
+                .child(div().min_w_0().truncate().text_color(tones.rest).child(value.clone()))
                 .into_any_element(),
             Line::Action { mark, chosen, name } => row(mark, *chosen, div().child(name.clone()).into_any_element(), cx),
             Line::Value { mark, chosen, in_force, name } => {
                 let name = dialog::valued(dialog::lit(*chosen), *in_force, name.clone(), "", cx).into_any_element();
                 row(mark, *chosen, name, cx)
             }
+            // What it heads is named in the weight that sets a heading apart, and what is said beside that is a note.
             Line::Heading { cells, right } => {
                 let mut cells = cells.iter();
-                let first = cells.next().map(|first| cell(first).font_weight(FontWeight::SEMIBOLD));
+                let first = cells.next().map(|first| look::heading(first.text.clone()).flex_none());
                 div()
+                    .flex_none()
+                    .min_h(CHOICE)
                     .px(MARGIN)
-                    .pt(UNIT * 2.)
                     .flex()
-                    .gap(UNIT * 4.)
-                    .line_height(LINE)
+                    .items_center()
+                    .gap(UNIT * 2.5)
+                    .text_color(colors.foreground)
                     .children(first)
-                    .child(div().flex_1().min_w_0().flex().gap(UNIT * 4.).children(cells.map(cell)))
-                    .children(right.as_ref().map(cell))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .gap(UNIT * 2.5)
+                            .children(cells.map(|said| cell(said, Lit::No, cx))),
+                    )
+                    .children(right.as_ref().map(|stands| parts::tag(stands.tone, cx).child(stands.text.clone())))
                     .into_any_element()
             }
             Line::Said { text, indent, tone } => div()
-                .pl(if *indent == 0 { MARGIN } else { MARGIN + UNIT * 5. })
+                .flex_none()
+                .pl(if *indent == 0 { MARGIN } else { dialog::set_in() })
                 .pr(MARGIN)
                 .line_height(LINE)
                 .text_color(look::tone(*tone, cx))
                 .child(text.clone())
                 .into_any_element(),
-            Line::Gap => div().h(UNIT * 2.).into_any_element(),
+            Line::Gap => div().flex_none().h(UNIT * 2.).into_any_element(),
+            // A secret is read as it is printed and copied whole, so it sits in a well, and a click on the well copies
+            // it.
             Line::Secret { text, code } => {
-                let mono = Look::global(cx).mono.clone();
                 let copied = text.clone();
-                div()
+                let secret = parts::well(cx)
                     .id(("secret", at))
-                    .pl(MARGIN + UNIT * 5.)
-                    .pr(MARGIN)
-                    .py(UNIT / 2.)
+                    .min_w_0()
+                    .px(UNIT * 2.)
+                    .py(UNIT)
                     .line_height(LINE)
-                    .font_family(mono)
+                    .font_family(look.mono.clone())
+                    .text_size(look::CODE)
+                    .text_color(if *code { colors.foreground } else { tones.rest })
                     .cursor_pointer()
-                    .when(!*code, |link| link.text_color(colors.muted))
                     .child(text.clone())
                     .on_click(cx.listener(move |page, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
                         page.copied = true;
                         cx.notify();
-                    }))
-                    .into_any_element()
+                    }));
+                div().flex_none().pl(dialog::set_in()).pr(MARGIN).py(UNIT).flex().child(secret).into_any_element()
             }
         }
+    }
+}
+
+/// What a row lit so says beside its name, in the tone the library tells it in: the row's own ink where that is the
+/// text's, the row's note where it is muted, and else the palette's color for it.
+fn cell(cell: &Cell, on: Lit, cx: &App) -> Div {
+    let said = div().flex_none().child(cell.text.clone());
+    match cell.tone {
+        Tone::Foreground => said,
+        Tone::Muted => said.text_color(on.note(cx)),
+        told => said.text_color(look::tone(told, cx)),
     }
 }
 
@@ -456,7 +490,7 @@ impl Feature for Machines {
 }
 
 impl Render for Machines {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drawn = Instant::now();
         self.model.at(now());
         let colors = Look::global(cx).colors;
@@ -467,26 +501,10 @@ impl Render for Machines {
         };
         let lines = self.model.lines(&DesktopFit, &down);
         let rows: Vec<AnyElement> = lines.iter().enumerate().map(|(at, line)| self.line(at, line, cx)).collect();
-        let list = div()
-            .id("machines-rows")
-            .max_h(window.viewport_size().height * 0.6)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pb(UNIT * 2.)
-            .children(rows);
+        let list = dialog::list("machines-rows", &self.scroll).children(rows);
+        // What is typed where a code goes is the library's, and no text field's: it is shown in a field's place.
         let prompt = self.model.prompt(&DesktopFit).map(|(question, typed)| {
-            div()
-                .mx(MARGIN)
-                .mb(UNIT * 2.)
-                .px(UNIT * 2.)
-                .py(UNIT)
-                .border_1()
-                .border_color(colors.border)
-                .line_height(LINE)
-                .flex()
-                .child(div().flex_none().text_color(colors.muted).child(question))
-                .child(div().min_w_0().truncate().child(typed))
-                .child(div().flex_none().text_color(colors.accent).child("▏"))
+            div().flex_none().pt(UNIT).pb(UNIT * 2.).child(dialog::typing(Some(&question), typed, cx))
         });
         let notice = match (self.model.notice(), self.copied) {
             (Some((said, refusing)), _) => Some((said, refusing)),

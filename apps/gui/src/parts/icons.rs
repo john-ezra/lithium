@@ -58,10 +58,14 @@ macro_rules! icons {
 
 // In the order of the alphabet, so that two added in different changes seldom land on the same line.
 icons! {
+    /// The section of Settings that signs in to providers.
+    Accounts = lucide!("circle-user"),
     /// What a thread has running under it: its subagents.
     Agents = lucide!("corner-down-right"),
     /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
     Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
+    /// The section of Settings that shows the archived threads.
+    Archive = lucide!("archive"),
     /// A thread that asks, a request while it does, and a check that waits on someone.
     Asking = lucide!("circle-alert"),
     /// A thread whose terminal waits to be answered, and a notice of what went wrong.
@@ -90,6 +94,8 @@ icons! {
     ),
     /// A new thread not yet started.
     Draft = lucide!("square-pen"),
+    /// Beside a value the keys turn through those it can take: toward the one before it. [`Icon::Later`] is its pair.
+    Earlier = lucide!("chevron-left"),
     /// A step that changed a file.
     Edit = lucide!("pencil"),
     /// A pane with nothing in it yet.
@@ -110,10 +116,20 @@ icons! {
     Folder = lucide!("folder"),
     /// The value in force, among those a setting can take.
     InForce = lucide!("check"),
+    /// The section of Settings for how the app looks and tells of things.
+    Interface = lucide!("palette"),
     /// A linked issue.
     Issue = lucide!("circle-check"),
+    /// The section of Settings that lists the keys.
+    Keybindings = lucide!("keyboard"),
+    /// Beside a value the keys turn through those it can take: toward the one after it.
+    Later = lucide!("chevron-right"),
+    /// The section of Settings for the library of skills and instructions.
+    Library = lucide!("library"),
     /// The agent's list of its work.
     List = lucide!("list-todo"),
+    /// The section of Settings for the group's machines.
+    Machines = lucide!("monitor"),
     /// A pull request that was merged.
     Merged = lucide!("git-merge"),
     /// Beside the figure of a limit that is nearly spent, or of a context that is filling.
@@ -126,6 +142,8 @@ icons! {
     Passed = lucide!("circle-check"),
     /// The choice picked, of a question that takes one.
     Picked = lucide!("check"),
+    /// The section of Settings for the providers each machine offers.
+    Providers = lucide!("plug"),
     /// A pull request's pane, and a pull request that is open.
     PullRequest = lucide!("git-pull-request"),
     /// A pull request that was closed unmerged.
@@ -140,6 +158,8 @@ icons! {
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
     /// The message box's button, where it saves the edit of a waiting message.
     Save = lucide!("check"),
+    /// The section of Settings for the tasks that run on a schedule.
+    Schedules = lucide!("calendar-clock"),
     /// The button that opens search, and the field that finds among a dialog's rows as it is typed into.
     Search = lucide!("search"),
     /// The message box's button, where it sends what the box holds.
@@ -158,6 +178,8 @@ icons! {
     Terminal = lucide!("square-terminal"),
     /// A step the agent thought in.
     Thought = lucide!("lightbulb"),
+    /// The section of Settings for how new threads start.
+    Threads = lucide!("messages-square"),
     /// A choice ticked, of a question that takes several, and a file a commit takes, among those it may.
     Ticked = lucide!("square-check"),
     /// A step that used a tool.
@@ -170,6 +192,8 @@ icons! {
     Unread = own!(r#"<circle cx="8" cy="8" r="3" fill="currentColor" stroke="none"/>"#),
     /// A choice not ticked, of a question that takes several, and a file a commit leaves out.
     Unticked = lucide!("square"),
+    /// The section of Settings for Lithium's versions.
+    Updates = lucide!("download"),
     /// The button that opens Usage.
     Usage = lucide!("chart-no-axes-column"),
     /// A thread that waits on others, or on a command it left running.

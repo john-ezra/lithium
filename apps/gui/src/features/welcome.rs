@@ -1,6 +1,5 @@
 //! First launch and the agent picker. The client library decides what to offer and how each choice works.
 
-use crate::choices::{self, Line};
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, Opening, Place, View};
@@ -8,7 +7,10 @@ use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::look;
 use crate::preferences;
 use crate::shown::Showing;
-use gpui::{App, Context, EventEmitter, IntoElement, Keystroke, ParentElement, Render, ScrollHandle, Styled, Window};
+use gpui::{
+    App, Context, EventEmitter, IntoElement, Keystroke, ParentElement, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Window,
+};
 use lithium_client::client::{Notice, Outcome, Part, Snapshot, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::Account;
@@ -265,18 +267,19 @@ impl Render for Welcome {
         let name = snapshot.several_machines().then(|| snapshot.roster().name(on));
         let host = name.clone().unwrap_or_else(|| "this machine".to_owned());
         let cursor = self.state.cursor();
-        let lines = self.state.rows(&accounts).into_iter().enumerate().map(|(at, row)| Line::Choice {
-            name: row.name,
-            description: String::new(),
-            chosen: false,
-            on_cursor: at == cursor,
-            beside: (!row.detail.is_empty()).then_some(row.detail),
+        // No choice here is one in force, so a row begins at the dialog's margin, where its title does, with no room
+        // kept for the mark of one. The one Enter takes is lit.
+        let rows = self.state.rows(&accounts).into_iter().enumerate().map(|(at, row)| {
+            let beside = (!row.detail.is_empty()).then(|| row.detail.into());
+            dialog::row(("choice", at), at == cursor, row.name, beside, cx).on_click(cx.listener(
+                move |welcome, _, _, cx| {
+                    welcome.state.point(at);
+                    welcome.step(Key::Enter, cx);
+                },
+            ))
         });
-        let clicked = |welcome: &mut Self, at: usize, _: &mut Window, cx: &mut Context<Self>| {
-            welcome.state.point(at);
-            welcome.step(Key::Enter, cx);
-        };
-        let rows = choices::rows(lines.collect(), &self.scroll, true, clicked, cx);
+        self.scroll.scroll_to_item(cursor);
+        let rows = dialog::list("rows", &self.scroll).children(rows);
         let (said, tone) = self.state.said(&accounts, Daemons::global(cx).reaches(on), &host);
         let said = dialog::said(said, cx).text_color(look::tone(tone, cx));
         dialog::frame(self.state.title(name.as_deref()), None::<&str>, cx)

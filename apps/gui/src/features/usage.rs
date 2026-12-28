@@ -7,12 +7,16 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::limits::Columns;
-use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, SMALL, STROKE, UNIT, tabular};
+use crate::look::{
+    self, DETAIL, EMPHASIS, HAIRLINE, HEADLINE, HEADLINE_LINE, LINE, Look, MARGIN, SMALL, SMALL_LINE, STROKE, TEXT,
+    UNIT, tabular,
+};
+use crate::parts;
 use crate::shown::Showing;
 use crate::tabs;
 use gpui::{
-    AnyElement, App, Context, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, Keystroke,
-    ParentElement, Pixels, Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, point, px, relative,
+    AnyElement, App, Context, Div, FocusHandle, Hsla, InteractiveElement, IntoElement, Keystroke, ParentElement,
+    Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, relative,
 };
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
 use lithium_client::link::DROPPED;
@@ -27,7 +31,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const PLOT: Pixels = px(160.);
 /// The axis's labels, beside the chart.
 const AXIS: Pixels = px(56.);
+/// The side of the mark of what a row is of.
 const MARK: Pixels = px(8.);
+/// The least a part of a whole is drawn, so that any part at all shows.
+const SLIVER: Pixels = px(2.);
 /// The columns of figures, right of the name each row takes the rest for.
 const FIGURE: Pixels = px(104.);
 const SHARE: Pixels = px(64.);
@@ -83,7 +90,7 @@ impl Usage {
         if self.chosen.tab.measure().is_none() {
             let roster = Daemons::global(cx).snapshot().roster();
             let machine = roster.several().then(|| roster.name(Showing::global(cx).machine()));
-            return look::note(machine.unwrap_or_default(), cx).into_any_element();
+            return div().child(machine.unwrap_or_default()).into_any_element();
         }
         let pasts = Past::ALL.into_iter().enumerate().map(|(at, past)| {
             tabs::plain(("past", at), past.name(), past == self.chosen.past, cx).on_click(cx.listener(
@@ -93,20 +100,22 @@ impl Usage {
                 },
             ))
         });
-        div().flex().gap(UNIT * 3.).children(pasts).into_any_element()
+        div().flex().gap(UNIT * 3.).font_features(tabular()).children(pasts).into_any_element()
     }
 
+    /// The views, named in the bar where a dialog's title stands, the one that shows lit.
     fn title(&self, cx: &mut Context<Self>) -> Div {
-        let tabs = Tab::ALL.into_iter().enumerate().map(|(at, tab)| {
-            tabs::boxed(("tab", at), tab.name(), tab == self.chosen.tab, cx).on_click(cx.listener(
-                move |usage, _, _, cx| {
-                    usage.show_tab(tab);
-                    cx.notify();
-                },
-            ))
-        });
-        // Its box hangs into the margin, which leaves the views' names in line with what is under them.
-        div().flex().ml(-UNIT * 2.).children(tabs)
+        let names = Tab::ALL.map(|tab| tab.name().to_owned());
+        let shown = Tab::ALL.iter().position(|tab| *tab == self.chosen.tab).unwrap_or_default();
+        let usage = cx.weak_entity();
+        let clicked = move |at: usize, _: &mut Window, cx: &mut App| {
+            _ = usage.update(cx, |usage, cx| {
+                usage.show_tab(Tab::ALL[at]);
+                cx.notify();
+            });
+        };
+        // The first one's box hangs into the margin, which leaves the views' names in line with what is under them.
+        parts::choice(&names, shown, clicked, cx).ml(-UNIT * 2.)
     }
 
     fn body(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -118,11 +127,11 @@ impl Usage {
 
     fn counted(&self, measure: Measure, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(asked) = &self.asked else { return Vec::new() };
-        let sources = asked.sources().into_iter().map(|source| look::note(source, cx).into_any_element());
+        let sources = asked.sources().into_iter().map(|source| said(source, cx).into_any_element());
         let mut parts: Vec<AnyElement> = sources.collect();
         match self.spent(measure) {
             None => {}
-            Some(Err(nothing)) => parts.push(look::note(nothing, cx).into_any_element()),
+            Some(Err(nothing)) => parts.push(said(nothing, cx).into_any_element()),
             Some(Ok(spent)) => {
                 if !parts.is_empty() {
                     parts.push(div().h(LINE).into_any_element());
@@ -135,21 +144,29 @@ impl Usage {
 
     /// Each part a line apart, as the terminal sets them.
     fn drawn(&self, spent: &Spent, measure: Measure, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let colors = Look::global(cx).colors;
+        let tones = Look::global(cx).tones;
         let total = div()
             .child(
                 div()
                     .flex()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(spent.total.first.clone()))
-                    .child(div().text_color(colors.muted).child(spent.total.beside)),
+                    .items_baseline()
+                    .font_features(tabular())
+                    .child(
+                        div()
+                            .text_size(HEADLINE)
+                            .line_height(HEADLINE_LINE)
+                            .font_weight(EMPHASIS)
+                            .child(spent.total.first.clone()),
+                    )
+                    .child(div().text_color(tones.note).child(spent.total.beside)),
             )
-            .child(look::note(spent.total.under.clone(), cx));
+            .child(said(spent.total.under.clone(), cx).font_features(tabular()));
         let mut parts = vec![total.into_any_element()];
         parts.extend(chart(&spent.chart, measure, cx));
         parts.push(providers(spent, cx).into_any_element());
         parts.push(
             div()
-                .child(look::heading("Totals"))
+                .child(heading("Totals", cx))
                 .child(run_on(spent.totals.iter().map(|(name, said)| (None, *name, said.clone())), cx))
                 .into_any_element(),
         );
@@ -157,13 +174,14 @@ impl Usage {
             let whole: u64 = types.parts.iter().map(|part| part.amount).sum();
             let shares = types.parts.iter().map(|part| {
                 let share = part.amount as f32 / whole.max(1) as f32;
-                div().h(STROKE).min_w(px(2.)).flex_basis(relative(share)).flex_shrink(1.).bg(look::tone(part.tone, cx))
+                let drawn = div().h(STROKE).min_w(SLIVER).flex_basis(relative(share)).flex_shrink(1.);
+                drawn.rounded(STROKE / 2.).bg(look::tone(part.tone, cx))
             });
             let named = types.parts.iter().map(|part| (Some(part.tone), part.name, part.said.clone()));
             parts.push(
                 div()
-                    .child(look::heading(types.title))
-                    .child(div().py(UNIT * 2.).flex().gap(UNIT).children(shares))
+                    .child(heading(types.title, cx))
+                    .child(div().py(UNIT * 2.).flex().gap(UNIT / 2.).children(shares))
                     .child(run_on(named, cx))
                     .into_any_element(),
             );
@@ -173,7 +191,8 @@ impl Usage {
     }
 
     fn broken_down(&self, spent: &Spent, measure: Measure, cx: &mut Context<Self>) -> Div {
-        let colors = Look::global(cx).colors;
+        let look = Look::global(cx);
+        let (colors, tones) = (look.colors, look.tones);
         let broken = &spent.breakdown;
         let choices = [Breakdown::Model, Breakdown::Bar].into_iter().enumerate().map(|(at, by)| {
             tabs::plain(("breakdown", at), broken.names[at], by == broken.chosen, cx).on_click(cx.listener(
@@ -183,17 +202,19 @@ impl Usage {
                 },
             ))
         });
-        let heading = div()
+        let head = div()
             .flex()
             .justify_between()
             .items_center()
-            .child(look::heading("Breakdown"))
-            .child(div().flex().gap(UNIT * 3.).children(choices));
+            .child(heading("Breakdown", cx))
+            .child(div().flex().gap(UNIT * 3.).text_size(SMALL).children(choices));
         let chosen = usize::from(broken.chosen == Breakdown::Bar);
+        // What heads the columns, small and quiet, over a hairline.
         let named = row(
-            div().text_color(colors.muted).child(broken.names[chosen]),
-            [("Cost", colors.muted, FIGURE), ("Share", colors.muted, SHARE), ("Tokens", colors.muted, FIGURE)],
-        );
+            div().text_color(tones.note).child(broken.names[chosen]),
+            [("Cost", tones.note, FIGURE), ("Share", tones.note, SHARE), ("Tokens", tones.note, FIGURE)],
+        )
+        .text_size(SMALL);
         let lit = |lit: Measure| if lit == measure { colors.foreground } else { colors.muted };
         let rows = broken.rows.iter().map(|row_of| {
             let name = marked(row_of.tone, row_of.name.clone(), cx);
@@ -202,73 +223,88 @@ impl Usage {
                 name,
                 [
                     (row_of.cost.as_str(), lit(Measure::Cost), FIGURE),
-                    (share.as_str(), colors.muted, SHARE),
+                    (share.as_str(), tones.note, SHARE),
                     (row_of.tokens.as_str(), lit(Measure::Tokens), FIGURE),
                 ],
             )
         });
-        div().child(heading).child(named).children(rows)
+        div().child(head).child(named).child(parts::rule(cx).my(UNIT / 2.)).children(rows)
     }
 }
 
 impl gpui::EventEmitter<Ask> for Usage {}
 
+/// A heading over a part of what the dialog shows: a quiet label.
+fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
+    parts::aside(text, cx).font_weight(EMPHASIS)
+}
+
+/// Said of what is shown, or in place of it: a note, at the size of what is around it.
+fn said(text: impl Into<SharedString>, cx: &App) -> Div {
+    div().line_height(LINE).text_color(Look::global(cx).tones.note).child(text.into())
+}
+
+/// The mark of what a row or a part is of, in the tone its bars are drawn in.
+fn swatch(tone: Tone, cx: &App) -> Div {
+    div().flex_none().size(MARK).mr(UNIT * 2.).rounded(MARK / 4.).bg(look::tone(tone, cx))
+}
+
 /// The provider's mark in its tone, where it has one, before the name, which gives way at its end.
 fn marked(tone: Option<Tone>, name: String, cx: &App) -> Div {
-    let mark = tone.map(|tone| div().flex_none().size(MARK).mr(UNIT * 2.).bg(look::tone(tone, cx)));
+    let mark = tone.map(|tone| swatch(tone, cx));
     div().flex().items_center().min_w_0().children(mark).child(div().min_w_0().truncate().child(name))
 }
 
-/// The name takes the room the figures leave, and they line up on the right.
+/// The name takes the room the figures leave, and they line up on the right, digit under digit.
 fn row<const N: usize>(name: Div, figures: [(&str, Hsla, Pixels); N]) -> Div {
     let figures = figures.into_iter().map(|(said, color, wide)| {
         div().w(wide).flex_none().text_right().text_color(color).font_features(tabular()).child(said.to_owned())
     });
-    div().flex().line_height(LINE).child(name.flex_1().min_w_0()).children(figures)
+    div().flex().line_height(DETAIL).child(name.flex_1().min_w_0()).children(figures)
 }
 
 /// Each with its name, and the mark of its tone where it has one, as many to a line as fit.
 fn run_on(parts: impl Iterator<Item = (Option<Tone>, &'static str, String)>, cx: &App) -> Div {
-    let colors = Look::global(cx).colors;
+    let note = Look::global(cx).tones.note;
     let parts = parts.map(|(tone, name, said)| {
-        let mark = tone.map(|tone| div().size(MARK).mr(UNIT * 2.).bg(look::tone(tone, cx)));
         div()
             .flex()
             .items_center()
-            .children(mark)
-            .child(div().text_color(colors.muted).mr(UNIT * 2.).child(name))
+            .children(tone.map(|tone| swatch(tone, cx)))
+            .child(div().text_color(note).mr(UNIT * 2.).child(name))
             .child(div().font_features(tabular()).child(said))
     });
-    div().flex().flex_wrap().gap_x(UNIT * 6.).line_height(LINE).children(parts)
+    div().flex().flex_wrap().gap_x(UNIT * 6.).line_height(DETAIL).children(parts)
 }
 
 fn providers(spent: &Spent, cx: &App) -> Div {
-    let colors = Look::global(cx).colors;
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
     let rows = spent.providers.iter().map(|provider| {
         let share = provider.share.clone().unwrap_or_default();
         row(
             marked(Some(provider.tone), provider.name.clone(), cx),
             [
-                (provider.threads.as_str(), colors.muted, FIGURE),
-                (provider.beside.as_str(), colors.muted, FIGURE),
-                (share.as_str(), colors.muted, SHARE),
+                (provider.threads.as_str(), tones.note, FIGURE),
+                (provider.beside.as_str(), tones.note, FIGURE),
+                (share.as_str(), tones.note, SHARE),
                 (provider.last.as_str(), colors.foreground, FIGURE),
             ],
         )
     });
-    div().children(rows).children(spent.providers_note.map(|note| look::note(note, cx)))
+    div().children(rows).children(spent.providers_note.map(|note| said(note, cx)))
 }
 
-/// Its title, the axis up its side with lines across at its top and half way, the bars, and the times under them.
-/// Nothing where nothing is to show.
+/// Its title, the axis up its side with hairlines across at its top, half way and its foot, the bars in the tones of
+/// what they count, and the times under them. Nothing where nothing is to show.
 fn chart(chart: &Chart, measure: Measure, cx: &App) -> Option<AnyElement> {
-    let colors = Look::global(cx).colors;
+    let tones = Look::global(cx).tones;
     let axis = chart.axis(measure);
     if axis.top == 0 || chart.bars.is_empty() {
         return None;
     }
     let label = |said: &str, at: Pixels| {
-        div().absolute().right(UNIT * 2.).top(at - LINE / 2.).line_height(LINE).child(said.to_owned())
+        div().absolute().right(UNIT * 2.).top(at - SMALL_LINE / 2.).line_height(SMALL_LINE).child(said.to_owned())
     };
     let side = div()
         .relative()
@@ -276,28 +312,22 @@ fn chart(chart: &Chart, measure: Measure, cx: &App) -> Option<AnyElement> {
         .h(PLOT)
         .flex_none()
         .text_size(SMALL)
-        .text_color(colors.muted)
+        .text_color(tones.note)
         .font_features(tabular())
         .child(label(&axis.most, px(0.)))
         .child(label(&axis.half, PLOT / 2.))
         .child(label("0", PLOT));
-    let across = |at: Pixels| div().absolute().left_0().right_0().top(at).h(look::HAIRLINE).bg(colors.track);
+    let across = |at: Pixels| div().absolute().left_0().right_0().top(at).h(HAIRLINE).bg(tones.line);
     let count = chart.bars.len();
     // A quarter of each bar's room parts it from the next, as in the terminal.
-    let gap = ((dialog::WIDE - MARGIN * 2. - AXIS) / count as f32 / 4.).max(px(1.));
+    let gap = ((dialog::WIDE - MARGIN * 2. - AXIS) / count as f32 / 4.).max(HAIRLINE);
     let bars = chart.bars.iter().map(|bar| {
-        let mut held = 0;
-        let mut parts: Vec<Div> = bar
-            .iter()
-            .map(|(sum, tone)| {
-                let amount = measure.of(sum);
-                held += amount;
-                // Anything at all shows.
-                let tall = (PLOT * (amount as f32 / axis.top as f32)).max(px(if amount > 0 { 1. } else { 0. }));
-                div().h(tall).flex_none().bg(look::tone(*tone, cx))
-            })
-            .collect();
-        parts.reverse();
+        let parts = bar.iter().rev().map(|(sum, tone)| {
+            let amount = measure.of(sum);
+            // Anything at all shows.
+            let tall = (PLOT * (amount as f32 / axis.top as f32)).max(if amount > 0 { HAIRLINE } else { px(0.) });
+            div().h(tall).flex_none().bg(look::tone(*tone, cx))
+        });
         div().flex_1().h_full().flex().flex_col().justify_end().children(parts)
     });
     let plot = div()
@@ -308,41 +338,42 @@ fn chart(chart: &Chart, measure: Measure, cx: &App) -> Option<AnyElement> {
         .gap(gap)
         .child(across(px(0.)))
         .child(across(PLOT / 2.))
-        .child(across(PLOT - look::HAIRLINE))
-        .children(bars);
+        .children(bars)
+        .child(across(PLOT - HAIRLINE));
     let [first, middle, last] = &chart.labels;
     let under = div()
         .relative()
         .h(LINE)
         .text_size(SMALL)
-        .text_color(colors.muted)
+        .line_height(LINE)
+        .text_color(tones.note)
+        .font_features(tabular())
         .child(div().absolute().left_0().child(first.clone()))
         .child(div().absolute().left(relative((count / 2) as f32 / count as f32)).child(middle.clone()))
         .child(div().absolute().right_0().child(last.clone()));
     let drawn = div()
-        .child(look::heading(chart.title.clone()))
-        .child(div().pt(UNIT * 2.).flex().child(side).child(plot))
+        .child(heading(chart.title.clone(), cx))
+        .child(div().pt(UNIT * 3.).flex().child(side).child(plot))
         .child(div().flex().child(div().w(AXIS).flex_none()).child(under.flex_1()));
     Some(drawn.into_any_element())
 }
 
 /// Every source of limits on the thread's machine, a pool's accounts after its own meter, a row to a window and the
-/// same columns for them all.
+/// same columns for them all, with a hairline between one source and the next.
 fn limits(window: &Window, cx: &App) -> Vec<AnyElement> {
     let offer = Daemons::global(cx).snapshot().offer(Showing::global(cx).machine());
     let shown = offer.map(|offer| meters::all(&offer, now())).unwrap_or_default();
     if shown.is_empty() {
-        return vec![look::note(NO_LIMITS_HERE, cx).into_any_element()];
+        return vec![said(NO_LIMITS_HERE, cx).into_any_element()];
     }
     let meters = || shown.iter().flat_map(|source| [&source.meter].into_iter().chain(&source.accounts));
     let columns = Columns::new(meters().flat_map(Meter::gauges), window, cx);
-    let border = Look::global(cx).colors.border;
     let source = |(at, Source { meter, accounts }): (usize, Source)| {
         let accounts = accounts.into_iter().map(|account| limit_meter(account, false, &columns, cx));
         let source = div().flex().flex_col().gap(UNIT * 4.).child(limit_meter(meter, true, &columns, cx));
         let source = source.children(accounts);
-        // A line parts it from the one before it.
-        if at == 0 { source } else { source.border_t(HAIRLINE).border_color(border).pt(LINE) }.into_any_element()
+        let rule = (at > 0).then(|| parts::rule(cx).mb(LINE));
+        div().children(rule).child(source).into_any_element()
     };
     shown.into_iter().enumerate().map(source).collect()
 }
@@ -350,16 +381,17 @@ fn limits(window: &Window, cx: &App) -> Vec<AnyElement> {
 /// Its name, as a heading where it is the `whole` of what the limits are of, with what is beside it at the right and
 /// what is said under it, over its windows or why there are none.
 fn limit_meter(Meter { name, beside, says, shows }: Meter, whole: bool, columns: &Columns, cx: &App) -> Div {
-    let name = if whole { look::heading(name) } else { div().line_height(LINE).child(name) };
-    let beside = beside.map(|beside| look::note(beside, cx).flex_none());
+    let rest = Look::global(cx).tones.rest;
+    let name = if whole { look::heading(name) } else { div().line_height(LINE).text_color(rest).child(name) };
+    let beside = beside.map(|beside| parts::aside(beside, cx).flex_none());
     let apart = if says.is_empty() { 0. } else { 2. };
-    let named = div().flex().justify_between().gap(UNIT * 4.).child(name.min_w_0()).children(beside);
-    let named = div().pb(UNIT * apart).child(named).children(says.into_iter().map(|says| look::note(says, cx)));
+    let named = div().flex().justify_between().items_center().gap(UNIT * 4.).child(name.min_w_0()).children(beside);
+    let named = div().pb(UNIT * apart).child(named).children(says.into_iter().map(|says| said(says, cx)));
     match shows {
         Shows::Gauges(windows) => {
             div().child(named).children(windows.into_iter().map(|window| columns.row(window, cx)))
         }
-        Shows::Nothing(why) => div().child(named).child(look::note(why, cx)),
+        Shows::Nothing(why) => div().child(named).child(said(why, cx)),
     }
 }
 
@@ -464,20 +496,12 @@ impl Render for Usage {
                 cx.notify();
             }
         });
-        // Six tenths of the window's height at most, where what is longer scrolls.
-        let room = window.viewport_size().height * 0.6;
-        let body = div()
-            .id("usage")
-            .max_h(room)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .flex()
-            .flex_col()
+        let body = dialog::list("usage", &self.scroll)
             .gap(LINE)
             .px(MARGIN)
             .pt(UNIT * 2.)
             .pb(MARGIN)
             .children(self.body(window, cx));
-        dialog::frame(self.title(cx), Some(self.beside(cx)), cx).track_focus(&self.focus).child(body)
+        dialog::frame(self.title(cx), Some(self.beside(cx)), cx).track_focus(&self.focus).text_size(TEXT).child(body)
     }
 }

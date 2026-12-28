@@ -1,16 +1,22 @@
 //! The copy of the desktop app in the Linux download runs setup before any preferences are read or a daemon starts.
 //! The same script as the terminal install owns package selection, compatibility and startup at login.
 
-use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, SMALL, TEXT, UNIT};
+use crate::look::{self, EMPHASIS, HEADLINE, HEADLINE_LINE, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::{Places, parts};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, ScrollHandle, TitlebarOptions, Window, WindowBounds,
+    App, Bounds, Context, FocusHandle, KeyDownEvent, Pixels, ScrollHandle, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, point, px, size,
 };
 use lithium_client::local::home;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// How wide the installer's window opens and how tall, and the least it is drawn at.
+const WIDE: Pixels = px(488.);
+const TALL: Pixels = px(288.);
+const LEAST_WIDE: Pixels = px(416.);
+const LEAST_TALL: Pixels = px(268.);
 
 /// A file manager may start the installer in any folder. Only run the script from the download itself.
 pub fn package() -> Option<PathBuf> {
@@ -25,10 +31,10 @@ pub fn open(package: PathBuf) {
     gpui_platform::application().with_assets(parts::Icons).run(move |cx: &mut App| {
         gpui_component::init(cx);
         look::start(&Places { home: None, state: None }, cx);
-        let bounds = Bounds::centered(None, size(px(488.), px(288.)), cx);
+        let bounds = Bounds::centered(None, size(WIDE, TALL), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(416.), px(268.))),
+            window_min_size: Some(size(LEAST_WIDE, LEAST_TALL)),
             titlebar: Some(TitlebarOptions { title: Some("Install Lithium".into()), ..Default::default() }),
             app_id: Some("lithium-install".to_owned()),
             ..Default::default()
@@ -120,6 +126,9 @@ impl Installer {
     fn new(package: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // The desktop says whether it is dark only after the window opens, so the look follows it as the main
+        // window's does.
+        cx.observe_window_appearance(window, |_, window, cx| look::appeared(window.appearance(), cx)).detach();
         let installer = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             installer.upgrade().is_none_or(|installer| !matches!(installer.read(cx).stage, Stage::Installing))
@@ -191,58 +200,53 @@ impl Installer {
         cx.notify();
     }
 
+    /// Whether the server starts at login, as a switch the row turns, with the key that turns it and what each way
+    /// means under it.
     fn startup(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let colors = Look::global(cx).colors;
-        let check = div()
-            .size(MARGIN)
-            .border(HAIRLINE)
-            .border_color(colors.accent)
-            .flex()
-            .justify_center()
-            .items_center()
-            .when(self.startup, |mark| mark.bg(colors.fill).text_color(colors.on_fill).child("✓"));
         let note = if self.startup {
             "The server starts now and runs in the background at login."
         } else {
             "The server starts when you open Lithium."
         };
+        let named = div()
+            .flex()
+            .items_center()
+            .gap(UNIT * 2.5)
+            .child(look::heading("Start the background server at login").flex_1().min_w_0())
+            .child(parts::keys("space", cx))
+            .child(parts::switch(self.startup, cx));
         div()
             .id("startup")
             .cursor_pointer()
             .flex()
             .flex_col()
-            .gap(UNIT)
             .on_click(cx.listener(|installer, _, _, cx| installer.toggle(cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(UNIT * 2.)
-                    .child(check)
-                    .child(look::heading("Start the background server at login").flex_1())
-                    .child(look::note("Space", cx).text_size(SMALL)),
-            )
-            .child(look::note(note, cx).pl(UNIT * 6.))
+            .child(named)
+            .child(parts::aside(note, cx))
     }
 }
 
 impl Render for Installer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::global(cx);
-        let (colors, sans) = (look.colors, look.sans.clone());
+        let (colors, tones, sans) = (look.colors, look.tones, look.sans.clone());
+        let said = |said: &'static str| div().text_center().text_color(tones.note).child(said);
         let mut body = div().flex().flex_col().gap(MARGIN);
         let mut detail = "Experimental desktop app".to_owned();
         let action = match &self.stage {
             Stage::Checking => {
-                body = body.child(look::note("Checking this computer…", cx));
+                body = body.child(said("Checking this computer…"));
                 None
             }
             Stage::Installing => {
-                body = body.child(look::note("Installing and opening Lithium…", cx));
+                body = body.child(said("Installing and opening Lithium…"));
                 None
             }
+            // Why is the script's own words, behind the mark of what failed.
             Stage::Failed(why) => {
-                body = body.child(look::heading("Setup could not finish").text_color(colors.error)).child(why.clone());
+                body = body
+                    .child(look::heading("Setup could not finish").text_center())
+                    .child(div().flex().justify_center().child(parts::instead(why.clone(), true, cx).p_0().min_w_0()));
                 Some("Try again")
             }
             Stage::Ready { channel, installation, mise } => {
@@ -261,10 +265,10 @@ impl Render for Installer {
                     ),
                 };
                 body = body
-                    .child(summary)
+                    .child(div().text_center().text_color(tones.rest).child(summary))
                     .when(*installation == Installation::Fresh, |body| body.child(self.startup(cx)))
                     .when(*mise && *installation != Installation::RestoreLauncher, |body| {
-                        body.child(look::note("mise will download the app from GitHub.", cx))
+                        body.child(said("mise will download the app from GitHub."))
                     });
                 Some(label)
             }
@@ -277,41 +281,26 @@ impl Render for Installer {
                 cx,
             )
         });
+        // One thing is asked, in the middle of the window: what is installed, what it is asked of it, and the two
+        // answers, the one Enter takes filled.
+        let head = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(div().text_size(HEADLINE).line_height(HEADLINE_LINE).font_weight(EMPHASIS).child("Install Lithium"))
+            .child(parts::aside(detail, cx));
         let panel = div()
-            .w(px(488.))
+            .w(WIDE)
             .max_w_full()
             .max_h_full()
             .p(UNIT * 6.)
             .flex()
             .flex_col()
             .gap(MARGIN)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(UNIT * 2.)
-                    .flex_none()
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .line_height(px(28.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Install Lithium"),
-                    )
-                    .child(look::note(detail, cx).text_size(SMALL)),
-            )
+            .child(head)
             .child(div().id("summary").overflow_y_scroll().track_scroll(&self.scroll).min_h_0().child(body))
-            .children(buttons.map(|buttons| {
-                div()
-                    .flex_none()
-                    .pt(MARGIN)
-                    .border_t(HAIRLINE)
-                    .border_color(colors.border)
-                    .flex()
-                    .justify_end()
-                    .child(buttons)
-            }));
+            .children(buttons.map(|buttons| div().flex_none().pt(UNIT).flex().justify_center().child(buttons)));
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -319,7 +308,7 @@ impl Render for Installer {
             .flex()
             .justify_center()
             .items_center()
-            .bg(colors.surface)
+            .bg(tones.base)
             .font_family(sans)
             .text_size(TEXT)
             .line_height(LINE)

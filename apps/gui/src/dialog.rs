@@ -13,7 +13,7 @@ use crate::look::{
 use crate::parts::{self, Edge, Icon, Lit};
 use gpui::{
     App, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px, relative,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Svg, Window, div, px, relative,
 };
 use gpui_component::input::{Input, InputState};
 
@@ -94,9 +94,28 @@ pub fn hidden(shown: impl Into<SharedString>, tone: Hsla, cx: &App) -> Div {
     line_field(Edge::Keyed, cx).child(div().min_w_0().truncate().text_color(tone).child(shown.into()))
 }
 
-/// A text field of one line, at the dialog's margin.
+/// How wide the insertion mark of [`typing`] is.
+const INSERTION: Pixels = px(1.5);
+
+/// A line typed where no text field holds what is typed, as a code, a name or a secret's marks are the library's: a
+/// text field at the dialog's margin that has the keys and shows `typed` with the insertion mark after it, as a text
+/// field's own. `label`, where the line has one, says before that what the line is, in the note tone.
+pub fn typing(label: Option<&str>, typed: impl Into<SharedString>, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let label = label.map(|label| div().flex_none().mr(UNIT * 3.).text_color(look.tones.note).child(label.to_owned()));
+    let typed = div().min_w_0().truncate().text_color(look.colors.foreground).child(typed.into());
+    let mark = div().flex_none().w(INSERTION).h(LINE - UNIT).bg(look.colors.accent);
+    line_field(Edge::Keyed, cx).children(label).child(typed).child(mark)
+}
+
+/// A text field of one line as a dialog draws one: its height and the room inside it. Its place is the caller's.
+pub fn line(edge: Edge, cx: &App) -> Div {
+    parts::field(edge, cx).h(CHOICE).px(UNIT * 2.5).flex().items_center()
+}
+
+/// A [`line`] at the dialog's margin.
 fn line_field(edge: Edge, cx: &App) -> Div {
-    parts::field(edge, cx).flex_none().mx(MARGIN).h(CHOICE).px(UNIT * 2.5).flex().items_center()
+    line(edge, cx).flex_none().mx(MARGIN)
 }
 
 /// The box a dialog's rows scroll in, between its head and its foot, which stay where they are: as tall as its rows
@@ -129,6 +148,11 @@ pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text.into())
 }
 
+/// A group's [`heading`] where another group stands over it: ruled off from that one, at the dialog's margin.
+pub fn ruled(heading: Div, cx: &App) -> Div {
+    div().flex_none().pt(UNIT * 2.).child(parts::rule(cx).mx(MARGIN)).child(heading)
+}
+
 /// What is said of a row lit so on it, beside its name or at its right: small, and in the tone that reads on the
 /// row.
 pub fn beside(text: impl Into<SharedString>, on: Lit, cx: &App) -> Div {
@@ -150,12 +174,18 @@ pub fn kept(beside: Div) -> Div {
 /// its name, and beside it what is said of it, which gives way first where the two do not fit.
 pub fn valued(on: Lit, in_force: bool, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
     let accent = Look::global(cx).colors.accent;
-    let mark = div().flex_none().size(ICON).children(in_force.then(|| parts::icon(Icon::InForce, accent)));
+    led(in_force.then(|| parts::icon(Icon::InForce, accent)), on, name, said, cx)
+}
+
+/// A row's name behind the room of a mark, which holds `mark` where the row has one: the mark of the value in force,
+/// or an icon for what the row opens, which may bring more room with it. Then its name, and beside it what is said
+/// of it, as [`valued`] lays them.
+pub fn led(mark: Option<Svg>, on: Lit, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .flex()
         .items_center()
         .gap(UNIT)
-        .child(mark)
+        .child(div().flex_none().min_w(ICON).h(ICON).children(mark))
         .child(div().min_w_0().truncate().child(name.into()))
         .child(giving_way(beside(said, on, cx).pl(UNIT * 1.5)))
 }
