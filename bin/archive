@@ -6,6 +6,19 @@ dest=${2:?expected the archive directory}
 work=$(dirname "$root")
 name=$(basename "$root")
 
+notarize() {
+    result=$(xcrun notarytool submit "$1" --keychain-profile "$profile" --wait --output-format json) || true
+    status=$(printf '%s' "$result" | plutil -extract status raw -o - - 2>/dev/null) || status=
+    if [ "$status" != Accepted ]; then
+        echo "package: notarization ended ${status:-without a status}, so no archive is made: $result" >&2
+        if id=$(printf '%s' "$result" | plutil -extract id raw -o - - 2>/dev/null); then
+            xcrun notarytool log "$id" --keychain-profile "$profile" >&2
+        fi
+        exit 1
+    fi
+    echo "package: notarized, submission $(printf '%s' "$result" | plutil -extract id raw -o - -)" >&2
+}
+
 # macOS keeps a permission, such as reaching ~/Documents, against an app's signing identity as well as its identifier.
 # The linker's ad hoc signature names each program by a hash of its build, so every upgrade would be a stranger to it.
 if [ "$(uname -s)" = Darwin ]; then
@@ -34,7 +47,9 @@ $code
 CODE
 
     profile=${LITHIUM_MAC_NOTARY_PROFILE:-}
-    if ! codesign -dvv "$signed" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+    developer=no
+    if codesign -dvv "$signed" 2>&1 | grep -q '^Authority=Developer ID Application:'; then developer=yes; fi
+    if [ "$developer" = no ]; then
         if [ -n "$profile" ]; then
             echo "package: notarization requires a Developer ID Application identity" >&2
             exit 1
@@ -47,17 +62,7 @@ CODE
         submission=$(mktemp -d "$work/notarize.XXXXXXXX")
         trap 'rm -rf "$submission"' EXIT
         ditto -c -k "$root" "$submission/archive.zip"
-        result=$(xcrun notarytool submit "$submission/archive.zip" --keychain-profile "$profile" --wait \
-            --output-format json) || true
-        status=$(printf '%s' "$result" | plutil -extract status raw -o - - 2>/dev/null) || status=
-        if [ "$status" != Accepted ]; then
-            echo "package: notarization ended ${status:-without a status}, so no archive is made: $result" >&2
-            if id=$(printf '%s' "$result" | plutil -extract id raw -o - - 2>/dev/null); then
-                xcrun notarytool log "$id" --keychain-profile "$profile" >&2
-            fi
-            exit 1
-        fi
-        echo "package: notarized, submission $(printf '%s' "$result" | plutil -extract id raw -o - -)" >&2
+        notarize "$submission/archive.zip"
         # An app at the top of its package is one a person opens, perhaps with no network, so it carries its ticket.
         for app in "$root"/*.app; do
             [ ! -d "$app" ] || xcrun stapler staple "$app" >&2
@@ -72,25 +77,49 @@ if tar --version 2>/dev/null | grep -q 'GNU tar'; then
 else
     set -- --uid 0 --gid 0 --numeric-owner --no-mac-metadata --no-xattrs
 fi
+# The upload runner compares the entire line. Git Bash can mark a binary file with '*'.
+checksum() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum=$(sha256sum -b < "$dest/$1")
+    else
+        sum=$(shasum -a 256 < "$dest/$1")
+    fi
+    printf '%s  %s\n' "${sum%% *}" "$1" > "$dest/$1.sha256"
+    echo "package: made $dest/$1 and its .sha256" >&2
+}
 archive() {
     name=$1
     shift
     tar "$@" -czf "$work/$name.tar.gz" -C "$work" "$name"
     mkdir -p "$dest"
     mv "$work/$name.tar.gz" "$dest/"
-    # The upload runner compares the entire line. Git Bash can mark a binary file with '*'.
-    if command -v sha256sum >/dev/null 2>&1; then
-        sum=$(sha256sum -b < "$dest/$name.tar.gz")
-    else
-        sum=$(shasum -a 256 < "$dest/$name.tar.gz")
-    fi
-    printf '%s  %s\n' "${sum%% *}" "$name.tar.gz" > "$dest/$name.tar.gz.sha256"
-    echo "package: made $dest/$name.tar.gz and its .sha256" >&2
+    checksum "$name.tar.gz"
 }
 
 archive "$name" "$@"
 case "$name" in
     *-windows-x64) exit 0 ;;
+    lithium-desktop-macos-*)
+        # The Mac's download for a person: the app beside a link to the Applications folder, so that installing is
+        # one drag. The image is signed and notarized after the app in it, and carries its own ticket, as a Mac may
+        # be offline when the image is first opened.
+        image=$(mktemp -d "$work/image.XXXXXXXX")
+        trap 'rm -rf "$image" "${submission:-}"' EXIT
+        # The folder becomes the volume's own, which whoever mounts it must be able to read.
+        chmod 755 "$image"
+        cp -RPp "$root/Lithium.app" "$image/"
+        ln -s /Applications "$image/Applications"
+        hdiutil create -quiet -ov -volname Lithium -fs HFS+ -format UDZO -srcfolder "$image" "$image.dmg"
+        if [ "$developer" = yes ]; then
+            codesign --sign "$LITHIUM_MAC_SIGN_IDENTITY" --timestamp "$image.dmg"
+            if [ -n "$profile" ]; then
+                notarize "$image.dmg"
+                xcrun stapler staple "$image.dmg" >&2
+            fi
+        fi
+        mv "$image.dmg" "$dest/$name.dmg"
+        checksum "$name.dmg"
+        exit 0 ;;
 esac
 
 # The pre-promotion workflow still expects a second archive from the combined build.

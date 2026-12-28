@@ -20,6 +20,7 @@ on:
       - crates/*/Cargo.toml
       - bin/archive
       - bin/package*
+      - bin/mac-app
       - bin/next-version
       - bin/release-files
       - bin/crate-notices
@@ -132,7 +133,9 @@ jobs:
           fi
           [[ -n "$plan" ]] || exit 0
           echo "plan=$plan" >> "$GITHUB_OUTPUT"
-          sign=$(jq 'any(.packages[]; .rows == null and (.platforms | index("macos-arm64") != null))' <<< "$plan")
+          # A changed macOS package is signed, and the Mac's desktop download is signed for every release that has it.
+          sign=$(jq 'any(.packages[]; (.rows == null or .name == "lithium-gui") and
+            (.platforms | index("macos-arm64") != null))' <<< "$plan")
           echo "sign=$sign" >> "$GITHUB_OUTPUT"
 
   package:
@@ -226,19 +229,22 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *node
 
-      - name: Unpack only changed macOS builds
+      - name: Unpack only changed macOS builds and the desktop download
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run download "$GITHUB_RUN_ID" --name "$GITHUB_RUN_ATTEMPT-macos-arm64" --dir files
+          gh run download "$GITHUB_RUN_ID" --name "$GITHUB_RUN_ATTEMPT-macos-arm64" --dir files/macos-arm64
           jq -r '.packages[] | select(.rows == null and (.platforms | index("macos-arm64"))) |
             "\(.name)-\(.version)-macos-arm64"' <<< "$PLAN" > changed
+          jq -r '.packages[] | select(.name == "lithium-gui" and (.platforms | index("macos-arm64"))) |
+            "lithium-desktop-macos-arm64"' <<< "$PLAN" > desktop
           while read -r name; do
-            (cd files && shasum -a 256 "$name.tar.gz" | cmp - "$name.tar.gz.sha256")
+            (cd files/macos-arm64 && shasum -a 256 "$name.tar.gz" | cmp - "$name.tar.gz.sha256")
             mkdir -p "staging/$name"
-            tar -xzf "files/$name.tar.gz" -C "staging/$name"
-          done < changed
+            tar -xzf "files/macos-arm64/$name.tar.gz" -C "staging/$name"
+          done < <(cat changed desktop)
 
       - name: Prepare the signing identity and notarization profile
         env:
@@ -253,19 +259,34 @@ jobs:
           : "${LITHIUM_MAC_SIGN_IDENTITY:?}" "${LITHIUM_MAC_NOTARY_PROFILE:?}"
           while read -r name; do
             root="staging/$name/$name"
-            bin/archive "$root" signed
-            if [[ "$name" == lithiumd-* ]]; then
-              codesign --verify "$root/lib/Lithium.app"
-            else
-              codesign --verify "$root/bin/lithium"
-              codesign --verify "$root/lib/opentui/libopentui.dylib"
-            fi
+            bin/archive "$root" files/signed
+            case "$name" in
+              lithiumd-*) codesign --verify "$root/lib/Lithium.app" ;;
+              lithium-gui-*) codesign --verify --deep --strict "$root/Lithium.app" ;;
+              *)
+                codesign --verify "$root/bin/lithium"
+                codesign --verify "$root/lib/opentui/libopentui.dylib" ;;
+            esac
           done < changed
+
+      # The app was put together and run where it was tested. Here it is only given the record of the archives as
+      # they are published, which the signatures above changed, then sealed. bin/archive makes its disk image too.
+      - name: Sign and notarize the tested desktop app and its disk image
+        run: |
+          while read -r name; do
+            root="staging/$name/$name"
+            bin/release-files record files macos-arm64 > "$root/Lithium.app/Contents/Resources/components"
+            bin/archive "$root" files/signed
+            codesign --verify --deep --strict "$root/Lithium.app"
+            xcrun stapler validate "$root/Lithium.app"
+            codesign --verify "files/signed/$name.dmg"
+            xcrun stapler validate "files/signed/$name.dmg"
+          done < desktop
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.run_attempt }}-signed
-          path: signed/
+          path: files/signed/
           if-no-files-found: error
           compression-level: 0
           retention-days: 1

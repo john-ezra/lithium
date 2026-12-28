@@ -1,25 +1,29 @@
 #!/bin/sh
-# Builds target/dist/lithium-app-<version>-macos-arm64.tar.gz, which holds Lithium.app, all of Lithium on a Mac, from
-# the three packages unpacked: the desktop app's, the daemon's and the terminal interface's. The app is the desktop
-# app's own, and its Contents/Resources holds the other two as one of install.sh's sets holds them, with the record of
-# what it carries, so whatever reads a set reads the app. Signed as bin/package says, and publishes nothing.
-# bin/mac-app <lithium-gui package> <lithiumd package> <lithium package>
+# Builds the Mac's desktop download in target/dist: lithium-desktop-macos-arm64.tar.gz, which holds Lithium.app, all of
+# Lithium on a Mac, and lithium-desktop-macos-arm64.dmg, the disk image a person drags it out of. The app is made from
+# the three packages unpacked: the desktop app's, the daemon's and the terminal interface's. It is the desktop app's
+# own, and its Contents/Resources holds the other two as one of install.sh's sets holds them, with the record of what
+# it carries, so whatever reads a set reads the app. A release gives its own record, the rows of its components file
+# for this platform. Signed as bin/package says, and publishes nothing.
+# bin/mac-app <lithium-gui package> <lithiumd package> <lithium package> [<components file>]
 set -eu
 fail() {
     echo "mac-app: $1" >&2
     exit 1
 }
-[ $# = 3 ] || fail "expected the unpacked lithium-gui, lithiumd and lithium packages, in that order"
+[ $# = 3 ] || [ $# = 4 ] || fail "expected the unpacked lithium-gui, lithiumd and lithium packages, in that order"
 [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || fail "the app is built on macOS on Apple silicon, and this is $(uname -s) $(uname -m)"
 gui=$(cd "$1" && pwd) lithiumd=$(cd "$2" && pwd) lithium=$(cd "$3" && pwd)
+record=${4:+$(cd "$(dirname "$4")" && pwd)/$(basename "$4")}
 cd "$(dirname "$0")/.."
 platform=macos-arm64
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-app=$work/stage/Lithium.app
+stage=$work/lithium-desktop-$platform
+app=$stage/Lithium.app
 set=$app/Contents/Resources
-mkdir -p "$work/stage"
+mkdir -p "$stage"
 cp -RPp "$gui/Lithium.app" "$app"
 # A ticket stapled to the package's app is for the app as it was.
 rm -f "$app/Contents/CodeResources"
@@ -36,27 +40,27 @@ done
 # The app's own program, where a set keeps each program.
 ln -s ../../MacOS/lithium-gui "$set/bin/lithium-gui"
 
-# The record a set has: the release, then a row for each package as its program tells it. A build from the repository
-# comes from no release, so its rows name no archive's digest and no revision.
-daemon=$("$set/bin/lithiumd" --package-info)
-case "$daemon" in
-    "lithiumd "*-*" "*) channel=dev ;;
-    "lithiumd "*) channel=stable ;;
-    *) fail "$lithiumd holds no daemon" ;;
-esac
-{
-    echo "$channel $channel-local"
-    for name in lithiumd lithium lithium-gui; do
-        info=$("$set/bin/$name" --package-info) || fail "$name does not run on this machine"
-        [ "${info%% *}" = "$name" ] || fail "$set/bin/$name is not $name"
-        echo "$info $platform - 0"
-    done
-} > "$set/components"
-[ "$(sed 1d "$set/components" | cut -d' ' -f3,4 | sort -u | wc -l)" -eq 1 ] ||
+# The record a set has: the release, then a row for each package as its program tells it. A release's rows end with
+# its archive's digest and its revision. A build from the repository comes from no release, so its rows name neither.
+for name in lithiumd lithium lithium-gui; do
+    info=$("$set/bin/$name" --package-info) || fail "$name does not run on this machine"
+    [ "${info%% *}" = "$name" ] || fail "$set/bin/$name is not $name"
+    echo "$info $platform"
+done > "$work/told"
+if [ -n "$record" ]; then
+    [ "$(sed 1d "$record" | cut -d' ' -f1-5)" = "$(cat "$work/told")" ] ||
+        fail "$record does not describe these three packages"
+    cp "$record" "$set/components"
+else
+    case "$(head -n 1 "$work/told" | cut -d' ' -f2)" in
+        *-*) channel=dev ;;
+        *) channel=stable ;;
+    esac
+    { echo "$channel $channel-local"; sed 's/$/ - 0/' "$work/told"; } > "$set/components"
+fi
+[ "$(cut -d' ' -f3,4 "$work/told" | sort -u | wc -l)" -eq 1 ] ||
     fail "the packages speak different protocols, so they cannot run together"
 # Each program started from the app locks the file while it runs, as a set's programs do.
 : > "$set/in-use"
 
-version=$("$set/bin/lithium-gui" --package-info | cut -d' ' -f2)
-mv "$work/stage" "$work/lithium-app-$version-$platform"
-bin/archive "$work/lithium-app-$version-$platform" "$PWD/target/dist"
+bin/archive "$stage" "$PWD/target/dist"
