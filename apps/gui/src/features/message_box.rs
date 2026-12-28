@@ -1019,20 +1019,26 @@ impl View for MessageBox {
             return self.menu.hints().to_vec();
         }
         let stands = self.stands(cx);
-        let queue = |command| command == Command::Queue && stands.available(command);
-        let mut hints: Vec<Hint> = stands.enter().map(|enter| Hint::own("enter", enter)).into_iter().collect();
+        let mut hints = Vec::new();
         if stands.steers() {
+            let queue = |command| command == Command::Queue && stands.available(command);
             hints.extend(keys::bindings(cx).hint(Command::Queue, "queue", queue));
-        }
-        if stands.saves() {
-            hints.push(Hint::own("enter", "save"));
         }
         if stands.reachable && stands.editing {
             hints.extend([Hint::own("esc", "cancel"), Hint::own(keys::DISCARD, "remove")]);
         }
-        hints.push(Hint::own("shift+enter", "new line"));
-        // As the terminal's message box names it: the key that reaches every command.
-        hints.extend(keys::bindings(cx).hint(Command::Leader, "shortcuts", |command| command == Command::Leader));
+        hints
+    }
+
+    fn listed_keys(&self, cx: &App) -> Vec<Hint> {
+        let mut hints = self.hints(cx);
+        if !self.menu.is_open() {
+            let stands = self.stands(cx);
+            if let Some(action) = stands.enter().or_else(|| stands.saves().then_some("save")) {
+                hints.insert(0, Hint::own("enter", action));
+            }
+            hints.push(Hint::NEWLINE);
+        }
         hints
     }
 

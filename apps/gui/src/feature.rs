@@ -585,6 +585,11 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
         Vec::new()
     }
 
+    /// The Keys view can list shortcuts that need no reminder while the user works.
+    fn listed_keys(&self, cx: &App) -> Vec<Hint> {
+        self.hints(cx)
+    }
+
     /// What GPUI focuses while the view has the keys. Focusing it, as a click on the view does, gives it the keys.
     /// Focus that lands anywhere outside it while the view has the keys, as on a reply's text or a button, is taken
     /// back to it once the frame is drawn, so a view that shows a field of its own names the field here while it has
@@ -696,6 +701,7 @@ trait Held {
     fn key_at(&self, layer: PageLayer, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool;
     fn key_state(&self, cx: &App) -> KeyState;
     fn hints(&self, cx: &App) -> Vec<Hint>;
+    fn listed_keys(&self, cx: &App) -> Vec<Hint>;
     fn focus(&self, cx: &App) -> Option<FocusHandle>;
     fn context(&self, context: &mut KeyContext, keyed: bool, cx: &App);
     fn heard(&self, heard: Heard, window: &mut Window, cx: &mut App);
@@ -746,6 +752,10 @@ impl<V: View> Held for Entity<V> {
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
         self.read(cx).hints(cx)
+    }
+
+    fn listed_keys(&self, cx: &App) -> Vec<Hint> {
+        self.read(cx).listed_keys(cx)
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -850,6 +860,10 @@ impl Registered {
 
     pub fn hints(&self, cx: &App) -> Vec<Hint> {
         self.held.hints(cx)
+    }
+
+    pub fn listed_keys(&self, cx: &App) -> Vec<Hint> {
+        self.held.listed_keys(cx)
     }
 
     pub fn focus(&self, cx: &App) -> Option<FocusHandle> {
