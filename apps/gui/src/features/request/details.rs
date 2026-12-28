@@ -5,7 +5,7 @@
 
 use crate::conversation::held;
 use crate::daemons::Daemons;
-use crate::look::{CODE, HAIRLINE, Look, SMALL_LINE, UNIT, round};
+use crate::look::{CODE, Look, SMALL_LINE, UNIT};
 use crate::parts;
 use gpui::{
     App, Div, InteractiveElement, ParentElement, Pixels, ScrollHandle, StatefulInteractiveElement, Styled, div, point,
@@ -128,7 +128,7 @@ impl Details {
             return None;
         }
         let look = Look::global(cx);
-        let (colors, tones, mono) = (look.colors, look.tones, look.mono.clone());
+        let (colors, mono) = (look.colors, look.mono.clone());
         let parts = item.attachments.iter().map(|attachment| match attachment {
             Attachment::Stored { sha256, preview: Some(preview), .. } => match self.read.get(sha256) {
                 Some(Whole::Read(whole)) => whole.clone(),
@@ -147,8 +147,7 @@ impl Details {
             .line_height(SMALL_LINE)
             .text_color(colors.muted)
             .children(parts.map(|part| div().child(part)));
-        let well = div().px(UNIT * 3.).py(UNIT * 2.).rounded(round::BLOCK).border(HAIRLINE);
-        let well = well.border_color(tones.line).bg(tones.well).child(text);
+        let well = parts::well(cx).px(UNIT * 3.).py(UNIT * 2.).child(text);
         let status = self.cut_short(item).map(|sha256| match self.read.get(&sha256) {
             Some(Whole::Reading(_)) => LOADING.to_owned(),
             Some(Whole::Failed(why)) => load_failed(why),

@@ -7,7 +7,9 @@
 //! The surface is rounded and clips nothing, so what is drawn on it stands clear of its edge: a row a little in from
 //! it, and everything else at the dialog's margin.
 
-use crate::look::{self, CHOICE, EMPHASIS, FINDING, HAIRLINE, ICON, LINE, Look, MARGIN, ROW, SMALL, SMALL_LINE, UNIT};
+use crate::look::{
+    self, CHOICE, EMPHASIS, FINDING, GIVES_WAY, HAIRLINE, ICON, LINE, Look, MARGIN, ROW, SMALL, SMALL_LINE, UNIT,
+};
 use crate::parts::{self, Edge, Icon, Lit};
 use gpui::{
     App, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle,
@@ -24,9 +26,6 @@ pub const TALL: Pixels = px(480.);
 /// How far a row stands in from the dialog's edge: with the room at a row's own sides, the dialog's margin, so that
 /// a row's words begin where a heading's do.
 const INSET: Pixels = px(8.);
-
-/// How readily what is said beside a name gives way to the name where the two do not fit a row.
-const GIVES_WAY: f32 = 1000.;
 
 /// What a dialog shows, under its bar: the title, small and quiet, and what is said at the right of it. As wide as
 /// a dialog of rows, and as tall as what it holds; where the window has less room than that, what it holds in a

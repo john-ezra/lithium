@@ -9,11 +9,12 @@
 //! than [`MOST_HELD`]; one let go of is asked for again when next drawn.
 
 use crate::daemons::Daemons;
-use crate::look::{LINE, Look};
+use crate::look::{HAIRLINE, LINE, Look, UNIT, round};
+use crate::parts;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Pixels, Size, Styled, StyledImage as _,
-    Window, div, img, px, size,
+    AnyElement, App, Div, Image, ImageFormat, IntoElement, ObjectFit, ParentElement, Pixels, Size, Styled,
+    StyledImage as _, Window, div, img, px, size,
 };
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::machine::ThreadAt;
@@ -182,10 +183,15 @@ impl Pictures {
 }
 
 /// The picture as `standing` has it, in the room `shape` gives it no wider than `room`, with `label` in its place
-/// until it has come, and for good where it cannot be shown. Marked, a bar down its edge shows it, as the terminal's.
+/// until it has come, and for good where it cannot be shown. It stands in a hairline with a row's corners; marked, in
+/// the edge of what has the keys with the ring about it, which whatever the picture stands in leaves room for.
 pub fn drawn(standing: Standing, shape: Shape, room: Pixels, label: &str, marked: bool, cx: &App) -> AnyElement {
-    let colors = Look::global(cx).colors;
-    let line = || div().line_height(LINE).text_color(colors.muted).child(label.to_owned());
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
+    let line = || {
+        let line = div().size_full().overflow_hidden().px(UNIT * 2.).line_height(LINE);
+        line.text_color(colors.muted).child(label.to_owned())
+    };
     let (high, fits) = match shape {
         Shape::Within(rows) => (LINE * f32::from(rows), ObjectFit::Contain),
         Shape::Filling(rows) | Shape::Square(rows) => (LINE * f32::from(rows), ObjectFit::Cover),
@@ -195,20 +201,26 @@ pub fn drawn(standing: Standing, shape: Shape, room: Pixels, label: &str, marked
         Shape::Filling(_) => Some((high * FILLING as f32).min(room)),
         Shape::Square(_) => Some(high.min(room)),
     };
-    let frame = div().flex_none().overflow_hidden().border_l(px(2.)).border_color(if marked {
-        colors.accent
-    } else {
-        gpui::transparent_black()
-    });
-    let held = |image: Arc<Image>| img(image).size_full().object_fit(fits);
+    let edge = if marked { tones.keyed } else { tones.line };
+    // The frame clips nothing, since it would clip to a rectangle and cut its ring off: what it holds keeps inside it.
+    let frame = div().relative().flex_none().rounded(round::ROW).border(HAIRLINE).border_color(edge);
+    let frame = frame.children(marked.then(|| parts::ring(round::ROW, cx)));
+    // The picture rounds its own corners to lie inside the frame's, and is given the room inside the frame's edge, and
+    // that room's shape, outright: told only to fill the frame it keeps its own shape, and a tall one runs out past
+    // the frame's foot.
+    let held = |frame: Div, image: Arc<Image>, wide: Pixels, high: Pixels| {
+        let (across, down) = ((wide - HAIRLINE * 2.).max(HAIRLINE), (high - HAIRLINE * 2.).max(HAIRLINE));
+        let picture = img(image).w(across).h(down).aspect_ratio(across / down);
+        frame.w(wide).h(high).child(picture.object_fit(fits).rounded(round::ROW - HAIRLINE))
+    };
     let element = match (standing, wide) {
         // Its line for good, in a line's room, unless it has a box of its own to keep among the others.
         (Standing::Failed, Some(wide)) if matches!(shape, Shape::Filling(_)) => frame.w(wide).h(high).child(line()),
         (Standing::Failed, _) => frame.child(line()),
-        (Standing::Shown(image, _), Some(wide)) => frame.w(wide).h(high).child(held(image)),
+        (Standing::Shown(image, _), Some(wide)) => held(frame, image, wide, high),
         (Standing::Shown(image, Some(natural)), None) => {
             let (wide, high) = fitted(natural, room, high);
-            frame.w(wide).h(high).child(held(image))
+            held(frame, image, wide, high)
         }
         // Drawn unseen, so that GPUI decodes it and its size is known by the next frame.
         (Standing::Shown(image, None), None) => frame.h(high).child(line()).child(img(image).size_0()),
