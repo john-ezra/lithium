@@ -4,7 +4,7 @@ use super::approval::Invitation;
 use super::exchange::{self, send};
 use super::hub::{Candidate, Change};
 use super::noise::PublicKey;
-use super::roster::{MemberName, Shared};
+use super::roster::{MemberName, Roster, Shared};
 use super::{Machines, PAIRED_WITHIN, named, review, said};
 use lithium_protocol::machines::{GroupPreview, MachineKind};
 use serde::{Deserialize, Serialize};
@@ -128,6 +128,23 @@ pub(super) enum Agreement {
 }
 
 impl Machines {
+    /// The guard keeps this machine in the group the request was made to. That group can gain and lose members while the
+    /// request waits. Where the caller reviewed them, the hub compares them, since this machine's list can be behind.
+    fn hold_approved(
+        &self,
+        prior: &Roster,
+        kind: Option<MachineKind>,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let held = self.lifecycle.try_lock().map_err(|_| review::BUSY)?;
+        if !self.pairs_over_tailnet()
+            || self.roster()?.group_id() != prior.group_id()
+            || Some(self.standing().kind) != kind
+        {
+            return Err(review::CHANGED.into());
+        }
+        Ok(held)
+    }
+
     async fn authorize(
         &self,
         stream: &mut TcpStream,
@@ -227,14 +244,11 @@ impl Machines {
         let _changing;
         let approved = match consent {
             Consent::Accepting(invitation) => {
-                let decision = self.authorize(stream, transport, &offer, &other, host, invitation).await;
+                let mut decision = self.authorize(stream, transport, &offer, &other, host, invitation).await;
                 if invitation.is_none() && decision.is_ok() {
-                    _changing = self.lifecycle.try_lock().map_err(|_| review::BUSY)?;
-                    if !self.pairs_over_tailnet()
-                        || self.roster()?.group_preview() != prior.group_preview()
-                        || Some(self.standing().kind) != kind
-                    {
-                        return Err(review::CHANGED.into());
+                    match self.hold_approved(&prior, kind) {
+                        Ok(held) => _changing = held,
+                        Err(why) => decision = Err(why),
                     }
                 }
                 send(stream, transport, &decision).await.map_err(said)?;
