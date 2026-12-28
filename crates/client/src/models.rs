@@ -4,12 +4,14 @@ use crate::daemons::{DaemonOffer, Offers};
 use crate::machine::Machine;
 use crate::revision::Revision;
 use lithium_protocol::{Account, Favorites, ModelList};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// By machine and agent. `None` for an agent whose models are asked for and not yet answered.
-type Lists = BTreeMap<(Machine, String), Option<ModelList>>;
+type Lists = BTreeMap<Machine, BTreeMap<String, Option<Arc<ModelList>>>>;
 
 /// Clones share the one catalog.
 #[derive(Clone, Debug, Default)]
@@ -22,7 +24,7 @@ struct Held {
     favorites: Favorites,
     revision: Revision,
     /// Where each list was last listed, whether or not it differs from the one before.
-    listed_at: BTreeMap<(Machine, String), Revision>,
+    listed_at: BTreeMap<Machine, BTreeMap<String, Revision>>,
 }
 
 impl Catalog {
@@ -32,7 +34,7 @@ impl Catalog {
 
     pub fn favorite(&self, machine: Machine, agent: &str, id: &str) -> bool {
         let held = self.0.borrow();
-        favorite_in(&held.favorites, held.offers.of(machine).as_ref(), agent, id)
+        held.offers.with(machine, |offered| favorite_in(&held.favorites, offered, agent, id))
     }
 
     /// As they stand.
@@ -43,7 +45,8 @@ impl Catalog {
     pub(crate) fn toggle(&self, machine: Machine, agent: &str, id: &str) -> Favorites {
         let held = self.0.borrow();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        held.favorites.toggle(entry(held.offers.of(machine).as_ref(), agent), id.to_owned(), now.as_millis() as u64)
+        let under = held.offers.with(machine, |offered| entry(offered, agent).into_owned());
+        held.favorites.toggle(under, id.to_owned(), now.as_millis() as u64)
     }
 
     pub(crate) fn merge_favorites(&self, favorites: &Favorites) -> bool {
@@ -57,18 +60,25 @@ impl Catalog {
 
     /// Whether the agent's models were asked for, answered or not.
     pub fn asked(&self, machine: Machine, agent: &str) -> bool {
-        self.0.borrow().lists.contains_key(&(machine, agent.to_owned()))
+        self.0.borrow().lists.get(&machine).is_some_and(|agents| agents.contains_key(agent))
     }
 
     pub fn ask(&self, machine: Machine, agent: String) {
-        self.change(|lists| lists.insert((machine, agent), None));
+        self.change(|lists| lists.entry(machine).or_default().insert(agent, None));
     }
 
     /// Asked of a connection that ended, so to be asked again unless listed meanwhile.
     pub(crate) fn unask(&self, machine: Machine, agent: &str) {
-        let unanswered = matches!(self.0.borrow().lists.get(&(machine, agent.to_owned())), Some(None));
+        let unanswered = matches!(self.0.borrow().lists.get(&machine).and_then(|agents| agents.get(agent)), Some(None));
         if unanswered {
-            self.change(|lists| lists.remove(&(machine, agent.to_owned())));
+            self.change(|lists| {
+                if let Some(agents) = lists.get_mut(&machine) {
+                    agents.remove(agent);
+                    if agents.is_empty() {
+                        lists.remove(&machine);
+                    }
+                }
+            });
         }
     }
 
@@ -76,29 +86,37 @@ impl Catalog {
         let mut held = self.0.borrow_mut();
         held.revision.bump();
         let at = held.revision;
-        held.listed_at.insert((machine, agent.clone()), at);
-        held.lists.insert((machine, agent), Some(models));
+        held.listed_at.entry(machine).or_default().insert(agent.clone(), at);
+        held.lists.entry(machine).or_default().insert(agent, Some(Arc::new(models)));
     }
 
     pub fn forget(&self, machine: Machine) {
-        self.0.borrow_mut().listed_at.retain(|(of, _), _| *of != machine);
-        self.change(|lists| lists.retain(|(of, _), _| *of != machine));
+        self.0.borrow_mut().listed_at.remove(&machine);
+        self.change(|lists| lists.remove(&machine));
     }
 
-    pub fn list(&self, machine: Machine, agent: &str) -> Option<ModelList> {
-        self.0.borrow().lists.get(&(machine, agent.to_owned()))?.clone()
+    pub fn list(&self, machine: Machine, agent: &str) -> Option<Arc<ModelList>> {
+        self.0.borrow().lists.get(&machine)?.get(agent)?.clone()
     }
 
     /// The id itself for a model the agent does not list, and until its models are listed.
     pub fn name(&self, machine: Machine, agent: &str, id: &str) -> String {
         let held = self.0.borrow();
-        name_in(held.lists.get(&(machine, agent.to_owned())).and_then(Option::as_ref), id)
+        let list = held.lists.get(&machine).and_then(|agents| agents.get(agent)).and_then(Option::as_deref);
+        name_in(list, id)
     }
 
     /// Every list answered, by machine and agent, as it stands.
-    pub(crate) fn every(&self) -> BTreeMap<(Machine, String), ModelList> {
+    pub(crate) fn every(&self) -> BTreeMap<Machine, BTreeMap<String, Arc<ModelList>>> {
         let held = self.0.borrow();
-        held.lists.iter().filter_map(|(at, list)| Some((at.clone(), list.clone()?))).collect()
+        held.lists
+            .iter()
+            .filter_map(|(&machine, agents)| {
+                let answered: BTreeMap<String, Arc<ModelList>> =
+                    agents.iter().filter_map(|(agent, list)| Some((agent.clone(), list.clone()?))).collect();
+                (!answered.is_empty()).then_some((machine, answered))
+            })
+            .collect()
     }
 
     pub fn revision(&self) -> Revision {
@@ -107,11 +125,11 @@ impl Catalog {
 
     /// Where the agent's models were last listed, as a view that waits for them to be listed again compares.
     pub fn listed_at(&self, machine: Machine, agent: &str) -> Option<Revision> {
-        self.0.borrow().listed_at.get(&(machine, agent.to_owned())).copied()
+        self.0.borrow().listed_at.get(&machine)?.get(agent).copied()
     }
 
     /// Of every list, as it stands.
-    pub(crate) fn every_listed_at(&self) -> BTreeMap<(Machine, String), Revision> {
+    pub(crate) fn every_listed_at(&self) -> BTreeMap<Machine, BTreeMap<String, Revision>> {
         self.0.borrow().listed_at.clone()
     }
 
@@ -133,8 +151,11 @@ pub(crate) fn favorite_in(favorites: &Favorites, offered: Option<&DaemonOffer>, 
     favorites.contains(&entry(offered, agent), id)
 }
 
-fn entry(offered: Option<&DaemonOffer>, agent: &str) -> String {
-    offered.map_or_else(|| agent.to_owned(), |offered| offered.starred_under(agent))
+fn entry<'a>(offered: Option<&'a DaemonOffer>, agent: &'a str) -> Cow<'a, str> {
+    match offered {
+        Some(offered) => offered.starred_under_ref(agent),
+        None => Cow::Borrowed(agent),
+    }
 }
 
 /// A provider or account in a view without the machine's list of account names.

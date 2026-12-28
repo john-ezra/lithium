@@ -84,9 +84,14 @@ pub fn shown(text: &str) -> String {
     shown
 }
 
+/// Length of `slice` in bytes as it shows.
+fn shown_len(slice: &str) -> usize {
+    slice.chars().map(|character| shows_as(character).map_or(character.len_utf8(), str::len)).sum()
+}
+
 /// Where byte `at` of a line as read is in the line as it shows.
 pub fn shown_at(line: &str, at: usize) -> usize {
-    line[..at].chars().map(|character| shows_as(character).map_or(character.len_utf8(), str::len)).sum()
+    shown_len(&line[..at])
 }
 
 /// Where byte `at` of a line as it shows is in the line as read, so that what is copied is the file's own text: inside
@@ -225,10 +230,31 @@ impl Finding {
             return (Vec::new(), None);
         }
         let bytes = file.bytes(number);
-        let (raw, length) = (&file.text[bytes.clone()], self.sought.len());
         let starts: Vec<usize> = file.folded()[bytes.clone()].match_indices(&self.sought).map(|(at, _)| at).collect();
-        let active = self.at.and_then(|(byte, _)| starts.iter().position(|start| bytes.start + start == byte));
-        let ranges = starts.into_iter().map(|start| shown_at(raw, start)..shown_at(raw, start + length)).collect();
+        if starts.is_empty() {
+            return (Vec::new(), None);
+        }
+        let (raw, length) = (&file.text[bytes.clone()], self.sought.len());
+        let active =
+            self.at.and_then(|(byte, _)| byte.checked_sub(bytes.start).and_then(|rel| starts.binary_search(&rel).ok()));
+        let mut ranges = Vec::with_capacity(starts.len());
+        // `shows_as` rewrites only ASCII control characters (< 0x20, 0x7f) and Unicode C1 controls (U+0080..=U+009F,
+        // whose UTF-8 lead byte is always 0xc2).
+        if !raw.bytes().any(|b| b < 0x20 || b == 0x7f || b == 0xc2) {
+            for start in starts {
+                ranges.push(start..start + length);
+            }
+        } else {
+            let mut raw_at = 0;
+            let mut shown_cursor = 0;
+            for start in starts {
+                shown_cursor += shown_len(&raw[raw_at..start]);
+                let from = shown_cursor;
+                shown_cursor += shown_len(&raw[start..start + length]);
+                raw_at = start + length;
+                ranges.push(from..shown_cursor);
+            }
+        }
         (ranges, active)
     }
 
@@ -404,5 +430,20 @@ mod tests {
         assert_eq!(copied(1, 5), "\tf");
         assert_eq!(copied(3, 5), "f");
         assert_eq!(copied(7, 10), "\u{7}");
+    }
+
+    #[test]
+    fn finding_in_line_matches_shown_at_across_plain_and_control_lines() {
+        for raw in ["alpha beta alpha gamma alpha", "\talpha\r\u{7}alpha\u{0085}éalpha"] {
+            let file = FileText::new(raw);
+            let mut finding = Finding { query: "alpha".into(), ..Finding::default() };
+            finding.search(&file, 0);
+            finding.step(&file, true);
+            let (ranges, active) = finding.in_line(&file, 0);
+            let expected: Vec<Range<usize>> =
+                raw.match_indices("alpha").map(|(at, _)| shown_at(raw, at)..shown_at(raw, at + 5)).collect();
+            assert_eq!(ranges, expected, "raw={raw:?}");
+            assert_eq!(active, Some(1), "raw={raw:?}");
+        }
     }
 }

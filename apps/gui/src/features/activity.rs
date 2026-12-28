@@ -14,8 +14,7 @@ use crate::preferences;
 use crate::shown::Showing;
 use gpui::{App, Context, EventEmitter, IntoElement, ParentElement, Render, Styled, Task, Window, div};
 use lithium_client::client::{Notice, Part};
-use lithium_client::conversation::activity::{self, Activity as Now, Seen};
-use lithium_client::conversation::steps;
+use lithium_client::conversation::activity::{self, Activity as Now};
 use lithium_client::conversation::words::elapsed;
 use lithium_client::machine::ThreadAt;
 use std::time::Duration;
@@ -51,15 +50,7 @@ impl Activity {
         let of = self.thread(cx).and_then(|at| Daemons::global(cx).snapshot().thread(at));
         let now = of.and_then(|of| {
             let thread = of.thread();
-            let visibility = tool_calls(cx);
-            let left_out = steps::left_out_by(&thread, visibility);
-            let seen = Seen {
-                reachable: of.follows(),
-                submitting_compaction: of.submitting_compaction(),
-                visibility,
-                left_out: &left_out,
-            };
-            activity::now(&thread, &seen)
+            activity::for_visibility(&thread, of.follows(), of.submitting_compaction(), tool_calls(cx))
         });
         if now == self.now {
             return;

@@ -10,6 +10,8 @@ use lithium_client::search::Listing;
 use lithium_client::settings::projects;
 use lithium_client::thread_list::ThreadList;
 use opentui::prelude::{App, Color, Theme};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub use lithium_client::listing::NO_START_ON_MACHINE;
@@ -39,6 +41,15 @@ impl Listing for OnMachine<'_> {
 
     fn name(&self, machine: Machine) -> String {
         self.list.machines.name(machine)
+    }
+
+    fn revision(&self) -> Option<u64> {
+        let mut hasher = DefaultHasher::new();
+        self.machine.hash(&mut hasher);
+        self.list.copy.revision().hash(&mut hasher);
+        self.list.grouping.revision().hash(&mut hasher);
+        self.list.machines.revision().hash(&mut hasher);
+        Some(hasher.finish())
     }
 }
 

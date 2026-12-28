@@ -178,6 +178,10 @@ fn paired(hunked: &[HunkLine]) -> Vec<Row> {
 }
 
 fn set_comments<'a>(hunked: &[HunkLine], comments: impl Iterator<Item = &'a Comment>, rows: &mut Vec<Row>) {
+    let mut comments = comments.peekable();
+    if comments.peek().is_none() {
+        return;
+    }
     let lines = numbered(hunked);
     let mut under: BTreeMap<usize, Vec<Row>> = BTreeMap::new();
     for comment in comments {

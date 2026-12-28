@@ -25,18 +25,22 @@ pub struct Listed {
     roster: Arc<Roster>,
     family: Family,
     machine: Machine,
+    revision: Option<u64>,
 }
 
 impl Listed {
     pub fn new(snapshot: Snapshot, machine: Machine) -> Self {
         let (list, roster) = (snapshot.list(), snapshot.roster());
         let family = Family::of(&list.threads, &roster);
-        Self { snapshot, list, roster, family, machine }
+        Self { snapshot, list, roster, family, machine, revision: None }
     }
 
     /// As the window stands: the daemons' snapshot, seen from the page's machine.
     pub fn of(cx: &App) -> Self {
-        Self::new(Daemons::global(cx).snapshot().clone(), Showing::global(cx).machine())
+        let daemons = Daemons::global(cx);
+        let mut listed = Self::new(daemons.snapshot().clone(), Showing::global(cx).machine());
+        listed.revision = Some(daemons.list_revision());
+        listed
     }
 
     pub fn snapshot(&self) -> &Snapshot {
@@ -122,5 +126,9 @@ impl Listing for Listed {
 
     fn name(&self, machine: Machine) -> String {
         self.roster.name(machine)
+    }
+
+    fn revision(&self) -> Option<u64> {
+        self.revision
     }
 }

@@ -30,6 +30,9 @@ pub fn occurrences(text: &str, sought: &[char]) -> Vec<Range<usize>> {
     if sought.is_empty() {
         return Vec::new();
     }
+    if text.is_ascii() {
+        return ascii_occurrences(text.as_bytes(), sought);
+    }
     let characters: Vec<(usize, char)> = text.char_indices().map(|(at, character)| (at, folded(character))).collect();
     let end_of = |index: usize| characters.get(index).map_or(text.len(), |(at, _)| *at);
     let mut ranges = Vec::new();
@@ -40,6 +43,47 @@ pub fn occurrences(text: &str, sought: &[char]) -> Vec<Range<usize>> {
             index += sought.len();
         } else {
             index += 1;
+        }
+    }
+    ranges
+}
+
+fn ascii_occurrences(bytes: &[u8], sought: &[char]) -> Vec<Range<usize>> {
+    let len = sought.len();
+    // `folded` maps every ASCII byte to its lowercase ASCII equivalent, never producing non-ASCII or uppercase.
+    if len > bytes.len() || sought.iter().any(|ch| !ch.is_ascii() || ch.is_ascii_uppercase()) {
+        return Vec::new();
+    }
+    let mut stack = [0u8; 256];
+    let heap;
+    let needle: &[u8] = if len <= stack.len() {
+        for (dst, &ch) in stack[..len].iter_mut().zip(sought) {
+            *dst = ch as u8;
+        }
+        &stack[..len]
+    } else {
+        heap = sought.iter().map(|&ch| ch as u8).collect::<Vec<u8>>();
+        &heap
+    };
+    let first = needle[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let tail = &needle[1..];
+    let last_start = bytes.len() - len;
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index <= last_start {
+        let found = if first_is_alpha {
+            bytes[index..=last_start].iter().position(|&b| (b | 0x20) == first)
+        } else {
+            bytes[index..=last_start].iter().position(|&b| b == first)
+        };
+        let Some(offset) = found else { break };
+        let start = index + offset;
+        if bytes[start + 1..start + len].iter().zip(tail).all(|(&b, &n)| b.to_ascii_lowercase() == n) {
+            ranges.push(start..start + len);
+            index = start + len;
+        } else {
+            index = start + 1;
         }
     }
     ranges
@@ -100,5 +144,25 @@ impl Typing {
     /// Find has looked for what was last typed.
     pub fn ran(&mut self) {
         self.ran = self.typed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_fast_path_matches_folded_non_overlapping_semantics() {
+        assert_eq!(occurrences("aaaa", &sought("aa")), vec![0..2, 2..4]);
+        assert_eq!(occurrences("Foo bar FOO_foo", &sought("foo")), vec![0..3, 8..11, 12..15]);
+        assert_eq!(occurrences("a_b A_B", &sought("_b")), vec![1..3, 5..7]);
+        // Non-ASCII or unfolded uppercase needle never matches ASCII text.
+        assert_eq!(occurrences("hello world", &sought("café")), Vec::<Range<usize>>::new());
+        assert_eq!(occurrences("HELLO", &['H']), Vec::<Range<usize>>::new());
+        // Unicode text keeps curly apostrophe and final-sigma folding.
+        assert_eq!(occurrences("it\u{2019}s \u{03c2}", &sought("it's")), vec![0..6]);
+        // Query longer than the 256-byte stack buffer exercises heap fallback.
+        let long = "Ab".repeat(150);
+        assert_eq!(occurrences(&format!("xx{long}yy"), &sought(&long)), vec![2..302]);
     }
 }

@@ -31,6 +31,7 @@ use lithium_protocol::{
     Upload, Writer, request,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -575,14 +576,18 @@ impl DaemonOffer {
     /// account, and otherwise the provider with the user's name for the entry, which for one that runs through a
     /// connection is the connection's. The agent itself where it has no account listed.
     pub fn starred_under(&self, agent: &str) -> String {
+        self.starred_under_ref(agent).into_owned()
+    }
+
+    pub(crate) fn starred_under_ref<'a>(&'a self, agent: &'a str) -> Cow<'a, str> {
         let Some(account) = self.accounts.iter().find(|account| account.id == agent) else {
-            return agent.to_owned();
+            return Cow::Borrowed(agent);
         };
         if account.is_first() {
-            return account.provider.clone();
+            return Cow::Borrowed(&account.provider);
         }
         let connection = account.through.as_ref().and_then(|id| self.proxies.iter().find(|proxy| proxy.id == *id));
-        Favorites::named(&account.provider, connection.map_or(&account.name, |connection| &connection.name))
+        Cow::Owned(Favorites::named(&account.provider, connection.map_or(&account.name, |connection| &connection.name)))
     }
 
     /// `own` is included so that the built-in test agent is offered only where it was asked for.
@@ -611,6 +616,11 @@ impl Offers {
     /// `None` until anything is known of the machine's daemon.
     pub fn of(&self, machine: Machine) -> Option<DaemonOffer> {
         self.0.borrow().of.get(&machine).cloned()
+    }
+
+    /// Reads what the machine's daemon offers without cloning it.
+    pub fn with<R>(&self, machine: Machine, f: impl FnOnce(Option<&DaemonOffer>) -> R) -> R {
+        f(self.0.borrow().of.get(&machine))
     }
 
     /// Of the machine's daemon, as it last listed them.

@@ -31,7 +31,30 @@ pub struct Seen<'a> {
 }
 
 pub fn now(thread: &Thread, seen: &Seen) -> Option<Activity> {
-    let turn = thread.running_turn.filter(|_| seen.reachable).and_then(|id| item(thread, id));
+    compute(thread, seen.reachable, seen.submitting_compaction, seen.visibility, || {
+        steps::thinking(thread, seen.left_out)
+    })
+}
+
+/// As [`now`], without a precomputed `left_out` set: inspects only the running turn when determining whether the agent
+/// is thinking.
+pub fn for_visibility(
+    thread: &Thread,
+    reachable: bool,
+    submitting_compaction: bool,
+    visibility: Visibility,
+) -> Option<Activity> {
+    compute(thread, reachable, submitting_compaction, visibility, || steps::thinking_for(thread, visibility))
+}
+
+fn compute(
+    thread: &Thread,
+    reachable: bool,
+    submitting_compaction: bool,
+    visibility: Visibility,
+    is_thinking: impl FnOnce() -> bool,
+) -> Option<Activity> {
+    let turn = thread.running_turn.filter(|_| reachable).and_then(|id| item(thread, id));
     let working = ThreadStanding::In(ThreadState::Working);
     let shown = |stands, said: Option<&str>| Activity {
         stands,
@@ -47,20 +70,20 @@ pub fn now(thread: &Thread, seen: &Seen) -> Option<Activity> {
                 .any(|item| matches!(item.kind, ItemKind::Compaction | ItemKind::Failure | ItemKind::Interruption));
             return Some(shown(ThreadStanding::In(state), (!reported).then_some("Compacting context")));
         }
-        if state == ThreadState::Working && steps::thinking(thread, seen.left_out) {
-            let preview = (seen.visibility == Visibility::Zen).then(|| steps::live_answer(thread)).flatten();
+        if state == ThreadState::Working && is_thinking() {
+            let preview = (visibility == Visibility::Zen).then(|| steps::live_answer(thread)).flatten();
             return Some(Activity { preview, ..shown(ThreadStanding::In(state), Some("Thinking")) });
         }
         return Some(shown(ThreadStanding::In(state), None));
     }
-    if let Some(starting) = starting(thread, seen.reachable) {
+    if let Some(starting) = starting(thread, reachable) {
         let label = if starting.requests_compaction() { "Compacting context" } else { "Thinking" };
         return Some(shown(working, Some(label)));
     }
-    if seen.reachable && seen.submitting_compaction {
+    if reachable && submitting_compaction {
         return Some(shown(working, Some("Requesting compaction")));
     }
-    between_turns(thread, seen.reachable).map(|(stands, said)| shown(stands, Some(&said)))
+    between_turns(thread, reachable).map(|(stands, said)| shown(stands, Some(&said)))
 }
 
 /// The message about to open a turn, which the line speaks for until the turn opens: the conversation shows no waiting

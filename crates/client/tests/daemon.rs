@@ -207,7 +207,7 @@ fn refreshing_providers_replaces_the_previous_logins_models_and_limits() {
         let ticket = client.daemons.refresh_providers(Machine::HERE).unwrap();
         client.answer(ticket);
         let listed = client.daemons.models().list(Machine::HERE, "example").unwrap();
-        let ModelList::Listed { models, .. } = listed else { panic!("missing models") };
+        let ModelList::Listed { models, .. } = listed.as_ref() else { panic!("missing models") };
         assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [model]);
         let account = client.daemons.offered(Machine::HERE).unwrap().accounts.remove(0);
         let Limits::Heard { windows } = account.limits else { panic!("missing plan limits") };

@@ -930,7 +930,7 @@ pub(super) fn runs_on(page: Page, cx: &App) -> Option<RunSettings> {
         }
     };
     let listed = next.agent.clone().and_then(|agent| snapshot.models(machine, agent));
-    RunSettings::of(thread.as_deref(), next, listed.as_ref())
+    RunSettings::of(thread.as_deref(), next, listed.as_deref())
 }
 
 impl View for MessageBox {

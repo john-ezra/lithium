@@ -219,31 +219,33 @@ impl WriterPicker {
         };
         rows.push(Row::Heading("Model".to_owned()));
         let fresh = models.listed_at(self.on, agent).is_some_and(|at| at > self.shown_at);
-        let (mut listed, default, mut options) = match fresh.then(|| models.list(self.on, agent)).flatten() {
+        let list = fresh.then(|| models.list(self.on, agent)).flatten();
+        let (all_models, default, options_map) = match list.as_deref() {
             None => {
                 rows.push(Row::Said("Asking the provider which models it offers.".to_owned()));
                 return rows;
             }
             Some(ModelList::Unavailable { reason }) => {
-                rows.push(Row::Said(if reason.is_empty() { "Models unavailable.".to_owned() } else { reason }));
+                rows.push(Row::Said(if reason.is_empty() { "Models unavailable.".to_owned() } else { reason.clone() }));
                 return rows;
             }
             Some(ModelList::Listed { models, options, default, .. }) => (models, default, options),
         };
-        if listed.is_empty() {
+        if all_models.is_empty() {
             rows.push(Row::Said("The provider lists none.".to_owned()));
         }
+        let mut listed: Vec<&Model> = all_models.iter().collect();
         listed.sort_by_key(|model| !models.favorite(self.on, agent, &model.id));
-        let current = writer.model.clone().or(default);
-        let options = current.as_ref().and_then(|id| options.remove(id)).unwrap_or_default();
+        let current = writer.model.as_deref().or(default.as_deref());
+        let options = current.and_then(|id| options_map.get(id)).map(Vec::as_slice).unwrap_or(&[]);
         for model in listed {
-            let chosen = current.as_ref() == Some(&model.id);
+            let chosen = current == Some(model.id.as_str());
             let mut name = model.name.clone();
             if models.favorite(self.on, agent, &model.id) {
                 name = format!("★ {name}");
             }
             let description = model.description.clone();
-            rows.push(choice(Choice::Model(model), name, description, chosen));
+            rows.push(choice(Choice::Model(model.clone()), name, description, chosen));
         }
         for option in options {
             rows.push(Row::Heading(option.label.clone()));

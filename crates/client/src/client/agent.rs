@@ -10,6 +10,7 @@ use crate::models;
 use crate::revision::Revision;
 use lithium_protocol::{AccountChange, CommandList, Favorites, ModelList, ProxyChange, RuntimeMode, Writer};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 /// The commands, each as [`Daemons`]' own says.
 impl Client {
@@ -84,19 +85,20 @@ impl Snapshot {
     }
 
     /// The models the agent lists on the machine, once it has listed them.
-    pub fn models(&self, machine: Machine, agent: String) -> Option<ModelList> {
-        self.models.lists.get(&(machine, agent)).cloned()
+    pub fn models(&self, machine: Machine, agent: String) -> Option<Arc<ModelList>> {
+        self.models.lists.get(&machine)?.get(&agent).cloned()
     }
 
     /// Where the agent's models were last listed, whether or not they differ from those before, as a view that waits for
     /// them to be listed again compares.
     pub fn models_listed_at(&self, machine: Machine, agent: String) -> Option<Revision> {
-        self.models.listed_at.get(&(machine, agent)).copied()
+        self.models.listed_at.get(&machine)?.get(&agent).copied()
     }
 
     /// The model's name as the agent lists it, or its id where it does not, or has not yet.
     pub fn model_name(&self, machine: Machine, agent: String, id: String) -> String {
-        models::name_in(self.models.lists.get(&(machine, agent)), &id)
+        let list = self.models.lists.get(&machine).and_then(|agents| agents.get(&agent)).map(Arc::as_ref);
+        models::name_in(list, &id)
     }
 
     pub fn favorite(&self, machine: Machine, agent: String, id: String) -> bool {
@@ -129,8 +131,8 @@ impl Read for Offers {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Models {
     revision: Revision,
-    lists: BTreeMap<(Machine, String), ModelList>,
-    listed_at: BTreeMap<(Machine, String), Revision>,
+    lists: BTreeMap<Machine, BTreeMap<String, Arc<ModelList>>>,
+    listed_at: BTreeMap<Machine, BTreeMap<String, Revision>>,
     favorites: Favorites,
 }
 
@@ -170,12 +172,12 @@ impl chooser::Models for Snapshot {
         self.models.revision
     }
 
-    fn list(&self, machine: Machine, agent: &str) -> Option<ModelList> {
-        self.models.lists.get(&(machine, agent.to_owned())).cloned()
+    fn list(&self, machine: Machine, agent: &str) -> Option<Arc<ModelList>> {
+        self.models.lists.get(&machine)?.get(agent).cloned()
     }
 
     fn listed_at(&self, machine: Machine, agent: &str) -> Option<Revision> {
-        self.models.listed_at.get(&(machine, agent.to_owned())).copied()
+        self.models.listed_at.get(&machine)?.get(agent).copied()
     }
 
     fn favorite(&self, machine: Machine, agent: &str, id: &str) -> bool {

@@ -1,23 +1,66 @@
 //! What a thread's successful calls show the agent loaded. A skill mentioned in a message or offered by
 //! the provider may never have been opened.
 
-use crate::data::{Attachment, Input, Item, ItemKind, ItemState};
+use crate::change::ThreadChange;
+use crate::daemons::Since;
+use crate::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tree_sitter::{Node, Parser};
 
+thread_local! {
+    static BASH_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+}
+
 #[derive(Default)]
 pub struct Loaded {
     pub files: BTreeMap<String, Option<String>>,
+    observed_len: usize,
 }
 
 impl Loaded {
     pub fn from_items(items: &[Item]) -> Self {
-        let mut loaded = Self::default();
+        let mut loaded = Self { files: BTreeMap::new(), observed_len: items.len() };
         for item in items {
             loaded.observe(item);
         }
         loaded
+    }
+
+    /// Updates the loaded skills incrementally from `since`, inspecting only newly appended items and completed tool
+    /// calls named in hints, and rebuilding on `Since::Afresh` or a rewind.
+    pub fn sync(&mut self, thread: &Thread, since: &Since) {
+        match since {
+            Since::Nothing => {}
+            Since::Afresh => *self = Self::from_items(&thread.items),
+            Since::Hints(hints) => {
+                if thread.items.len() < self.observed_len
+                    || hints.iter().any(|hint| matches!(hint, ThreadChange::Rewound(_)))
+                {
+                    *self = Self::from_items(&thread.items);
+                    return;
+                }
+                let previously_observed = self.observed_len;
+                for item in &thread.items[previously_observed..] {
+                    self.observe(item);
+                }
+                self.observed_len = thread.items.len();
+                let mut checked: Vec<ItemId> = Vec::new();
+                for hint in hints {
+                    if let ThreadChange::Item(id) = *hint
+                        && !checked.contains(&id)
+                    {
+                        checked.push(id);
+                        if let Some(pos) = thread.items.iter().rposition(|item| item.id == id)
+                            && pos < previously_observed
+                        {
+                            self.observe(&thread.items[pos]);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn observe(&mut self, item: &Item) {
@@ -113,17 +156,25 @@ fn read_paths(command: &str) -> Vec<String> {
     if !script.contains([';', '|', '&', '<', '>', '\n', '(', ')']) {
         return simple_read(script, Path::new(""));
     }
-    let mut parser = Parser::new();
     let mut paths = Vec::new();
-    if parser.set_language(&tree_sitter_bash::LANGUAGE.into()).is_ok()
-        && let Some(tree) = parser.parse(script, None)
-    {
-        let root = tree.root_node();
-        let mut folder = PathBuf::new();
-        for statement in root.named_children(&mut root.walk()) {
-            collect_reads(statement, script, &mut folder, &mut paths);
+    BASH_PARSER.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let mut parser = Parser::new();
+            if parser.set_language(&tree_sitter_bash::LANGUAGE.into()).is_ok() {
+                *slot = Some(parser);
+            }
         }
-    }
+        if let Some(parser) = slot.as_mut()
+            && let Some(tree) = parser.parse(script, None)
+        {
+            let root = tree.root_node();
+            let mut folder = PathBuf::new();
+            for statement in root.named_children(&mut root.walk()) {
+                collect_reads(statement, script, &mut folder, &mut paths);
+            }
+        }
+    });
     paths
 }
 
@@ -312,5 +363,78 @@ cd project && sed -n '1,40p' skills/four/SKILL.md""#,
             });
         }
         assert_eq!(names(&thread), BTreeSet::from(["design", "review", "writing"].map(str::to_owned)));
+    }
+
+    #[test]
+    fn incremental_sync_matches_full_scan_across_completion_and_rewind() {
+        let mut thread = Thread::new(THREAD, "codex", "/work");
+        let turn1 = ItemId(1);
+        thread.apply(&ThreadEvent::MessageWaiting {
+            item: turn1,
+            text: "one".into(),
+            send_id: None,
+            agent: None,
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+            scheduled_task: None,
+        });
+        thread.apply(&ThreadEvent::TurnStarted { message: turn1, at: None });
+        let mut loaded = Loaded::from_items(&thread.items);
+
+        let call1 = ItemId(2);
+        thread.apply(&ThreadEvent::ItemStarted { item: call1, kind: ItemKind::ToolCall, text: "Run".into(), at: None });
+        loaded.sync(&thread, &Since::Hints(vec![ThreadChange::Other]));
+        assert!(loaded.files.is_empty());
+
+        thread.apply(&ThreadEvent::InputGiven {
+            item: call1,
+            input: Input::Command { command: inline(r#"/bin/bash -lc "cat skills/alpha/SKILL.md; true""#) },
+        });
+        loaded.sync(&thread, &Since::Hints(vec![ThreadChange::Item(call1)]));
+        assert!(loaded.files.is_empty());
+
+        thread.apply(&ThreadEvent::ItemCompleted { item: call1, at: None });
+        loaded.sync(&thread, &Since::Hints(vec![ThreadChange::Item(call1)]));
+        assert_eq!(loaded.files, Loaded::from_items(&thread.items).files);
+        assert!(loaded.files.contains_key("alpha"));
+
+        let turn2 = ItemId(3);
+        thread.apply(&ThreadEvent::TurnCompleted { at: None });
+        thread.apply(&ThreadEvent::MessageWaiting {
+            item: turn2,
+            text: "two".into(),
+            send_id: None,
+            agent: None,
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+            scheduled_task: None,
+        });
+        thread.apply(&ThreadEvent::TurnStarted { message: turn2, at: None });
+        let call2 = ItemId(4);
+        thread.apply(&ThreadEvent::ItemStarted {
+            item: call2,
+            kind: ItemKind::ToolCall,
+            text: "Read".into(),
+            at: None,
+        });
+        thread.apply(&ThreadEvent::InputGiven {
+            item: call2,
+            input: Input::Tool { input: inline(r#"{"file_path":"/skills/beta/SKILL.md"}"#) },
+        });
+        thread.apply(&ThreadEvent::ItemCompleted { item: call2, at: None });
+        loaded.sync(&thread, &Since::Hints(vec![ThreadChange::Other, ThreadChange::Item(call2)]));
+        assert_eq!(loaded.files, Loaded::from_items(&thread.items).files);
+        assert!(loaded.files.contains_key("beta"));
+
+        // Rewinding past turn2 must remove skills loaded after the rewind point.
+        thread.apply(&ThreadEvent::Rewound { message: turn2 });
+        loaded.sync(&thread, &Since::Hints(vec![ThreadChange::Rewound(turn2)]));
+        assert_eq!(loaded.files, Loaded::from_items(&thread.items).files);
+        assert!(!loaded.files.contains_key("beta"));
+        assert!(loaded.files.contains_key("alpha"));
     }
 }

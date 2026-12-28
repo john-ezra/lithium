@@ -16,6 +16,7 @@ use crate::comments::{Comment, Rows};
 use crate::data::{Change, Contents, Cut, Diff, FileDiff, Since};
 use crate::keys::{Hint, Key, Press};
 use hunks::{place, quoted};
+use std::cell::RefCell;
 use std::ops::RangeInclusive;
 
 /// The fewest columns two sides are shown in.
@@ -29,6 +30,12 @@ enum State {
     Reading,
     Read(Diff),
     Refused(String),
+}
+
+#[derive(Default)]
+struct ChosenCache {
+    line_count: Option<usize>,
+    placed: Option<Vec<(RangeInclusive<usize>, usize)>>,
 }
 
 pub struct DiffState {
@@ -46,6 +53,7 @@ pub struct DiffState {
     comments: Vec<Comment>,
     /// Why the files after those read are not, for a diff that comes a part at a time.
     unread: Option<String>,
+    cache: RefCell<ChosenCache>,
 }
 
 /// How a thing said in place of the change is meant, which its color shows.
@@ -113,11 +121,22 @@ impl Default for DiffState {
             marking: None,
             comments: Vec::new(),
             unread: None,
+            cache: RefCell::new(ChosenCache::default()),
         }
     }
 }
 
 impl DiffState {
+    fn invalidate_chosen(&mut self) {
+        let cache = self.cache.get_mut();
+        cache.line_count = None;
+        cache.placed = None;
+    }
+
+    fn invalidate_placed(&mut self) {
+        self.cache.get_mut().placed = None;
+    }
+
     /// Lets the user mark lines to comment on.
     pub fn marks_lines(mut self) -> Self {
         self.marks = true;
@@ -135,6 +154,7 @@ impl DiffState {
         self.state = State::Reading;
         self.marking = None;
         self.unread = None;
+        self.invalidate_chosen();
     }
 
     /// Whether it is being read, so that what it showed last may yet show again.
@@ -145,6 +165,7 @@ impl DiffState {
     /// Which file was chosen. The app takes the change and the list back to their starts.
     pub fn forget(&mut self) {
         (self.chosen, self.keep, self.marking) = (0, None, None);
+        self.invalidate_chosen();
     }
 
     /// Whether lines can be marked to comment on.
@@ -168,6 +189,7 @@ impl DiffState {
     /// Those that `comments` holds of this diff's files are shown under their lines.
     pub fn show_comments(&mut self, comments: Vec<Comment>) {
         self.comments = comments;
+        self.invalidate_placed();
     }
 
     /// The comments on the chosen file.
@@ -178,10 +200,39 @@ impl DiffState {
 
     /// The lines marked, with `text` said of them in `section`.
     pub fn comment(&self, section: &str, text: &str) -> Option<Comment> {
-        let (file, lines, marked) = (self.chosen_file()?, self.chosen_lines()?, self.marked()?);
-        let quoted: Vec<_> = lines[marked.clone()].iter().map(quoted).collect();
-        let rows = Rows { first: *marked.start() as u64, last: *marked.end() as u64 };
-        Comment::new(&file.path, section, rows, &quoted, text)
+        let (file, marked) = (self.chosen_file()?, self.marked()?);
+        let Contents::Hunks(hunks) = &file.contents else { return None };
+        let (first, last) = (*marked.start(), *marked.end());
+        let mut quoted_lines = Vec::with_capacity(last - first + 1);
+        let (mut old, mut new, mut index) = (0, 0, 0);
+        for (_, line) in lines(hunks) {
+            match line {
+                HunkLine::Header { old: from, new: to, .. } => (old, new) = (from, to),
+                HunkLine::Line(Kind::Note, _) => {}
+                HunkLine::Line(kind, text) => {
+                    let (on_old, on_new) = (kind != Kind::Added, kind != Kind::Removed);
+                    if index >= first {
+                        quoted_lines.push(quoted(&NumberedLine {
+                            kind,
+                            old: on_old.then_some(old),
+                            new: on_new.then_some(new),
+                            text,
+                        }));
+                        if index == last {
+                            break;
+                        }
+                    }
+                    old += Number::from(on_old);
+                    new += Number::from(on_new);
+                    index += 1;
+                }
+            }
+        }
+        if quoted_lines.len() != last - first + 1 {
+            return None;
+        }
+        let rows = Rows { first: first as u64, last: last as u64 };
+        Comment::new(&file.path, section, rows, &quoted_lines, text)
     }
 
     /// Where it is about lines this diff no longer shows, `None`.
@@ -217,23 +268,73 @@ impl DiffState {
         }
     }
 
-    fn line_count(&self) -> usize {
-        self.chosen_lines().map_or(0, |lines| lines.len())
+    /// Whether the chosen file has any line that can be marked, inspected lazily without parsing the full diff.
+    pub fn has_lines(&self) -> bool {
+        if let Some(count) = self.cache.borrow().line_count {
+            return count > 0;
+        }
+        let Some(Contents::Hunks(hunks)) = self.chosen_file().map(|file| &file.contents) else {
+            return false;
+        };
+        lines(hunks).any(|(_, line)| matches!(line, HunkLine::Line(kind, _) if kind != Kind::Note))
     }
 
-    /// The comments on the chosen file, by the places of their lines now.
-    fn placed(&self) -> Vec<(RangeInclusive<usize>, &Comment)> {
-        let (Some(file), Some(lines)) = (self.chosen_file(), self.chosen_lines()) else { return Vec::new() };
-        let on_file = self.comments.iter().filter(|comment| comment.path == file.path);
-        on_file
-            .filter_map(|comment| Some((place(&lines, comment.first)?..=place(&lines, comment.last)?, comment)))
-            .collect()
+    fn line_count(&self) -> usize {
+        if let Some(count) = self.cache.borrow().line_count {
+            return count;
+        }
+        let count = match self.chosen_file().map(|file| &file.contents) {
+            Some(Contents::Hunks(hunks)) => {
+                lines(hunks).filter(|(_, line)| matches!(line, HunkLine::Line(kind, _) if *kind != Kind::Note)).count()
+            }
+            _ => 0,
+        };
+        self.cache.borrow_mut().line_count = Some(count);
+        count
+    }
+
+    fn ensure_placed(&self) {
+        if self.cache.borrow().placed.is_some() {
+            return;
+        }
+        let Some(file) = self.chosen_file() else {
+            self.cache.borrow_mut().placed = Some(Vec::new());
+            return;
+        };
+        if !self.comments.iter().any(|comment| comment.path == file.path) {
+            self.cache.borrow_mut().placed = Some(Vec::new());
+            return;
+        }
+        let Some(numbered_lines) = self.chosen_lines() else {
+            self.cache.borrow_mut().placed = Some(Vec::new());
+            return;
+        };
+        let count = numbered_lines.len();
+        let placed = self
+            .comments
+            .iter()
+            .enumerate()
+            .filter(|(_, comment)| comment.path == file.path)
+            .filter_map(|(at, comment)| {
+                Some((place(&numbered_lines, comment.first)?..=place(&numbered_lines, comment.last)?, at))
+            })
+            .collect();
+        let mut cache = self.cache.borrow_mut();
+        cache.line_count = Some(count);
+        cache.placed = Some(placed);
+    }
+
+    fn has_comment_at(&self, at: usize) -> bool {
+        self.ensure_placed();
+        self.cache.borrow().placed.as_ref().is_some_and(|placed| placed.iter().any(|(lines, _)| lines.contains(&at)))
     }
 
     /// The latest comment on lines that hold the place `at`.
     fn comment_at(&self, at: usize) -> Option<Comment> {
-        let placed = self.placed();
-        placed.into_iter().rev().find(|(lines, _)| lines.contains(&at)).map(|(_, comment)| comment.clone())
+        self.ensure_placed();
+        let cache = self.cache.borrow();
+        let placed = cache.placed.as_deref()?;
+        placed.iter().rev().find(|(lines, _)| lines.contains(&at)).map(|(_, index)| self.comments[*index].clone())
     }
 
     /// While lines are marked, the keys that move the mark a line or `page` lines, Enter, and X; else C, which begins
@@ -246,7 +347,7 @@ impl DiffState {
         if !(self.marks && self.marking.is_none() && pressed(press, "c")) {
             return None;
         }
-        if let Some(at) = top.or_else(|| (self.line_count() > 0).then_some(0)) {
+        if let Some(at) = top.or_else(|| self.has_lines().then_some(0)) {
             self.marking = Some((at, at));
         }
         Some(None)
@@ -292,7 +393,11 @@ impl DiffState {
         }
         if is("tab") || is("shift+tab") {
             let last = self.files_read().saturating_sub(1);
-            self.chosen = self.chosen.saturating_add_signed(if is("tab") { 1 } else { -1 }).min(last);
+            let next = self.chosen.saturating_add_signed(if is("tab") { 1 } else { -1 }).min(last);
+            if next != self.chosen {
+                self.chosen = next;
+                self.invalidate_chosen();
+            }
             self.marking = None;
             return Moved::Scroll(Scrolled::ToFirst);
         }
@@ -323,7 +428,11 @@ impl DiffState {
         if file != self.chosen {
             self.marking = None;
         }
-        self.chosen = file.min(self.files_read().saturating_sub(1));
+        let next = file.min(self.files_read().saturating_sub(1));
+        if next != self.chosen {
+            self.chosen = next;
+            self.invalidate_chosen();
+        }
     }
 
     /// Returns whether it was taken: only the first answer to a read is. `clean` makes a path or a reason one line.
@@ -340,6 +449,7 @@ impl DiffState {
             }
             Err(reason) => refused(&clean(reason)),
         };
+        self.invalidate_chosen();
         true
     }
 
@@ -347,6 +457,7 @@ impl DiffState {
     pub fn unanswered(&mut self, why: &str) {
         if matches!(self.state, State::Reading) {
             self.state = refused(why);
+            self.invalidate_chosen();
         }
     }
 
@@ -357,6 +468,7 @@ impl DiffState {
             Ok(more) => {
                 self.sent.extend(more.files.iter().map(|file| file.path.clone()));
                 diff.files.extend(cleaned(more, &clean).files);
+                self.invalidate_chosen();
             }
             Err(reason) => self.unread = Some(reason_shown(&clean(reason))),
         }
@@ -457,7 +569,7 @@ impl DiffState {
         let other_way = if self.side_by_side { Hint::own("s", "one column") } else { Hint::own("s", "side by side") };
         let marking = match self.marking {
             Some((_, at)) => {
-                let on_comment = self.comment_at(at).is_some();
+                let on_comment = self.has_comment_at(at);
                 let hints = [
                     Some(Hint::own("↑↓", "line")),
                     Some(Hint::own("shift+↑↓", "more lines")),
@@ -466,7 +578,7 @@ impl DiffState {
                 ];
                 hints.into_iter().flatten().collect()
             }
-            None if self.marks && self.line_count() > 0 => vec![Hint::own("c", "comment")],
+            None if self.marks && self.has_lines() => vec![Hint::own("c", "comment")],
             None => Vec::new(),
         };
         Hints {
@@ -552,4 +664,46 @@ fn reason_shown(reason: &str) -> String {
 
 fn refused(reason: &str) -> State {
     State::Refused(format!("Cannot show the changes: {}", reason_shown(reason)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, contents: Contents) -> FileDiff {
+        FileDiff { path: path.to_owned(), from: None, change: Change::Modified, lines: None, contents }
+    }
+
+    #[test]
+    fn cached_line_counts_and_placed_comments_invalidate_across_file_and_comment_changes() {
+        let diff = Diff {
+            since: Since::Started("abc".into()),
+            files: vec![
+                file("a.rs", Contents::Hunks("@@ -1,2 +1,2 @@\n one\n+two\n".into())),
+                file("b.rs", Contents::Hunks("@@ -1,0 +1,0 @@\n\\ No newline at end of file\n".into())),
+            ],
+            cut: Vec::new(),
+        };
+        let mut state = DiffState::default().marks_lines();
+        assert!(!state.has_lines());
+        assert!(state.answered(Ok(&diff), str::to_owned));
+        assert!(state.has_lines());
+
+        let press = |name| Press::of(Key::parse(name).unwrap());
+        assert_eq!(state.mark_key(&press("c"), 10, None), Some(None));
+        assert_eq!(state.marked(), Some(0..=0));
+        assert_eq!(state.mark_key(&press("end"), 10, None), Some(None));
+        assert_eq!(state.marked(), Some(1..=1));
+
+        let comment = state.comment("Changes", "note").expect("marked line produces comment");
+        assert!(!state.hints(true, false).marking.iter().any(|h| h.key == "x"));
+        state.show_comments(vec![comment.clone()]);
+        assert!(state.hints(true, false).marking.iter().any(|h| h.key == "x"));
+        assert_eq!(state.mark_key(&press("x"), 10, None), Some(Some(MarkRequest::Remove(comment))));
+
+        // Switching to a file with only a header and a note must invalidate cached counts.
+        assert_eq!(state.key(&press("tab"), true), Moved::Scroll(Scrolled::ToFirst));
+        assert!(!state.has_lines());
+        assert!(state.hints(true, false).marking.is_empty());
+    }
 }

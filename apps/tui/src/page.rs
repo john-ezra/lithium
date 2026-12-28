@@ -878,7 +878,7 @@ impl Page {
             PageContents::Thread(conversation) => Some(conversation.borrow().thread()),
             PageContents::New(_) => None,
         };
-        let runs = RunSettings::of(thread.as_deref(), next, listed.as_ref())?;
+        let runs = RunSettings::of(thread.as_deref(), next, listed.as_deref())?;
         let options = runs.options.into_iter().map(|chosen| Chosen { value: shown(&chosen.value), ..chosen });
         let options = options.filter(|chosen| !chosen.value.is_empty()).collect();
         Some(RunSettings { model: shown(&runs.model), options, mode: shown(&runs.mode) })

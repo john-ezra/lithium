@@ -19,6 +19,7 @@ use lithium_protocol::{
     Account, Action, BranchList, DefaultModel, Defaults, GitStanding, Head, Model, ModelList, ModelOption, OptionValue,
     Options, RememberedChoice, RuntimeMode, Selection, Thread,
 };
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -72,7 +73,7 @@ fn found(query: &str, agent: &str, model: &Model) -> bool {
 pub trait Models {
     /// Moves whenever any list or favorite does.
     fn revision(&self) -> Revision;
-    fn list(&self, machine: Machine, agent: &str) -> Option<ModelList>;
+    fn list(&self, machine: Machine, agent: &str) -> Option<Arc<ModelList>>;
     /// Where the agent's models were last listed, whether or not they differ from those before.
     fn listed_at(&self, machine: Machine, agent: &str) -> Option<Revision>;
     fn favorite(&self, machine: Machine, agent: &str, id: &str) -> bool;
@@ -83,7 +84,7 @@ impl Models for Catalog {
         Catalog::revision(self)
     }
 
-    fn list(&self, machine: Machine, agent: &str) -> Option<ModelList> {
+    fn list(&self, machine: Machine, agent: &str) -> Option<Arc<ModelList>> {
         Catalog::list(self, machine, agent)
     }
 
@@ -384,6 +385,8 @@ pub struct Chooser {
     defaults: Option<ProjectAt>,
     /// The thread chosen for, where it is not the page's new thread: the page's own, or a side chat's.
     thread: Option<ThreadAt>,
+    /// Cached resolved default model id when `selection.model` is `None`, keyed by `models.revision()`.
+    current_cache: RefCell<Option<(Revision, Option<String>)>>,
 }
 
 impl Default for Chooser {
@@ -403,6 +406,7 @@ impl Default for Chooser {
             typed: String::new(),
             defaults: None,
             thread: None,
+            current_cache: RefCell::new(None),
         }
     }
 }
@@ -459,6 +463,7 @@ impl Chooser {
         self.names = offered.map(DaemonOffer::names).unwrap_or_default();
         self.defaults = defaults;
         self.typed.clear();
+        *self.current_cache.get_mut() = None;
         match choosing {
             Subject::Model { agents, agent, selection, reported, effort } => {
                 (self.cursor, self.placed) = (None, false);
@@ -496,6 +501,7 @@ impl Chooser {
         self.shows = Shows::FirstPermissions(machine.to_owned());
         self.selection.mode = RuntimeMode::ApprovalRequired;
         self.cursor = Some(Choice::Mode(self.selection.mode));
+        *self.current_cache.get_mut() = None;
     }
 
     pub fn is_first_permissions(&self) -> bool {
@@ -580,16 +586,20 @@ impl Chooser {
             return;
         }
         for agent in &self.agents {
-            if let Some(model) = self.listed_models(models, agent).into_iter().find(|m| self.favorite(models, agent, m))
+            if let Some(list) = self.list(models, agent)
+                && let ModelList::Listed { models: all, .. } = list.as_ref()
+                && let Some(model) = all.iter().find(|m| self.favorite(models, agent, m))
             {
-                self.cursor = Some(Choice::Model(agent.clone(), model));
+                self.cursor = Some(Choice::Model(agent.clone(), model.clone()));
                 return;
             }
         }
         if let Some((agent, model)) = self.current(models)
-            && let Some(listed) = self.listed_models(models, &agent).into_iter().find(|listed| listed.id == model)
+            && let Some(list) = self.list(models, &agent)
+            && let ModelList::Listed { models: all, .. } = list.as_ref()
+            && let Some(listed) = all.iter().find(|listed| listed.id == model)
         {
-            self.cursor = Some(Choice::Model(agent, listed));
+            self.cursor = Some(Choice::Model(agent, listed.clone()));
         } else if self.replacing_agent() {
             self.cursor = self.choices(models).into_iter().next();
         }
@@ -658,6 +668,7 @@ impl Chooser {
             Choice::Add(project) => return Some(Taken::Add(*project)),
             Choice::Worktree(worktree) => return Some(Taken::Worktree(*worktree)),
         }
+        *self.current_cache.get_mut() = None;
         let Shows::Defaults { own, .. } = &self.shows else {
             let (agent, selection) = (self.agent.clone()?, self.selection.clone());
             if let (Choice::Model(..), Some(level)) = (choice, self.reasoning(models)) {
@@ -679,16 +690,33 @@ impl Chooser {
         Some(Taken::Defaults(project, Defaults { model, mode: *own }))
     }
 
-    fn current(&self, models: &impl Models) -> Option<(String, String)> {
-        let agent = self.agent.clone()?;
-        if let Some(model) = &self.selection.model {
-            return Some((agent, model.clone()));
+    fn resolve_default_model(&self, models: &impl Models, agent: &str) -> Option<String> {
+        if self.choosing_defaults() {
+            return None;
         }
-        let list = self.list(models, &agent);
-        let Some(ModelList::Listed { models, default, .. }) = list.as_ref() else { return None };
+        let list = self.list(models, agent)?;
+        let ModelList::Listed { models, default, .. } = list.as_ref() else { return None };
         let id = |id: Option<&String>| id.filter(|id| models.iter().any(|model| model.id == **id)).cloned();
-        let model = (!self.choosing_defaults()).then(|| id(self.reported.as_ref()).or_else(|| id(default.as_ref())));
-        Some((agent, model.flatten()?))
+        id(self.reported.as_ref()).or_else(|| id(default.as_ref()))
+    }
+
+    fn current(&self, models: &impl Models) -> Option<(String, String)> {
+        let agent = self.agent.as_deref()?;
+        if let Some(model) = &self.selection.model {
+            return Some((agent.to_owned(), model.clone()));
+        }
+        if self.choosing_defaults() {
+            return None;
+        }
+        let revision = models.revision();
+        if let Some((cached_rev, cached_id)) = self.current_cache.borrow().as_ref()
+            && *cached_rev == revision
+        {
+            return cached_id.as_ref().map(|id| (agent.to_owned(), id.clone()));
+        }
+        let resolved = self.resolve_default_model(models, agent);
+        *self.current_cache.borrow_mut() = Some((revision, resolved.clone()));
+        resolved.map(|id| (agent.to_owned(), id))
     }
 
     fn choosing_defaults(&self) -> bool {
@@ -696,16 +724,9 @@ impl Chooser {
     }
 
     /// `None` until the agent's models are listed since the chooser showed.
-    fn list(&self, models: &impl Models, agent: &str) -> Option<ModelList> {
+    fn list(&self, models: &impl Models, agent: &str) -> Option<Arc<ModelList>> {
         let listed = models.listed_at(self.on, agent).is_some_and(|at| at > self.shown_at);
         listed.then(|| models.list(self.on, agent)).flatten()
-    }
-
-    fn listed_models(&self, models: &impl Models, agent: &str) -> Vec<Model> {
-        match self.list(models, agent) {
-            Some(ModelList::Listed { models, .. }) => models,
-            _ => Vec::new(),
-        }
     }
 
     fn favorite(&self, models: &impl Models, agent: &str, model: &Model) -> bool {
@@ -714,8 +735,8 @@ impl Chooser {
 
     fn offered(&self, models: &impl Models) -> Vec<ModelOption> {
         let Some((agent, model)) = self.current(models) else { return Vec::new() };
-        match self.list(models, &agent) {
-            Some(ModelList::Listed { mut options, .. }) => options.remove(&model).unwrap_or_default(),
+        match self.list(models, &agent).as_deref() {
+            Some(ModelList::Listed { options, .. }) => options.get(&model).cloned().unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -739,9 +760,9 @@ impl Chooser {
             Shows::Effort => {
                 self.option_rows(models, &mut rows);
                 if rows.is_empty() {
-                    let message = match self.agent.as_ref().and_then(|agent| self.list(models, agent)) {
+                    let message = match self.agent.as_ref().and_then(|agent| self.list(models, agent)).as_deref() {
                         None => "Asking the agent for its options.".to_owned(),
-                        Some(ModelList::Unavailable { reason }) => reason,
+                        Some(ModelList::Unavailable { reason }) => reason.clone(),
                         Some(_) if self.current(models).is_none() => "Choose a model with /model first.".to_owned(),
                         Some(_) => "This model has no adjustable options.".to_owned(),
                     };
@@ -800,17 +821,17 @@ impl Chooser {
         for agent in &self.agents {
             let name = self.names.get(agent).unwrap_or(agent);
             let mut listed = Vec::new();
-            let said = match self.list(models, agent) {
+            let said = match self.list(models, agent).as_deref() {
                 None => Some("Asking the agent which models it offers.".to_owned()),
                 Some(ModelList::Listed { models: all, .. }) if !all.is_empty() => {
-                    for model in all.into_iter().filter(|model| found(&query, name, model)) {
-                        let target = if self.favorite(models, agent, &model) { &mut favorites } else { &mut listed };
-                        target.push(Row::Choice(Choice::Model(agent.clone(), model)));
+                    for model in all.iter().filter(|model| found(&query, name, model)) {
+                        let target = if self.favorite(models, agent, model) { &mut favorites } else { &mut listed };
+                        target.push(Row::Choice(Choice::Model(agent.clone(), model.clone())));
                     }
                     None
                 }
                 Some(_) if !query.is_empty() => None,
-                Some(ModelList::Unavailable { reason }) => Some(reason),
+                Some(ModelList::Unavailable { reason }) => Some(reason.clone()),
                 Some(ModelList::Listed { .. }) => Some("The agent lists none.".to_owned()),
             };
             if self.show_agent() && (said.is_some() || !listed.is_empty()) {
@@ -850,7 +871,27 @@ impl Chooser {
     /// Whether the choice is what the thread runs on now, or the project's default.
     pub fn chosen(&self, models: &impl Models, choice: &Choice) -> bool {
         match choice {
-            Choice::Model(agent, model) => self.current(models).is_some_and(|(of, on)| of == *agent && on == model.id),
+            Choice::Model(agent, model) => {
+                if self.agent.as_deref() != Some(agent.as_str()) {
+                    return false;
+                }
+                if let Some(selected) = &self.selection.model {
+                    return *selected == model.id;
+                }
+                if self.choosing_defaults() {
+                    return false;
+                }
+                let revision = models.revision();
+                if let Some((cached_rev, cached_id)) = self.current_cache.borrow().as_ref()
+                    && *cached_rev == revision
+                {
+                    return cached_id.as_deref() == Some(model.id.as_str());
+                }
+                let resolved = self.resolve_default_model(models, agent);
+                let matches = resolved.as_deref() == Some(model.id.as_str());
+                *self.current_cache.borrow_mut() = Some((revision, resolved));
+                matches
+            }
             // An option with no value chosen holds its default.
             Choice::Value(option, value) => match self.selection.options.get(option) {
                 Some(chosen) => chosen.id == value.id,

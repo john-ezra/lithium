@@ -317,7 +317,7 @@ impl<'a> Model<'a> {
     }
 
     /// The models the agent lists on the page's machine, once it has listed them.
-    pub fn models(&self, agent: &str) -> Option<ModelList> {
+    pub fn models(&self, agent: &str) -> Option<Arc<ModelList>> {
         self.daemons.models().list(self.on, agent)
     }
 

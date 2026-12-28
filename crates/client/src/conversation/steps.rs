@@ -2,7 +2,9 @@
 //! watched it shows.
 
 use super::Visibility;
-use crate::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread};
+use crate::change::ThreadChange;
+use crate::daemons::Since;
+use crate::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Task, Thread, ThreadId};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -14,31 +16,167 @@ pub struct Layout {
     pub left_out: HashSet<ItemId>,
 }
 
+/// Cached [`Layout`] that skips full relayout on non-structural thread updates, such as streamed text appending to an
+/// item that is already open and shown.
+pub struct StepsLayout {
+    thread: ThreadId,
+    visibility: Visibility,
+    running_turn: Option<ItemId>,
+    item_count: usize,
+    task_count: usize,
+    opened: HashSet<ItemId>,
+    shown_open: HashSet<ItemId>,
+    open_tasks: HashSet<u32>,
+    layout: Layout,
+}
+
+impl StepsLayout {
+    pub fn new(thread: &Thread, opened: &HashSet<ItemId>, visibility: Visibility) -> Self {
+        let mut cached = Self {
+            thread: thread.id,
+            visibility,
+            running_turn: thread.running_turn,
+            item_count: thread.items.len(),
+            task_count: thread.tasks.len(),
+            opened: opened.clone(),
+            shown_open: HashSet::new(),
+            open_tasks: HashSet::new(),
+            layout: Layout {
+                folds: Vec::new(),
+                runs: Vec::new(),
+                delegations: HashMap::new(),
+                left_out: HashSet::new(),
+            },
+        };
+        cached.rebuild(thread, opened, visibility);
+        cached
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub fn into_layout(self) -> Layout {
+        self.layout
+    }
+
+    /// Updates the cached layout from `since`. Returns `true` when the layout was recomputed, or `false` when the
+    /// changes could not alter it.
+    pub fn sync(&mut self, thread: &Thread, opened: &HashSet<ItemId>, visibility: Visibility, since: &Since) -> bool {
+        let same_shape = self.thread == thread.id
+            && self.visibility == visibility
+            && self.running_turn == thread.running_turn
+            && self.item_count == thread.items.len()
+            && self.task_count == thread.tasks.len()
+            && self.opened == *opened;
+        if same_shape {
+            match since {
+                Since::Nothing => return false,
+                Since::Hints(hints) if self.non_structural(thread, hints) => return false,
+                Since::Hints(_) | Since::Afresh => {}
+            }
+        }
+        self.rebuild(thread, opened, visibility);
+        true
+    }
+
+    fn non_structural(&self, thread: &Thread, hints: &[ThreadChange]) -> bool {
+        hints.iter().all(|hint| match *hint {
+            ThreadChange::Setup => true,
+            ThreadChange::Item(id) => {
+                self.shown_open.contains(&id)
+                    && thread.items.iter().rev().find(|item| item.id == id).is_some_and(is_stable_open_item)
+            }
+            ThreadChange::Task(id) => {
+                self.open_tasks.contains(&id) && thread.task(id).is_some_and(|task| task.ended.is_none())
+            }
+            ThreadChange::Rewound(_) | ThreadChange::Other => false,
+        })
+    }
+
+    fn rebuild(&mut self, thread: &Thread, opened: &HashSet<ItemId>, visibility: Visibility) {
+        self.thread = thread.id;
+        self.visibility = visibility;
+        self.running_turn = thread.running_turn;
+        self.item_count = thread.items.len();
+        self.task_count = thread.tasks.len();
+        self.opened.clone_from(opened);
+        self.shown_open.clear();
+        for item in &thread.items {
+            if is_stable_open_item(item) {
+                self.shown_open.insert(item.id);
+            }
+        }
+        self.open_tasks.clear();
+        for task in &thread.tasks {
+            if task.ended.is_none() {
+                self.open_tasks.insert(task.id);
+            }
+        }
+        self.layout = layout(thread, opened, visibility);
+    }
+}
+
+fn is_stable_open_item(item: &Item) -> bool {
+    item.state == ItemState::Open
+        && !matches!(item.kind, ItemKind::UserMessage | ItemKind::PermissionRequest | ItemKind::Question)
+        && item.request.is_none()
+        && item.questions.is_none()
+        && shows(item)
+}
+
 pub fn layout(thread: &Thread, opened: &HashSet<ItemId>, visibility: Visibility) -> Layout {
     let delegations = delegations(thread);
-    let opens = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
-    let left_out = left_out(thread, visibility, &opens);
+    let mut opens = HashSet::with_capacity(thread.inherited_turns.len() + thread.turns.len());
+    opens.extend(thread.inherited_turns.iter().copied());
+    opens.extend(thread.turns.iter().copied());
+    let (asked_about, has_permissions) = scan_requests(thread);
+    let left_out = left_out(thread, visibility, &opens, &asked_about);
     // Zen leaves nothing to fold.
     let folds = if visibility == Visibility::Zen { Vec::new() } else { folds(thread, &delegations, &left_out, &opens) };
     let closed = folds.iter().filter(|fold| !opened.contains(&fold.under));
     let hidden: HashSet<ItemId> = closed.flat_map(|fold| fold.hides.iter().copied()).collect();
-    Layout { runs: runs(thread, &hidden, &left_out, &delegations), folds, delegations, left_out }
+    Layout {
+        runs: runs(thread, &hidden, &left_out, &delegations, &asked_about, has_permissions),
+        folds,
+        delegations,
+        left_out,
+    }
 }
 
 /// What `visibility` leaves out of the thread, as [`layout`] says, for what needs no more of the layout.
 pub fn left_out_by(thread: &Thread, visibility: Visibility) -> HashSet<ItemId> {
-    let opens = thread.inherited_turns.iter().chain(&thread.turns).copied().collect();
-    left_out(thread, visibility, &opens)
+    let mut opens = HashSet::with_capacity(thread.inherited_turns.len() + thread.turns.len());
+    opens.extend(thread.inherited_turns.iter().copied());
+    opens.extend(thread.turns.iter().copied());
+    let (asked_about, _) = scan_requests(thread);
+    left_out(thread, visibility, &opens, &asked_about)
 }
 
-/// The calls an open request asks about, which show whatever the mode so that the request does.
-fn asked_about(thread: &Thread) -> HashSet<ItemId> {
-    let open = thread.items.iter().filter(|item| item.state == ItemState::Open);
-    open.filter_map(|item| item.request.as_ref()?.call).collect()
+/// The calls an open request asks about, which show whatever the mode so that the request does, and whether the thread
+/// holds any permission request at all.
+fn scan_requests(thread: &Thread) -> (HashSet<ItemId>, bool) {
+    let mut asked = HashSet::new();
+    let mut has_permissions = false;
+    for item in &thread.items {
+        if item.kind == ItemKind::PermissionRequest {
+            has_permissions = true;
+        }
+        if item.state == ItemState::Open
+            && let Some(call) = item.request.as_ref().and_then(|request| request.call)
+        {
+            asked.insert(call);
+        }
+    }
+    (asked, has_permissions)
 }
 
-fn left_out(thread: &Thread, visibility: Visibility, opens: &HashSet<ItemId>) -> HashSet<ItemId> {
-    let asked_about = asked_about(thread);
+fn left_out(
+    thread: &Thread,
+    visibility: Visibility,
+    opens: &HashSet<ItemId>,
+    asked_about: &HashSet<ItemId>,
+) -> HashSet<ItemId> {
     let answers = if visibility == Visibility::Zen { answers(thread, opens) } else { HashSet::new() };
     let shows = |at: usize, item: &Item| match (visibility, item.kind) {
         // The activity line covers a manual compaction until its outcome arrives. Only a turn that ended
@@ -104,6 +242,79 @@ pub fn thinking(thread: &Thread, left_out: &HashSet<ItemId>) -> bool {
     })
 }
 
+/// As [`thinking`], computed from the running turn alone without building `left_out` over the whole thread.
+pub fn thinking_for(thread: &Thread, visibility: Visibility) -> bool {
+    let Some(opener) = thread.running_turn else { return false };
+    let last_turn = thread.turns.last().or(thread.inherited_turns.last()).copied();
+    let Some(opener_at) =
+        (last_turn == Some(opener)).then(|| thread.items.iter().rposition(|item| item.id == opener)).flatten()
+    else {
+        return thinking(thread, &left_out_by(thread, visibility));
+    };
+    let turn = &thread.items[opener_at + 1..];
+    match visibility {
+        Visibility::ShowAll | Visibility::HideSuccessful => !turn.iter().rev().any(|item| {
+            item.state == ItemState::Open
+                && matches!(
+                    item.kind,
+                    ItemKind::AssistantText | ItemKind::ToolCall | ItemKind::Setup | ItemKind::Compaction
+                )
+                && shows(item)
+        }),
+        Visibility::HideAll => {
+            let mut asked: Vec<ItemId> = Vec::new();
+            for item in turn {
+                if item.state == ItemState::Open
+                    && let Some(call) = item.request.as_ref().and_then(|request| request.call)
+                {
+                    asked.push(call);
+                }
+            }
+            !turn.iter().rev().any(|item| {
+                item.state == ItemState::Open
+                    && match item.kind {
+                        ItemKind::AssistantText | ItemKind::Setup | ItemKind::Compaction => shows(item),
+                        ItemKind::ToolCall => asked.contains(&item.id),
+                        _ => false,
+                    }
+            })
+        }
+        Visibility::Zen => {
+            let mut asked: Vec<ItemId> = Vec::new();
+            let mut awaited = false;
+            let mut candidate_open = false;
+            for item in turn {
+                if item.state == ItemState::Open {
+                    if matches!(item.kind, ItemKind::Setup | ItemKind::Compaction) {
+                        return false;
+                    }
+                    if let Some(call) = item.request.as_ref().and_then(|request| request.call) {
+                        asked.push(call);
+                    }
+                }
+                if item.kind == ItemKind::Thinking || !shows(item) {
+                    continue;
+                }
+                let reply = item.kind == ItemKind::AssistantText;
+                if item.kind == ItemKind::UserMessage {
+                    awaited = true;
+                }
+                if reply && candidate_open {
+                    return false;
+                }
+                candidate_open = false;
+                if reply {
+                    candidate_open = std::mem::take(&mut awaited) && item.state == ItemState::Open;
+                }
+            }
+            !(!asked.is_empty()
+                && turn.iter().any(|item| {
+                    item.state == ItemState::Open && item.kind == ItemKind::ToolCall && asked.contains(&item.id)
+                }))
+        }
+    }
+}
+
 /// One line of what the agent last thought or said in the running turn, which Zen shows while the turn's answer is
 /// still to come.
 pub fn live_answer(thread: &Thread) -> Option<String> {
@@ -119,10 +330,14 @@ pub type Delegations = HashMap<ItemId, ItemId>;
 
 pub fn delegations(thread: &Thread) -> Delegations {
     let mut delegations = HashMap::new();
+    if thread.tasks.is_empty() {
+        return delegations;
+    }
+    let tasks: HashSet<u32> = thread.tasks.iter().map(|task| task.id).collect();
     let mut before = None;
     for item in &thread.items {
         match before {
-            Some(before) if delegated(item).is_some_and(|task| thread.task(task).is_some()) => {
+            Some(before) if delegated(item).is_some_and(|task| tasks.contains(&task)) => {
                 delegations.insert(item.id, before);
             }
             _ => before = Some(item.id),
@@ -141,7 +356,9 @@ fn delegated(item: &Item) -> Option<u32> {
         return None;
     }
     let answer = |attachment: &Attachment| match attachment {
-        Attachment::Inline { text, .. } => serde_json::from_str::<Answer>(text).ok().map(|answer| answer.task),
+        Attachment::Inline { text, .. } if text.contains("taskId") => {
+            serde_json::from_str::<Answer>(text).ok().map(|answer| answer.task)
+        }
         _ => None,
     };
     item.attachments.iter().find_map(answer)
@@ -212,6 +429,10 @@ fn folds(thread: &Thread, delegations: &Delegations, left_out: &HashSet<ItemId>,
             cards.entry(after).or_default().push(task);
         }
     }
+    let mut turn_ends: HashMap<ItemId, u64> = HashMap::with_capacity(thread.turn_ends.len());
+    for end in &thread.turn_ends {
+        turn_ends.entry(end.turn).or_insert(end.at);
+    }
     let items = &thread.items;
     let opening = |from: usize| items[from..].iter().position(|item| opens.contains(&item.id)).map(|at| from + at);
     let mut folds = Vec::new();
@@ -220,8 +441,8 @@ fn folds(thread: &Thread, delegations: &Delegations, left_out: &HashSet<ItemId>,
         next = opening(at + 1);
         let (opener, turn) = (&items[at], &items[at + 1..next.unwrap_or(items.len())]);
         if Some(opener.id) != thread.running_turn {
-            let end = thread.turn_ends.iter().find(|end| end.turn == opener.id);
-            let took = opener.started.zip(end).map(|(start, end)| end.at.saturating_sub(start));
+            let end = turn_ends.get(&opener.id).copied();
+            let took = opener.started.zip(end).map(|(start, end)| end.saturating_sub(start));
             let latest = latest == Some(opener.id);
             folds.extend(turn_folds(opener.id, took, turn, latest, &cards, delegations, left_out));
         }
@@ -238,13 +459,19 @@ fn turn_folds(
     delegations: &Delegations,
     left_out: &HashSet<ItemId>,
 ) -> Vec<Fold> {
-    let has = |kind| turn.iter().any(|item: &Item| item.kind == kind);
-    let stopped = has(ItemKind::Interruption);
-    if has(ItemKind::Failure) || (stopped && latest) {
+    let (mut stopped, mut reply, mut compaction) = (false, None, None);
+    for (at, item) in turn.iter().enumerate() {
+        match item.kind {
+            ItemKind::Failure => return Vec::new(),
+            ItemKind::Interruption => stopped = true,
+            ItemKind::AssistantText if shows(item) => reply = Some(at),
+            ItemKind::Compaction => compaction = Some(at),
+            _ => {}
+        }
+    }
+    if stopped && latest {
         return Vec::new();
     }
-    let reply = turn.iter().rposition(|item| item.kind == ItemKind::AssistantText && shows(item));
-    let compaction = turn.iter().rposition(|item| item.kind == ItemKind::Compaction);
     let before_reply = |at: usize| reply.is_none_or(|reply| at < reply);
     let hidden = |at: usize, item: &Item| match item.kind {
         _ if !is_work(item) || Some(at) == reply || delegations.contains_key(&item.id) => false,
@@ -357,8 +584,14 @@ enum Place {
     Nothing,
 }
 
-fn runs(thread: &Thread, hidden: &HashSet<ItemId>, left_out: &HashSet<ItemId>, delegations: &Delegations) -> Vec<Run> {
-    let asked_about = asked_about(thread);
+fn runs(
+    thread: &Thread,
+    hidden: &HashSet<ItemId>,
+    left_out: &HashSet<ItemId>,
+    delegations: &Delegations,
+    asked_about: &HashSet<ItemId>,
+    has_permissions: bool,
+) -> Vec<Run> {
     let cards: HashSet<ItemId> = thread.tasks.iter().filter_map(|task| card_after(delegations, task.after)).collect();
     let running = thread.running_turn.is_some();
     let mut calls = HashSet::new();
@@ -383,7 +616,7 @@ fn runs(thread: &Thread, hidden: &HashSet<ItemId>, left_out: &HashSet<ItemId>, d
             }
             _ => Place::Ends,
         };
-        if item.kind == ItemKind::ToolCall {
+        if has_permissions && item.kind == ItemKind::ToolCall {
             calls.insert(item.id);
         }
         match place {
@@ -602,4 +835,143 @@ fn plural(count: usize) -> &'static str {
 fn lowered(clause: &str) -> String {
     let mut chars = clause.chars();
     chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lithium_protocol::{ThreadEvent, ThreadId};
+
+    const ALL_VISIBILITIES: [Visibility; 4] =
+        [Visibility::ShowAll, Visibility::HideSuccessful, Visibility::HideAll, Visibility::Zen];
+
+    fn start_turn(thread: &mut Thread, id: u64) {
+        let item = ItemId(id);
+        thread.apply(&ThreadEvent::MessageWaiting {
+            item,
+            text: format!("msg {id}"),
+            send_id: None,
+            agent: None,
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+            scheduled_task: None,
+        });
+        thread.apply(&ThreadEvent::TurnStarted { message: item, at: Some(id * 1000) });
+    }
+
+    fn assert_thinking_parity(thread: &Thread) {
+        for visibility in ALL_VISIBILITIES {
+            let expected = thinking(thread, &left_out_by(thread, visibility));
+            assert_eq!(thinking_for(thread, visibility), expected, "visibility={visibility:?}");
+        }
+    }
+
+    fn assert_layout_eq(actual: &Layout, expected: &Layout) {
+        assert_eq!(actual.folds, expected.folds);
+        assert_eq!(actual.runs, expected.runs);
+        assert_eq!(actual.delegations, expected.delegations);
+        assert_eq!(actual.left_out, expected.left_out);
+    }
+
+    #[test]
+    fn thinking_for_matches_left_out_across_visibilities_and_steered_replies() {
+        let mut thread = Thread::new(ThreadId(1), "codex", "/work");
+        assert_thinking_parity(&thread);
+
+        start_turn(&mut thread, 1);
+        assert_thinking_parity(&thread);
+
+        // Open tool call without permission request is hidden in HideAll and Zen.
+        thread.apply(&ThreadEvent::ItemStarted {
+            item: ItemId(2),
+            kind: ItemKind::ToolCall,
+            text: "Read".into(),
+            at: None,
+        });
+        assert_thinking_parity(&thread);
+
+        // An open permission request makes that tool call visible in every mode.
+        thread.apply(&ThreadEvent::Asked {
+            item: ItemId(3),
+            text: "Allow?".into(),
+            call: Some(ItemId(2)),
+            input: None,
+            takes: Default::default(),
+            at: None,
+        });
+        assert_thinking_parity(&thread);
+
+        thread.apply(&ThreadEvent::ItemCompleted { item: ItemId(2), at: None });
+        thread.apply(&ThreadEvent::ItemCompleted { item: ItemId(3), at: None });
+        assert_thinking_parity(&thread);
+
+        // Steered user message followed by an open reply, then another reply promotes the first into Zen answers.
+        thread.apply(&ThreadEvent::MessageWaiting {
+            item: ItemId(4),
+            text: "steer".into(),
+            send_id: None,
+            agent: None,
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+            scheduled_task: None,
+        });
+        thread.apply(&ThreadEvent::Steered { message: ItemId(4), at: None });
+        thread.apply(&ThreadEvent::ItemStarted {
+            item: ItemId(5),
+            kind: ItemKind::AssistantText,
+            text: "first".into(),
+            at: None,
+        });
+        assert_thinking_parity(&thread);
+
+        thread.apply(&ThreadEvent::ItemStarted {
+            item: ItemId(6),
+            kind: ItemKind::AssistantText,
+            text: "second".into(),
+            at: None,
+        });
+        assert_thinking_parity(&thread);
+    }
+
+    #[test]
+    fn steps_layout_sync_skips_streamed_text_and_rebuilds_on_structural_changes() {
+        let mut thread = Thread::new(ThreadId(1), "codex", "/work");
+        start_turn(&mut thread, 1);
+        let reply = ItemId(2);
+        thread.apply(&ThreadEvent::ItemStarted {
+            item: reply,
+            kind: ItemKind::AssistantText,
+            text: String::new(),
+            at: None,
+        });
+        let opened = HashSet::new();
+        let mut cached = StepsLayout::new(&thread, &opened, Visibility::ShowAll);
+
+        // Transitioning from empty (not shown) to non-empty must rebuild.
+        thread.apply(&ThreadEvent::TextAppended { item: reply, text: "Hello".into() });
+        assert!(cached.sync(&thread, &opened, Visibility::ShowAll, &Since::Hints(vec![ThreadChange::Item(reply)])));
+        assert_layout_eq(cached.layout(), &layout(&thread, &opened, Visibility::ShowAll));
+
+        // Further streaming tokens on an already-shown open item must skip relayout.
+        thread.apply(&ThreadEvent::TextAppended { item: reply, text: " world".into() });
+        assert!(!cached.sync(&thread, &opened, Visibility::ShowAll, &Since::Hints(vec![ThreadChange::Item(reply)])));
+        assert_layout_eq(cached.layout(), &layout(&thread, &opened, Visibility::ShowAll));
+
+        // Completing the item or changing visibility must rebuild.
+        thread.apply(&ThreadEvent::ItemCompleted { item: reply, at: None });
+        assert!(cached.sync(&thread, &opened, Visibility::ShowAll, &Since::Hints(vec![ThreadChange::Item(reply)])));
+        assert_layout_eq(cached.layout(), &layout(&thread, &opened, Visibility::ShowAll));
+
+        assert!(cached.sync(&thread, &opened, Visibility::Zen, &Since::Nothing));
+        assert_layout_eq(cached.layout(), &layout(&thread, &opened, Visibility::Zen));
+
+        // Rewinding must rebuild.
+        thread.apply(&ThreadEvent::Rewound { message: ItemId(1) });
+        assert!(cached.sync(&thread, &opened, Visibility::Zen, &Since::Hints(vec![ThreadChange::Rewound(ItemId(1))])));
+        assert_layout_eq(cached.layout(), &layout(&thread, &opened, Visibility::Zen));
+    }
 }

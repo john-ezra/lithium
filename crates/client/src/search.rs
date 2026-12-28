@@ -21,6 +21,9 @@ use crate::link::DROPPED;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::models::provider_name;
 use crate::thread_list::branch_named;
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 /// How long typing pauses before search asks the daemon.
@@ -53,6 +56,10 @@ pub trait Listing {
     fn pickable(&self) -> Vec<PickableProject>;
     /// What the machine is called.
     fn name(&self, machine: Machine) -> String;
+    /// Moves whenever what the listing holds changes; `None` when the implementation does not track one.
+    fn revision(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A command as search lists it, as it stands where search was asked for.
@@ -142,7 +149,9 @@ impl Rank {
     }
 }
 
-fn ranked(mut rows: Vec<(Choice, Rank)>) -> Vec<(Choice, Rank)> {
+type ScoredRows = Vec<(Choice, Rank)>;
+
+fn ranked(mut rows: ScoredRows) -> ScoredRows {
     rows.sort_by(|(_, one), (_, other)| other.order().cmp(&one.order()).then(other.quality.total_cmp(&one.quality)));
     rows
 }
@@ -162,6 +171,30 @@ enum Kind {
     Keys { from: KeysOrigin, listed: Vec<KeySection> },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListKey {
+    /// Mode does not read `list` (Keys view or `>` actions-only).
+    Unused,
+    Stamped(Machine, u64),
+    Fingerprinted(Machine, u64),
+}
+
+#[derive(Debug)]
+struct CachedSections {
+    rev: u64,
+    list_key: ListKey,
+    sections: Vec<Section>,
+}
+
+#[derive(Debug, Default)]
+struct SectionsCache(RefCell<Option<CachedSections>>);
+
+impl Clone for SectionsCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Search or the keys view, as it stands.
 #[derive(Clone, Debug)]
 pub struct Palette {
@@ -174,6 +207,9 @@ pub struct Palette {
     answer: Option<Answer>,
     said: Option<String>,
     chosen: Option<ChoiceKey>,
+    /// Bumped whenever `kind`, `typed`, or `answer` changes, invalidating `cache`.
+    rev: u64,
+    cache: SectionsCache,
 }
 
 impl Palette {
@@ -193,6 +229,7 @@ impl Palette {
             })
             .collect::<Vec<_>>();
         *first = (!rows.is_empty()).then_some((title, rows));
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn keys(from: KeysOrigin, bindings: &Keys) -> Self {
@@ -201,13 +238,27 @@ impl Palette {
     }
 
     fn of(kind: Kind, shown: Option<ThreadAt>) -> Self {
-        Self { kind, typed: String::new(), shown, asked: None, answer: None, said: None, chosen: None }
+        Self {
+            kind,
+            typed: String::new(),
+            shown,
+            asked: None,
+            answer: None,
+            said: None,
+            chosen: None,
+            rev: 0,
+            cache: SectionsCache::default(),
+        }
     }
 
     /// The keys view lists anew, so that a key the keybindings file has just rebound is named as it is bound now.
     pub fn relist(&mut self, bindings: &Keys) {
         if let Kind::Keys { from, listed } = &mut self.kind {
-            *listed = keys::listed(from, bindings);
+            let next = keys::listed(from, bindings);
+            if *listed != next {
+                *listed = next;
+                self.rev = self.rev.wrapping_add(1);
+            }
         }
     }
 
@@ -232,6 +283,7 @@ impl Palette {
     }
 
     pub fn offered_mut(&mut self) -> &mut [Offered] {
+        self.rev = self.rev.wrapping_add(1);
         match &mut self.kind {
             Kind::Search { offered, .. } => offered,
             Kind::Keys { .. } => &mut [],
@@ -266,6 +318,7 @@ impl Palette {
         if current.is_empty() || self.answer.as_ref().is_some_and(|answer| !related(&answer.query)) {
             self.answer = None;
         }
+        self.rev = self.rev.wrapping_add(1);
     }
 
     /// The query folded, or nothing where only commands are asked for.
@@ -280,7 +333,9 @@ impl Palette {
     /// taken as asked, until [`Palette::found`] or [`Palette::not_searched`].
     pub fn to_ask(&mut self) -> Option<String> {
         if self.typed.trim().is_empty() || self.typed.starts_with(ACTIONS_ONLY) || self.is_keys() {
-            self.answer = None;
+            if self.answer.take().is_some() {
+                self.rev = self.rev.wrapping_add(1);
+            }
             self.asked = None;
             return None;
         }
@@ -292,6 +347,7 @@ impl Palette {
     pub fn found(&mut self, threads: Vec<FoundThread>, messages: Vec<FoundMessage>) {
         if let Some(query) = self.asked.take() {
             self.answer = Some(Answer { query, threads, messages });
+            self.rev = self.rev.wrapping_add(1);
         }
     }
 
@@ -316,6 +372,116 @@ impl Palette {
 
     /// Each heading with its rows, in the order shown.
     pub fn sections(&self, list: &dyn Listing) -> Vec<Section> {
+        self.with_sections(list, |sections| sections.to_vec())
+    }
+
+    fn with_sections<R>(&self, list: &dyn Listing, f: impl FnOnce(&[Section]) -> R) -> R {
+        self.ensure_sections(list);
+        let cache = self.cache.0.borrow();
+        let sections = &cache.as_ref().expect("populated above").sections;
+        f(sections)
+    }
+
+    fn with_selected<R>(&self, list: &dyn Listing, f: impl FnOnce(Option<&Choice>) -> R) -> R {
+        self.with_sections(list, |sections| {
+            let mut flat = sections.iter().flat_map(|(_, choices)| choices.iter());
+            let selected = match self.chosen {
+                Some(chosen) => flat.find(|choice| self.choice_key(choice, list) == chosen),
+                None => flat.next(),
+            };
+            f(selected)
+        })
+    }
+
+    fn ensure_sections(&self, list: &dyn Listing) {
+        let unused = self.is_keys() || self.typed.starts_with(ACTIONS_ONLY);
+        if unused {
+            if self
+                .cache
+                .0
+                .borrow()
+                .as_ref()
+                .is_some_and(|cached| cached.rev == self.rev && cached.list_key == ListKey::Unused)
+            {
+                return;
+            }
+            let sections = self.compute_sections(list, None, None);
+            *self.cache.0.borrow_mut() = Some(CachedSections { rev: self.rev, list_key: ListKey::Unused, sections });
+            return;
+        }
+        let machine = list.machine();
+        if let Some(stamp) = list.revision() {
+            let key = ListKey::Stamped(machine, stamp);
+            if self.cache.0.borrow().as_ref().is_some_and(|cached| cached.rev == self.rev && cached.list_key == key) {
+                return;
+            }
+            let sections = self.compute_sections(list, None, None);
+            *self.cache.0.borrow_mut() = Some(CachedSections { rev: self.rev, list_key: key, sections });
+            return;
+        }
+        // Fallback fingerprint for listings that do not track a monotonic revision.
+        let query_empty = fold_search_query(&self.typed).is_empty();
+        let listed = list.listed();
+        let pickable = (!query_empty).then(|| list.pickable());
+        let mut hasher = DefaultHasher::new();
+        listed.len().hash(&mut hasher);
+        if query_empty {
+            for (at, _) in &listed {
+                at.hash(&mut hasher);
+            }
+        } else {
+            for (at, thread) in &listed {
+                at.hash(&mut hasher);
+                if at.machine != machine {
+                    thread.title.hash(&mut hasher);
+                }
+            }
+            if let Some(pickable) = &pickable {
+                pickable.len().hash(&mut hasher);
+                for project in pickable {
+                    project.key.hash(&mut hasher);
+                    project.at.hash(&mut hasher);
+                    project.title.hash(&mut hasher);
+                    project.folder.hash(&mut hasher);
+                    project.on.hash(&mut hasher);
+                    project.names.hash(&mut hasher);
+                }
+            }
+            if let Some(answer) = &self.answer {
+                for found in &answer.threads {
+                    let at = ThreadAt::new(machine, found.thread);
+                    if let Some(summary) = list.summary(at) {
+                        true.hash(&mut hasher);
+                        summary.title.hash(&mut hasher);
+                        summary.project.hash(&mut hasher);
+                        if let Some(Head::Branch(branch)) = &summary.head {
+                            branch.hash(&mut hasher);
+                        }
+                        list.project_title(ProjectAt::new(machine, summary.project)).hash(&mut hasher);
+                    } else {
+                        false.hash(&mut hasher);
+                    }
+                }
+                for found in &answer.messages {
+                    let at = ThreadAt::new(machine, found.thread);
+                    list.summary(at).is_some().hash(&mut hasher);
+                }
+            }
+        }
+        let key = ListKey::Fingerprinted(machine, hasher.finish());
+        if self.cache.0.borrow().as_ref().is_some_and(|cached| cached.rev == self.rev && cached.list_key == key) {
+            return;
+        }
+        let sections = self.compute_sections(list, Some(listed), pickable);
+        *self.cache.0.borrow_mut() = Some(CachedSections { rev: self.rev, list_key: key, sections });
+    }
+
+    fn compute_sections<'a>(
+        &self,
+        list: &'a dyn Listing,
+        pre_listed: Option<Vec<(ThreadAt, &'a ThreadSummary)>>,
+        pre_pickable: Option<Vec<PickableProject>>,
+    ) -> Vec<Section> {
         let (offered, pages, first) = match &self.kind {
             Kind::Keys { listed, .. } => {
                 let matching = keys::matching(listed, &self.typed).into_iter();
@@ -324,7 +490,6 @@ impl Palette {
             }
             Kind::Search { offered, pages, first } => (offered, pages, first),
         };
-        let machine = list.machine();
         let (actions_only, query) = match self.typed.strip_prefix(ACTIONS_ONLY) {
             Some(query) => (true, query),
             None => (false, self.typed.as_str()),
@@ -344,7 +509,8 @@ impl Palette {
                 }
                 return vec![("Actions", actions)];
             }
-            let listed = list.listed();
+            let machine = list.machine();
+            let listed = pre_listed.unwrap_or_else(|| list.listed());
             let mut recent: Vec<ThreadAt> = listed
                 .iter()
                 .map(|(at, _)| *at)
@@ -364,43 +530,69 @@ impl Palette {
             let (quality, group, strong) = (matched.quality, matched.group_quality, matched.strong);
             Some((choice, Rank { quality, group, strong, whole: quality >= WHOLE_WORD }))
         };
-        let actions = |typos: bool, unavailable: bool| -> Vec<(Choice, Rank)> {
-            let matched = offered.iter().enumerate().filter_map(|(at, offered)| {
-                if offered.unavailable.is_some() != unavailable {
-                    return None;
-                }
-                if let Some(prefix) = query.strip_prefix('/') {
-                    let slash = crate::slash::OWN
+        let slash_prefix = query.strip_prefix('/');
+        let actions = |typos: bool| -> (ScoredRows, ScoredRows) {
+            let mut available = Vec::new();
+            let mut unavailable = Vec::new();
+            let mut named: Vec<&str> = Vec::new();
+            for (at, offered) in offered.iter().enumerate() {
+                let scored = if let Some(prefix) = slash_prefix {
+                    let Some(slash) = crate::slash::OWN
                         .iter()
-                        .find(|own| own.command == offered.command && own.name.starts_with(prefix))?;
-                    return terms(Choice::Command(at), &[&format!("/{}", slash.name)], false);
+                        .find(|own| own.command == offered.command && own.name.starts_with(prefix))
+                    else {
+                        continue;
+                    };
+                    terms(Choice::Command(at), &[&format!("/{}", slash.name)], false)
+                } else {
+                    let entry = entry_of(offered.command);
+                    named.clear();
+                    named.extend([offered.title, entry.hint, entry.name]);
+                    named.extend(offered.slash);
+                    named.extend(entry.keywords.iter().copied());
+                    terms(Choice::Command(at), &named, typos)
+                };
+                if let Some(row) = scored {
+                    if offered.unavailable.is_some() {
+                        unavailable.push(row);
+                    } else {
+                        available.push(row);
+                    }
                 }
-                let entry = entry_of(offered.command);
-                let named = [offered.title, entry.hint, entry.name]
-                    .into_iter()
-                    .chain(offered.slash)
-                    .chain(entry.keywords.iter().copied());
-                terms(Choice::Command(at), &named.collect::<Vec<_>>(), typos)
-            });
-            let pages = pages.iter().enumerate().filter(|_| !unavailable).filter_map(|(at, page)| {
-                let named = [page.name].into_iter().chain(page.words.iter().copied());
-                terms(Choice::Settings(at), &named.collect::<Vec<_>>(), typos)
-            });
-            matched.chain(pages).collect()
+            }
+            for (at, page) in pages.iter().enumerate() {
+                named.clear();
+                named.push(page.name);
+                named.extend(page.words.iter().copied());
+                if let Some(row) = terms(Choice::Settings(at), &named, typos) {
+                    available.push(row);
+                }
+            }
+            (available, unavailable)
         };
-        let projects = |typos: bool| -> Vec<(Choice, Rank)> {
-            let matched = list.pickable().into_iter().filter_map(|project| {
-                let names = project.names.clone();
-                let named: Vec<&str> = names.iter().map(String::as_str).collect();
-                terms(Choice::Project(Box::new(project)), &named, typos)
-            });
-            matched.collect()
+        let machine = list.machine();
+        let pickable = if actions_only { Vec::new() } else { pre_pickable.unwrap_or_else(|| list.pickable()) };
+        let projects = |typos: bool| -> ScoredRows {
+            let mut named: Vec<&str> = Vec::new();
+            pickable
+                .iter()
+                .filter_map(|project| {
+                    named.clear();
+                    named.extend(project.names.iter().map(String::as_str));
+                    let matched = score_search_terms(&query, &named, typos)?;
+                    let (quality, group, strong) = (matched.quality, matched.group_quality, matched.strong);
+                    Some((
+                        Choice::Project(Box::new(project.clone())),
+                        Rank { quality, group, strong, whole: quality >= WHOLE_WORD },
+                    ))
+                })
+                .collect()
         };
         // Matched here again, though the daemon found them, so that every group ranks by one measure and a thread found
         // for earlier typing drops out once it no longer matches.
         let found: &[FoundThread] = self.answer.as_ref().map_or(&[], |answer| &answer.threads);
-        let listed = list.listed();
-        let threads = |typos: bool| -> Vec<(Choice, Rank)> {
+        let listed = if actions_only { Vec::new() } else { pre_listed.unwrap_or_else(|| list.listed()) };
+        let threads = |typos: bool| -> ScoredRows {
             let matched = found.iter().filter_map(|found| {
                 let at = ThreadAt::new(machine, found.thread);
                 let summary = list.summary(at)?;
@@ -421,19 +613,19 @@ impl Palette {
                 .filter_map(|(at, thread)| terms(Choice::Thread(*at, None), &[&thread.title], typos));
             matched.chain(elsewhere).collect()
         };
-        let groups = |typos: bool| -> Vec<(&'static str, Vec<(Choice, Rank)>)> {
-            match actions_only {
-                true => vec![("Actions", actions(typos, false))],
-                false => {
-                    vec![("Actions", actions(typos, false)), ("Threads", threads(typos)), ("Projects", projects(typos))]
-                }
-            }
+        let groups = |typos: bool| -> (Vec<(&'static str, ScoredRows)>, ScoredRows) {
+            let (avail, unavail) = actions(typos);
+            let grouped = match actions_only {
+                true => vec![("Actions", avail)],
+                false => vec![("Actions", avail), ("Threads", threads(typos)), ("Projects", projects(typos))],
+            };
+            (grouped, unavail)
         };
-        let mut matched = groups(false);
+        let (mut matched, mut unavailable_rows) = groups(false);
         // Typo matches are noise beside a match at a word's start.
         let typos = !matched.iter().flat_map(|(_, rows)| rows).any(|(_, rank)| rank.strong);
         if typos {
-            matched = groups(true);
+            (matched, unavailable_rows) = groups(true);
         }
         matched.retain(|(_, rows)| !rows.is_empty());
         let mut matched: Vec<_> = matched.into_iter().map(|(heading, rows)| (heading, ranked(rows))).collect();
@@ -456,7 +648,7 @@ impl Palette {
                 (heading, rows)
             })
             .collect();
-        if !actions_only {
+        if !actions_only && self.answer.as_ref().is_some_and(|answer| !answer.messages.is_empty()) {
             let shown: Vec<ThreadAt> = sections
                 .iter()
                 .flat_map(|(_, rows)| rows)
@@ -474,7 +666,7 @@ impl Palette {
                 sections.push(("In messages", messages));
             }
         }
-        let unavailable: Vec<_> = ranked(actions(typos, true)).into_iter().map(|(choice, _)| choice).collect();
+        let unavailable: Vec<_> = ranked(unavailable_rows).into_iter().map(|(choice, _)| choice).collect();
         if !unavailable.is_empty() {
             sections.push(("Unavailable", unavailable));
         }
@@ -483,7 +675,7 @@ impl Palette {
 
     /// Every row, in the order shown.
     pub fn choices(&self, list: &dyn Listing) -> Vec<Choice> {
-        self.sections(list).into_iter().flat_map(|(_, choices)| choices).collect()
+        self.with_sections(list, |sections| sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect())
     }
 
     pub fn choice_key(&self, choice: &Choice, list: &dyn Listing) -> ChoiceKey {
@@ -506,24 +698,54 @@ impl Palette {
     }
 
     pub fn selected(&self, list: &dyn Listing) -> Option<Choice> {
-        let choices = self.choices(list);
-        let at = self.at(&choices, list)?;
-        choices.into_iter().nth(at)
+        self.with_selected(list, |choice| choice.cloned())
     }
 
     /// The row above the chosen one is chosen, or the first.
     pub fn up(&mut self, list: &dyn Listing) {
-        let choices = self.choices(list);
-        let at = self.at(&choices, list);
-        let before = at.and_then(|at| choices.get(at.checked_sub(1)?)).or(choices.first());
-        self.chosen = before.map(|choice| self.choice_key(choice, list));
+        let next = self.with_sections(list, |sections| {
+            let mut flat = sections.iter().flat_map(|(_, choices)| choices.iter());
+            let first = flat.next()?;
+            let Some(chosen) = self.chosen else {
+                return Some(self.choice_key(first, list));
+            };
+            if self.choice_key(first, list) == chosen {
+                return Some(chosen);
+            }
+            let mut previous = first;
+            for choice in flat {
+                if self.choice_key(choice, list) == chosen {
+                    return Some(self.choice_key(previous, list));
+                }
+                previous = choice;
+            }
+            Some(self.choice_key(first, list))
+        });
+        self.chosen = next;
     }
 
     /// The row under the chosen one is chosen, or the last.
     pub fn down(&mut self, list: &dyn Listing) {
-        let choices = self.choices(list);
-        let next = self.at(&choices, list).map_or(0, |at| (at + 1).min(choices.len().saturating_sub(1)));
-        self.chosen = choices.get(next).map(|choice| self.choice_key(choice, list));
+        let next = self.with_sections(list, |sections| {
+            let mut flat = sections.iter().flat_map(|(_, choices)| choices.iter());
+            let first = flat.next()?;
+            let Some(chosen) = self.chosen else {
+                let target = flat.next().unwrap_or(first);
+                return Some(self.choice_key(target, list));
+            };
+            if self.choice_key(first, list) == chosen {
+                let target = flat.next().unwrap_or(first);
+                return Some(self.choice_key(target, list));
+            }
+            while let Some(choice) = flat.next() {
+                if self.choice_key(choice, list) == chosen {
+                    let target = flat.next().unwrap_or(choice);
+                    return Some(self.choice_key(target, list));
+                }
+            }
+            Some(self.choice_key(first, list))
+        });
+        self.chosen = next;
     }
 
     /// The row so known is chosen, as a pointer chooses it.
@@ -533,28 +755,30 @@ impl Palette {
 
     /// What comes of the chosen row: nothing for a command that cannot run, or a key of the keys view.
     pub fn chosen(&self, list: &dyn Listing) -> Option<Chosen> {
-        Some(match self.selected(list)? {
-            Choice::Command(at) => {
-                let offered = &self.offered()[at];
-                offered.unavailable.is_none().then_some(Chosen::Run(offered.command))?
-            }
-            Choice::Settings(at) => Chosen::Settings(at),
-            Choice::Project(project) => Chosen::Project { key: project.key, at: project.at },
-            Choice::Thread(thread, _) => Chosen::Open(thread),
-            Choice::Message(found) => {
-                let thread = ThreadAt::new(list.machine(), found.thread);
-                Chosen::Find { thread, item: found.item, find: found.find }
-            }
-            Choice::Key(..) => return None,
+        self.with_selected(list, |selected| {
+            Some(match selected? {
+                Choice::Command(at) => {
+                    let offered = &self.offered()[*at];
+                    offered.unavailable.is_none().then_some(Chosen::Run(offered.command))?
+                }
+                Choice::Settings(at) => Chosen::Settings(*at),
+                Choice::Project(project) => Chosen::Project { key: project.key, at: project.at },
+                Choice::Thread(thread, _) => Chosen::Open(*thread),
+                Choice::Message(found) => {
+                    let thread = ThreadAt::new(list.machine(), found.thread);
+                    Chosen::Find { thread, item: found.item, find: found.find.clone() }
+                }
+                Choice::Key(..) => return None,
+            })
         })
     }
 
     /// What the chosen command acts on, for the dialog's bar.
     pub fn target(&self, list: &dyn Listing) -> Option<String> {
-        match self.selected(list)? {
-            Choice::Command(at) => self.offered()[at].target.clone(),
+        self.with_selected(list, |selected| match selected? {
+            Choice::Command(at) => self.offered()[*at].target.clone(),
             _ => None,
-        }
+        })
     }
 
     /// The keys it names: enter goes unnamed while the chosen command cannot run.
@@ -562,8 +786,10 @@ impl Palette {
         if self.is_keys() {
             return KEYS_VIEW_HINTS;
         }
-        let blocked =
-            matches!(self.selected(list), Some(Choice::Command(at)) if self.offered()[at].unavailable.is_some());
+        let blocked = self.with_selected(
+            list,
+            |selected| matches!(selected, Some(Choice::Command(at)) if self.offered()[*at].unavailable.is_some()),
+        );
         if blocked { &HINTS[1..] } else { HINTS }
     }
 
@@ -631,5 +857,130 @@ pub fn field(found: &Found) -> &'static str {
     match found.field {
         HintField::Branch => "Branch: ",
         HintField::Project => "Project: ",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lithium_protocol::{ProjectId, ThreadId, ThreadPlace, ThreadState};
+
+    struct TestListing {
+        threads: Vec<(ThreadAt, ThreadSummary)>,
+        rev: Option<u64>,
+    }
+
+    impl TestListing {
+        fn push_thread(&mut self, id: u64, title: &str) {
+            let at = ThreadAt::new(Machine::HERE, ThreadId(id));
+            self.threads.push((
+                at,
+                ThreadSummary {
+                    id: at.id,
+                    project: ProjectId(1),
+                    started_by: None,
+                    agent: "codex".into(),
+                    folder: "/work".into(),
+                    title: title.into(),
+                    state: ThreadState::Idle,
+                    head: None,
+                    worktree: false,
+                    parent: None,
+                    handed_off_from: None,
+                    side_chat: false,
+                    unseen: false,
+                    place: ThreadPlace::default(),
+                    titling: false,
+                    pull_request: None,
+                    issue_keys: Vec::new(),
+                    tasks_running: 0,
+                    commands_running: 0,
+                    activity: Default::default(),
+                    remote_children: Vec::new(),
+                    active: None,
+                    allowed: Vec::new(),
+                },
+            ));
+            if let Some(rev) = &mut self.rev {
+                *rev += 1;
+            }
+        }
+    }
+
+    impl Listing for TestListing {
+        fn machine(&self) -> Machine {
+            Machine::HERE
+        }
+
+        fn summary(&self, at: ThreadAt) -> Option<&ThreadSummary> {
+            self.threads.iter().find(|(k, _)| *k == at).map(|(_, v)| v)
+        }
+
+        fn listed(&self) -> Vec<(ThreadAt, &ThreadSummary)> {
+            self.threads.iter().map(|(at, s)| (*at, s)).collect()
+        }
+
+        fn project_title(&self, _: ProjectAt) -> Option<String> {
+            None
+        }
+
+        fn pickable(&self) -> Vec<PickableProject> {
+            Vec::new()
+        }
+
+        fn name(&self, _: Machine) -> String {
+            "Here".into()
+        }
+
+        fn revision(&self) -> Option<u64> {
+            self.rev
+        }
+    }
+
+    #[test]
+    fn palette_cache_invalidates_on_mutations_and_listing_changes() {
+        let offered = vec![
+            Offered {
+                command: Command::NewThread,
+                title: "New thread",
+                key: None,
+                slash: None,
+                target: Some("workspace".into()),
+                unavailable: None,
+            },
+            Offered {
+                command: Command::Archive,
+                title: "Archive thread",
+                key: None,
+                slash: None,
+                target: None,
+                unavailable: Some("No thread open".into()),
+            },
+        ];
+        for initial_rev in [Some(1), None] {
+            let mut listing = TestListing { threads: Vec::new(), rev: initial_rev };
+            listing.push_thread(1, "Alpha work");
+            let mut palette = Palette::search(offered.clone(), Vec::new(), None);
+            assert_eq!(palette.sections(&listing).len(), 3);
+            assert_eq!(palette.target(&listing).as_deref(), Some("workspace"));
+            assert_eq!(palette.hints(&listing), HINTS);
+
+            palette.down(&listing);
+            assert_eq!(
+                palette.selected(&listing),
+                Some(Choice::Thread(ThreadAt::new(Machine::HERE, ThreadId(1)), None))
+            );
+
+            // Adding a thread must invalidate the cached sections for both stamped and unstamped listings.
+            listing.push_thread(2, "Beta work");
+            let recent = palette.sections(&listing);
+            assert_eq!(recent[1].1.len(), 2);
+
+            // Mutating offered via offered_mut must invalidate cached availability/hints.
+            palette.typed("archive");
+            assert_eq!(palette.hints(&listing), &HINTS[1..]);
+            palette.offered_mut()[1].unavailable = None;
+            assert_eq!(palette.hints(&listing), HINTS);
+        }
     }
 }
