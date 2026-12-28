@@ -19,7 +19,6 @@ use lithium_client::search::{
     self as searching, Choice, ChoiceKey, Chosen, KeyEntry, Palette, UNASSIGNED, beside, described, field, whose,
 };
 use opentui::input::KeyEvent;
-use opentui::layout::Length;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
@@ -204,8 +203,8 @@ impl Search {
         self.keys.set_text(keys);
         // The bar, the row typed in, the keys, and the notice while it shows.
         let room = usize::from(height).saturating_sub(2 + self.named.rows() + usize::from(!said.is_empty()));
-        // Keep the centered keys panel and its input in place as the results narrow.
-        self.rows.height(if self.palette.is_keys() { room.into() } else { Length::Auto });
+        // The panel is centered, so a fixed height keeps its input in place as the results narrow.
+        self.rows.height(room);
         self.rows.clear();
         let mut lines: Vec<(View, bool, Option<ChoiceKey>)> = Vec::new();
         for (heading, choices) in sections.iter().filter(|(_, choices)| !choices.is_empty()) {
