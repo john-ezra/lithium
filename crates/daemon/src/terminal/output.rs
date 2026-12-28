@@ -129,6 +129,7 @@ impl OutputRing {
         self.epoch += 1;
     }
 
+    /// Advances `cursor` on `Output` and `Resized`; leaves `cursor` unchanged on `Reset`, `Lagged`, and `Waiting`.
     pub(super) fn next(&self, cursor: &mut Cursor) -> Next {
         self.next_bounded(cursor, MAX_OUTPUT_FRAME)
     }
@@ -217,7 +218,6 @@ mod tests {
         ring.push(b"0123456789");
         let mut lagged = ring.cursor();
         ring.push(b"abcdef");
-        // Advance `VecDeque`'s internal head so subsequent pushes wrap across both slices.
         ring.push(b"1234");
         let mut at_tail = ring.cursor();
         ring.resize(A);
@@ -228,11 +228,19 @@ mod tests {
         assert_eq!(ring.next(&mut at_tail), Next::Output(b"GHIJKLMNOPQRSTUV".to_vec()));
         assert_eq!(ring.next(&mut at_tail), Next::Waiting);
 
-        // Push another partial chunk to verify reading across wrapped `(front, back)` slices.
-        let mut wrapped = ring.cursor();
+        // Push partial chunks so reads cover both the back-only and straddling `(front, back)` paths.
+        let mut back_only = ring.cursor();
         ring.push(b"wxyz012345");
-        assert!(!ring.bytes.as_slices().1.is_empty(), "expected VecDeque to wrap across two slices");
-        assert_eq!(ring.next(&mut wrapped), Next::Output(b"wxyz012345".to_vec()));
+        assert_eq!(ring.next(&mut back_only), Next::Output(b"wxyz012345".to_vec()));
+
+        let mut straddling = ring.cursor();
+        ring.push(b"abcdefghij");
+        let (front, back) = ring.bytes.as_slices();
+        let from = (straddling.offset - ring.tail) as usize;
+        let unread = (ring.head - straddling.offset) as usize;
+        assert!(!front.is_empty() && !back.is_empty());
+        assert!(from < front.len() && from + unread > front.len());
+        assert_eq!(ring.next(&mut straddling), Next::Output(b"abcdefghij".to_vec()));
 
         // Overflowing the resize marker cap without pushing bytes still flags lagged cursors.
         let mut resize_lagged = ring.cursor();

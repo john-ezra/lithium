@@ -327,6 +327,7 @@ impl Feed {
                 }
             };
             match throttle_until {
+                // Do not select on `changed`, which fires on every PTY write and would spin during a flood.
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
                 None => notified.await,
             }
