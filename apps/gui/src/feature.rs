@@ -54,11 +54,10 @@
 //!
 //! A dialog is a feature at [`Place::Dialog`] whose [`View::OWNERS`] name each kind of dialog it is shown as. Anything
 //! puts one up with [`Ask::PutUp`] and an [`Opening`] that says what it is to show, and the dialog sets itself up from
-//! that opening in [`View::opened`], and nowhere else. It goes with [`Ask::Close`], and however it goes, by asking, by
-//! another dialog put up or by the key that put it up, it lets go in [`View::put_away`] of what it held only while it
-//! showed, as a secret typed. The layer under it takes every click, so nothing behind a dialog can be reached while it
-//! is up. A confirmation, [`Ask::Confirm`], is drawn by the shell itself, with its named choices, and the view that
-//! asked hears [`Heard::Confirmed`] with the choice made if the user goes on.
+//! that opening in [`View::opened`], and nowhere else. The dialog can ask to close with [`Ask::Close`], or the shell
+//! can dismiss it, including on a click outside. Either way, [`View::put_away`] releases what it held only while open,
+//! such as a typed secret. When the shell shows a confirmation ([`Ask::Confirm`]), a click outside cancels just the
+//! confirmation. The view that asked hears [`Heard::Confirmed`] only if the user goes on.
 //!
 //! # Keys
 //!
@@ -645,10 +644,9 @@ pub trait View: Render + EventEmitter<Ask> + Sized + 'static {
     /// turned to another thread, which drops the view too. A side chat never used is deleted here.
     fn closed(&mut self, _cx: &mut Context<Self>) {}
 
-    /// A dialog is put away, whether it asked or the shell put another up or took the key that put it up: it lets go
-    /// here of what it held only while it showed, as something typed. A view in a pane is put away as it goes, as its
-    /// pane closes or the page turns from it, before the library is told what the window shows: it keeps here what the
-    /// user began that outlives it, as GPUI tells of its going only later.
+    /// A dialog releases what it held only while open, however it closed. A pane saves work that should survive
+    /// closing the pane or leaving the page here, before the library hears what the window shows. GPUI reports
+    /// the view's removal too late for that.
     fn put_away(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 

@@ -110,7 +110,7 @@ impl Shell {
 
     /// The user chose: what asked hears which, unless it was the first, which backs out, and what has the keys has
     /// them again.
-    fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn decided(&mut self, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Confirming { by, .. }) = self.confirming.take() else { return };
         match by {
             _ if choice == 0 => {}

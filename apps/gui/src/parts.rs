@@ -54,7 +54,7 @@ mod well;
 
 use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_ICON, SMALL_LINE, STROKE, STRONG, UNIT, round};
 use gpui::{
-    App, BoxShadow, Context, Div, Hsla, InteractiveElement, ParentElement, Pixels, SharedString, Stateful,
+    App, BoxShadow, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
     StatefulInteractiveElement, Styled, TextRun, Window, div, font, point, px, relative,
 };
 use lithium_client::limits::filled;
@@ -393,9 +393,9 @@ pub fn float_foot(cx: &App) -> Div {
         .rounded_b(round::FLOAT - HAIRLINE)
 }
 
-/// What dims the window under a [`float`] and keeps the pointer from it: it fills what it is put in, and lays what
-/// floats at the top of its middle.
-pub fn shade(id: &'static str, cx: &App) -> Stateful<Div> {
+/// The shade blocks clicks on the window beneath it. The whole panel, including its empty space and footer,
+/// blocks clicks on the shade.
+pub fn shade(id: &'static str, panel: impl IntoElement + InteractiveElement, cx: &App) -> Stateful<Div> {
     let scrim = Look::global(cx).tones.scrim;
-    div().id(id).occlude().absolute().inset_0().bg(scrim).flex().justify_center().items_start()
+    div().id(id).occlude().absolute().inset_0().bg(scrim).flex().justify_center().items_start().child(panel.occlude())
 }
