@@ -7,19 +7,23 @@
 //! - [`hint`] and [`hint_wide`]: a key and what it does, as a keys line names them.
 //! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
 //! - [`pill`]: a few words in an outline.
-//! - [`button`] and [`buttons`]: a button, filled where it is the one Enter takes, and a row of them.
-//! - [`row`]: a row of a list, with its tone under the pointer and its fill where it is set apart ([`Lit`], whose
-//!   [`Lit::ink`] is what an icon on the row is given).
+//! - [`button`], [`buttons`] and [`values`]: a button, filled where it is the one Enter takes, a row of them, and a
+//!   row of them that are a setting's values, the one in force told apart.
+//! - [`row`] and [`tall_row`]: a row of a list, with its tone under the pointer and its fill where it is set apart
+//!   ([`Lit`], whose [`Lit::ink`] is what an icon on the row is given and [`Lit::quiet`] what is said beside its
+//!   words), and one that holds more than a line.
 //! - [`rule`]: a hairline across.
+//! - [`field`]: the ground and edge of where typing goes.
 //! - [`meter`]: how much of something is used.
 //! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
-//! - [`float`], [`float_foot`] and [`shade`]: the surface of what floats over the window, the foot of one, and what
-//!   dims the window under it.
+//! - [`float`], [`float_head`], [`float_foot`] and [`shade`]: the surface of what floats over the window, the head
+//!   and the foot of one, and what dims the window under it.
 //! - [`mark`] and [`small_mark`]: how a thread stands.
 //!
 //! GPUI clips to rectangles, never to a rounded corner, so each rounded part that holds others says beside it what
 //! keeps a square corner from showing past its round one.
 
+mod field;
 mod icons;
 mod pane;
 mod standing;
@@ -32,6 +36,7 @@ use gpui::{
 use lithium_client::limits::filled;
 use lithium_client::palette::Tone;
 
+pub use field::field;
 pub use icons::{Icon, Icons, icon, small_icon};
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
@@ -129,9 +134,15 @@ pub fn pill(cx: &App) -> Div {
         .whitespace_nowrap()
 }
 
-/// A button. The one Enter takes is `taken`, filled in the accent; any other is outlined and quiet until the pointer
-/// is on it. Its label is added to it, and an icon before that where it has one, in the color of its words.
-pub fn button(taken: bool, cx: &App) -> Div {
+/// How strongly the button of a value in force is filled, of the fill of the one Enter takes.
+const IN_FORCE: f32 = 0.5;
+
+/// A button, lit as it stands among those beside it. The one Enter takes ([`Lit::Marked`], or a plain `true`) is
+/// filled in the accent. The value in force ([`Lit::Chosen`]) is filled half as strongly, so that where the keys are
+/// on another it tells from that one and from the rest. Any other is outlined and quiet until the pointer is on it,
+/// and one that does nothing as things stand ([`Lit::Off`]) stays quiet under it. Its label is added to it, and an
+/// icon before that where it has one, in the color of its words.
+pub fn button(lit: impl Into<Lit>, cx: &App) -> Div {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
     let button = div()
@@ -144,12 +155,16 @@ pub fn button(taken: bool, cx: &App) -> Div {
         .rounded(round::ROW)
         .border(HAIRLINE)
         .text_size(SMALL)
-        .whitespace_nowrap()
-        .cursor_pointer();
-    match taken {
-        true => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill).font_weight(STRONG),
-        false => button.border_color(tones.edge).text_color(colors.foreground).hover(|button| button.bg(tones.hover)),
-    }
+        .whitespace_nowrap();
+    let ink = colors.foreground;
+    let button = match lit.into() {
+        Lit::Marked => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill).font_weight(STRONG),
+        // Its edge is left clear, since a second coat of a thinned fill would show as a line about it.
+        Lit::Chosen => button.border_color(gpui::transparent_black()).bg(colors.fill.opacity(IN_FORCE)).text_color(ink),
+        Lit::No => button.border_color(tones.edge).text_color(ink).hover(|button| button.bg(tones.hover)),
+        Lit::Off => return button.border_color(tones.line).text_color(tones.note),
+    };
+    button.cursor_pointer()
 }
 
 /// A [`button`] for each choice, side by side, the one `taken` filled. A click on one tells `clicked` which, counted
@@ -160,12 +175,29 @@ pub fn buttons<V: 'static>(
     clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
     cx: &mut Context<V>,
 ) -> Div {
+    values(labels, taken, None, clicked, cx)
+}
+
+/// [`buttons`] that are a setting's values: the one `in_force`, if any is, is told apart where the keys are on
+/// another.
+pub fn values<V: 'static>(
+    labels: impl IntoIterator<Item = impl Into<SharedString>>,
+    taken: Option<usize>,
+    in_force: Option<usize>,
+    clicked: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + Clone + 'static,
+    cx: &mut Context<V>,
+) -> Div {
     let buttons: Vec<Stateful<Div>> = labels
         .into_iter()
         .enumerate()
         .map(|(at, label)| {
             let clicked = clicked.clone();
-            button(taken == Some(at), cx)
+            let lit = match () {
+                () if taken == Some(at) => Lit::Marked,
+                () if in_force == Some(at) => Lit::Chosen,
+                () => Lit::No,
+            };
+            button(lit, cx)
                 .child(label.into())
                 .id(("button", at))
                 .on_click(cx.listener(move |view, _, window, cx| clicked(view, at, window, cx)))
@@ -174,17 +206,24 @@ pub fn buttons<V: 'static>(
     div().flex().flex_wrap().gap(UNIT * 2.).children(buttons)
 }
 
-/// How a row stands among the rows of its list.
+/// How a row stands among the rows of its list, or a button among those beside it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Lit {
     /// As the rest.
     No,
-    /// The one open or in force: the thread on the page, the file shown.
+    /// The one open or in force: the thread on the page, the file shown, the value a setting has.
     Chosen,
     /// The one the keys are on, which Enter takes.
     Marked,
     /// One that does nothing as things stand: quiet, and unmoved by the pointer.
     Off,
+}
+
+/// Of a button that is told only whether it is the one Enter takes.
+impl From<bool> for Lit {
+    fn from(taken: bool) -> Self {
+        if taken { Lit::Marked } else { Lit::No }
+    }
 }
 
 impl Lit {
@@ -198,16 +237,36 @@ impl Lit {
             Lit::Off => look.tones.note,
         }
     }
+
+    /// What is said beside the words of a row lit so is drawn in: a note's tone, and on the row the keys are on a
+    /// label's, since a note does not read on that row's fill.
+    pub fn quiet(self, cx: &App) -> Hsla {
+        let look = Look::global(cx);
+        match self {
+            Lit::Marked => look.colors.muted,
+            Lit::No | Lit::Chosen | Lit::Off => look.tones.note,
+        }
+    }
 }
 
 /// A row of a list: its height, its rounding and the room at its sides, its words in the tone of a row at rest and
 /// its ground lit under the pointer; set apart, its words in the foreground on a fill. It lays what it holds in a
 /// line, an icon's gap apart.
 pub fn row(lit: Lit, cx: &App) -> Div {
+    lighted(div().h(ROW).flex().items_center().gap(UNIT * 2.), lit, cx)
+}
+
+/// A [`row`] that holds more than a line, such as a name with what was found of it under it: rounded and lit as a
+/// row, with a row's room at its sides, and as tall as its lines, which it lays one under another.
+pub fn tall_row(lit: Lit, cx: &App) -> Div {
+    lighted(div().flex().flex_col(), lit, cx)
+}
+
+/// A row's sides and rounding, and its ink and ground lit so.
+fn lighted(row: Div, lit: Lit, cx: &App) -> Div {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
-    let row = div().h(ROW).px(UNIT * 2.).flex().items_center().gap(UNIT * 2.).rounded(round::ROW);
-    let row = row.text_color(lit.ink(cx));
+    let row = row.px(UNIT * 2.).rounded(round::ROW).text_color(lit.ink(cx));
     match lit {
         Lit::No => row.hover(|row| row.bg(tones.hover)),
         Lit::Chosen => row.bg(tones.chosen),
@@ -235,8 +294,8 @@ pub fn meter(percent: u8, used: Tone, cx: &App) -> Div {
 ///
 /// It stands on whatever is under it, so nothing covers its corners for it. What it holds keeps inside them by
 /// standing clear of its edge: give it padding, as its rows and their rounding need anyway, and let what scrolls
-/// scroll in a box of its own inside that padding, never the surface itself. The one thing that runs edge to edge is
-/// its foot, which [`float_foot`] rounds to match.
+/// scroll in a box of its own inside that padding, never the surface itself. What runs edge to edge is its head and
+/// its foot, which [`float_head`] and [`float_foot`] round to match.
 pub fn float(cx: &App) -> Div {
     let tones = Look::global(cx).tones;
     let [wide, close] = tones.shadow;
@@ -253,6 +312,13 @@ pub fn float(cx: &App) -> Div {
         .border_color(tones.edge)
         .bg(tones.float)
         .shadow(vec![cast(wide, 28., 72.), cast(close, 4., 14.)])
+}
+
+/// The head of a [`float`], where it is titled: the float's margin at its sides, clear of its top edge, and its upper
+/// corners rounded to lie inside the float's own, a hairline in from them, as [`float_foot`]'s lower ones are. A
+/// ground it is given along the float's top so shows no square corner.
+pub fn float_head() -> Div {
+    div().flex_none().px(look::MARGIN).pt(UNIT * 3.).rounded_t(round::FLOAT - HAIRLINE)
 }
 
 /// The foot of a [`float`], where its keys are named: ruled off, on a ground a step apart, and its lower corners

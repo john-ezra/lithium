@@ -531,13 +531,13 @@ impl Settings {
             .items_center()
             .gap(MARGIN)
             .when(!name.is_empty(), |row| row.child(div().w(VALUES_NAME).flex_none().child(name.to_owned())))
-            .child(dialog::values(labels, chosen, in_force, clicked, cx))
+            .child(crate::parts::values(labels, chosen, in_force, clicked, cx))
             .child(div().text_color(colors.muted).child(said.to_owned()))
     }
 
     fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match line {
-            Line::Heading(text) => dialog::heading(text.clone()).into_any_element(),
+            Line::Heading(text) => dialog::heading(text.clone(), cx).into_any_element(),
             // What a setting is named, over its values and set in as they are, with where its value comes from.
             Line::Setting { name, source } => div()
                 .pl(MARGIN + UNIT * 5.)
@@ -558,9 +558,10 @@ impl Settings {
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
             Line::Choice { mark, name, said, chosen } => {
                 let mark = *mark;
+                let on = dialog::lit(Some(mark) == marked);
                 let (name, under) = match (mark, &self.within) {
-                    (Mark::Act(act), Some(page)) => page.row(act, name, said, window, cx),
-                    _ => (dialog::valued(*chosen, name.clone(), said.clone(), cx), Vec::new()),
+                    (Mark::Act(act), Some(page)) => page.row(act, name, said, on, window, cx),
+                    _ => (dialog::valued(on, *chosen, name.clone(), said.clone(), cx), Vec::new()),
                 };
                 dialog::row(("setting", at), Some(mark) == marked, name, None, cx)
                     .children(under)

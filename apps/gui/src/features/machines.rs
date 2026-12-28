@@ -266,7 +266,7 @@ impl Machines {
                 .into_any_element(),
             Line::Action { mark, chosen, name } => row(mark, *chosen, div().child(name.clone()).into_any_element(), cx),
             Line::Value { mark, chosen, in_force, name } => {
-                let name = dialog::valued(*in_force, name.clone(), "", cx).into_any_element();
+                let name = dialog::valued(dialog::lit(*chosen), *in_force, name.clone(), "", cx).into_any_element();
                 row(mark, *chosen, name, cx)
             }
             Line::Heading { cells, right } => {

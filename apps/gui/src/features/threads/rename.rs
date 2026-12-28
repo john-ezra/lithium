@@ -8,13 +8,13 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, KeyState, Opening, Place, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{Look, TEXT, UNIT};
+use crate::look::Look;
 use crate::shown::Showing;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
-    Render, Styled, Window, prelude::FluentBuilder,
+    Render, Styled, Window,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::InputState;
 use lithium_client::asking::{self, THREAD_CHANGED};
 use lithium_client::data::OrganizeAction;
 use lithium_client::machine::ThreadAt;
@@ -112,12 +112,9 @@ impl Feature for Rename {
 
 impl Render for Rename {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
-        let field = dialog::field(Input::new(&self.input).appearance(false), cx);
-        dialog::frame("Rename thread", None::<&str>, cx)
-            .text_size(TEXT)
-            .child(field)
-            .pb(UNIT * 2.)
-            .when_some(self.refused, |frame, refused| frame.child(dialog::said(refused, cx).text_color(colors.warning)))
+        let refused =
+            self.refused.map(|refused| dialog::said(refused, cx).pb_0().text_color(Look::global(cx).colors.warning));
+        let body = dialog::body().child(dialog::typed(&self.input, true, cx)).children(refused);
+        dialog::frame("Rename thread", None::<&str>, cx).child(body)
     }
 }

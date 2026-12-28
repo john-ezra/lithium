@@ -4,14 +4,9 @@
 //! dialog's own, read from the client library; this only draws them, and tells the dialog which choice was clicked.
 
 use crate::dialog;
-use crate::look::{Look, MARGIN, UNIT};
-use gpui::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, ScrollHandle, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
-
-/// The most the rows run down before they scroll.
-const TALL: gpui::Pixels = px(480.);
+use crate::look::{Look, UNIT};
+use gpui::{AnyElement, Context, Div, IntoElement, ScrollHandle, Stateful, StatefulInteractiveElement, Styled, Window};
+use gpui::{ParentElement as _, prelude::FluentBuilder as _};
 
 /// A row of the list, top down.
 pub enum Line {
@@ -49,10 +44,15 @@ pub fn rows<V: 'static>(
         .into_iter()
         .enumerate()
         .map(|(at, line)| match line {
-            Line::Heading(heading) => dialog::heading(heading).into_any_element(),
-            Line::Under(name) => dialog::heading(name).pl(MARGIN + UNIT * 2.).pt(UNIT).into_any_element(),
-            Line::Said(said) => dialog::note(said, cx).into_any_element(),
-            Line::Refused(said) => dialog::note(said, cx).text_color(colors.error).into_any_element(),
+            Line::Heading(heading) => dialog::heading(heading, cx).into_any_element(),
+            // Its name in the tone of a label, set in to where the names of its rows begin.
+            Line::Under(name) => dialog::heading(name, cx)
+                .pl(dialog::set_in())
+                .text_color(colors.muted)
+                .when(at > 0, |under| under.pt(UNIT))
+                .into_any_element(),
+            Line::Said(said) => dialog::note(said, cx).py(UNIT).into_any_element(),
+            Line::Refused(said) => dialog::note(said, cx).py(UNIT).text_color(colors.error).into_any_element(),
             Line::Choice { name, description, beside, chosen, on_cursor } => {
                 let number = choice;
                 choice += 1;
@@ -60,7 +60,7 @@ pub fn rows<V: 'static>(
                     cursor = Some(at);
                 }
                 let clicked = clicked.clone();
-                let name = dialog::valued(chosen, name, description, cx);
+                let name = dialog::valued(dialog::lit(on_cursor), chosen, name, description, cx);
                 dialog::row(("choice", number), on_cursor, name, beside.map(Into::into), cx)
                     .on_click(cx.listener(move |view, _, window, cx| clicked(view, number, window, cx)))
                     .into_any_element()
@@ -70,13 +70,5 @@ pub fn rows<V: 'static>(
     if follow && let Some(at) = cursor {
         scroll.scroll_to_item(at);
     }
-    div()
-        .id("rows")
-        .max_h(TALL)
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .pb(UNIT * 2.)
-        .flex()
-        .flex_col()
-        .children(drawn)
+    dialog::list("rows", scroll).children(drawn)
 }

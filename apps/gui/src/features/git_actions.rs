@@ -8,7 +8,8 @@ use crate::daemons::{Daemons, Link};
 use crate::dialog;
 use crate::feature::{Ask, Confirmation, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
-use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, SMALL, UNIT};
+use crate::look::{self, LINE, Look, MARGIN, SMALL, UNIT};
+use crate::parts::{self, Edge, Icon, Lit};
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -28,10 +29,9 @@ use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::git::GitResponse;
 
-/// The most the rows run down before they scroll.
-const TALL: gpui::Pixels = px(520.);
-/// The names of the folder's lines and the keys of the menu, in a column of their own.
+/// The names of the folder's lines, in a column of their own, and the keys of the menu in one.
 const NAMES: gpui::Pixels = px(64.);
+const KEYS: gpui::Pixels = px(56.);
 
 pub struct Actions {
     focus: FocusHandle,
@@ -284,7 +284,7 @@ impl Render for Actions {
         if self.actions.reviewing() {
             self.on_files = !self.message.read(cx).focus_handle(cx).is_focused(window);
         }
-        let colors = Look::global(cx).colors;
+        let (colors, tones) = (Look::global(cx).colors, Look::global(cx).tones);
         let snapshot = Daemons::global(cx).snapshot();
         let thread = self.thread.and_then(|at| snapshot.thread(at)).map(|of| of.thread());
         let title = thread.as_ref().map_or_else(String::new, |thread| look::one_line(&thread_title(thread)));
@@ -311,73 +311,50 @@ impl Render for Actions {
         rows.push(gap());
         if self.actions.reviewing() {
             rows.push(line(git_actions::REVIEW).text_color(colors.muted).into_any_element());
-            rows.push(gap());
         } else {
             for (at, row) in self.actions.menu().into_iter().enumerate() {
                 let key = row.key;
-                let item = div()
-                    .id(("menu", at))
-                    .px(MARGIN)
+                let on = if row.enabled { Lit::No } else { Lit::Off };
+                let name = div()
                     .flex()
-                    .gap(UNIT * 4.)
-                    .line_height(LINE)
-                    .text_color(if row.enabled { colors.foreground } else { colors.muted })
-                    .child(div().w(NAMES).flex_none().child(row.key))
-                    .child(div().flex_none().child(row.label))
-                    .child(div().flex_1().min_w_0().truncate().text_right().child(row.said))
-                    .when(row.enabled, |item| {
-                        item.cursor_pointer()
-                            .hover(|item| item.bg(colors.highlight))
-                            .on_click(cx.listener(move |this, _, window, cx| this.pressed(key, window, cx)))
-                    });
+                    .items_center()
+                    .child(div().w(KEYS).flex_none().flex().child(parts::keys(row.key, cx)))
+                    .child(div().min_w_0().truncate().child(row.label));
+                let item = dialog::row(("menu", at), on, name, Some(row.said.into()), cx).when(row.enabled, |item| {
+                    item.on_click(cx.listener(move |this, _, window, cx| this.pressed(key, window, cx)))
+                });
                 rows.push(item.into_any_element());
-            }
-            if self.actions.status().is_some() {
-                rows.push(gap());
             }
         }
         if let Some(files) = self.actions.files(self.on_files) {
-            let heading = div()
-                .px(MARGIN)
-                .flex()
-                .justify_between()
-                .line_height(LINE)
-                .text_color(colors.muted)
-                .child(files.heading)
-                .child(files.sums);
-            rows.push(heading.into_any_element());
+            let sums = div().flex_none().text_color(tones.note).child(files.sums);
+            rows.push(dialog::heading(files.heading, cx).flex().justify_between().child(sums).into_any_element());
             if files.rows.is_empty() {
-                rows.push(line("none").into_any_element());
+                rows.push(line("none").text_color(colors.muted).into_any_element());
             }
             let cursor = self.actions.cursor(self.on_files);
             let first = rows.len();
             for (at, file) in files.rows.into_iter().enumerate() {
-                let left_out = file.included == Some(false);
-                let check = file.included.map(|included| {
-                    div()
-                        .size(UNIT * 3.)
-                        .flex_none()
-                        .border(HAIRLINE)
-                        .border_color(if included { colors.accent } else { colors.muted })
-                        .when(included, |check| check.bg(colors.fill))
-                });
-                let row = div()
-                    .id(("file", at))
-                    .px(MARGIN)
+                let on = dialog::lit(file.on_cursor);
+                // A file the commit leaves out is told by its box and by its words, which are quiet.
+                let ink = if file.included == Some(false) { on.quiet(cx) } else { on.ink(cx) };
+                let ticked = file
+                    .included
+                    .map(|included| parts::icon(if included { Icon::Ticked } else { Icon::Unticked }, ink));
+                let name = div()
                     .flex()
                     .items_center()
-                    .gap(UNIT * 3.)
-                    .line_height(LINE)
-                    .when(file.on_cursor, |row| row.bg(colors.highlight))
-                    .text_color(if left_out { colors.muted } else { colors.foreground })
-                    .children(check)
-                    .child(div().flex_1().min_w_0().truncate().child(look::one_line(&file.path)))
-                    .child(div().flex_none().text_color(colors.muted).child(file.counts))
-                    .when(file.included.is_some(), |row| {
-                        row.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
-                            this.clicked_file(at, window, cx);
-                        }))
-                    });
+                    .gap(UNIT * 2.)
+                    .text_color(ink)
+                    .children(ticked)
+                    .child(div().min_w_0().truncate().child(look::one_line(&file.path)));
+                let row = dialog::row(("file", at), on, name, Some(file.counts.into()), cx);
+                let row = match file.included {
+                    Some(_) => row.on_click(cx.listener(move |this, _, window, cx| {
+                        this.clicked_file(at, window, cx);
+                    })),
+                    None => row.cursor_default(),
+                };
                 rows.push(row.into_any_element());
             }
             if let Some(at) = cursor.filter(|_| std::mem::take(&mut self.follow)) {
@@ -399,57 +376,47 @@ impl Render for Actions {
             line(text).pt(UNIT * 2.).text_color(color)
         });
         let message = self.actions.reviewing().then(|| {
+            let edge = if self.on_files { Edge::Rest } else { Edge::Keyed };
+            // The kit's field of several lines keeps room of its own about what is typed.
+            let typed = Textarea::new(&self.message).appearance(false);
             div()
+                .flex_none()
                 .px(MARGIN)
                 .pt(UNIT * 2.)
                 .flex()
                 .flex_col()
-                .gap(UNIT)
+                .gap(UNIT * 1.5)
                 .child(div().text_size(SMALL).text_color(colors.muted).child(git_actions::MESSAGE))
-                .child(
-                    div()
-                        .border(HAIRLINE)
-                        .border_color(colors.border)
-                        .px(UNIT * 2.)
-                        .py(UNIT)
-                        .child(Textarea::new(&self.message).appearance(false)),
-                )
+                .child(parts::field(edge, cx).child(typed))
         });
-        let body = div()
-            .id("git")
-            .max_h(TALL)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .flex()
-            .flex_col()
-            .text_size(look::TEXT)
-            .children(rows);
+        let body = dialog::list("git", &self.scroll).children(rows);
         dialog::frame(SharedString::from(look::one_line(&heading)), Some(SharedString::from(state)), cx)
             .track_focus(&self.focus)
             .child(body)
             .children(message)
             .children(said)
-            .child(div().h(MARGIN))
+            .child(div().flex_none().h(UNIT * 3.))
     }
 }
 
 /// A line of the folder's: its name, what it is, and at its right a warning.
 fn pair(name: &'static str, value: String, warning: Option<&'static str>, cx: &App) -> Div {
-    let colors = Look::global(cx).colors;
+    let look = Look::global(cx);
     div()
+        .flex_none()
         .px(MARGIN)
         .flex()
         .gap(UNIT * 4.)
         .line_height(LINE)
-        .child(div().w(NAMES).flex_none().text_color(colors.muted).child(name))
-        .child(div().flex_1().min_w_0().truncate().child(value))
-        .children(warning.map(|warning| div().flex_none().text_color(colors.warning).child(warning)))
+        .child(div().w(NAMES).flex_none().text_color(look.colors.muted).child(name))
+        .child(div().flex_1().min_w_0().truncate().text_color(look.tones.rest).child(value))
+        .children(warning.map(|warning| div().flex_none().text_color(look.colors.warning).child(warning)))
 }
 
 fn line(text: impl Into<SharedString>) -> Div {
-    div().px(MARGIN).line_height(LINE).child(text.into())
+    div().flex_none().px(MARGIN).line_height(LINE).child(text.into())
 }
 
 fn gap() -> AnyElement {
-    div().h(UNIT * 3.).into_any_element()
+    div().flex_none().h(UNIT * 2.).into_any_element()
 }

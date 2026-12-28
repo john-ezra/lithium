@@ -119,7 +119,7 @@ impl Setup {
             .border(HAIRLINE)
             .border_color(if self.on_waits { colors.border } else { colors.accent })
             .child(Input::new(&self.field).appearance(false));
-        let name = dialog::valued(self.waits, SETUP_WAITS, "", cx);
+        let name = dialog::valued(dialog::lit(self.on_waits), self.waits, SETUP_WAITS, "", cx);
         let waits = dialog::row("setup-waits", self.on_waits, name, None, cx).on_click(cx.listener(
             |settings: &mut Settings, _, window, cx| {
                 if let Some(setup) = settings.projects.setup_mut() {

@@ -78,18 +78,32 @@ icons! {
     Failed = lucide!("circle-x"),
     /// A file's pane.
     File = lucide!("file-text"),
+    /// A group of rows put away, which a click shows.
+    Folded = lucide!("chevron-right"),
+    /// A project, and a folder of a machine.
+    Folder = lucide!("folder"),
+    /// The value in force, among those a setting can take.
+    InForce = lucide!("check"),
     /// A pull request's pane.
     PullRequest = lucide!("git-pull-request"),
     /// The ring a working thread's arc turns on.
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
+    /// The field that finds among a dialog's rows as it is typed into.
+    Search = lucide!("search"),
     /// The button that opens Settings.
     Settings = lucide!("settings-2"),
     /// A terminal's pane, and a thread whose terminal is open.
     Terminal = lucide!("square-terminal"),
+    /// A file a commit takes, among those it may.
+    Ticked = lucide!("square-check"),
+    /// A group of rows shown, which a click puts away.
+    Unfolded = lucide!("chevron-down"),
     /// A thread whose standing is not known.
     Unknown = lucide!("circle-question-mark"),
     /// A thread with a reply not yet read.
     Unread = own!(r#"<circle cx="8" cy="8" r="3" fill="currentColor" stroke="none"/>"#),
+    /// A file a commit leaves out.
+    Unticked = lucide!("square"),
     /// The button that opens Usage.
     Usage = lucide!("chart-no-axes-column"),
     /// A thread that waits on others, or on a command it left running.

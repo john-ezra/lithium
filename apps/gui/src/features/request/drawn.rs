@@ -2,10 +2,10 @@
 //! in a block of the box's width with the warning's line down its left, as the terminal draws its panel.
 
 use super::Request;
-use crate::dialog;
 use crate::feature::Ask;
 use crate::keys::{self, Command};
 use crate::look::{LINE, Look, MARGIN, UNIT, one_line};
+use crate::parts;
 use crate::preferences;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -122,7 +122,7 @@ fn approval_drawn(
             let clicked = |request: &mut Request, at: usize, window: &mut Window, cx: &mut Context<Request>| {
                 request.point(at, window, cx)
             };
-            dialog::buttons(labels, approval.selected, clicked, cx).pt(UNIT * 2.).into_any_element()
+            parts::buttons(labels, approval.selected, clicked, cx).pt(UNIT * 2.).into_any_element()
         }
     };
     div().flex().flex_col().gap(UNIT).child(asks(title, cx)).children(details).child(answers)

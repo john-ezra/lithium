@@ -30,7 +30,7 @@ use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
     PageLayer, Routed, Shown, Stack, entry_of,
 };
-use crate::look::{self, HAIRLINE, LINE, Look, TEXT, UNIT};
+use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::parts::{self, Icon, Lit};
 use crate::shown::{PaneOf, Showing};
 use asks::Wanted;
@@ -811,7 +811,8 @@ impl Shell {
     }
 
     /// The layer over everything: the confirmation asked, or else the dialog shown, over a scrim that dims what it
-    /// covers and keeps the pointer from it.
+    /// covers and keeps the pointer from it. What floats on it stands clear of the window's edges, however small the
+    /// window.
     fn layer(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown: AnyElement = match self.confirmation(window, cx) {
             Some(confirmation) => confirmation.into_any_element(),
@@ -822,6 +823,8 @@ impl Shell {
         let layer = parts::shade("layer", cx)
             .when(self.welcoming, |layer| layer.bg(base))
             .pt(OVER_FROM)
+            .px(MARGIN)
+            .pb(MARGIN)
             .when(self.covers(), |layer| layer.p_0().items_stretch())
             .child(shown);
         Some(deferred(layer).with_priority(1).into_any_element())
