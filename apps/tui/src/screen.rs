@@ -387,6 +387,10 @@ pub fn build(
     });
     app.on_message({
         let screen = screen.clone();
+        move |cx, crate::diff_view::Colored: &crate::diff_view::Colored| screen.borrow_mut().marks.refresh(cx.app())
+    });
+    app.on_message({
+        let screen = screen.clone();
         move |cx, attach::Clipped(of, outcome): &attach::Clipped| {
             let mut screen = screen.borrow_mut();
             // Focus can move while the clipboard answers. Only the box that asked may take its image.

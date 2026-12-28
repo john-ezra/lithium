@@ -156,7 +156,7 @@ fn own_column(app: &App, char: char) -> bool {
     columns(app, char.encode_utf8(&mut [0; 4])) > 0
 }
 
-/// First valid cut in `from..limit` (with `limit <= text.len()`).
+/// First valid cut in `from..limit` (with `limit <= text.len()` and `text.is_char_boundary(limit)`).
 fn cut_at_or_after(app: &App, text: &str, from: usize, limit: usize) -> Option<usize> {
     if text.is_empty() || from >= limit {
         return None;
@@ -432,6 +432,7 @@ mod tests {
         let app = TestApp::new(80, 24);
         let cases = [
             ("Fix the flaky test", "Fix the flaky test"),
+            ("  foo   bar  ", "foo bar"),
             ("foo\n", "foo"),
             ("\nfoo", "foo"),
             ("foo\n\n\nbar", "foo bar"),

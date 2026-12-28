@@ -18,22 +18,34 @@ use lithium_client::diff::{
     self, DiffState, HunkLine, Kind, Marked, Moved, Number, SIDE_BY_SIDE_LEAST, Scrolled, Tone as Said,
 };
 use lithium_client::keys::Hint;
+use opentui::app::AppProxy;
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
 use opentui::syntax::{SyntaxTheme, filetype_for_path};
 use opentui::widget::DiffColors;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Range, RangeInclusive};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+
+/// Sent when a background diff syntax highlight finishes, so the screen refreshes the diff pane.
+pub struct Colored;
 
 /// Bounded LRU size for cached file syntax highlights.
 const COLOR_CACHE_LIMIT: usize = 32;
 
 /// Reclaim click-target storage on long non-drag scroll runs without rebuilding rows on every step.
 const CLICK_RESET_LIMIT: usize = 4096;
+
+#[derive(PartialEq)]
+struct DrawnStyle {
+    theme: Theme,
+    marked: Option<RangeInclusive<usize>>,
+    marks: bool,
+    layout_rev: u64,
+}
 
 /// It fills a pane of `room` under the pane's bar of one row and above the keys line `named`, whose rows it leaves.
 pub struct DiffView {
@@ -47,13 +59,15 @@ pub struct DiffView {
     mounted: Range<usize>,
     /// The mounted row widgets, matching `mounted` one-to-one so scrolling detaches only off-screen rows.
     mounted_views: VecDeque<View>,
-    /// Theme, marked range, and markability used to build `mounted_views`.
-    drawn_style: Option<(Theme, Option<RangeInclusive<usize>>, bool)>,
+    /// Theme, marked range, markability, and layout revision used to build `mounted_views`.
+    drawn_style: Option<DrawnStyle>,
     named: KeysLine,
     /// Each row of the change drawn is marked by the place of the line it shows, so that a click marks that line.
     change: Window<usize>,
     listed: Window<usize>,
     laid: Option<FileLayout>,
+    /// Bumped whenever `laid` or `laid.colored` changes, so `rows` is rebuilt lazily inside `draw_change`.
+    layout_rev: u64,
     colors: ColorCache,
     room: Room,
     /// Rows its pane keeps below the change.
@@ -77,18 +91,33 @@ impl ColorKey {
     }
 }
 
+struct ColorJob {
+    key: ColorKey,
+    hunks: String,
+    syntax: Arc<SyntaxTheme>,
+    proxy: AppProxy,
+}
+
 struct CompletedColors {
     key: ColorKey,
     syntax: Arc<SyntaxTheme>,
     colored: Arc<Vec<LineColors>>,
 }
 
+struct WorkerState {
+    /// Latest requested highlight job; replaces any unstarted earlier job so rapid file switches never build a backlog.
+    next: Option<ColorJob>,
+    /// Key and theme currently being highlighted by the worker thread, if any.
+    running: Option<(ColorKey, Arc<SyntaxTheme>)>,
+    closed: bool,
+}
+
 struct ColorCache {
     syntax: Arc<SyntaxTheme>,
     /// Most-recently-used entry at the back, bounded by [`COLOR_CACHE_LIMIT`].
     entries: Vec<(ColorKey, Arc<Vec<LineColors>>)>,
-    /// Keys currently being highlighted on a worker thread for `syntax`.
-    pending: HashSet<ColorKey>,
+    worker: Arc<(Mutex<WorkerState>, Condvar)>,
+    worker_started: bool,
     done_tx: mpsc::Sender<CompletedColors>,
     done_rx: mpsc::Receiver<CompletedColors>,
 }
@@ -96,14 +125,18 @@ struct ColorCache {
 impl ColorCache {
     fn new() -> Self {
         let (done_tx, done_rx) = mpsc::channel();
-        Self { syntax: theme::syntax(), entries: Vec::new(), pending: HashSet::new(), done_tx, done_rx }
+        let worker = Arc::new((Mutex::new(WorkerState { next: None, running: None, closed: false }), Condvar::new()));
+        Self { syntax: theme::syntax(), entries: Vec::new(), worker, worker_started: false, done_tx, done_rx }
     }
 
     fn sync_theme(&mut self, syntax: &Arc<SyntaxTheme>) {
         if !Arc::ptr_eq(&self.syntax, syntax) {
             self.syntax = Arc::clone(syntax);
             self.entries.clear();
-            self.pending.clear();
+            let mut state = self.worker.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.next.as_ref().is_some_and(|job| !Arc::ptr_eq(&job.syntax, syntax)) {
+                state.next = None;
+            }
         }
     }
 
@@ -124,17 +157,74 @@ impl ColorCache {
         self.entries.push((key, colored));
     }
 
-    fn take_completed(&mut self) -> Vec<ColorKey> {
-        let mut arrived = Vec::new();
+    /// Drains finished worker results into the bounded LRU cache. If `wanted` completed in this batch, returns it
+    /// directly and promotes it to MRU so a burst of completions cannot evict the currently visible file.
+    fn take_completed(&mut self, wanted: Option<&ColorKey>) -> Option<Arc<Vec<LineColors>>> {
+        let mut matched: Option<Arc<Vec<LineColors>>> = None;
         while let Ok(done) = self.done_rx.try_recv() {
             if !Arc::ptr_eq(&done.syntax, &self.syntax) {
                 continue;
             }
-            self.pending.remove(&done.key);
-            self.insert(done.key.clone(), done.colored);
-            arrived.push(done.key);
+            if wanted.is_some_and(|key| *key == done.key) {
+                matched = Some(Arc::clone(&done.colored));
+            }
+            self.insert(done.key, done.colored);
         }
-        arrived
+        if let (Some(key), Some(colored)) = (wanted, &matched) {
+            self.insert(key.clone(), Arc::clone(colored));
+        }
+        matched
+    }
+
+    fn schedule(&mut self, job: ColorJob) {
+        if !self.worker_started {
+            let shared = Arc::clone(&self.worker);
+            let tx = self.done_tx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let job = {
+                        let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        state.running = None;
+                        loop {
+                            if state.closed {
+                                return;
+                            }
+                            if let Some(job) = state.next.take() {
+                                state.running = Some((job.key.clone(), Arc::clone(&job.syntax)));
+                                break job;
+                            }
+                            state = shared.1.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let hunked = diff::hunked(&job.hunks);
+                    let colored = Arc::new(color_with_theme(&hunked, &job.key.path, &job.syntax));
+                    if tx.send(CompletedColors { key: job.key, syntax: job.syntax, colored }).is_err() {
+                        return;
+                    }
+                    let _ = job.proxy.send(Colored);
+                }
+            });
+            self.worker_started = true;
+        }
+        let mut state = self.worker.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.running.as_ref().is_some_and(|(key, syntax)| *key == job.key && Arc::ptr_eq(syntax, &job.syntax)) {
+            state.next = None;
+            return;
+        }
+        if state.next.as_ref().is_some_and(|queued| queued.key == job.key && Arc::ptr_eq(&queued.syntax, &job.syntax)) {
+            return;
+        }
+        state.next = Some(job);
+        self.worker.1.notify_one();
+    }
+}
+
+impl Drop for ColorCache {
+    fn drop(&mut self) {
+        let mut state = self.worker.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.next = None;
+        state.closed = true;
+        self.worker.1.notify_one();
     }
 }
 
@@ -226,6 +316,7 @@ impl DiffView {
             change,
             listed,
             laid: None,
+            layout_rev: 0,
             colors: ColorCache::new(),
             room: room.clone(),
             below: 0,
@@ -238,23 +329,18 @@ impl DiffView {
     pub fn take_colored(&mut self) -> bool {
         let syntax = theme::syntax();
         self.colors.sync_theme(&syntax);
-        let arrived = self.colors.take_completed();
-        if arrived.is_empty() {
-            return false;
-        }
-        let matching = self
+        let wanted = self
             .laid
             .as_ref()
             .filter(|laid| laid.colored.is_none() && Arc::ptr_eq(&laid.syntax, &syntax))
             .and_then(|laid| laid.color_key.as_ref())
-            .filter(|key| arrived.contains(key))
             .cloned();
-        if let Some(key) = matching
-            && let Some(colored) = self.colors.get(&key)
-            && let Some(laid) = &mut self.laid
-        {
+        let Some(colored) = self.colors.take_completed(wanted.as_ref()) else {
+            return false;
+        };
+        if let Some(laid) = &mut self.laid {
             laid.colored = Some(colored);
-            self.clear_rows();
+            self.layout_rev += 1;
             return true;
         }
         false
@@ -270,6 +356,7 @@ impl DiffView {
     /// What it has laid out is laid out again as it next draws, as the diff it was laid out from may have changed.
     pub fn laid_again(&mut self) {
         self.laid = None;
+        self.layout_rev += 1;
     }
 
     pub fn leave_below(&mut self, rows: usize) {
@@ -460,9 +547,10 @@ impl DiffView {
 
     /// Lays the change out first if it has not been for this width and way, and these comments.
     fn chosen_rows(&mut self, app: &App, diff: &DiffState) -> usize {
-        self.take_colored();
         let Some(file) = diff.chosen_file() else {
-            self.laid = None;
+            if self.laid.take().is_some() {
+                self.layout_rev += 1;
+            }
             return 0;
         };
         let chosen = diff.chosen();
@@ -483,13 +571,20 @@ impl DiffView {
                     laid.syntax = syntax;
                     laid.colored = colored;
                 }
-                self.clear_rows();
+                self.layout_rev += 1;
             }
             return self.laid.as_ref().map_or(0, |laid| laid.rows.len());
         }
-        let (color_key, colored) = self.resolve_colors(app, file, &syntax);
-        self.clear_rows();
+        // Reuse already-resolved colors when only layout inputs changed for the same file and theme, so an LRU
+        // eviction cannot drop colors during resize, side-by-side toggle, or comment edits.
+        let reused = self
+            .laid
+            .take()
+            .filter(|laid| laid.file == chosen && Arc::ptr_eq(&laid.syntax, &syntax) && laid.colored.is_some())
+            .map(|laid| (laid.color_key, laid.colored));
+        let (color_key, colored) = reused.unwrap_or_else(|| self.resolve_colors(app, file, &syntax));
         self.laid = Some(lay_out(app, file, chosen, (width, side_by_side), color_key, syntax, colored, comments));
+        self.layout_rev += 1;
         self.laid.as_ref().map_or(0, |laid| laid.rows.len())
     }
 
@@ -506,23 +601,18 @@ impl DiffView {
             return (None, Some(Arc::new(Vec::new())));
         }
         let key = ColorKey::of(&file.path, hunks);
+        if let Some(arrived) = self.colors.take_completed(Some(&key)) {
+            return (Some(key), Some(arrived));
+        }
         if let Some(cached) = self.colors.get(&key) {
             return (Some(key), Some(cached));
         }
-        if self.colors.pending.insert(key.clone()) {
-            let proxy = app.proxy();
-            let tx = self.colors.done_tx.clone();
-            let hunks = hunks.clone();
-            let syntax = Arc::clone(syntax);
-            let worker_key = key.clone();
-            std::thread::spawn(move || {
-                let hunked = diff::hunked(&hunks);
-                let colored = Arc::new(color_with_theme(&hunked, &worker_key.path, &syntax));
-                if tx.send(CompletedColors { key: worker_key, syntax, colored }).is_ok() {
-                    let _ = proxy.send(crate::picture::Wanted);
-                }
-            });
-        }
+        self.colors.schedule(ColorJob {
+            key: key.clone(),
+            hunks: hunks.clone(),
+            syntax: Arc::clone(syntax),
+            proxy: app.proxy(),
+        });
         (Some(key), None)
     }
 
@@ -535,6 +625,7 @@ impl DiffView {
     }
 
     fn draw_change(&mut self, app: &App, diff: &DiffState, room: usize) {
+        self.take_colored();
         if self.chosen_rows(app, diff) == 0 {
             self.clear_rows();
             return;
@@ -547,7 +638,8 @@ impl DiffView {
         let last = laid.rows.iter().rposition(showing);
         let mark = at.zip(first.zip(last)).map(|(at, (first, last))| (at, first..last + 1));
         self.shown = self.change.range(laid.rows.len(), room, mark);
-        let style = (app.theme(), marked.clone(), diff.marks());
+        let style =
+            DrawnStyle { theme: app.theme(), marked: marked.clone(), marks: diff.marks(), layout_rev: self.layout_rev };
         if self.drawn_style.as_ref() != Some(&style) {
             self.clear_rows();
             self.drawn_style = Some(style);

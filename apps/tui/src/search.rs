@@ -198,25 +198,12 @@ impl Search {
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect();
         let selected = self.palette.at(&choices, list).map(|at| &choices[at]);
         let chosen = selected.map(|choice| self.palette.choice_key(choice, list));
-        let target = match selected {
-            Some(Choice::Command(at)) => self.palette.offered()[*at].target.as_deref(),
-            _ => None,
-        };
+        let target = self.palette.target_of(selected);
         let status = one_line(app, down.or(target).unwrap_or_default());
         self.status.set_text(cut_end(app, &status, inside.saturating_sub(columns(app, title) + 1)));
         let said = self.palette.said().unwrap_or_default().to_owned();
         self.notice.visible(!said.is_empty()).set_text(cut_end(app, &one_line(app, &said), inside));
-        let hints = if self.palette.is_keys() {
-            self.palette.hints(list).to_vec()
-        } else {
-            let blocked =
-                matches!(selected, Some(Choice::Command(at)) if self.palette.offered()[*at].unavailable.is_some());
-            if blocked {
-                vec![Hint::own("esc", "back"), Hint::own("↑↓", "choose")]
-            } else {
-                vec![Hint::own("enter", "open"), Hint::own("esc", "back"), Hint::own("↑↓", "choose")]
-            }
-        };
+        let hints = self.palette.hints_of(selected).to_vec();
         let keys = match self.palette.is_keys() {
             true => self.named.beside(app, &hints, usize::from(width)),
             false => self.named.row(app, hints, usize::from(width)),
@@ -627,7 +614,9 @@ mod tests {
 
         // Click on the visible row for Thread item 16 to verify virtualized click targets match.
         let y = scrolled.lines().position(|line| line.contains("Thread item 16")).unwrap() as u16;
-        let x = scrolled.lines().nth(usize::from(y)).unwrap().find("Thread item 16").unwrap() as u16;
+        let line = scrolled.lines().nth(usize::from(y)).unwrap();
+        let byte_idx = line.find("Thread item 16").unwrap();
+        let x = crate::fit::columns(app.app(), &line[..byte_idx]) as u16;
         app.click(x, y);
         settled(&app);
         assert!(

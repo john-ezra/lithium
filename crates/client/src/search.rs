@@ -551,8 +551,13 @@ impl Palette {
 
     /// What the chosen command acts on, for the dialog's bar.
     pub fn target(&self, list: &dyn Listing) -> Option<String> {
-        match self.selected(list)? {
-            Choice::Command(at) => self.offered()[at].target.clone(),
+        self.target_of(self.selected(list).as_ref()).map(str::to_owned)
+    }
+
+    /// What `choice` acts on, where the caller already selected it from [`Self::sections`].
+    pub fn target_of(&self, choice: Option<&Choice>) -> Option<&str> {
+        match choice? {
+            Choice::Command(at) => self.offered()[*at].target.as_deref(),
             _ => None,
         }
     }
@@ -562,8 +567,15 @@ impl Palette {
         if self.is_keys() {
             return KEYS_VIEW_HINTS;
         }
-        let blocked =
-            matches!(self.selected(list), Some(Choice::Command(at)) if self.offered()[at].unavailable.is_some());
+        self.hints_of(self.selected(list).as_ref())
+    }
+
+    /// The keys it names for `choice`, where the caller already selected it from [`Self::sections`].
+    pub fn hints_of(&self, choice: Option<&Choice>) -> &'static [Hint] {
+        if self.is_keys() {
+            return KEYS_VIEW_HINTS;
+        }
+        let blocked = matches!(choice, Some(Choice::Command(at)) if self.offered()[*at].unavailable.is_some());
         if blocked { &HINTS[1..] } else { HINTS }
     }
 

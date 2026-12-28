@@ -571,12 +571,16 @@ mod tests {
     fn background_highlighting_colors_diff_and_caches_across_file_switches() {
         use std::time::Duration;
 
-        let rs_a = "@@ -1,3 +1,4 @@\n-fn alpha() {}\n+fn alpha() {\n+    let msg = \"hello\";\n+}\n";
+        let mut rs_a = String::from("@@ -1,3 +1,34 @@\n-fn alpha_top() {}\n+fn alpha_top() {\n");
+        for i in 1..=30 {
+            rs_a.push_str(&format!("+    let step_{i:02}: usize = {i};\n"));
+        }
+        rs_a.push_str("+    let tail_msg = \"bottom\";\n+}\n+pub fn alpha_bottom() {}\n");
         let rs_b = "@@ -1,3 +1,4 @@\n-pub struct Beta;\n+pub struct Beta {\n+    pub count: usize,\n+}\n";
         let diff = Diff {
             since: Since::Started("abc1234".to_owned()),
             files: vec![
-                file("src/alpha.rs", Change::Modified, Some((3, 1)), hunks(rs_a)),
+                file("src/alpha.rs", Change::Modified, Some((34, 1)), hunks(&rs_a)),
                 file("src/beta.rs", Change::Modified, Some((3, 1)), hunks(rs_b)),
             ],
             cut: vec![],
@@ -596,10 +600,15 @@ mod tests {
             }
             false
         };
+        let has_marked_gutter = || {
+            let frame = app.render();
+            let fill_bg = crate::theme::fill().ground;
+            (0..frame.height).any(|y| (0..frame.width).any(|x| frame.cell(x, y).is_some_and(|cell| cell.bg == fill_bg)))
+        };
 
         // Background worker must deliver syntax colors to alpha.rs.
         assert!(
-            app.wait_until(Duration::from_secs(3), || has_syntax_color("fn alpha")),
+            app.wait_until(Duration::from_secs(3), || has_syntax_color("fn alpha_top")),
             "alpha.rs never received syntax colors:\n{}",
             settled(&app)
         );
@@ -615,18 +624,36 @@ mod tests {
         // Switch back to alpha.rs: must be colored IMMEDIATELY on the very first settled frame (LRU cache hit).
         app.press("shift+tab");
         settled(&app);
-        assert!(has_syntax_color("fn alpha"), "alpha.rs was not served from LRU color cache on switch back");
+        assert!(has_syntax_color("fn alpha_top"), "alpha.rs was not served from LRU color cache on switch back");
 
-        // Incremental scroll down and up keeps content and line marking accurate.
-        app.press("down");
-        app.press("up");
-        let after_scroll = settled(&app);
-        assert!(after_scroll.contains("fn alpha"), "{after_scroll}");
-        assert!(has_syntax_color("fn alpha"), "alpha.rs lost syntax colors after scrolling");
+        // Scroll past the 24-row viewport: top lines scroll off and newly mounted bottom lines appear colored.
+        for _ in 0..25 {
+            app.press("down");
+        }
+        let scrolled_down = settled(&app);
+        assert!(!scrolled_down.contains("alpha_top"), "alpha_top should have scrolled off:\n{scrolled_down}");
+        assert!(scrolled_down.contains("alpha_bottom"), "alpha_bottom should be visible:\n{scrolled_down}");
+        assert!(has_syntax_color("pub fn alpha_bottom"), "newly exposed bottom row lacked syntax colors");
+
+        // Scroll back up to top: top rows re-mount with syntax colors intact.
+        for _ in 0..25 {
+            app.press("up");
+        }
+        let scrolled_up = settled(&app);
+        assert!(scrolled_up.contains("alpha_top"), "alpha_top should return after scrolling up:\n{scrolled_up}");
+        assert!(has_syntax_color("fn alpha_top"), "alpha_top lost syntax colors after scrolling back up");
+
+        // Pressing `c` starts line marking and repaints the marked gutter; `escape` clears it.
+        app.press("c");
+        settled(&app);
+        assert!(has_marked_gutter(), "line marking did not repaint gutter");
+        app.press("escape");
+        settled(&app);
+        assert!(!has_marked_gutter(), "clearing line marking left stale gutter paint");
 
         // Reloading with modified hunks must re-highlight the changed file rather than reusing stale colors.
         app.press("r");
-        let rs_a_updated = "@@ -1,3 +1,4 @@\n-fn alpha() {}\n+pub fn gamma() {\n+    let msg = \"updated\";\n+}\n";
+        let rs_a_updated = "@@ -1,3 +1,4 @@\n-fn alpha_top() {}\n+pub fn gamma() {\n+    let msg = \"updated\";\n+}\n";
         let updated_diff = Diff {
             since: Since::Started("abc1234".to_owned()),
             files: vec![
