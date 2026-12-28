@@ -9,26 +9,29 @@ name=$(basename "$root")
 # macOS keeps a permission, such as reaching ~/Documents, against an app's signing identity as well as its identifier.
 # The linker's ad hoc signature names each program by a hash of its build, so every upgrade would be a stranger to it.
 if [ "$(uname -s)" = Darwin ]; then
-    app="$root/lib/Lithium.app"
-    dylib="$root/lib/opentui/libopentui.dylib"
     if [ -n "${LITHIUM_MAC_SIGN_IDENTITY:-}" ]; then
         set -- --sign "$LITHIUM_MAC_SIGN_IDENTITY" --options runtime --timestamp
     else
         echo "package: LITHIUM_MAC_SIGN_IDENTITY is not set, so the programs are signed ad hoc" >&2
         set -- --sign -
     fi
-    signable="$root/bin/lithium"
-    if [ -f "$root/bin/lithium" ]; then
-        codesign --force "$@" "$dylib"
-        codesign --force "$@" --identifier lithium --entitlements bin/package.entitlements "$root/bin/lithium"
-    fi
-    if [ -d "$app" ]; then
-        codesign --force "$@" --entitlements bin/package.entitlements "$app"
-        signable=$app
-    fi
+    # A package's code is its libraries, the bare programs in bin, and its apps, signed in that order because an app's
+    # signature seals the library inside it. A link in bin leads to a program that an app's signature covers.
+    code=$(find "$root" -type f -name '*.dylib'; find "$root/bin" -type f; find "$root" -type d -name '*.app')
+    while IFS= read -r item; do
+        case "$item" in
+            *.dylib) codesign --force "$@" "$item" ;;
+            *.app) codesign --force "$@" --entitlements bin/package.entitlements "$item" ;;
+            *) codesign --force "$@" --identifier "$(basename "$item")" --entitlements bin/package.entitlements \
+                "$item" ;;
+        esac
+        signed=$item
+    done <<CODE
+$code
+CODE
 
     profile=${LITHIUM_MAC_NOTARY_PROFILE:-}
-    if ! codesign -dvv "$signable" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
+    if ! codesign -dvv "$signed" 2>&1 | grep -q '^Authority=Developer ID Application:'; then
         if [ -n "$profile" ]; then
             echo "package: notarization requires a Developer ID Application identity" >&2
             exit 1
@@ -36,14 +39,11 @@ if [ "$(uname -s)" = Darwin ]; then
     elif [ -z "$profile" ]; then
         echo "package: signed with a Developer ID but not notarized, as LITHIUM_MAC_NOTARY_PROFILE is not set" >&2
     else
-        # A bare program cannot be stapled, and neither is the app, so macOS fetches each ticket from Apple when it
-        # first checks the file.
+        # A bare program cannot be stapled, and neither is an app, so macOS fetches each ticket from Apple when it
+        # first checks the file. Apple reads the whole package and notarizes the code it finds there.
         submission=$(mktemp -d "$work/notarize.XXXXXXXX")
         trap 'rm -rf "$submission"' EXIT
-        mkdir "$submission/files"
-        if [ -f "$root/bin/lithium" ]; then cp "$root/bin/lithium" "$dylib" "$submission/files/"; fi
-        if [ -d "$app" ]; then ditto "$app" "$submission/files/Lithium.app"; fi
-        ditto -c -k "$submission/files" "$submission/archive.zip"
+        ditto -c -k "$root" "$submission/archive.zip"
         result=$(xcrun notarytool submit "$submission/archive.zip" --keychain-profile "$profile" --wait \
             --output-format json) || true
         status=$(printf '%s' "$result" | plutil -extract status raw -o - - 2>/dev/null) || status=
