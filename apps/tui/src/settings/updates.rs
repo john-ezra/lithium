@@ -141,9 +141,13 @@ impl Settings {
             lines.retain(|(line, _)| !line.is_empty());
         }
         let shown = self.window.show(lines.len(), room, None);
-        let scope = if room < lines.len() { "PgUp/PgDn" } else { "" };
-        self.scope.set(scope, false);
-        self.title.set_text(cut_end(app, &review.title, fit.inside.saturating_sub(scope.len() + 1)));
+        let scope = if room < lines.len() {
+            format!("{}–{} of {}", shown.start + 1, shown.end, lines.len())
+        } else {
+            String::new()
+        };
+        self.scope.set(&scope, false);
+        self.title.set_text(cut_end(app, &review.title, fit.inside.saturating_sub(scope.chars().count() + 1)));
         self.notice.visible(false);
         self.rows.clear();
         for (line, color) in lines.drain(shown) {

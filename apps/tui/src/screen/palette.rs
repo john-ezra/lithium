@@ -91,7 +91,7 @@ impl Screen {
         if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
             self.put_away(app);
         }
-        // The keys view needs the current selection and any keys a prompt displays.
+        // The keys view needs the current selection and any shortcuts the current prompt accepts.
         self.flush(app);
         // Asked before the view covers it, since what works depends on what has the keyboard.
         let (which, palette) = if command == Command::Keys {
@@ -143,7 +143,7 @@ impl Screen {
             }
             _ => (Here::Page.heading(), self.page.named.all()),
         };
-        KeysOrigin { heading, own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
+        KeysOrigin { heading, own: hints }
     }
 
     /// The palette or the keys view goes, and what it went over shows again as it was.
@@ -272,15 +272,13 @@ impl Screen {
         let own = match () {
             () if works => None,
             () if self.page_list_action(command) => self.list.why_not_at(command, self.action_row(app, command)),
-            () => self
-                .reading(owner, command, Seat::Keys, |feature, model| feature.why_not(app, command, model))
-                .flatten(),
+            () => self.reading(owner, command, |feature, model| feature.why_not(app, command, model)).flatten(),
         };
         let standing = Standing {
             place: self.stack().place(),
             covered: self.stack().dialog().is_some() || self.list.asks_the_user(),
             side_chat_lacks,
-            kept: owner != Owner::Pane && self.answers(owner, command, Seat::Keys).is_none(),
+            kept: owner != Owner::Pane && self.answers(owner, command).is_none(),
             composer: self.context().composer,
             reviews: keys::can_review(&self.seen(app)),
             works,
@@ -315,7 +313,7 @@ impl Screen {
                 Command::Jump(row) => Spot::jump(&jumps, row),
                 _ => self.destination(command),
             };
-            let target = match self.instance(owner, command, Seat::Keys) {
+            let target = match self.instance(owner, command) {
                 _ if let Some(spot) = destination => {
                     search.destinations.insert(command, spot);
                     self.list.title_of(spot)
@@ -352,7 +350,7 @@ impl Screen {
         if self.page_list_action(command) {
             return self.list.title_at(command, self.action_row(app, command));
         }
-        let title = self.reading(owner, command, Seat::Keys, |feature, model| feature.title(app, command, model));
+        let title = self.reading(owner, command, |feature, model| feature.title(app, command, model));
         title.unwrap_or(keys::entry_of(command).title)
     }
 }

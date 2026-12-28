@@ -44,7 +44,7 @@ struct Confirming {
 }
 
 /// The list and its form, whose rules are the client library's ([`Tasks`]); this draws them, holds what is typed in
-/// the form's fields, and asks a deletion first in the keys line.
+/// the form's fields, and asks for confirmation before deleting.
 pub struct Schedules {
     pub view: View,
     title: Text,

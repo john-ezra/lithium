@@ -1,5 +1,5 @@
 //! The machines page, whose rules, words and lines are the client library's ([`lithium_client::machines_page`]): this
-//! draws its lines on the terminal, takes its keys, and asks to confirm with buttons in place of the keys line.
+//! draws its lines on the terminal, takes its keys, and asks to confirm with buttons.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::confirm::Confirm;

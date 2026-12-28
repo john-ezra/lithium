@@ -14,7 +14,7 @@ use lithium_client::changes::{self, ChangesRequest, ChangesState, Mutation, Muta
 use lithium_client::comments::{self, Comment};
 use lithium_client::daemons::Ticket;
 use lithium_client::data::ItemId;
-use lithium_client::keys::{Command, Hint, Reach};
+use lithium_client::keys::{Hint, Reach};
 use lithium_client::link::DROPPED;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
@@ -153,15 +153,7 @@ impl Changes {
     }
 
     /// Those of `comments` on the changes shown show under their lines.
-    pub fn draw(
-        &mut self,
-        app: &App,
-        down: Option<&str>,
-        reachable: bool,
-        lit: bool,
-        others: [Option<Hint>; 3],
-        comments: &[Comment],
-    ) {
+    pub fn draw(&mut self, app: &App, down: Option<&str>, reachable: bool, lit: bool, comments: &[Comment]) {
         let theme = app.theme();
         self.state.show_comments(comments);
         self.writing.border_color(theme.border);
@@ -189,17 +181,9 @@ impl Changes {
         let room = inside.saturating_sub(columns(app, &status) + usize::from(!status.is_empty()));
         self.title.set_text(cut_end(app, &title, room));
         self.status.set_text(status);
-        let [threads, terminal, panes] = others;
         let state = &self.state;
-        let keys = self.diff.keys_line(app, &state.diff, |wide, scrolls| {
-            let own = state.hints(wide, scrolls, reachable);
-            let others = match state.writes() {
-                true => vec![panes.clone()],
-                false => vec![threads.clone(), terminal.clone().filter(|_| reachable), panes.clone()],
-            };
-            own.into_iter().chain(others.into_iter().flatten()).collect()
-        });
-        self.keys.set_text(keys);
+        let keys = self.diff.keys_line(app, &state.diff, |wide, scrolls| state.hints(wide, scrolls, reachable));
+        self.keys.set_text(keys).height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
         self.diff.draw(app, &self.state.diff);
     }
 }
@@ -259,11 +243,10 @@ impl CompanionPane for Changes {
         Changes::point(self, row)
     }
 
-    fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
+    fn draw(&mut self, app: &App, model: &Model, _drawing: &PaneDrawFacts) {
         let down = model.down(model.on());
-        let others = [Command::Threads, Command::Terminal, Command::NextPane].map(|command| drawing.key(command));
         let comments = comments::of(&model.draft().contexts);
-        Changes::draw(self, app, down, model.reachable(), model.has_keys(), others, &comments);
+        Changes::draw(self, app, down, model.reachable(), model.has_keys(), &comments);
     }
 
     /// As closing it with its own key does; it reads again once it opens.

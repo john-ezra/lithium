@@ -196,11 +196,7 @@ impl Search {
         let said = self.palette.said().unwrap_or_default().to_owned();
         self.notice.visible(!said.is_empty()).set_text(cut_end(app, &one_line(app, &said), inside));
         let hints = self.palette.hints(list).to_vec();
-        let keys = match self.palette.is_keys() {
-            true => self.named.beside(app, &hints, usize::from(width)),
-            false => self.named.row(app, hints, usize::from(width)),
-        };
-        self.keys.set_text(keys);
+        self.keys.set_text(self.named.row(app, hints, usize::from(width)));
         // The bar, the row typed in, the keys, and the notice while it shows.
         let room = usize::from(height).saturating_sub(2 + self.named.rows() + usize::from(!said.is_empty()));
         // The panel is centered, so a fixed height keeps its input in place as the results narrow.

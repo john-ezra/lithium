@@ -15,7 +15,7 @@ use opentui::native::WrapMode;
 use opentui::prelude::*;
 
 const MACHINE_KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "cancel"), Hint::own("↑↓", "move")];
-const RENAME_KEYS: &[Hint] = &[Hint::own("enter", "rename"), Hint::own("esc", "cancel")];
+const RENAME_KEYS: &[Hint] = &[Hint::control("enter", "rename"), Hint::control("esc", "cancel")];
 
 pub(super) struct Question {
     heading: Text,
@@ -88,7 +88,7 @@ impl Question {
         self.says.visible(true).set_text(keys_line::stacked(says));
         let answers = match choice {
             Some(choice) => choice.draw(app, named, *width, *remaining),
-            None => named.asked(app, &[Hint::own("esc", "back")], *width),
+            None => named.row(app, vec![Hint::control("esc", "back")], *width),
         };
         self.answers.set_text(answers);
     }
@@ -142,11 +142,11 @@ impl List {
                 let mut keys = browser.keys(&self.question.input.value());
                 if self.first_project {
                     keys.retain(|hint| hint.key != "esc");
-                    keys.insert(1, Hint::own("esc", "start without a project"));
+                    keys.insert(1, Hint::control("esc", "start without a project"));
                 } else if let Some(offer) = model.offered(browser.machine()) {
                     let mode = lithium_client::chooser::mode_name(offer.default_mode);
                     let place = on.map_or(String::new(), |name| format!("{name} · "));
-                    on = Some(format!("{place}{mode} · /permissions in chat"));
+                    on = Some(format!("{place}{mode}"));
                 }
                 ("Add project", on, keys)
             }
@@ -162,7 +162,7 @@ impl List {
         let aside = aside.map(|aside| cut_end(app, &aside, inside.saturating_sub(columns(app, heading) + 1)));
         self.question.heading.set_text(cut_end(app, heading, inside));
         self.question.aside.set_text(aside.unwrap_or_default());
-        self.question.answers.set_text(self.named.asked(app, &keys, width));
+        self.question.answers.set_text(self.named.row(app, keys, width));
         let mut left = height.saturating_sub(1 + self.named.rows());
         let machines = match self.asking {
             Some(ListPrompt::Machine(at)) => Some(self.machine_choices(at)),

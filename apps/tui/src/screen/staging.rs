@@ -355,12 +355,14 @@ impl Screen {
             None => BRANCHES_LOADING.to_owned(),
             Some(BranchList::Listed { .. }) => "Select a base branch before sending in New worktree mode.".to_owned(),
             Some(BranchList::Unsaid { reason }) => {
-                let keys = self.keys.borrow();
-                let works = |command| self.works(app, command);
-                let again = keys.key_of(Command::Branch, works).map(|key| format!(" {key} lists them again."));
-                let here = keys.key_of(Command::Worktree, works).map(|key| format!(" {key} starts in the checkout."));
-                let ways = again.into_iter().chain(here).collect::<String>();
-                format!("No base branch for the new worktree: {}.{ways}", shown_reason(app, &reason))
+                let mut said = format!("No base branch for the new worktree: {}.", shown_reason(app, &reason));
+                if self.works(app, Command::Branch) {
+                    said.push_str(" Try choosing a branch again.");
+                }
+                if self.works(app, Command::Worktree) {
+                    said.push_str(" You can also start in the checkout.");
+                }
+                said
             }
         })
     }

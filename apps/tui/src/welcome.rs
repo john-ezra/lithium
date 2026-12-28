@@ -168,7 +168,7 @@ impl Dialog for Welcome {
             self.note
                 .set_text(cut_end(app, &format!("Waiting for {}…", one_line(app, name)), inner))
                 .fg(app.theme().muted);
-            self.keys.set_text(self.named.asked(app, &[Hint::own("esc", "skip for now")], width));
+            self.keys.set_text(self.named.row(app, vec![Hint::control("esc", "skip for now")], width));
             return;
         }
         let accounts = self.accounts(around);
@@ -182,7 +182,7 @@ impl Dialog for Welcome {
         let theme = app.theme();
         self.title.set_text(cut_end(app, &self.state.title(name.as_deref()), inner));
         self.note.set_text(wrapped(app, &help, inner).join("\n")).fg(toned(&theme, tone));
-        self.keys.set_text(self.named.asked(app, &self.state.hints(&accounts), width));
+        self.keys.set_text(self.named.row(app, self.state.hints(&accounts), width));
     }
 }
 
