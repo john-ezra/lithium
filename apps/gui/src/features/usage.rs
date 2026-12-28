@@ -45,8 +45,6 @@ pub struct Usage {
     chosen: Chosen,
     /// Since the dialog was last put up.
     asked: Option<Asked<Ticket>>,
-    /// What it shows is longer than its room, as last laid out, which the keys line names a key for.
-    overflows: bool,
 }
 
 /// Seconds since the Unix epoch.
@@ -445,7 +443,7 @@ impl View for Usage {
         if measure.and_then(|measure| self.spent(measure)).is_some_and(|spent| spent.is_ok()) {
             hints.push(Hint::own("b", self.chosen.turns_to()));
         }
-        if self.overflows {
+        if self.scroll.max_offset().y > px(0.) {
             hints.push(Hint::own("↑↓", "scroll"));
         }
         hints.push(Hint::own("esc", "close"));
@@ -482,20 +480,12 @@ impl Feature for Usage {
 
     fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (focus, scroll) = (cx.focus_handle(), ScrollHandle::new());
-        Self { focus, scroll, chosen: Chosen::default(), asked: None, overflows: false }
+        Self { focus, scroll, chosen: Chosen::default(), asked: None }
     }
 }
 
 impl Render for Usage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Whether it scrolls is known only once laid out, and the keys line is drawn before, so it is drawn again then.
-        cx.on_next_frame(window, |usage, _, cx| {
-            let overflows = usage.scroll.max_offset().y > px(0.);
-            if overflows != usage.overflows {
-                usage.overflows = overflows;
-                cx.notify();
-            }
-        });
         let body = dialog::page("usage", &self.scroll, window)
             .gap(LINE)
             .px(MARGIN)

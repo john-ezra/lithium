@@ -14,7 +14,7 @@ mod summary;
 use crate::daemons::Daemons;
 use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
-use crate::keys::{self, Command, Hint, entry_of};
+use crate::keys::{self, Hint};
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, UNIT, one_line, tone};
 use crate::parts::{self, Edge, Lit};
 use crate::selecting;
@@ -64,8 +64,6 @@ pub struct PullRequest {
     /// What going on with the confirmation it asked sends.
     confirming: Option<PullRequestAct>,
     prose: Prose,
-    /// Whether the summary runs past its room, as last laid out.
-    scrolls: bool,
     _subscriptions: Vec<Subscription>,
     _again: Task<()>,
 }
@@ -134,7 +132,6 @@ impl PullRequest {
             changes: DiffView::default(),
             confirming: None,
             prose: Prose::default(),
-            scrolls: false,
             _subscriptions: vec![typing, returning],
             _again: again,
         };
@@ -442,21 +439,15 @@ impl View for PullRequest {
         let standing = self.state.standing().or(linked.and_then(|link| link.standing()));
         let down = Daemons::global(cx).down_word(Showing::global(cx).machine(), cx).map(|(word, _)| word);
         let status = words::bar_status(down, self.state.changes_status(), standing);
-        let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
+        let parts = BarPart::status(status);
         Some(PaneBar { title: Some(title), parts: parts.into_iter().collect(), ..PaneBar::default() })
     }
 
-    /// The pane's own keys, then those of the table the terminal names beside them while it asks nothing: the
-    /// projects and the next pane.
     fn hints(&self, cx: &App) -> Vec<Hint> {
-        let own = match self.state.face() {
-            Face::Summary => self.state.hints(self.watch(cx), self.scrolls),
+        match self.state.face() {
+            Face::Summary => self.state.hints(self.watch(cx), self.scroll.max_offset().y > px(0.)),
             Face::Changes => self.state.changes_hints(self.changes.wide(), self.changes.scrolls()),
-        };
-        let bindings = keys::bindings(cx);
-        let hint = |command: Command| bindings.hint(command, entry_of(command).hint, |_| true);
-        let others = self.state.prompt().is_none().then(|| [hint(Command::Threads), hint(Command::NextPane)]);
-        own.into_iter().chain(others.into_iter().flatten().flatten()).collect()
+        }
     }
 
     fn focus(&self, _cx: &App) -> Option<FocusHandle> {
@@ -489,11 +480,6 @@ impl View for PullRequest {
 impl Render for PullRequest {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.parse_prose(cx);
-        let scrolls = self.scroll.max_offset().y > px(0.);
-        if scrolls != self.scrolls {
-            self.scrolls = scrolls;
-            cx.defer_in(window, |_, _, cx| cx.notify());
-        }
         let look = Look::global(cx);
         let (colors, tones, sans) = (look.colors, look.tones, look.sans.clone());
         let body = match self.state.face() {

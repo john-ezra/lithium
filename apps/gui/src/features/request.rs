@@ -333,13 +333,7 @@ impl Feature for Request {
 }
 
 impl Render for Request {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Whether the details run past their room is known only once laid out, and the keys line names their paging.
-        cx.on_next_frame(window, |request, _, cx| {
-            if request.details.measured() {
-                cx.notify();
-            }
-        });
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         drawn::request(self, cx)
     }
 }

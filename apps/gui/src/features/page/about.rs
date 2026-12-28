@@ -6,7 +6,6 @@
 
 use super::super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
-use crate::keys::{self, Command};
 use crate::reopen;
 use crate::shown::Showing;
 use gpui::App;
@@ -24,7 +23,6 @@ pub fn about(side_chat: Option<ThreadAt>, updates_found: usize, cx: &App) -> Vec
     let snapshot = daemons.snapshot();
     let page = side_chat.map_or_else(|| Showing::global(cx).page(), Page::Thread);
     let machine = page.machine();
-    let key = |command| keys::bindings(cx).hint(command, "", |_| true).map(|hint| hint.key.to_string());
     let followed = match page {
         Page::New(_) => true,
         Page::Thread(at) => snapshot.thread(at).is_some_and(|of| of.follows()),
@@ -32,7 +30,6 @@ pub fn about(side_chat: Option<ThreadAt>, updates_found: usize, cx: &App) -> Vec
     let link = match daemons.down(machine) {
         Some(disconnected) => {
             let name = snapshot.roster().name(machine);
-            let updates_key = key(Command::Updates);
             let updating = snapshot.machines().iter().any(|state| state.machine == machine && state.updating);
             let reason = match disconnected.reason.trim() {
                 "" => "the reason given shows as nothing",
@@ -44,7 +41,6 @@ pub fn about(side_chat: Option<ThreadAt>, updates_found: usize, cx: &App) -> Vec
                 disconnected: &disconnected,
                 reason,
                 updating,
-                updates_key: updates_key.as_deref(),
                 reopens: reopen::reopens(cx),
             };
             Some((down.said(), down.tone()))
@@ -53,8 +49,7 @@ pub fn about(side_chat: Option<ThreadAt>, updates_found: usize, cx: &App) -> Vec
             Some((CATCHING_UP.to_owned(), Tone::Error))
         }
         None if daemons.client().is_some() => {
-            down::provider_notice(&ChooserPage::of(side_chat, cx), key(Command::Model).as_deref())
-                .map(|said| (said, Tone::Muted))
+            down::provider_notice(&ChooserPage::of(side_chat, cx)).map(|said| (said, Tone::Muted))
         }
         None => None,
     };
@@ -70,14 +65,12 @@ pub fn about(side_chat: Option<ThreadAt>, updates_found: usize, cx: &App) -> Vec
         down::not_loaded(&list.not_loaded[machine], home.as_deref(), named.as_deref())
     });
     let updates = (updates_found > 0).then(|| {
-        let key = key(Command::Updates).unwrap_or_else(|| {
-            if super::super::settings::group_updates(cx) {
-                "Settings > Group > Group updates".to_owned()
-            } else {
-                "Settings > This machine > Updates".to_owned()
-            }
-        });
-        (settings::found(updates_found, &key).0, Tone::Accent)
+        let path = if super::super::settings::group_updates(cx) {
+            "Settings > Group > Group updates"
+        } else {
+            "Settings > This machine > Updates"
+        };
+        (settings::found(updates_found, path).0, Tone::Accent)
     });
     link.into_iter().chain(not_listed.map(|said| (said, Tone::Error))).chain(updates).collect()
 }

@@ -40,8 +40,6 @@ enum Whole {
 pub(super) struct Details {
     read: HashMap<ContentHash, Whole>,
     scroll: ScrollHandle,
-    /// They run past their room, as last laid out.
-    longer: bool,
 }
 
 impl Details {
@@ -68,9 +66,9 @@ impl Details {
         })
     }
 
-    /// Whether the keys line names Ctrl+PageDown as loading them whole, and whether they page.
+    /// Whether the next page reads the full attachment and whether the details scroll.
     pub(super) fn paging(&self, item: &Item) -> (bool, bool) {
-        (self.cut_short(item).is_some(), self.longer)
+        (self.cut_short(item).is_some(), self.scroll.max_offset().y > px(0.))
     }
 
     /// A page on or back; on, where they are stored cut short, reads them whole from `machine` instead. Says whether
@@ -113,12 +111,6 @@ impl Details {
         };
         self.read.insert(sha256, read);
         true
-    }
-
-    /// Whether they run past their room, as just laid out. Says whether that changed.
-    pub(super) fn measured(&mut self) -> bool {
-        let longer = self.scroll.max_offset().y > px(0.);
-        std::mem::replace(&mut self.longer, longer) != longer
     }
 
     /// Each attachment's text in a well sunk into the request, a stored one's whole once read, else its preview, and

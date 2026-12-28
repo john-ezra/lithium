@@ -63,12 +63,12 @@ impl Shell {
             return false;
         };
         if !repeat {
-            self.begin_leader(leader, window, cx);
+            self.begin_leader(leader, false, window, cx);
         }
         true
     }
 
-    pub(super) fn begin_leader(&mut self, leader: Key, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_leader(&mut self, leader: Key, at_once: bool, window: &mut Window, cx: &mut Context<Self>) {
         // The list of commands leaves the leader to what it was shown over.
         let commands = super::DialogKind::Search;
         let seen = Seen { shell: self, window, cx, under_dialog: false };
@@ -87,7 +87,7 @@ impl Shell {
             }
         }
         self.tell_all(Heard::Word(&Word::Led), window, cx);
-        self.await_key(leader, Vec::new(), from_commands, false, cx);
+        self.await_key(leader, Vec::new(), from_commands, at_once, cx);
     }
 
     /// Waits for the next key after those pressed, showing their list once the pause is over, or at once where the

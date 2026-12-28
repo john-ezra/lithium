@@ -6,7 +6,7 @@
 //! A file's path, a secret's name and its file are typed in a text field. The secret's value is not: it is typed or
 //! pasted into [`lithium_client::review::secret::SecretInput`], as the request view's masked field is, which draws only
 //! a dot for each character, is taken once as it is sent, and goes with the page, so that no field's undo, selection
-//! or clipboard, no title, note or keys line, and nothing the app keeps ever holds it. Before it is saved, the page
+//! or clipboard, no title or note, and nothing the app keeps ever holds it. Before it is saved, the page
 //! says which file it goes in and which machines share that file.
 
 use super::{Act, DesktopFit, Line, Settings};

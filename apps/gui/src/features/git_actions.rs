@@ -1,4 +1,4 @@
-//! The Git actions dialog, Alt+G: where the page's thread's folder stands, the action Enter takes, a commit to review
+//! The Git actions dialog: where the page's thread's folder stands, the action Enter takes, a commit to review
 //! with the files it takes, a push and a pull request, each run by the thread's daemon. What it shows, what each key
 //! does and which action runs are the client library's, in [`lithium_client::git_actions`], as the terminal
 //! interface's are; this draws it, holds the commit message, and asks the shell to confirm an action on the default
@@ -29,9 +29,8 @@ use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::git::GitResponse;
 
-/// The names of the folder's lines, in a column of their own, and the keys of the menu in one.
+/// The names of the folder's lines, in a column of their own.
 const NAMES: gpui::Pixels = px(64.);
-const KEYS: gpui::Pixels = px(56.);
 
 pub struct Actions {
     focus: FocusHandle,
@@ -317,12 +316,7 @@ impl Render for Actions {
                 let on = if row.enabled { Lit::No } else { Lit::Off };
                 // What is said of a row, such as why it cannot run, has all the room its label leaves.
                 let said = dialog::beside(row.said, on, cx).flex_1().min_w_0().pl(UNIT * 4.).truncate().text_right();
-                let name = div()
-                    .flex()
-                    .items_center()
-                    .child(div().w(KEYS).flex_none().flex().child(parts::keys(row.key, cx)))
-                    .child(div().flex_none().child(row.label))
-                    .child(said);
+                let name = div().flex().items_center().child(div().flex_none().child(row.label)).child(said);
                 let item = dialog::row(("menu", at), on, name, None, cx).when(row.enabled, |item| {
                     item.on_click(cx.listener(move |this, _, window, cx| this.pressed(key, window, cx)))
                 });
