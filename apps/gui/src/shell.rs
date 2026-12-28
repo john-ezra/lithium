@@ -827,13 +827,20 @@ impl Shell {
         };
         let shown = self.with_keys(shown, window, cx);
         let base = Look::global(cx).tones.base;
-        let layer = parts::shade("layer", cx)
+        let layer = parts::shade("layer", shown, cx)
             .when(self.welcoming, |layer| layer.bg(base))
             .pt(OVER_FROM)
             .px(MARGIN)
             .pb(MARGIN)
             .when(self.covers(), |layer| layer.p_0().items_stretch())
-            .child(shown);
+            .on_click(cx.listener(|shell, _, window, cx| {
+                if shell.confirming.is_some() {
+                    shell.decided(0, window, cx);
+                } else {
+                    shell.put_away_dialog(window, cx);
+                    shell.give_keys(window, cx);
+                }
+            }));
         Some(deferred(layer).with_priority(1).into_any_element())
     }
 }
