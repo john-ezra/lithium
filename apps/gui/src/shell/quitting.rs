@@ -35,8 +35,7 @@ impl Shell {
         Daemons::global(cx).snapshot().has_input() || self.holds_input(cx)
     }
 
-    /// Whether the projects column asks the user something in place, as a rename, a machine to add a project on, or a
-    /// row's actions.
+    /// Whether the projects column is renaming a row or showing its actions.
     pub(super) fn list_asks(&self, cx: &App) -> bool {
         self.features.at(Place::Threads).is_some_and(|list| list.key_state(cx).asking)
     }

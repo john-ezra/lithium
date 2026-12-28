@@ -53,7 +53,7 @@ use navigation::Navigation;
 use routing::{Hearing, Seen};
 use std::path::Path;
 
-/// How far down the window what shows over everything starts: a dialog, a confirmation, or the leader's list.
+/// How far down the window most dialogs, confirmations and the leader's list start.
 const OVER_FROM: Pixels = px(104.);
 
 /// Opens the window, on the machine named `on` where one is, and once the library has started, what `request` asks.
@@ -80,13 +80,20 @@ pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) 
     cx.activate(true);
 }
 
+#[derive(PartialEq, Eq)]
+enum DialogLayout {
+    Standard,
+    Centered,
+    /// On first launch the empty workspace stays out of view until setup ends.
+    Welcome,
+}
+
 pub struct Shell {
     features: Features,
     frame: Frame,
     /// The dialog shown over everything.
     dialog: Option<DialogKind>,
-    /// On first launch the empty workspace stays out of view until setup ends.
-    welcoming: bool,
+    dialog_layout: DialogLayout,
     /// The column with the keys, as Alt and an arrow or a click gives them.
     column: Option<Column>,
     /// The keys pressed since the leader, until one of them runs something.
@@ -152,7 +159,7 @@ impl Shell {
             features,
             frame: Frame::new(state),
             dialog: None,
-            welcoming: false,
+            dialog_layout: DialogLayout::Standard,
             column: None,
             led: None,
             down: None,
@@ -499,9 +506,8 @@ impl Shell {
         match owner {
             Owner::Shell => self.run_own(command, window, cx),
             owner => {
-                // The list asks for a folder or a name in place, so run from the page it shows, with the keys, first.
-                let asks_in_place = matches!(command, Command::AddProject | Command::RenameProject);
-                if owner == Owner::List && asks_in_place && self.column != Some(Column::Threads) {
+                // Project renaming still takes place in the list.
+                if owner == Owner::List && command == Command::RenameProject && self.column != Some(Column::Threads) {
                     self.show_threads(window, cx);
                 }
                 if let Some(view) = answers.and_then(|answers| self.answered(answers, command, cx)) {
@@ -562,17 +568,22 @@ impl Shell {
         let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
         self.dialog = Some(kind);
-        self.welcoming = match opening {
-            Opening::Welcome { first: true, .. } | Opening::ResumeSetup | Opening::Plain(DialogKind::Welcome) => true,
-            Opening::Pairing(_) => crate::preferences::setup(cx) == Some(lithium_client::welcome::Setup::Welcome),
-            _ => false,
+        self.dialog_layout = match opening {
+            Opening::ProjectMachine(_) | Opening::ProjectFolder { .. } => DialogLayout::Centered,
+            Opening::Welcome { first: true, .. } | Opening::ResumeSetup | Opening::Plain(DialogKind::Welcome) => {
+                DialogLayout::Welcome
+            }
+            Opening::Pairing(_) if crate::preferences::setup(cx) == Some(lithium_client::welcome::Setup::Welcome) => {
+                DialogLayout::Welcome
+            }
+            _ => DialogLayout::Standard,
         };
         self.give_keys(window, cx);
     }
 
     /// The dialog shown goes, hearing that it does.
     fn put_away_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.welcoming = false;
+        self.dialog_layout = DialogLayout::Standard;
         if let Some(dialog) = self.dialog.take().and_then(|kind| self.dialog_view(kind)) {
             dialog.put_away(window, cx);
         }
@@ -827,11 +838,11 @@ impl Shell {
         };
         let shown = self.with_keys(shown, window, cx);
         let base = Look::global(cx).tones.base;
+        let centered = self.confirming.is_none() && self.dialog_layout == DialogLayout::Centered;
         let layer = parts::shade("layer", shown, cx)
-            .when(self.welcoming, |layer| layer.bg(base))
-            .pt(OVER_FROM)
-            .px(MARGIN)
-            .pb(MARGIN)
+            .when(self.dialog_layout == DialogLayout::Welcome, |layer| layer.bg(base))
+            .p(MARGIN)
+            .map(|layer| if centered { layer.items_center() } else { layer.pt(OVER_FROM) })
             .when(self.covers(), |layer| layer.p_0().items_stretch())
             .on_click(cx.listener(|shell, _, window, cx| {
                 if shell.confirming.is_some() {
