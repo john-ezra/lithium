@@ -72,14 +72,10 @@ icons! {
     Changes = lucide!("diff"),
     /// A side chat's pane.
     Chat = lucide!("messages-square"),
-    /// A pull request closed without merging.
-    Closed = lucide!("git-pull-request-closed"),
     /// A comment written on the lines of a change.
     Comment = lucide!("message-square"),
     /// A thread being deleted.
     Deleting = lucide!("trash"),
-    /// A pull request not yet ready for review.
-    Draft = lucide!("git-pull-request-draft"),
     /// A pane with nothing in it yet.
     Empty = lucide!("square-dashed"),
     /// A thread that failed, a check that did, and what could not be shown.
@@ -102,6 +98,10 @@ icons! {
     Picked = lucide!("check"),
     /// A pull request's pane, and a pull request that is open.
     PullRequest = lucide!("git-pull-request"),
+    /// A pull request that was closed unmerged.
+    PullRequestClosed = lucide!("git-pull-request-closed"),
+    /// A pull request still a draft.
+    PullRequestDraft = lucide!("git-pull-request-draft"),
     /// What takes a thing off a draft.
     Remove = lucide!("x"),
     /// The message box's button, where it has the daemon go on with the messages it holds.

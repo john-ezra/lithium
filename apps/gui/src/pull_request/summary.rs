@@ -124,9 +124,9 @@ fn head(read: &PullRequestDetail, synced: Option<(u64, u64)>, now: u64, cx: &mut
     let (colors, tones, mono) = (look.colors, look.tones, look.mono.clone());
     let drawn = match read.standing() {
         PullRequestStanding::Open => Icon::PullRequest,
-        PullRequestStanding::Draft => Icon::Draft,
+        PullRequestStanding::Draft => Icon::PullRequestDraft,
         PullRequestStanding::Merged => Icon::Merged,
-        PullRequestStanding::Closed => Icon::Closed,
+        PullRequestStanding::Closed => Icon::PullRequestClosed,
     };
     // The library says its standing first, then the rest after a dot, which the pill's outline stands in for.
     let mut said = words::head(read, now, &line).into_iter();
