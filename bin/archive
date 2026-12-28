@@ -101,14 +101,19 @@ case "$name" in
     *-windows-x64) exit 0 ;;
     lithium-desktop-macos-*)
         # The Mac's download for a person: the app beside a link to the Applications folder, so that installing is
-        # one drag. The image is signed and notarized after the app in it, and carries its own ticket, as a Mac may
-        # be offline when the image is first opened.
+        # one drag, in the window bin/mac-disk-image lays out, which says so with an arrow. The image is signed and
+        # notarized after the app in it, and carries its own ticket, as a Mac may be offline when the image is
+        # first opened.
         image=$(mktemp -d "$work/image.XXXXXXXX")
         trap 'rm -rf "$image" "${submission:-}"' EXIT
         # The folder becomes the volume's own, which whoever mounts it must be able to read.
         chmod 755 "$image"
         cp -RPp "$root/Lithium.app" "$image/"
         ln -s /Applications "$image/Applications"
+        # Finder hides a name that starts with a dot.
+        mkdir "$image/.background"
+        cp apps/gui/macos/DiskImage.tiff "$image/.background/background.tiff"
+        cp apps/gui/macos/DiskImage.DS_Store "$image/.DS_Store"
         hdiutil create -quiet -ov -volname Lithium -fs HFS+ -format UDZO -srcfolder "$image" "$image.dmg"
         if [ "$developer" = yes ]; then
             codesign --sign "$LITHIUM_MAC_SIGN_IDENTITY" --timestamp "$image.dmg"
