@@ -133,6 +133,16 @@ pub fn list(id: impl Into<ElementId>, scroll: &ScrollHandle) -> Stateful<Div> {
         .flex_col()
 }
 
+/// The share of the window's height a page's rows run down before they scroll: what shows as many rows, now that a
+/// row is a sixth higher, as the three fifths a page had before.
+const PAGE: f32 = 0.7;
+
+/// A [`list`] for what is read whole and not chosen from, as a page of Settings or the usage is: its rows run down
+/// to a share of the window, and not to [`TALL`], so that a higher window shows more of them.
+pub fn page(id: impl Into<ElementId>, scroll: &ScrollHandle, window: &Window) -> Stateful<Div> {
+    list(id, scroll).max_h(window.viewport_size().height * PAGE)
+}
+
 /// Over a group of rows: a quiet label.
 pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
     div()

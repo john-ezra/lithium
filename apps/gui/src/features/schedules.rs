@@ -434,10 +434,10 @@ impl Feature for Schedules {
 impl gpui::EventEmitter<Ask> for Schedules {}
 
 impl Render for Schedules {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
         let rows = if self.tasks.form().is_some() { self.form(cx) } else { self.list(cx) };
-        let list = dialog::list("schedules", &self.scroll).children(rows);
+        let list = dialog::page("schedules", &self.scroll, window).children(rows);
         let said = self.tasks.said().map(|said| dialog::said(said.to_owned(), cx).text_color(colors.error));
         dialog::frame(self.title(cx), Some(self.beside(cx)), cx)
             .track_focus(&self.focus)
