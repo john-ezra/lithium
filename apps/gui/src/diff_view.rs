@@ -1,8 +1,8 @@
 //! A diff's files and the chosen file's change, as the changes pane and a pull request's pane show one, after the
-//! terminal interface's view of a diff that both its panes share: any note that they are not all shown, the files, a
-//! third of the room at most, a hairline, and the chosen file's change, which wraps a long line rather than cutting
-//! it; or what is said in their place. What shows and what its keys do are the client library's [`DiffState`], which
-//! the pane holds; this lays the change out, scrolls it, and measures the room it is given.
+//! terminal interface's view of a diff that both its panes share: any note that they are not all shown, the files as
+//! rows of a list, a third of the room at most, a hairline, and the chosen file's change, which wraps a long line
+//! rather than cutting it; or what is said in their place. What shows and what its keys do are the client library's
+//! [`DiffState`], which the pane holds; this lays the change out, scrolls it, and measures the room it is given.
 //!
 //! The change's lines are selected with the mouse and copied without their numbers and marks, as [`crate::selecting`]
 //! says. So a line is pressed only once the button is let go on it with nothing selected, as in the terminal.
@@ -11,7 +11,8 @@ mod rows;
 
 pub use rows::one_line;
 
-use crate::look::{CODE, HAIRLINE, LINE, Look, UNIT};
+use crate::look::{CODE, HAIRLINE, LINE, Look, MARGIN, ROW, SMALL, SMALL_LINE, UNIT};
+use crate::parts;
 use gpui::{
     AnyElement, App, Bounds, Context, InteractiveElement, IntoElement, ListAlignment, ListOffset, ListState,
     MouseButton, ParentElement, Pixels, ScrollStrategy, Styled, UniformListScrollHandle, Window, canvas, div, font,
@@ -188,7 +189,7 @@ impl DiffView {
     pub fn draw<V: ShowsDiff>(&mut self, diff: &DiffState, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
         self.lay_out(diff, cx);
         let look = Look::global(cx);
-        let (colors, sans, mono) = (look.colors, look.sans.clone(), look.mono.clone());
+        let (colors, tones, sans, mono) = (look.colors, look.tones, look.sans.clone(), look.mono.clone());
         let column = window
             .text_system()
             .advance(window.text_system().resolve_font(&font(mono.clone())), CODE, 'm')
@@ -219,20 +220,20 @@ impl DiffView {
             let notes = notes.into_iter().map(|said| div().child(said));
             div()
                 .flex_none()
-                .px(UNIT * 2.)
-                .py(UNIT)
-                .font_family(sans.clone())
+                .px(MARGIN)
+                .py(UNIT * 2.)
+                .border_b(HAIRLINE)
+                .border_color(tones.line)
+                .font_family(sans)
+                .text_size(SMALL)
+                .line_height(SMALL_LINE)
                 .text_color(colors.warning)
                 .children(notes)
         });
         // What is said is read as prose, in the face the rest of the app is read in; paths and code are monospace.
         let body = match diff.instead() {
             Some((said, tone)) => {
-                let color = match tone {
-                    Tone::Quiet => colors.muted,
-                    Tone::Fault => colors.error,
-                };
-                let said = div().px(UNIT * 2.).pt(UNIT).font_family(sans).text_color(color).child(said);
+                let said = parts::instead(said, tone == Tone::Fault, cx);
                 // While the diff is read again its selection stays in the window, which forgets one that a frame leaves
                 // out.
                 match &self.laid {
@@ -258,9 +259,8 @@ impl DiffView {
 
     /// The files, a third of the room at most, a hairline, and the chosen file's change.
     fn files_and_change<V: ShowsDiff>(&self, diff: &DiffState, cx: &mut Context<V>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
         let files = diff.files_read();
-        let most = ((self.room.size.height / LINE / 3.).floor() as usize).max(1);
+        let most = ((self.room.size.height / ROW / 3.).floor() as usize).max(1);
         let listed = uniform_list(
             "changed files",
             files,
@@ -280,7 +280,7 @@ impl DiffView {
             }),
         )
         .track_scroll(&self.files)
-        .h(LINE * files.min(most) as f32)
+        .h(ROW * files.min(most) as f32)
         .flex_none();
         let row = cx.processor(move |shows: &mut V, at: usize, _window, cx| {
             let entity = cx.entity();
@@ -304,8 +304,8 @@ impl DiffView {
             .size_full()
             .flex()
             .flex_col()
-            .child(listed)
-            .child(div().flex_none().h(HAIRLINE).bg(colors.border))
+            .child(div().flex_none().p(UNIT * 1.5).child(listed))
+            .child(parts::rule(cx))
             .children(rows)
     }
 }

@@ -37,6 +37,6 @@ impl Find {
     /// Its line, along the foot of the pane: what it asks, what is typed, and which match of how many.
     pub fn line(&self, cx: &App) -> Div {
         let line = self.line.line(self.finding.count(), cx);
-        line.flex_none().px(MARGIN).border_t(HAIRLINE).border_color(Look::global(cx).colors.border)
+        line.flex_none().px(MARGIN).border_t(HAIRLINE).border_color(Look::global(cx).tones.line)
     }
 }

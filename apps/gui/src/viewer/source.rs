@@ -5,7 +5,7 @@
 
 use super::Viewer;
 use crate::find_line::marked;
-use crate::look::{LINE, Look, MARGIN, UNIT};
+use crate::look::{CODE, LINE, Look, MARGIN, UNIT};
 use crate::selecting::Selecting;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -125,6 +125,7 @@ impl Source {
             .size_full()
             .py(UNIT * 2.)
             .font_family(look.mono.clone())
+            .text_size(CODE)
             .line_height(LINE)
             .child(self.selecting.over(rows, &self.list))
     }
@@ -138,7 +139,8 @@ fn selecting(text: Arc<str>, cx: &mut Context<Viewer>) -> Selecting {
 /// A line of the file: its number, and its text in its colors, with what find found marked.
 fn row(viewer: &Viewer, number: usize, cx: &App) -> Option<gpui::AnyElement> {
     let file = viewer.file()?;
-    let colors = Look::global(cx).colors;
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
     let bytes = file.bytes(number);
     let raw = &file.text()[bytes.clone()];
     let shown = file.line(number);
@@ -176,15 +178,15 @@ fn row(viewer: &Viewer, number: usize, cx: &App) -> Option<gpui::AnyElement> {
         .w_full()
         .flex()
         .px(MARGIN)
-        .when(here, |row| row.bg(colors.surface))
+        .when(here, |row| row.bg(tones.chosen))
         .child(
             div()
                 .flex_none()
-                .pr(UNIT * 3.)
-                .text_color(if here { colors.foreground } else { colors.muted })
+                .pr(UNIT * 4.)
+                .text_color(if here { colors.foreground } else { tones.note })
                 .child(format!("{:>digits$}", number + 1)),
         )
-        .child(div().flex_1().min_w_0().min_h(LINE).text_color(colors.foreground).child(text));
+        .child(div().flex_1().min_w_0().min_h(LINE).text_color(tones.rest).child(text));
     Some(element.into_any_element())
 }
 

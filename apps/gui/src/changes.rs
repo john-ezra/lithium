@@ -3,14 +3,15 @@
 //! its keys do and every word it says are the client library's [`ChangesState`]; this draws it, scrolls it and sends
 //! what it asks.
 //!
-//! Under the shell's bar it says what the changes are of and how many files, then the diff as [`DiffView`] draws it.
+//! The shell's bar says what the changes are of and how many files; under it is the diff as [`DiffView`] draws it.
 //! While a comment is written its field shows at the foot.
 
 use crate::daemons::{Daemons, Link};
 use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, Hint, entry_of};
-use crate::look::{LINE, Look, MARGIN, SMALL, TEXT, UNIT, note};
+use crate::look::{LINE, Look, TEXT, UNIT};
+use crate::parts;
 use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
@@ -235,12 +236,19 @@ impl View for Changes {
     }
 
     /// As the terminal interface's changes pane says in its bar: which changes show in place of its name, and on the
-    /// right what is said of the machine where it cannot be reached, else how many files changed.
+    /// right what is said of the machine where it cannot be reached, else how many files changed. What the library
+    /// says in one sentence, "Changes since the thread started, at 367c7ef", reads here as the pane's name and,
+    /// quiet beside it, the rest.
     fn bar(&self, cx: &App) -> Option<PaneBar> {
         let status = down(cx).unwrap_or_else(|| self.state.diff.status());
         let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
         let parts = parts.into_iter().collect();
-        Some(PaneBar { title: Some(self.state.title()), detail: None, parts, asking: false })
+        let said = self.state.title();
+        let (title, detail) = match said.split_once(' ') {
+            Some((name @ "Changes", of)) => (name.to_owned(), Some(of.to_owned())),
+            _ => (said, None),
+        };
+        Some(PaneBar { title: Some(title), detail, parts, ..PaneBar::default() })
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
@@ -297,27 +305,22 @@ impl Render for Changes {
             .on_mouse_down(MouseButton::Left, cx.listener(|changes, _, window, cx| window.focus(&changes.focus, cx)))
             .on_action(cx.listener(|changes, _: &Copy, _, cx| selecting::copy(changes.view.selected(cx), cx)))
             .child(div().flex_1().min_h_0().child(diff))
-            .when(self.state.writes(), |pane| pane.child(self.writing(cx)))
+            .when(self.state.writes(), |pane| pane.child(self.writing(window, cx)))
     }
 }
 
 impl Changes {
     /// The comment's field, titled with the lines it is on.
-    fn writing(&self, cx: &App) -> impl IntoElement {
-        let look = Look::global(cx);
+    fn writing(&self, window: &Window, cx: &App) -> impl IntoElement {
         let on: SharedString = format!("Comment on {}", self.state.writing_on()).into();
-        div()
-            .font_family(look.sans.clone())
-            .flex_none()
-            .m(UNIT * 2.)
-            .p(UNIT * 2.)
-            .border_1()
-            .border_color(look.colors.border)
+        let field = parts::field(self.comment.focus_handle(cx).is_focused(window), cx)
+            .px(UNIT / 2.)
+            .pt(UNIT * 2.)
+            .pb(UNIT / 2.)
             .flex()
             .flex_col()
-            .gap(UNIT)
-            .child(note(on, cx).text_size(SMALL).truncate())
-            .child(Textarea::new(&self.comment).appearance(false))
-            .pb(MARGIN / 2.)
+            .child(parts::aside(on, cx).px(UNIT * 2.5).truncate())
+            .child(Textarea::new(&self.comment).appearance(false));
+        div().flex_none().p(UNIT * 3.).font_family(Look::global(cx).sans.clone()).child(field)
     }
 }

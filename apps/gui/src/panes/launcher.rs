@@ -1,10 +1,12 @@
-//! A new pane, which offers what it can show: what is offered, in what order, and what each key does are the client
-//! library's ([`offers`]), as the terminal's new pane has them.
+//! A new pane, which offers what it can show, each offer a row behind the drawing of what it opens, with the key that
+//! chooses it in a chip: what is offered, in what order, and what each key does are the client library's ([`offers`]),
+//! as the terminal's new pane has them.
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
 use crate::keys;
-use crate::look::{self, LINE, Look, MARGIN, UNIT};
+use crate::look::{self, MARGIN, UNIT};
+use crate::parts::{self, Lit};
 use crate::shown::Showing;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
@@ -86,12 +88,8 @@ impl View for Launcher {
         let part =
             |key| BarPart { key: Some((key, Command::ChoosePane)), words: "search".into(), short: "search".into() };
         // "New pane" as the terminal's bar says it, where lists of panes name it "Empty pane".
-        Some(PaneBar {
-            title: Some("New pane".into()),
-            detail: None,
-            parts: search.map(part).into_iter().collect(),
-            asking: false,
-        })
+        let parts = search.map(part).into_iter().collect();
+        Some(PaneBar { title: Some("New pane".into()), parts, ..PaneBar::default() })
     }
 
     /// What it offers comes of the thread's terminals, pull requests and tasks, the list's side chats and the panes
@@ -103,35 +101,36 @@ impl View for Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Look::global(cx).colors;
         let offers = offered(cx);
-        let lit = self.focus.is_focused(window);
+        let keyed = self.focus.is_focused(window);
         let marked = self.choosing.marked(offers.len());
-        let rows = offers.into_iter().enumerate().map(|(at, offer)| {
-            let companion = offer.companion;
-            let marked = lit && at == marked;
-            let (fill, words) =
-                if marked { (colors.highlight, colors.foreground) } else { (colors.background, colors.foreground) };
-            let quiet = if matches!(offer.aside, Aside::Letter(_)) || marked { words } else { colors.muted };
-            div()
-                .id(("offer", at))
-                .w_full()
-                .h(LINE + UNIT * 2.)
-                .px(UNIT * 2.)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(UNIT * 4.)
-                .bg(fill)
-                .text_color(words)
-                .cursor_pointer()
-                .child(div().min_w_0().truncate().child(offer.name))
-                .child(div().flex_none().text_color(quiet).child(offer.aside.said()))
-                .on_click(cx.listener(move |launcher, _, _, cx| {
-                    launcher.choosing.point(at);
-                    launcher.chose(Some(LauncherChoice::Chose(companion)), cx);
-                }))
-        });
+        let rows: Vec<_> = offers
+            .into_iter()
+            .enumerate()
+            .map(|(at, offer)| {
+                let companion = offer.companion;
+                let lit = if keyed && at == marked { Lit::Marked } else { Lit::No };
+                // The letter that chooses it in a chip, as a key; what kind it is, where none does, said beside it.
+                let aside = match offer.aside {
+                    Aside::Letter(letter) => parts::keys_on(letter, lit, cx),
+                    Aside::Kind(kind) if lit == Lit::Marked => {
+                        parts::aside(kind, cx).flex_none().text_color(lit.ink(cx))
+                    }
+                    Aside::Kind(kind) => parts::aside(kind, cx).flex_none(),
+                };
+                parts::row(lit, cx)
+                    .id(("offer", at))
+                    .w_full()
+                    .cursor_pointer()
+                    .child(parts::icon(super::icon(companion), lit.ink(cx)))
+                    .child(div().flex_1().min_w_0().truncate().child(offer.name))
+                    .child(aside)
+                    .on_click(cx.listener(move |launcher, _, _, cx| {
+                        launcher.choosing.point(at);
+                        launcher.chose(Some(LauncherChoice::Chose(companion)), cx);
+                    }))
+            })
+            .collect();
         div()
             .id("launcher")
             .track_focus(&self.focus)
@@ -143,7 +142,7 @@ impl Render for Launcher {
             .justify_center()
             .overflow_y_scroll()
             .on_mouse_down(MouseButton::Left, cx.listener(|view, _, window, cx| window.focus(&view.focus, cx)))
-            .child(div().w(px(ROW)).max_w_full().flex().flex_col().children(rows))
+            .child(div().w(px(ROW)).max_w_full().flex().flex_col().gap(UNIT / 2.).children(rows))
     }
 }
 

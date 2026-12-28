@@ -1,10 +1,13 @@
-//! The chosen file's change, a row of the list for each of the client library's rows: a hunk's header, what is said of
-//! a file whose lines do not show, a line in one column or a pair side by side, and a comment under its lines. A long
-//! line wraps within its row, as the terminal goes on in the rows after it. Code is colored by the kit's tree-sitter
-//! grammars in Lithium's code colors, as a reply's code is, each side of the change read as one text so that a line
-//! inside a comment or a string that began lines before is colored as one.
+//! The chosen file's change, a row of the list for each of the client library's rows: a hunk's header in a quiet
+//! band, what is said of a file whose lines do not show, a line in one column or a pair side by side, and a comment in
+//! a block under its lines. A line added or removed is tinted from edge to edge of the room it has, behind its sign,
+//! and what changed within a line rewritten in place is tinted a step stronger. A long line wraps within its row, as
+//! the terminal goes on in the rows after it. Code is colored by the kit's tree-sitter grammars in Lithium's code
+//! colors, as a reply's code is, each side of the change read as one text so that a line inside a comment or a string
+//! that began lines before is colored as one.
 
-use crate::look::{LINE, Look, UNIT, hsla};
+use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL_CODE, STROKE, TEXT, UNIT, round};
+use crate::parts::{self, Icon, Lit};
 use crate::selecting::Selecting;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement,
@@ -18,9 +21,6 @@ use lithium_client::diff::{self, Half, Kind, Number, Row};
 use lithium_client::viewer::shown;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
-
-/// How much of the success and error colors a line added or removed is filled with, as the terminal fills it.
-const CHANGED: f32 = 0.2;
 
 /// What a click on a line does.
 pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -37,6 +37,8 @@ pub struct Laid {
     pub rows: Vec<Row>,
     /// Each of the hunk's lines' colors, by its place among them.
     colors: Vec<LineColors>,
+    /// What changed within each of the hunk's lines that was rewritten in place, as the bytes of the line as it shows.
+    within: Vec<Option<Range<usize>>>,
     /// The bytes of the hunks each of their lines' text is at, by its place among them.
     bytes: Vec<Range<usize>>,
     pub selecting: Selecting,
@@ -72,12 +74,12 @@ impl Laid {
     ) -> Self {
         let code = cx.theme().highlight_theme.clone();
         let laid_out = diff::lay_out(file, side_by_side, &comments);
-        let (bytes, colors) = match &file.contents {
+        let (bytes, colors, within) = match &file.contents {
             Contents::Hunks(hunks) if diff::said(file).is_none() => {
                 let (bytes, hunked): (Vec<_>, Vec<_>) = diff::lines(hunks).unzip();
-                (bytes, color(&hunked, &file.path, &code))
+                (bytes, color(&hunked, &file.path, &code), within(&hunked))
             }
-            _ => (Vec::new(), Vec::new()),
+            _ => (Vec::new(), Vec::new(), Vec::new()),
         };
         Self {
             file: number,
@@ -88,6 +90,7 @@ impl Laid {
             digits: laid_out.digits,
             rows: laid_out.rows,
             colors,
+            within,
             bytes,
             selecting,
         }
@@ -117,8 +120,7 @@ impl Laid {
         self.rows.iter().position(|row| row.lines().any(|at| at == line))
     }
 
-    /// The row at `at`, its lines in `marked` showing their numbers the other way round. `click` makes what a click on
-    /// a line does.
+    /// The row at `at`, its lines in `marked` set apart. `click` makes what a click on a line does.
     pub fn draw(
         &self,
         at: usize,
@@ -128,34 +130,59 @@ impl Laid {
     ) -> AnyElement {
         let Some(row) = self.rows.get(at) else { return div().into_any_element() };
         let look = Look::global(cx);
-        let colors = look.colors;
-        let whole =
-            |text: &str, color: Hsla| div().px(UNIT * 2.).text_color(color).child(SharedString::from(clean(text)));
+        let tones = look.tones;
         match row {
-            Row::Hunk(text) => whole(text, colors.accent).into_any_element(),
-            // Said as prose, in the face the app is read in.
-            Row::Said(text) => whole(text, colors.muted).font_family(look.sans.clone()).into_any_element(),
-            Row::Comment(comment) => {
-                // The numbers, and the sign, of each side shown.
-                let indent = if self.side_by_side { self.digits + 3 } else { 2 * self.digits + 4 };
-                div()
-                    .px(UNIT * 2.)
+            // A band across, which stands a little off the lines of the hunk before it.
+            Row::Hunk(text) => {
+                let band = div()
+                    .h(UNIT * 6.5)
+                    .pl(MARGIN)
+                    .pr(UNIT * 3.)
                     .flex()
-                    .text_color(colors.accent)
-                    .child(div().flex_none().whitespace_nowrap().child(" ".repeat(indent)))
-                    .child(div().flex_none().child("┃ "))
-                    .child(div().flex_1().min_w_0().child(SharedString::from(diff::comment_said(comment))))
-                    .into_any_element()
+                    .items_center()
+                    .bg(tones.hover)
+                    .border_b(HAIRLINE)
+                    .border_color(tones.line)
+                    .text_size(SMALL_CODE)
+                    .text_color(tones.note)
+                    .child(div().min_w_0().truncate().child(SharedString::from(clean(text))));
+                div().when(at > 0, |row| row.pt(UNIT)).pb(UNIT).child(band).into_any_element()
+            }
+            Row::Said(text) => parts::instead(clean(text), false, cx).into_any_element(),
+            Row::Comment(comment) => {
+                // The lines it is on are said quietly, before its words.
+                let said = diff::comment_said(comment);
+                let on = comment.lines().len() + 1;
+                let quiet = HighlightStyle { color: Some(tones.note), ..HighlightStyle::default() };
+                let said = StyledText::new(said).with_highlights([(0..on, quiet)]);
+                let mark = div().flex_none().h(LINE).flex().items_center();
+                let block = div()
+                    .px(UNIT * 3.)
+                    .py(UNIT * 2.)
+                    .flex()
+                    .items_start()
+                    .gap(UNIT * 2.)
+                    .rounded(round::BLOCK)
+                    .border(HAIRLINE)
+                    .border_color(tones.line)
+                    .bg(tones.field)
+                    .font_family(look.sans.clone())
+                    .text_size(TEXT)
+                    .text_color(tones.rest)
+                    .child(mark.child(parts::small_icon(Icon::Comment, tones.note)))
+                    .child(div().flex_1().min_w_0().child(said));
+                div().px(MARGIN).py(UNIT * 1.5).child(block).into_any_element()
             }
             Row::Line { old, new, kind, text, at: line_at, line } => {
                 let number = |number: &Option<Number>| match number {
                     Some(number) => format!("{number:>digits$}", digits = self.digits),
                     None => " ".repeat(self.digits),
                 };
-                let gutter = format!("{} {} ", number(old), number(new));
+                let numbers = format!("{} {}", number(old), number(new));
                 let first = old.is_some() || new.is_some();
-                let drawn = self.line(gutter, *kind, first, text, (*line_at, None), is_marked(*line, marked), cx);
-                let drawn = div().px(UNIT * 2.).bg(background(*kind, cx)).child(drawn);
+                let marked = is_marked(*line, marked);
+                let drawn = self.line(numbers, *kind, first, text, (*line_at, None), marked, cx);
+                let drawn = ground(*kind, marked, drawn, cx);
                 match line {
                     Some(line) => drawn.id(("line", at)).on_click(click(*line)).into_any_element(),
                     None => drawn.into_any_element(),
@@ -163,15 +190,15 @@ impl Laid {
             }
             Row::Pair(left, right) => div()
                 .w_full()
-                .px(UNIT * 2.)
                 .flex()
                 .child(self.half(left.as_ref(), Side::Old, marked, click, cx))
-                .child(div().flex_none().text_color(colors.border).whitespace_nowrap().child(" │ "))
                 .child(self.half(right.as_ref(), Side::New, marked, click, cx))
                 .into_any_element(),
         }
     }
 
+    /// One side of a pair: half the row whatever it holds, so that the line between the two sides runs down the
+    /// middle, which is where a selection tells one side from the other.
     fn half(
         &self,
         half: Option<&Half>,
@@ -181,13 +208,18 @@ impl Laid {
         cx: &App,
     ) -> AnyElement {
         let side = div().flex_1().flex_basis(px(0.)).min_w_0();
-        let Some(Half { number, kind, text, at, line }) = half else { return side.into_any_element() };
-        let gutter = match number {
-            Some(number) => format!("{number:>digits$} ", digits = self.digits),
-            None => " ".repeat(self.digits + 1),
+        let side = match of {
+            Side::Old => side,
+            Side::New => side.border_l(HAIRLINE).border_color(Look::global(cx).tones.line),
         };
-        let drawn = self.line(gutter, *kind, number.is_some(), text, (*at, Some(of)), is_marked(*line, marked), cx);
-        let side = side.bg(background(*kind, cx)).child(drawn);
+        let Some(Half { number, kind, text, at, line }) = half else { return side.into_any_element() };
+        let numbers = match number {
+            Some(number) => format!("{number:>digits$}", digits = self.digits),
+            None => " ".repeat(self.digits),
+        };
+        let marked = is_marked(*line, marked);
+        let drawn = self.line(numbers, *kind, number.is_some(), text, (*at, Some(of)), marked, cx);
+        let side = side.child(ground(*kind, marked, drawn, cx).h_full());
         match line {
             Some(line) => {
                 let named = if of == Side::Old { "old line" } else { "new line" };
@@ -210,7 +242,7 @@ impl Laid {
     #[expect(clippy::too_many_arguments, reason = "the parts of one line, each drawn as the terminal draws it")]
     fn line(
         &self,
-        gutter: String,
+        numbers: String,
         kind: Kind,
         first: bool,
         text: &str,
@@ -219,68 +251,88 @@ impl Laid {
         cx: &App,
     ) -> Div {
         let look = Look::global(cx);
-        let colors = look.colors;
-        let gutter = div().flex_none().whitespace_nowrap().child(gutter);
-        let gutter = match marked {
-            true => gutter.bg(colors.fill).text_color(colors.on_fill),
-            false => gutter.text_color(colors.muted),
-        };
+        let (colors, tones) = (look.colors, look.tones);
+        let numbers = div()
+            .flex_none()
+            .pr(UNIT * 1.5)
+            .whitespace_nowrap()
+            .text_color(if marked { colors.foreground } else { tones.note })
+            .child(numbers);
+        let sign = div().flex_none().w(UNIT * 5.).text_center();
         let sign = match (kind, first) {
-            (Kind::Added, true) => div().text_color(colors.success).child("+ "),
-            (Kind::Removed, true) => div().text_color(colors.error).child("- "),
-            _ => div().child("  "),
+            (Kind::Added, true) => sign.text_color(colors.success).child("+"),
+            (Kind::Removed, true) => sign.text_color(colors.error).child("−"),
+            _ => sign,
         };
         let text = match kind {
-            Kind::Note => div().text_color(colors.muted).child(SharedString::from(clean(text))),
+            Kind::Note => div().text_color(tones.note).child(SharedString::from(clean(text))),
             _ => {
                 let old = side.map_or(kind == Kind::Removed, |side| side == Side::Old);
-                let styled = StyledText::new(shown(text)).with_highlights(self.spans(at, old).to_vec());
+                let spans = self.spans(at, old);
+                let stronger = if kind == Kind::Removed { tones.removed_within } else { tones.added_within };
+                let spans = match self.within.get(at) {
+                    Some(Some(changed)) => under(spans, changed, stronger),
+                    _ => spans.to_vec(),
+                };
+                let styled = StyledText::new(shown(text)).with_highlights(spans);
                 let chosen = self.selecting.chosen(cx);
                 div().child(self.selecting.line(self.bytes[at].clone(), side, styled, chosen.as_ref()))
             }
         };
-        div().flex().child(gutter).child(sign.flex_none().whitespace_nowrap()).child(text.flex_1().min_w_0())
+        div().flex().text_color(tones.rest).child(numbers).child(sign).child(text.flex_1().min_w_0())
     }
 }
 
-/// A row of the files listed: the mark on the one chosen, the letter of its change, its path cut from the start, and
-/// how many lines it adds and removes.
-pub fn file_row(file: &FileDiff, chosen: bool, cx: &App) -> Div {
-    let colors = Look::global(cx).colors;
-    let (letter, marked) = diff::letter(file.change);
-    let letter_color = match marked {
-        diff::Marked::Added => colors.success,
-        diff::Marked::Removed => colors.error,
-        diff::Marked::Changed => colors.warning,
-        diff::Marked::Moved => colors.accent,
-        diff::Marked::Conflict => colors.error,
+/// A line's ground, from edge to edge of the room it has: its tint where it was added or removed, and, where it is
+/// marked, the chosen row's tone over that with the accent down its left edge.
+fn ground(kind: Kind, marked: bool, line: Div, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let tones = look.tones;
+    let tint = match kind {
+        Kind::Added => Some(tones.added),
+        Kind::Removed => Some(tones.removed),
+        Kind::Context | Kind::Note => None,
     };
-    let counted = diff::counts(file);
-    div()
+    let held = div().h_full().pl(MARGIN).pr(UNIT * 2.).child(line);
+    let ground = div().relative().when_some(tint, |ground, tint| ground.bg(tint));
+    if !marked {
+        return ground.child(held);
+    }
+    let edge = div().absolute().top_0().bottom_0().left_0().w(STROKE).bg(look.colors.accent);
+    ground.child(held.bg(tones.chosen)).child(edge)
+}
+
+/// A row of the files listed, lit where it is the one chosen: a drawing of its change in that change's color, the
+/// letter Git lists the change by, its path cut from the start, and how many lines it adds and removes.
+pub fn file_row(file: &FileDiff, chosen: bool, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let colors = look.colors;
+    let (letter, marked) = diff::letter(file.change);
+    let (change, color) = match marked {
+        diff::Marked::Added => (Icon::FileAdded, colors.success),
+        diff::Marked::Removed => (Icon::FileRemoved, colors.error),
+        diff::Marked::Changed => (Icon::FileChanged, colors.warning),
+        diff::Marked::Moved => (Icon::FileMoved, colors.accent),
+        diff::Marked::Conflict => (Icon::FileConflict, colors.error),
+    };
+    let counted = match file.lines {
+        Some(lines) => Some(parts::counts(lines.added, lines.removed, cx)),
+        // What the library says of a file with no lines to count, as that it is binary.
+        None => Some(diff::counts(file))
+            .filter(|said| !said.is_empty())
+            .map(|said| parts::aside(said, cx).flex_none().font_family(look.sans.clone())),
+    };
+    let letter = div().flex_none().text_size(SMALL_CODE).text_color(look.tones.note).child(letter);
+    parts::row(if chosen { Lit::Chosen } else { Lit::No }, cx)
         .w_full()
-        .h(LINE)
-        .px(UNIT * 2.)
-        .flex()
-        .when(chosen, |row| row.bg(colors.surface))
-        .child(div().flex_none().whitespace_nowrap().child(if chosen { "› " } else { "  " }))
-        .child(div().flex_none().whitespace_nowrap().text_color(letter_color).child(format!("{letter} ")))
+        .child(parts::small_icon(change, color))
+        .child(letter)
         .child(div().flex_1().min_w_0().whitespace_nowrap().text_ellipsis_start().child(diff::path_shown(file)))
-        .when(!counted.is_empty(), |row| {
-            row.child(div().flex_none().whitespace_nowrap().text_color(colors.muted).child(format!(" {counted}")))
-        })
+        .children(counted)
 }
 
 fn is_marked(line: Option<usize>, marked: Option<&RangeInclusive<usize>>) -> bool {
     line.zip(marked).is_some_and(|(line, marked)| marked.contains(&line))
-}
-
-fn background(kind: Kind, cx: &App) -> Hsla {
-    let palette = Look::global(cx).palette;
-    match kind {
-        Kind::Added => hsla(palette.background.mixed(palette.success, CHANGED)),
-        Kind::Removed => hsla(palette.background.mixed(palette.error, CHANGED)),
-        Kind::Context | Kind::Note => gpui::transparent_black(),
-    }
 }
 
 /// What is said beside a change's lines as it shows: a tab as four spaces, and no other control character, which would
@@ -337,6 +389,78 @@ fn color(hunked: &[diff::HunkLine], path: &str, code: &HighlightTheme) -> Vec<Li
             start = end + 1;
         }
     }
+    colored
+}
+
+/// What changed within each line that was rewritten in place, by the line's place among the hunk's lines. Where as
+/// many lines were added as were removed just before them, each is read against the one it takes the place of, and
+/// what the two do not share at their ends is what changed. A line that shares no more with the other than its indent
+/// has none: its tint already says the whole of it changed.
+fn within(hunked: &[diff::HunkLine]) -> Vec<Option<Range<usize>>> {
+    let mut changed = vec![None; hunked.len()];
+    let line = |at: usize, of: Kind| match hunked.get(at) {
+        Some(diff::HunkLine::Line(kind, text)) if *kind == of => Some(*text),
+        _ => None,
+    };
+    let mut at = 0;
+    while at < hunked.len() {
+        let removed = (at..).take_while(|at| line(*at, Kind::Removed).is_some()).count();
+        let added = (at + removed..).take_while(|at| line(*at, Kind::Added).is_some()).count();
+        if removed == added {
+            for (old, new) in (at..at + removed).zip(at + removed..) {
+                let sides = line(old, Kind::Removed).zip(line(new, Kind::Added));
+                let Some((before, after)) = sides.and_then(|(before, after)| differing(&shown(before), &shown(after)))
+                else {
+                    continue;
+                };
+                changed[old] = Some(before).filter(|changed| !changed.is_empty());
+                changed[new] = Some(after).filter(|changed| !changed.is_empty());
+            }
+        }
+        at += (removed + added).max(1);
+    }
+    changed
+}
+
+/// The bytes of each of two lines between what they share at their start and at their end, where they share more
+/// than their indent.
+fn differing(before: &str, after: &str) -> Option<(Range<usize>, Range<usize>)> {
+    let shared = |one: &mut dyn Iterator<Item = char>, other: &mut dyn Iterator<Item = char>| -> usize {
+        one.zip(other).take_while(|(one, other)| one == other).map(|(one, _)| one.len_utf8()).sum()
+    };
+    let start = shared(&mut before.chars(), &mut after.chars());
+    let end = shared(&mut before[start..].chars().rev(), &mut after[start..].chars().rev());
+    let more_than_indent = end > 0 || !before[..start].trim_start().is_empty();
+    more_than_indent.then(|| (start..before.len() - end, start..after.len() - end))
+}
+
+/// A line's colors with `tone` under the part of it that `changed`.
+fn under(
+    spans: &[(Range<usize>, HighlightStyle)],
+    changed: &Range<usize>,
+    tone: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut colored = Vec::with_capacity(spans.len() + 2);
+    // Each stretch of the line in three pieces: before what changed, within it, and after it.
+    let mut cover = |stretch: Range<usize>, style: HighlightStyle| {
+        let within = stretch.start.max(changed.start)..stretch.end.min(changed.end);
+        if stretch.start < changed.start.min(stretch.end) && style != HighlightStyle::default() {
+            colored.push((stretch.start..changed.start.min(stretch.end), style));
+        }
+        if within.start < within.end {
+            colored.push((within, HighlightStyle { background_color: Some(tone), ..style }));
+        }
+        if changed.end.max(stretch.start) < stretch.end && style != HighlightStyle::default() {
+            colored.push((changed.end.max(stretch.start)..stretch.end, style));
+        }
+    };
+    let mut at = 0;
+    for (span, style) in spans {
+        cover(at..span.start, HighlightStyle::default());
+        cover(span.clone(), *style);
+        at = span.end;
+    }
+    cover(at..changed.end.max(at), HighlightStyle::default());
     colored
 }
 

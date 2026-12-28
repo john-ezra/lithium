@@ -17,7 +17,8 @@ pub fn cell(mono: &gpui::SharedString, window: &Window) -> Size<Pixels> {
     let text = window.text_system();
     let id = text.resolve_font(&font(mono.clone()));
     let width = text.advance(id, CODE, 'm').map_or(CODE * 0.6, |advance| advance.width);
-    let height = (text.ascent(id, CODE) + text.descent(id, CODE)).ceil();
+    // GPUI gives the descent as a distance below the baseline, which is negative.
+    let height = (text.ascent(id, CODE) + text.descent(id, CODE).abs()).ceil();
     size(width, height.max(CODE))
 }
 

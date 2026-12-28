@@ -41,7 +41,6 @@ pub const CODE: Pixels = px(12.);
 /// Code where a conversation is read, under [`READING`] as [`CODE`] is under [`TEXT`].
 pub const READING_CODE: Pixels = px(12.5);
 /// Monospace in a note: a path, a count, a commit. Under [`SMALL`] in the same way.
-#[expect(dead_code, reason = "the scale is given whole, and the window's frame sets no monospace in a note")]
 pub const SMALL_CODE: Pixels = px(11.5);
 /// What is typed at the top of what floats, to find something in it.
 #[expect(dead_code, reason = "the scale is given whole, and nothing the window's frame floats is typed into")]
@@ -81,7 +80,6 @@ pub mod round {
     /// A row, a button and a pill.
     pub const ROW: Pixels = px(6.);
     /// A block set in what is read: a message, a card, a piece of code.
-    #[expect(dead_code, reason = "the scale is given whole, and nothing in the window's frame is a block")]
     pub const BLOCK: Pixels = px(8.);
     /// A pane's panel, and what is as large within one.
     pub const PANE: Pixels = px(10.);
@@ -120,10 +118,8 @@ pub struct Tones {
     /// A pane's panel.
     pub pane: Hsla,
     /// What is sunk into a pane: a piece of code, a terminal's screen.
-    #[expect(dead_code, reason = "the tones are given whole, and the window's frame sinks nothing into a pane")]
     pub well: Hsla,
     /// Where typing goes, and what the user wrote.
-    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
     pub field: Hsla,
     /// The message box.
     #[expect(dead_code, reason = "the tones are given whole, and the message box is no part of the window's frame")]
@@ -142,17 +138,17 @@ pub struct Tones {
     /// The edge of what has the keys.
     pub keyed: Hsla,
     /// The glow outside that edge, around what is typed into.
-    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
     pub glow: Hsla,
     /// A row's words at rest, a step back from the foreground that the chosen row is drawn in.
     pub rest: Hsla,
     /// A note: what is said beside a title, what a key does. A step back from the palette's muted, which labels are in.
     pub note: Hsla,
     /// Under a line of a diff that was added, and under one that was removed.
-    #[expect(dead_code, reason = "the tones are given whole, and the window's frame draws no diff")]
     pub added: Hsla,
-    #[expect(dead_code, reason = "the tones are given whole, and the window's frame draws no diff")]
     pub removed: Hsla,
+    /// Under what changed within such a line, a step stronger, over the line's own tone.
+    pub added_within: Hsla,
+    pub removed_within: Hsla,
     /// Over the window, under what floats.
     pub scrim: Hsla,
     /// The shadow of what floats, the wide one and the close one.
@@ -183,6 +179,8 @@ impl Tones {
                 note: into(palette.muted, 0.68),
                 added: thin(palette.success, 0.11),
                 removed: thin(palette.error, 0.11),
+                added_within: thin(palette.success, 0.2),
+                removed_within: thin(palette.error, 0.22),
                 scrim: thin(ground, 0.58),
                 shadow: [gpui::black().opacity(0.6), gpui::black().opacity(0.45)],
             },
@@ -203,6 +201,8 @@ impl Tones {
                 note: into(palette.muted, 0.76),
                 added: thin(palette.success, 0.13),
                 removed: thin(palette.error, 0.11),
+                added_within: thin(palette.success, 0.2),
+                removed_within: thin(palette.error, 0.16),
                 scrim: thin(ink, 0.22),
                 shadow: [thin(ink, 0.22), thin(ink, 0.12)],
             },

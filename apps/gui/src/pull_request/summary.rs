@@ -2,21 +2,28 @@
 //! facts, its description, its checks, and its comments, newest first, each discussion a child of its own so that the
 //! one marked can be brought into sight. Every word is the client library's [`words`]; prose is drawn as the
 //! conversation draws a reply.
+//!
+//! Its head says how it stands in a pill, behind a drawing of that standing; each check is a line behind a mark for
+//! how it went, the one that runs turning; and each discussion is a block, whose edge is lit while it is the one
+//! marked.
 
 use super::{Prose, PullRequest, line};
-use crate::look::{LINE, Look, UNIT, heading, tone};
+use crate::look::{
+    EMPHASIS, HAIRLINE, Look, MARGIN, READING, READING_LINE, SMALL, SMALL_CODE, UNIT, heading, round, tone,
+};
+use crate::parts::{self, Icon};
 use gpui::{
-    AnyElement, App, Context, Div, FontWeight, HighlightStyle, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, Context, Div, HighlightStyle, InteractiveElement, IntoElement, ParentElement, Pixels,
     StatefulInteractiveElement, Styled, StyledText, div, prelude::FluentBuilder, px,
 };
 use gpui_component::text::TextView;
-use lithium_client::data::{Discussion, PullRequestDetail};
-use lithium_client::details;
+use lithium_client::data::{CheckStatus, Discussion, PullRequestDetail, PullRequestStanding, ThreadState};
 use lithium_client::pull_request::words::{self, Run};
 use lithium_client::pull_request::{self as shared, PullRequestState};
+use lithium_client::standing::ThreadStanding;
 
 /// The width the name of a fact is given, as the terminal pads it to ten columns.
-const FACT: gpui::Pixels = px(88.);
+const FACT: Pixels = px(88.);
 
 /// The children before the first discussion: why it could not be read, the head, the facts, the description, the
 /// checks, the comments' heading, and the note that only part of them was read.
@@ -32,16 +39,17 @@ pub(super) fn child_of(state: &PullRequestState, thread: &str) -> Option<usize> 
 }
 
 pub(super) fn draw(pane: &PullRequest, cx: &mut Context<PullRequest>) -> impl IntoElement + use<> {
-    let colors = Look::global(cx).colors;
+    let look = Look::global(cx);
+    let (colors, tones) = (look.colors, look.tones);
     let state = &pane.state;
     let mut children: Vec<AnyElement> = Vec::new();
+    // What is said in place of the summary, or over one read before, stands at the margin the summary keeps.
+    let instead = |said: &str, fault: bool, cx: &App| parts::instead(said.to_owned(), fault, cx).p_0();
     if let Some(failed) = state.failed() {
-        children.push(div().text_color(colors.error).child(failed.to_owned()).into_any_element());
+        children.push(instead(failed, true, cx).into_any_element());
     }
     match state.read() {
-        None if state.failed().is_none() => {
-            children.push(div().text_color(colors.muted).child(words::READING).into_any_element());
-        }
+        None if state.failed().is_none() => children.push(instead(words::READING, false, cx).into_any_element()),
         None => {}
         Some(read) => {
             let now = super::now();
@@ -55,10 +63,11 @@ pub(super) fn draw(pane: &PullRequest, cx: &mut Context<PullRequest>) -> impl In
             children.push(section(words::CHECKS, None, cx).child(checks(read, cx)).into_any_element());
             let said = words::comments(read, state.all());
             let comments = section(&said.heading, said.hidden, cx)
-                .when_some(said.none, |section, none| section.child(div().text_color(colors.muted).child(none)));
+                .when_some(said.none, |section, none| section.child(div().text_color(tones.note).child(none)));
             children.push(comments.into_any_element());
             if read.discussions_cut {
-                children.push(div().text_color(colors.warning).child(words::CUT).into_any_element());
+                let cut = div().text_size(SMALL).text_color(colors.warning).child(words::CUT);
+                children.push(cut.into_any_element());
             }
             debug_assert_eq!(children.len(), before_discussions(state, read));
             let held =
@@ -75,11 +84,10 @@ pub(super) fn draw(pane: &PullRequest, cx: &mut Context<PullRequest>) -> impl In
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(&pane.scroll)
-        .px(UNIT * 2.)
-        .pb(UNIT * 2.)
+        .p(MARGIN)
         .flex()
         .flex_col()
-        .gap(LINE / 2.)
+        .gap(UNIT * 3.)
         .children(children)
 }
 
@@ -95,13 +103,13 @@ impl PullRequest {
 }
 
 /// Words in their tones, as one text that wraps.
-fn runs(runs: Vec<Run>, cx: &App) -> StyledText {
+fn runs(runs: impl IntoIterator<Item = Run>, cx: &App) -> StyledText {
     let mut whole = String::new();
     let mut highlights = Vec::new();
-    for run in runs {
+    for run in runs.into_iter().filter(|run| !run.text.is_empty()) {
         let start = whole.len();
         whole.push_str(&run.text);
-        let weight = run.bold.then_some(FontWeight::SEMIBOLD);
+        let weight = run.bold.then_some(EMPHASIS);
         let style =
             HighlightStyle { color: Some(tone(run.tone, cx)), font_weight: weight, ..HighlightStyle::default() };
         highlights.push((start..whole.len(), style));
@@ -109,82 +117,120 @@ fn runs(runs: Vec<Run>, cx: &App) -> StyledText {
     StyledText::new(whole).with_highlights(highlights)
 }
 
-/// Its standing, who opened it, when it last changed, where it merges, and how much it changes, which a click shows,
-/// as C does.
+/// How it stands, in a pill behind a drawing of that standing, then who opened it and when it last changed; where it
+/// merges; and how much it changes, which a click shows, as C does.
 fn head(read: &PullRequestDetail, synced: Option<(u64, u64)>, now: u64, cx: &mut Context<PullRequest>) -> Div {
-    let colors = Look::global(cx).colors;
+    let look = Look::global(cx);
+    let (colors, tones, mono) = (look.colors, look.tones, look.mono.clone());
+    let drawn = match read.standing() {
+        PullRequestStanding::Open => Icon::PullRequest,
+        PullRequestStanding::Draft => Icon::Draft,
+        PullRequestStanding::Merged => Icon::Merged,
+        PullRequestStanding::Closed => Icon::Closed,
+    };
+    // The library says its standing first, then the rest after a dot, which the pill's outline stands in for.
+    let mut said = words::head(read, now, &line).into_iter();
+    let standing = said.next().map(|standing| {
+        let color = tone(standing.tone, cx);
+        let word = div().text_color(color).font_weight(EMPHASIS).child(standing.text);
+        parts::pill(cx).child(parts::small_icon(drawn, color)).child(word)
+    });
+    let mut rest: Vec<Run> = said.collect();
+    if let Some(first) = rest.first_mut() {
+        first.text = first.text.trim_start_matches(" · ").to_owned();
+    }
+    // As high as the pill, so that its first line reads level with the pill's word.
+    let rest = div().flex_1().min_w_0().line_height(UNIT * 6.).child(runs(rest, cx));
     let (added, removed) = synced.unwrap_or((read.additions, read.deletions));
-    let (added, removed) = details::lines(added, removed);
     let size = div()
         .id("size")
         .flex()
+        .items_center()
         .gap(UNIT * 2.)
         .cursor_pointer()
         .on_click(cx.listener(|pane, _, window, cx| pane.click_size(window, cx)))
-        .child(div().text_color(colors.muted).child(words::files(read)))
+        .child(parts::aside(words::files(read), cx))
+        .child(parts::counts(added, removed, cx));
+    let branches = div().min_w_0().truncate().font_family(mono).text_size(SMALL_CODE).text_color(colors.muted);
+    div()
+        .flex()
+        .flex_col()
+        .gap(UNIT * 1.5)
+        .child(div().flex().items_start().gap(UNIT * 2.5).children(standing).child(rest))
         .child(
             div()
                 .flex()
-                .gap(UNIT)
-                .child(div().text_color(colors.success).child(added))
-                .child(div().text_color(colors.error).child(removed)),
-        );
-    div()
-        .pt(UNIT * 2.)
-        .child(runs(words::head(read, now, &line), cx))
-        .child(div().truncate().text_color(colors.muted).child(words::branches(read, &line)))
+                .items_center()
+                .gap(UNIT * 1.5)
+                .child(parts::small_icon(Icon::Branch, tones.note))
+                .child(branches.child(words::branches(read, &line))),
+        )
         .child(div().flex().child(size))
 }
 
 /// The checks as one, the reviewers, and the labels, each by its name.
 fn facts(read: &PullRequestDetail, cx: &App) -> Div {
-    let colors = Look::global(cx).colors;
+    let note = Look::global(cx).tones.note;
     let rows = words::facts(read, &line).into_iter().map(|(name, said)| {
         div()
             .flex()
-            .child(div().w(FACT).flex_none().text_color(colors.muted).child(name))
+            .child(div().w(FACT).flex_none().text_color(note).child(name))
             .child(div().flex_1().min_w_0().child(runs(said, cx)))
     });
-    div().flex().flex_col().children(rows.collect::<Vec<_>>())
+    div().flex().flex_col().gap(UNIT / 2.).children(rows.collect::<Vec<_>>())
 }
 
+/// A part of the summary under its name, ruled off from what is over it, with what is said of it at the right.
 fn section(name: &str, right: Option<String>, cx: &App) -> Div {
-    let colors = Look::global(cx).colors;
-    let right = right.map(|right| div().flex_none().text_color(colors.muted).child(right));
+    let right = right.map(|right| parts::aside(right, cx).flex_none());
     let top = div()
         .flex()
+        .items_center()
         .justify_between()
         .gap(UNIT * 4.)
         .child(heading(name.to_owned()).min_w_0().truncate())
         .children(right);
-    div().flex().flex_col().gap(UNIT * 2.).child(top)
+    div().flex().flex_col().gap(UNIT * 2.).child(parts::rule(cx)).child(top.pt(UNIT))
 }
 
-fn prose(parsed: Option<&gpui::Entity<gpui_component::text::TextViewState>>) -> Option<TextView> {
-    parsed.map(TextView::new)
+/// Prose at the size a reply is read at.
+fn prose(parsed: Option<&gpui::Entity<gpui_component::text::TextViewState>>) -> Option<Div> {
+    parsed.map(|parsed| div().text_size(READING).line_height(READING_LINE).child(TextView::new(parsed)))
 }
 
 /// Each check by its mark and name, with its word at the right, in its tone.
 fn checks(read: &PullRequestDetail, cx: &App) -> Div {
-    let colors = Look::global(cx).colors;
+    let tones = Look::global(cx).tones;
     if read.checks.is_empty() {
-        return div().text_color(colors.muted).child(words::NO_CHECKS);
+        return div().text_color(tones.note).child(words::NO_CHECKS);
     }
     let rows = read.checks.iter().map(|check| {
-        let (mark, said, toned) = words::check(check.status);
+        let (_, said, toned) = words::check(check.status);
         let color = tone(toned, cx);
+        let drawn = |drawn: Icon| div().flex_none().child(parts::small_icon(drawn, color));
+        let mark = match check.status {
+            CheckStatus::Pending => parts::small_mark(ThreadStanding::In(ThreadState::Working), cx),
+            CheckStatus::ActionRequired => drawn(Icon::Asking),
+            CheckStatus::Success => drawn(Icon::Passed),
+            CheckStatus::Failure => drawn(Icon::Failed),
+            CheckStatus::Cancelled => drawn(Icon::Cancelled),
+            CheckStatus::Skipped => drawn(Icon::Skipped),
+            CheckStatus::Neutral => drawn(Icon::Neutral),
+        };
         div()
+            .h(UNIT * 6.)
             .flex()
+            .items_center()
             .gap(UNIT * 2.)
-            .child(div().flex_none().w(UNIT * 4.).text_color(color).child(mark))
-            .child(div().flex_1().min_w_0().truncate().child(line(&check.name)))
-            .child(div().flex_none().text_color(color).child(said))
+            .child(mark)
+            .child(div().flex_1().min_w_0().truncate().text_color(tones.rest).child(line(&check.name)))
+            .child(div().flex_none().text_size(SMALL).text_color(color).child(said))
     });
     div().flex().flex_col().children(rows.collect::<Vec<_>>())
 }
 
-/// A discussion, its replies set in under its first remark; a review thread can be clicked to mark it, and the one
-/// marked has a bar at its left, in the place of the margin so that marking moves nothing.
+/// A discussion in a block, its replies set in under its first remark; a review thread can be clicked to mark it, and
+/// the one marked has its edge lit, as what has the keys has, so that marking moves nothing.
 fn discussion(
     discussion: &Discussion,
     held_at: usize,
@@ -193,23 +239,26 @@ fn discussion(
     now: u64,
     cx: &mut Context<PullRequest>,
 ) -> AnyElement {
-    let colors = Look::global(cx).colors;
+    let tones = Look::global(cx).tones;
     let marked = discussion.id.as_deref().is_some_and(|id| state.marked() == Some(id));
     let remarks = discussion.remarks.iter().enumerate().map(|(at, _)| {
-        let body = prose.remarks.get(&(held_at, at)).map(TextView::new).map(|said| div().pl(UNIT * 4.).child(said));
+        // The block gathers a remark's words under who said them, so only a reply steps in.
         div()
             .when(at > 0, |remark| remark.pl(UNIT * 4.))
             .child(runs(words::remark_head(discussion, at, now, &line), cx))
-            .children(body)
+            .children(self::prose(prose.remarks.get(&(held_at, at))))
     });
-    let more = discussion.more.then(|| div().pl(UNIT * 4.).text_color(colors.muted).child(words::MORE_REPLIES));
+    let more = discussion.more.then(|| parts::aside(words::MORE_REPLIES, cx).pl(UNIT * 4.));
+    // Rounded, it clips nothing, and what it holds keeps inside its padding.
     let view = div()
-        .border_l(px(2.))
-        .border_color(if marked { colors.accent } else { gpui::transparent_black() })
-        .pl(UNIT * 2.)
+        .px(UNIT * 3.)
+        .py(UNIT * 2.5)
+        .rounded(round::BLOCK)
+        .border(HAIRLINE)
+        .border_color(if marked { tones.keyed } else { tones.line })
         .flex()
         .flex_col()
-        .gap(UNIT)
+        .gap(UNIT * 2.)
         .children(remarks.collect::<Vec<_>>())
         .children(more);
     match discussion.id.clone() {
