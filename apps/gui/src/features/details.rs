@@ -47,7 +47,8 @@ pub struct Details {
     scroll: ScrollHandle,
     /// What the row the mark is on does. `None` unless the column has the keys.
     marked: Option<Choice>,
-    /// What each row drawn that does something does, with the row's place among the column's rows, in order.
+    /// What each thing drawn that does something does, with the place among the column's rows of the row it is in, in
+    /// order. Skills share one row, each a chip of its own.
     choices: Vec<(usize, Choice)>,
     /// How many of the column's rows scroll: those after them stand at its foot.
     scrolled: usize,
@@ -352,14 +353,15 @@ enum Gap {
 /// Draws the column's rows, one after another, each section set off from the one before, and each group of them by a
 /// rule.
 struct Pen<'a, 'b> {
-    /// An entry that does something is one row, however many lines it takes, so that the mark covers it whole.
+    /// An entry that does something is one row, however many lines it takes, so that the mark covers it whole. The
+    /// skills are the exception: they are chips in one row, and the mark covers a chip.
     rows: Vec<AnyElement>,
     /// The rows at the column's foot, which take the rows drawn while `footing`.
     foot: Vec<AnyElement>,
     footing: bool,
     /// Taken by the next row drawn, so that a section that draws nothing sets nothing off.
     gap: Gap,
-    /// What each row that does something does, at its place among `rows`.
+    /// What each thing that does something does, at its row's place among `rows`.
     choices: Vec<(usize, Choice)>,
     marked: Option<&'a Choice>,
     /// The page's thread's agents, and whether its previous agents show.
@@ -707,8 +709,8 @@ impl Pen<'_, '_> {
         (self.still().child(line().child(parts::icon(Icon::Command, look.colors.muted)).child(said)), None)
     }
 
-    /// Its icon and its name, filled where what it opens shows, with its key at the right. A key the row has no room
-    /// for beside the name wraps under it, out of sight.
+    /// Its icon and its name, filled where what it opens shows, with its key at the right. The name gives way to the
+    /// key, and a key the row has no room for beside the icon alone wraps under it, out of sight.
     fn pane(&self, PaneRow { name, command, open }: PaneRow, key: Option<String>) -> (Div, Option<Choice>) {
         let cx = self.cx;
         let choice = Choice::Run(command);
@@ -723,8 +725,8 @@ impl Pen<'_, '_> {
             _ => Icon::Empty,
         };
         let name = div().min_w_0().truncate().when(open, |name| name.font_weight(EMPHASIS)).child(name);
-        let named = line().flex_none().max_w_full().child(parts::icon(drawn, lit.ink(cx))).child(name);
-        let key = key.map(|key| line().flex_none().ml_auto().child(parts::keys_on(&key, lit, cx)));
+        let named = line().flex_1().min_w(ICON).child(parts::icon(drawn, lit.ink(cx))).child(name);
+        let key = key.map(|key| line().flex_none().child(parts::keys_on(&key, lit, cx)));
         let both = div().h(DETAIL).overflow_hidden().flex().flex_wrap().gap_x(UNIT * 2.).child(named).children(key);
         (parts::entry(lit, cx).child(both), Some(choice))
     }

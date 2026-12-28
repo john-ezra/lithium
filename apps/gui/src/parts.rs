@@ -249,15 +249,16 @@ pub fn rule(cx: &App) -> Div {
     div().flex_none().h(HAIRLINE).bg(Look::global(cx).tones.line)
 }
 
-/// A window `percent` used, as long as it is given room for: the part used over the track, in the accent's fill
-/// until its tone tells of something, that it is nearly spent or spent, and then in that tone.
+/// A window `percent` used, as long as it is given room for: the part used over the track, in the accent until its
+/// tone tells of something, that it is nearly spent or spent, and then in that tone. The accent as a line's, not an
+/// area's: a bar this thin has to show against its track, which the pale fill of light mode does not.
 pub fn meter(percent: u8, used: Tone, cx: &App) -> Div {
     let look = Look::global(cx);
     // In hundredths of the meter, any use at all showing.
     let share = filled(100, percent) as f32 / 100.;
     let round = STROKE / 2.;
     let ink = match used {
-        Tone::Muted => look.colors.fill,
+        Tone::Muted => look.colors.accent,
         told => look::tone(told, cx),
     };
     let track = div().h(STROKE).w_full().rounded(round).bg(look.tones.meter_track);
