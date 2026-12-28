@@ -302,9 +302,13 @@ impl Shell {
     /// The client library routes the key down what is up, as it does for the terminal interface. A command it runs
     /// runs here; a key no layer takes goes on to what GPUI has focused, which types it. A confirmation takes every key,
     /// then the leader and each key after it, and a key the platform says types a character, as AltGr does on many
-    /// layouts, is typed.
+    /// layouts, is typed. On a Mac the key of an item in the menu bar is the menu's, ahead of all of these.
     fn pressed(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let keystroke = &event.keystroke;
+        #[cfg(target_os = "macos")]
+        if crate::menu::takes(keystroke) {
+            return false;
+        }
         let repeat = self.down.as_ref() == Some(keystroke);
         self.down = Some(keystroke.clone());
         if self.workspace.touched() {
