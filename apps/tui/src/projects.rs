@@ -1,4 +1,4 @@
-//! A new thread's project picker, opened from the headline that names its project.
+//! The project picker for a conversation or a new thread.
 
 use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
@@ -57,14 +57,6 @@ impl ProjectPicker {
     pub fn typed(&mut self) {
         self.picking.afresh();
         self.window.to_first();
-    }
-
-    pub fn key(&mut self, key: &KeyEvent, offered: &[PickableProject], back: bool) -> Option<Option<Chosen>> {
-        let rows = project_picker::rows(&self.input.value(), offered);
-        let keys = [("escape", Key::Escape), ("up", Key::Up), ("down", Key::Down), ("enter", Key::Enter)];
-        let taken = keys.into_iter().find_map(|(named, taken)| key.matches(named).then_some(taken));
-        let taken = if back { Some(Key::Escape) } else { taken };
-        Some(self.picking.key(taken?, &rows))
     }
 
     pub fn draw(&mut self, app: &App, offered: &[PickableProject]) {
@@ -136,23 +128,23 @@ impl Dialog for ProjectPicker {
     }
 
     fn key(&mut self, _: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
-        let Some(chose) = ProjectPicker::key(self, key, &offered(around), back) else { return DialogOutcome::Passed };
-        match chose {
-            None => DialogOutcome::Took,
-            Some(Chosen::Back) => DialogOutcome::Close,
-            Some(Chosen::Project(project)) => {
-                around.close();
-                if around.model().shown().is_some() {
-                    if let Some(key) = around.list().key_of(project) {
-                        around.queue(Ask::ResumeProject(key));
-                    }
-                } else if let Some(found) = around.model().project(project) {
-                    around.queue(Ask::MoveNew { machine: project.machine, folder: found.folder });
-                }
-                DialogOutcome::Took
-            }
-            Some(Chosen::Add) => DialogOutcome::Run(Command::AddProject),
-        }
+        let key = match () {
+            () if key.matches("escape") || back => Key::Escape,
+            () if key.matches("up") => Key::Up,
+            () if key.matches("down") => Key::Down,
+            () if key.matches("enter") => Key::Enter,
+            () => return DialogOutcome::Passed,
+        };
+        let ask = match self.picking.key(key, &self.input.value(), &offered(around), &around.model()) {
+            None => return DialogOutcome::Took,
+            Some(Chosen::Back) => return DialogOutcome::Close,
+            Some(Chosen::Add) => return DialogOutcome::Run(Command::AddProject),
+            Some(Chosen::Resume { key, .. }) => Ask::ResumeProject(key),
+            Some(Chosen::MoveNew { machine, folder }) => Ask::MoveNew { machine, folder },
+        };
+        around.close();
+        around.queue(ask);
+        DialogOutcome::Took
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
@@ -167,7 +159,7 @@ impl Dialog for ProjectPicker {
 
 impl Feature for ProjectPicker {
     fn available(&self, _: &App, _: Command, model: &Model) -> bool {
-        !model.unsent().starting()
+        project_picker::available(model)
     }
 
     fn run(&mut self, _: &App, _: Command, cx: &mut dyn Context) {
