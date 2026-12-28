@@ -51,9 +51,13 @@ impl Shell {
         self.features.at(Place::Threads).is_some_and(|list| list.key_state(cx).asking)
     }
 
-    /// Whether any view holds something typed of its own, which only it keeps: a dialog only while it is up.
+    /// Whether any view holds something typed of its own, including a dialog that search covers.
     pub(super) fn holds_input(&self, cx: &App) -> bool {
-        let shown = self.dialog.and_then(|kind| self.dialog_view(kind));
+        let shown = self
+            .dialog
+            .into_iter()
+            .chain(self.under_palette.map(|(kind, _)| kind))
+            .filter_map(|kind| self.dialog_view(kind));
         let views = self.features.all().filter(|view| view.place != Some(Place::Dialog));
         views.chain(shown).chain(self.workspace.views()).any(|view| view.has_input(cx))
     }

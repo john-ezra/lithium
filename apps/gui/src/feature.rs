@@ -367,8 +367,6 @@ pub enum Opening {
     /// With each command listed as it stands under the palette, and the keys of what had them. The shell makes this
     /// of the command run, or of [`Opening::Plain`] with [`DialogKind::Search`] or [`DialogKind::Keys`].
     Palette(Command, Vec<Offered>, KeysOrigin),
-    /// The keys list reached from Settings. Escape returns to the Keybindings row.
-    Keybindings,
     /// The chooser, choosing what the command chooses, for the thread named or else the page's.
     Chooser(Command, Option<ThreadAt>),
     /// Settings, open at the section's page.
@@ -425,7 +423,7 @@ impl Opening {
     pub fn kind(&self) -> DialogKind {
         match self {
             Self::Plain(kind) => *kind,
-            Self::Palette(Command::Keys, ..) | Self::Keybindings => DialogKind::Keys,
+            Self::Palette(Command::Keys, ..) => DialogKind::Keys,
             Self::Palette(..) => DialogKind::Search,
             Self::Chooser(..) | Self::Defaults(_) => DialogKind::Chooser,
             Self::Settings(_)
@@ -452,6 +450,8 @@ impl Opening {
 pub enum Ask {
     /// The view asking goes: its dialog is put away, or its pane closes; of a column, the keys go back to the page.
     Close,
+    /// A destination chosen in search replaces both search and the dialog it covered.
+    LeaveSearch,
     /// The dialog shows over everything, with the keys, set up from the opening.
     PutUp(Opening),
     /// Asked in a dialog over everything. [`Heard::Confirmed`] comes back with the choice made where the user goes on.

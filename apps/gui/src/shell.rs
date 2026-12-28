@@ -75,7 +75,7 @@ pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) 
     cx.activate(true);
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum DialogLayout {
     Standard,
     Centered,
@@ -89,6 +89,8 @@ pub struct Shell {
     /// The dialog shown over everything.
     dialog: Option<DialogKind>,
     dialog_layout: DialogLayout,
+    /// Consulting shortcuts or search leaves a dialog's edits and selection intact.
+    under_palette: Option<(DialogKind, DialogLayout)>,
     /// The column with the keys, as Alt and an arrow or a click gives them.
     column: Option<Column>,
     /// The keys pressed since the leader, until one of them runs something.
@@ -153,6 +155,7 @@ impl Shell {
             frame: Frame::new(state),
             dialog: None,
             dialog_layout: DialogLayout::Standard,
+            under_palette: None,
             column: None,
             led: None,
             down: None,
@@ -525,16 +528,12 @@ impl Shell {
                     details.run(command, window, cx);
                 }
             }
-            Command::Palette | Command::Commands => {
-                let opening = Opening::Palette(command, self.offered(window, cx), self.here(cx));
-                self.put_up(opening, window, cx);
-            }
-            Command::Keys => self.put_up(Opening::Plain(DialogKind::Keys), window, cx),
+            Command::Palette | Command::Commands | Command::Keys => self.show_palette(command, window, cx),
             Command::Leader => {
                 if let Some(leader) = keys::bindings(cx).leader() {
                     self.begin_leader(leader, true, window, cx);
                 } else {
-                    self.put_up(Opening::Plain(DialogKind::Keys), window, cx);
+                    self.show_palette(Command::Keys, window, cx);
                 }
             }
             Command::Focus(toward) => self.focus(toward, window, cx),
@@ -542,24 +541,31 @@ impl Shell {
         }
     }
 
-    /// Over everything, with the keys, where a view is that dialog. The palette is given every command as it stands
-    /// under it, and the keys of what had them.
+    /// The three searches share a view. Switching between them always uses the original context.
+    fn show_palette(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.dialog, Some(DialogKind::Search | DialogKind::Keys)) {
+            self.put_away_dialog(window, cx);
+        }
+        let offered = if command == Command::Keys { Vec::new() } else { self.offered(window, cx) };
+        self.put_up(Opening::Palette(command, offered, self.here(cx)), window, cx);
+    }
+
     fn put_up(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
-        let opening = match opening {
-            Opening::Plain(DialogKind::Search) => {
-                Opening::Palette(Command::Palette, self.offered(window, cx), self.here(cx))
-            }
-            Opening::Plain(DialogKind::Keys) => Opening::Palette(Command::Keys, Vec::new(), self.here(cx)),
+        match opening {
+            Opening::Plain(DialogKind::Search) => return self.show_palette(Command::Palette, window, cx),
+            Opening::Plain(DialogKind::Keys) => return self.show_palette(Command::Keys, window, cx),
             // A first launch's setup covers no dialog the user has opened.
             Opening::Welcome { first: true, .. } if self.dialog.is_some() => return,
-            opening => opening,
-        };
+            _ => {}
+        }
         let kind = opening.kind();
         if self.dialog_view(kind).is_none() {
             return;
         }
-        if self.dialog != Some(kind) {
-            self.put_away_dialog(window, cx);
+        if matches!(opening, Opening::Palette(..)) {
+            self.under_palette = self.dialog.take().map(|kind| (kind, self.dialog_layout));
+        } else if self.dialog != Some(kind) {
+            self.dismiss_dialogs(window, cx);
         }
         let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
@@ -579,9 +585,19 @@ impl Shell {
 
     /// The dialog shown goes, hearing that it does.
     fn put_away_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dialog_layout = DialogLayout::Standard;
         if let Some(dialog) = self.dialog.take().and_then(|kind| self.dialog_view(kind)) {
             dialog.put_away(window, cx);
+        }
+        self.dialog_layout = DialogLayout::Standard;
+        if let Some((kind, layout)) = self.under_palette.take() {
+            self.dialog = Some(kind);
+            self.dialog_layout = layout;
+        }
+    }
+
+    fn dismiss_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while self.dialog.is_some() {
+            self.put_away_dialog(window, cx);
         }
     }
 

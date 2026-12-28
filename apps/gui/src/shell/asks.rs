@@ -40,6 +40,10 @@ impl Asked for Shell {
     fn asked(&mut self, by: EntityId, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
             Ask::Close => self.close(by, window, cx),
+            Ask::LeaveSearch => {
+                self.dismiss_dialogs(window, cx);
+                self.give_keys(window, cx);
+            }
             Ask::PutUp(opening) => self.put_up(opening, window, cx),
             Ask::Confirm(confirmation) => self.confirm(super::confirming::Asker::View(by), confirmation, window, cx),
             Ask::Run(command) => {

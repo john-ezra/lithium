@@ -131,7 +131,10 @@ impl Settings {
         }
         if let Some(apart) = section.apart() {
             let opening = match apart {
-                Apart::Keys => Opening::Keybindings,
+                Apart::Keys => {
+                    self.back(window, cx);
+                    Opening::Plain(DialogKind::Keys)
+                }
                 Apart::Schedules => Opening::Plain(DialogKind::Schedules),
                 Apart::Linear => Opening::LinearKey,
                 Apart::Machines if section == Section::Connection => Opening::Connection(machine),
