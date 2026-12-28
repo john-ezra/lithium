@@ -10,7 +10,7 @@ use super::Shell;
 use super::controls::Controls;
 use super::dividers::Grip;
 use crate::daemons::Daemons;
-use crate::feature::{BarPart, Heard, PaneBar, Registered, Remark, SaidIn, Word};
+use crate::feature::{BarPart, Heard, PaneBar, Place, Registered, Remark, SaidIn, Word};
 use crate::frame::{self, EDGE};
 use crate::keys::{Column, Command, CommandPlace, PaneDirection};
 use crate::look::{self, EMPHASIS, HAIRLINE, HEAD, LINE, Look, MARGIN, TEXT, UNIT};
@@ -469,15 +469,29 @@ impl Shell {
                 // pane, or a click on a key or a choice would reach only the pane drawn first.
                 let holds = div().id(("pane", at)).relative().size_full().flex().flex_col();
                 let holds = match pane {
+                    Pane::Thread if matches!(Showing::global(cx).page(), Page::New(_)) => {
+                        // Balance the space below the header around the box. The space below it
+                        // shrinks first so the greeting still fits in a short pane.
+                        let prompt = crate::home::prompt_height();
+                        let page = self.features.page().flex_basis(HEAD + prompt).min_h(HEAD);
+                        let message = self.features.at(Place::MessageBox).map(|field| field.view.clone());
+                        let below = div()
+                            .flex_1()
+                            .flex_basis(prompt)
+                            .flex_shrink(look::GIVES_WAY)
+                            .min_h(look::SMALL_LINE)
+                            .children(foot);
+                        holds.child(page).children(message).child(below)
+                    }
                     Pane::Thread => {
                         let holds = holds.child(self.features.page());
-                        if thread_over { holds } else { holds.children(self.features.page_foot(cx)) }
+                        if thread_over { holds } else { holds.children(self.features.page_foot(cx)).children(foot) }
                     }
                     Pane::Companion(companion) => {
                         let head = (!self.shows_page(pane, cx))
                             .then(|| self.head(companion, said.unwrap_or_default(), width, window, cx));
                         let view = self.workspace.view(companion).map(|held| held.view.clone());
-                        holds.children(head).child(div().flex_1().min_h_0().children(view))
+                        holds.children(head).child(div().flex_1().min_h_0().children(view)).children(foot)
                     }
                 };
                 // A page draws its own head, which takes a right click as any other pane's does, and as the
@@ -498,7 +512,7 @@ impl Shell {
                     self.workspace.remark.as_ref().filter(|_| pane == keys).map(|remark| said_over(remark, cx));
                 // Only the head of the thread's pane shows over a pane shown alone, the gap under it.
                 let high = if thread_over && pane == Pane::Thread { HEAD } else { px(f32::from(area.height)) };
-                parts::pane(holds.children(foot).children(menu).children(remark), edge, cx)
+                parts::pane(holds.children(menu).children(remark), edge, cx)
                     .absolute()
                     .left(px(f32::from(area.x)))
                     .top(px(f32::from(area.y)))
