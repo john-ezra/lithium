@@ -98,9 +98,7 @@ impl Threads {
                 self.cursor.filter(|spot| !matches!(spot, Spot::Project(_)))
             }
             true => self.cursor,
-            false if of_project => {
-                self.current_group(read, cx).filter(|key| *key != GroupKey::NoProject).map(Spot::Project)
-            }
+            false if of_project => read.current_group(cx).filter(|key| *key != GroupKey::NoProject).map(Spot::Project),
             false => self.page_row(command, read, cx),
         }
     }
@@ -217,7 +215,7 @@ impl Threads {
             Command::NextProject | Command::PreviousProject => {
                 let machine = Showing::global(cx).machine();
                 let avoided = read.snapshot().avoided();
-                let current = self.current_group(read, cx);
+                let current = read.current_group(cx);
                 let rows = self.ordered(read, self.jumps(read, cx), cx);
                 let projects: Vec<GroupKey> = rows
                     .into_iter()
@@ -235,21 +233,6 @@ impl Threads {
             }
             _ => None,
         }
-    }
-
-    /// The group of the project of the page: its thread's, or its new thread's.
-    fn current_group(&self, read: &Listed, cx: &App) -> Option<GroupKey> {
-        let project = match Showing::global(cx).page() {
-            Page::Thread(at) => {
-                let thread = read.list().threads.get(&at)?;
-                ProjectAt::new(at.machine, thread.project)
-            }
-            Page::New(machine) => {
-                let folder = read.snapshot().new_thread().choices.folder;
-                ProjectAt::new(machine, read.list().project_in(machine, &folder)?.id)
-            }
-        };
-        read.snapshot().group_of(project)
     }
 
     pub(super) fn act(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
