@@ -3,8 +3,8 @@
 //! Some versions carry totals through a resume or fork. Ask where those sessions start before sending any work.
 
 use super::subagents::Activity;
-use super::translate::{self, CallAnswer};
-use crate::agent::reading::lenient;
+use super::translate::{self, Envelope};
+use crate::agent::reading::{lenient, raw_lenient};
 use crate::child::ANSWER_WITHIN;
 use crate::usage::Count;
 use lithium_protocol::Tokens;
@@ -66,26 +66,25 @@ impl Totals {
     }
 
     /// Every line must be heard, including work a background agent does between turns.
-    pub(super) fn hear(&mut self, line: &str) -> Vec<Count> {
+    pub(super) fn hear_envelope(&mut self, envelope: &Envelope<'_>) -> Vec<Count> {
         if let Some((id, _)) = self.asked
-            && line.contains("\"control_response\"")
-            && let Some(answered) = translate::answer(line, &id.to_string())
+            && envelope.kind == "control_response"
+            && let Some(answered) = translate::answer_raw(envelope, &id.to_string())
         {
             self.asked = None;
             // An empty session is a valid starting point, but cannot undo work already counted.
-            if let CallAnswer::With(answer) = answered
-                && let Ok(Answer { session }) = serde_json::from_value(answer)
+            if let Ok(Some(raw)) = answered
+                && let Ok(Answer { session }) = serde_json::from_str(raw.get())
                 && (self.counted.is_none() || !session.model_usage.is_empty())
             {
                 return self.record(session.model_usage);
             }
             return Vec::new();
         }
-        // Most lines are streaming fragments or tool output, some of it large.
-        if !line.contains("\"modelUsage\"") {
+        if envelope.kind != "result" {
             return Vec::new();
         }
-        let Ok(Line::Result { model_usage: Some(totals) }) = serde_json::from_str(line) else {
+        let Some(totals) = raw_lenient::<HashMap<String, Total>>(envelope.model_usage) else {
             return Vec::new();
         };
         if totals.is_empty() {
@@ -94,6 +93,11 @@ impl Totals {
         self.asked = None;
         self.refresh = None;
         self.record(totals)
+    }
+
+    #[cfg(test)]
+    fn hear(&mut self, line: &str) -> Vec<Count> {
+        Envelope::parse(line).ok().map_or_else(Vec::new, |envelope| self.hear_envelope(&envelope))
     }
 
     fn record(&mut self, totals: HashMap<String, Total>) -> Vec<Count> {
@@ -117,17 +121,6 @@ struct Answer {
 #[derive(Deserialize)]
 struct Session {
     model_usage: HashMap<String, Total>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Line {
-    Result {
-        #[serde(default, rename = "modelUsage", deserialize_with = "lenient")]
-        model_usage: Option<HashMap<String, Total>>,
-    },
-    #[serde(other)]
-    Other,
 }
 
 #[derive(Clone, Deserialize)]

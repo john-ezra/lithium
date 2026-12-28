@@ -1,15 +1,18 @@
 //! Depends on nothing but the lines, so that a recorded session replays exactly.
 
 use crate::agent::item::{self, Key, Keys, TextBlock};
-use crate::agent::reading::{Each, Fields, Maybe, lenient};
+use crate::agent::reading::{Each, Fields, Maybe, OptBool, OptStr, OptU64, ignore_non_map, lenient, raw_lenient};
 use crate::agent::{CompactionOutcome, ItemInput, first_line};
 use lithium_protocol::{
     BackgroundCommand, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Todo,
     TodoState, UsedPercent, Window, decode,
 };
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::json;
+use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -330,27 +333,32 @@ const NOTHING_OF_THE_SYSTEM: &[&str] = &[
 /// Claude Code begins each turn with the system's `init`, so that alone begins one; any other line of a turn's can only
 /// be of one that has ended.
 pub fn between(line: &str) -> BetweenTurns {
-    match serde_json::from_str(line) {
-        Ok(parsed) => between_turns(parsed),
+    match Envelope::parse(line) {
+        Ok(parsed) => between_envelope(&parsed),
         Err(_) => BetweenTurns::Skipped("a line that is not a message"),
     }
 }
 
-fn between_turns(parsed: Kind) -> BetweenTurns {
-    let Kind { kind, subtype, summary, skip_transcript, parent_tool_use_id, request_id, tasks, .. } = parsed;
-    match (kind.as_str(), subtype.as_deref()) {
+pub(super) fn between_envelope(parsed: &Envelope<'_>) -> BetweenTurns {
+    match (parsed.kind.as_ref(), parsed.subtype.lenient()) {
         // A subagent's line is part of a task of Claude's, of which the conversation shows nothing.
-        _ if parent_tool_use_id.is_some() => BetweenTurns::Nothing,
+        _ if parsed.parent_tool_use_id.lenient().is_some() => BetweenTurns::Nothing,
         ("system", Some("init")) => BetweenTurns::Turn,
-        ("system", Some("task_notification")) => match summary.filter(|summary| !summary.trim().is_empty()) {
-            // A task Claude is never told of does not wake it.
-            Some(summary) if skip_transcript != Some(true) => BetweenTurns::Notified(summary),
-            _ => BetweenTurns::Nothing,
-        },
-        ("system", Some("background_tasks_changed")) => BetweenTurns::Background(Background::of(tasks)),
+        ("system", Some("task_notification")) => {
+            match parsed.summary.lenient().filter(|summary| !summary.trim().is_empty()) {
+                // A task Claude is never told of does not wake it.
+                Some(summary) if parsed.skip_transcript.lenient() != Some(true) => {
+                    BetweenTurns::Notified(summary.to_owned())
+                }
+                _ => BetweenTurns::Nothing,
+            }
+        }
+        ("system", Some("background_tasks_changed")) => {
+            BetweenTurns::Background(Background::of(raw_lenient(parsed.tasks)))
+        }
         ("system", Some(subtype)) if NOTHING_OF_THE_SYSTEM.contains(&subtype) => BetweenTurns::Nothing,
         ("system", _) => BetweenTurns::Skipped("a system message of a subtype the daemon does not know"),
-        ("control_request", _) => match request_id {
+        ("control_request", _) => match parsed.request_id.lenient() {
             Some(_) => BetweenTurns::Asked,
             None => BetweenTurns::Skipped("a permission request of no id"),
         },
@@ -364,19 +372,31 @@ fn between_turns(parsed: Kind) -> BetweenTurns {
 /// Claude Code names the message a turn answers both in the turn and on its way through the queue. A turn Claude
 /// starts by itself names none. Only a turn's first line or a turn re-run after a restart can name a message whose
 /// own turn has ended. Any other line naming one, and the line that queues a message, is of no turn.
-fn whose(parsed: &Kind, answers: impl Fn(&str) -> bool) -> Whose {
-    let named = || parsed.messages().chain(&parsed.command_uuid);
+fn whose(parsed: &Envelope<'_>, answers: impl Fn(&str) -> bool) -> Whose {
+    if !parsed.has_named_messages() {
+        return Whose::Unnamed;
+    }
+    let uuids: Option<Vec<String>> = raw_lenient(parsed.user_message_uuids);
+    let named = || {
+        uuids
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .chain(parsed.user_message_uuid.lenient())
+            .chain(parsed.command_uuid.lenient())
+    };
     if named().next().is_none() {
         return Whose::Unnamed;
     }
-    if parsed.state.as_deref() == Some("queued") {
+    if parsed.state.lenient() == Some("queued") {
         return Whose::Stray;
     }
-    if named().any(|id| answers(id)) {
+    if named().any(answers) {
         return Whose::This;
     }
-    if (parsed.kind == "system" && parsed.subtype.as_deref() == Some("init")) || parsed.resume_reason.is_some() {
-        Whose::Another(named().cloned().collect())
+    if (parsed.kind == "system" && parsed.subtype.lenient() == Some("init")) || parsed.resume_reason.lenient().is_some()
+    {
+        Whose::Another(named().map(str::to_owned).collect())
     } else {
         Whose::Stray
     }
@@ -396,31 +416,33 @@ enum Whose {
 /// Claude may begin a turn of its own while the message waits in Claude Code's queue, naming no message in its first
 /// reply, or another. Until a turn begins, a reply naming no message is the message's, and every other line is read as
 /// between turns, except a failure, which is the message's to hear whoever's the turn turns out to be.
-pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
-    let Ok(parsed) = serde_json::from_str::<Kind>(line) else {
+pub(super) fn taking_envelope(parsed: Option<&Envelope<'_>>, message: &str, begun: bool) -> Taking {
+    let Some(parsed) = parsed else {
         return Taking::Between(BetweenTurns::Skipped("a line that is not a message"));
     };
-    match whose(&parsed, |id| id == message) {
+    match whose(parsed, |id| id == message) {
         Whose::This => return Taking::Up,
         Whose::Another(_) => return Taking::Another,
-        Whose::Stray => return Taking::Between(between_turns(parsed)),
+        Whose::Stray => return Taking::Between(between_envelope(parsed)),
         Whose::Unnamed => {}
     }
-    let Kind { kind, subtype, parent_tool_use_id, claude_code_version, event, .. } = &parsed;
     // A subagent's stream and messages are not the turn's own.
-    let reply = match kind.as_str() {
-        "stream_event" => parent_tool_use_id.is_none() && event.as_ref().is_some_and(|event| event.kind != "ping"),
-        "assistant" => parent_tool_use_id.is_none(),
+    let own = parsed.parent_tool_use_id.lenient().is_none();
+    let reply = match parsed.kind.as_ref() {
+        "stream_event" => own && parsed.event.kind().is_some_and(|kind| kind != "ping"),
+        "assistant" => own,
         "result" => true,
         _ => false,
     };
-    match (kind.as_str(), subtype.as_deref()) {
-        ("system", Some("init")) if !begun => match claude_code_version.as_deref().is_some_and(names_its_first_reply) {
-            true => Taking::Begun,
-            // Claude Code that says which message a turn answers only in the turn's result cannot be told from its
-            // lines before then, and the turn is most likely the message's.
-            false => Taking::Up,
-        },
+    match (parsed.kind.as_ref(), parsed.subtype.lenient()) {
+        ("system", Some("init")) if !begun => {
+            match parsed.claude_code_version.lenient().is_some_and(names_its_first_reply) {
+                true => Taking::Begun,
+                // Claude Code that says which message a turn answers only in the turn's result cannot be told from its
+                // lines before then, and the turn is most likely the message's.
+                false => Taking::Up,
+            }
+        }
         _ if begun && reply => Taking::Another,
         // Claude Code's own account of a failure, if it is one, says nothing of whether it took the message.
         ("result", _) => Taking::Own,
@@ -428,8 +450,8 @@ pub fn taking(line: &str, message: &str, begun: bool) -> Taking {
         _ if reply => Taking::Up,
         // Claude asks in a turn only once it has replied in it, so a request before then is one made in the
         // background, which cannot wait for the turn to say whose it is.
-        _ if begun && kind != "control_request" => Taking::Held,
-        _ => Taking::Between(between_turns(parsed)),
+        _ if begun && parsed.kind != "control_request" => Taking::Held,
+        _ => Taking::Between(between_envelope(parsed)),
     }
 }
 
@@ -448,20 +470,18 @@ pub enum Taking {
     Between(BetweenTurns),
 }
 
-pub fn requests(line: &str) -> bool {
-    serde_json::from_str(line).is_ok_and(|Kind { kind, subtype, status, .. }| {
-        kind == "system" && subtype.as_deref() == Some("status") && status.as_deref() == Some("requesting")
-    })
+pub(super) fn requests_envelope(parsed: &Envelope<'_>) -> bool {
+    parsed.kind == "system"
+        && parsed.subtype.lenient() == Some("status")
+        && parsed.status.lenient() == Some("requesting")
+}
+
+pub(super) fn takes_up_envelope(parsed: Option<&Envelope<'_>>, message: &str) -> bool {
+    parsed.is_some_and(|parsed| whose(parsed, |id| id == message) == Whose::This)
 }
 
 pub fn takes_up(line: &str, message: &str) -> bool {
-    serde_json::from_str(line).is_ok_and(|parsed| whose(&parsed, |id| id == message) == Whose::This)
-}
-
-#[derive(Deserialize)]
-struct EventKind {
-    #[serde(rename = "type")]
-    kind: String,
+    Envelope::parse(line).is_ok_and(|parsed| whose(&parsed, |id| id == message) == Whose::This)
 }
 
 #[derive(Deserialize)]
@@ -472,66 +492,156 @@ struct CompactMetadata {
     post_tokens: Option<f64>,
 }
 
-#[derive(Deserialize)]
-struct Kind {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default, deserialize_with = "lenient")]
-    subtype: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    summary: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    skip_transcript: Option<bool>,
-    #[serde(default, deserialize_with = "lenient")]
-    parent_tool_use_id: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    request_id: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    claude_code_version: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    event: Option<EventKind>,
-    /// Where a message is on its way through Claude Code's queue.
-    #[serde(default, deserialize_with = "lenient")]
-    state: Option<String>,
-    /// Only on the lines of a turn Claude Code re-runs after a restart.
-    #[serde(default, deserialize_with = "lenient")]
-    resume_reason: Option<String>,
-    /// The whole list, which Claude Code sends each time it changes.
-    #[serde(default, deserialize_with = "lenient")]
-    tasks: Option<Vec<Task>>,
-    /// On a system message of the subtype `status`.
-    #[serde(default, deserialize_with = "lenient")]
-    status: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    user_message_uuid: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    user_message_uuids: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "lenient")]
-    command_uuid: Option<String>,
+/// Preserves the distinction between an absent field and an explicit `null` for strict defaulted fields.
+#[derive(Default)]
+pub(super) enum RawField<'a> {
+    #[default]
+    Absent,
+    Present(&'a RawValue),
 }
 
-impl Kind {
-    fn messages(&self) -> impl Iterator<Item = &String> {
-        self.user_message_uuids.iter().flatten().chain(&self.user_message_uuid)
+impl<'de: 'a, 'a> Deserialize<'de> for RawField<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <&'a RawValue>::deserialize(deserializer).map(Self::Present)
+    }
+}
+
+/// Single-pass borrowed envelope shared by `Natives`, `Usage`, `Totals`, `StartPhase`, and `Translator` so every
+/// stdout line from Claude Code is parsed once at the top level without `serde::Content` buffering.
+#[derive(Deserialize)]
+pub(super) struct Envelope<'a> {
+    #[serde(rename = "type", borrow)]
+    pub kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    pub subtype: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub parent_tool_use_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub message: OptMessage<'a>,
+    #[serde(default, borrow)]
+    pub event: OptEvent<'a>,
+    #[serde(default, borrow)]
+    pub tool_result_meta: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub request_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub request: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub response: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub session_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub uuid: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub error: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub claude_code_version: OptStr<'a>,
+    /// Where a message is on its way through Claude Code's queue.
+    #[serde(default, borrow)]
+    pub state: OptStr<'a>,
+    /// Only on the lines of a turn Claude Code re-runs after a restart.
+    #[serde(default, borrow)]
+    pub resume_reason: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub user_message_uuid: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub user_message_uuids: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub command_uuid: OptStr<'a>,
+    /// On a system message of the subtype `status`, or a `task_notification`.
+    #[serde(default, borrow)]
+    pub status: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub summary: OptStr<'a>,
+    #[serde(default)]
+    pub skip_transcript: OptBool,
+    /// The whole list, which Claude Code sends each time it changes.
+    #[serde(default, borrow)]
+    pub tasks: Option<&'a RawValue>,
+    /// Given by `init`.
+    #[serde(default, borrow)]
+    pub model: OptStr<'a>,
+    /// Given by `init`, and by `status` once it changes.
+    #[serde(default, rename = "permissionMode", borrow)]
+    pub permission_mode: OptStr<'a>,
+    /// On `task_started`, the call the task answers.
+    #[serde(default, borrow)]
+    pub tool_use_id: OptStr<'a>,
+    /// `success` or `failed`.
+    #[serde(default, borrow)]
+    pub compact_result: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub compact_error: OptStr<'a>,
+    /// On a `compact_boundary`.
+    #[serde(default, borrow)]
+    pub compact_metadata: Option<&'a RawValue>,
+    /// On `informational`.
+    #[serde(default, borrow)]
+    pub content: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub rate_limit_info: Option<&'a RawValue>,
+    #[serde(default)]
+    pub is_error: OptBool,
+    #[serde(default, borrow)]
+    pub result: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub errors: RawField<'a>,
+    /// On the result Claude Code writes before it exits for refusing to start.
+    #[serde(default, borrow)]
+    pub startup_failure_reason: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub terminal_reason: OptStr<'a>,
+    #[serde(default)]
+    pub api_error_status: OptU64,
+    #[serde(default, rename = "modelUsage", borrow)]
+    pub model_usage: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    pub task_id: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub task_type: OptStr<'a>,
+    /// A task that watches rather than works, which Claude Code does not count as working.
+    #[serde(default)]
+    pub ambient: OptBool,
+    #[serde(default, borrow)]
+    pub description: OptStr<'a>,
+    #[serde(default, borrow)]
+    pub prompt: OptStr<'a>,
+    #[serde(default)]
+    pub is_backgrounded: OptBool,
+    /// Claude's own subagents run at depth 1.
+    #[serde(default)]
+    pub spawn_depth: OptU64,
+}
+
+impl<'a> Envelope<'a> {
+    pub(super) fn parse(line: &'a str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(line)
+    }
+
+    fn has_named_messages(&self) -> bool {
+        self.user_message_uuids.is_some()
+            || self.user_message_uuid.lenient().is_some()
+            || self.command_uuid.lenient().is_some()
     }
 
     /// Claude Code calls a queued message completed even when it never started it.
-    fn took(&self, id: &str) -> bool {
+    fn took(&self, id: &str, uuids: Option<&[String]>) -> bool {
         if self.kind == "command_lifecycle" {
-            self.state.as_deref() == Some("started") && self.command_uuid.as_deref() == Some(id)
+            self.state.lenient() == Some("started") && self.command_uuid.lenient() == Some(id)
         } else {
-            self.messages().any(|message| message == id)
+            self.user_message_uuid.lenient() == Some(id)
+                || uuids.is_some_and(|list| list.iter().any(|message| message == id))
         }
     }
 
     /// What has become of the message this names in Claude Code's queue, short of Claude taking it up.
     fn queue(&self) -> Option<(QueueState, &str)> {
-        let state = match (self.kind.as_str(), self.state.as_deref()?) {
+        let state = match (self.kind.as_ref(), self.state.lenient()?) {
             ("command_lifecycle", "queued") => QueueState::Holds,
             ("command_lifecycle", "cancelled" | "discarded" | "refused") => QueueState::Dropped,
             _ => return None,
         };
-        Some((state, self.command_uuid.as_deref()?))
+        Some((state, self.command_uuid.lenient()?))
     }
 }
 
@@ -668,38 +778,42 @@ pub enum CallAnswer {
     Refused,
 }
 
-pub fn answer(line: &str, id: &str) -> Option<CallAnswer> {
-    if !line.contains("\"control_response\"") {
+pub(super) fn answer_raw<'a>(envelope: &Envelope<'a>, id: &str) -> Option<Result<Option<&'a RawValue>, ()>> {
+    if envelope.kind != "control_response" {
         return None;
-    }
-    #[derive(Deserialize)]
-    struct Envelope<'a> {
-        #[serde(rename = "type")]
-        kind: &'a str,
-        #[serde(borrow)]
-        response: Reply<'a>,
     }
     #[derive(Deserialize)]
     struct Reply<'a> {
-        request_id: &'a str,
-        subtype: &'a str,
-        #[serde(default)]
-        response: serde_json::Value,
+        #[serde(borrow)]
+        request_id: Cow<'a, str>,
+        #[serde(borrow)]
+        subtype: Cow<'a, str>,
+        #[serde(default, borrow)]
+        response: Option<&'a RawValue>,
     }
-    let envelope: Envelope = serde_json::from_str(line).ok()?;
-    let reply = envelope.response;
-    if envelope.kind != "control_response" || reply.request_id != id {
+    let reply: Reply<'a> = serde_json::from_str(envelope.response?.get()).ok()?;
+    if reply.request_id != id {
         return None;
     }
     // Errors can quote account data or tool credentials.
-    Some(match reply.subtype {
-        "success" => CallAnswer::With(reply.response),
-        _ => CallAnswer::Refused,
+    Some(match reply.subtype.as_ref() {
+        "success" => Ok(reply.response),
+        _ => Err(()),
     })
 }
 
+pub(super) fn answer_envelope(envelope: &Envelope<'_>, id: &str) -> Option<CallAnswer> {
+    match answer_raw(envelope, id)? {
+        Ok(raw) => {
+            let value = raw.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or(serde_json::Value::Null);
+            Some(CallAnswer::With(value))
+        }
+        Err(()) => Some(CallAnswer::Refused),
+    }
+}
+
 /// What a request for permission, or questions, asks, read apart from any turn. `None` for any other line.
-pub fn request(line: &str) -> Option<Step> {
+pub(super) fn request_envelope(envelope: &mut Envelope<'_>, line: &str) -> Option<Step> {
     let asks = |step: &Step| {
         matches!(
             step,
@@ -711,7 +825,7 @@ pub fn request(line: &str) -> Option<Step> {
                 | Step::Unsupported(_)
         )
     };
-    Translator::default().read(line).ok()?.into_iter().find(asks)
+    Translator::default().read_envelope(envelope, line).ok()?.into_iter().find(asks)
 }
 
 /// Claude Code's id for the subagent that makes a request, where one does.
@@ -800,14 +914,18 @@ impl Translator {
     }
 
     /// Once Claude Code has dropped the last from its queue, a result held for it ends the turn.
-    fn hear_steers(&mut self, parsed: &Kind, steps: &mut Vec<Step>) {
+    fn hear_steers(&mut self, parsed: &Envelope<'_>, steps: &mut Vec<Step>) {
         if self.unread.is_empty() {
             return;
         }
-        let taken: Vec<String> = self.unread.extract_if(.., |message| parsed.took(message)).collect();
-        if !taken.is_empty() {
-            self.held = None;
-            steps.extend(taken.into_iter().map(Step::Steered));
+        if parsed.has_named_messages() {
+            let uuids: Option<Vec<String>> = raw_lenient(parsed.user_message_uuids);
+            let taken: Vec<String> =
+                self.unread.extract_if(.., |message| parsed.took(message, uuids.as_deref())).collect();
+            if !taken.is_empty() {
+                self.held = None;
+                steps.extend(taken.into_iter().map(Step::Steered));
+            }
         }
         let Some((state, at)) =
             parsed.queue().and_then(|(state, id)| Some((state, self.unread.iter().position(|message| message == id)?)))
@@ -823,26 +941,25 @@ impl Translator {
         }
     }
 
-    fn measure(&self, message: &Message, steps: &mut Vec<Step>) {
-        match message {
-            Message::Assistant {
-                message: AssistantMessage { model: Some(model), usage: Some(usage), .. },
-                parent_tool_use_id: None,
-                ..
-            } if model != SYNTHETIC => {
-                let used = usage.read();
-                if used.input > 0 {
-                    steps.push(Step::Used { model: model.clone(), used: used.input + used.output });
-                }
+    fn measure_assistant(&self, model: Option<&str>, usage: Option<&RawValue>, steps: &mut Vec<Step>) {
+        if let Some(model) = model
+            && model != SYNTHETIC
+            && let Some(usage) = raw_lenient::<Usage>(usage)
+        {
+            let used = usage.read();
+            if used.input > 0 {
+                steps.push(Step::Used { model: model.to_owned(), used: used.input + used.output });
             }
-            Message::Result { model_usage: Some(models), .. } => {
-                let windows = models.iter().filter_map(|(model, usage)| Some((model.clone(), usage.context_window?)));
-                let windows: Vec<_> = windows.filter(|(_, window)| *window > 0).collect();
-                if !windows.is_empty() {
-                    steps.push(Step::Windows(windows));
-                }
+        }
+    }
+
+    fn measure_result(&self, model_usage: Option<&RawValue>, steps: &mut Vec<Step>) {
+        if let Some(models) = raw_lenient::<HashMap<String, ModelUsage>>(model_usage) {
+            let windows = models.iter().filter_map(|(model, usage)| Some((model.clone(), usage.context_window?)));
+            let windows: Vec<_> = windows.filter(|(_, window)| *window > 0).collect();
+            if !windows.is_empty() {
+                steps.push(Step::Windows(windows));
             }
-            _ => {}
         }
     }
 
@@ -854,15 +971,69 @@ impl Translator {
 
     /// A line that is not a message the translation knows is an error, and the turn goes on without it.
     pub fn read(&mut self, line: &str) -> Result<Vec<Step>, DecodeError> {
+        let mut envelope = Envelope::parse(line).map_err(|_| decode_error(line))?;
+        self.read_envelope(&mut envelope, line)
+    }
+
+    pub(super) fn read_envelope(&mut self, envelope: &mut Envelope<'_>, line: &str) -> Result<Vec<Step>, DecodeError> {
         let mut steps = Vec::new();
-        let message = match decode(line) {
-            Ok(message) => message,
-            Err(error) => return unreadable_request(line).map(|step| vec![step]).ok_or(error),
+        // Validate control_request upfront so unreadable requests are refused before any turn state changes.
+        let control = if envelope.kind == "control_request" {
+            let Ok(request_id) = envelope.request_id.required() else {
+                return Err(decode_error(line));
+            };
+            let Some(raw_request) = envelope.request else {
+                return Ok(vec![unreadable_request(request_id, None)]);
+            };
+            match parse_control(raw_request.get()) {
+                Ok(control) => Some((request_id.to_owned(), control)),
+                Err(()) => return Ok(vec![unreadable_request(request_id, Some(raw_request))]),
+            }
+        } else {
+            None
         };
-        let parsed: Kind = decode(line)?;
-        self.hear_steers(&parsed, &mut steps);
+        // Validate strict envelope headers upfront so malformed lines return Err before mutating steer state.
+        match envelope.kind.as_ref() {
+            "system" => {
+                if envelope.subtype.required().is_err() || envelope.session_id.strict().is_err() {
+                    return Err(decode_error(line));
+                }
+            }
+            "stream_event" => {
+                if envelope.parent_tool_use_id.strict().is_err() || !envelope.event.is_valid_kind() {
+                    return Err(decode_error(line));
+                }
+            }
+            "assistant" => {
+                if envelope.parent_tool_use_id.strict().is_err()
+                    || envelope.uuid.strict().is_err()
+                    || !envelope.message.is_present()
+                {
+                    return Err(decode_error(line));
+                }
+            }
+            "user" => {
+                if envelope.parent_tool_use_id.strict().is_err() || !envelope.message.is_present() {
+                    return Err(decode_error(line));
+                }
+            }
+            "result" => {
+                if envelope.subtype.required().is_err()
+                    || envelope.is_error.strict_or_false().is_err()
+                    || envelope.result.strict().is_err()
+                {
+                    return Err(decode_error(line));
+                }
+            }
+            "control_cancel_request" if envelope.request_id.required().is_err() => {
+                return Err(decode_error(line));
+            }
+            _ => {}
+        }
+
+        self.hear_steers(envelope, &mut steps);
         let answers = |id: &str| self.answers.iter().flatten().chain(&self.steers).any(|message| message == id);
-        let unnamed = match whose(&parsed, answers) {
+        let unnamed = match whose(envelope, answers) {
             Whose::Unnamed => true,
             // A turn Claude started by itself answers the messages its first line naming any names.
             Whose::Another(answers) if self.answers.is_none() => {
@@ -875,163 +1046,207 @@ impl Translator {
                 false
             }
             Whose::Another(_) | Whose::Stray => {
-                if let BetweenTurns::Skipped(what) = between_turns(parsed) {
+                if let BetweenTurns::Skipped(what) = between_envelope(envelope) {
                     steps.push(Step::Skipped(SkipReason::Line(what)));
                 }
                 return Ok(steps);
             }
         };
-        if let Some(version) = &parsed.claude_code_version {
+        if let Some(version) = envelope.claude_code_version.lenient() {
             self.leaves_results_unnamed =
                 dotted(version).is_some_and(|numbers| Some(numbers) < dotted(NAMES_EVERY_RESULT));
         }
-        self.hear_compaction(&message, &mut steps);
-        self.measure(&message, &mut steps);
-        match message {
-            Message::System { subtype, session_id, model, permission_mode, .. } if subtype == "init" => {
-                if let Some(session) = session_id {
-                    steps.push(Step::Session(session));
+
+        match envelope.kind.as_ref() {
+            "system" => {
+                let subtype = envelope.subtype.required().expect("validated above");
+                self.hear_compaction(envelope, subtype, &mut steps);
+                match subtype {
+                    "init" => {
+                        if let Ok(Some(session)) = envelope.session_id.strict() {
+                            steps.push(Step::Session(session.to_owned()));
+                        }
+                        let model = envelope.model.lenient().map(str::to_owned);
+                        let permission_mode = envelope.permission_mode.lenient().map(str::to_owned);
+                        let said = Settings {
+                            model: model.and_then(Setting::new),
+                            mode: permission_mode.clone().map(mode_words).and_then(Setting::new),
+                            runtime_mode: permission_mode.as_deref().and_then(super::runtime_mode),
+                            plan: permission_mode.as_deref() == Some(super::PLAN),
+                        };
+                        if said != Settings::default() {
+                            let mode = said.mode.as_ref().and(permission_mode);
+                            steps.push(Step::Settings { said, mode });
+                        }
+                    }
+                    // As when Claude enters or leaves plan mode in the middle of a turn.
+                    "status" => {
+                        if let Some(mode) = envelope.permission_mode.lenient() {
+                            let mode = mode.to_owned();
+                            if let Some(words) = Setting::new(mode_words(mode.clone())) {
+                                let (runtime_mode, plan) = (super::runtime_mode(&mode), mode == super::PLAN);
+                                let said = Settings { model: None, mode: Some(words), runtime_mode, plan };
+                                steps.push(Step::Settings { said, mode: Some(mode) });
+                            }
+                        }
+                    }
+                    "task_started" => {
+                        if let Some(call) = envelope.tool_use_id.lenient() {
+                            self.subagent_started(call);
+                            if self.commands().any(|command| command == call) {
+                                steps.push(Step::Movable(call.to_owned()));
+                            }
+                        }
+                    }
+                    "background_tasks_changed" => {
+                        steps.push(Step::Background(Background::of(raw_lenient(envelope.tasks))));
+                    }
+                    "informational"
+                        if envelope.content.lenient().is_some_and(|content| content.starts_with(GOAL_DROPPED)) =>
+                    {
+                        steps.push(Step::Goal(GoalSaid::Nothing));
+                    }
+                    _ => {}
                 }
-                let said = Settings {
-                    model: model.and_then(Setting::new),
-                    mode: permission_mode.clone().map(mode_words).and_then(Setting::new),
-                    runtime_mode: permission_mode.as_deref().and_then(super::runtime_mode),
-                    plan: permission_mode.as_deref() == Some(super::PLAN),
+            }
+            "stream_event" if envelope.parent_tool_use_id.strict() == Ok(None) => {
+                let OptEvent::Valid(event) = &envelope.event else {
+                    return Err(decode_error(line));
                 };
-                if said != Settings::default() {
-                    let mode = said.mode.as_ref().and(permission_mode);
-                    steps.push(Step::Settings { said, mode });
-                }
+                self.stream(event, &mut steps).map_err(|()| decode_error(line))?;
             }
-            // As when Claude enters or leaves plan mode in the middle of a turn.
-            Message::System { subtype, permission_mode: Some(mode), .. } if subtype == "status" => {
-                if let Some(words) = Setting::new(mode_words(mode.clone())) {
-                    let (runtime_mode, plan) = (super::runtime_mode(&mode), mode == super::PLAN);
-                    let said = Settings { model: None, mode: Some(words), runtime_mode, plan };
-                    steps.push(Step::Settings { said, mode: Some(mode) });
-                }
-            }
-            Message::System { subtype, tool_use_id: Some(call), .. } if subtype == "task_started" => {
-                self.subagent_started(&call);
-                if self.commands().any(|command| command == call) {
-                    steps.push(Step::Movable(call));
-                }
-            }
-            Message::System { subtype, tasks, .. } if subtype == "background_tasks_changed" => {
-                steps.push(Step::Background(Background::of(tasks)));
-            }
-            Message::System { subtype, content: Some(content), .. }
-                if subtype == "informational" && content.starts_with(GOAL_DROPPED) =>
-            {
-                steps.push(Step::Goal(GoalSaid::Nothing));
-            }
-            Message::StreamEvent { event, parent_tool_use_id: None } => self.stream(event, &mut steps),
-            Message::Assistant { message, parent_tool_use_id: None, uuid, .. }
-                if self.goal_command && message.model.as_deref() == Some(SYNTHETIC) =>
-            {
-                let blocks = read(message.content, "block", "an assistant message", &mut steps);
-                let texts = blocks.into_iter().filter_map(|(_, block)| match block {
-                    ContentBlock::Text { text } => Some(text),
-                    _ => None,
-                });
-                steps.push(Step::Goal(GoalSaid::of(&texts.collect::<String>())));
-                steps.extend(uuid.map(Step::Cursor));
-            }
-            Message::Assistant { message, parent_tool_use_id: None, uuid, error } => {
-                self.signed_out = error.as_deref() == Some("authentication_failed");
-                if message.model.as_deref() != Some(SYNTHETIC) {
-                    self.stop = Some(Stop::Replied);
-                    self.limited = false;
-                    self.reset = false;
-                }
-                self.limited |= error.as_deref() == Some("rate_limit");
-                self.whole(message, &mut steps);
-                steps.extend(uuid.map(Step::Cursor));
-            }
-            Message::User {
-                message: UserMessage { content: UserContent::Blocks(blocks) },
-                parent_tool_use_id: None,
-                tool_result_meta,
-                tool_use_result,
-            } => self.tool_results(blocks, tool_result_meta, tool_use_result.as_ref(), None, &mut steps),
-            // A result that names no message ends no turn that answers one: it may be Claude Code's account of its
-            // own failure, which is why the turn failed should the adapter stop before the turn's own result.
-            Message::Result { subtype, is_error, result, errors, startup_failure_reason, .. }
-                if unnamed && !self.leaves_results_unnamed && self.answers.is_some() =>
-            {
-                if let Err(reason) = outcome(&subtype, is_error, result, errors) {
-                    let refused = startup_failure_reason.is_some();
-                    self.nameless_failure = Some(NamelessFailure { reason, refused });
-                }
-            }
-            // Claude Code breaks off its reply or its calls to take up a message sent into the turn, which it then
-            // answers in the same turn.
-            Message::Result { terminal_reason: Some(reason), .. }
-                if self.steered
-                    && !self.interrupted
-                    && (reason == "aborted_streaming" || reason == "aborted_tools") =>
-            {
-                if reason == "aborted_streaming" {
-                    self.cut_off(&mut steps);
-                }
-            }
-            Message::Result { subtype, is_error, result, errors, api_error_status, .. } => {
-                self.steered = false;
-                if let Some(status) = api_error_status {
-                    self.limited = status == 429;
-                }
-                // Claude Code accounts for a 403 in the same way, and signing in cannot grant the access it lacks.
-                let signed_out = self.signed_out && api_error_status != Some(403);
-                let outcome = outcome(&subtype, is_error, result, errors).map_err(|why| match &self.refused {
-                    _ if !signed_out => why,
-                    Some(refused) => refused.clone(),
-                    None => crate::accounts::sign_in_again("Claude"),
-                });
-                // A result that names no message, as one of a turn Claude started by itself, does not say by that alone
-                // that the message sent into the turn will be answered next.
-                match !self.interrupted && !self.unread.is_empty() && (self.queued || !unnamed) {
-                    true => self.held = Some(outcome),
-                    false => steps.push(Step::TurnEnded(outcome)),
-                }
-            }
-            Message::ControlRequest { request_id: id, request: Control::CanUseTool { tool_name, input, .. } }
-                if tool_name == QUESTION_TOOL =>
-            {
-                let input = input.into_value();
-                let questions = asked_questions(&input);
-                if questions.is_empty() {
-                    steps.push(Step::Refuse { request: id, why: UNREADABLE_QUESTIONS });
+            "assistant" if envelope.parent_tool_use_id.strict() == Ok(None) => {
+                let Some(message) = envelope.message.take() else {
+                    return Err(decode_error(line));
+                };
+                let Ok(id) = message.id.into_required() else {
+                    return Err(decode_error(line));
+                };
+                let OptMessageContent::Blocks(blocks) = message.content else {
+                    return Err(decode_error(line));
+                };
+                self.measure_assistant(message.model.lenient(), message.usage, &mut steps);
+                let uuid = envelope.uuid.strict().expect("validated above").map(str::to_owned);
+                if self.goal_command && message.model.lenient() == Some(SYNTHETIC) {
+                    let blocks = read_assistant_blocks(blocks, &mut steps);
+                    let texts = blocks.into_iter().filter_map(|(_, block)| match block {
+                        ContentBlock::Text { text } => Some(text),
+                        _ => None,
+                    });
+                    steps.push(Step::Goal(GoalSaid::of(&texts.collect::<String>())));
+                    steps.extend(uuid.map(Step::Cursor));
                 } else {
-                    let key = self.keys.next();
-                    self.requests.insert(id.clone(), (key, None));
-                    steps.push(Step::Questions { key, request: id, questions, input });
+                    let error = envelope.error.lenient();
+                    self.signed_out = error == Some("authentication_failed");
+                    if message.model.lenient() != Some(SYNTHETIC) {
+                        self.stop = Some(Stop::Replied);
+                        self.limited = false;
+                        self.reset = false;
+                    }
+                    self.limited |= error == Some("rate_limit");
+                    self.whole(&id, blocks, &mut steps);
+                    steps.extend(uuid.map(Step::Cursor));
                 }
             }
-            Message::ControlRequest { request_id: id, request: Control::CanUseTool { tool_name, input, .. } }
-                if tool_name == PLAN_EXIT_TOOL =>
-            {
-                let input = input.into_value();
-                let plan = input["plan"].as_str().map(str::trim).filter(|plan| !plan.is_empty());
-                steps.push(Step::Proposed { request: id, plan: plan.map(str::to_owned) });
+            "user" if envelope.parent_tool_use_id.strict() == Ok(None) => {
+                let Some(message) = envelope.message.take() else {
+                    return Err(decode_error(line));
+                };
+                match message.content {
+                    OptMessageContent::Blocks(blocks) => {
+                        self.tool_results(blocks, envelope.tool_result_meta, line, None, &mut steps);
+                    }
+                    OptMessageContent::Other => {}
+                    OptMessageContent::Absent => return Err(decode_error(line)),
+                }
             }
-            Message::ControlRequest {
-                request_id: id,
-                request: Control::CanUseTool { tool_name, input, mut options },
-            } => {
-                let key = self.keys.next();
-                let removal = options.removal(&tool_name);
-                let (scope, for_session) = options.session_changes().unzip();
-                let detail = input.detail(scope);
-                let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
-                let call = call_id.as_ref().map(|call| self.tools[call].key);
-                self.requests.insert(id.clone(), (key, call_id));
-                let title = options.title.filter(|title| !title.trim().is_empty());
-                let text = title.unwrap_or_else(|| input.summary(tool_name));
-                let input = input.into_value();
-                steps.push(Step::Ask { key, request: id, text, detail, input, call, removal, for_session });
+            "result" => {
+                let subtype = envelope.subtype.required().expect("validated above");
+                let is_error = envelope.is_error.strict_or_false().expect("validated above");
+                let result = envelope.result.strict().expect("validated above").map(str::to_owned);
+                let errors = match envelope.errors {
+                    RawField::Absent => Vec::new(),
+                    RawField::Present(raw) => serde_json::from_str(raw.get()).map_err(|_| decode_error(line))?,
+                };
+                self.measure_result(envelope.model_usage, &mut steps);
+                if unnamed && !self.leaves_results_unnamed && self.answers.is_some() {
+                    // A result that names no message ends no turn that answers one: it may be Claude Code's account of
+                    // its own failure, which is why the turn failed should the adapter stop before the turn's own
+                    // result.
+                    if let Err(reason) = outcome(subtype, is_error, result, errors) {
+                        let refused = envelope.startup_failure_reason.lenient().is_some();
+                        self.nameless_failure = Some(NamelessFailure { reason, refused });
+                    }
+                } else if self.steered
+                    && !self.interrupted
+                    && let Some(reason) = envelope.terminal_reason.lenient()
+                    && (reason == "aborted_streaming" || reason == "aborted_tools")
+                {
+                    // Claude Code breaks off its reply or its calls to take up a message sent into the turn, which it
+                    // then answers in the same turn.
+                    if reason == "aborted_streaming" {
+                        self.cut_off(&mut steps);
+                    }
+                } else {
+                    self.steered = false;
+                    let api_error_status = envelope.api_error_status.lenient_u16();
+                    if let Some(status) = api_error_status {
+                        self.limited = status == 429;
+                    }
+                    // Claude Code accounts for a 403 in the same way, and signing in cannot grant the access it lacks.
+                    let signed_out = self.signed_out && api_error_status != Some(403);
+                    let outcome = outcome(subtype, is_error, result, errors).map_err(|why| match &self.refused {
+                        _ if !signed_out => why,
+                        Some(refused) => refused.clone(),
+                        None => crate::accounts::sign_in_again("Claude"),
+                    });
+                    // A result that names no message, as one of a turn Claude started by itself, does not say by that
+                    // alone that the message sent into the turn will be answered next.
+                    match !self.interrupted && !self.unread.is_empty() && (self.queued || !unnamed) {
+                        true => self.held = Some(outcome),
+                        false => steps.push(Step::TurnEnded(outcome)),
+                    }
+                }
             }
-            Message::ControlCancelRequest { request_id: id } => {
-                if let Some((key, call)) = self.requests.remove(&id) {
+            "control_request" => {
+                let (id, control) = control.expect("parsed above");
+                match control {
+                    Control::CanUseTool { tool_name, input, .. } if tool_name == QUESTION_TOOL => {
+                        let input = input.into_value();
+                        let questions = asked_questions(&input);
+                        if questions.is_empty() {
+                            steps.push(Step::Refuse { request: id, why: UNREADABLE_QUESTIONS });
+                        } else {
+                            let key = self.keys.next();
+                            self.requests.insert(id.clone(), (key, None));
+                            steps.push(Step::Questions { key, request: id, questions, input });
+                        }
+                    }
+                    Control::CanUseTool { tool_name, input, .. } if tool_name == PLAN_EXIT_TOOL => {
+                        let input = input.into_value();
+                        let plan = input["plan"].as_str().map(str::trim).filter(|plan| !plan.is_empty());
+                        steps.push(Step::Proposed { request: id, plan: plan.map(str::to_owned) });
+                    }
+                    Control::CanUseTool { tool_name, input, mut options } => {
+                        let key = self.keys.next();
+                        let removal = options.removal(&tool_name);
+                        let (scope, for_session) = options.session_changes().unzip();
+                        let detail = input.detail(scope);
+                        let call_id = options.tool_use_id.filter(|call| self.tools.contains_key(call));
+                        let call = call_id.as_ref().map(|call| self.tools[call].key);
+                        self.requests.insert(id.clone(), (key, call_id));
+                        let title = options.title.filter(|title| !title.trim().is_empty());
+                        let text = title.unwrap_or_else(|| input.summary(tool_name));
+                        let input = input.into_value();
+                        steps.push(Step::Ask { key, request: id, text, detail, input, call, removal, for_session });
+                    }
+                    Control::Elicitation => steps.push(Step::Decline(id)),
+                    Control::Other => steps.push(Step::Unsupported(id)),
+                }
+            }
+            "control_cancel_request" => {
+                let id = envelope.request_id.required().expect("validated above");
+                if let Some((key, call)) = self.requests.remove(id) {
                     steps.push(Step::Item(item::Step::Fail { key }));
                     // Claude withdraws a request when the tool is not to run after all.
                     if let Some(call) = call.and_then(|call| self.tools.remove(&call)) {
@@ -1039,19 +1254,15 @@ impl Translator {
                     }
                 }
             }
-            Message::ControlRequest { request_id, request: Control::Elicitation } => {
-                steps.push(Step::Decline(request_id))
-            }
-            Message::ControlRequest { request_id, request: Control::Other } => {
-                steps.push(Step::Unsupported(request_id))
-            }
-            Message::RateLimitEvent { rate_limit_info: Some(info) } => {
-                if info.status.as_deref() == Some("rejected") {
-                    self.limited = true;
-                    self.reset = info.resets_at.is_some_and(|at| at > crate::account::now());
-                }
-                if let Some(limit) = info.limit() {
-                    steps.push(Step::Limits(vec![limit]));
+            "rate_limit_event" => {
+                if let Some(info) = raw_lenient::<RateLimitInfo>(envelope.rate_limit_info) {
+                    if info.status.as_deref() == Some("rejected") {
+                        self.limited = true;
+                        self.reset = info.resets_at.is_some_and(|at| at > crate::account::now());
+                    }
+                    if let Some(limit) = info.limit() {
+                        steps.push(Step::Limits(vec![limit]));
+                    }
                 }
             }
             // A subagent's messages, and everything that changes nothing in the conversation.
@@ -1065,30 +1276,43 @@ impl Translator {
     }
 
     /// Each whole, since Claude Code streams nothing of a subagent's.
-    pub fn subagent(&mut self, line: &str) -> Vec<Step> {
+    pub(super) fn subagent_envelope(&mut self, envelope: &mut Envelope<'_>, line: &str) -> Vec<Step> {
         let mut steps = Vec::new();
-        match decode(line) {
-            Ok(Message::Assistant { message, parent_tool_use_id: Some(_), .. }) => self.whole(message, &mut steps),
-            Ok(Message::User {
-                message: UserMessage { content: UserContent::Blocks(blocks) },
-                parent_tool_use_id: Some(own),
-                tool_result_meta,
-                tool_use_result,
-            }) => self.tool_results(blocks, tool_result_meta, tool_use_result.as_ref(), Some(&own), &mut steps),
+        let Ok(Some(own)) = envelope.parent_tool_use_id.strict() else {
+            return steps;
+        };
+        let own = own.to_owned();
+        match envelope.kind.as_ref() {
+            "assistant" => {
+                if let Some(message) = envelope.message.take()
+                    && let Ok(id) = message.id.into_required()
+                    && let OptMessageContent::Blocks(blocks) = message.content
+                {
+                    self.whole(&id, blocks, &mut steps);
+                }
+            }
+            "user" => {
+                if let Some(message) = envelope.message.take()
+                    && let OptMessageContent::Blocks(blocks) = message.content
+                {
+                    self.tool_results(blocks, envelope.tool_result_meta, line, Some(&own), &mut steps);
+                }
+            }
             _ => {}
         }
         steps
     }
 
-    /// `said` is what Claude Code says a call came to, which it gives beside a message of one result.
+    /// `tool_use_result` is extracted lazily from `line` only when a todo-list call actually finishes cleanly.
     fn tool_results(
         &mut self,
-        blocks: Each<UserBlock>,
-        meta: Option<Each<CallMeta>>,
-        said: Option<&serde_json::Value>,
+        blocks: Vec<ParsedBlock<'_>>,
+        meta_raw: Option<&RawValue>,
+        line: &str,
         own: Option<&str>,
         steps: &mut Vec<Step>,
     ) {
+        let meta: Option<Each<CallMeta>> = raw_lenient(meta_raw);
         let stopped: Vec<String> = meta
             .into_iter()
             .flat_map(|meta| meta.0)
@@ -1097,7 +1321,16 @@ impl Translator {
                 _ => None,
             })
             .collect();
-        for (_, block) in read(blocks, "block", "a user message", steps) {
+        let mut said_parsed: Option<Option<serde_json::Value>> = None;
+        for (position, parsed_block) in blocks.into_iter().enumerate() {
+            let Some(block) = parsed_block.into_user_block() else {
+                steps.push(Step::Skipped(SkipReason::Unexpected {
+                    item: "block",
+                    number: position + 1,
+                    list: "a user message",
+                }));
+                continue;
+            };
             if let UserBlock::Text { text } = &block
                 && own.is_none()
                 && text.starts_with(STOP_REFUSED)
@@ -1105,34 +1338,33 @@ impl Translator {
                 self.stop = Some(Stop::Refused);
             }
             if let UserBlock::ToolResult { tool_use_id, is_error, content } = block {
-                if own == Some(tool_use_id.as_str()) {
+                if own == Some(tool_use_id.as_ref()) {
                     continue;
                 }
-                let ended = match (is_error == Some(true), stopped.contains(&tool_use_id)) {
+                let ended = match (is_error == Some(true), stopped.iter().any(|id| id == tool_use_id.as_ref())) {
                     (true, true) => Ended::Stopped,
                     (true, false) => Ended::Failed,
                     (false, _) => Ended::Done,
                 };
-                if let Some((name, input)) = self.listing.remove(&tool_use_id)
+                if let Some((name, input)) = self.listing.remove(tool_use_id.as_ref())
                     && ended == Ended::Done
                 {
-                    steps.extend(listed(&name, &input, said).map(Step::Todos));
+                    let said = said_parsed.get_or_insert_with(|| extract_tool_use_result(line));
+                    steps.extend(listed(&name, &input, said.as_ref()).map(Step::Todos));
                 }
-                self.tool_result(&tool_use_id, ended, content, steps);
+                self.tool_result(tool_use_id.as_ref(), ended, content, steps);
             }
         }
     }
 
-    fn hear_compaction(&mut self, message: &Message, steps: &mut Vec<Step>) {
-        let Message::System { subtype, status, compact_result, compact_error, compact_metadata, .. } = message else {
-            return;
-        };
-        let ended = match (subtype.as_str(), status.as_deref(), compact_result.as_deref()) {
+    fn hear_compaction(&mut self, envelope: &Envelope<'_>, subtype: &str, steps: &mut Vec<Step>) {
+        let ended = match (subtype, envelope.status.lenient(), envelope.compact_result.lenient()) {
             ("status", Some("compacting"), _) => {
                 self.compacting = true;
                 return;
             }
             ("compact_boundary", ..) => {
+                let compact_metadata: Option<CompactMetadata> = raw_lenient(envelope.compact_metadata);
                 let (before, after) =
                     compact_metadata.as_ref().map_or((None, None), |said| (said.pre_tokens, said.post_tokens));
                 let after = after.filter(|after| after.is_finite() && *after > 0.0);
@@ -1142,7 +1374,9 @@ impl Translator {
                 CompactionOutcome::Done(before.zip(after))
             }
             ("status", _, Some("failed")) if self.compacting && self.interrupted => CompactionOutcome::Stopped,
-            ("status", _, Some("failed")) if self.compacting => CompactionOutcome::Failed(compact_error.clone()),
+            ("status", _, Some("failed")) if self.compacting => {
+                CompactionOutcome::Failed(envelope.compact_error.lenient().map(str::to_owned))
+            }
             _ => return,
         };
         self.compacting = false;
@@ -1151,24 +1385,31 @@ impl Translator {
         steps.push(Step::Item(if ended.failed() { item::Step::Fail { key } } else { item::Step::Complete { key } }));
     }
 
-    fn stream(&mut self, event: StreamEvent, steps: &mut Vec<Step>) {
-        if let StreamEvent::MessageStart { message } = event {
+    fn stream(&mut self, event: &RawStreamEvent<'_>, steps: &mut Vec<Step>) -> Result<(), ()> {
+        let kind = event.kind.required()?;
+        if kind == "message_start" {
+            let raw = event.message.ok_or(())?;
+            let message: MessageId = serde_json::from_str(raw.get()).map_err(|_| ())?;
             if let Some(ended) = self.streaming.as_mut() {
                 ended.blocks.values_mut().for_each(|block| block.end(steps));
             }
             self.streaming = Some(StreamedMessage { id: message.id, blocks: HashMap::new(), whole: 0 });
-            return;
+            return Ok(());
         }
-        let Some(streaming) = self.streaming.as_mut() else {
-            return;
-        };
-        match event {
-            StreamEvent::ContentBlockStart { index, content_block } => {
+        match kind {
+            "content_block_start" => {
+                let index = event.index.required_usize()?;
+                let raw = event.content_block.ok_or(())?;
+                let parsed: ParsedBlock<'_> = serde_json::from_str(raw.get()).map_err(|_| ())?;
+                let content_block = parsed.into_assistant_block().ok_or(())?;
+                let Some(streaming) = self.streaming.as_mut() else {
+                    return Ok(());
+                };
                 let (kind, text) = match content_block {
                     ContentBlock::Text { text } => (ItemKind::AssistantText, text),
                     ContentBlock::Thinking { thinking } => (ItemKind::Thinking, thinking),
                     // A tool call is shown once its input is whole, from the whole message.
-                    _ => return,
+                    _ => return Ok(()),
                 };
                 let keys = &mut self.keys;
                 streaming.blocks.entry(index).or_insert_with(|| TextBlock::new(kind)).show(
@@ -1177,22 +1418,32 @@ impl Translator {
                     steps,
                 );
             }
-            StreamEvent::ContentBlockDelta {
-                index,
-                delta: Delta::Text { text } | Delta::Thinking { thinking: text },
-            } => {
-                if let Some(block) = streaming.blocks.get_mut(&index) {
-                    block.show(&text, || self.keys.next(), steps);
+            "content_block_delta" => {
+                let index = event.index.required_usize()?;
+                let OptDelta::Valid(delta) = &event.delta else {
+                    return Err(());
+                };
+                let text = match delta.kind.required()? {
+                    "text_delta" => Some(delta.text.required()?),
+                    "thinking_delta" => Some(delta.thinking.required()?),
+                    _ => None,
+                };
+                if let (Some(streaming), Some(text)) = (self.streaming.as_mut(), text)
+                    && let Some(block) = streaming.blocks.get_mut(&index)
+                {
+                    block.show(text, || self.keys.next(), steps);
                 }
             }
+            // A block's stop is not read: its whole message is the truth about it, stopped or not.
             _ => {}
         }
+        Ok(())
     }
 
-    fn whole(&mut self, message: AssistantMessage, steps: &mut Vec<Step>) {
-        let count = message.content.0.len();
-        let blocks = read(message.content, "block", "an assistant message", steps);
-        let (first, mut streamed) = match self.streaming.as_mut().filter(|streaming| streaming.id == message.id) {
+    fn whole(&mut self, message_id: &str, raw_blocks: Vec<ParsedBlock<'_>>, steps: &mut Vec<Step>) {
+        let count = raw_blocks.len();
+        let blocks = read_assistant_blocks(raw_blocks, steps);
+        let (first, mut streamed) = match self.streaming.as_mut().filter(|streaming| streaming.id == message_id) {
             Some(streaming) => {
                 streaming.whole += count;
                 (streaming.whole - count, Some(&mut streaming.blocks))
@@ -1239,7 +1490,7 @@ impl Translator {
 
     /// A failed call's text is why it failed, wrapped in Claude Code's own markup. A stopped call's text is Claude
     /// Code's word to Claude about the user stopping it, and nothing of it is attached.
-    fn tool_result(&mut self, id: &str, ended: Ended, content: ToolResultContent, steps: &mut Vec<Step>) {
+    fn tool_result(&mut self, id: &str, ended: Ended, content: ToolResultContent<'_>, steps: &mut Vec<Step>) {
         let key = match (self.tools.remove(id), self.unshown.remove(id)) {
             (Some(call), _) => call.key,
             (None, Some(summary)) if ended == Ended::Failed => {
@@ -1254,152 +1505,142 @@ impl Translator {
             return;
         }
         let failed = ended == Ended::Failed;
-        let parts = match content {
-            ToolResultContent::Text(text) => vec![ToolResultPart::Text { text }],
-            ToolResultContent::Parts(parts) => {
-                read(parts, "part", "a tool result", steps).into_iter().map(|(_, part)| part).collect()
-            }
-            ToolResultContent::None => Vec::new(),
-        };
-        for part in parts {
-            let (media_type, content) = match part {
-                ToolResultPart::Text { text } if failed => {
-                    let text = text.trim();
-                    let reason =
-                        text.strip_prefix("<tool_use_error>").and_then(|text| text.strip_suffix("</tool_use_error>"));
-                    ("text/plain".to_owned(), reason.unwrap_or(text).trim().as_bytes().to_vec())
-                }
-                ToolResultPart::Text { text } => ("text/plain".to_owned(), text.into_bytes()),
-                ToolResultPart::Image { source: ImageSource::Base64 { media_type, data } } => {
-                    let Some(image) = decode_base64(&data) else {
-                        continue;
-                    };
-                    (media_type, image)
-                }
-                ToolResultPart::Image { source: ImageSource::Other } | ToolResultPart::Other => continue,
+        let attach_text = |text: Cow<'_, str>, steps: &mut Vec<Step>| {
+            let content = if failed {
+                let trimmed = text.trim();
+                let reason =
+                    trimmed.strip_prefix("<tool_use_error>").and_then(|text| text.strip_suffix("</tool_use_error>"));
+                reason.unwrap_or(trimmed).trim().as_bytes().to_vec()
+            } else {
+                text.into_owned().into_bytes()
             };
             if !content.is_empty() {
-                steps.push(Step::Item(item::Step::Attach { key, media_type, content }));
+                steps.push(Step::Item(item::Step::Attach { key, media_type: "text/plain".to_owned(), content }));
             }
+        };
+        match content {
+            ToolResultContent::Text(text) => attach_text(text, steps),
+            ToolResultContent::Parts(parts) => {
+                for (position, part) in parts.into_iter().enumerate() {
+                    match part {
+                        DirectToolResultPart::Text(text) => attach_text(text, steps),
+                        DirectToolResultPart::Image(ImageSource::Base64 { media_type, data }) => {
+                            let Some(image) = decode_base64(data.as_ref()) else {
+                                continue;
+                            };
+                            if !image.is_empty() {
+                                steps.push(Step::Item(item::Step::Attach {
+                                    key,
+                                    media_type: media_type.into_owned(),
+                                    content: image,
+                                }));
+                            }
+                        }
+                        DirectToolResultPart::Image(ImageSource::Other) | DirectToolResultPart::Other => {}
+                        DirectToolResultPart::Unexpected => {
+                            steps.push(Step::Skipped(SkipReason::Unexpected {
+                                item: "part",
+                                number: position + 1,
+                                list: "a tool result",
+                            }));
+                        }
+                    }
+                }
+            }
+            ToolResultContent::None => {}
         }
         steps.push(Step::Item(if failed { item::Step::Fail { key } } else { item::Step::Complete { key } }));
     }
 }
 
+/// Extracted only for todo-list calls and finishing subagents so ordinary large `tool_result` lines never allocate or
+/// double-scan `tool_use_result`.
+pub(super) fn extract_tool_use_result(line: &str) -> Option<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct OnlyResult {
+        #[serde(default)]
+        tool_use_result: Option<serde_json::Value>,
+    }
+    serde_json::from_str::<OnlyResult>(line).ok()?.tool_use_result
+}
+
+/// Produces a privacy-safe [`DecodeError`] carrying only failure kind and column, never line text.
+fn decode_error(line: &str) -> DecodeError {
+    #[derive(Debug)]
+    struct Never;
+    impl<'de> Deserialize<'de> for Never {
+        fn deserialize<D: Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+            Err(serde::de::Error::custom(""))
+        }
+    }
+    decode::<IgnoredAny>(line).err().unwrap_or_else(|| decode::<Never>(line).unwrap_err())
+}
+
 // The parts of the SDK's messages the translation reads. Every other field and kind is left unread, so a newer
 // SDK that adds them still translates.
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Message {
-    System {
-        subtype: String,
-        session_id: Option<String>,
-        /// Given by `init`.
-        #[serde(default, deserialize_with = "lenient")]
-        model: Option<String>,
-        /// Given by `init`, and by `status` once it changes.
-        #[serde(default, rename = "permissionMode", deserialize_with = "lenient")]
-        permission_mode: Option<String>,
-        #[serde(default, deserialize_with = "lenient")]
-        tasks: Option<Vec<Task>>,
-        /// On `task_started`, the call the task answers.
-        #[serde(default, deserialize_with = "lenient")]
-        tool_use_id: Option<String>,
-        #[serde(default, deserialize_with = "lenient")]
-        status: Option<String>,
-        /// `success` or `failed`.
-        #[serde(default, deserialize_with = "lenient")]
-        compact_result: Option<String>,
-        #[serde(default, deserialize_with = "lenient")]
-        compact_error: Option<String>,
-        /// On a `compact_boundary`.
-        #[serde(default, deserialize_with = "lenient")]
-        compact_metadata: Option<CompactMetadata>,
-        /// On `informational`.
-        #[serde(default, deserialize_with = "lenient")]
-        content: Option<String>,
-    },
-    /// Sent as the limits on a claude.ai plan change, one window each.
-    RateLimitEvent {
-        #[serde(default, deserialize_with = "lenient")]
-        rate_limit_info: Option<RateLimitInfo>,
-    },
-    StreamEvent {
-        event: StreamEvent,
-        parent_tool_use_id: Option<String>,
-    },
-    Assistant {
-        message: AssistantMessage,
-        parent_tool_use_id: Option<String>,
-        #[serde(default)]
-        uuid: Option<String>,
-        /// Why Claude Code wrote the message itself, in place of a reply.
-        #[serde(default, deserialize_with = "lenient")]
-        error: Option<String>,
-    },
-    User {
-        message: UserMessage,
-        parent_tool_use_id: Option<String>,
-        /// How Claude Code says each call ended, beside the results the message holds.
-        #[serde(default, deserialize_with = "lenient")]
-        tool_result_meta: Option<Each<CallMeta>>,
-        #[serde(default)]
-        tool_use_result: Option<serde_json::Value>,
-    },
-    Result {
-        subtype: String,
-        #[serde(default)]
-        is_error: bool,
-        result: Option<String>,
-        #[serde(default)]
-        errors: Vec<String>,
-        /// On the result Claude Code writes before it exits for refusing to start.
-        #[serde(default, deserialize_with = "lenient")]
-        startup_failure_reason: Option<String>,
-        #[serde(default, deserialize_with = "lenient")]
-        terminal_reason: Option<String>,
-        #[serde(default, deserialize_with = "lenient")]
-        api_error_status: Option<u16>,
-        #[serde(default, rename = "modelUsage", deserialize_with = "lenient")]
-        model_usage: Option<HashMap<String, ModelUsage>>,
-    },
-    ControlRequest {
-        request_id: String,
-        request: Control,
-    },
-    ControlCancelRequest {
-        request_id: String,
-    },
-    #[serde(other)]
+enum Control {
+    Elicitation,
+    CanUseTool { tool_name: String, input: Input, options: Box<RequestOptions> },
     Other,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "subtype", rename_all = "snake_case")]
-enum Control {
-    Elicitation,
-    CanUseTool {
-        tool_name: String,
-        input: Input,
-        #[serde(flatten)]
-        options: Box<RequestOptions>,
-    },
-    #[serde(other)]
-    Other,
+fn parse_control(json: &str) -> Result<Control, ()> {
+    #[derive(Deserialize)]
+    struct RawControl<'a> {
+        #[serde(default, borrow)]
+        subtype: OptStr<'a>,
+        #[serde(default, borrow)]
+        tool_name: OptStr<'a>,
+        #[serde(default, borrow)]
+        input: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        tool_use_id: OptStr<'a>,
+        #[serde(default, borrow)]
+        title: OptStr<'a>,
+        #[serde(default, borrow)]
+        decision_reason: OptStr<'a>,
+        #[serde(default, borrow)]
+        matched_ask_rule: Option<&'a RawValue>,
+        #[serde(default, borrow)]
+        permission_suggestions: Option<&'a RawValue>,
+        #[serde(default)]
+        suppress_always_allow_rule: OptBool,
+    }
+    let raw: RawControl<'_> = serde_json::from_str(json).map_err(|_| ())?;
+    match raw.subtype.required()? {
+        "elicitation" => Ok(Control::Elicitation),
+        "can_use_tool" => {
+            let tool_name = raw.tool_name.into_required()?;
+            let input_raw = raw.input.ok_or(())?;
+            let input: Input = serde_json::from_str(input_raw.get()).map_err(|_| ())?;
+            let options = Box::new(RequestOptions {
+                tool_use_id: raw.tool_use_id.into_lenient(),
+                title: raw.title.into_lenient(),
+                decision_reason: raw.decision_reason.into_lenient(),
+                matched_ask_rule: raw_lenient(raw.matched_ask_rule),
+                permission_suggestions: raw_lenient(raw.permission_suggestions),
+                suppress_always_allow_rule: raw.suppress_always_allow_rule.lenient(),
+            });
+            Ok(Control::CanUseTool { tool_name, input, options })
+        }
+        _ => Ok(Control::Other),
+    }
 }
 
 /// A policy refusal can arrive in place of the initialization response.
-pub fn startup_failure(line: &str) -> Option<String> {
-    if !line.contains("\"startup_failure_reason\"") {
+pub(super) fn startup_failure_envelope(envelope: &Envelope<'_>) -> Option<String> {
+    if envelope.kind != "result" || envelope.startup_failure_reason.lenient().is_none() {
         return None;
     }
-    let Message::Result { subtype, is_error, result, errors, startup_failure_reason: Some(_), .. } =
-        serde_json::from_str(line).ok()?
-    else {
-        return None;
+    let subtype = envelope.subtype.required().ok()?;
+    let is_error = envelope.is_error.strict_or_false().ok()?;
+    let result = envelope.result.strict().ok()?.map(str::to_owned);
+    let errors = match envelope.errors {
+        RawField::Absent => Vec::new(),
+        RawField::Present(raw) => serde_json::from_str(raw.get()).ok()?,
     };
-    outcome(&subtype, is_error, result, errors).err()
+    outcome(subtype, is_error, result, errors).err()
 }
 
 fn outcome(subtype: &str, is_error: bool, result: Option<String>, errors: Vec<String>) -> Result<(), String> {
@@ -1454,19 +1695,17 @@ fn asked_questions(input: &serde_json::Value) -> Vec<Question> {
 }
 
 /// Refused so that what made the request is answered rather than left waiting for ever.
-fn unreadable_request(line: &str) -> Option<Step> {
+fn unreadable_request(request_id: &str, request: Option<&RawValue>) -> Step {
     #[derive(Deserialize)]
-    struct Request {
-        tool_name: String,
+    struct Request<'a> {
+        #[serde(borrow)]
+        tool_name: Cow<'a, str>,
     }
-    #[derive(Deserialize)]
-    struct Asked {
-        request: Request,
-    }
-    let Kind { kind, request_id, .. } = serde_json::from_str(line).ok()?;
-    let questions = serde_json::from_str::<Asked>(line).is_ok_and(|asked| asked.request.tool_name == QUESTION_TOOL);
+    let questions = request
+        .and_then(|raw| serde_json::from_str::<Request<'_>>(raw.get()).ok())
+        .is_some_and(|asked| asked.tool_name == QUESTION_TOOL);
     let why = if questions { UNREADABLE_QUESTIONS } else { UNREADABLE_REQUEST };
-    (kind == "control_request").then_some(Step::Refuse { request: request_id?, why })
+    Step::Refuse { request: request_id.to_owned(), why }
 }
 
 /// The replies go in `answers`, as the tool reads them: by each question's text, the labels of the choices chosen,
@@ -1670,23 +1909,72 @@ fn mode_words(mode: String) -> String {
     words.to_owned()
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum StreamEvent {
-    MessageStart {
-        message: MessageId,
-    },
-    ContentBlockStart {
-        index: usize,
-        content_block: ContentBlock,
-    },
-    ContentBlockDelta {
-        index: usize,
-        delta: Delta,
-    },
-    // A block's stop is not read: its whole message is the truth about it, stopped or not.
-    #[serde(other)]
-    Other,
+#[derive(Default)]
+pub(super) enum OptEvent<'a> {
+    #[default]
+    Absent,
+    Valid(RawStreamEvent<'a>),
+    Invalid,
+}
+
+impl<'a> OptEvent<'a> {
+    fn kind(&self) -> Option<&str> {
+        match self {
+            Self::Valid(event) => event.kind.lenient(),
+            Self::Absent | Self::Invalid => None,
+        }
+    }
+
+    fn is_valid_kind(&self) -> bool {
+        self.kind().is_some()
+    }
+}
+
+pub(super) struct RawStreamEvent<'a> {
+    kind: OptStr<'a>,
+    index: OptU64,
+    message: Option<&'a RawValue>,
+    content_block: Option<&'a RawValue>,
+    delta: OptDelta<'a>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptEvent<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EventVisitor;
+
+        impl<'de> Visitor<'de> for EventVisitor {
+            type Value = OptEvent<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a stream event")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut kind = OptStr::Absent;
+                let mut index = OptU64::Absent;
+                let mut message = None;
+                let mut content_block = None;
+                let mut delta = OptDelta::Absent;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => kind = map.next_value()?,
+                        "index" => index = map.next_value()?,
+                        "message" => message = map.next_value()?,
+                        "content_block" => content_block = map.next_value()?,
+                        "delta" => delta = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(OptEvent::Valid(RawStreamEvent { kind, index, message, content_block, delta }))
+            }
+
+            ignore_non_map!(OptEvent::Invalid);
+        }
+
+        deserializer.deserialize_any(EventVisitor)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1694,25 +1982,337 @@ struct MessageId {
     id: String,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Delta {
-    #[serde(rename = "text_delta")]
-    Text { text: String },
-    #[serde(rename = "thinking_delta")]
-    Thinking { thinking: String },
-    #[serde(other)]
+#[derive(Default)]
+enum OptDelta<'a> {
+    #[default]
+    Absent,
+    Valid(RawDelta<'a>),
+    Invalid,
+}
+
+struct RawDelta<'a> {
+    kind: OptStr<'a>,
+    text: OptStr<'a>,
+    thinking: OptStr<'a>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptDelta<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DeltaVisitor;
+
+        impl<'de> Visitor<'de> for DeltaVisitor {
+            type Value = OptDelta<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a stream delta")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut kind = OptStr::Absent;
+                let mut text = OptStr::Absent;
+                let mut thinking = OptStr::Absent;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => kind = map.next_value()?,
+                        "text" => text = map.next_value()?,
+                        "thinking" => thinking = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(OptDelta::Valid(RawDelta { kind, text, thinking }))
+            }
+
+            ignore_non_map!(OptDelta::Invalid);
+        }
+
+        deserializer.deserialize_any(DeltaVisitor)
+    }
+}
+
+/// Parsed in one single pass directly from `Envelope.message` so `Natives`, parent `Translator`, and subagent
+/// `Translator` share the parsed blocks with zero `RawValue` re-scanning or `serde::Content` buffering.
+#[derive(Default)]
+pub(super) enum OptMessage<'a> {
+    #[default]
+    Absent,
+    Valid(ParsedMessage<'a>),
+    Taken,
+    Invalid,
+}
+
+impl<'a> OptMessage<'a> {
+    fn is_present(&self) -> bool {
+        matches!(self, Self::Valid(_) | Self::Taken)
+    }
+
+    pub(super) fn as_ref(&self) -> Option<&ParsedMessage<'a>> {
+        match self {
+            Self::Valid(message) => Some(message),
+            Self::Absent | Self::Taken | Self::Invalid => None,
+        }
+    }
+
+    fn take(&mut self) -> Option<ParsedMessage<'a>> {
+        match std::mem::replace(self, Self::Taken) {
+            Self::Valid(message) => Some(message),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+pub(super) struct ParsedMessage<'a> {
+    pub id: OptStr<'a>,
+    pub model: OptStr<'a>,
+    pub usage: Option<&'a RawValue>,
+    pub content: OptMessageContent<'a>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptMessage<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MessageVisitor;
+
+        impl<'de> Visitor<'de> for MessageVisitor {
+            type Value = OptMessage<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a message object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut id = OptStr::Absent;
+                let mut model = OptStr::Absent;
+                let mut usage = None;
+                let mut content = OptMessageContent::Absent;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "id" => id = map.next_value()?,
+                        "model" => model = map.next_value()?,
+                        "usage" => usage = map.next_value()?,
+                        "content" => content = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(OptMessage::Valid(ParsedMessage { id, model, usage, content }))
+            }
+
+            ignore_non_map!(OptMessage::Invalid);
+        }
+
+        deserializer.deserialize_any(MessageVisitor)
+    }
+}
+
+#[derive(Default)]
+pub(super) enum OptMessageContent<'a> {
+    #[default]
+    Absent,
+    Blocks(Vec<ParsedBlock<'a>>),
     Other,
 }
 
-#[derive(Deserialize)]
-struct AssistantMessage {
-    id: String,
-    content: Each<ContentBlock>,
-    #[serde(default, deserialize_with = "lenient")]
-    model: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
-    usage: Option<Usage>,
+impl<'de: 'a, 'a> Deserialize<'de> for OptMessageContent<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+
+        impl<'de> Visitor<'de> for ContentVisitor {
+            type Value = OptMessageContent<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("message content")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut blocks = Vec::new();
+                while let Some(block) = seq.next_element::<ParsedBlock<'de>>()? {
+                    blocks.push(block);
+                }
+                Ok(OptMessageContent::Blocks(blocks))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptMessageContent::Other)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptMessageContent::Other)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptMessageContent::Other)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptMessageContent::Other)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptMessageContent::Other)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptMessageContent::Other)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptMessageContent::Other)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptMessageContent::Other)
+            }
+        }
+
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+#[derive(Default)]
+pub(super) enum OptFields {
+    #[default]
+    Absent,
+    Valid(Fields),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for OptFields {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = OptFields;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a tool input object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                Fields::deserialize(MapAccessDeserializer::new(map)).map(OptFields::Valid)
+            }
+
+            ignore_non_map!(OptFields::Invalid);
+        }
+
+        deserializer.deserialize_any(FieldsVisitor)
+    }
+}
+
+pub(super) struct ParsedBlock<'a>(pub(super) Option<BlockObject<'a>>);
+
+pub(super) struct BlockObject<'a> {
+    pub kind: OptStr<'a>,
+    pub text: OptStr<'a>,
+    pub thinking: OptStr<'a>,
+    pub id: OptStr<'a>,
+    pub name: OptStr<'a>,
+    pub input: OptFields,
+    pub tool_use_id: OptStr<'a>,
+    pub is_error: OptBool,
+    pub content: OptToolResultContent<'a>,
+}
+
+impl<'a> ParsedBlock<'a> {
+    fn into_assistant_block(self) -> Option<ContentBlock> {
+        let BlockObject { kind, text, thinking, id, name, input, .. } = self.0?;
+        match kind.required().ok()? {
+            "text" => Some(ContentBlock::Text { text: text.into_required().ok()? }),
+            "thinking" => Some(ContentBlock::Thinking { thinking: thinking.into_required().ok()? }),
+            "tool_use" => {
+                let OptFields::Valid(fields) = input else {
+                    return None;
+                };
+                Some(ContentBlock::ToolUse {
+                    id: id.into_required().ok()?,
+                    name: name.into_required().ok()?,
+                    input: Input(fields),
+                })
+            }
+            _ => Some(ContentBlock::Other),
+        }
+    }
+
+    fn into_user_block(self) -> Option<UserBlock<'a>> {
+        let BlockObject { kind, text, tool_use_id, is_error, content, .. } = self.0?;
+        match kind.required().ok()? {
+            "text" => Some(UserBlock::Text { text: text.into_cow_required().ok()? }),
+            "tool_result" => {
+                let tool_use_id = tool_use_id.into_cow_required().ok()?;
+                let is_error = is_error.strict().ok()?;
+                let content = match content {
+                    OptToolResultContent::Absent | OptToolResultContent::Null => ToolResultContent::None,
+                    OptToolResultContent::Text(text) => ToolResultContent::Text(text),
+                    OptToolResultContent::Parts(parts) => ToolResultContent::Parts(parts),
+                    OptToolResultContent::Invalid => return None,
+                };
+                Some(UserBlock::ToolResult { tool_use_id, is_error, content })
+            }
+            _ => Some(UserBlock::Other),
+        }
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for ParsedBlock<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BlockVisitor;
+
+        impl<'de> Visitor<'de> for BlockVisitor {
+            type Value = ParsedBlock<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a message block")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut kind = OptStr::Absent;
+                let mut text = OptStr::Absent;
+                let mut thinking = OptStr::Absent;
+                let mut id = OptStr::Absent;
+                let mut name = OptStr::Absent;
+                let mut input = OptFields::Absent;
+                let mut tool_use_id = OptStr::Absent;
+                let mut is_error = OptBool::Absent;
+                let mut content = OptToolResultContent::Absent;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => kind = map.next_value()?,
+                        "text" => text = map.next_value()?,
+                        "thinking" => thinking = map.next_value()?,
+                        "id" => id = map.next_value()?,
+                        "name" => name = map.next_value()?,
+                        "input" => input = map.next_value()?,
+                        "tool_use_id" => tool_use_id = map.next_value()?,
+                        "is_error" => is_error = map.next_value()?,
+                        "content" => content = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ParsedBlock(Some(BlockObject {
+                    kind,
+                    text,
+                    thinking,
+                    id,
+                    name,
+                    input,
+                    tool_use_id,
+                    is_error,
+                    content,
+                })))
+            }
+
+            ignore_non_map!(ParsedBlock(None));
+        }
+
+        deserializer.deserialize_any(BlockVisitor)
+    }
 }
 
 /// In tokens, as the API counts them.
@@ -1748,48 +2348,28 @@ struct ModelUsage {
     context_window: Option<u64>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
 enum ContentBlock {
-    Text {
-        text: String,
-    },
-    Thinking {
-        thinking: String,
-    },
-    ToolUse {
-        id: String,
-        name: String,
-        input: Input,
-    },
-    #[serde(other)]
+    Text { text: String },
+    Thinking { thinking: String },
+    ToolUse { id: String, name: String, input: Input },
     Other,
 }
 
-#[derive(Deserialize)]
-struct UserMessage {
-    content: UserContent,
-}
-
-/// Positions count from 0. Each item that could not be read is a [`Step::Skipped`], named as the `item` of `list` it
-/// was, counting from 1.
-fn read<T>(each: Each<T>, item: &'static str, list: &'static str, steps: &mut Vec<Step>) -> Vec<(usize, T)> {
-    let mut read = Vec::new();
-    for (position, result) in each.0.into_iter().enumerate() {
-        let number = position + 1;
-        match result {
-            Maybe::Expected(value) => read.push((position, value)),
-            Maybe::Unexpected(_) => steps.push(Step::Skipped(SkipReason::Unexpected { item, number, list })),
+/// Positions count from 0. Each item that could not be read is a [`Step::Skipped`], named as block `number` of an
+/// assistant message, counting from 1.
+fn read_assistant_blocks(raw_blocks: Vec<ParsedBlock<'_>>, steps: &mut Vec<Step>) -> Vec<(usize, ContentBlock)> {
+    let mut read = Vec::with_capacity(raw_blocks.len());
+    for (position, parsed) in raw_blocks.into_iter().enumerate() {
+        match parsed.into_assistant_block() {
+            Some(block) => read.push((position, block)),
+            None => steps.push(Step::Skipped(SkipReason::Unexpected {
+                item: "block",
+                number: position + 1,
+                list: "an assistant message",
+            })),
         }
     }
     read
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum UserContent {
-    Blocks(Each<UserBlock>),
-    Text(#[allow(dead_code, reason = "read only to tell it from blocks")] IgnoredAny),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1812,53 +2392,216 @@ struct CallMeta {
     non_execution_kind: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum UserBlock {
-    Text {
-        text: String,
-    },
-    ToolResult {
-        tool_use_id: String,
-        is_error: Option<bool>,
-        #[serde(default)]
-        content: ToolResultContent,
-    },
-    #[serde(other)]
+enum UserBlock<'a> {
+    Text { text: Cow<'a, str> },
+    ToolResult { tool_use_id: Cow<'a, str>, is_error: Option<bool>, content: ToolResultContent<'a> },
     Other,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(untagged)]
-enum ToolResultContent {
-    Text(String),
-    Parts(Each<ToolResultPart>),
-    #[default]
+enum ToolResultContent<'a> {
+    Text(Cow<'a, str>),
+    Parts(Vec<DirectToolResultPart<'a>>),
     None,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ToolResultPart {
-    Text {
-        text: String,
-    },
-    Image {
-        source: ImageSource,
-    },
-    #[serde(other)]
+#[derive(Default)]
+pub(super) enum OptToolResultContent<'a> {
+    #[default]
+    Absent,
+    Null,
+    Text(Cow<'a, str>),
+    Parts(Vec<DirectToolResultPart<'a>>),
+    Invalid,
+}
+
+impl OptToolResultContent<'_> {
+    pub(super) fn text(&self) -> String {
+        match self {
+            Self::Text(text) => text.as_ref().to_owned(),
+            Self::Parts(parts) => {
+                let texts = parts.iter().filter_map(|part| match part {
+                    DirectToolResultPart::Text(text) => Some(text.as_ref()),
+                    _ => None,
+                });
+                texts.collect::<Vec<_>>().join("\n")
+            }
+            Self::Absent | Self::Null | Self::Invalid => String::new(),
+        }
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptToolResultContent<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+
+        impl<'de> Visitor<'de> for ContentVisitor {
+            type Value = OptToolResultContent<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string, array, or null")
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(OptToolResultContent::Text(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptToolResultContent::Text(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptToolResultContent::Text(Cow::Owned(v)))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut parts = Vec::new();
+                while let Some(part) = seq.next_element::<DirectToolResultPart<'de>>()? {
+                    parts.push(part);
+                }
+                Ok(OptToolResultContent::Parts(parts))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptToolResultContent::Null)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OptToolResultContent::Null)
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptToolResultContent::Invalid)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptToolResultContent::Invalid)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptToolResultContent::Invalid)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptToolResultContent::Invalid)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptToolResultContent::Invalid)
+            }
+        }
+
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+pub(super) enum DirectToolResultPart<'a> {
+    Text(Cow<'a, str>),
+    Image(ImageSource<'a>),
+    Other,
+    Unexpected,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for DirectToolResultPart<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PartVisitor;
+
+        impl<'de> Visitor<'de> for PartVisitor {
+            type Value = DirectToolResultPart<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a tool result part")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut kind = OptStr::Absent;
+                let mut text = OptStr::Absent;
+                let mut source = OptImageSource::Absent;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => kind = map.next_value()?,
+                        "text" => text = map.next_value()?,
+                        "source" => source = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let part = match kind.required() {
+                    Ok("text") => {
+                        text.into_cow_required().map_or(DirectToolResultPart::Unexpected, DirectToolResultPart::Text)
+                    }
+                    Ok("image") => match source {
+                        OptImageSource::Valid(source) => DirectToolResultPart::Image(source),
+                        OptImageSource::Absent | OptImageSource::Invalid => DirectToolResultPart::Unexpected,
+                    },
+                    Ok(_) => DirectToolResultPart::Other,
+                    Err(()) => DirectToolResultPart::Unexpected,
+                };
+                Ok(part)
+            }
+
+            ignore_non_map!(DirectToolResultPart::Unexpected);
+        }
+
+        deserializer.deserialize_any(PartVisitor)
+    }
+}
+
+pub(super) enum ImageSource<'a> {
+    Base64 { media_type: Cow<'a, str>, data: Cow<'a, str> },
     Other,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ImageSource {
-    Base64 {
-        media_type: String,
-        data: String,
-    },
-    #[serde(other)]
-    Other,
+#[derive(Default)]
+enum OptImageSource<'a> {
+    #[default]
+    Absent,
+    Valid(ImageSource<'a>),
+    Invalid,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptImageSource<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SourceVisitor;
+
+        impl<'de> Visitor<'de> for SourceVisitor {
+            type Value = OptImageSource<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an image source")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut kind = OptStr::Absent;
+                let mut media_type = OptStr::Absent;
+                let mut data = OptStr::Absent;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "type" => kind = map.next_value()?,
+                        "media_type" => media_type = map.next_value()?,
+                        "data" => data = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let source = match kind.required() {
+                    Ok("base64") => match (media_type.into_cow_required(), data.into_cow_required()) {
+                        (Ok(media_type), Ok(data)) => OptImageSource::Valid(ImageSource::Base64 { media_type, data }),
+                        _ => OptImageSource::Invalid,
+                    },
+                    Ok(_) => OptImageSource::Valid(ImageSource::Other),
+                    Err(()) => OptImageSource::Invalid,
+                };
+                Ok(source)
+            }
+
+            ignore_non_map!(OptImageSource::Invalid);
+        }
+
+        deserializer.deserialize_any(SourceVisitor)
+    }
 }
 
 /// Standard, padded base64, as the Messages API writes an image.

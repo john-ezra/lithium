@@ -204,6 +204,7 @@ impl Helper {
         let (id, line) = self.calls.call("session/prompt", prompt);
         self.adapter.send(&line);
         let mut written = String::new();
+        let mut written_chars = 0usize;
         let rejected = loop {
             let LineWait::Line(line) = self.adapter.awaiting(None).await else { return Err(FAILED.to_owned()) };
             match self.calls.read(&line) {
@@ -232,10 +233,12 @@ impl Helper {
                             if params["sessionId"] == session && update["content"]["type"] == "text" =>
                         {
                             let text = update["content"]["text"].as_str().unwrap_or_default();
-                            if written.chars().count() + text.chars().count() > MOST_WRITTEN {
+                            let added = text.chars().count();
+                            if added > MOST_WRITTEN - written_chars {
                                 break "Antigravity text generation exceeded the output limit.";
                             }
                             written.push_str(text);
+                            written_chars += added;
                         }
                         _ => {}
                     }

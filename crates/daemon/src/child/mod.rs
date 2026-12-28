@@ -106,6 +106,7 @@ pub struct Adapter {
 struct Input {
     pipe: Box<dyn AsyncWrite + Send + Unpin>,
     unsent: Vec<u8>,
+    offset: usize,
     unflushed: bool,
     /// Once writing fails, as when the adapter has stopped reading, nothing more is written.
     broken: bool,
@@ -115,22 +116,48 @@ struct Input {
 
 impl Input {
     fn new(pipe: impl AsyncWrite + Send + Unpin + 'static) -> Self {
-        Self { pipe: Box::new(pipe), unsent: Vec::new(), unflushed: false, broken: false, written: 0 }
+        Self { pipe: Box::new(pipe), unsent: Vec::new(), offset: 0, unflushed: false, broken: false, written: 0 }
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.unsent[self.offset..]
+    }
+
+    fn has_unsent(&self) -> bool {
+        self.offset < self.unsent.len()
+    }
+
+    fn push(&mut self, message: &Value) {
+        if self.offset > 0 && self.offset >= self.unsent.len() / 2 {
+            let rem = self.unsent.len() - self.offset;
+            self.unsent.copy_within(self.offset.., 0);
+            self.unsent.truncate(rem);
+            self.offset = 0;
+        }
+        serde_json::to_writer(&mut self.unsent, message).expect("JSON values always serialize");
+        self.unsent.push(b'\n');
     }
 
     /// With nothing to do, never returns. Dropped before it returns, it has written nothing.
     async fn write_some(&mut self) {
-        if self.broken || (self.unsent.is_empty() && !self.unflushed) {
+        if self.broken || (!self.has_unsent() && !self.unflushed) {
             return std::future::pending().await;
         }
-        let written = if self.unsent.is_empty() {
+        let written = if !self.has_unsent() {
             self.pipe.flush().await.map(|()| self.unflushed = false)
         } else {
-            match self.pipe.write(&self.unsent).await {
+            match self.pipe.write(&self.unsent[self.offset..]).await {
                 Ok(0) => Err(io::ErrorKind::WriteZero.into()),
                 Ok(written) => {
-                    self.unsent.drain(..written);
+                    self.offset += written;
                     self.written += written as u64;
+                    if self.offset == self.unsent.len() {
+                        self.unsent.clear();
+                        self.offset = 0;
+                        if self.unsent.capacity() > 256 * 1024 {
+                            self.unsent.shrink_to(64 * 1024);
+                        }
+                    }
                     self.unflushed = true;
                     Ok(())
                 }
@@ -293,14 +320,13 @@ impl Adapter {
     }
 
     pub(crate) fn send(&mut self, message: &Value) {
-        self.input.unsent.extend(message.to_string().into_bytes());
-        self.input.unsent.push(b'\n');
+        self.input.push(message);
     }
 
     /// Fails if the adapter stops reading, closes its output, or exits first. Lines read meanwhile are still returned
     /// by [`line`](Self::line).
     pub(crate) async fn write_out(&mut self) -> io::Result<()> {
-        self.written_until(|input| input.unsent.is_empty()).await
+        self.written_until(|input| !input.has_unsent()).await
     }
 
     pub(crate) async fn give(&mut self, owed: &OwedAnswer) -> Result<(), DeliveryFailure> {
@@ -358,7 +384,7 @@ impl Adapter {
 
     pub(crate) fn ask(&mut self, request: &Value) -> OwedAnswer {
         self.send(request);
-        let whole = self.input.written + self.input.unsent.len() as u64;
+        let whole = self.input.written + self.input.pending().len() as u64;
         OwedAnswer { due: Instant::now() + ANSWER_WITHIN, whole }
     }
 
@@ -720,5 +746,42 @@ pub(crate) mod tests {
         assert!(text.ends_with("éthe end") && !text.starts_with('\u{FFFD}'), "{text}");
 
         assert_eq!(kept(b"  \n\n"), None);
+    }
+
+    #[tokio::test]
+    async fn queued_writes_compact_and_keep_owed_byte_counts_exact_across_partial_writes() {
+        let (daemon_input, mut input) = tokio::io::duplex(32);
+        let (_out_tx, daemon_output) = tokio::io::duplex(64);
+        let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
+        let first = json!({"n": 1, "body": "a".repeat(200)});
+        let second = json!({"n": 2, "body": "b".repeat(80)});
+        let expected = format!("{first}\n{second}\n");
+
+        adapter.send(&first);
+        // Drain most of the first line so appending the second triggers in-place compaction (`offset >= len / 2`).
+        let reading = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let mut buf = [0_u8; 32];
+            while got.len() < 160 {
+                let n = input.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            (input, got)
+        });
+        while adapter.input.offset < 150 {
+            adapter.input.write_some().await;
+        }
+        let owed = adapter.ask(&second);
+        assert_eq!(adapter.input.offset, 0, "compaction did not reset the cursor");
+
+        let (mut input, mut got) = reading.await.unwrap();
+        let rest = tokio::spawn(async move {
+            input.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        assert!(adapter.give(&owed).await.is_ok());
+        drop(adapter);
+
+        assert_eq!(String::from_utf8(rest.await.unwrap()).unwrap(), expected);
     }
 }

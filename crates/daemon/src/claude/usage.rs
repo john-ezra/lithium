@@ -61,9 +61,12 @@ impl Usage {
     }
 
     /// An answer that refuses, as one for an account that is not on a plan does, says nothing.
-    pub(super) fn hear(&mut self, line: &str) {
+    pub(super) fn hear_envelope(&mut self, envelope: &translate::Envelope<'_>) {
         let Some(id) = self.asked else { return };
-        let Some(answered) = translate::answer(line, &id.to_string()) else { return };
+        if envelope.kind != "control_response" {
+            return;
+        }
+        let Some(answered) = translate::answer_envelope(envelope, &id.to_string()) else { return };
         self.asked = None;
         if let CallAnswer::With(answer) = answered {
             self.report(limits(answer));
@@ -76,7 +79,14 @@ impl Usage {
 pub(super) fn limits(answer: Value) -> Vec<Limit> {
     let Ok(Answer { rate_limits: Some(limits) }) = serde_json::from_value(answer) else { return Vec::new() };
     let scoped = limits.model_scoped.into_iter().flat_map(Each::readable);
-    windows(limits.five_hour, limits.seven_day, scoped.map(|scoped| (scoped.display_name, scoped.said)))
+    windows(
+        limits.five_hour,
+        limits.seven_day,
+        scoped.map(|scoped| {
+            let said = UsageWindow { utilization: scoped.utilization, resets_at: scoped.resets_at };
+            (scoped.display_name, said)
+        }),
+    )
 }
 
 /// What Anthropic's usage endpoint answers for an account signed in to a plan, as a proxy relays it: the two
@@ -181,8 +191,12 @@ struct ScopedModel {
 struct ModelWindow {
     #[serde(default, deserialize_with = "lenient")]
     display_name: Option<String>,
-    #[serde(flatten)]
-    said: UsageWindow,
+    /// In percent, unlike the fraction Claude Code says during a turn.
+    #[serde(default, deserialize_with = "lenient")]
+    utilization: Option<f64>,
+    /// In ISO 8601, unlike the seconds Claude Code says during a turn.
+    #[serde(default, deserialize_with = "lenient")]
+    resets_at: Option<String>,
 }
 
 #[derive(Deserialize)]

@@ -103,41 +103,144 @@ pub(crate) fn failure(status: ExitStatus) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct OutputTail {
     kept: Vec<u8>,
+    start: usize,
     dropped: usize,
+    /// Absolute byte offset of the ESC in the last `\x1b]` seen, if any.
+    last_osc_open: Option<u64>,
     unsaid: bool,
 }
 
 impl OutputTail {
+    fn tail(&self) -> &[u8] {
+        &self.kept[self.start..]
+    }
+
     fn take(&mut self, bytes: &[u8]) {
-        self.kept.extend_from_slice(bytes);
-        if self.kept.len() > KEPT {
-            let over = self.kept.len() - KEPT;
-            self.kept.drain(..over);
-            self.dropped += over;
+        if bytes.is_empty() {
+            self.unsaid = true;
+            return;
+        }
+        if bytes.len() >= KEPT {
+            let over = bytes.len() - KEPT;
+            self.dropped += self.tail().len() + over;
+            self.kept.clear();
+            self.start = 0;
+            let kept = &bytes[over..];
+            self.kept.extend_from_slice(kept);
+            self.last_osc_open = None;
+            self.scan_osc(false, self.dropped as u64, kept);
+        } else {
+            let prev_esc = self.tail().last() == Some(&b'\x1b');
+            let base = self.dropped as u64 + self.tail().len() as u64;
+            self.scan_osc(prev_esc, base, bytes);
+            // Cut back only once it holds twice what it keeps, so each byte is moved at most once on average.
+            if self.kept.len() + bytes.len() > KEPT * 2 {
+                let len = self.tail().len();
+                self.kept.copy_within(self.start.., 0);
+                self.kept.truncate(len);
+                self.start = 0;
+            }
+            self.kept.extend_from_slice(bytes);
+            let len = self.tail().len();
+            if len > KEPT {
+                let over = len - KEPT;
+                self.start += over;
+                self.dropped += over;
+            }
         }
         self.unsaid = true;
+    }
+
+    fn scan_osc(&mut self, prev_esc: bool, base: u64, bytes: &[u8]) {
+        if prev_esc && bytes.first() == Some(&b']') {
+            self.last_osc_open = Some(base - 1);
+        }
+        let mut offset = 0;
+        while let Some(rel) = bytes[offset..].iter().position(|&b| b == b'\x1b') {
+            let at = offset + rel;
+            if bytes.get(at + 1) == Some(&b']') {
+                self.last_osc_open = Some(base + at as u64);
+            }
+            offset = at + 1;
+        }
+    }
+
+    /// Whether `self.tail()[..pos]` can leave [`without_terminal_control`] inside an OSC sequence.
+    /// Callers pass a `pos` immediately after `\n` or `\r`, which neither CSI nor single-ESC sequences can cross.
+    fn may_open_osc_before(&self, pos: usize) -> bool {
+        let Some(open) = self.last_osc_open else {
+            return false;
+        };
+        if open < self.dropped as u64 {
+            return false;
+        }
+        may_open_osc(&self.tail()[..pos])
     }
 
     /// A carriage return redraws a line in place, as a progress bar does, so it ends a line as a newline does. A line
     /// that is only terminal control, as an installer prints even with colour off, takes no place.
     pub(crate) fn lines(&self) -> Vec<String> {
-        let text = without_terminal_control(&String::from_utf8_lossy(&self.kept));
-        let lines = text.split(['\n', '\r']).map(str::trim_end).filter(|line| !line.is_empty());
-        let mut last: Vec<String> = lines.rev().take(PRINTED_LINES).map(|line| cut(line, PRINTED_LINE)).collect();
-        last.reverse();
-        last
+        let tail = self.tail();
+        if tail.is_empty() {
+            return Vec::new();
+        }
+        const WINDOWS: [usize; 3] = [8 * 1024, 32 * 1024, 128 * 1024];
+        for window in WINDOWS {
+            if tail.len() <= window {
+                break;
+            }
+            let raw_start = tail.len() - window;
+            let Some(rel) = tail[raw_start..].iter().position(|&b| b == b'\n' || b == b'\r') else {
+                continue;
+            };
+            let pos = raw_start + rel + 1;
+            if self.may_open_osc_before(pos) {
+                continue;
+            }
+            let lines = last_lines(&tail[pos..]);
+            if lines.len() == PRINTED_LINES {
+                return lines;
+            }
+        }
+        last_lines(tail)
     }
 
     pub(crate) fn whole(self) -> Vec<u8> {
         match self.dropped {
-            0 => self.kept,
+            0 => {
+                debug_assert_eq!(self.start, 0);
+                self.kept
+            }
             dropped => {
-                let mut whole = format!("[{dropped} bytes printed before this were not kept]\n").into_bytes();
-                whole.extend(self.kept);
+                let prefix = format!("[{dropped} bytes printed before this were not kept]\n");
+                let tail = self.tail();
+                let mut whole = Vec::with_capacity(prefix.len() + tail.len());
+                whole.extend_from_slice(prefix.as_bytes());
+                whole.extend_from_slice(tail);
                 whole
             }
         }
     }
+}
+
+fn may_open_osc(before: &[u8]) -> bool {
+    for (i, &byte) in before.iter().enumerate().rev() {
+        if byte == b'\x07' {
+            return false;
+        }
+        if byte == b'\x1b' {
+            return before.get(i + 1) == Some(&b']');
+        }
+    }
+    false
+}
+
+fn last_lines(bytes: &[u8]) -> Vec<String> {
+    let text = without_terminal_control(&String::from_utf8_lossy(bytes));
+    let lines = text.split(['\n', '\r']).map(str::trim_end).filter(|line| !line.is_empty());
+    let mut last: Vec<String> = lines.rev().take(PRINTED_LINES).map(|line| cut(line, PRINTED_LINE)).collect();
+    last.reverse();
+    last
 }
 
 /// Takes out escape sequences, one cut off at the end included, and every control character but a tab and the ends of
@@ -181,5 +284,58 @@ fn cut(line: &str, most: usize) -> String {
     match line.char_indices().nth(most) {
         Some((at, _)) => line[..at].to_owned(),
         None => line.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_tail_matches_full_scan_across_compaction_windows_and_osc_escapes() {
+        // Overflow KEPT across multiple compactions and check whole() matches the exact last KEPT bytes.
+        let mut tail = OutputTail::default();
+        let mut raw = Vec::new();
+        let pad = "x".repeat(400);
+        for i in 0..6000 {
+            let line = format!("\x1b[32mline {i:04} {pad}\x1b[0m\n");
+            tail.take(line.as_bytes());
+            raw.extend_from_slice(line.as_bytes());
+        }
+        assert!(raw.len() > KEPT * 2);
+        assert_eq!(tail.lines(), last_lines(&raw[raw.len() - KEPT..]));
+        let whole = tail.whole();
+        let dropped = raw.len() - KEPT;
+        let expected_prefix = format!("[{dropped} bytes printed before this were not kept]\n");
+        assert!(whole.starts_with(expected_prefix.as_bytes()));
+        assert_eq!(&whole[expected_prefix.len()..], &raw[dropped..]);
+
+        // Unclosed OSC split across chunks before the 8 KiB window must swallow everything after it.
+        let mut tail = OutputTail::default();
+        tail.take(b"kept one\nkept two\nkept three\nkept four\n\x1b");
+        tail.take(b"]0;unclosed title\n");
+        let filler = "swallowed line\n".repeat(700);
+        tail.take(filler.as_bytes());
+        assert_eq!(tail.lines(), last_lines(tail.tail()));
+        assert_eq!(tail.lines(), ["kept one", "kept two", "kept three", "kept four"]);
+
+        // Closed OSC before the 8 KiB window must not hide lines that follow it.
+        let mut tail = OutputTail::default();
+        tail.take(b"old\n\x1b]0;closed title\x07\n");
+        for i in 0..600 {
+            tail.take(format!("after {i}\n").as_bytes());
+        }
+        assert_eq!(tail.lines(), last_lines(tail.tail()));
+        assert_eq!(tail.lines(), ["after 596", "after 597", "after 598", "after 599"]);
+
+        // Lines longer than the initial 8 KiB window plus invalid UTF-8 around line breaks.
+        let mut tail = OutputTail::default();
+        let mut long = b"a\nb\n\xff\nc".to_vec();
+        long.extend_from_slice("x".repeat(10_000).as_bytes());
+        long.push(b'\n');
+        long.extend_from_slice("y".repeat(10_000).as_bytes());
+        long.push(b'\n');
+        tail.take(&long);
+        assert_eq!(tail.lines(), last_lines(tail.tail()));
     }
 }

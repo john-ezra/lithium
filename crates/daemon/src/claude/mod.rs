@@ -460,10 +460,11 @@ enum StartPhase {
 }
 
 impl StartPhase {
-    fn after(self, line: &str) -> Self {
+    fn after(self, envelope: Option<&translate::Envelope<'_>>) -> Self {
+        let requesting = envelope.is_some_and(translate::requests_envelope);
         match self {
-            Self::Started if translate::requests(line) => Self::Connecting,
-            Self::Connecting if !translate::requests(line) => Self::Over,
+            Self::Started if requesting => Self::Connecting,
+            Self::Connecting if !requesting => Self::Over,
             starting => starting,
         }
     }
@@ -507,16 +508,20 @@ impl Session {
     }
 
     /// What the adapter writes of subagents, limits, tokens used, and Claude Code's start may come at any time.
-    fn observe(&mut self, line: &str) {
-        if let Some(activity) = self.natives.hear(line) {
-            self.totals.activity(activity);
+    fn observe_parsed(&mut self, envelope: Option<&mut translate::Envelope<'_>>, line: &str) {
+        if let Some(envelope) = envelope {
+            if let Some(activity) = self.natives.hear_envelope(envelope, line) {
+                self.totals.activity(activity);
+            }
+            self.usage.hear_envelope(envelope);
+            let used = self.totals.hear_envelope(envelope);
+            if let Some(meter) = &self.meter {
+                meter.count(used);
+            }
+            self.starting = self.starting.after(Some(envelope));
+        } else {
+            self.starting = self.starting.after(None);
         }
-        self.usage.hear(line);
-        let used = self.totals.hear(line);
-        if let Some(meter) = &self.meter {
-            meter.count(used);
-        }
-        self.starting = self.starting.after(line);
     }
 
     fn ask_usage(&mut self) {
@@ -689,16 +694,20 @@ impl Session {
             let Ok(Some(line)) = self.adapter.line().await else {
                 return Err(TurnFailed(self.adapter.stopped(None).await));
             };
-            if let Some(answer) = translate::answer(&line, id) {
-                return Ok(answer);
+            let mut parsed = translate::Envelope::parse(&line).ok();
+            if let Some(envelope) = &parsed {
+                if let Some(answer) = translate::answer_envelope(envelope, id) {
+                    return Ok(answer);
+                }
+                if let Some(reason) = translate::startup_failure_envelope(envelope) {
+                    return Err(TurnFailed(format!("{REFUSED}\n\n{reason}")));
+                }
             }
-            if let Some(reason) = translate::startup_failure(&line) {
-                return Err(TurnFailed(format!("{REFUSED}\n\n{reason}")));
-            }
-            self.observe(&line);
+            self.observe_parsed(parsed.as_mut(), &line);
             // A server can wait for an elicitation reply before it finishes connecting.
-            if line.contains("\"control_request\"")
-                && let Some(step) = translate::request(&line)
+            if let Some(envelope) = parsed.as_mut()
+                && envelope.kind == "control_request"
+                && let Some(step) = translate::request_envelope(envelope, &line)
                 && let Some(answer) = self.answers(&step)
             {
                 self.adapter.send(&answer);
@@ -709,7 +718,10 @@ impl Session {
                 self.held.push_back(line);
                 continue;
             }
-            match translate::between(&line) {
+            let between = parsed
+                .as_ref()
+                .map_or(BetweenTurns::Skipped("a line that is not a message"), translate::between_envelope);
+            match between {
                 BetweenTurns::Turn | BetweenTurns::Asked => self.held.push_back(line),
                 between => self.hear(between),
             }
@@ -756,7 +768,7 @@ impl Session {
     async fn line(&mut self, turn: &mut Turn, reading: &mut TurnReader) -> Next {
         turn.starting(self.starting.words());
         if let Some(line) = self.held.pop_front() {
-            return Next::Line(line);
+            return Next::Line { line, observed: true };
         }
         loop {
             let line = tokio::select! {
@@ -826,11 +838,7 @@ impl Session {
                 }
             };
             return match line {
-                Ok(Some(line)) => {
-                    self.observe(&line);
-                    turn.starting(self.starting.words());
-                    Next::Line(line)
-                }
+                Ok(Some(line)) => Next::Line { line, observed: false },
                 Ok(None) | Err(_) => Next::Ended,
             };
         }
@@ -905,7 +913,11 @@ impl ReadingNow {
 }
 
 enum Next {
-    Line(String),
+    /// `observed` is true when the line was popped from `held` and already observed.
+    Line {
+        line: String,
+        observed: bool,
+    },
     Ended,
     /// Interrupted once Claude had ended the turn but for a message sent into it, so nothing more of it comes.
     Interrupted,
@@ -1131,76 +1143,132 @@ impl ClaudeAgent {
         // whose it is.
         let (mut taking, mut begun) = (answering.clone(), None::<Vec<String>>);
         loop {
-            let (lines, ended) = match kept.line(turn, &mut reading).await {
+            let (buffered, current, ended) = match kept.line(turn, &mut reading).await {
                 Next::Interrupted | Next::Settled => return self.ended(kept, reading, Ok(())),
                 Next::Steer(message) => {
                     self.steer(&mut kept, &mut reading, turn, message).await;
                     continue;
                 }
-                Next::Line(line) => match (&taking, &self.handed) {
-                    (Some(message), _) => match translate::taking(&line, message, begun.is_some()) {
-                        Taking::Begun => {
-                            begun = Some(vec![line]);
-                            continue;
+                Next::Line { line, observed } => {
+                    let mut parsed = translate::Envelope::parse(&line).ok();
+                    if !observed {
+                        kept.observe_parsed(parsed.as_mut(), &line);
+                        turn.starting(kept.starting.words());
+                    }
+                    // Common path during an active turn: read the already-parsed envelope directly without re-parsing.
+                    if taking.is_none()
+                        && !reading.over
+                        && !(answering.is_none()
+                            && self
+                                .handed
+                                .as_deref()
+                                .is_some_and(|handed| translate::takes_up_envelope(parsed.as_ref(), handed)))
+                    {
+                        match self.read_parsed(&mut reading, &mut kept, turn, &line, parsed.as_mut()).await {
+                            Read::On => {}
+                            Read::Ended(Ok(())) if !reading.asked.is_empty() && !reading.translator.interrupted() => {
+                                reading.over = true;
+                                reading.translator.outlast();
+                            }
+                            Read::Ended(outcome) => {
+                                if let Err(why) = &outcome
+                                    && !reading.translator.reset
+                                    && kept.login.current()
+                                {
+                                    turn.provider_failure(why, reading.translator.limited);
+                                }
+                                if outcome.is_err() && reading.translator.refused() {
+                                    self.claude.launching.restart_programs();
+                                }
+                                return self.ended(kept, reading, outcome);
+                            }
                         }
-                        Taking::Held => {
-                            begun.get_or_insert_default().push(line);
-                            continue;
+                        if reading.settled() {
+                            return self.ended(kept, reading, Ok(()));
                         }
-                        Taking::Another if turn.woke_first() => {
-                            let set_aside: Vec<String> = begun.into_iter().flatten().chain([line]).collect();
-                            // A notice held with the turn begun is why Claude began it, as one before would be.
-                            kept.notified.extend(set_aside.iter().filter_map(|line| match translate::between(line) {
-                                BetweenTurns::Notified(why) => Some(why),
-                                _ => None,
-                            }));
-                            kept.held = set_aside.into_iter().chain(std::mem::take(&mut kept.held)).collect();
-                            (self.kept, self.handed) = (Some(kept), taking);
+                        continue;
+                    }
+                    match (&taking, &self.handed) {
+                        (Some(message), _) => {
+                            match translate::taking_envelope(parsed.as_ref(), message, begun.is_some()) {
+                                Taking::Begun => {
+                                    begun = Some(vec![line]);
+                                    continue;
+                                }
+                                Taking::Held => {
+                                    begun.get_or_insert_default().push(line);
+                                    continue;
+                                }
+                                Taking::Another if turn.woke_first() => {
+                                    let set_aside: Vec<String> = begun.into_iter().flatten().chain([line]).collect();
+                                    // A notice held with the turn begun is why Claude began it, as one before would be.
+                                    kept.notified.extend(set_aside.iter().filter_map(|line| match translate::between(
+                                        line,
+                                    ) {
+                                        BetweenTurns::Notified(why) => Some(why),
+                                        _ => None,
+                                    }));
+                                    kept.held = set_aside.into_iter().chain(std::mem::take(&mut kept.held)).collect();
+                                    (self.kept, self.handed) = (Some(kept), taking);
+                                    return Ok(());
+                                }
+                                Taking::Up | Taking::Another => {
+                                    turn.taken_up();
+                                    // Claude took the message up and not a task of its own, of which nothing is left to say.
+                                    kept.notified.clear();
+                                    taking = None;
+                                    (begun.take().unwrap_or_default(), Some(line), false)
+                                }
+                                Taking::Own => (begun.take().unwrap_or_default(), Some(line), false),
+                                // Asked in this turn, which is open, whoever's the turn Claude has begun turns out to be.
+                                Taking::Between(BetweenTurns::Asked | BetweenTurns::Withdrawn) => {
+                                    (Vec::new(), Some(line), false)
+                                }
+                                Taking::Between(between) => {
+                                    kept.hear(between);
+                                    continue;
+                                }
+                            }
+                        }
+                        (None, Some(handed))
+                            if answering.is_none() && translate::takes_up_envelope(parsed.as_ref(), handed) =>
+                        {
+                            kept.held.push_front(line);
+                            deny_open(&mut kept.adapter, reading.asked);
+                            self.kept = Some(kept);
                             return Ok(());
                         }
-                        Taking::Up | Taking::Another => {
-                            turn.taken_up();
-                            // Claude took the message up and not a task of its own, of which nothing is left to say.
-                            kept.notified.clear();
-                            taking = None;
-                            (begun.take().into_iter().flatten().chain([line]).collect(), false)
-                        }
-                        Taking::Own => (begun.take().into_iter().flatten().chain([line]).collect(), false),
-                        // Asked in this turn, which is open, whoever's the turn Claude has begun turns out to be.
-                        Taking::Between(BetweenTurns::Asked | BetweenTurns::Withdrawn) => (vec![line], false),
-                        Taking::Between(between) => {
-                            kept.hear(between);
-                            continue;
-                        }
-                    },
-                    (None, Some(handed)) if answering.is_none() && translate::takes_up(&line, handed) => {
-                        kept.held.push_front(line);
-                        deny_open(&mut kept.adapter, reading.asked);
-                        self.kept = Some(kept);
-                        return Ok(());
-                    }
-                    (None, _) if reading.over => match translate::between(&line) {
-                        BetweenTurns::Turn => {
-                            reading.over = false;
-                            for why in std::mem::take(&mut kept.notified) {
-                                turn.say(ItemKind::Notice, &why);
+                        (None, _) if reading.over => {
+                            let between = parsed.as_ref().map_or(
+                                BetweenTurns::Skipped("a line that is not a message"),
+                                translate::between_envelope,
+                            );
+                            match between {
+                                BetweenTurns::Turn => {
+                                    reading.over = false;
+                                    for why in std::mem::take(&mut kept.notified) {
+                                        turn.say(ItemKind::Notice, &why);
+                                    }
+                                    (Vec::new(), Some(line), false)
+                                }
+                                BetweenTurns::Asked | BetweenTurns::Withdrawn | BetweenTurns::Failed => {
+                                    (Vec::new(), Some(line), false)
+                                }
+                                between => {
+                                    kept.hear(between);
+                                    (Vec::new(), None, false)
+                                }
                             }
-                            (vec![line], false)
                         }
-                        BetweenTurns::Asked | BetweenTurns::Withdrawn | BetweenTurns::Failed => (vec![line], false),
-                        between => {
-                            kept.hear(between);
-                            (Vec::new(), false)
-                        }
-                    },
-                    (None, _) => (vec![line], false),
-                },
+                        (None, _) => (Vec::new(), Some(line), false),
+                    }
+                }
                 // What a turn not yet known to be the message's began with is the message's to hear as the adapter
                 // stops, whoever's the turn was.
-                Next::Ended => (begun.take().unwrap_or_default(), true),
+                Next::Ended => (begun.take().unwrap_or_default(), None, true),
             };
-            for line in lines {
-                match self.read(&mut reading, &mut kept, turn, &line).await {
+            for line in buffered.into_iter().chain(current) {
+                match self.read_parsed(&mut reading, &mut kept, turn, &line, None).await {
                     Read::On => {}
                     // What Claude's background work asked stays open for the user, and the turn with it.
                     Read::Ended(Ok(())) if !reading.asked.is_empty() && !reading.translator.interrupted() => {
@@ -1268,8 +1336,19 @@ impl ClaudeAgent {
         outcome.map_err(|why| Unfinished::Failed(TurnFailed(why)))
     }
 
-    async fn read(&mut self, reading: &mut TurnReader, kept: &mut Session, turn: &mut Turn, line: &str) -> Read {
-        let steps = reading.translator.read(line).unwrap_or_else(|error| {
+    async fn read_parsed(
+        &mut self,
+        reading: &mut TurnReader,
+        kept: &mut Session,
+        turn: &mut Turn,
+        line: &str,
+        parsed: Option<&mut translate::Envelope<'_>>,
+    ) -> Read {
+        let result = match parsed {
+            Some(envelope) => reading.translator.read_envelope(envelope, line),
+            None => reading.translator.read(line),
+        };
+        let steps = result.unwrap_or_else(|error| {
             eprintln!("lithiumd: skipped a line from Claude Code, which is {error}");
             Vec::new()
         });
@@ -1570,14 +1649,19 @@ impl Agent for ClaudeAgent {
                     between => {
                         let Ok(Some(line)) = kept.adapter.peek().await else { continue };
                         let line = line.to_owned();
+                        let mut parsed = translate::Envelope::parse(&line).ok();
                         let answer = match between {
-                            BetweenTurns::Asked => match translate::request(&line).map(|step| kept.answers(&step)) {
+                            BetweenTurns::Asked => match parsed
+                                .as_mut()
+                                .and_then(|envelope| translate::request_envelope(envelope, &line))
+                                .map(|step| kept.answers(&step))
+                            {
                                 Some(None) => return kept.why_asked(&line),
                                 answer => answer.flatten(),
                             },
                             _ => None,
                         };
-                        kept.observe(&line);
+                        kept.observe_parsed(parsed.as_mut(), &line);
                         kept.adapter.skip();
                         kept.hear(between);
                         if let Some(answer) = answer {
