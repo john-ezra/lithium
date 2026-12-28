@@ -1775,6 +1775,19 @@ impl<T: Copy + Eq> MachinesPage<T> {
         lines.drawn.push(Line::Gap);
     }
 
+    /// Only confirmed values can be drawn as switches. A pending startup change keeps its progress label.
+    pub fn switch(&self, row: &Row) -> Option<bool> {
+        match row {
+            Row::Lan => self.reachable.as_ref()?.lan,
+            Row::Startup => match &self.startup {
+                Some(Startup::Known { enabled, .. }) => Some(*enabled),
+                _ => None,
+            },
+            Row::Switch(Switch::On) => Some(is_on(self.shown_member()?, Switch::On)),
+            _ => None,
+        }
+    }
+
     fn startup_line(&self, lines: &mut Lines, width: Width) {
         let (state, hint) = match &self.startup {
             Some(Startup::Known { enabled: true, .. }) => ("On", "Runs in the background. No window opens."),
