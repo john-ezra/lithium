@@ -496,7 +496,7 @@ impl Render for Usage {
                 cx.notify();
             }
         });
-        let body = dialog::list("usage", &self.scroll)
+        let body = dialog::page("usage", &self.scroll, window)
             .gap(LINE)
             .px(MARGIN)
             .pt(UNIT * 2.)

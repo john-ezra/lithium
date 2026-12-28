@@ -29,8 +29,8 @@ use asked::Asked;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, Keystroke, ParentElement, Pixels, Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px, relative,
+    IntoElement, Keystroke, ParentElement, Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, relative,
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
@@ -108,10 +108,6 @@ impl Act {
         }
     }
 }
-
-/// The most a page of Settings runs down before it scrolls: more than a dialog's rows do ([`dialog::TALL`]), so that
-/// the first page shows every section where the window has the room for them.
-const TALL: Pixels = px(560.);
 
 /// The most of a row's width its name takes, so that what is said of it, or its values, keep the rest.
 const NAMED: f32 = 0.5;
@@ -1127,8 +1123,7 @@ impl Render for Settings {
             Some(Section::Projects) => self.projects.body(cx),
             _ => None,
         };
-        let list = dialog::list("settings-rows", &self.scroll)
-            .max_h(TALL)
+        let list = dialog::page("settings-rows", &self.scroll, window)
             .children(body.is_none().then_some(rows).into_iter().flatten())
             .children(body);
         let error = self.configuration.error().filter(|_| configuring);

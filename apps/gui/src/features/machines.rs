@@ -490,7 +490,7 @@ impl Feature for Machines {
 }
 
 impl Render for Machines {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drawn = Instant::now();
         self.model.at(now());
         let colors = Look::global(cx).colors;
@@ -501,7 +501,7 @@ impl Render for Machines {
         };
         let lines = self.model.lines(&DesktopFit, &down);
         let rows: Vec<AnyElement> = lines.iter().enumerate().map(|(at, line)| self.line(at, line, cx)).collect();
-        let list = dialog::list("machines-rows", &self.scroll).children(rows);
+        let list = dialog::page("machines-rows", &self.scroll, window).children(rows);
         // What is typed where a code goes is the library's, and no text field's: it is shown in a field's place.
         let prompt = self.model.prompt(&DesktopFit).map(|(question, typed)| {
             div().flex_none().pt(UNIT).pb(UNIT * 2.).child(dialog::typing(Some(&question), typed, cx))
