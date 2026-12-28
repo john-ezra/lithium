@@ -781,12 +781,13 @@ impl Feature for PullRequestPane {
     /// The daemon reads it apart from the pane, and the pane reads it again where the daemon's reading says what its own
     /// does not; and its pane offers to start or stop the watch by how the thread holds it.
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        let colored = self.changes.take_colored() && self.state.face() == Face::Changes;
         let held = self.held(&cx.model());
         if self.state.weigh(&held.readings, self.asked.is_some()) {
             self.read(app, cx);
         }
         if held == self.drawn {
-            return false;
+            return colored;
         }
         self.drawn = held;
         true

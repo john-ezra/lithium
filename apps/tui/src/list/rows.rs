@@ -9,7 +9,9 @@ use lithium_client::revision::Revision;
 use lithium_client::thread_list::ThreadList;
 use lithium_client::unsent::Aside;
 use opentui::prelude::App;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub(crate) fn choice(spot: Spot) -> Option<ListChoice> {
@@ -35,6 +37,8 @@ pub(super) struct Rows {
     drafting: Option<ProjectAt>,
     show_draft: bool,
     aside: Arc<Aside>,
+    /// Cached `Family` keyed by `(copy.revision(), machines.revision())`.
+    family: RefCell<Option<(Revision, Revision, Rc<Family>)>>,
 }
 
 pub(super) enum Change {
@@ -265,8 +269,16 @@ impl List {
         listing::asking_besides(&self.copy.read(), family, besides)
     }
 
-    pub fn family(&self) -> Family {
-        Family::of(&self.copy.read().threads, &self.machines.read())
+    pub fn family(&self) -> Rc<Family> {
+        let key = (self.copy.revision(), self.machines.revision());
+        if let Some((copy, machines, family)) = self.rows.family.borrow().as_ref()
+            && (*copy, *machines) == key
+        {
+            return Rc::clone(family);
+        }
+        let family = Rc::new(Family::of(&self.copy.read().threads, &self.machines.read()));
+        *self.rows.family.borrow_mut() = Some((key.0, key.1, Rc::clone(&family)));
+        family
     }
 
     pub fn choose_project(&mut self, id: ProjectAt) {

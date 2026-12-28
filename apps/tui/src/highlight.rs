@@ -3,7 +3,7 @@
 
 use crate::theme;
 use opentui::style::Span;
-use opentui::syntax::{self, Capture, Grammar, filetype_for_path};
+use opentui::syntax::{self, Capture, Grammar, SyntaxTheme, filetype_for_path};
 use std::ops::Range;
 use std::sync::Once;
 
@@ -49,21 +49,17 @@ fn register_all() {
     }
 }
 
-/// `text` colored as the language `named` says, a line of spans for each of its lines: `named` is a language as a code
-/// fence names one, or a file's name or path. Where no grammar knows it, each line comes back whole and plain, in the
-/// color of the text it is drawn in.
-pub fn lines(text: &str, named: &str) -> Vec<Vec<Span<'static>>> {
-    let theme = theme::syntax();
-    let captured = captured_lines(text, named);
-    let captures =
-        |line: usize| captured.as_ref().and_then(|captured| captured.get(line)).map_or(&[][..], Vec::as_slice);
+/// `text` colored as the language `named` says, in `theme`, a line of spans for each of its lines: `named` is a
+/// language as a code fence names one, or a file's name or path. Returns `None` where no grammar knows the language.
+/// Taking `theme` explicitly lets worker threads highlight without reading the interface thread's thread-local theme.
+pub fn lines_with_theme(text: &str, named: &str, theme: &SyntaxTheme) -> Option<Vec<Vec<Span<'static>>>> {
+    let captured = captured_lines(text, named)?;
     let lines = line_ranges(text).into_iter().enumerate();
-    lines.map(|(line, range)| syntax::spans(&text[range], captures(line), &theme)).collect()
+    Some(lines.map(|(line, range)| syntax::spans(&text[range], &captured[line], theme)).collect())
 }
 
-/// What colors each line of `text`, as [`lines`] colors it, from the line's own start, or `None` where no grammar
-/// knows the language. It holds no colors, so it may be found apart from the interface and drawn through [`colored`] in
-/// whichever theme shows then.
+/// What colors each line of `text`, from the line's own start, or `None` where no grammar knows the language. It holds
+/// no colors, so it may be found apart from the interface and drawn through [`colored`] in whichever theme shows then.
 pub fn captured_lines(text: &str, named: &str) -> Option<Vec<Vec<Capture>>> {
     let lines = line_ranges(text);
     let mut captured = vec![Vec::new(); lines.len()];

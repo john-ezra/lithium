@@ -22,10 +22,18 @@ use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
 use opentui::style::Span;
-use opentui::syntax::SyntaxTheme;
+use opentui::syntax::{SyntaxTheme, filetype_for_path};
 use opentui::widget::DiffColors;
+use std::collections::{HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Range, RangeInclusive};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+
+/// Bounded LRU size for cached file syntax highlights.
+const COLOR_CACHE_LIMIT: usize = 32;
+
+/// Reclaim click-target storage on long non-drag scroll runs without rebuilding rows on every step.
+const CLICK_RESET_LIMIT: usize = 4096;
 
 /// It fills a pane of `room` under the pane's bar of one row and above the keys line `named`, whose rows it leaves.
 pub struct DiffView {
@@ -37,16 +45,97 @@ pub struct DiffView {
     selection: crate::selecting::Rows<usize>,
     /// Rows with widgets. A drag can take this beyond the rows in sight in either direction.
     mounted: Range<usize>,
+    /// The mounted row widgets, matching `mounted` one-to-one so scrolling detaches only off-screen rows.
+    mounted_views: VecDeque<View>,
+    /// Theme, marked range, and markability used to build `mounted_views`.
+    drawn_style: Option<(Theme, Option<RangeInclusive<usize>>, bool)>,
     named: KeysLine,
     /// Each row of the change drawn is marked by the place of the line it shows, so that a click marks that line.
     change: Window<usize>,
     listed: Window<usize>,
     laid: Option<FileLayout>,
+    colors: ColorCache,
     room: Room,
     /// Rows its pane keeps below the change.
     below: usize,
     /// The change's rows drawn last.
     shown: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ColorKey {
+    path: String,
+    len: usize,
+    hash: u64,
+}
+
+impl ColorKey {
+    fn of(path: &str, hunks: &str) -> Self {
+        let mut hasher = DefaultHasher::new();
+        hunks.hash(&mut hasher);
+        Self { path: path.to_owned(), len: hunks.len(), hash: hasher.finish() }
+    }
+}
+
+struct CompletedColors {
+    key: ColorKey,
+    syntax: Arc<SyntaxTheme>,
+    colored: Arc<Vec<LineColors>>,
+}
+
+struct ColorCache {
+    syntax: Arc<SyntaxTheme>,
+    /// Most-recently-used entry at the back, bounded by [`COLOR_CACHE_LIMIT`].
+    entries: Vec<(ColorKey, Arc<Vec<LineColors>>)>,
+    /// Keys currently being highlighted on a worker thread for `syntax`.
+    pending: HashSet<ColorKey>,
+    done_tx: mpsc::Sender<CompletedColors>,
+    done_rx: mpsc::Receiver<CompletedColors>,
+}
+
+impl ColorCache {
+    fn new() -> Self {
+        let (done_tx, done_rx) = mpsc::channel();
+        Self { syntax: theme::syntax(), entries: Vec::new(), pending: HashSet::new(), done_tx, done_rx }
+    }
+
+    fn sync_theme(&mut self, syntax: &Arc<SyntaxTheme>) {
+        if !Arc::ptr_eq(&self.syntax, syntax) {
+            self.syntax = Arc::clone(syntax);
+            self.entries.clear();
+            self.pending.clear();
+        }
+    }
+
+    fn get(&mut self, key: &ColorKey) -> Option<Arc<Vec<LineColors>>> {
+        let pos = self.entries.iter().position(|(cached, _)| cached == key)?;
+        let entry = self.entries.remove(pos);
+        let colored = Arc::clone(&entry.1);
+        self.entries.push(entry);
+        Some(colored)
+    }
+
+    fn insert(&mut self, key: ColorKey, colored: Arc<Vec<LineColors>>) {
+        if let Some(pos) = self.entries.iter().position(|(cached, _)| *cached == key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= COLOR_CACHE_LIMIT {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, colored));
+    }
+
+    fn take_completed(&mut self) -> Vec<ColorKey> {
+        let mut arrived = Vec::new();
+        while let Ok(done) = self.done_rx.try_recv() {
+            if !Arc::ptr_eq(&done.syntax, &self.syntax) {
+                continue;
+            }
+            self.pending.remove(&done.key);
+            self.insert(done.key.clone(), done.colored);
+            arrived.push(done.key);
+        }
+        arrived
+    }
 }
 
 struct Parts {
@@ -59,10 +148,11 @@ struct FileLayout {
     file: usize,
     width: u16,
     side_by_side: bool,
-    /// What its code was colored in, and each of its lines' colors, which a new width or way lays out again as they
-    /// are.
+    /// Key of the file's syntax highlights (`None` when the file needs no syntax highlighting).
+    color_key: Option<ColorKey>,
+    /// What its code was colored in, and each of its lines' colors once ready from the worker.
     syntax: Arc<SyntaxTheme>,
-    colored: Vec<LineColors>,
+    colored: Option<Arc<Vec<LineColors>>>,
     digits: usize,
     rows: Vec<Row>,
     comments: Vec<Comment>,
@@ -75,7 +165,9 @@ enum Row {
         old: Option<Number>,
         new: Option<Number>,
         kind: Kind,
-        text: Vec<Span<'static>>,
+        text: String,
+        at: usize,
+        bytes: Range<usize>,
         line: Option<usize>,
     },
     Pair(Option<Half>, Option<Half>),
@@ -97,7 +189,9 @@ impl Row {
 struct Half {
     number: Option<Number>,
     kind: Kind,
-    text: Vec<Span<'static>>,
+    text: String,
+    at: usize,
+    bytes: Range<usize>,
     line: Option<usize>,
 }
 
@@ -126,14 +220,44 @@ impl DiffView {
             rows,
             selection: clicks.selecting.rows(&viewport, 0),
             mounted: 0..0,
+            mounted_views: VecDeque::new(),
+            drawn_style: None,
             named: named.clone(),
             change,
             listed,
             laid: None,
+            colors: ColorCache::new(),
             room: room.clone(),
             below: 0,
             shown: 0..0,
         }
+    }
+
+    /// Takes any background syntax highlights that finished since the last draw. Returns whether the currently laid-out
+    /// file just received its colors and needs a redraw.
+    pub fn take_colored(&mut self) -> bool {
+        let syntax = theme::syntax();
+        self.colors.sync_theme(&syntax);
+        let arrived = self.colors.take_completed();
+        if arrived.is_empty() {
+            return false;
+        }
+        let matching = self
+            .laid
+            .as_ref()
+            .filter(|laid| laid.colored.is_none() && Arc::ptr_eq(&laid.syntax, &syntax))
+            .and_then(|laid| laid.color_key.as_ref())
+            .filter(|key| arrived.contains(key))
+            .cloned();
+        if let Some(key) = matching
+            && let Some(colored) = self.colors.get(&key)
+            && let Some(laid) = &mut self.laid
+        {
+            laid.colored = Some(colored);
+            self.clear_rows();
+            return true;
+        }
+        false
     }
 
     /// Which file was chosen, and where it was scrolled to.
@@ -336,34 +460,78 @@ impl DiffView {
 
     /// Lays the change out first if it has not been for this width and way, and these comments.
     fn chosen_rows(&mut self, app: &App, diff: &DiffState) -> usize {
-        let Some(file) = diff.chosen_file() else { return 0 };
+        self.take_colored();
+        let Some(file) = diff.chosen_file() else {
+            self.laid = None;
+            return 0;
+        };
         let chosen = diff.chosen();
         let width = self.room.width();
         let side_by_side = diff.shows_side_by_side(width >= SIDE_BY_SIDE_LEAST);
         let comments = diff.chosen_comments();
         let syntax = theme::syntax();
-        let colored = |laid: &FileLayout| laid.file == chosen && Arc::ptr_eq(&laid.syntax, &syntax);
-        let laid = self.laid.take();
-        let fresh = laid.as_ref().is_some_and(|laid| {
-            colored(laid) && (laid.width, laid.side_by_side, &laid.comments) == (width, side_by_side, &comments)
+        self.colors.sync_theme(&syntax);
+        let layout_matches = self.laid.as_ref().is_some_and(|laid| {
+            laid.file == chosen && (laid.width, laid.side_by_side, &laid.comments) == (width, side_by_side, &comments)
         });
-        if !fresh {
-            self.clear_rows();
-        }
-        self.laid = match laid {
-            Some(laid) if fresh => Some(laid),
-            laid => {
-                let colored = laid.filter(colored).map(|laid| laid.colored);
-                Some(lay_out(app, file, chosen, (width, side_by_side), (syntax, colored), comments))
+        if layout_matches {
+            let needs_retheme = self.laid.as_ref().is_some_and(|laid| !Arc::ptr_eq(&laid.syntax, &syntax));
+            if needs_retheme {
+                let (color_key, colored) = self.resolve_colors(app, file, &syntax);
+                if let Some(laid) = &mut self.laid {
+                    laid.color_key = color_key;
+                    laid.syntax = syntax;
+                    laid.colored = colored;
+                }
+                self.clear_rows();
             }
-        };
+            return self.laid.as_ref().map_or(0, |laid| laid.rows.len());
+        }
+        let (color_key, colored) = self.resolve_colors(app, file, &syntax);
+        self.clear_rows();
+        self.laid = Some(lay_out(app, file, chosen, (width, side_by_side), color_key, syntax, colored, comments));
         self.laid.as_ref().map_or(0, |laid| laid.rows.len())
+    }
+
+    fn resolve_colors(
+        &mut self,
+        app: &App,
+        file: &FileDiff,
+        syntax: &Arc<SyntaxTheme>,
+    ) -> (Option<ColorKey>, Option<Arc<Vec<LineColors>>>) {
+        let Contents::Hunks(hunks) = &file.contents else {
+            return (None, Some(Arc::new(Vec::new())));
+        };
+        if diff::said(file).is_some() || !may_have_grammar(&file.path) {
+            return (None, Some(Arc::new(Vec::new())));
+        }
+        let key = ColorKey::of(&file.path, hunks);
+        if let Some(cached) = self.colors.get(&key) {
+            return (Some(key), Some(cached));
+        }
+        if self.colors.pending.insert(key.clone()) {
+            let proxy = app.proxy();
+            let tx = self.colors.done_tx.clone();
+            let hunks = hunks.clone();
+            let syntax = Arc::clone(syntax);
+            let worker_key = key.clone();
+            std::thread::spawn(move || {
+                let hunked = diff::hunked(&hunks);
+                let colored = Arc::new(color_with_theme(&hunked, &worker_key.path, &syntax));
+                if tx.send(CompletedColors { key: worker_key, syntax, colored }).is_ok() {
+                    let _ = proxy.send(crate::picture::Wanted);
+                }
+            });
+        }
+        (Some(key), None)
     }
 
     fn clear_rows(&mut self) {
         self.rows.clear().translate(0.0, 0.0);
         self.change.afresh();
         self.mounted = 0..0;
+        self.mounted_views.clear();
+        self.drawn_style = None;
     }
 
     fn draw_change(&mut self, app: &App, diff: &DiffState, room: usize) {
@@ -379,103 +547,147 @@ impl DiffView {
         let last = laid.rows.iter().rposition(showing);
         let mark = at.zip(first.zip(last)).map(|(at, (first, last))| (at, first..last + 1));
         self.shown = self.change.range(laid.rows.len(), room, mark);
-        if self.selection.show(app, self.shown.start).is_none() || self.mounted.is_empty() {
+        let style = (app.theme(), marked.clone(), diff.marks());
+        if self.drawn_style.as_ref() != Some(&style) {
             self.clear_rows();
+            self.drawn_style = Some(style);
+        }
+        let selecting = self.selection.show(app, self.shown.start).is_some();
+        if !selecting {
+            let disjoint = self.mounted.is_empty()
+                || self.shown.is_empty()
+                || self.shown.end <= self.mounted.start
+                || self.shown.start >= self.mounted.end
+                || self.change.count() > CLICK_RESET_LIMIT;
+            if disjoint {
+                let style = self.drawn_style.take();
+                self.clear_rows();
+                self.drawn_style = style;
+                self.mounted = self.shown.start..self.shown.start;
+            } else {
+                while self.mounted.start < self.shown.start {
+                    if let Some(view) = self.mounted_views.pop_front() {
+                        view.detach();
+                    }
+                    self.mounted.start += 1;
+                }
+                while self.mounted.end > self.shown.end {
+                    if let Some(view) = self.mounted_views.pop_back() {
+                        view.detach();
+                    }
+                    self.mounted.end -= 1;
+                }
+            }
+        } else if self.mounted.is_empty() {
             self.mounted = self.shown.start..self.shown.start;
         }
         let laid = self.laid.as_ref().expect("laid out above");
-        let drawn = |index| self.drawn(app, laid, &laid.rows[index], marked.as_ref(), diff.marks());
+        let width = self.room.width();
+        let change = &self.change;
         for index in (self.shown.start..self.mounted.start).rev() {
-            self.rows.insert(0, &drawn(index));
+            let view = draw_row(app, change, width, laid, &laid.rows[index], marked.as_ref(), diff.marks());
+            self.rows.insert(0, &view);
+            self.mounted_views.push_front(view);
         }
         for index in self.mounted.end..self.shown.end {
-            self.rows.add(&drawn(index));
+            let view = draw_row(app, change, width, laid, &laid.rows[index], marked.as_ref(), diff.marks());
+            self.rows.add(&view);
+            self.mounted_views.push_back(view);
         }
         self.mounted.start = self.mounted.start.min(self.shown.start);
         self.mounted.end = self.mounted.end.max(self.shown.end);
         self.rows.translate(0.0, -((self.shown.start - self.mounted.start) as f64));
     }
+}
 
-    fn drawn(
-        &self,
-        app: &App,
-        laid: &FileLayout,
-        row: &Row,
-        marked: Option<&RangeInclusive<usize>>,
-        marks: bool,
-    ) -> View {
-        let theme = app.theme();
-        let colors = &crate::theme::diff(&theme);
-        let theme = &theme;
-        let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
-        match row {
-            Row::Whole(text, tone) => {
-                let (color, indent) = match tone {
-                    Tone::Hunk => (theme.accent, 0),
-                    Tone::Said => (theme.muted, 0),
-                    Tone::Comment(indent) => (theme.accent, *indent),
-                };
-                line.add(&Text::new(app, format!("{}{text}", " ".repeat(indent))).fg(color).wrap(WrapMode::None));
-            }
-            Row::Line { old, new, kind, text, line: at } => {
-                line.bg(background(*kind, colors));
-                let number = |number: &Option<Number>| match number {
-                    Some(number) => format!("{number:>digits$}", digits = laid.digits),
-                    None => " ".repeat(laid.digits),
-                };
-                let gutter = format!("{} {} ", number(old), number(new));
-                let spans: Vec<Span<'static>> = vec![
-                    gutter_span(gutter, is_marked(*at, marked), colors),
-                    sign(*kind, old.is_some() || new.is_some(), colors),
-                ]
-                .into_iter()
-                .chain(text_spans(text, *kind, theme))
-                .collect();
-                line.add(&Text::new(app, spans).wrap(WrapMode::None));
-                if let Some(at) = at.filter(|_| marks) {
-                    self.change.row(&line, at);
-                }
-            }
-            Row::Pair(left, right) => {
-                let (left_width, right_width) = halves(self.room.width());
-                line.add(&self.pane(app, laid, left.as_ref(), left_width, marked, marks));
-                line.add(&Text::new(app, " │ ").fg(theme.border).shrink(0.0).wrap(WrapMode::None));
-                line.add(&self.pane(app, laid, right.as_ref(), right_width, marked, marks));
-            }
-        }
-        line
-    }
-
-    fn pane(
-        &self,
-        app: &App,
-        laid: &FileLayout,
-        half: Option<&Half>,
-        width: usize,
-        marked: Option<&RangeInclusive<usize>>,
-        marks: bool,
-    ) -> View {
-        let theme = app.theme();
-        let colors = &crate::theme::diff(&theme);
-        let pane = View::new(app).row().width(u16::try_from(width).unwrap_or(u16::MAX)).overflow(Overflow::Hidden);
-        if let Some(Half { number, kind, text, line }) = half {
-            pane.bg(background(*kind, colors));
-            let shown = match number {
-                Some(number) => format!("{number:>digits$} ", digits = laid.digits),
-                None => " ".repeat(laid.digits + 1),
+fn draw_row(
+    app: &App,
+    change: &Window<usize>,
+    width: u16,
+    laid: &FileLayout,
+    row: &Row,
+    marked: Option<&RangeInclusive<usize>>,
+    marks: bool,
+) -> View {
+    let theme = app.theme();
+    let colors = &crate::theme::diff(&theme);
+    let theme = &theme;
+    let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden).height(1);
+    match row {
+        Row::Whole(text, tone) => {
+            let (color, indent) = match tone {
+                Tone::Hunk => (theme.accent, 0),
+                Tone::Said => (theme.muted, 0),
+                Tone::Comment(indent) => (theme.accent, *indent),
             };
-            let spans: Vec<Span<'static>> =
-                vec![gutter_span(shown, is_marked(*line, marked), colors), sign(*kind, number.is_some(), colors)]
-                    .into_iter()
-                    .chain(text_spans(text, *kind, &theme))
-                    .collect();
-            pane.add(&Text::new(app, spans).wrap(WrapMode::None));
-            if let Some(line) = line.filter(|_| marks) {
-                self.change.row(&pane, line);
+            line.add(&Text::new(app, format!("{}{text}", " ".repeat(indent))).fg(color).wrap(WrapMode::None));
+        }
+        Row::Line { old, new, kind, text, at, bytes, line: line_at } => {
+            line.bg(background(*kind, colors));
+            let number = |number: &Option<Number>| match number {
+                Some(number) => format!("{number:>digits$}", digits = laid.digits),
+                None => " ".repeat(laid.digits),
+            };
+            let gutter = format!("{} {} ", number(old), number(new));
+            let colored = laid
+                .colored
+                .as_deref()
+                .and_then(|all| all.get(*at))
+                .map_or(&[][..], |colors| colors.side(*kind == Kind::Removed));
+            let spans: Vec<Span<'static>> = vec![
+                gutter_span(gutter, is_marked(*line_at, marked), colors),
+                sign(*kind, old.is_some() || new.is_some(), colors),
+            ]
+            .into_iter()
+            .chain(row_spans(text, bytes.clone(), colored, *kind, theme))
+            .collect();
+            line.add(&Text::new(app, spans).wrap(WrapMode::None));
+            if let Some(line_at) = line_at.filter(|_| marks) {
+                change.row(&line, line_at);
             }
         }
-        pane
+        Row::Pair(left, right) => {
+            let (left_width, right_width) = halves(width);
+            line.add(&draw_pane(app, change, laid, left.as_ref(), true, left_width, marked, marks));
+            line.add(&Text::new(app, " │ ").fg(theme.border).shrink(0.0).wrap(WrapMode::None));
+            line.add(&draw_pane(app, change, laid, right.as_ref(), false, right_width, marked, marks));
+        }
     }
+    line
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pane(
+    app: &App,
+    change: &Window<usize>,
+    laid: &FileLayout,
+    half: Option<&Half>,
+    old: bool,
+    width: usize,
+    marked: Option<&RangeInclusive<usize>>,
+    marks: bool,
+) -> View {
+    let theme = app.theme();
+    let colors = &crate::theme::diff(&theme);
+    let pane = View::new(app).row().width(u16::try_from(width).unwrap_or(u16::MAX)).overflow(Overflow::Hidden);
+    if let Some(Half { number, kind, text, at, bytes, line }) = half {
+        pane.bg(background(*kind, colors));
+        let shown = match number {
+            Some(number) => format!("{number:>digits$} ", digits = laid.digits),
+            None => " ".repeat(laid.digits + 1),
+        };
+        let colored = laid.colored.as_deref().and_then(|all| all.get(*at)).map_or(&[][..], |colors| colors.side(old));
+        let spans: Vec<Span<'static>> =
+            vec![gutter_span(shown, is_marked(*line, marked), colors), sign(*kind, number.is_some(), colors)]
+                .into_iter()
+                .chain(row_spans(text, bytes.clone(), colored, *kind, &theme))
+                .collect();
+        pane.add(&Text::new(app, spans).wrap(WrapMode::None));
+        if let Some(line) = line.filter(|_| marks) {
+            change.row(&pane, line);
+        }
+    }
+    pane
 }
 
 /// The 5 is the two margins and the three columns that part the sides.
@@ -524,37 +736,30 @@ fn sign(kind: Kind, first: bool, colors: &DiffColors) -> Span<'static> {
     }
 }
 
-fn text_spans(text: &[Span<'static>], kind: Kind, theme: &Theme) -> Vec<Span<'static>> {
-    match kind {
-        Kind::Note => text.iter().map(|span| span.clone().fg(theme.muted)).collect(),
-        _ => text.to_vec(),
-    }
+/// Whether `path` can match a syntax grammar, so files like `.txt` do not spawn a worker thread.
+fn may_have_grammar(path: &str) -> bool {
+    filetype_for_path(path).is_some() || !path.contains(['/', '.'])
 }
 
 /// The client library's rows of the change, each broken into the rows of the terminal it takes at `width`.
+#[allow(clippy::too_many_arguments)]
 fn lay_out(
     app: &App,
     file: &FileDiff,
     number: usize,
     (width, side_by_side): (u16, bool),
-    (syntax, colored): (Arc<SyntaxTheme>, Option<Vec<LineColors>>),
+    color_key: Option<ColorKey>,
+    syntax: Arc<SyntaxTheme>,
+    colored: Option<Arc<Vec<LineColors>>>,
     comments: Vec<Comment>,
 ) -> FileLayout {
     let inside = usize::from(width).saturating_sub(2);
     let laid_out = diff::lay_out(file, side_by_side, &comments);
     let digits = laid_out.digits;
-    let colored = match &file.contents {
-        Contents::Hunks(hunks) if diff::said(file).is_none() => {
-            colored.unwrap_or_else(|| color(&diff::hunked(hunks), &file.path))
-        }
-        _ => Vec::new(),
-    };
-    let none = LineColors::default();
-    let colors = |at: usize| colored.get(at).unwrap_or(&none);
     let (left, right) = halves(width);
     // Where a comment's lines' text begins: the number, a space, the sign, and a space, for each side shown.
     let indent = if side_by_side { digits + 3 } else { 2 * digits + 4 };
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(laid_out.rows.len());
     for row in laid_out.rows {
         match row {
             diff::Row::Said(said) => {
@@ -567,23 +772,30 @@ fn lay_out(
             }
             diff::Row::Line { old, new, kind, text, at, line } => {
                 let room = inside.saturating_sub(2 * digits + 4);
-                let shown = colors(at).side(kind == Kind::Removed);
-                for (piece, text) in pieces(app, &text, shown, room).into_iter().enumerate() {
+                for (piece, (text, bytes)) in broken_pieces(app, &text, room).into_iter().enumerate() {
                     let (old, new) = if piece == 0 { (old, new) } else { (None, None) };
-                    rows.push(Row::Line { old, new, kind, text, line });
+                    rows.push(Row::Line { old, new, kind, text, at, bytes, line });
                 }
             }
             diff::Row::Pair(one, other) => {
                 let text = |side: usize| side.saturating_sub(digits + 3);
-                let halves = |half: Option<diff::Half>, old: bool, room: usize| -> Vec<Half> {
+                let halves = |half: Option<diff::Half>, room: usize| -> Vec<Half> {
                     let Some(diff::Half { number, kind, text, at, line }) = half else { return Vec::new() };
-                    let pieces = pieces(app, &text, colors(at).side(old), room).into_iter().enumerate();
-                    pieces
-                        .map(|(piece, text)| Half { number: number.filter(|_| piece == 0), kind, text, line })
+                    broken_pieces(app, &text, room)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(piece, (text, bytes))| Half {
+                            number: number.filter(|_| piece == 0),
+                            kind,
+                            text,
+                            at,
+                            bytes,
+                            line,
+                        })
                         .collect()
                 };
                 let (mut one, mut other) =
-                    (halves(one, true, text(left)).into_iter(), halves(other, false, text(right)).into_iter());
+                    (halves(one, text(left)).into_iter(), halves(other, text(right)).into_iter());
                 loop {
                     match (one.next(), other.next()) {
                         (None, None) => break,
@@ -600,7 +812,7 @@ fn lay_out(
             }
         }
     }
-    FileLayout { file: number, width, side_by_side, syntax, colored, digits, rows, comments }
+    FileLayout { file: number, width, side_by_side, color_key, syntax, colored, digits, rows, comments }
 }
 
 /// A line's colors on the side before the change and the side after, each empty where the line is not on that side.
@@ -617,42 +829,79 @@ impl LineColors {
 }
 
 /// Each side's lines are read as one text, as the client library's [`diff::side`] gives them.
-fn color(hunked: &[HunkLine], path: &str) -> Vec<LineColors> {
+fn color_with_theme(hunked: &[HunkLine], path: &str, syntax: &SyntaxTheme) -> Vec<LineColors> {
     let mut colored: Vec<LineColors> = hunked.iter().map(|_| LineColors::default()).collect();
+    let mut any = false;
     for old in [true, false] {
         let (at, lines): (Vec<usize>, Vec<String>) =
             diff::side(hunked, old).map(|(at, text)| (at, printable(text))).unzip();
-        for (at, spans) in at.into_iter().zip(highlight::lines(&lines.join("\n"), path)) {
+        if at.is_empty() {
+            continue;
+        }
+        let Some(highlighted) = highlight::lines_with_theme(&lines.join("\n"), path, syntax) else {
+            return Vec::new();
+        };
+        any = true;
+        for (at, spans) in at.into_iter().zip(highlighted) {
             *if old { &mut colored[at].old } else { &mut colored[at].new } = spans;
         }
     }
-    colored
+    if any { colored } else { Vec::new() }
 }
 
-/// A line broken to fit `room`, each piece in the colors of its part of the line, or plain where the line has none.
-fn pieces(app: &App, text: &str, colored: &[Span<'static>], room: usize) -> Vec<Vec<Span<'static>>> {
+fn broken_pieces(app: &App, text: &str, room: usize) -> Vec<(String, Range<usize>)> {
     let shown = printable(text);
-    let broken = broken(app, &shown, room);
-    if colored.is_empty() {
-        return broken.into_iter().map(|piece| vec![Span::raw(piece)]).collect();
-    }
-    let mut colored = colored.iter().cloned();
-    let mut left: Option<Span<'static>> = None;
-    broken
+    let parts = broken(app, &shown, room);
+    let mut offset = 0;
+    parts
         .into_iter()
         .map(|piece| {
-            let mut spans = Vec::new();
-            let mut room = piece.len();
-            while room > 0 {
-                let Some(span) = left.take().or_else(|| colored.next()) else { break };
-                let (now, rest) = span.content.split_at(span.content.len().min(room));
-                if !rest.is_empty() {
-                    left = Some(Span::styled(rest.to_owned(), span.style));
-                }
-                room -= now.len();
-                spans.push(Span::styled(now.to_owned(), span.style));
-            }
-            spans
+            let end = offset + piece.len();
+            let range = offset..end;
+            offset = end;
+            (piece, range)
         })
         .collect()
+}
+
+fn row_spans(
+    piece: &str,
+    bytes: Range<usize>,
+    colored: &[Span<'static>],
+    kind: Kind,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    let mut spans = if colored.is_empty() { vec![Span::raw(piece.to_owned())] } else { spans_within(colored, bytes) };
+    if kind == Kind::Note {
+        for span in &mut spans {
+            *span = span.clone().fg(theme.muted);
+        }
+    }
+    spans
+}
+
+/// The part of `spans`, read together, in the byte `range`.
+fn spans_within(spans: &[Span<'static>], range: Range<usize>) -> Vec<Span<'static>> {
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let mut cut = Vec::new();
+    let mut start = 0;
+    for span in spans {
+        let end = start + span.content.len();
+        if end <= range.start {
+            start = end;
+            continue;
+        }
+        if start >= range.end {
+            break;
+        }
+        let from = range.start.max(start) - start;
+        let to = range.end.min(end) - start;
+        if from < to {
+            cut.push(Span::styled(span.content[from..to].to_owned(), span.style));
+        }
+        start = end;
+    }
+    cut
 }

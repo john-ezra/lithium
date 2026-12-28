@@ -279,15 +279,15 @@ impl Feature for Changes {
     /// As the client library's [`ChangesState::stale`] says. One read waits for the last, so that through a run of
     /// edits each is answered and none overtaken by the next.
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
+        let colored = self.diff.take_colored();
         let model = cx.model();
-        let Some(thread) = self.state.thread().filter(|thread| model.shown() == Some(*thread) && model.reachable())
-        else {
-            return false;
-        };
-        if self.asked.is_none() && self.state.stale(&mutations(&model, thread)) {
+        if let Some(thread) = self.state.thread().filter(|thread| model.shown() == Some(*thread) && model.reachable())
+            && self.asked.is_none()
+            && self.state.stale(&mutations(&model, thread))
+        {
             self.read(app, thread, true, cx);
         }
-        false
+        colored
     }
 
     /// Only the latest read's answer is taken.
@@ -565,6 +565,86 @@ mod tests {
 
         assert!(!marked.contains("a-new-file.txt"), "{marked}");
         assert!(let_go.contains("a-new-file.txt"), "{let_go}");
+    }
+
+    #[test]
+    fn background_highlighting_colors_diff_and_caches_across_file_switches() {
+        use std::time::Duration;
+
+        let rs_a = "@@ -1,3 +1,4 @@\n-fn alpha() {}\n+fn alpha() {\n+    let msg = \"hello\";\n+}\n";
+        let rs_b = "@@ -1,3 +1,4 @@\n-pub struct Beta;\n+pub struct Beta {\n+    pub count: usize,\n+}\n";
+        let diff = Diff {
+            since: Since::Started("abc1234".to_owned()),
+            files: vec![
+                file("src/alpha.rs", Change::Modified, Some((3, 1)), hunks(rs_a)),
+                file("src/beta.rs", Change::Modified, Some((3, 1)), hunks(rs_b)),
+            ],
+            cut: vec![],
+        };
+        let (app, _) = shown(COVERED, 24, Ok(diff));
+        let default_fg = app.app().theme().foreground;
+        let has_syntax_color = |needle: &str| {
+            let frame = app.render();
+            for y in 0..frame.height {
+                let row = frame.row(y);
+                if let Some(byte_idx) = row.find(needle) {
+                    let col = crate::fit::columns(app.app(), &row[..byte_idx]) as u32;
+                    if frame.cell(col, y).is_some_and(|cell| cell.fg != default_fg) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        // Background worker must deliver syntax colors to alpha.rs.
+        assert!(
+            app.wait_until(Duration::from_secs(3), || has_syntax_color("fn alpha")),
+            "alpha.rs never received syntax colors:\n{}",
+            settled(&app)
+        );
+
+        // Switch to beta.rs and wait for its background highlight.
+        app.press("tab");
+        assert!(
+            app.wait_until(Duration::from_secs(3), || has_syntax_color("pub struct Beta")),
+            "beta.rs never received syntax colors:\n{}",
+            settled(&app)
+        );
+
+        // Switch back to alpha.rs: must be colored IMMEDIATELY on the very first settled frame (LRU cache hit).
+        app.press("shift+tab");
+        settled(&app);
+        assert!(has_syntax_color("fn alpha"), "alpha.rs was not served from LRU color cache on switch back");
+
+        // Incremental scroll down and up keeps content and line marking accurate.
+        app.press("down");
+        app.press("up");
+        let after_scroll = settled(&app);
+        assert!(after_scroll.contains("fn alpha"), "{after_scroll}");
+        assert!(has_syntax_color("fn alpha"), "alpha.rs lost syntax colors after scrolling");
+
+        // Reloading with modified hunks must re-highlight the changed file rather than reusing stale colors.
+        app.press("r");
+        let rs_a_updated = "@@ -1,3 +1,4 @@\n-fn alpha() {}\n+pub fn gamma() {\n+    let msg = \"updated\";\n+}\n";
+        let updated_diff = Diff {
+            since: Since::Started("abc1234".to_owned()),
+            files: vec![
+                file("src/alpha.rs", Change::Modified, Some((3, 1)), hunks(rs_a_updated)),
+                file("src/beta.rs", Change::Modified, Some((3, 1)), hunks(rs_b)),
+            ],
+            cut: vec![],
+        };
+        answer(&app, Ok(updated_diff));
+        assert!(
+            app.wait_until(Duration::from_secs(3), || has_syntax_color("pub fn gamma")),
+            "updated alpha.rs never received fresh syntax colors:\n{}",
+            settled(&app)
+        );
+        // Unchanged beta.rs stays in the LRU cache across diff reloads.
+        app.press("tab");
+        settled(&app);
+        assert!(has_syntax_color("pub struct Beta"), "unchanged beta.rs was unexpectedly evicted on diff reload");
     }
 
     fn five_thousand_lines(files: usize) -> Diff {

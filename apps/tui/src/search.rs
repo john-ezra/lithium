@@ -16,7 +16,8 @@ use lithium_client::machine::Machine;
 use lithium_client::response::Response;
 use lithium_client::response::search::SearchResponse;
 use lithium_client::search::{
-    self as searching, Choice, ChoiceKey, Chosen, KeyEntry, Palette, UNASSIGNED, beside, described, field, whose,
+    self as searching, Choice, ChoiceKey, Chosen, KeyEntry, Listing, Palette, UNASSIGNED, beside, described, field,
+    whose,
 };
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -35,6 +36,12 @@ const KEY_MOST: usize = 20;
 enum SearchChoice {
     Chosen(Chosen),
     Back,
+}
+
+enum SearchRow<'a> {
+    Spacer,
+    Heading(&'static str),
+    Choice { choice: &'a Choice, key: ChoiceKey, chosen: bool, line: u8 },
 }
 
 pub struct Search {
@@ -189,13 +196,27 @@ impl Search {
         self.title.set_text(cut_end(app, title, inside));
         let sections = self.palette.sections(list);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect();
-        let chosen = self.palette.at(&choices, list).map(|at| self.palette.choice_key(&choices[at], list));
-        let target = self.palette.target(list);
-        let status = one_line(app, down.or(target.as_deref()).unwrap_or_default());
+        let selected = self.palette.at(&choices, list).map(|at| &choices[at]);
+        let chosen = selected.map(|choice| self.palette.choice_key(choice, list));
+        let target = match selected {
+            Some(Choice::Command(at)) => self.palette.offered()[*at].target.as_deref(),
+            _ => None,
+        };
+        let status = one_line(app, down.or(target).unwrap_or_default());
         self.status.set_text(cut_end(app, &status, inside.saturating_sub(columns(app, title) + 1)));
         let said = self.palette.said().unwrap_or_default().to_owned();
         self.notice.visible(!said.is_empty()).set_text(cut_end(app, &one_line(app, &said), inside));
-        let hints = self.palette.hints(list).to_vec();
+        let hints = if self.palette.is_keys() {
+            self.palette.hints(list).to_vec()
+        } else {
+            let blocked =
+                matches!(selected, Some(Choice::Command(at)) if self.palette.offered()[*at].unavailable.is_some());
+            if blocked {
+                vec![Hint::own("esc", "back"), Hint::own("↑↓", "choose")]
+            } else {
+                vec![Hint::own("enter", "open"), Hint::own("esc", "back"), Hint::own("↑↓", "choose")]
+            }
+        };
         let keys = match self.palette.is_keys() {
             true => self.named.beside(app, &hints, usize::from(width)),
             false => self.named.row(app, hints, usize::from(width)),
@@ -206,40 +227,118 @@ impl Search {
         // The panel is centered, so a fixed height keeps its input in place as the results narrow.
         self.rows.height(room);
         self.rows.clear();
-        let mut lines: Vec<(View, bool, Option<ChoiceKey>)> = Vec::new();
-        for (heading, choices) in sections.iter().filter(|(_, choices)| !choices.is_empty()) {
-            lines.push((View::new(app).height(1), false, None));
-            let heading = Text::new(app, cut_end(app, heading, inside)).bold().padding_x(1);
-            lines.push((View::new(app).row().child(&heading.wrap(WrapMode::None)), false, None));
-            for choice in choices {
+        let mut rows: Vec<SearchRow<'_>> = Vec::new();
+        let mut chosen_last: Option<usize> = None;
+        for (heading, section_choices) in sections.iter().filter(|(_, choices)| !choices.is_empty()) {
+            rows.push(SearchRow::Spacer);
+            rows.push(SearchRow::Heading(heading));
+            for choice in section_choices {
+                let count = self.choice_line_count(app, list, choice, inside);
+                if count == 0 {
+                    continue;
+                }
                 let key = self.palette.choice_key(choice, list);
-                let chosen = Some(key) == chosen;
-                let choice_lines = self.choice_lines(app, list, choice, chosen);
-                let last = choice_lines.len().saturating_sub(1);
-                for (at, line) in choice_lines.into_iter().enumerate() {
-                    lines.push((line, chosen && at == last, Some(key)));
+                let is_chosen = Some(key) == chosen;
+                for line in 0..count {
+                    if is_chosen && line + 1 == count && chosen_last.is_none() {
+                        chosen_last = Some(rows.len());
+                    }
+                    rows.push(SearchRow::Choice { choice, key, chosen: is_chosen, line });
                 }
             }
         }
-        if lines.is_empty()
+        if rows.is_empty()
             && let Some(said) = self.palette.nothing()
         {
             let none = Text::new(app, cut_end(app, said, inside)).fg(theme.muted).padding_x(1);
             self.rows.add(&none.wrap(WrapMode::None));
             return;
         }
-        let last = lines.iter().position(|(_, last, _)| *last);
-        let mark = chosen.zip(last).map(|(chosen, last)| (chosen, last.saturating_sub(1)..last + 1));
-        let shown = self.window.show(lines.len(), room, mark);
-        for (line, _, key) in &lines[shown] {
-            if let Some(key) = key {
-                self.window.row(line, *key);
+        let mark = chosen.zip(chosen_last).map(|(chosen, last)| (chosen, last.saturating_sub(1)..last + 1));
+        let shown = self.window.show(rows.len(), room, mark);
+        let key_column = if self.palette.is_keys() { self.key_column_width(app, usize::from(width)) } else { 0 };
+        let visible = &rows[shown];
+        let mut at = 0;
+        while at < visible.len() {
+            match &visible[at] {
+                SearchRow::Spacer => {
+                    self.rows.add(&View::new(app).height(1));
+                    at += 1;
+                }
+                SearchRow::Heading(heading) => {
+                    let heading = Text::new(app, cut_end(app, heading, inside)).bold().padding_x(1);
+                    self.rows.add(&View::new(app).row().child(&heading.wrap(WrapMode::None)));
+                    at += 1;
+                }
+                SearchRow::Choice { choice, key, chosen, line } => {
+                    let start = usize::from(*line);
+                    let mut count = 1;
+                    while at + count < visible.len()
+                        && matches!(
+                            visible[at + count],
+                            SearchRow::Choice { line: next, .. } if usize::from(next) == start + count
+                        )
+                    {
+                        count += 1;
+                    }
+                    for view in
+                        self.choice_lines(app, list, choice, *chosen, key_column).into_iter().skip(start).take(count)
+                    {
+                        self.window.row(&view, *key);
+                        self.rows.add(&view);
+                    }
+                    at += count;
+                }
             }
-            self.rows.add(line);
         }
     }
 
-    fn choice_lines(&self, app: &App, list: &OnMachine, choice: &Choice, chosen: bool) -> Vec<View> {
+    fn key_column_width(&self, app: &App, width: usize) -> usize {
+        let room = width.saturating_sub(4);
+        let keys = self.palette.listed_keys().iter().flat_map(|(_, keys)| keys);
+        let widest = keys.map(|listed| columns(app, listed.key.as_deref().unwrap_or(UNASSIGNED))).max();
+        widest.unwrap_or(0).min(KEY_MOST).min(room / 2)
+    }
+
+    fn choice_line_count(&self, app: &App, list: &OnMachine, choice: &Choice, inside: usize) -> u8 {
+        match choice {
+            Choice::Command(at) => {
+                let offered = &self.palette.offered()[*at];
+                if offered.unavailable.is_some() {
+                    return 2;
+                }
+                let has_routes = offered.slash.is_some() || offered.key.as_deref().is_some_and(|key| !key.is_empty());
+                if !has_routes {
+                    return 1;
+                }
+                let routes_columns = match (offered.slash, offered.key.as_deref()) {
+                    (Some(slash), Some(key)) => 1 + columns(app, slash) + columns(app, " · ") + columns(app, key),
+                    (Some(slash), None) => 1 + columns(app, slash),
+                    (None, Some(key)) => columns(app, key),
+                    (None, None) => 0,
+                };
+                if routes_columns + TITLE_LEAST + 4 > inside { 2 } else { 1 }
+            }
+            Choice::Settings(_) | Choice::Project(_) => 1,
+            Choice::Key(section, at) => u8::from(self.palette.key_entry(*section, *at).is_some()),
+            Choice::Thread(thread, _) => {
+                if Listing::summary(list, *thread).is_some() {
+                    2
+                } else {
+                    0
+                }
+            }
+            Choice::Message(found) => {
+                if Listing::summary(list, list.at(found.thread)).is_some() {
+                    2
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    fn choice_lines(&self, app: &App, list: &OnMachine, choice: &Choice, chosen: bool, key_column: usize) -> Vec<View> {
         let theme = app.theme();
         let inside = usize::from(self.room.width()).saturating_sub(2);
         let thread = match choice {
@@ -278,7 +377,7 @@ impl Search {
             }
             Choice::Key(section, at) => {
                 let listed = self.palette.key_entry(*section, *at);
-                return listed.map(|listed| self.key_line(app, listed, chosen)).into_iter().collect();
+                return listed.map(|listed| self.key_line(app, listed, chosen, key_column)).into_iter().collect();
             }
             Choice::Thread(thread, _) => *thread,
             Choice::Message(found) => list.at(found.thread),
@@ -351,12 +450,9 @@ impl Search {
         line
     }
 
-    fn key_line(&self, app: &App, listed: &KeyEntry, chosen: bool) -> View {
+    fn key_line(&self, app: &App, listed: &KeyEntry, chosen: bool, column: usize) -> View {
         let theme = app.theme();
         let room = usize::from(self.room.width()).saturating_sub(4);
-        let keys = self.palette.listed_keys().iter().flat_map(|(_, keys)| keys);
-        let widest = keys.map(|listed| columns(app, listed.key.as_deref().unwrap_or(UNASSIGNED))).max();
-        let column = widest.unwrap_or(0).min(KEY_MOST).min(room / 2);
         let line = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         if chosen {
             line.bg(theme.highlight_bg);
@@ -482,5 +578,65 @@ impl Dialog for Search {
         // Listed anew, so that a key the keybindings file has just rebound is named as it is bound now.
         self.palette.relist(&around.bindings());
         Search::draw(self, app, &around.list().on(around.on()), around.down());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+    use lithium_protocol::{Found, FoundMessage, FoundThread, ItemId, MarkedSpan, ThreadId, ThreadState};
+
+    #[test]
+    fn virtualized_search_scrolls_and_opens_two_line_choices_at_viewport_edges() {
+        let list_threads: Vec<_> = (1..=30u64)
+            .map(|id| summary(id, "/home/someone/project", &format!("Thread item {id}"), ThreadState::Idle))
+            .collect();
+        let (app, sent) = listing(100, 18, list_threads);
+        crate::testing::shortcut(&app, "f f");
+        app.type_text("item");
+        app.advance(PAUSE);
+        settled(&app);
+        let req = request_of(|m| matches!(m, lithium_protocol::ClientMessage::Search(_)));
+        let found_threads: Vec<FoundThread> =
+            (1..=15u64).map(|id| FoundThread { thread: ThreadId(id), hint: None }).collect();
+        let found_messages: Vec<FoundMessage> = (16..=30u64)
+            .map(|id| FoundMessage {
+                thread: ThreadId(id),
+                item: ItemId(1),
+                user: false,
+                snippet: format!("Matched item {id} snippet"),
+                marks: vec![MarkedSpan { start: 8, end: 12 }],
+                find: "item".to_owned(),
+            })
+            .collect();
+        app.proxy()
+            .send(lithium_testing::reply(req, Ok(Found { threads: found_threads, messages: found_messages })))
+            .unwrap();
+        let top_frame = settled(&app);
+        // Thread 1 is the shown thread, which Palette ranks last among Threads; Thread 2 is first.
+        assert!(top_frame.contains("Thread item 2"), "{top_frame}");
+
+        // Scroll past the 15 Threads (2..=15, then 1) into "In messages" (16, 17).
+        for _ in 0..16 {
+            app.press("down");
+        }
+        let scrolled = settled(&app);
+        assert!(scrolled.contains("Thread item 17"), "{scrolled}");
+        assert!(scrolled.contains("Matched item 17 snippet"), "{scrolled}");
+
+        // Click on the visible row for Thread item 16 to verify virtualized click targets match.
+        let y = scrolled.lines().position(|line| line.contains("Thread item 16")).unwrap() as u16;
+        let x = scrolled.lines().nth(usize::from(y)).unwrap().find("Thread item 16").unwrap() as u16;
+        app.click(x, y);
+        settled(&app);
+        assert!(
+            sent.borrow().iter().any(|m| matches!(
+                m,
+                lithium_protocol::ClientMessage::Open(lithium_protocol::request::Open { thread: ThreadId(16) })
+            )),
+            "clicking Thread 16 did not open it: {:?}",
+            sent.borrow()
+        );
     }
 }

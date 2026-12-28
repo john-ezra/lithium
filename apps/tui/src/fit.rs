@@ -23,39 +23,121 @@ impl Measure for Columns<'_> {
     }
 }
 
+/// Printable ASCII bytes (`0x20..0x7f`) each occupy one column and never combine with adjacent characters.
+#[inline]
+fn is_printable_ascii_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().all(|byte| (0x20..0x7f).contains(byte))
+}
+
+#[inline]
+fn is_printable_ascii(text: &str) -> bool {
+    is_printable_ascii_bytes(text.as_bytes())
+}
+
 pub fn columns(app: &App, text: &str) -> usize {
+    if is_printable_ascii(text) {
+        return text.len();
+    }
     let measured = app.session().context().text_width(text, app.width_method());
     // Text the terminal's own measure fails on is taken as a column a character.
     measured.map_or_else(|_| text.chars().count(), |width| width as usize)
 }
 
 pub fn cut_end(app: &App, text: &str, room: usize) -> String {
-    if columns(app, text) <= room {
-        return text.to_owned();
+    if text.len() <= room {
+        if is_printable_ascii(text) {
+            return text.to_owned();
+        }
+    } else if is_printable_ascii_bytes(&text.as_bytes()[..room + 1]) {
+        // The ellipsis takes a column.
+        let Some(beside) = room.checked_sub(1) else {
+            return String::new();
+        };
+        return format!("{}…", text[..beside].trim_end());
     }
+    let Some(fits) = overflowing(app, text, room) else {
+        return text.to_owned();
+    };
     // The ellipsis takes a column.
     let Some(beside) = room.checked_sub(1) else {
         return String::new();
     };
-    let starts = cuts(app, text).map(|at| &text[..at]);
-    format!("{}…", longest(app, starts, beside).trim_end())
+    let trimmed = if fits.is_empty() || columns(app, fits) <= beside {
+        fits
+    } else {
+        let mut end = fits.len();
+        loop {
+            let Some(prev) = cut_at_or_before(app, text, end.saturating_sub(1), 1) else {
+                break "";
+            };
+            if columns(app, &text[..prev]) <= beside {
+                break &text[..prev];
+            }
+            end = prev;
+        }
+    };
+    format!("{}…", trimmed.trim_end())
 }
 
 /// Cut at its start so that its end stays: the end of a path is what tells one folder from another.
 pub fn cut_start(app: &App, text: &str, room: usize) -> String {
-    if columns(app, text) <= room {
-        return text.to_owned();
+    if is_printable_ascii(text) {
+        if text.len() <= room {
+            return text.to_owned();
+        }
+        // The ellipsis takes a column.
+        let Some(beside) = room.checked_sub(1) else {
+            return String::new();
+        };
+        return format!("…{}", &text[text.len() - beside..]);
     }
     // The ellipsis takes a column.
     let Some(beside) = room.checked_sub(1) else {
-        return String::new();
+        return if columns(app, text) == 0 { text.to_owned() } else { String::new() };
     };
-    let ends = cuts(app, text).rev().map(|at| &text[at..]);
-    format!("…{}", longest(app, ends, beside))
+    let len = text.len();
+    let mut hi_room = len;
+    let mut hi_beside = len;
+    let mut lo_beside = None;
+    let mut step = room.max(1);
+    while hi_room > 0 {
+        let target = hi_room.saturating_sub(step);
+        let probe = if target == 0 { 0 } else { cut_at_or_before(app, text, target, 1).unwrap_or(0) };
+        let width = columns(app, &text[probe..]);
+        if width <= beside {
+            hi_beside = probe;
+        }
+        if width <= room {
+            if probe == 0 {
+                return text.to_owned();
+            }
+            hi_room = probe;
+            step = step.saturating_mul(2);
+        } else {
+            lo_beside = Some(probe);
+            break;
+        }
+    }
+    let mut lo = lo_beside.unwrap_or(0);
+    let mut hi = hi_beside;
+    if hi_room > lo && hi_room < hi {
+        lo = hi_room;
+    }
+    while let Some(mid) = mid_cut(app, text, lo, hi) {
+        if columns(app, &text[mid..]) <= beside {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    format!("…{}", &text[hi..])
 }
 
 /// Its first character, with whatever belongs to it, and the ellipsis; or the whole of it, if that is no wider.
 pub fn least(app: &App, text: &str) -> usize {
+    if is_printable_ascii(text) {
+        return text.len().min(2);
+    }
     let whole = columns(app, text);
     cuts(app, text).next().map_or(whole, |at| whole.min(columns(app, &text[..at]) + 1))
 }
@@ -66,30 +148,106 @@ fn cuts<'a>(app: &'a App, text: &'a str) -> impl DoubleEndedIterator<Item = usiz
     text.char_indices().filter(|&(at, char)| at > 0 && own_column(app, char)).map(|(at, _)| at)
 }
 
+#[inline]
 fn own_column(app: &App, char: char) -> bool {
+    if (' '..='~').contains(&char) {
+        return true;
+    }
     columns(app, char.encode_utf8(&mut [0; 4])) > 0
 }
 
-/// `pieces` must each be longer than the last.
-fn longest<'a>(app: &App, pieces: impl Iterator<Item = &'a str>, room: usize) -> &'a str {
-    pieces.take_while(|piece| columns(app, piece) <= room).last().unwrap_or_default()
+/// First valid cut in `from..limit` (with `limit <= text.len()`).
+fn cut_at_or_after(app: &App, text: &str, from: usize, limit: usize) -> Option<usize> {
+    if text.is_empty() || from >= limit {
+        return None;
+    }
+    let start = text.ceil_char_boundary(from.max(1));
+    if start >= limit {
+        return None;
+    }
+    for (rel, ch) in text[start..limit].char_indices() {
+        if own_column(app, ch) {
+            return Some(start + rel);
+        }
+    }
+    None
+}
+
+/// Last valid cut in `min..=at` (with `min >= 1`).
+fn cut_at_or_before(app: &App, text: &str, at: usize, min: usize) -> Option<usize> {
+    if text.is_empty() || min >= text.len() {
+        return None;
+    }
+    let min = text.ceil_char_boundary(min.max(1));
+    let end = text.floor_char_boundary(at.min(text.len().saturating_sub(1)));
+    if end < min {
+        return None;
+    }
+    let slice_end = end + text[end..].chars().next()?.len_utf8();
+    for (rel, ch) in text[min..slice_end].char_indices().rev() {
+        if own_column(app, ch) {
+            return Some(min + rel);
+        }
+    }
+    None
+}
+
+/// A valid cut strictly inside `(lo, hi)`, near its midpoint, or `None` if no cut exists there.
+fn mid_cut(app: &App, text: &str, lo: usize, hi: usize) -> Option<usize> {
+    if lo + 1 >= hi {
+        return None;
+    }
+    let mid = lo + (hi - lo) / 2;
+    cut_at_or_after(app, text, mid.max(lo + 1), hi)
+        .or_else(|| cut_at_or_before(app, text, mid.saturating_sub(1), lo + 1))
 }
 
 /// The longest start of `text` that [`cuts`] allows and that fits `room`, when the whole of it does not. Measures no
 /// further than the first start that is too wide, so that each row of a long line costs no more than one of a short.
 fn overflowing<'a>(app: &App, text: &'a str, room: usize) -> Option<&'a str> {
-    let mut fits = "";
-    for at in cuts(app, text) {
-        if columns(app, &text[..at]) > room {
-            return Some(fits);
+    if text.len() <= room {
+        if is_printable_ascii(text) {
+            return None;
         }
-        fits = &text[..at];
+    } else if is_printable_ascii_bytes(&text.as_bytes()[..room + 1]) {
+        return Some(&text[..room]);
     }
-    (columns(app, text) > room).then_some(fits)
+    let mut lo = 0;
+    let mut hi = None;
+    let mut step = room.max(1);
+    while lo < text.len() {
+        let target = lo.saturating_add(step);
+        let probe = if target >= text.len() {
+            text.len()
+        } else {
+            cut_at_or_after(app, text, target, text.len()).unwrap_or(text.len())
+        };
+        if columns(app, &text[..probe]) > room {
+            hi = Some(probe);
+            break;
+        }
+        if probe == text.len() {
+            return None;
+        }
+        lo = probe;
+        step = step.saturating_mul(2);
+    }
+    let mut hi = hi?;
+    while let Some(mid) = mid_cut(app, text, lo, hi) {
+        if columns(app, &text[..mid]) <= room {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(&text[..lo])
 }
 
 /// Each escape sequence ends by its line's end at the latest.
 pub fn printable(text: &str) -> String {
+    if text.bytes().all(|byte| byte == b'\n' || (0x20..0x7f).contains(&byte)) {
+        return text.to_owned();
+    }
     text.split('\n').map(|line| as_left(&strip_ansi_sequences(line))).collect::<Vec<_>>().join("\n")
 }
 
@@ -125,7 +283,16 @@ pub fn printable_line(text: &str) -> String {
 /// Each word starts with a character that takes a column of its own: what comes before that, such as a combining mark,
 /// would attach to whatever shows before the word, which it can make wider than it measures.
 pub fn one_line(app: &App, text: &str) -> String {
+    if is_printable_ascii(text) {
+        if !text.starts_with(' ') && !text.ends_with(' ') && !text.contains("  ") {
+            return text.to_owned();
+        }
+        return text.split(' ').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    }
     let line = printable_line(text);
+    if is_printable_ascii(&line) {
+        return line;
+    }
     let words = line.split(' ').map(|word| word.trim_start_matches(|char| !own_column(app, char)));
     words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
 }
@@ -188,6 +355,28 @@ pub fn wrapped_within(app: &App, text: &str, room: usize, rows: usize) -> Vec<St
 /// going with the break.
 pub fn pre_wrapped(app: &App, line: &str, room: usize) -> Vec<String> {
     let room = room.max(1);
+    if is_printable_ascii(line) {
+        let mut pieces = Vec::with_capacity(line.len() / room + 1);
+        let mut rest = line;
+        while rest.len() > room {
+            let bytes = rest.as_bytes();
+            let split = (1..=room).rev().find(|&at| bytes[at] == b' ' && bytes[at - 1] != b' ');
+            match split {
+                Some(at) => {
+                    pieces.push(rest[..at].to_owned());
+                    rest = rest[at..].trim_start_matches(' ');
+                }
+                None => {
+                    pieces.push(rest[..room].to_owned());
+                    rest = &rest[room..];
+                }
+            }
+        }
+        if pieces.is_empty() || !rest.is_empty() {
+            pieces.push(rest.to_owned());
+        }
+        return pieces;
+    }
     let (mut pieces, mut rest) = (Vec::new(), line);
     while let Some(fits) = overflowing(app, rest, room) {
         // A character wider than the line goes in a piece of its own, where the row clips it.
@@ -309,6 +498,169 @@ mod tests {
                 let pieces = broken(&app, line, room);
                 assert_eq!(pieces.concat(), line);
                 assert!(pieces.iter().all(|piece| columns(&app, piece) <= room.max(2)), "{line:?} {room}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_paths_and_binary_search_match_linear_reference() {
+        let app = TestApp::new(120, 30);
+
+        // Reference implementation matching the original linear algorithms.
+        let ref_columns = |text: &str| -> usize {
+            app.session()
+                .context()
+                .text_width(text, app.width_method())
+                .map_or_else(|_| text.chars().count(), |w| w as usize)
+        };
+        let ref_own = |c: char| ref_columns(c.encode_utf8(&mut [0; 4])) > 0;
+        let ref_cuts = |text: &str| -> Vec<usize> {
+            text.char_indices().filter(|&(at, c)| at > 0 && ref_own(c)).map(|(at, _)| at).collect()
+        };
+        let ref_cut_end = |text: &str, room: usize| -> String {
+            if ref_columns(text) <= room {
+                return text.to_owned();
+            }
+            let Some(beside) = room.checked_sub(1) else {
+                return String::new();
+            };
+            let longest = ref_cuts(text)
+                .into_iter()
+                .map(|at| &text[..at])
+                .take_while(|piece| ref_columns(piece) <= beside)
+                .last()
+                .unwrap_or_default();
+            format!("{}…", longest.trim_end())
+        };
+        let ref_cut_start = |text: &str, room: usize| -> String {
+            if ref_columns(text) <= room {
+                return text.to_owned();
+            }
+            let Some(beside) = room.checked_sub(1) else {
+                return String::new();
+            };
+            let longest = ref_cuts(text)
+                .into_iter()
+                .rev()
+                .map(|at| &text[at..])
+                .take_while(|piece| ref_columns(piece) <= beside)
+                .last()
+                .unwrap_or_default();
+            format!("…{longest}")
+        };
+        fn ref_overflowing<'a>(app: &App, text: &'a str, room: usize) -> Option<&'a str> {
+            let ref_columns = |s: &str| -> usize {
+                app.session()
+                    .context()
+                    .text_width(s, app.width_method())
+                    .map_or_else(|_| s.chars().count(), |w| w as usize)
+            };
+            let ref_own = |c: char| ref_columns(c.encode_utf8(&mut [0; 4])) > 0;
+            let mut fits = "";
+            for (at, c) in text.char_indices() {
+                if at > 0 && ref_own(c) {
+                    if ref_columns(&text[..at]) > room {
+                        return Some(fits);
+                    }
+                    fits = &text[..at];
+                }
+            }
+            (ref_columns(text) > room).then_some(fits)
+        }
+        let ref_pre_wrapped = |line: &str, room: usize| -> Vec<String> {
+            let room = room.max(1);
+            let (mut pieces, mut rest) = (Vec::new(), line);
+            while let Some(fits) = ref_overflowing(&app, rest, room) {
+                let fits = if fits.is_empty() {
+                    &rest[..ref_cuts(rest).into_iter().next().unwrap_or(rest.len())]
+                } else {
+                    fits
+                };
+                let word_ends = |at: &usize| rest[*at..].starts_with(' ') && !fits[..*at].ends_with(' ');
+                match (1..=fits.len()).rev().filter(|at| fits.is_char_boundary(*at)).find(word_ends) {
+                    Some(at) => {
+                        pieces.push(rest[..at].to_owned());
+                        rest = rest[at..].trim_start_matches(' ');
+                    }
+                    None => {
+                        pieces.push(fits.to_owned());
+                        rest = &rest[fits.len()..];
+                    }
+                }
+            }
+            if pieces.is_empty() || !rest.is_empty() {
+                pieces.push(rest.to_owned());
+            }
+            pieces
+        };
+
+        // Every byte 0x00..=0x7f must agree with OpenTUI's text_width.
+        for b in 0x00u8..=0x7f {
+            let buf = [b];
+            let s = std::str::from_utf8(&buf).unwrap();
+            assert_eq!(columns(&app, s), ref_columns(s), "byte 0x{b:02x}");
+            if (0x20..0x7f).contains(&b) {
+                assert_eq!(columns(&app, s), 1, "printable byte 0x{b:02x}");
+            }
+        }
+
+        let long_ascii = "word ".repeat(60);
+        let long_unicode = "Fix \u{2013} 修复套接字 🚀 caf\u{0065}\u{0301} “quoted” … ".repeat(12);
+        let cases: &[&str] = &[
+            "",
+            "a",
+            " ",
+            "   ",
+            "hello world",
+            "   leading and  double   spaces  ",
+            "abcdefghij",
+            "a\x07b",
+            "\x07",
+            "\x7f",
+            "a\x7fb",
+            "\x1b[31mred\x1b[0m",
+            "\u{0301}",
+            "a\u{0301}",
+            "a\u{0301}b",
+            "a\u{0301}\u{0308}bc\u{0301}",
+            "e\u{0301}e\u{0301}e\u{0301}e\u{0301}",
+            "ab\u{FE0F}cd\u{FE0F}ef",
+            "\u{2764}\u{FE0F}abc",
+            "\u{231A}\u{FE0E}abc",
+            "\u{FE0F}x",
+            "修",
+            "修复套接字",
+            "修a修b修",
+            "👨\u{200D}👩\u{200D}👧\u{200D}👦abc",
+            "🏳\u{FE0F}\u{200D}🌈xyz",
+            "🇺🇸🇯🇵🇬🇧",
+            "aaaaa\u{0301}bbbbb",
+            "ab   cd",
+            "     world",
+            &long_ascii,
+            &long_unicode,
+        ];
+
+        for &text in cases {
+            assert_eq!(columns(&app, text), ref_columns(text), "columns {text:?}");
+            let ref_least = {
+                let whole = ref_columns(text);
+                ref_cuts(text).into_iter().next().map_or(whole, |at| whole.min(ref_columns(&text[..at]) + 1))
+            };
+            assert_eq!(least(&app, text), ref_least, "least {text:?}");
+            for room in (0..=30).chain([60, 100]) {
+                assert_eq!(cut_end(&app, text, room), ref_cut_end(text, room), "cut_end {text:?} room={room}");
+                assert_eq!(cut_start(&app, text, room), ref_cut_start(text, room), "cut_start {text:?} room={room}");
+                assert_eq!(
+                    overflowing(&app, text, room),
+                    ref_overflowing(&app, text, room),
+                    "overflowing {text:?} room={room}"
+                );
+                assert_eq!(
+                    pre_wrapped(&app, text, room),
+                    ref_pre_wrapped(text, room),
+                    "pre_wrapped {text:?} room={room}"
+                );
             }
         }
     }
