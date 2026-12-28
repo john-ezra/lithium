@@ -202,11 +202,13 @@ impl DiffView {
             |_, _, _| {},
             move |bounds, _, window, cx| {
                 this.update(cx, |shows, cx| {
-                    let (view, _) = shows.diff_parts();
+                    let (view, diff) = shows.diff_parts();
                     let scrolls = view.laid.is_some() && view.change.max_offset_for_scrollbar().y > px(0.);
                     let measured = (bounds, column, scrolls);
                     if (view.room, view.column, view.scrolls) != measured {
                         (view.room, view.column, view.scrolls) = measured;
+                        // Fewer files are listed in less room, and the chosen one is to be among them.
+                        view.reveal_file(diff);
                         cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 })
