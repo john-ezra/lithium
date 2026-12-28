@@ -142,7 +142,7 @@ impl Settings {
         }
         let shown = self.window.show(lines.len(), room, None);
         let scope = if room < lines.len() { "PgUp/PgDn" } else { "" };
-        self.scope.set_text(scope);
+        self.scope.set(scope, false);
         self.title.set_text(cut_end(app, &review.title, fit.inside.saturating_sub(scope.len() + 1)));
         self.notice.visible(false);
         self.rows.clear();
@@ -157,7 +157,7 @@ mod tests {
     use crate::Interface;
     use crate::reopen::{Found, Left, Replace, Wanted};
     use crate::testing::{
-        TestDirectory, in_settings, machine_requests, mark, next_interface, screen_of_height, settled,
+        TestDirectory, choose_value, in_settings, machine_requests, mark, next_interface, screen_of_height, settled,
     };
     use lithium_client::link::MachinesReply;
     use lithium_protocol::machines::{
@@ -207,7 +207,7 @@ mod tests {
     }
 
     fn in_updates(app: &TestApp) {
-        in_settings(app, &["Updates"]);
+        in_settings(app, &["Group", "Group updates"]);
         let members = vec![other()];
         reply(
             app,
@@ -224,9 +224,8 @@ mod tests {
         release(app, Some("Other"), ReleaseAction::Status, running("1.0.0"));
     }
 
-    /// The page opens on the first of the buttons that check, and the one beside it checks every machine.
     fn check_all(app: &TestApp) {
-        app.press("right");
+        mark(app, "Check all machines");
         app.press("enter");
     }
 
@@ -285,15 +284,9 @@ mod tests {
     #[test]
     fn enter_at_another_channel_of_a_machine_switches_that_machine_alone() {
         let (app, _) = screen_of_height(36);
-        in_updates(&app);
-        // Under the buttons that check come the row that reopens Lithium and then this machine's channel, the mark
-        // at the one in force.
-        settled(&app);
-        app.press("down");
-        app.press("down");
-        app.press("right");
-        app.press("enter");
-        settled(&app);
+        in_settings(&app, &["This machine", "Updates"]);
+        release(&app, None, ReleaseAction::Status, running("1.0.0"));
+        choose_value(&app, "Release channel", "Dev");
         let switched: Vec<_> = machine_requests()
             .into_iter()
             .filter_map(|(_, request)| match request {
@@ -312,7 +305,7 @@ mod tests {
         in_updates(&app);
         check_all(&app);
         release(&app, None, ReleaseAction::Check, offered(1));
-        mark(&app, "All machines");
+        mark(&app, "Update all ready machines");
         app.press("enter");
         release(&app, Some("Other"), ReleaseAction::Check, offered(2));
         app.press("right");
@@ -337,10 +330,9 @@ mod tests {
         release(&app, None, ReleaseAction::Check, running("1.0.0"));
         release(&app, Some("Other"), ReleaseAction::Check, running("1.0.0"));
         assert!(!settled(&app).contains("1.1.0"));
-        app.press("esc");
-        app.press("esc");
+        (0..3).for_each(|_| app.press("esc"));
 
-        in_settings(&app, &["Updates"]);
+        in_settings(&app, &["Group", "Group updates"]);
         release(&app, Some("Other"), ReleaseAction::Status, running("1.1.0"));
 
         let shown = settled(&app);
@@ -361,7 +353,7 @@ mod tests {
         in_updates(&app);
         check_all(&app);
         release(&app, None, ReleaseAction::Check, offered(1));
-        mark(&app, "All machines");
+        mark(&app, "Update all ready machines");
         app.press("enter");
         app.press("right");
         app.press("enter");

@@ -1,4 +1,4 @@
-use super::{Daemons, Machine, Settings, Showing, hosts};
+use super::{Daemons, Machine, Section, Settings, Showing, hosts};
 use gpui::{App, Context, Keystroke};
 use lithium_client::client::{Client, Outcome, Ticket};
 use lithium_client::data::SendId;
@@ -52,7 +52,7 @@ pub(super) fn agent(cx: &App) -> Option<(Machine, String)> {
 
 impl Settings {
     pub(super) fn follow_logins(&mut self, cx: &App) {
-        if self.page == Some(super::Section::Accounts) && self.within.is_none() {
+        if self.visible && self.page.is_some_and(Section::is_accounts) && self.within.is_none() {
             self.logins.follow(&hosts(cx), &mut SigningIn::new(cx));
         }
     }

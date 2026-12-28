@@ -256,9 +256,8 @@ impl Agents {
         let registry = self.read();
         if let Some(entry) = registry.agents.get(agent).filter(|entry| !entry.enabled()) {
             let connection = entry.launching.as_ref().and_then(LaunchSetup::not_offered);
-            return connection.unwrap_or_else(|| {
-                format!("Check the provider for \"{agent}\" in Settings > Providers on this machine.")
-            });
+            return connection
+                .unwrap_or_else(|| format!("Open Providers in the machine’s settings to check \"{agent}\"."));
         }
         if let Some(name) = Account::label_from_id(agent) {
             return format!("The {name} was removed. Choose another agent.");

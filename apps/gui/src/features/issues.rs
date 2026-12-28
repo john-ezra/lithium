@@ -1,7 +1,7 @@
 //! Issues, Alt+I and `/issues`, as the terminal interface shows them: how the page's machine's connection to Linear
 //! stands, the open issues of the teams each project is bound to, a team bound or let go for the page's project, and an
-//! issue linked to the page's thread, which its details then list, or started in a new thread. Settings > Source
-//! control & issues opens it at the personal API key that connects the group, typed into a field that draws only a dot
+//! issue linked to the page's thread, which its details then list, or started in a new thread. Settings > Group > Linear
+//! opens it at the personal API key that connects the group, typed into a field that draws only a dot
 //! for each character, which no text field, and so no field's undo, selection or clipboard, ever sees, and which is
 //! cleared as it is sent and as the dialog opens or goes. What it shows, what its keys do and every word said are the
 //! client library's, in [`lithium_client::issues`]; this draws them.
@@ -263,7 +263,9 @@ impl View for Issues {
 
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
         self.let_go(cx);
-        self.state.open(Showing::global(cx).machine(), matches!(opening, Opening::LinearKey));
+        let key = matches!(opening, Opening::LinearKey);
+        let on = if key { Machine::HERE } else { Showing::global(cx).machine() };
+        self.state.open(on, key);
         self.send(Awaited::Status, LinearAsk::Status, cx);
         self.list.reset(false);
         window.focus(&self.focus, cx);

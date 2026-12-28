@@ -38,6 +38,7 @@ pub struct Palette {
     palette: search::Palette,
     /// The command that showed it, which puts it away run again.
     by: Command,
+    from_settings: bool,
     input: Entity<InputState>,
     /// The search asked of the daemon and not yet answered.
     asked: Option<Ticket>,
@@ -248,6 +249,7 @@ impl View for Palette {
             return false;
         }
         match keystroke.key.as_str() {
+            "escape" if self.from_settings => cx.emit(Ask::PutUp(Opening::Plain(DialogKind::Settings))),
             "escape" => cx.emit(Ask::Close),
             "enter" => self.choose(cx),
             "up" => {
@@ -297,22 +299,30 @@ impl View for Palette {
     }
 
     fn opened(&mut self, opening: &Opening, window: &mut Window, cx: &mut Context<Self>) {
-        let Opening::Palette(by, offered, here) = opening else { return };
-        self.by = *by;
-        self.palette = match by {
-            Command::Keys => search::Palette::keys(here.clone(), &keys::bindings(cx)),
-            _ => {
+        self.from_settings = *opening == Opening::Keybindings;
+        self.by = match opening {
+            Opening::Palette(by, ..) => *by,
+            _ => Command::Keys,
+        };
+        self.palette = match opening {
+            Opening::Keybindings => {
+                let here = search::KeysOrigin { heading: "Settings", own: Vec::new() };
+                search::Palette::keys(here, &keys::bindings(cx))
+            }
+            Opening::Palette(Command::Keys, _, here) => search::Palette::keys(here.clone(), &keys::bindings(cx)),
+            Opening::Palette(_, offered, _) => {
                 // Settings' pages are listed where Settings can open, as the terminal lists them.
                 let settings =
                     offered.iter().any(|offered| offered.command == Command::Settings && offered.unavailable.is_none());
                 let pages = if settings { Section::searched() } else { Vec::new() };
                 search::Palette::search(offered.clone(), pages, Showing::global(cx).page().thread())
             }
+            _ => return,
         };
         self.asked = None;
         let asks = self.palette.asks();
         // The list of commands is search with what lists the commands alone typed already.
-        let typed = if *by == Command::Commands { search::ACTIONS_ONLY } else { "" };
+        let typed = if self.by == Command::Commands { search::ACTIONS_ONLY } else { "" };
         self.palette.typed(typed);
         self.input.update(cx, |input, cx| {
             input.set_value(typed, window, cx);
@@ -336,6 +346,7 @@ impl Feature for Palette {
         Self {
             palette: search::Palette::search(Vec::new(), Vec::new(), None),
             by: Command::Palette,
+            from_settings: false,
             input,
             asked: None,
             typed: 0,

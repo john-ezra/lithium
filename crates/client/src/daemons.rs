@@ -2005,6 +2005,12 @@ impl Daemons {
     pub fn forget(&mut self, machine: Machine) {
         self.unsent.forget_machine(machine);
         self.each.remove(&machine);
+        self.retire(machine);
+    }
+
+    /// Stop offering this member without discarding open threads or their drafts. A member that returns
+    /// must get a fresh link, even when the name is the same.
+    pub(crate) fn retire(&mut self, machine: Machine) {
         self.forget_workspace(machine);
         self.machines.forget(machine);
     }

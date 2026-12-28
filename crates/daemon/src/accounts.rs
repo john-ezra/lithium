@@ -27,8 +27,8 @@ const LONGEST_ID: usize = 64;
 
 pub(crate) fn sign_in_again(provider: &str) -> String {
     format!(
-        "{provider} needs you to sign in. Choose Agent > Sign in, or select this conversation's machine and account \
-         in Settings > Accounts. Then send your message again."
+        "{provider} needs you to sign in. Choose Agent > Sign in, or choose this conversation's machine in Settings \
+         and open Accounts. Then send your message again."
     )
 }
 
@@ -144,7 +144,7 @@ impl LaunchState {
             return Err(removed(name));
         }
         if !*self.provider.borrow() {
-            return Err("Enable this thread's provider in Settings > Providers on its machine.".into());
+            return Err("Enable this thread's provider in the machine’s settings.".into());
         }
         Ok(())
     }

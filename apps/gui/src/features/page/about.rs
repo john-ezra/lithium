@@ -70,7 +70,13 @@ pub fn about(side_chat: Option<ThreadAt>, updates_found: usize, cx: &App) -> Vec
         down::not_loaded(&list.not_loaded[machine], home.as_deref(), named.as_deref())
     });
     let updates = (updates_found > 0).then(|| {
-        let key = key(Command::Updates).unwrap_or_else(|| "Settings > Updates".to_owned());
+        let key = key(Command::Updates).unwrap_or_else(|| {
+            if super::super::settings::group_updates(cx) {
+                "Settings > Group > Group updates".to_owned()
+            } else {
+                "Settings > This machine > Updates".to_owned()
+            }
+        });
         (settings::found(updates_found, &key).0, Tone::Accent)
     });
     link.into_iter().chain(not_listed.map(|said| (said, Tone::Error))).chain(updates).collect()

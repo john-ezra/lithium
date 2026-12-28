@@ -12,7 +12,7 @@ use lithium_client::daemons::MachinesListed;
 use lithium_client::data::ReleaseAction;
 use lithium_client::link::Outage;
 use lithium_client::revision::Revision;
-use lithium_client::settings::{Manage, Releases, Scope};
+use lithium_client::settings::{Manage, Releases, Scope, UpdateTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -106,14 +106,6 @@ impl Updates {
         self.model.lines(&DesktopFit, (preferences::startup_check(cx), set_startup))
     }
 
-    pub fn detail_title(&self) -> Option<String> {
-        self.model.detail_title().map(|name| crate::look::one_line(&name))
-    }
-
-    pub fn back(&mut self) -> Option<Manage> {
-        self.model.back()
-    }
-
     /// Whether the rules asked for the app to be replaced with the one installed here, once.
     pub fn reopen_asked(&mut self) -> bool {
         std::mem::take(&mut self.reopen)
@@ -146,21 +138,15 @@ impl Updates {
         }
     }
 
-    /// The page opens: the versions are read again, and what the check as the app opened found is reviewed, its
-    /// install marked, as the terminal interface's page does.
-    pub fn entered(&mut self, cx: &App) -> Option<Manage> {
-        let marked = self.model.review();
-        self.with(cx, |model, releasing| model.run(Manage::Enter, releasing));
-        marked
-    }
-
-    /// Opened by its own key: what the check as the app opened found is reviewed, and else every machine is checked
-    /// for a newer release. The install to mark, where there is one.
-    pub fn opened(&mut self, cx: &App) -> Option<Manage> {
-        let marked = self.model.review();
-        self.with(cx, |model, releasing| match marked {
-            Some(_) => model.run(Manage::Enter, releasing),
-            None => model.look(releasing),
+    /// The shortcut runs a fresh check unless there is already an update to review.
+    pub fn open(&mut self, target: UpdateTarget, check: bool, cx: &App) -> Option<Manage> {
+        let marked = self.model.review(target);
+        self.with(cx, |model, releasing| {
+            if check && marked.is_none() {
+                model.look(releasing);
+            } else {
+                model.run(Manage::Enter, releasing);
+            }
         });
         marked
     }
@@ -170,11 +156,6 @@ impl Updates {
         if let Some(scope) = preferences::refresh_startup_check(cx) {
             self.with(cx, |model, releasing| model.check_on_startup(scope, releasing));
         }
-    }
-
-    /// The page of one other machine, as the machines page opens it.
-    pub fn show_machine(&mut self, machine: String) {
-        self.model.show_machine(machine);
     }
 
     /// How many machines the check as the app opened found an update for, where that moved since it was last told.

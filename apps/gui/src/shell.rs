@@ -25,7 +25,7 @@ use crate::Places;
 use crate::daemons::{self, Daemons, Told};
 use crate::feature::{Features, Heard, Opening, Place, Registered};
 use crate::features;
-use crate::frame::{EDGE, Frame};
+use crate::frame::{self, EDGE, Frame};
 use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
     PageLayer, Routed, Shown, Stack, entry_of,
@@ -38,8 +38,8 @@ use confirming::{Asker, Confirming};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, Div, EntityId, FocusHandle, InputPreference,
     InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, WeakFocusHandle, Window,
-    WindowBounds, WindowOptions, deferred, div, prelude::*, px, size,
+    ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, WeakFocusHandle, Window, WindowBounds,
+    WindowOptions, deferred, div, prelude::*, px, size,
 };
 use lithium_client::agents::thread_title;
 use lithium_client::daemons::Page;
@@ -53,7 +53,7 @@ use navigation::Navigation;
 use routing::{Hearing, Seen};
 use std::path::Path;
 
-/// How far down the window what shows over everything starts: a dialog, a confirmation, or the leader's list.
+/// How far down the window most dialogs, confirmations and the leader's list start.
 const OVER_FROM: Pixels = px(104.);
 
 /// Opens the window, on the machine named `on` where one is, and once the library has started, what `request` asks.
@@ -66,7 +66,7 @@ pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) 
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some("Lithium".into()), ..Default::default() }),
+        titlebar: Some(frame::title_bar()),
         window_min_size: Some(size(px(480.), px(320.))),
         ..crate::launcher::window(cx)
     };
@@ -80,13 +80,20 @@ pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) 
     cx.activate(true);
 }
 
+#[derive(PartialEq, Eq)]
+enum DialogLayout {
+    Standard,
+    Centered,
+    /// On first launch the empty workspace stays out of view until setup ends.
+    Welcome,
+}
+
 pub struct Shell {
     features: Features,
     frame: Frame,
     /// The dialog shown over everything.
     dialog: Option<DialogKind>,
-    /// On first launch the empty workspace stays out of view until setup ends.
-    welcoming: bool,
+    dialog_layout: DialogLayout,
     /// The column with the keys, as Alt and an arrow or a click gives them.
     column: Option<Column>,
     /// The keys pressed since the leader, until one of them runs something.
@@ -152,7 +159,7 @@ impl Shell {
             features,
             frame: Frame::new(state),
             dialog: None,
-            welcoming: false,
+            dialog_layout: DialogLayout::Standard,
             column: None,
             led: None,
             down: None,
@@ -295,9 +302,13 @@ impl Shell {
     /// The client library routes the key down what is up, as it does for the terminal interface. A command it runs
     /// runs here; a key no layer takes goes on to what GPUI has focused, which types it. A confirmation takes every key,
     /// then the leader and each key after it, and a key the platform says types a character, as AltGr does on many
-    /// layouts, is typed.
+    /// layouts, is typed. On a Mac the key of an item in the menu bar is the menu's, ahead of all of these.
     fn pressed(&mut self, event: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let keystroke = &event.keystroke;
+        #[cfg(target_os = "macos")]
+        if crate::menu::takes(keystroke) {
+            return false;
+        }
         let repeat = self.down.as_ref() == Some(keystroke);
         self.down = Some(keystroke.clone());
         if self.workspace.touched() {
@@ -499,9 +510,8 @@ impl Shell {
         match owner {
             Owner::Shell => self.run_own(command, window, cx),
             owner => {
-                // The list asks for a folder or a name in place, so run from the page it shows, with the keys, first.
-                let asks_in_place = matches!(command, Command::AddProject | Command::RenameProject);
-                if owner == Owner::List && asks_in_place && self.column != Some(Column::Threads) {
+                // Project renaming still takes place in the list.
+                if owner == Owner::List && command == Command::RenameProject && self.column != Some(Column::Threads) {
                     self.show_threads(window, cx);
                 }
                 if let Some(view) = answers.and_then(|answers| self.answered(answers, command, cx)) {
@@ -562,17 +572,22 @@ impl Shell {
         let Some(dialog) = self.dialog_view(kind) else { return };
         dialog.opened(&opening, window, cx);
         self.dialog = Some(kind);
-        self.welcoming = match opening {
-            Opening::Welcome { first: true, .. } | Opening::ResumeSetup | Opening::Plain(DialogKind::Welcome) => true,
-            Opening::Pairing(_) => crate::preferences::setup(cx) == Some(lithium_client::welcome::Setup::Welcome),
-            _ => false,
+        self.dialog_layout = match opening {
+            Opening::ProjectMachine(_) | Opening::ProjectFolder { .. } => DialogLayout::Centered,
+            Opening::Welcome { first: true, .. } | Opening::ResumeSetup | Opening::Plain(DialogKind::Welcome) => {
+                DialogLayout::Welcome
+            }
+            Opening::Pairing(_) if crate::preferences::setup(cx) == Some(lithium_client::welcome::Setup::Welcome) => {
+                DialogLayout::Welcome
+            }
+            _ => DialogLayout::Standard,
         };
         self.give_keys(window, cx);
     }
 
     /// The dialog shown goes, hearing that it does.
     fn put_away_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.welcoming = false;
+        self.dialog_layout = DialogLayout::Standard;
         if let Some(dialog) = self.dialog.take().and_then(|kind| self.dialog_view(kind)) {
             dialog.put_away(window, cx);
         }
@@ -724,9 +739,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// A column, drawn as a cached view, so that it is drawn again only as it says it moved, and under it the projects
-    /// column's keys while it has them, and its buttons. The projects column keeps the window's margin about all of
-    /// it; the details column's view keeps its own.
+    /// The shell adds the margin, prompt keys and buttons around Projects. Details keeps its own margin.
     fn column(&self, column: Column, wide: Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let place = match column {
             Column::Threads => Place::Threads,
@@ -827,11 +840,11 @@ impl Shell {
         };
         let shown = self.with_keys(shown, window, cx);
         let base = Look::global(cx).tones.base;
+        let centered = self.confirming.is_none() && self.dialog_layout == DialogLayout::Centered;
         let layer = parts::shade("layer", shown, cx)
-            .when(self.welcoming, |layer| layer.bg(base))
-            .pt(OVER_FROM)
-            .px(MARGIN)
-            .pb(MARGIN)
+            .when(self.dialog_layout == DialogLayout::Welcome, |layer| layer.bg(base))
+            .p(MARGIN)
+            .map(|layer| if centered { layer.items_center() } else { layer.pt(OVER_FROM) })
             .when(self.covers(), |layer| layer.p_0().items_stretch())
             .on_click(cx.listener(|shell, _, window, cx| {
                 if shell.confirming.is_some() {
@@ -877,11 +890,22 @@ impl Render for Shell {
             .filter(|(shows, ..)| *shows)
             .map(|(_, column, seam)| self.divider(column, seam, cx).into_any_element())
             .collect::<Vec<_>>();
+        // macOS drags the window by the strip itself, and leaves a double click there to the app to hand back.
+        let top = frame::top(window);
+        let strip = (top > px(0.)).then(|| {
+            div().id("top").flex_none().h(top).on_click(|click, window, _| {
+                if click.click_count() == 2 {
+                    window.titlebar_double_click();
+                }
+            })
+        });
         div()
             .id("shell")
             .track_focus(&self.own)
             .size_full()
             .relative()
+            .flex()
+            .flex_col()
             .bg(base)
             .text_color(colors.foreground)
             .font_family(sans)
@@ -922,8 +946,8 @@ impl Render for Shell {
                     cx.notify();
                 }
             }))
-            .child(row)
-            .children(dividers)
+            .children(strip)
+            .child(div().flex_1().min_h_0().relative().child(row).children(dividers))
             .children(self.layer(window, cx))
             .children(self.led_list(window, cx))
     }

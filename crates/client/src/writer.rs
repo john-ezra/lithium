@@ -205,7 +205,7 @@ impl WriterPicker {
         ));
         let selected = offer.agent();
         if offer.writers.is_empty() {
-            rows.push(Row::Said("Enable a provider in Settings > Providers.".to_owned()));
+            rows.push(Row::Said("Enable a provider in the selected machine’s settings.".to_owned()));
         } else {
             rows.push(Row::Heading("Override for all conversations on this machine".to_owned()));
             for agent in &offer.writers {
