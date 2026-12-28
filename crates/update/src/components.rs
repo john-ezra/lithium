@@ -8,6 +8,9 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+/// The file in a set that records its packages, each in a row, under the release they came from.
+pub(crate) const RECORD: &str = "components";
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Components {
     pub channel: Channel,
@@ -22,7 +25,7 @@ pub struct Components {
 
 impl Components {
     pub fn read(folder: &Path) -> Result<Option<Self>, String> {
-        match std::fs::read_to_string(folder.join("components")) {
+        match std::fs::read_to_string(folder.join(RECORD)) {
             Ok(text) => Self::parse(text).map(Some),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("Cannot read the installed packages: {e}")),
@@ -133,6 +136,7 @@ impl Installer {
     /// package, which gives every program one version.
     pub fn components(&self) -> Result<Option<Components>, String> {
         match self {
+            Self::App { app } => Components::read(&app.join(crate::RESOURCES)),
             Self::Mise { .. } => Ok(None),
             Self::MisePackages { installs, .. } => mise::installed(installs).map(Some),
             Self::Script { versions, .. } => Components::read(&crate::set(versions)?.1),
@@ -161,8 +165,10 @@ impl Installer {
     }
 
     fn script_command(&self, action: &str, channel: Channel) -> Result<Command, String> {
-        let Self::Script { versions, script } = self else {
-            return Err("Use the installer to migrate this installation first".into());
+        let (versions, script) = match self {
+            Self::Script { versions, script } => (versions, script),
+            Self::App { .. } => return Err(crate::NO_APP_UPDATE.into()),
+            _ => return Err("Use the installer to migrate this installation first".into()),
         };
         let mut command = Command::new("sh");
         command.arg(script).arg(action).arg(match channel {

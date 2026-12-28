@@ -3238,6 +3238,7 @@ name = "lithium-update"
 version = "0.0.0"
 dependencies = [
  "lithium-protocol",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

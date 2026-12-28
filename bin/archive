@@ -15,9 +15,12 @@ if [ "$(uname -s)" = Darwin ]; then
         echo "package: LITHIUM_MAC_SIGN_IDENTITY is not set, so the programs are signed ad hoc" >&2
         set -- --sign -
     fi
-    # A package's code is its libraries, the bare programs in bin, and its apps, signed in that order because an app's
-    # signature seals the library inside it. A link in bin leads to a program that an app's signature covers.
-    code=$(find "$root" -type f -name '*.dylib'; find "$root/bin" -type f; find "$root" -type d -name '*.app')
+    # A package's code is its libraries, the bare programs in each bin, and its apps, signed in that order because an
+    # app's signature seals what is inside it: a library, and in the whole app the other packages' programs and the
+    # daemon's own app, so an app inside another is signed first. A link in bin leads to a program that an app's
+    # signature covers.
+    code=$(find "$root" -type f -name '*.dylib'; find "$root" -type f -path '*/bin/*'
+        find -d "$root" -type d -name '*.app')
     while IFS= read -r item; do
         case "$item" in
             *.dylib) codesign --force "$@" "$item" ;;
@@ -39,8 +42,8 @@ CODE
     elif [ -z "$profile" ]; then
         echo "package: signed with a Developer ID but not notarized, as LITHIUM_MAC_NOTARY_PROFILE is not set" >&2
     else
-        # A bare program cannot be stapled, and neither is an app, so macOS fetches each ticket from Apple when it
-        # first checks the file. Apple reads the whole package and notarizes the code it finds there.
+        # A bare program cannot be stapled, so macOS fetches its ticket from Apple when it first checks the file.
+        # Apple reads the whole package and notarizes the code it finds there.
         submission=$(mktemp -d "$work/notarize.XXXXXXXX")
         trap 'rm -rf "$submission"' EXIT
         ditto -c -k "$root" "$submission/archive.zip"
@@ -55,6 +58,10 @@ CODE
             exit 1
         fi
         echo "package: notarized, submission $(printf '%s' "$result" | plutil -extract id raw -o - -)" >&2
+        # An app at the top of its package is one a person opens, perhaps with no network, so it carries its ticket.
+        for app in "$root"/*.app; do
+            [ ! -d "$app" ] || xcrun stapler staple "$app" >&2
+        done
     fi
 fi
 

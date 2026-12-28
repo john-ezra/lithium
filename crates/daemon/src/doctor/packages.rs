@@ -7,6 +7,9 @@ use std::process::Stdio;
 use tokio::process::Command;
 use tokio::time::timeout;
 
+/// The Mac app is one sealed thing, so a fault in any part of it is put right by another copy of the whole.
+const REPLACE_APP: &str = "Replace the Lithium app with a new copy.";
+
 pub(super) async fn check(report: &mut Report) {
     let Ok(program) = std::env::current_exe().and_then(canonical) else {
         report.problem("Cannot locate this copy of lithiumd.", "Check the command that started it.");
@@ -16,28 +19,39 @@ pub(super) async fn check(report: &mut Report) {
         line("Info", &format!("Standalone program  {}", program.display()));
         return;
     };
-    let manifest = match &installer {
-        Installer::Script { .. } => {
-            let remedy = "Check which lithiumd is on PATH. Restore the matching version set from backup if damaged.";
+    // Where an owner keeps a record of its packages, and how a damaged installation is put right. mise keeps none.
+    let recorded = match &installer {
+        Installer::Script { .. } => Some((
+            "versions/current/components",
+            "Check which lithiumd is on PATH. Restore the matching version set from backup if damaged.",
+        )),
+        Installer::App { app } => {
+            line("Info", &format!("Lithium app  {}", app.display()));
+            Some(("the app", REPLACE_APP))
+        }
+        Installer::MisePackages { .. } => None,
+        Installer::Mise { .. } => return,
+    };
+    let manifest = match recorded {
+        Some((record, repair)) => {
             let installed = match installer.components() {
                 Ok(Some(installed)) => installed,
                 _ => {
-                    report
-                        .problem("Cannot read a compatible set of packages from versions/current/components.", remedy);
+                    report.problem(&format!("Cannot read a compatible set of packages from {record}."), repair);
                     return;
                 }
             };
             if installed.daemon() != PACKAGE_VERSION
                 || (installed.threads, installed.machines) != (PROTOCOL_VERSION, MACHINES_VERSION)
             {
-                report.problem("This lithiumd does not match the installed package information.", remedy);
+                report.problem("This lithiumd does not match the installed package information.", repair);
             }
             Some(installed)
         }
-        Installer::MisePackages { .. } => None,
-        Installer::Mise { .. } => return,
+        None => None,
     };
-    let bin = manifest.as_ref().and_then(|_| command_folder());
+    // Only the install script links its commands into a folder of the user's.
+    let bin = matches!(installer, Installer::Script { .. }).then(command_folder).flatten();
     let without_desktop =
         format!("Run '{} uninstall --desktop' to remove just the desktop app, then reinstall it.", command_name());
     for name in PROGRAMS {
@@ -46,6 +60,7 @@ pub(super) async fn check(report: &mut Report) {
             continue;
         }
         let remedy = match name {
+            _ if matches!(installer, Installer::App { .. }) => REPLACE_APP,
             _ if manifest.is_none() => "Check your mise selection and reinstall the affected Lithium tool with mise.",
             // `lithium` may not start.
             "lithium" => "Run 'lithiumd uninstall --tui' to remove just the terminal app, then reinstall it.",
