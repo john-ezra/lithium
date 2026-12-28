@@ -138,12 +138,14 @@ fn off_path(bin: &Path, name: &str) {
     }
     let shell = std::env::var_os("SHELL").map(PathBuf::from);
     let add = match shell.as_deref().and_then(Path::file_name).and_then(|shell| shell.to_str()) {
-        Some("zsh") => format!("Add this line to ~/.zshrc: export PATH=\"$PATH:{}\"", bin.display()),
-        Some("fish") => format!("Run: fish_add_path --append --path {}", bin.display()),
-        _ => format!("Add {} to PATH in the startup file of your shell.", bin.display()),
+        Some("zsh") => {
+            format!("Add this line to ~/.zshrc, then open a new terminal: export PATH=\"$PATH:{}\"", bin.display())
+        }
+        Some("fish") => format!("Run this, then open a new terminal: fish_add_path --append --path {}", bin.display()),
+        _ => format!("Add {} to PATH in the startup file of your shell, then open a new terminal.", bin.display()),
     };
     line("Info", &format!("{} is not on PATH, so a terminal does not find {name} by name.", bin.display()));
-    line("", &format!("{add} Then open a new terminal."));
+    line("", &add);
 }
 
 async fn package(path: &Path, name: &str, expected: Option<&str>) -> Result<String, String> {
