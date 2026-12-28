@@ -296,7 +296,7 @@ impl<T: Copy + Eq> Environment<T> {
 
     fn edit(&mut self, edit: Edit, cursor: &mut Option<Edit>) -> Result<Option<EnvironmentAction>, &'static str> {
         if self.dirty() && matches!(edit, Edit::Checkout | Edit::Secret | Edit::Refresh) {
-            return Err("Save the changes first, or press Esc to cancel.");
+            return Err("Save or discard your changes first.");
         }
         if matches!(edit, Edit::Open(_) | Edit::Refresh) {
             return Ok(Some(EnvironmentAction::Inspect));
@@ -397,7 +397,7 @@ impl<T: Copy + Eq> Environment<T> {
         if self.dirty() {
             hints.push(Hint::control("ctrl+s", "save"));
         }
-        hints.push(Hint::own("esc", if self.dirty() { "cancel" } else { "back" }));
+        hints.push(if self.dirty() { Hint::control("esc", "discard changes") } else { Hint::own("esc", "back") });
         hints.push(Hint::own("↑↓", "move"));
         hints
     }
@@ -446,7 +446,7 @@ impl<T: Copy + Eq> Environment<T> {
         }
         let dirty = self.dirty();
         if dirty {
-            lines.push(choice(Edit::Save, "Save changes", "Esc cancels this draft", false));
+            lines.push(choice(Edit::Save, "Save changes", "Unsaved changes", false));
         } else {
             lines.push(choice(Edit::Refresh, "Refresh", "Check files and sync status", false));
         }
@@ -470,7 +470,7 @@ impl<T: Copy + Eq> Environment<T> {
         }
         lines.push(Line::Heading("Private files".into()));
         let help = if status.grouped {
-            "Enter shares a file. L keeps a separate copy on this machine."
+            "Selected files are shared across participating machines. A local copy stays on this machine."
         } else {
             "Selected files are included in new worktrees on this machine."
         };

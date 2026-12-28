@@ -4,7 +4,7 @@
 //! pause, draws the rows, and carries out the key chosen.
 
 use super::map::{self, About};
-use super::route::{Shown, led};
+use super::route::{Shown, key_runs, led};
 use super::table::Command;
 use super::{Hint, Key, KeyCode, KeyResolution, Keys, Modifiers, Shortcut};
 use crate::search::capitalized;
@@ -14,7 +14,7 @@ use std::time::Duration;
 pub const PAUSE: Duration = Duration::from_millis(200);
 
 /// A list longer than this takes a second column where there is room for one.
-pub const TALLEST: usize = 12;
+pub const TALLEST: usize = 13;
 
 /// The most columns a list is drawn in.
 pub const MOST_COLUMNS: usize = 3;
@@ -65,7 +65,7 @@ pub fn choices<P: Copy + PartialEq>(
         let here: Vec<Key> = after.iter().copied().chain([listed.key]).collect();
         if let Some(list) = listed.opens {
             let inside = live(keys, &here, shown) || own().any(|((_, steps), _)| steps.keys().starts_with(&here));
-            // Every row of the first list opens one. Under a thing, a row that does is told from its actions.
+            // Under a thing, distinguish a list from an action.
             let title = if after.is_empty() { list.title.to_owned() } else { format!("{}…", list.title) };
             choices.push(Choice { key: listed.key, title, does: Does::Opens, works: inside });
             continue;
@@ -92,6 +92,30 @@ pub fn choices<P: Copy + PartialEq>(
             Some(taken) if taken.works => {}
             Some(idle) => *idle = choice,
             None => choices.push(choice),
+        }
+    }
+    if after.is_empty() {
+        // A direct key is useful here only if it works on its own, and never takes a key from the list.
+        for (command, label) in [(Command::Commands, "Command palette"), (Command::Palette, "Search everything")] {
+            let works = |shortcut| {
+                let Shortcut::Key(key) = shortcut else { return false };
+                !matches!(key.code(), KeyCode::Escape | KeyCode::Tab)
+                    && !choices.iter().any(|choice| choice.key == key)
+                    && key_runs(keys, shortcut, command, shown)
+            };
+            if let Some(Shortcut::Key(key)) = keys.effective(command, works) {
+                let title = match command {
+                    Command::Commands if from_commands => "Close commands",
+                    _ if closes == Some(command) => "Close search",
+                    _ => label,
+                };
+                choices.push(Choice {
+                    key,
+                    title: title.to_owned(),
+                    does: Does::Runs(Shortcut::Key(key), command),
+                    works: true,
+                });
+            }
         }
     }
     choices

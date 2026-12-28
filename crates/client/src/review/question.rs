@@ -294,7 +294,7 @@ pub fn typed_char(key: &Press) -> Option<char> {
 /// For what is shown and marked, as opencode's form names them.
 pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
     let single = single(questions);
-    let tab = (!single).then(|| Hint::own("⇆", "tab"));
+    let tab = (!single).then(|| Hint::control("tab", "next"));
     let enter = |does| Some(Hint::control("enter", does));
     let hints = match call.question(questions) {
         None => [tab, enter("submit"), Some(BACK), None],
@@ -307,14 +307,14 @@ pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
             [tab, enter(does), Some(BACK), None]
         }
         Some(question) => {
-            let does = match call.mark().and_then(|at| rows(question).get(at).copied()) {
-                None => "choose",
-                Some(Row::Own) => "write",
-                Some(Row::Choice(_)) if question.several => "toggle",
-                Some(Row::Choice(_)) if single => "submit",
-                Some(Row::Choice(_)) => "confirm",
+            let choose = match call.mark().and_then(|at| rows(question).get(at).copied()) {
+                None => Some(Hint::own("enter", "choose")),
+                Some(Row::Own) => enter("write"),
+                Some(Row::Choice(_)) if question.several => enter("toggle"),
+                Some(Row::Choice(_)) if single => enter("submit"),
+                Some(Row::Choice(_)) => enter("confirm"),
             };
-            [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(BACK)]
+            [tab, Some(Hint::own("↑↓", "select")), choose, Some(BACK)]
         }
     };
     let mut hints: Vec<_> = hints.into_iter().flatten().collect();

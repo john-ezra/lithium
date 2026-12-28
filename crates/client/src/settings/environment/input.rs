@@ -133,7 +133,7 @@ impl Input {
                 rows.push(InputRow::Named(name.clone()));
                 rows.push(InputRow::Heading("Environment file".into()));
                 rows.push(InputRow::Field { typed: file, placeholder: Some(".env") });
-                rows.push(help("Press Enter for .env or choose an ignored .env.* or .dev.vars file."));
+                rows.push(help("The default is .env. You can also use an ignored .env.* or .dev.vars file."));
             }
             Self::Value { name, file, value } => {
                 rows.push(InputRow::Heading(name.clone()));

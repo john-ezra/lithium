@@ -33,7 +33,6 @@ pub type KeySection = (&'static str, Vec<KeyEntry>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeysOrigin {
     pub heading: &'static str,
-    /// Including those the keys line had no room for.
     pub own: Vec<Hint>,
 }
 

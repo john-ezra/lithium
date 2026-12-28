@@ -1,6 +1,6 @@
 //! A thread's changes since it started, or a turn's, as the changes pane shows them in every app, and the comments the
 //! user writes on their lines for the thread's next message: which turn's are read and when they are read again, what
-//! each of the pane's keys does, and what its bar and keys line say. The diff it shows is a [`DiffState`]; the
+//! each of the pane's keys does, and what its bar says. The diff it shows is a [`DiffState`]; the
 //! comment's text is in the app's own field.
 
 use crate::comments::Comment;
@@ -307,16 +307,14 @@ impl ChangesState {
     }
 
     /// The pane's own keys, the most useful first, as it shows in a pane `wide` or not, `scrolls` where the change
-    /// runs past its room and `reachable` where its daemon is. The app adds after them the table's keys it names: while
-    /// a comment is written, the key to the next pane; else the keys to the threads, to the terminal where the daemon
-    /// is reachable, and to the next pane.
+    /// runs past its room and `reachable` where its daemon is.
     pub fn hints(&self, wide: bool, scrolls: bool, reachable: bool) -> Vec<Hint> {
         if self.writing {
             return vec![Hint::control("enter", "comment"), Hint::NEWLINE, Hint::control("esc", "cancel")];
         }
         let own = self.diff.hints(wide, scrolls);
         let keys = [
-            Some(Hint::own("esc", if self.diff.marking() { "done" } else { "close" })),
+            Some(if self.diff.marking() { Hint::control("esc", "done") } else { Hint::own("esc", "close") }),
             own.file,
             own.way,
             (!self.turns.is_empty()).then_some(Hint::own("←→", "turn")),

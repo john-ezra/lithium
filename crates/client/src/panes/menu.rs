@@ -10,7 +10,7 @@ use crate::keys::{Command, Key, KeyCode, Modifiers, PaneDirection, Press};
 pub const RESIZE_STEP: u16 = 5;
 
 /// What the menu says while resizing by key.
-pub const RESIZING: &str = "Resize   ← ↑ ↓ →   shift ×5   enter done   esc cancel";
+pub const RESIZING: &str = "Resizing pane";
 
 /// Said where typing leaves no row.
 pub const NO_MATCHES: &str = "No matches";

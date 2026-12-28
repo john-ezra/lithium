@@ -439,7 +439,7 @@ impl<T: Copy + Eq> Adding<T> {
             lines.push(choice(Add::To(target.machine), &beginning(&target.name), "", at == self.to));
         }
         lines.push(Line::Heading("Folder".into()));
-        lines.push(choice(Add::Folder, &self.folder, "Enter changes it", false));
+        lines.push(choice(Add::Folder, &self.folder, "", false));
         if let Some(setup) = &self.offer.setup {
             lines.push(Line::Heading("Setup command".into()));
             lines.push(choice(Add::Setup, "Run it there", setup, self.sets_up));

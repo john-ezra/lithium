@@ -811,7 +811,11 @@ impl PullRequestState {
             None => {
                 let offered = self.offered(watch);
                 let hints = [
-                    Some(Hint::own("esc", label(self.marked.is_some(), "unmark", "close"))),
+                    Some(if self.marked.is_some() {
+                        Hint::control("esc", "unmark")
+                    } else {
+                        Hint::own("esc", "close")
+                    }),
                     offered.write.then(|| Hint::control("enter", label(self.marked.is_some(), "reply", "comment"))),
                     (!self.threads().is_empty()).then(|| Hint::own("tab", "review thread")),
                     offered.resolve.map(|resolve| Hint::control("s", label(resolve, "resolve", "unresolve"))),

@@ -16,7 +16,7 @@ use lithium_protocol::{Folder, FolderListing};
 use unicode_normalization::UnicodeNormalization;
 
 const LOADING: &str = "Loading folders...";
-const CREATES: &str = "Press Enter to create this folder and add it as a project.";
+const CREATES: &str = "Adding this project will create the folder.";
 const HEADING: &str = "Directories";
 
 /// Tiers of a name's rank by the part typed: whole, at its start, at a word's start, and inside it, with `APART` for

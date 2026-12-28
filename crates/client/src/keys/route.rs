@@ -211,7 +211,7 @@ pub fn for_the_list<P: Copy + PartialEq>(keys: &Keys, press: &Press, shown: &imp
 /// The key a palette or a keys view names for the command: the latest that a press would run it with where the keys
 /// are now.
 pub fn key_shown<P: Copy + PartialEq>(keys: &Keys, command: Command, shown: &impl Shown<P>) -> Option<String> {
-    keys.effective(command, |key| key_runs(keys, key, command, shown))
+    keys.effective(command, |key| key_runs(keys, key, command, shown)).map(|key| keys.label(key))
 }
 
 /// Whether this particular binding reaches the command, even if it has another, preferred shortcut.
