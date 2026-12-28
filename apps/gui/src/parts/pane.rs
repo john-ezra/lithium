@@ -3,12 +3,12 @@
 use crate::look::{HAIRLINE, HEAD, Look, MARGIN, UNIT, round};
 use gpui::{App, Div, IntoElement, ParentElement, Pixels, Styled, div, px};
 
-/// What a pane's edge tells of it.
+/// What the edge of a pane tells of it, or that of a field.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
     /// A hairline, as any panel's.
     Rest,
-    /// It has the keys, among several panes.
+    /// It has the keys: a pane among several, or a field.
     Keyed,
     /// Something in it waits on the user.
     Asking,

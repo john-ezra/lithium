@@ -16,7 +16,7 @@ use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{HAIRLINE, LINE, Look, MARGIN, UNIT, one_line, tone};
-use crate::parts::{self, Lit};
+use crate::parts::{self, Edge, Lit};
 use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
@@ -557,7 +557,8 @@ impl PullRequest {
     /// The field a comment or reply is written in, titled with what it replies on.
     fn writing(&self, window: &Window, cx: &App) -> impl IntoElement {
         let on: SharedString = self.state.writing_title(&line).unwrap_or_default().into();
-        let field = parts::field(self.writing.focus_handle(cx).is_focused(window), cx)
+        let keyed = self.writing.focus_handle(cx).is_focused(window);
+        let field = parts::field(if keyed { Edge::Keyed } else { Edge::Rest }, cx)
             .px(UNIT / 2.)
             .pt(UNIT * 2.)
             .pb(UNIT / 2.)

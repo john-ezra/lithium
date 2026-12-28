@@ -11,7 +11,7 @@ use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::look::{LINE, Look, TEXT, UNIT};
-use crate::parts;
+use crate::parts::{self, Edge};
 use crate::selecting;
 use crate::shown::Showing;
 use gpui::{
@@ -313,7 +313,8 @@ impl Changes {
     /// The comment's field, titled with the lines it is on.
     fn writing(&self, window: &Window, cx: &App) -> impl IntoElement {
         let on: SharedString = format!("Comment on {}", self.state.writing_on()).into();
-        let field = parts::field(self.comment.focus_handle(cx).is_focused(window), cx)
+        let keyed = self.comment.focus_handle(cx).is_focused(window);
+        let field = parts::field(if keyed { Edge::Keyed } else { Edge::Rest }, cx)
             .px(UNIT / 2.)
             .pt(UNIT * 2.)
             .pb(UNIT / 2.)
