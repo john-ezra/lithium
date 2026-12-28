@@ -62,12 +62,14 @@ icons! {
     Agents = lucide!("corner-down-right"),
     /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
     Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
-    /// A thread that asks.
+    /// A thread that asks, and a check that waits on someone.
     Asking = lucide!("circle-alert"),
     /// A thread whose terminal waits to be answered.
     Blocked = lucide!("triangle-alert"),
     /// A thread's branch.
     Branch = lucide!("git-branch"),
+    /// A check that was cancelled.
+    Cancelled = lucide!("circle-slash"),
     /// The changes pane.
     Changes = lucide!("diff"),
     /// A side chat's pane.
@@ -76,6 +78,8 @@ icons! {
     Check = lucide!("check"),
     /// A command the agent left running.
     Command = lucide!("terminal"),
+    /// A comment written on the lines of a change.
+    Comment = lucide!("message-square"),
     /// A thread being deleted.
     Deleting = lucide!("trash"),
     /// The task being done: [`Icon::Ring`] with a dot in it.
@@ -86,10 +90,16 @@ icons! {
     Draft = lucide!("pencil"),
     /// A pane with nothing in it yet.
     Empty = lucide!("square-dashed"),
-    /// A thread that failed.
+    /// A thread that failed, a check that did, and what could not be shown.
     Failed = lucide!("circle-x"),
     /// A file's pane.
     File = lucide!("file-text"),
+    /// A file a change adds, one it changes, one whose two sides conflict, one it moves or copies, and one it removes.
+    FileAdded = lucide!("square-plus"),
+    FileChanged = lucide!("square-dot"),
+    FileConflict = lucide!("square-exclamation-point"),
+    FileMoved = lucide!("square-arrow-right"),
+    FileRemoved = lucide!("square-minus"),
     /// A row that shows more when chosen, while that is hidden.
     Folded = lucide!("chevron-right"),
     /// A project, and a folder of a machine.
@@ -100,8 +110,12 @@ icons! {
     Merged = lucide!("git-merge"),
     /// Beside the figure of a limit that is nearly spent, or of a context that is filling.
     Near = lucide!("triangle-alert"),
+    /// A check that ended neither passed nor failed.
+    Neutral = lucide!("circle"),
     /// The button that starts something new.
     New = lucide!("plus"),
+    /// A check that passed.
+    Passed = lucide!("circle-check"),
     /// The choice picked, of a question that takes one.
     Picked = lucide!("check"),
     /// A pull request's pane, and a pull request that is open.
@@ -124,6 +138,8 @@ icons! {
     Send = lucide!("arrow-up"),
     /// The button that opens Settings.
     Settings = lucide!("settings-2"),
+    /// A check that was skipped.
+    Skipped = lucide!("circle-minus"),
     /// Beside the figure of a limit that is spent, or of a context all but full.
     Spent = lucide!("octagon-alert"),
     /// The row that opens a new pane.

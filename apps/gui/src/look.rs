@@ -151,10 +151,11 @@ pub struct Tones {
     /// A note: what is said beside a title, what a key does. A step back from the palette's muted, which labels are in.
     pub note: Hsla,
     /// Under a line of a diff that was added, and under one that was removed.
-    #[expect(dead_code, reason = "the tones are given whole, and the window's frame draws no diff")]
     pub added: Hsla,
-    #[expect(dead_code, reason = "the tones are given whole, and the window's frame draws no diff")]
     pub removed: Hsla,
+    /// Under what changed within such a line, a step stronger, over the line's own tone.
+    pub added_within: Hsla,
+    pub removed_within: Hsla,
     /// Over the window, under what floats.
     pub scrim: Hsla,
     /// The shadow of what floats, the wide one and the close one.
@@ -186,6 +187,8 @@ impl Tones {
                 note: into(palette.muted, 0.68),
                 added: thin(palette.success, 0.11),
                 removed: thin(palette.error, 0.11),
+                added_within: thin(palette.success, 0.2),
+                removed_within: thin(palette.error, 0.22),
                 scrim: thin(ground, 0.58),
                 shadow: [gpui::black().opacity(0.6), gpui::black().opacity(0.45)],
             },
@@ -207,6 +210,8 @@ impl Tones {
                 note: into(palette.muted, 0.76),
                 added: thin(palette.success, 0.13),
                 removed: thin(palette.error, 0.11),
+                added_within: thin(palette.success, 0.2),
+                removed_within: thin(palette.error, 0.16),
                 scrim: thin(ink, 0.22),
                 shadow: [thin(ink, 0.22), thin(ink, 0.12)],
             },
