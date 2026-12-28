@@ -45,6 +45,10 @@ pub const SMALL_CODE: Pixels = px(11.5);
 /// What is typed at the top of what floats, to find something in it.
 #[expect(dead_code, reason = "the scale is given whole, and nothing the window's frame floats is typed into")]
 pub const FINDING: Pixels = px(15.);
+/// The one large line of a page that has nothing said on it yet, which asks what to say, and how far apart its lines
+/// stand.
+pub const HEADLINE: Pixels = px(18.);
+pub const HEADLINE_LINE: Pixels = px(26.);
 /// A key in its chip.
 pub const KEY: Pixels = px(11.);
 /// The weight that sets text apart from what is around it: a title, a heading, the chosen row. The face has no
@@ -82,7 +86,6 @@ pub mod round {
     /// A row, a button and a pill.
     pub const ROW: Pixels = px(6.);
     /// A block set in what is read: a message, a card, a piece of code.
-    #[expect(dead_code, reason = "the scale is given whole, and nothing in the window's frame is a block")]
     pub const BLOCK: Pixels = px(8.);
     /// A pane's panel, and what is as large within one.
     pub const PANE: Pixels = px(10.);
@@ -121,13 +124,10 @@ pub struct Tones {
     /// A pane's panel.
     pub pane: Hsla,
     /// What is sunk into a pane: a piece of code, a terminal's screen.
-    #[expect(dead_code, reason = "the tones are given whole, and the window's frame sinks nothing into a pane")]
     pub well: Hsla,
     /// Where typing goes, and what the user wrote.
-    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
     pub field: Hsla,
     /// The message box.
-    #[expect(dead_code, reason = "the tones are given whole, and the message box is no part of the window's frame")]
     pub message_box: Hsla,
     /// What floats over the window.
     pub float: Hsla,
@@ -145,7 +145,6 @@ pub struct Tones {
     /// The edge of what has the keys.
     pub keyed: Hsla,
     /// The glow outside that edge, around what is typed into.
-    #[expect(dead_code, reason = "the tones are given whole, and nothing in the window's frame is typed into")]
     pub glow: Hsla,
     /// A row's words at rest, a step back from the foreground that the chosen row is drawn in.
     pub rest: Hsla,
@@ -402,7 +401,7 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, scrim: Hsla, sans
     kit.border = colors.border;
     kit.input = colors.border;
     kit.ring = colors.accent;
-    kit.caret = colors.foreground;
+    kit.caret = colors.accent;
     kit.selection = colors.selection;
     kit.muted = colors.raised;
     kit.muted_foreground = colors.muted;
