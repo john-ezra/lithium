@@ -58,7 +58,8 @@ fn count_wide() -> Pixels {
 }
 
 /// How far in from the box's edge its text starts: the room the box leaves about its text area, and the text area's
-/// own about its text. What stands over and under the text starts there too, and what a request holds in its place.
+/// own about its text. What stands over the text starts there too, and what a request holds in its place. The line
+/// under it keeps the room its button keeps from the box's edge instead.
 pub(super) fn inset() -> Pixels {
     UNIT + gpui_component::Size::Medium.input_px()
 }
