@@ -6,7 +6,7 @@
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, View};
-use crate::keys;
+use crate::keys::{self, Command, guide};
 use crate::look::{EMPHASIS, HEADLINE, HEADLINE_LINE, LANE, Look, MARGIN, UNIT};
 use crate::parts;
 use crate::preferences;
@@ -21,6 +21,7 @@ use lithium_client::daemons::{MachinesListed, Page};
 use lithium_client::group::{self, Group, GroupKey};
 use lithium_client::home::{Aside, BUILD_IN, Finding, Headline, NewPage, controller_setup};
 use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::search::capitalized;
 use lithium_client::unsent::DraftOf;
 use lithium_client::welcome::Setup;
 
@@ -165,6 +166,11 @@ impl Render for Home {
         let pairing = controller_setup(listed.as_ref(), &roster);
         let Some(asking) = self.asking(project.as_deref(), pairing, cx) else { return column };
         let (headline, chooses, aside) = (asking.headline(), asking.chooses(), asking.aside());
+        let first = !asking.starting
+            && !asking.unplaced
+            && !unlisted(snapshot)
+            && snapshot.list().threads.is_empty()
+            && snapshot.draft(DraftOf::New).is_empty();
         let (words, named) = headline.words();
         let choose = |id: &'static str, cx: &mut Context<Self>| {
             div().id(id).cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
@@ -186,18 +192,24 @@ impl Render for Home {
             _ => line.child(words),
         };
         let aside = aside.and_then(|aside| {
-            let key = match aside.command() {
-                None => "enter".to_owned(),
-                Some(command) => keys::bindings(cx).hint(command, aside.words(), |_| true)?.key.to_string(),
-            };
-            let run = chooses.filter(|_| aside == Aside::Pair).or(aside.command());
-            let row = div().id("aside").cursor_pointer().on_click(cx.listener(move |_, _, _, cx| {
-                if let Some(command) = run {
-                    cx.emit(Ask::Run(command));
-                }
-            }));
-            Some(row.child(parts::hint(&key, aside.words(), cx)))
+            let run = chooses.filter(|_| aside == Aside::Pair).or(aside.command())?;
+            Some(
+                parts::aside(capitalized(aside.words()), cx)
+                    .id("aside")
+                    .cursor_pointer()
+                    .hover(move |label| label.text_color(foreground))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(run)))),
+            )
         });
-        column.child(div().flex().flex_col().items_center().gap(UNIT * 2.).child(line).children(aside))
+        let invitation = keys::bindings(cx).leader().filter(|_| first).map(|leader| {
+            parts::aside(guide::invitation(leader), cx)
+                .id("shortcuts")
+                .cursor_pointer()
+                .hover(move |label| label.text_color(foreground))
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Run(Command::Leader))))
+        });
+        column.child(
+            div().flex().flex_col().items_center().gap(UNIT * 2.).child(line).children(aside).children(invitation),
+        )
     }
 }

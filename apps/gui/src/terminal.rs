@@ -1,6 +1,5 @@
 //! A thread's terminal in a pane, as the terminal interface shows it: the shell the daemon runs for the thread on its
-//! machine, with every key but the few that leave it, pastes, its history, and its bar saying how it stands and what
-//! its keys do. How it stands from opening to its end, and every word, are the client library's
+//! machine, with its input, history, status and controls. The client library tracks the session and names the actions
 //! ([`lithium_client::terminal_pane`]); the screen is kept by the emulator ([`emulator`]); this draws the screen and
 //! carries what the user does to the shell.
 //!
@@ -12,7 +11,7 @@ mod screen;
 
 use crate::daemons::{Daemons, Link};
 use crate::feature::{Ask, BarPart, Confirmation, Heard, KeyState, PaneBar, View};
-use crate::keys::{self, Command, KeyContext};
+use crate::keys::{Command, KeyContext};
 use crate::look::{CODE, Look, MARGIN, UNIT};
 use crate::parts;
 use crate::shown::{PaneOf, Showing};
@@ -32,7 +31,8 @@ use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::Rgb;
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
-use lithium_client::terminal_pane::{self, BarKeys, Closing, Session, Typing};
+use lithium_client::search::capitalized;
+use lithium_client::terminal_pane::{self, Closing, Session, Typing};
 
 /// Rows one step of the wheel scrolls the history, as the terminal interface's emulator scrolls it.
 const WHEEL_ROWS: i32 = 3;
@@ -489,20 +489,17 @@ impl View for Terminal {
         let down = down(at.machine, cx);
         let asking = beside::asking(&thread, down.is_some());
         let word = terminal_pane::bar_word(self.session.as_ref(), down, asking, thread.terminal_hint(self.number));
-        let bindings = keys::bindings(cx);
-        let works = |command| matches!(command, Command::Terminal | Command::ClosePane);
         let terminals = Showing::global(cx).panes().companions().into_iter();
-        let keys = BarKeys {
-            back: bindings.key_of(Command::Terminal, works),
-            close: bindings.key_of(Command::ClosePane, works),
-            several: terminals.filter(|pane| matches!(pane, PaneOf::Terminal(_))).count() > 1,
-        };
+        let several = terminals.filter(|pane| matches!(pane, PaneOf::Terminal(_))).count() > 1;
         let session = self.session.as_ref();
-        let parts = |plain| terminal_pane::bar_parts(&word, session, down.is_some(), asking, &keys, plain);
+        let parts = |plain| terminal_pane::bar_parts(&word, session, down.is_some(), asking, several, plain);
         let parts = parts(true)
             .into_iter()
             .zip(parts(false))
-            .map(|(full, short)| BarPart { key: full.key, words: full.words, short: short.words })
+            .map(|(full, short)| {
+                let label = |words: String| if full.command.is_some() { capitalized(&words) } else { words };
+                BarPart { command: full.command, words: label(full.words), short: label(short.words) }
+            })
             .collect();
         let folder = folder_as_shown(&thread.folder, self.home.as_deref());
         let title = Some(terminal_pane::name(self.number));

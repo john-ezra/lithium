@@ -15,8 +15,8 @@ use gpui::{
     App, Context, Div, EntityId, InteractiveElement, IntoElement, Keystroke, ParentElement, ScrollHandle,
     StatefulInteractiveElement, Styled, Window, div, point, px,
 };
-use lithium_client::confirm::{Choosing, KEYS};
-use lithium_client::keys::{Hint, KeyCode, Modifiers};
+use lithium_client::confirm::Choosing;
+use lithium_client::keys::{KeyCode, Modifiers};
 use lithium_client::settings::UpdateReview;
 
 /// Who asked the confirmation shown, and so hears what the user chose.
@@ -51,15 +51,6 @@ impl Confirming {
     pub(super) fn quits(&self) -> bool {
         matches!(self.by, Asker::Quit)
     }
-}
-
-/// Its keys, for the keys line.
-pub(super) fn hints(asking: &Confirming) -> Vec<Hint> {
-    let mut hints = KEYS.to_vec();
-    if asking.scroll.max_offset().y > px(0.) {
-        hints.push(Hint::own("pgup/pgdn", "scroll"));
-    }
-    hints
 }
 
 impl Shell {
@@ -125,9 +116,8 @@ impl Shell {
         self.give_keys(window, cx);
     }
 
-    /// The question, what going on costs, and a button for each choice: what the confirmation's floating surface
-    /// holds over its keys, which [`Shell::with_keys`] puts it in.
-    pub(super) fn confirmation(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    /// The question, consequences and choices. [`Shell::layer`] provides the floating panel.
+    pub(super) fn confirmation(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let Confirming { confirmation, choosing, scroll, .. } = self.confirming.as_ref()?;
         let colors = Look::global(cx).colors;
         let clicked = |shell: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -139,14 +129,6 @@ impl Shell {
         };
         let buttons = parts::buttons(confirmation.choices.clone(), Some(choosing.at()), clicked, cx);
         let review = confirmation.updates.as_deref().map(|review| {
-            // The keys line needs the scroll range of this layout, which GPUI measures after this view returns.
-            let paging = scroll.max_offset().y > px(0.);
-            let after = scroll.clone();
-            cx.defer_in(window, move |_, _, cx| {
-                if paging != (after.max_offset().y > px(0.)) {
-                    cx.notify();
-                }
-            });
             div().id("update-review").overflow_y_scroll().track_scroll(scroll).min_h_0().child(updates(review, cx))
         });
         let buttons = buttons.when(review.is_some(), |buttons| buttons.justify_end());

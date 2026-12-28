@@ -9,7 +9,7 @@
 use crate::daemons::{Daemons, Link};
 use crate::diff_view::{self, DiffView, ShowsDiff};
 use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
-use crate::keys::{self, Command, Hint, entry_of};
+use crate::keys::{self, Hint};
 use crate::look::{LINE, Look, TEXT, UNIT};
 use crate::parts::{self, Edge};
 use crate::selecting;
@@ -241,7 +241,7 @@ impl View for Changes {
     /// quiet beside it, the rest.
     fn bar(&self, cx: &App) -> Option<PaneBar> {
         let status = down(cx).unwrap_or_else(|| self.state.diff.status());
-        let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
+        let parts = BarPart::status(status);
         let parts = parts.into_iter().collect();
         let said = self.state.title();
         let (title, detail) = match said.split_once(' ') {
@@ -253,16 +253,7 @@ impl View for Changes {
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
         let reachable = down(cx).is_none();
-        let own = self.state.hints(self.view.wide(), self.view.scrolls(), reachable);
-        let bindings = keys::bindings(cx);
-        let hint = |command: Command| bindings.hint(command, entry_of(command).hint, |_| true);
-        let others = match self.state.writes() {
-            true => vec![hint(Command::NextPane)],
-            false => {
-                vec![hint(Command::Threads), hint(Command::Terminal).filter(|_| reachable), hint(Command::NextPane)]
-            }
-        };
-        own.into_iter().chain(others.into_iter().flatten()).collect()
+        self.state.hints(self.view.wide(), self.view.scrolls(), reachable)
     }
 
     /// The comment's field while one is written.

@@ -58,11 +58,10 @@ impl Shell {
 
     /// What the menu is made from as the window stands, given to `made`.
     fn menu_facts<R>(&self, window: &Window, cx: &App, made: impl FnOnce(&Facts) -> R) -> R {
-        let bindings = keys::bindings(cx);
         let command = |command| {
             let entry = entry_of(command);
             let label = self.answering(command, cx).map_or(entry.title, |owner| owner.title(command, cx));
-            Row { label: label.to_owned(), key: bindings.key_of(command, |_| true), action: Action::Run(command) }
+            Row { label: label.to_owned(), action: Action::Run(command) }
         };
         let showing = Showing::global(cx);
         let snapshot = Daemons::global(cx).snapshot();
@@ -227,15 +226,11 @@ impl Shell {
                 }
                 for (at, shown) in found.into_iter().enumerate() {
                     let lit = if marked == Some(at) { Lit::Marked } else { Lit::No };
-                    let key = shown.key.as_deref().map(|key| parts::keys_on(key, lit, cx));
                     let line = parts::row(lit, cx)
                         .id(("row", at))
                         .flex_none()
-                        .justify_between()
-                        .gap(UNIT * 4.)
                         .cursor_pointer()
                         .child(div().min_w_0().truncate().child(shown.label.clone()))
-                        .children(key)
                         .on_click(cx.listener(move |shell, _, window, cx| {
                             let chosen = match &shell.workspace.controls {
                                 Controls::List(menu) => menu.at(at),

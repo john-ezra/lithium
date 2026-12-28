@@ -306,11 +306,7 @@ impl View for Threads {
         }
     }
 
-    fn hints(&self, _cx: &App) -> Vec<Hint> {
-        self.asking_hints().unwrap_or_default()
-    }
-
-    fn listed_keys(&self, cx: &App) -> Vec<Hint> {
+    fn hints(&self, cx: &App) -> Vec<Hint> {
         self.asking_hints().unwrap_or_else(|| self.listing(&Listed::of(cx), cx).navigation_keys(self.cursor))
     }
 

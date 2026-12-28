@@ -218,15 +218,11 @@ impl Threads {
         if row != spot {
             return None;
         }
-        let bindings = keys::bindings(cx);
         let entries = self.actions(cx).into_iter().enumerate().map(|(at, command)| {
             let lit = if command == on { Lit::Marked } else { Lit::No };
-            let key = bindings.key_of(command, |command| self.works(command, cx));
             parts::row(lit, cx)
                 .id(("action", at))
                 .flex_none()
-                .justify_between()
-                .gap(UNIT * 4.)
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -236,7 +232,6 @@ impl Threads {
                     }),
                 )
                 .child(div().min_w_0().truncate().child(self.titled(command, cx)))
-                .children(key.map(|key| parts::keys_on(&key, lit, cx)))
         });
         // What floats keeps its rows inside its padding, clear of its round corners.
         let menu = parts::float(cx)

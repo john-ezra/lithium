@@ -38,8 +38,6 @@ pub struct DiffView {
     /// The room it is given, and how wide a column of the monospace face is, as it last drew.
     room: Bounds<Pixels>,
     column: Pixels,
-    /// Whether the chosen file's change ran past its room as it last drew.
-    scrolls: bool,
     /// The diff was read again, so it is laid out again even where it shows the same file the same way.
     reread: bool,
     /// The file last laid out and where it was scrolled to, kept while no file shows.
@@ -54,7 +52,6 @@ impl Default for DiffView {
             laid: None,
             room: Bounds::default(),
             column: px(8.),
-            scrolls: false,
             reread: false,
             kept: None,
         }
@@ -67,9 +64,9 @@ impl DiffView {
         self.room.size.width >= self.column * f32::from(SIDE_BY_SIDE_LEAST)
     }
 
-    /// Whether the chosen file's change runs past its room, which a keys line names.
+    /// Whether to list scrolling in Keyboard shortcuts.
     pub fn scrolls(&self) -> bool {
-        self.scrolls
+        self.laid.is_some() && self.change.max_offset_for_scrollbar().y > px(0.)
     }
 
     /// What it has laid out is laid out again as it next draws, as the diff was read again.
@@ -195,18 +192,15 @@ impl DiffView {
             .advance(window.text_system().resolve_font(&font(mono.clone())), CODE, 'm')
             .map_or(self.column, |size| size.width);
         let this = cx.entity();
-        // Where it is laid out, which says whether two sides fit and how many files are listed, and whether the change
-        // runs past its room, which the keys line names. Both are known only as it paints, when the change's list has
-        // been laid out, and GPUI does not hear a notice to draw again while it draws, so it is sent once it is done.
+        // Only after layout do we know whether two sides fit and how many files to list. GPUI ignores a redraw
+        // requested while it draws, so defer that request until after painting.
         let measure = canvas(
             |_, _, _| {},
             move |bounds, _, window, cx| {
                 this.update(cx, |shows, cx| {
                     let (view, diff) = shows.diff_parts();
-                    let scrolls = view.laid.is_some() && view.change.max_offset_for_scrollbar().y > px(0.);
-                    let measured = (bounds, column, scrolls);
-                    if (view.room, view.column, view.scrolls) != measured {
-                        (view.room, view.column, view.scrolls) = measured;
+                    if (view.room, view.column) != (bounds, column) {
+                        (view.room, view.column) = (bounds, column);
                         // Fewer files are listed in less room, and the chosen one is to be among them.
                         view.reveal_file(diff);
                         cx.defer_in(window, |_, _, cx| cx.notify());

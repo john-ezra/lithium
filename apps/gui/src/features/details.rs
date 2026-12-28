@@ -11,7 +11,7 @@
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
-use crate::keys::{self, Command, Hint, entry_of};
+use crate::keys::{Command, Hint, entry_of};
 use crate::limits::{self, Columns};
 use crate::look::{self, DETAIL, EMPHASIS, ICON, LINE, Look, MARGIN, SMALL, SMALL_CODE, UNIT, one_line, tabular};
 use crate::parts::{self, Icon, Lit};
@@ -383,10 +383,8 @@ impl Pen<'_, '_> {
             }
             Section::Panes(rows) => {
                 self.head(heading, None);
-                let keys = keys::bindings(self.cx);
                 for pane in rows {
-                    let key = keys.key_of(pane.command, |other| other == pane.command);
-                    let (drawn, choice) = self.pane(pane, key);
+                    let (drawn, choice) = self.pane(pane);
                     self.row(drawn, choice);
                 }
             }
@@ -703,9 +701,8 @@ impl Pen<'_, '_> {
         (self.still().child(line().child(parts::icon(Icon::Command, look.colors.muted)).child(said)), None)
     }
 
-    /// Its icon and its name, filled where what it opens shows, with its key at the right. The name gives way to the
-    /// key, and a key the row has no room for beside the icon alone wraps under it, out of sight.
-    fn pane(&self, PaneRow { name, command, open }: PaneRow, key: Option<String>) -> (Div, Option<Choice>) {
+    /// An open pane keeps its row lit.
+    fn pane(&self, PaneRow { name, command, open }: PaneRow) -> (Div, Option<Choice>) {
         let cx = self.cx;
         let choice = Choice::Run(command);
         let lit = match self.lit(Some(&choice)) {
@@ -719,10 +716,8 @@ impl Pen<'_, '_> {
             _ => Icon::Empty,
         };
         let name = div().min_w_0().truncate().when(open, |name| name.font_weight(EMPHASIS)).child(name);
-        let named = line().flex_1().min_w(ICON).child(parts::icon(drawn, lit.ink(cx))).child(name);
-        let key = key.map(|key| line().flex_none().child(parts::keys_on(&key, lit, cx)));
-        let both = div().h(DETAIL).overflow_hidden().flex().flex_wrap().gap_x(UNIT * 2.).child(named).children(key);
-        (parts::entry(lit, cx).child(both), Some(choice))
+        let named = line().child(parts::icon(drawn, lit.ink(cx))).child(name);
+        (parts::entry(lit, cx).child(named), Some(choice))
     }
 
     /// Its mark, then its text on one line: the one being done in the color of text, and those done quiet.
