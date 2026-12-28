@@ -12,6 +12,8 @@ To sign in to Claude Code or Codex, choose **This machine** or a machine under *
 
 Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings** and **Usage** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows the model, permissions, context size and live limits, then tasks and agents, linked PRs and issues, and loaded skills, with the keys for panes at the foot. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
 
+In the desktop app, click outside a dialog to close it. If a confirmation is open, the click cancels just that confirmation.
+
 ## The leader key and shortcuts
 
 Both apps share one shortcut system built around a leader key: `Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS.

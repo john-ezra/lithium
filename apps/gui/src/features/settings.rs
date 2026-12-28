@@ -883,10 +883,11 @@ impl View for Settings {
         KeyState { opened_by: Some(Command::Settings), ..KeyState::default() }
     }
 
-    /// What it held only while it showed goes: a checkout's environment, with anything typed in it.
+    /// The machine page and the checkout's environment can both hold unsaved secrets.
     fn put_away(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.asked.sign_ins.hide();
         self.logins.close(&mut SigningIn::new(cx));
+        self.within = None;
         if self.page == Some(Section::Accounts) {
             self.page = None;
         }

@@ -286,7 +286,6 @@ impl Shell {
         let keys = controls.iter().map(|(key, does)| parts::hint(key, does.clone(), cx));
         let panel = parts::float(cx)
             .id("leader-list")
-            .occlude()
             .min_w(NARROWEST + MARGIN * 2.)
             .max_w_full()
             .flex()
@@ -300,14 +299,12 @@ impl Shell {
                     .child(heading)
                     .child(div().flex().gap(BETWEEN).children(columns)),
             )
-            .child(parts::float_foot(cx).flex().gap(MARGIN).children(keys))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .child(parts::float_foot(cx).flex().gap(MARGIN).children(keys));
         // All under it is dimmed, a dialog too, since the list takes every key until it goes.
-        let layer = parts::shade("leader", cx)
+        let layer = parts::shade("leader", panel, cx)
             .pt(OVER_FROM)
             .px(MARGIN * 2.)
-            .on_mouse_down(MouseButton::Left, cx.listener(|shell, _, _, cx| shell.dismiss_leader(cx)))
-            .child(panel);
+            .on_mouse_down(MouseButton::Left, cx.listener(|shell, _, _, cx| shell.dismiss_leader(cx)));
         Some(deferred(layer).with_priority(2).into_any_element())
     }
 }
