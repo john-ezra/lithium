@@ -8,14 +8,14 @@ use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
 use crate::listing::Listed;
-use crate::look::{CHOICE, Look, SMALL_CODE, STRONG, UNIT};
+use crate::look::{Look, SMALL_CODE, STRONG, UNIT};
 use crate::parts::{self, Icon, Lit};
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    IntoElement, Keystroke, ListAlignment, ListSizingBehavior, ListState, ParentElement, Render, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, Window, div,
+    IntoElement, Keystroke, ListSizingBehavior, ParentElement, Render, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, StyledText, Subscription, Window, div,
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Outcome, Part, Ticket};
@@ -43,11 +43,7 @@ pub struct Palette {
     asked: Option<Ticket>,
     /// Counts each change of what is typed, so that only the last one asks once typing pauses.
     typed: u64,
-    list: ListState,
-    /// Row height discriminants last synced into `list`, preserving scroll across arrow-key moves.
-    list_shape: Vec<u8>,
-    follow: bool,
-    reset_scroll: bool,
+    list: dialog::VirtualList,
     /// The user's home, from which folders are named.
     home: Option<String>,
     _typing: Subscription,
@@ -62,8 +58,7 @@ impl Palette {
         self.palette.typed(&text);
         self.asked = None;
         self.typed += 1;
-        self.reset_scroll = true;
-        self.follow = false;
+        self.list.reset(false);
         let typed = self.typed;
         cx.spawn(async move |palette, cx| {
             cx.background_executor().timer(search::PAUSE).await;
@@ -257,11 +252,11 @@ impl View for Palette {
             "enter" => self.choose(cx),
             "up" => {
                 self.palette.up(&Listed::of(cx));
-                self.follow = true;
+                self.list.follow();
             }
             "down" => {
                 self.palette.down(&Listed::of(cx));
-                self.follow = true;
+                self.list.follow();
             }
             _ => return false,
         }
@@ -323,9 +318,7 @@ impl View for Palette {
             input.set_value(typed, window, cx);
             input.set_placeholder(asks, window, cx);
         });
-        self.reset_scroll = true;
-        self.follow = false;
-        self.list_shape.clear();
+        self.list.reset(false);
         cx.notify();
     }
 }
@@ -346,10 +339,7 @@ impl Feature for Palette {
             input,
             asked: None,
             typed: 0,
-            list: ListState::new(0, ListAlignment::Top, dialog::TALL),
-            list_shape: Vec::new(),
-            follow: false,
-            reset_scroll: false,
+            list: dialog::VirtualList::new(),
             home: home().map(|home| home.to_string_lossy().into_owned()),
             _typing: typing,
         }
@@ -357,7 +347,7 @@ impl Feature for Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The keys view lists anew, so that a key the keybindings file has just rebound is named as it is bound now.
         self.palette.relist(&keys::bindings(cx));
         let colors = Look::global(cx).colors;
@@ -368,11 +358,11 @@ impl Render for Palette {
         let chosen_key =
             self.palette.at(&choices, listed_ref).map(|at| self.palette.choice_key(&choices[at], listed_ref));
         let mut entries: Vec<PaletteRow> = Vec::with_capacity(choices.len() + sections.len());
-        let mut shape: Vec<u8> = Vec::with_capacity(choices.len() + sections.len());
+        let mut shape: Vec<(u8, usize)> = Vec::with_capacity(choices.len() + sections.len());
         let mut chosen_row = None;
         for (heading, section_choices) in sections.into_iter().filter(|(_, rows)| !rows.is_empty()) {
             entries.push(PaletteRow::Heading(heading));
-            shape.push(0);
+            shape.push((0, 0));
             for choice in section_choices {
                 let key = self.palette.choice_key(&choice, listed_ref);
                 let is_chosen = Some(key) == chosen_key;
@@ -384,21 +374,12 @@ impl Render for Palette {
                     Choice::Message(_) | Choice::Thread(_, Some(_)) => true,
                     _ => false,
                 };
-                shape.push(if two_lines { 2 } else { 1 });
+                shape.push((if two_lines { 2 } else { 1 }, 0));
                 entries.push(PaletteRow::Item { choice, key, chosen: is_chosen });
             }
         }
         let is_keys = self.palette.is_keys();
-        if self.reset_scroll || shape != self.list_shape {
-            self.list.reset_with_uniform_height(entries.len(), CHOICE);
-            self.list_shape = shape;
-            self.reset_scroll = false;
-        }
-        if std::mem::take(&mut self.follow)
-            && let Some(at) = chosen_row
-        {
-            self.list.scroll_to_reveal_item(at);
-        }
+        self.list.sync(shape, chosen_row, window, cx);
         let nothing = entries.is_empty().then(|| self.palette.nothing()).flatten().map(|said| dialog::said(said, cx));
         let said = self.palette.said().map(|said| dialog::said(said.to_owned(), cx).text_color(colors.error));
         let field = dialog::field(Icon::Search, &self.input, cx);
@@ -424,7 +405,8 @@ impl Render for Palette {
                 Some(PaletteRow::Item { choice, key, chosen }) => palette.row(choice, *key, *chosen, &listed, cx),
                 None => div().into_any_element(),
             });
-            let list = dialog::virtual_list(self.list.clone(), move |at, window, cx| render_row(at, window, cx));
+            let list =
+                dialog::virtual_list(self.list.state(), window, move |at, window, cx| render_row(at, window, cx));
             let list = if is_keys { list.with_sizing_behavior(ListSizingBehavior::Auto).h(dialog::TALL) } else { list };
             list.into_any_element()
         };

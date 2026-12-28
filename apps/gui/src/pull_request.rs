@@ -94,6 +94,13 @@ struct RemarkKey {
     remark: usize,
 }
 
+#[derive(PartialEq, Eq)]
+struct DiscussionSlot {
+    key: DiscussionKey,
+    more: bool,
+    non_empty_remarks: Vec<bool>,
+}
+
 #[derive(Default)]
 struct ProseSync {
     synced_poll: bool,
@@ -108,9 +115,9 @@ struct ProseSync {
 pub(super) struct Prose {
     description: Option<(String, Entity<TextViewState>)>,
     remarks: HashMap<RemarkKey, (String, Entity<TextViewState>)>,
-    discussion_keys: Vec<DiscussionKey>,
-    /// Per-discussion `(remark_count, has_more)` from the last synced reading so appended replies trigger remeasurement.
-    discussion_counts: Vec<(usize, bool)>,
+    /// Per-discussion identity, truncation flag, and non-empty remark mask from the last synced reading so identity
+    /// changes, reordered discussions, appended replies, or empty-to-non-empty toggles all trigger remeasurement.
+    discussion_slots: Vec<DiscussionSlot>,
     synced_generation: u64,
 }
 
@@ -135,19 +142,28 @@ impl Prose {
                 result.description_changed = true;
             }
         }
-        let prev_counts = std::mem::take(&mut self.discussion_counts);
-        self.discussion_keys = discussion_keys(read);
-        self.discussion_counts = read.discussions.iter().map(|d| (d.remarks.len(), d.more)).collect();
+        let prev_slots = std::mem::take(&mut self.discussion_slots);
+        let keys = discussion_keys(read);
+        let next_slots: Vec<DiscussionSlot> = read
+            .discussions
+            .iter()
+            .zip(keys)
+            .map(|(discussion, key)| DiscussionSlot {
+                key,
+                more: discussion.more,
+                non_empty_remarks: discussion.remarks.iter().map(|remark| !remark.body.trim().is_empty()).collect(),
+            })
+            .collect();
         let has_cached_remarks = !self.remarks.is_empty();
         let mut live: HashSet<RemarkKey> = HashSet::new();
-        for (held_at, (discussion, disc_key)) in read.discussions.iter().zip(&self.discussion_keys).enumerate() {
-            let mut discussion_changed = prev_counts.get(held_at) != Some(&(discussion.remarks.len(), discussion.more));
+        for (held_at, (discussion, slot)) in read.discussions.iter().zip(&next_slots).enumerate() {
+            let mut discussion_changed = prev_slots.get(held_at) != Some(slot);
             if has_cached_remarks {
                 for (at, remark) in discussion.remarks.iter().enumerate() {
                     if remark.body.trim().is_empty() {
                         continue;
                     }
-                    let key = RemarkKey { discussion: disc_key.clone(), remark: at };
+                    let key = RemarkKey { discussion: slot.key.clone(), remark: at };
                     if let Some((cached, entity)) = self.remarks.get_mut(&key)
                         && *cached != remark.body
                     {
@@ -163,6 +179,7 @@ impl Prose {
                 result.changed_discussions.push(held_at);
             }
         }
+        self.discussion_slots = next_slots;
         if has_cached_remarks {
             self.remarks.retain(|key, _| live.contains(key));
         }
@@ -183,7 +200,7 @@ impl Prose {
         if body.trim().is_empty() {
             return None;
         }
-        let disc_key = self.discussion_keys.get(held_at)?.clone();
+        let disc_key = self.discussion_slots.get(held_at)?.key.clone();
         let key = RemarkKey { discussion: disc_key, remark: remark_ix };
         if let Some((cached, entity)) = self.remarks.get_mut(&key) {
             if cached != body {
@@ -473,7 +490,11 @@ impl PullRequest {
     fn reveal(&mut self, thread: &str, cx: &mut Context<Self>) {
         self.sync_summary(cx);
         if let Some(at) = summary::item_of_thread(&self.summary_items, &self.state, thread) {
-            self.summary_list.scroll_to_reveal_item(at);
+            if at > self.summary_list.logical_scroll_top().item_ix && self.summary_list.bounds_for_item(at).is_none() {
+                self.summary_list.scroll_to(ListOffset { item_ix: at, offset_in_item: px(0.) });
+            } else {
+                self.summary_list.scroll_to_reveal_item(at);
+            }
         }
     }
 

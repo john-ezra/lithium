@@ -11,12 +11,12 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
-use crate::look::{self, CHOICE, EMPHASIS, LINE, Look, MARGIN, SMALL, UNIT, tabular};
+use crate::look::{self, EMPHASIS, LINE, Look, MARGIN, SMALL, UNIT, tabular};
 use crate::shown::Showing;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, Keystroke, ListAlignment, ListState,
-    ParentElement, Pixels, Render, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Context, FocusHandle, InteractiveElement, IntoElement, Keystroke, ParentElement, Pixels, Render,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use lithium_client::client::{Notice, Outcome, Ticket};
 use lithium_client::data::{IssueLink, LinearAsk, ProjectId, ThreadId};
@@ -32,10 +32,7 @@ const KEY: Pixels = px(88.);
 
 pub struct Issues {
     focus: FocusHandle,
-    list: ListState,
-    list_shape: Vec<(u8, usize)>,
-    follow: bool,
-    reset_scroll: bool,
+    list: dialog::VirtualList,
     state: issues::Issues<Ticket>,
 }
 
@@ -223,7 +220,7 @@ impl View for Issues {
         let place = Around::of(self.on(), cx);
         let request = self.state.key(&press, &place.here(), self.reachable(cx));
         self.asked(request, cx);
-        self.follow = true;
+        self.list.follow();
         cx.notify();
         true
     }
@@ -268,9 +265,7 @@ impl View for Issues {
         self.let_go(cx);
         self.state.open(Showing::global(cx).machine(), matches!(opening, Opening::LinearKey));
         self.send(Awaited::Status, LinearAsk::Status, cx);
-        self.reset_scroll = true;
-        self.follow = false;
-        self.list_shape.clear();
+        self.list.reset(false);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -285,14 +280,7 @@ impl Feature for Issues {
     const PLACE: Place = Place::Dialog;
 
     fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self {
-            focus: cx.focus_handle(),
-            list: ListState::new(0, ListAlignment::Top, dialog::TALL),
-            list_shape: Vec::new(),
-            follow: false,
-            reset_scroll: false,
-            state: issues::Issues::default(),
-        }
+        Self { focus: cx.focus_handle(), list: dialog::VirtualList::new(), state: issues::Issues::default() }
     }
 }
 
@@ -315,7 +303,7 @@ fn row_shape(row: &Row) -> (u8, usize) {
 }
 
 impl Render for Issues {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Look::global(cx).colors;
         let place = Around::of(self.on(), cx);
         let here = place.here();
@@ -329,16 +317,7 @@ impl Render for Issues {
         let rows = self.state.rows(&here, &DesktopFit);
         let chosen = rows.iter().position(Row::chosen);
         let shape: Vec<(u8, usize)> = rows.iter().map(row_shape).collect();
-        if self.reset_scroll || shape != self.list_shape {
-            self.list.reset_with_uniform_height(rows.len(), CHOICE);
-            self.list_shape = shape;
-            self.reset_scroll = false;
-        }
-        if std::mem::take(&mut self.follow)
-            && let Some(at) = chosen
-        {
-            self.list.scroll_to_reveal_item(at);
-        }
+        self.list.sync(shape, chosen, window, cx);
         let rows = Rc::new(rows);
         let render_row = cx.processor(move |issues: &mut Self, at: usize, _window, cx| {
             rows.get(at).map_or_else(|| div().into_any_element(), |row| issues.row(at, row, cx))
@@ -352,7 +331,7 @@ impl Render for Issues {
             .text_color(look::tone(tone, cx))
             .child(summary)
             .children(failed.map(|failed| div().text_color(colors.error).child(failed)));
-        let list = dialog::virtual_list(self.list.clone(), move |at, window, cx| render_row(at, window, cx));
+        let list = dialog::virtual_list(self.list.state(), window, move |at, window, cx| render_row(at, window, cx));
         dialog::frame(title, Some(beside), cx).track_focus(&self.focus).child(head).child(list)
     }
 }

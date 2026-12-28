@@ -87,7 +87,8 @@ impl ScreenCache {
         if let Some(cached) = self.previous.remove(&hash)
             && cached.matches(row)
         {
-            return self.current.entry(hash).or_insert(cached);
+            self.current.insert(hash, cached);
+            return &self.current[&hash];
         }
         let built = shape_row(row, face, cell_width, background, window);
         self.current.insert(hash, built);
@@ -368,18 +369,21 @@ mod tests {
         Row { text, ends, styles, hash: 0 }
     }
 
-    /// Batching must combine adjacent style transitions into one multi-run segment, isolate wide characters with their
-    /// trailing empty cell, skip wide unstyled blank gaps at exact column offsets, and preserve underlined spaces.
+    /// Batching must paint every non-blank cell and underlined space at its exact column with matching style, isolate
+    /// wide characters without fixed-width forcing, keep run byte lengths consistent with segment text, and emit
+    /// background quads covering all non-default backgrounds including blank selected cells.
     #[test]
     fn row_batching_preserves_columns_around_wide_chars_and_blanks() {
         let bg = Rgb { r: 20, g: 20, b: 24 };
+        let selected_bg = Rgb { r: 60, g: 90, b: 140 };
         let fg1 = Rgb { r: 220, g: 220, b: 220 };
         let fg2 = Rgb { r: 100, g: 200, b: 100 };
         let plain = CellStyle { fg: fg1, bg, attrs: 0 };
         let bold = CellStyle { fg: fg2, bg, attrs: ATTR_BOLD };
-        let underlined = CellStyle { fg: fg1, bg, attrs: ATTR_UNDERLINE };
+        let selected_blank = CellStyle { fg: fg1, bg: selected_bg, attrs: 0 };
+        let underlined = CellStyle { fg: fg1, bg: selected_bg, attrs: ATTR_UNDERLINE };
 
-        let row = make_row(&[
+        let cells = [
             (" ", plain),
             ("a", plain),
             ("b", bold),
@@ -388,20 +392,64 @@ mod tests {
             ("日", plain),
             ("", plain),
             ("x", plain),
-            (" ", plain),
-            (" ", plain),
+            (" ", selected_blank),
+            (" ", selected_blank),
             (" ", plain),
             (" ", plain),
             (" ", underlined),
             ("z", plain),
-        ]);
-        let (_, segments) = build_row_runs(&row, &font("monospace"), bg);
+        ];
+        let row = make_row(&cells);
+        let face = font("monospace");
+        let (bgs, segments) = build_row_runs(&row, &face, bg);
 
-        assert_eq!(segments.len(), 4);
-        assert_eq!((segments[0].col, segments[0].text.as_str(), segments[0].force_width), (1, "ab c", true));
-        assert_eq!(segments[0].runs.len(), 3);
-        assert_eq!((segments[1].col, segments[1].text.as_str(), segments[1].force_width), (5, "日", false));
-        assert_eq!((segments[2].col, segments[2].text.as_str(), segments[2].force_width), (7, "x", true));
-        assert_eq!((segments[3].col, segments[3].text.as_str(), segments[3].force_width), (12, " z", true));
+        let mut painted_cells: HashMap<usize, (String, TextRun, bool)> = HashMap::new();
+        for segment in &segments {
+            assert_eq!(segment.runs.iter().map(|run| run.len).sum::<usize>(), segment.text.len());
+            let mut col = usize::from(segment.col);
+            let mut byte = 0usize;
+            for run in &segment.runs {
+                let slice = &segment.text[byte..byte + run.len];
+                for ch in slice.chars() {
+                    let mut buf = [0u8; 4];
+                    let ch_str = ch.encode_utf8(&mut buf);
+                    let expected_run = TextRun { len: ch_str.len(), ..run.clone() };
+                    assert!(
+                        painted_cells.insert(col, (ch_str.to_owned(), expected_run, segment.force_width)).is_none(),
+                        "duplicate paint at col {col}"
+                    );
+                    col += 1;
+                }
+                byte += run.len;
+            }
+        }
+
+        for (col, &(sym, style)) in cells.iter().enumerate() {
+            let is_wide_start = col + 1 < cells.len() && cells[col + 1].0.is_empty();
+            let is_blank = !style.underline() && !style.strike() && sym.trim().is_empty();
+            if sym.is_empty() {
+                assert!(!painted_cells.contains_key(&col), "wide trailing cell {col} must not be painted");
+            } else if !is_blank {
+                let (text, run, force_width) =
+                    painted_cells.get(&col).unwrap_or_else(|| panic!("missing painted cell at col {col}"));
+                assert_eq!(text, sym, "wrong text at col {col}");
+                assert_eq!(*run, run_of(style.text_style(), &face, sym.len()), "wrong style at col {col}");
+                assert_eq!(*force_width, !is_wide_start, "wrong force_width at col {col}");
+            }
+        }
+
+        let mut painted_bg: Vec<Option<Hsla>> = vec![None; cells.len()];
+        for quad in &bgs {
+            let start = usize::from(quad.from);
+            let end = start + usize::from(quad.len);
+            for (offset, slot) in painted_bg[start..end].iter_mut().enumerate() {
+                assert!(slot.is_none(), "overlapping background quad at col {}", start + offset);
+                *slot = Some(quad.color);
+            }
+        }
+        for (col, &(_, style)) in cells.iter().enumerate() {
+            let expected = (style.bg != bg).then(|| hsla(style.bg));
+            assert_eq!(painted_bg[col], expected, "wrong background at col {col}");
+        }
     }
 }

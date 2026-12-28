@@ -12,9 +12,9 @@ use crate::look::{
 };
 use crate::parts::{self, Edge, Icon, Lit};
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement, ListSizingBehavior,
-    ListState, ParentElement, Pixels, ScrollHandle, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Svg, UniformListScrollHandle, Window, div, px, relative,
+    AnyElement, App, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement, ListAlignment, ListOffset,
+    ListSizingBehavior, ListState, ParentElement, Pixels, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Svg, UniformListScrollHandle, Window, div, px, relative,
 };
 use gpui_component::input::{Input, InputState};
 use std::ops::Range;
@@ -135,18 +135,107 @@ pub fn list(id: impl Into<ElementId>, scroll: &ScrollHandle) -> Stateful<Div> {
         .flex_col()
 }
 
+/// State for a virtualized variable-height dialog list: tracks row height shape to skip resets on cursor moves,
+/// and defers cursor reveal past layout resets or zero viewport height so items are never scrolled off-screen.
+pub struct VirtualList {
+    list: ListState,
+    shape: Vec<(u8, usize)>,
+    follow: bool,
+    reset_scroll: bool,
+}
+
+impl Default for VirtualList {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VirtualList {
+    pub fn new() -> Self {
+        Self {
+            list: ListState::new(0, ListAlignment::Top, TALL),
+            shape: Vec::new(),
+            follow: false,
+            reset_scroll: false,
+        }
+    }
+
+    pub fn state(&self) -> ListState {
+        self.list.clone()
+    }
+
+    /// Requests revealing the cursor row once viewport bounds are current.
+    pub fn follow(&mut self) {
+        self.follow = true;
+    }
+
+    /// Resets scroll to the top on the next sync, optionally revealing the cursor row afterwards.
+    pub fn reset(&mut self, follow: bool) {
+        self.list.reset(0);
+        self.shape.clear();
+        self.reset_scroll = true;
+        self.follow = follow;
+    }
+
+    /// Syncs `shape` into the underlying [`ListState`] and reveals `cursor` safely once viewport bounds are known.
+    pub fn sync<V: 'static>(
+        &mut self,
+        shape: Vec<(u8, usize)>,
+        cursor: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) {
+        let mut reset = false;
+        if self.reset_scroll || shape != self.shape {
+            self.list.reset_with_uniform_height(shape.len(), CHOICE);
+            self.shape = shape;
+            self.reset_scroll = false;
+            reset = true;
+        }
+        if !self.follow {
+            return;
+        }
+        let Some(at) = cursor else {
+            self.follow = false;
+            return;
+        };
+        if reset || self.list.viewport_bounds().size.height <= px(0.) {
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+            return;
+        }
+        self.follow = false;
+        if at > self.list.logical_scroll_top().item_ix && self.list.bounds_for_item(at).is_none() {
+            self.list.scroll_to(ListOffset { item_ix: at, offset_in_item: px(0.) });
+        } else {
+            self.list.scroll_to_reveal_item(at);
+        }
+    }
+}
+
+/// The inner width of a dialog frame inside the scrim padding and floating border.
+fn inner_width(window: &Window) -> Pixels {
+    WIDE.min((window.viewport_size().width - MARGIN * 2. - HAIRLINE * 2.).max(px(0.)))
+}
+
 /// A virtualized dialog list for variable-height rows, sizing to its content up to [`TALL`] before scrolling.
+/// Constrains each item to the dialog's inner width so wrapping rows measure at their real wrap width under
+/// [`ListSizingBehavior::Infer`].
 pub fn virtual_list(
     state: ListState,
-    render_item: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
+    window: &Window,
+    mut render_item: impl FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static,
 ) -> gpui::List {
-    gpui::list(state, render_item)
-        .with_sizing_behavior(ListSizingBehavior::Infer)
-        .w_full()
-        .min_h_0()
-        .max_h(TALL)
-        .pt(UNIT)
-        .pb(UNIT * 1.5)
+    let width = inner_width(window);
+    gpui::list(state, move |at, window, cx| {
+        let item = render_item(at, window, cx);
+        if width > px(0.) { div().w(width).max_w_full().flex().flex_col().child(item).into_any_element() } else { item }
+    })
+    .with_sizing_behavior(ListSizingBehavior::Infer)
+    .w_full()
+    .min_h_0()
+    .max_h(TALL)
+    .pt(UNIT)
+    .pb(UNIT * 1.5)
 }
 
 /// A virtualized dialog list for uniform-height rows, sizing to its content up to [`TALL`] before scrolling.

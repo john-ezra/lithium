@@ -500,14 +500,14 @@ impl Feature for Threads {
 }
 
 impl Render for Threads {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keyed = self.keyed;
         let read = Rc::new(Listed::of(cx));
         let daemons = Daemons::global(cx);
         // The library keeps its copy through a drop, as the terminal interface lists it; before the daemon first
         // answers there is nothing to list, and the page says why.
         let body = match daemons.link() {
-            _ if daemons.client().is_some() => self.rows(Rc::clone(&read), keyed, cx).into_any_element(),
+            _ if daemons.client().is_some() => self.rows(Rc::clone(&read), keyed, window, cx).into_any_element(),
             Link::Starting => look::note("Linking to the daemon", cx).px(UNIT * 2.).into_any_element(),
             Link::Down(_) | Link::Linked => div().into_any_element(),
         };

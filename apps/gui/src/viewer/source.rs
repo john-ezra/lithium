@@ -357,14 +357,16 @@ pub(super) fn colored(text: &str, colors: &SyntaxHighlighter, cx: &App) -> Style
 mod tests {
     use super::*;
 
-    /// Chunked syntax highlighting must match per-line queries byte for byte across tabs, control characters, UTF-8,
-    /// empty lines, and multiline block comments that cross the 128-line chunk boundary.
+    /// Chunked syntax highlighting must match per-line queries byte for byte across tabs, carriage returns, DEL and C1
+    /// control characters, UTF-8, empty lines, and multiline block comments that cross the 128-line chunk boundary.
     #[test]
     fn chunk_highlight_matches_per_line_across_boundaries() {
         let mut text = String::new();
-        for i in 0..125 {
+        for i in 0..123 {
             text.push_str(&format!("\tlet v_{i} = \"café\u{7}_{i}\"; // note {i}\n"));
         }
+        text.push_str("let del = \"a\u{7f}b\"; // DEL control\r\n");
+        text.push_str("let c1 = \"x\u{85}y\"; // C1 control\n");
         text.push_str("/* block comment\n");
         text.push('\n');
         text.push_str("\tinside comment across chunk boundary\n");
@@ -379,25 +381,30 @@ mod tests {
         let light: Arc<HighlightTheme> = HighlightTheme::default_light().clone();
         let mut cache = LineHighlightCache::default();
 
-        for number in [0, 124, 125, 126, 127, 128, 129, 130] {
+        let expected_for = |theme: &HighlightTheme, number: usize| -> LineSpans {
             let bytes = file.bytes(number);
             let raw = &file.text()[bytes.clone()];
             let at = |byte: usize| shown_at(raw, byte.clamp(bytes.start, bytes.end) - bytes.start);
-            let expected: Vec<_> = colors
-                .styles(&bytes, &*dark)
+            colors
+                .styles(&bytes, theme)
                 .into_iter()
                 .filter_map(|(range, style)| {
                     let span = at(range.start)..at(range.end);
                     (!span.is_empty() && style != HighlightStyle::default()).then_some((span, style))
                 })
-                .collect();
+                .collect()
+        };
+
+        for number in [0, 122, 123, 124, 125, 126, 127, 128, 129, 130] {
+            let expected = expected_for(&dark, number);
             assert_eq!(cache.spans_for(&file, &colors, &dark, number), expected.as_slice(), "line {number}");
         }
-        assert_eq!(cache.chunks.len(), 2);
 
-        // Switching the highlight theme Arc must invalidate cached chunks.
+        // Switching the highlight theme Arc must invalidate cached chunks and yield the new theme's exact styles.
+        let dark_spans = cache.spans_for(&file, &colors, &dark, 130).to_vec();
+        let expected_light = expected_for(&light, 130);
         let light_spans = cache.spans_for(&file, &colors, &light, 130).to_vec();
-        assert_eq!(cache.chunks.len(), 1);
-        assert!(!light_spans.is_empty());
+        assert_eq!(light_spans, expected_light);
+        assert_ne!(light_spans, dark_spans);
     }
 }

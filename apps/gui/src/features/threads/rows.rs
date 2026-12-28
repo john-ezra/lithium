@@ -16,7 +16,7 @@ use crate::parts::{self, Icon, Lit};
 use crate::shown::Showing;
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, ListOffset, MouseButton, ParentElement, Pixels,
-    Stateful, Styled, div, list, prelude::*, px,
+    Stateful, Styled, Window, div, list, prelude::*, px,
 };
 use lithium_client::data::ThreadState;
 use lithium_client::group::GroupKey;
@@ -169,7 +169,13 @@ impl Threads {
         div().text_size(SMALL).line_height(SMALL_LINE).text_color(ink).child(text.to_owned())
     }
 
-    pub(super) fn rows(&mut self, read: Rc<Listed>, keyed: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn rows(
+        &mut self,
+        read: Rc<Listed>,
+        keyed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let rows = self.ordered(&read, self.listing(&read, cx), cx);
         let empty: Option<&[&str]> = match () {
             () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED),
@@ -232,6 +238,7 @@ impl Threads {
             px(0.)
         };
         let next_shape = RowsShape { count: entries.len(), apart, settled, settled_spacer };
+        let mut list_reset = false;
         if next_shape != self.rows_shape {
             let only_spacer_changed = next_shape.count == self.rows_shape.count
                 && next_shape.apart == self.rows_shape.apart
@@ -244,14 +251,27 @@ impl Threads {
                 if next_shape.count > 0 {
                     self.rows_list.scroll_to(ListOffset { item_ix: top.item_ix.min(next_shape.count - 1), ..top });
                 }
+                list_reset = true;
             }
             self.rows_shape = next_shape;
         }
-        if std::mem::take(&mut self.follow)
-            && let Some(cursor) = self.cursor
-            && let Some(at) = entries.iter().position(|entry| entry.spot() == cursor)
-        {
-            self.rows_list.scroll_to_reveal_item(at);
+        if self.follow {
+            let target = self.cursor.and_then(|cursor| entries.iter().position(|entry| entry.spot() == cursor));
+            match target {
+                None => self.follow = false,
+                Some(_) if list_reset || self.rows_list.viewport_bounds().size.height <= px(0.) => {
+                    cx.on_next_frame(window, |_, _, cx| cx.notify());
+                }
+                Some(at) => {
+                    self.follow = false;
+                    if at > self.rows_list.logical_scroll_top().item_ix && self.rows_list.bounds_for_item(at).is_none()
+                    {
+                        self.rows_list.scroll_to(ListOffset { item_ix: at, offset_in_item: px(0.) });
+                    } else {
+                        self.rows_list.scroll_to_reveal_item(at);
+                    }
+                }
+            }
         }
         let narrow = self.wide < WORDS_FROM;
         let page = Showing::global(cx).page();
