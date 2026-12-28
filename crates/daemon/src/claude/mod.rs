@@ -1164,24 +1164,10 @@ impl ClaudeAgent {
                                 .as_deref()
                                 .is_some_and(|handed| translate::takes_up_envelope(parsed.as_ref(), handed)))
                     {
-                        match self.read_parsed(&mut reading, &mut kept, turn, &line, parsed.as_mut()).await {
-                            Read::On => {}
-                            Read::Ended(Ok(())) if !reading.asked.is_empty() && !reading.translator.interrupted() => {
-                                reading.over = true;
-                                reading.translator.outlast();
-                            }
-                            Read::Ended(outcome) => {
-                                if let Err(why) = &outcome
-                                    && !reading.translator.reset
-                                    && kept.login.current()
-                                {
-                                    turn.provider_failure(why, reading.translator.limited);
-                                }
-                                if outcome.is_err() && reading.translator.refused() {
-                                    self.claude.launching.restart_programs();
-                                }
-                                return self.ended(kept, reading, outcome);
-                            }
+                        if let Some(outcome) =
+                            self.step_read(&mut reading, &mut kept, turn, &line, parsed.as_mut()).await
+                        {
+                            return self.ended(kept, reading, outcome);
                         }
                         if reading.settled() {
                             return self.ended(kept, reading, Ok(()));
@@ -1268,26 +1254,8 @@ impl ClaudeAgent {
                 Next::Ended => (begun.take().unwrap_or_default(), None, true),
             };
             for line in buffered.into_iter().chain(current) {
-                match self.read_parsed(&mut reading, &mut kept, turn, &line, None).await {
-                    Read::On => {}
-                    // What Claude's background work asked stays open for the user, and the turn with it.
-                    Read::Ended(Ok(())) if !reading.asked.is_empty() && !reading.translator.interrupted() => {
-                        reading.over = true;
-                        reading.translator.outlast();
-                    }
-                    Read::Ended(outcome) => {
-                        if let Err(why) = &outcome
-                            && !reading.translator.reset
-                            && kept.login.current()
-                        {
-                            turn.provider_failure(why, reading.translator.limited);
-                        }
-                        if outcome.is_err() && reading.translator.refused() {
-                            // The next program asks the proxy for its key again.
-                            self.claude.launching.restart_programs();
-                        }
-                        return self.ended(kept, reading, outcome);
-                    }
+                if let Some(outcome) = self.step_read(&mut reading, &mut kept, turn, &line, None).await {
+                    return self.ended(kept, reading, outcome);
                 }
             }
             if ended {
@@ -1295,6 +1263,39 @@ impl ClaudeAgent {
             }
             if reading.settled() {
                 return self.ended(kept, reading, Ok(()));
+            }
+        }
+    }
+
+    /// Reads one line and returns `Some(outcome)` once the turn is finished, or `None` to keep reading.
+    async fn step_read(
+        &mut self,
+        reading: &mut TurnReader,
+        kept: &mut Session,
+        turn: &mut Turn,
+        line: &str,
+        parsed: Option<&mut translate::Envelope<'_>>,
+    ) -> Option<Result<(), String>> {
+        match self.read_parsed(reading, kept, turn, line, parsed).await {
+            Read::On => None,
+            // What Claude's background work asked stays open for the user, and the turn with it.
+            Read::Ended(Ok(())) if !reading.asked.is_empty() && !reading.translator.interrupted() => {
+                reading.over = true;
+                reading.translator.outlast();
+                None
+            }
+            Read::Ended(outcome) => {
+                if let Err(why) = &outcome
+                    && !reading.translator.reset
+                    && kept.login.current()
+                {
+                    turn.provider_failure(why, reading.translator.limited);
+                }
+                if outcome.is_err() && reading.translator.refused() {
+                    // The next program asks the proxy for its key again.
+                    self.claude.launching.restart_programs();
+                }
+                Some(outcome)
             }
         }
     }

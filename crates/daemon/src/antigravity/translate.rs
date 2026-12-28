@@ -6,16 +6,15 @@ use super::attach::Prompts;
 use super::subagents::{self, Launch};
 use crate::agent::ItemInput;
 use crate::agent::item::{self, Key, Keys, TextBlock, image_type};
-use crate::agent::reading::{Each, Fields, Maybe, OptStr, OptStrOwned, OptU64, ignore_non_map, lenient, raw_lenient};
+use crate::agent::reading::{Each, Fields, Maybe, lenient};
 use lithium_protocol::{
     Bytes, Command, ContextUsage, ItemKind, Model, ModelOption, OptionValue, Options, RuntimeMode, Selection, Setting,
     Settings, Skill, Todo, TodoState, Tokens,
 };
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -416,16 +415,13 @@ fn printed(text: &str, exit: i64) -> &str {
     text.strip_prefix(&format!("Command exited with code {exit}.\n\nCommand output:\n")).unwrap_or(text)
 }
 
-fn parts(content: Vec<Maybe<ToolContent>>, exit: Option<i64>, steps: &mut Vec<Step>) -> Vec<(String, Vec<u8>)> {
+fn parts(content: Each<ToolContent>, exit: Option<i64>, steps: &mut Vec<Step>) -> Vec<(String, Vec<u8>)> {
     let mut parts = Vec::new();
-    for (number, part) in content.into_iter().enumerate() {
+    for (number, part) in content.0.into_iter().enumerate() {
         let part = match part {
             Maybe::Expected(ToolContent::Content { content: Block::Text { text } }) => {
-                let bytes = match exit {
-                    Some(exit) => printed(&text, exit).as_bytes().to_vec(),
-                    None => text.into_bytes(),
-                };
-                ("text/plain".to_owned(), bytes)
+                let text = exit.map_or(text.as_str(), |exit| printed(&text, exit)).to_owned();
+                ("text/plain".to_owned(), text.into_bytes())
             }
             Maybe::Expected(ToolContent::Diff { path, new_text }) => {
                 ("text/plain".to_owned(), format!("The new text of {path}:\n{new_text}").into_bytes())
@@ -581,7 +577,7 @@ impl Configurable {
         turn: Option<&mut Translator>,
     ) -> Vec<Step> {
         let mut steps = Vec::new();
-        let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams<'_>>(params.get())) else {
+        let Some(Ok(params)) = params.map(|params| serde_json::from_str::<UpdateParams>(params.get())) else {
             steps.push(Step::Skipped("an update that is not of the expected shape".to_owned()));
             return steps;
         };
@@ -589,9 +585,9 @@ impl Configurable {
             steps.push(Step::Skipped("an update for another session".to_owned()));
             return steps;
         }
-        let update = match params.update.into_session_update() {
+        let update = match serde_json::from_str::<SessionUpdate>(params.update.get()) {
             Ok(update) => update,
-            Err(()) => {
+            Err(_) => {
                 steps.push(Step::Skipped("an update of a known kind that is not of the expected shape".to_owned()));
                 return steps;
             }
@@ -838,39 +834,11 @@ struct ConfigOption {
     options: Option<Each<Listed>>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
 enum Listed {
     One(Choice),
     Group { options: Each<Choice> },
-}
-
-impl<'de> Deserialize<'de> for Listed {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct RawListed {
-            #[serde(default)]
-            value: OptStrOwned,
-            #[serde(default)]
-            name: OptStrOwned,
-            #[serde(default)]
-            description: OptStrOwned,
-            #[serde(default)]
-            options: Option<Box<RawValue>>,
-        }
-        let raw = RawListed::deserialize(deserializer)?;
-        if let OptStrOwned::Str(value) = raw.value {
-            return Ok(Listed::One(Choice {
-                value,
-                name: raw.name.into_lenient(),
-                description: raw.description.into_lenient(),
-            }));
-        }
-        if let Some(options) = raw.options
-            && let Ok(options) = serde_json::from_str::<Each<Choice>>(options.get())
-        {
-            return Ok(Listed::Group { options });
-        }
-        Err(serde::de::Error::custom("a choice or group of choices"))
-    }
 }
 
 #[derive(Deserialize)]
@@ -951,242 +919,82 @@ struct PromptUsage {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateParams<'a> {
+    session_id: String,
     #[serde(borrow)]
-    session_id: Cow<'a, str>,
-    #[serde(borrow)]
-    update: OptRawUpdate<'a>,
+    update: &'a RawValue,
 }
 
-struct OptRawUpdate<'a>(Option<RawUpdate<'a>>);
-
-impl OptRawUpdate<'_> {
-    fn into_session_update(self) -> Result<SessionUpdate, ()> {
-        self.0.ok_or(())?.into_session_update()
-    }
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for OptRawUpdate<'a> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UpdateVisitor;
-
-        impl<'de> Visitor<'de> for UpdateVisitor {
-            type Value = OptRawUpdate<'de>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a session update object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut session_update = OptStr::Absent;
-                let mut content = UpdateContent::Absent;
-                let mut id = OptStr::Absent;
-                let mut title = OptStr::Absent;
-                let mut status = OptStr::Absent;
-                let mut raw_input = None;
-                let mut kind = OptStr::Absent;
-                let mut locations = None;
-                let mut raw_output = None;
-                let mut meta = None;
-                let mut available_commands = None;
-                let mut current_mode_id = OptStr::Absent;
-                let mut config_options = None;
-                let mut used = OptU64::Absent;
-                let mut size = OptU64::Absent;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "sessionUpdate" => session_update = map.next_value()?,
-                        "content" => content = map.next_value()?,
-                        "toolCallId" => id = map.next_value()?,
-                        "title" => title = map.next_value()?,
-                        "status" => status = map.next_value()?,
-                        "rawInput" => raw_input = map.next_value()?,
-                        "kind" => kind = map.next_value()?,
-                        "locations" => locations = map.next_value()?,
-                        "rawOutput" => raw_output = map.next_value()?,
-                        "_meta" => meta = map.next_value()?,
-                        "availableCommands" => available_commands = map.next_value()?,
-                        "currentModeId" => current_mode_id = map.next_value()?,
-                        "configOptions" => config_options = map.next_value()?,
-                        "used" => used = map.next_value()?,
-                        "size" => size = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(OptRawUpdate(Some(RawUpdate {
-                    session_update,
-                    content,
-                    id,
-                    title,
-                    status,
-                    raw_input,
-                    kind,
-                    locations,
-                    raw_output,
-                    meta,
-                    available_commands,
-                    current_mode_id,
-                    config_options,
-                    used,
-                    size,
-                })))
-            }
-
-            ignore_non_map!(OptRawUpdate(None));
-        }
-
-        deserializer.deserialize_any(UpdateVisitor)
-    }
-}
-
+#[derive(Deserialize)]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 enum SessionUpdate {
-    AgentMessageChunk { content: Block },
-    AgentThoughtChunk { content: Block },
+    AgentMessageChunk {
+        content: Block,
+    },
+    AgentThoughtChunk {
+        content: Block,
+    },
     ToolCall(CallUpdate),
     ToolCallUpdate(CallUpdate),
     UserMessageChunk,
     Plan,
-    AvailableCommandsUpdate { available_commands: Option<Each<AvailableCommand>> },
-    CurrentModeUpdate { current_mode_id: Option<String> },
-    ConfigOptionUpdate { config_options: Option<Each<ConfigOption>> },
+    #[serde(rename_all = "camelCase")]
+    AvailableCommandsUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        available_commands: Option<Each<AvailableCommand>>,
+    },
+    #[serde(rename_all = "camelCase")]
+    CurrentModeUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        current_mode_id: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    ConfigOptionUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        config_options: Option<Each<ConfigOption>>,
+    },
     SessionInfoUpdate,
-    UsageUpdate { used: Option<u64>, size: Option<u64> },
+    UsageUpdate {
+        #[serde(default, deserialize_with = "lenient")]
+        used: Option<u64>,
+        #[serde(default, deserialize_with = "lenient")]
+        size: Option<u64>,
+    },
+    #[serde(other)]
     Unknown,
 }
 
-struct RawUpdate<'a> {
-    session_update: OptStr<'a>,
-    content: UpdateContent,
-    id: OptStr<'a>,
-    title: OptStr<'a>,
-    status: OptStr<'a>,
-    raw_input: Option<&'a RawValue>,
-    kind: OptStr<'a>,
-    locations: Option<&'a RawValue>,
-    raw_output: Option<&'a RawValue>,
-    meta: Option<&'a RawValue>,
-    available_commands: Option<&'a RawValue>,
-    current_mode_id: OptStr<'a>,
-    config_options: Option<&'a RawValue>,
-    used: OptU64,
-    size: OptU64,
-}
-
-impl RawUpdate<'_> {
-    fn into_session_update(self) -> Result<SessionUpdate, ()> {
-        let kind = self.session_update.required()?;
-        match kind {
-            "agent_message_chunk" => match self.content {
-                UpdateContent::Block(content) => Ok(SessionUpdate::AgentMessageChunk { content }),
-                _ => Err(()),
-            },
-            "agent_thought_chunk" => match self.content {
-                UpdateContent::Block(content) => Ok(SessionUpdate::AgentThoughtChunk { content }),
-                _ => Err(()),
-            },
-            "tool_call" => Ok(SessionUpdate::ToolCall(self.into_call()?)),
-            "tool_call_update" => Ok(SessionUpdate::ToolCallUpdate(self.into_call()?)),
-            "user_message_chunk" => Ok(SessionUpdate::UserMessageChunk),
-            "plan" => Ok(SessionUpdate::Plan),
-            "available_commands_update" => {
-                Ok(SessionUpdate::AvailableCommandsUpdate { available_commands: raw_lenient(self.available_commands) })
-            }
-            "current_mode_update" => {
-                Ok(SessionUpdate::CurrentModeUpdate { current_mode_id: self.current_mode_id.into_lenient() })
-            }
-            "config_option_update" => {
-                Ok(SessionUpdate::ConfigOptionUpdate { config_options: raw_lenient(self.config_options) })
-            }
-            "session_info_update" => Ok(SessionUpdate::SessionInfoUpdate),
-            "usage_update" => Ok(SessionUpdate::UsageUpdate { used: self.used.lenient(), size: self.size.lenient() }),
-            _ => Ok(SessionUpdate::Unknown),
-        }
-    }
-
-    fn into_call(self) -> Result<CallUpdate, ()> {
-        let id = self.id.into_required()?;
-        let status = self.status.lenient().map(|status| match status {
-            "completed" => Status::Completed,
-            "failed" => Status::Failed,
-            _ => Status::Other,
-        });
-        let content = match self.content {
-            UpdateContent::Absent | UpdateContent::Null => None,
-            UpdateContent::Parts(parts) => Some(Maybe::Expected(parts)),
-            UpdateContent::Block(_) | UpdateContent::Invalid => Some(Maybe::Unexpected(IgnoredAny)),
-        };
-        Ok(CallUpdate {
-            id,
-            title: self.title.into_lenient(),
-            status,
-            raw_input: raw_lenient(self.raw_input),
-            kind: self.kind.into_lenient(),
-            locations: raw_lenient(self.locations),
-            content,
-            raw_output: raw_lenient(self.raw_output),
-            meta: raw_lenient(self.meta),
-        })
-    }
-}
-
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CallUpdate {
+    #[serde(rename = "toolCallId")]
     id: String,
+    #[serde(default, deserialize_with = "lenient")]
     title: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     status: Option<Status>,
+    #[serde(default, deserialize_with = "lenient")]
     raw_input: Option<Input>,
+    #[serde(default, deserialize_with = "lenient")]
     kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     locations: Option<Each<Location>>,
     /// Read apart from the rest, so that content of a shape the types do not expect costs only itself.
-    content: Option<Maybe<Vec<Maybe<ToolContent>>>>,
+    #[serde(default)]
+    content: Option<Maybe<Each<ToolContent>>>,
+    #[serde(default, deserialize_with = "lenient")]
     raw_output: Option<Returned>,
+    #[serde(default, rename = "_meta", deserialize_with = "lenient")]
     meta: Option<CallMeta>,
 }
 
 /// What Antigravity says a call returned, beside its content.
+#[derive(Deserialize)]
+#[serde(untagged)]
 enum Returned {
     /// As it says why a call failed.
     Words(String),
     /// As it says how a command exited.
     Exited { exit_code: i64 },
-}
-
-impl<'de> Deserialize<'de> for Returned {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ReturnedVisitor;
-
-        impl<'de> Visitor<'de> for ReturnedVisitor {
-            type Value = Returned;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a string or an object with exit_code")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(Returned::Words(value.to_owned()))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-                Ok(Returned::Words(value))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut exit_code = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    if key == "exit_code" {
-                        exit_code = Some(map.next_value::<i64>()?);
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                exit_code
-                    .map(|exit_code| Returned::Exited { exit_code })
-                    .ok_or_else(|| serde::de::Error::missing_field("exit_code"))
-            }
-        }
-
-        deserializer.deserialize_any(ReturnedVisitor)
-    }
 }
 
 impl Returned {
@@ -1216,320 +1024,53 @@ struct Location {
     path: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Status {
     Completed,
     Failed,
+    #[serde(other)]
     Other,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum Block {
-    Text { text: String },
-    Image { data: Bytes, mime_type: String },
-    Resource { resource: Embedded },
+    Text {
+        text: String,
+    },
+    Image {
+        data: Bytes,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    Resource {
+        resource: Embedded,
+    },
+    #[serde(other)]
     Other,
 }
 
 /// A resource's bytes, which may be an image's; one that holds text has none.
+#[derive(Deserialize)]
 struct Embedded {
+    #[serde(default, deserialize_with = "lenient")]
     blob: Option<Bytes>,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum ToolContent {
-    Content { content: Block },
-    Diff { path: String, new_text: String },
+    Content {
+        content: Block,
+    },
+    Diff {
+        path: String,
+        #[serde(rename = "newText")]
+        new_text: String,
+    },
+    #[serde(other)]
     Other,
-}
-
-/// Parsed in one pass directly from `RawUpdate`'s `content` field: an object is a [`Block`] (for message/thought
-/// chunks) and an array is a list of [`ToolContent`] items (for tool calls), with zero `RawValue` re-scanning or
-/// `serde::Content` buffering.
-#[derive(Default)]
-enum UpdateContent {
-    #[default]
-    Absent,
-    Null,
-    Block(Block),
-    Parts(Vec<Maybe<ToolContent>>),
-    Invalid,
-}
-
-impl<'de> Deserialize<'de> for UpdateContent {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct UpdateContentVisitor;
-
-        impl<'de> Visitor<'de> for UpdateContentVisitor {
-            type Value = UpdateContent;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a block, tool content array, or null")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                Ok(match parse_block_map(map)? {
-                    Some(block) => UpdateContent::Block(block),
-                    None => UpdateContent::Invalid,
-                })
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut parts = Vec::new();
-                while let Some(DirectToolContent(part)) = seq.next_element()? {
-                    parts.push(part);
-                }
-                Ok(UpdateContent::Parts(parts))
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UpdateContent::Null)
-            }
-
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(UpdateContent::Null)
-            }
-
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(UpdateContent::Invalid)
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(UpdateContent::Invalid)
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(UpdateContent::Invalid)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(UpdateContent::Invalid)
-            }
-
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(UpdateContent::Invalid)
-            }
-        }
-
-        deserializer.deserialize_any(UpdateContentVisitor)
-    }
-}
-
-#[derive(Default)]
-enum OptBytes {
-    #[default]
-    Absent,
-    Valid(Bytes),
-    Invalid,
-}
-
-impl<'de> Deserialize<'de> for OptBytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BytesVisitor;
-
-        impl<'de> Visitor<'de> for BytesVisitor {
-            type Value = OptBytes;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("base64 bytes")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                let decoded = Bytes::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(v));
-                Ok(decoded.map_or(OptBytes::Invalid, OptBytes::Valid))
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptBytes::Invalid)
-            }
-
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptBytes::Invalid)
-            }
-
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptBytes::Invalid)
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptBytes::Invalid)
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptBytes::Invalid)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptBytes::Invalid)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(OptBytes::Invalid)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptBytes::Invalid)
-            }
-        }
-
-        deserializer.deserialize_any(BytesVisitor)
-    }
-}
-
-#[derive(Default)]
-enum OptEmbedded {
-    #[default]
-    Absent,
-    Valid(Embedded),
-    Invalid,
-}
-
-impl<'de> Deserialize<'de> for OptEmbedded {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct EmbeddedVisitor;
-
-        impl<'de> Visitor<'de> for EmbeddedVisitor {
-            type Value = OptEmbedded;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an embedded resource")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut blob = None;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    if key == "blob" {
-                        if let OptBytes::Valid(bytes) = map.next_value()? {
-                            blob = Some(bytes);
-                        }
-                    } else {
-                        let _ = map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                Ok(OptEmbedded::Valid(Embedded { blob }))
-            }
-
-            ignore_non_map!(OptEmbedded::Invalid);
-        }
-
-        deserializer.deserialize_any(EmbeddedVisitor)
-    }
-}
-
-fn parse_block_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Option<Block>, A::Error> {
-    let mut kind = OptStr::Absent;
-    let mut text = OptStrOwned::Absent;
-    let mut data = OptBytes::Absent;
-    let mut mime_type = OptStrOwned::Absent;
-    let mut resource = OptEmbedded::Absent;
-    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-        match key.as_ref() {
-            "type" => kind = map.next_value()?,
-            "text" => text = map.next_value()?,
-            "data" => data = map.next_value()?,
-            "mimeType" => mime_type = map.next_value()?,
-            "resource" => resource = map.next_value()?,
-            _ => {
-                let _ = map.next_value::<IgnoredAny>()?;
-            }
-        }
-    }
-    let Ok(kind) = kind.required() else {
-        return Ok(None);
-    };
-    let block = match kind {
-        "text" => text.into_required().ok().map(|text| Block::Text { text }),
-        "image" => match (data, mime_type.into_required()) {
-            (OptBytes::Valid(data), Ok(mime_type)) => Some(Block::Image { data, mime_type }),
-            _ => None,
-        },
-        "resource" => match resource {
-            OptEmbedded::Valid(resource) => Some(Block::Resource { resource }),
-            _ => None,
-        },
-        _ => Some(Block::Other),
-    };
-    Ok(block)
-}
-
-#[derive(Default)]
-enum OptBlock {
-    #[default]
-    Absent,
-    Valid(Block),
-    Invalid,
-}
-
-impl<'de> Deserialize<'de> for OptBlock {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BlockVisitor;
-
-        impl<'de> Visitor<'de> for BlockVisitor {
-            type Value = OptBlock;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a content block")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                Ok(parse_block_map(map)?.map_or(OptBlock::Invalid, OptBlock::Valid))
-            }
-
-            ignore_non_map!(OptBlock::Invalid);
-        }
-
-        deserializer.deserialize_any(BlockVisitor)
-    }
-}
-
-struct DirectToolContent(Maybe<ToolContent>);
-
-impl<'de> Deserialize<'de> for DirectToolContent {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ToolContentVisitor;
-
-        impl<'de> Visitor<'de> for ToolContentVisitor {
-            type Value = DirectToolContent;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a tool content item")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut kind = OptStr::Absent;
-                let mut content = OptBlock::Absent;
-                let mut path = OptStrOwned::Absent;
-                let mut new_text = OptStrOwned::Absent;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "type" => kind = map.next_value()?,
-                        "content" => content = map.next_value()?,
-                        "path" => path = map.next_value()?,
-                        "newText" => new_text = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                let parsed = match kind.required() {
-                    Ok("content") => match content {
-                        OptBlock::Valid(content) => Some(ToolContent::Content { content }),
-                        _ => None,
-                    },
-                    Ok("diff") => match (path.into_required(), new_text.into_required()) {
-                        (Ok(path), Ok(new_text)) => Some(ToolContent::Diff { path, new_text }),
-                        _ => None,
-                    },
-                    Ok(_) => Some(ToolContent::Other),
-                    Err(()) => None,
-                };
-                Ok(DirectToolContent(parsed.map_or(Maybe::Unexpected(IgnoredAny), Maybe::Expected)))
-            }
-
-            ignore_non_map!(DirectToolContent(Maybe::Unexpected(IgnoredAny)));
-        }
-
-        deserializer.deserialize_any(ToolContentVisitor)
-    }
 }
 
 #[derive(Deserialize)]

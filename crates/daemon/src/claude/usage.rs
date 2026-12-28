@@ -79,14 +79,7 @@ impl Usage {
 pub(super) fn limits(answer: Value) -> Vec<Limit> {
     let Ok(Answer { rate_limits: Some(limits) }) = serde_json::from_value(answer) else { return Vec::new() };
     let scoped = limits.model_scoped.into_iter().flat_map(Each::readable);
-    windows(
-        limits.five_hour,
-        limits.seven_day,
-        scoped.map(|scoped| {
-            let said = UsageWindow { utilization: scoped.utilization, resets_at: scoped.resets_at };
-            (scoped.display_name, said)
-        }),
-    )
+    windows(limits.five_hour, limits.seven_day, scoped.map(|scoped| (scoped.display_name, scoped.said)))
 }
 
 /// What Anthropic's usage endpoint answers for an account signed in to a plan, as a proxy relays it: the two
@@ -191,12 +184,8 @@ struct ScopedModel {
 struct ModelWindow {
     #[serde(default, deserialize_with = "lenient")]
     display_name: Option<String>,
-    /// In percent, unlike the fraction Claude Code says during a turn.
-    #[serde(default, deserialize_with = "lenient")]
-    utilization: Option<f64>,
-    /// In ISO 8601, unlike the seconds Claude Code says during a turn.
-    #[serde(default, deserialize_with = "lenient")]
-    resets_at: Option<String>,
+    #[serde(flatten)]
+    said: UsageWindow,
 }
 
 #[derive(Deserialize)]

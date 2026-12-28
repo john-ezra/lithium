@@ -1,26 +1,19 @@
 //! What a provider writes, read a part at a time, so that a part of a shape Lithium does not expect costs only itself.
 
 use serde::Deserialize;
-use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::fmt;
+use std::marker::PhantomData;
 
-/// Not read by way of a JSON value, which would put the fields of a tool's input in alphabetical order. Taken unparsed
-/// through `RawValue` so an item of an unexpected shape never buffers a `serde::Content` tree.
+/// Not read by way of a JSON value, which would put the fields of a tool's input in alphabetical order.
+#[derive(Deserialize)]
+#[serde(untagged)]
 pub enum Maybe<T> {
     Expected(T),
     Unexpected(#[allow(dead_code, reason = "read only to tell it from what is expected")] IgnoredAny),
-}
-
-impl<'de, T: DeserializeOwned> Deserialize<'de> for Maybe<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = Box::<RawValue>::deserialize(deserializer)?;
-        Ok(match serde_json::from_str(raw.get()) {
-            Ok(value) => Self::Expected(value),
-            Err(_) => Self::Unexpected(IgnoredAny),
-        })
-    }
 }
 
 impl<T> Maybe<T> {
@@ -34,7 +27,7 @@ impl<T> Maybe<T> {
 
 /// A list read item by item.
 #[derive(Deserialize)]
-#[serde(transparent, bound(deserialize = "T: DeserializeOwned"))]
+#[serde(transparent)]
 pub struct Each<T>(pub Vec<Maybe<T>>);
 
 impl<T> Each<T> {
@@ -44,8 +37,8 @@ impl<T> Each<T> {
 }
 
 /// A value of another shape reads as missing.
-pub fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(deserializer: D) -> Result<Option<T>, D::Error> {
-    Ok(Option::<Box<RawValue>>::deserialize(deserializer)?.and_then(|raw| serde_json::from_str(raw.get()).ok()))
+pub fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    Ok(Option::<Maybe<T>>::deserialize(deserializer)?.and_then(Maybe::expected))
 }
 
 /// Parses an optional borrowed raw JSON slice leniently, treating absent, `null`, or any unexpected shape as `None`.
@@ -57,38 +50,90 @@ pub fn raw_lenient<'de, T: Deserialize<'de>>(raw: Option<&'de RawValue>) -> Opti
     serde_json::from_str(raw.get()).ok()
 }
 
-/// Generates the non-map `Visitor` methods for visitors that read a JSON object in `visit_map` and map every other
-/// JSON value to a constant fallback without failing the enclosing container.
-macro_rules! ignore_non_map {
-    ($fallback:expr) => {
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok($fallback)
-        }
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok($fallback)
-        }
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-            Ok($fallback)
-        }
-        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-            Ok($fallback)
-        }
-        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-            Ok($fallback)
-        }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-            Ok($fallback)
-        }
-        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-            Ok($fallback)
-        }
+macro_rules! ignore_types {
+    ($fallback:expr; $($kind:ident),* $(,)?) => {
+        $(ignore_types!(@one $fallback, $kind);)*
+    };
+    (@one $fallback:expr, bool) => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok($fallback) }
+    };
+    (@one $fallback:expr, i64) => {
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok($fallback) }
+    };
+    (@one $fallback:expr, u64) => {
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok($fallback) }
+    };
+    (@one $fallback:expr, f64) => {
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok($fallback) }
+    };
+    (@one $fallback:expr, str) => {
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok($fallback) }
+    };
+    (@one $fallback:expr, seq) => {
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
             Ok($fallback)
         }
     };
+    (@one $fallback:expr, map) => {
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+            Ok($fallback)
+        }
+    };
 }
-pub(crate) use ignore_non_map;
+
+pub(crate) use ignore_types;
+
+/// A JSON object field deserialized directly into `T` via `MapAccessDeserializer` without buffering `serde::Content`
+/// or re-scanning via `RawValue`, mapping absent, `null`, or any non-object JSON value to its own variant.
+#[derive(Default)]
+pub enum MapOr<T> {
+    #[default]
+    Absent,
+    Null,
+    Valid(T),
+    Invalid,
+}
+
+impl<T> MapOr<T> {
+    pub fn valid(self) -> Option<T> {
+        match self {
+            Self::Valid(value) => Some(value),
+            Self::Absent | Self::Null | Self::Invalid => None,
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MapOr<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapOrVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for MapOrVisitor<T> {
+            type Value = MapOr<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(MapOr::Valid)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MapOr::Null)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(MapOr::Null)
+            }
+
+            ignore_types!(MapOr::Invalid; bool, i64, u64, f64, str, seq);
+        }
+
+        deserializer.deserialize_any(MapOrVisitor(PhantomData))
+    }
+}
 
 /// A JSON string field read in one pass without buffering `serde::Content` or re-scanning via `RawValue`, preserving
 /// whether the field was absent, `null`, a string, or another JSON type so callers can read it leniently or strictly.
@@ -177,118 +222,10 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptStr<'a> {
                 Ok(OptStr::Null)
             }
 
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptStr::Invalid)
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptStr::Invalid)
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptStr::Invalid)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptStr::Invalid)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(OptStr::Invalid)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptStr::Invalid)
-            }
+            ignore_types!(OptStr::Invalid; bool, i64, u64, f64, seq, map);
         }
 
         deserializer.deserialize_any(StrVisitor)
-    }
-}
-
-/// Owned counterpart to [`OptStr`] for `DeserializeOwned` structs.
-#[derive(Default)]
-pub enum OptStrOwned {
-    #[default]
-    Absent,
-    Null,
-    Str(String),
-    Invalid,
-}
-
-impl OptStrOwned {
-    pub fn into_lenient(self) -> Option<String> {
-        match self {
-            Self::Str(s) => Some(s),
-            Self::Absent | Self::Null | Self::Invalid => None,
-        }
-    }
-
-    pub fn into_required(self) -> Result<String, ()> {
-        match self {
-            Self::Str(s) => Ok(s),
-            Self::Absent | Self::Null | Self::Invalid => Err(()),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for OptStrOwned {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct OwnedStrVisitor;
-
-        impl<'de> Visitor<'de> for OwnedStrVisitor {
-            type Value = OptStrOwned;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any JSON value")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OptStrOwned::Str(v.to_owned()))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(OptStrOwned::Str(v))
-            }
-
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptStrOwned::Null)
-            }
-
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptStrOwned::Null)
-            }
-
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptStrOwned::Invalid)
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptStrOwned::Invalid)
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptStrOwned::Invalid)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptStrOwned::Invalid)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(OptStrOwned::Invalid)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptStrOwned::Invalid)
-            }
-        }
-
-        deserializer.deserialize_any(OwnedStrVisitor)
     }
 }
 
@@ -350,31 +287,7 @@ impl<'de> Deserialize<'de> for OptBool {
                 Ok(OptBool::Null)
             }
 
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptBool::Invalid)
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptBool::Invalid)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptBool::Invalid)
-            }
-
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(OptBool::Invalid)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(OptBool::Invalid)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptBool::Invalid)
-            }
+            ignore_types!(OptBool::Invalid; i64, u64, f64, str, seq, map);
         }
 
         deserializer.deserialize_any(BoolVisitor)
@@ -438,27 +351,7 @@ impl<'de> Deserialize<'de> for OptU64 {
                 Ok(OptU64::Null)
             }
 
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptU64::Invalid)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptU64::Invalid)
-            }
-
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(OptU64::Invalid)
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(OptU64::Invalid)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptU64::Invalid)
-            }
+            ignore_types!(OptU64::Invalid; bool, f64, str, seq, map);
         }
 
         deserializer.deserialize_any(U64Visitor)

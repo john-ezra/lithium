@@ -755,31 +755,53 @@ pub(crate) mod tests {
         let mut adapter = Adapter::from_pipes(daemon_input, daemon_output, "a test's adapter");
         let first = json!({"n": 1, "body": "a".repeat(200)});
         let second = json!({"n": 2, "body": "b".repeat(80)});
-        let expected = format!("{first}\n{second}\n");
+        let third = json!({"n": 3, "body": "c".repeat(60)});
+        let (first_line, second_line, third_line) = (format!("{first}\n"), format!("{second}\n"), format!("{third}\n"));
+        let expected = format!("{first_line}{second_line}{third_line}");
 
         adapter.send(&first);
-        // Drain most of the first line so appending the second triggers in-place compaction (`offset >= len / 2`).
+        // Drain a single chunk so `0 < offset < unsent.len() / 2` (no compaction yet) and check `ask` uses `pending`.
         let reading = tokio::spawn(async move {
             let mut got = Vec::new();
             let mut buf = [0_u8; 32];
-            while got.len() < 160 {
+            while got.len() < 32 {
                 let n = input.read(&mut buf).await.unwrap();
                 got.extend_from_slice(&buf[..n]);
             }
             (input, got)
         });
-        while adapter.input.offset < 150 {
+        while adapter.input.offset == 0 {
             adapter.input.write_some().await;
         }
-        let owed = adapter.ask(&second);
-        assert_eq!(adapter.input.offset, 0, "compaction did not reset the cursor");
-
         let (mut input, mut got) = reading.await.unwrap();
+        let owed_uncompacted = adapter.ask(&second);
+        assert!(adapter.input.offset > 0, "compaction ran before offset reached half the buffer");
+        assert_eq!(owed_uncompacted.whole, (first_line.len() + second_line.len()) as u64);
+
+        // Now drain past half the buffer so appending `third` triggers compaction (`offset >= unsent.len() / 2`).
+        let target = adapter.input.unsent.len() / 2 + 32;
+        let reading = tokio::spawn(async move {
+            let mut buf = [0_u8; 32];
+            while got.len() < target {
+                let n = input.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            (input, got)
+        });
+        while adapter.input.offset < target {
+            adapter.input.write_some().await;
+        }
+        let (mut input, mut got) = reading.await.unwrap();
+        let owed_compacted = adapter.ask(&third);
+        assert_eq!(adapter.input.offset, 0, "compaction did not reset the cursor");
+        assert_eq!(owed_compacted.whole, expected.len() as u64);
+
         let rest = tokio::spawn(async move {
             input.read_to_end(&mut got).await.unwrap();
             got
         });
-        assert!(adapter.give(&owed).await.is_ok());
+        assert!(adapter.give(&owed_uncompacted).await.is_ok());
+        assert!(adapter.give(&owed_compacted).await.is_ok());
         drop(adapter);
 
         assert_eq!(String::from_utf8(rest.await.unwrap()).unwrap(), expected);

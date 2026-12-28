@@ -1,15 +1,14 @@
 //! Depends on nothing but the lines, so that a recorded session replays exactly.
 
 use crate::agent::item::{self, Key, Keys, TextBlock};
-use crate::agent::reading::{Each, Fields, Maybe, OptBool, OptStr, OptU64, ignore_non_map, lenient, raw_lenient};
+use crate::agent::reading::{Each, Fields, MapOr, Maybe, OptBool, OptStr, OptU64, ignore_types, lenient, raw_lenient};
 use crate::agent::{CompactionOutcome, ItemInput, first_line};
 use lithium_protocol::{
     BackgroundCommand, Choice, DecodeError, ItemKind, Limit, Models, Question, Reply, Setting, Settings, Todo,
     TodoState, UsedPercent, Window, decode,
 };
 use serde::Deserialize;
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::json;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -429,7 +428,9 @@ pub(super) fn taking_envelope(parsed: Option<&Envelope<'_>>, message: &str, begu
     // A subagent's stream and messages are not the turn's own.
     let own = parsed.parent_tool_use_id.lenient().is_none();
     let reply = match parsed.kind.as_ref() {
-        "stream_event" => own && parsed.event.kind().is_some_and(|kind| kind != "ping"),
+        "stream_event" => {
+            own && matches!(&parsed.event, MapOr::Valid(event) if event.kind.lenient().is_some_and(|kind| kind != "ping"))
+        }
         "assistant" => own,
         "result" => true,
         _ => false,
@@ -519,7 +520,7 @@ pub(super) struct Envelope<'a> {
     #[serde(default, borrow)]
     pub message: OptMessage<'a>,
     #[serde(default, borrow)]
-    pub event: OptEvent<'a>,
+    pub event: MapOr<RawStreamEvent<'a>>,
     #[serde(default, borrow)]
     pub tool_result_meta: Option<&'a RawValue>,
     #[serde(default, borrow)]
@@ -977,44 +978,61 @@ impl Translator {
 
     pub(super) fn read_envelope(&mut self, envelope: &mut Envelope<'_>, line: &str) -> Result<Vec<Step>, DecodeError> {
         let mut steps = Vec::new();
-        // Validate control_request upfront so unreadable requests are refused before any turn state changes.
-        let control = if envelope.kind == "control_request" {
-            let Ok(request_id) = envelope.request_id.required() else {
-                return Err(decode_error(line));
-            };
-            let Some(raw_request) = envelope.request else {
-                return Ok(vec![unreadable_request(request_id, None)]);
-            };
-            match parse_control(raw_request.get()) {
-                Ok(control) => Some((request_id.to_owned(), control)),
-                Err(()) => return Ok(vec![unreadable_request(request_id, Some(raw_request))]),
-            }
-        } else {
-            None
-        };
-        // Validate strict envelope headers upfront so malformed lines return Err before mutating steer state.
+        // Validate every strict header and body field upfront so malformed lines return Err (or Refuse for an
+        // unreadable control_request) before mutating steer or turn state.
+        let mut control = None;
+        let mut stream = None;
+        let mut result_errors = Vec::new();
         match envelope.kind.as_ref() {
+            "control_request" => {
+                let Ok(request_id) = envelope.request_id.required() else {
+                    return Err(decode_error(line));
+                };
+                let Some(raw_request) = envelope.request else {
+                    return Ok(vec![unreadable_request(request_id, None)]);
+                };
+                match parse_control(raw_request.get()) {
+                    Ok(parsed) => control = Some((request_id.to_owned(), parsed)),
+                    Err(()) => return Ok(vec![unreadable_request(request_id, Some(raw_request))]),
+                }
+            }
             "system" => {
                 if envelope.subtype.required().is_err() || envelope.session_id.strict().is_err() {
                     return Err(decode_error(line));
                 }
             }
             "stream_event" => {
-                if envelope.parent_tool_use_id.strict().is_err() || !envelope.event.is_valid_kind() {
+                if envelope.parent_tool_use_id.strict().is_err() {
                     return Err(decode_error(line));
                 }
+                let MapOr::Valid(event) = &envelope.event else {
+                    return Err(decode_error(line));
+                };
+                stream = Some(validate_stream(event).map_err(|()| decode_error(line))?);
             }
             "assistant" => {
-                if envelope.parent_tool_use_id.strict().is_err()
-                    || envelope.uuid.strict().is_err()
-                    || !envelope.message.is_present()
-                {
+                let Ok(parent) = envelope.parent_tool_use_id.strict() else {
                     return Err(decode_error(line));
+                };
+                if envelope.uuid.strict().is_err() {
+                    return Err(decode_error(line));
+                }
+                match &envelope.message {
+                    OptMessage::Valid(message)
+                        if message.id.required().is_ok() && matches!(message.content, OptMessageContent::Blocks(_)) => {
+                    }
+                    OptMessage::Taken if parent.is_some() => {}
+                    _ => return Err(decode_error(line)),
                 }
             }
             "user" => {
-                if envelope.parent_tool_use_id.strict().is_err() || !envelope.message.is_present() {
+                let Ok(parent) = envelope.parent_tool_use_id.strict() else {
                     return Err(decode_error(line));
+                };
+                match &envelope.message {
+                    OptMessage::Valid(message) if !matches!(message.content, OptMessageContent::Absent) => {}
+                    OptMessage::Taken if parent.is_some() => {}
+                    _ => return Err(decode_error(line)),
                 }
             }
             "result" => {
@@ -1023,6 +1041,9 @@ impl Translator {
                     || envelope.result.strict().is_err()
                 {
                     return Err(decode_error(line));
+                }
+                if let RawField::Present(raw) = envelope.errors {
+                    result_errors = serde_json::from_str(raw.get()).map_err(|_| decode_error(line))?;
                 }
             }
             "control_cancel_request" if envelope.request_id.required().is_err() => {
@@ -1110,20 +1131,13 @@ impl Translator {
                 }
             }
             "stream_event" if envelope.parent_tool_use_id.strict() == Ok(None) => {
-                let OptEvent::Valid(event) = &envelope.event else {
-                    return Err(decode_error(line));
-                };
-                self.stream(event, &mut steps).map_err(|()| decode_error(line))?;
+                self.stream(stream.expect("validated above"), &mut steps);
             }
             "assistant" if envelope.parent_tool_use_id.strict() == Ok(None) => {
-                let Some(message) = envelope.message.take() else {
-                    return Err(decode_error(line));
-                };
-                let Ok(id) = message.id.into_required() else {
-                    return Err(decode_error(line));
-                };
+                let message = envelope.message.take().expect("validated above");
+                let id = message.id.into_required().expect("validated above");
                 let OptMessageContent::Blocks(blocks) = message.content else {
-                    return Err(decode_error(line));
+                    unreachable!("validated above");
                 };
                 self.measure_assistant(message.model.lenient(), message.usage, &mut steps);
                 let uuid = envelope.uuid.strict().expect("validated above").map(str::to_owned);
@@ -1149,25 +1163,20 @@ impl Translator {
                 }
             }
             "user" if envelope.parent_tool_use_id.strict() == Ok(None) => {
-                let Some(message) = envelope.message.take() else {
-                    return Err(decode_error(line));
-                };
+                let message = envelope.message.take().expect("validated above");
                 match message.content {
                     OptMessageContent::Blocks(blocks) => {
                         self.tool_results(blocks, envelope.tool_result_meta, line, None, &mut steps);
                     }
                     OptMessageContent::Other => {}
-                    OptMessageContent::Absent => return Err(decode_error(line)),
+                    OptMessageContent::Absent => unreachable!("validated above"),
                 }
             }
             "result" => {
                 let subtype = envelope.subtype.required().expect("validated above");
                 let is_error = envelope.is_error.strict_or_false().expect("validated above");
                 let result = envelope.result.strict().expect("validated above").map(str::to_owned);
-                let errors = match envelope.errors {
-                    RawField::Absent => Vec::new(),
-                    RawField::Present(raw) => serde_json::from_str(raw.get()).map_err(|_| decode_error(line))?,
-                };
+                let errors = result_errors;
                 self.measure_result(envelope.model_usage, &mut steps);
                 if unnamed && !self.leaves_results_unnamed && self.answers.is_some() {
                     // A result that names no message ends no turn that answers one: it may be Claude Code's account of
@@ -1284,17 +1293,29 @@ impl Translator {
         let own = own.to_owned();
         match envelope.kind.as_ref() {
             "assistant" => {
-                if let Some(message) = envelope.message.take()
-                    && let Ok(id) = message.id.into_required()
-                    && let OptMessageContent::Blocks(blocks) = message.content
-                {
+                // Only take a message that satisfies Assistant's strict shape so parent `read_envelope` still rejects
+                // malformed subagent lines instead of seeing `OptMessage::Taken`.
+                let valid = envelope.uuid.strict().is_ok()
+                    && envelope.message.as_ref().is_some_and(|message| {
+                        message.id.required().is_ok() && matches!(message.content, OptMessageContent::Blocks(_))
+                    });
+                if valid && let Some(message) = envelope.message.take() {
+                    let id = message.id.into_required().expect("checked above");
+                    let OptMessageContent::Blocks(blocks) = message.content else {
+                        unreachable!("checked above");
+                    };
                     self.whole(&id, blocks, &mut steps);
                 }
             }
             "user" => {
-                if let Some(message) = envelope.message.take()
-                    && let OptMessageContent::Blocks(blocks) = message.content
-                {
+                let valid = envelope
+                    .message
+                    .as_ref()
+                    .is_some_and(|message| matches!(message.content, OptMessageContent::Blocks(_)));
+                if valid && let Some(message) = envelope.message.take() {
+                    let OptMessageContent::Blocks(blocks) = message.content else {
+                        unreachable!("checked above");
+                    };
                     self.tool_results(blocks, envelope.tool_result_meta, line, Some(&own), &mut steps);
                 }
             }
@@ -1306,7 +1327,7 @@ impl Translator {
     /// `tool_use_result` is extracted lazily from `line` only when a todo-list call actually finishes cleanly.
     fn tool_results(
         &mut self,
-        blocks: Vec<ParsedBlock<'_>>,
+        blocks: Vec<MapOr<BlockObject<'_>>>,
         meta_raw: Option<&RawValue>,
         line: &str,
         own: Option<&str>,
@@ -1323,7 +1344,7 @@ impl Translator {
             .collect();
         let mut said_parsed: Option<Option<serde_json::Value>> = None;
         for (position, parsed_block) in blocks.into_iter().enumerate() {
-            let Some(block) = parsed_block.into_user_block() else {
+            let Some(block) = parsed_block.valid().and_then(BlockObject::into_user_block) else {
                 steps.push(Step::Skipped(SkipReason::Unexpected {
                     item: "block",
                     number: position + 1,
@@ -1385,31 +1406,23 @@ impl Translator {
         steps.push(Step::Item(if ended.failed() { item::Step::Fail { key } } else { item::Step::Complete { key } }));
     }
 
-    fn stream(&mut self, event: &RawStreamEvent<'_>, steps: &mut Vec<Step>) -> Result<(), ()> {
-        let kind = event.kind.required()?;
-        if kind == "message_start" {
-            let raw = event.message.ok_or(())?;
-            let message: MessageId = serde_json::from_str(raw.get()).map_err(|_| ())?;
-            if let Some(ended) = self.streaming.as_mut() {
-                ended.blocks.values_mut().for_each(|block| block.end(steps));
+    fn stream(&mut self, event: ValidatedStream<'_>, steps: &mut Vec<Step>) {
+        match event {
+            ValidatedStream::MessageStart(id) => {
+                if let Some(ended) = self.streaming.as_mut() {
+                    ended.blocks.values_mut().for_each(|block| block.end(steps));
+                }
+                self.streaming = Some(StreamedMessage { id, blocks: HashMap::new(), whole: 0 });
             }
-            self.streaming = Some(StreamedMessage { id: message.id, blocks: HashMap::new(), whole: 0 });
-            return Ok(());
-        }
-        match kind {
-            "content_block_start" => {
-                let index = event.index.required_usize()?;
-                let raw = event.content_block.ok_or(())?;
-                let parsed: ParsedBlock<'_> = serde_json::from_str(raw.get()).map_err(|_| ())?;
-                let content_block = parsed.into_assistant_block().ok_or(())?;
+            ValidatedStream::ContentBlockStart { index, block } => {
                 let Some(streaming) = self.streaming.as_mut() else {
-                    return Ok(());
+                    return;
                 };
-                let (kind, text) = match content_block {
+                let (kind, text) = match block {
                     ContentBlock::Text { text } => (ItemKind::AssistantText, text),
                     ContentBlock::Thinking { thinking } => (ItemKind::Thinking, thinking),
                     // A tool call is shown once its input is whole, from the whole message.
-                    _ => return Ok(()),
+                    _ => return,
                 };
                 let keys = &mut self.keys;
                 streaming.blocks.entry(index).or_insert_with(|| TextBlock::new(kind)).show(
@@ -1418,29 +1431,18 @@ impl Translator {
                     steps,
                 );
             }
-            "content_block_delta" => {
-                let index = event.index.required_usize()?;
-                let OptDelta::Valid(delta) = &event.delta else {
-                    return Err(());
-                };
-                let text = match delta.kind.required()? {
-                    "text_delta" => Some(delta.text.required()?),
-                    "thinking_delta" => Some(delta.thinking.required()?),
-                    _ => None,
-                };
-                if let (Some(streaming), Some(text)) = (self.streaming.as_mut(), text)
+            ValidatedStream::TextDelta { index, text } | ValidatedStream::ThinkingDelta { index, text } => {
+                if let Some(streaming) = self.streaming.as_mut()
                     && let Some(block) = streaming.blocks.get_mut(&index)
                 {
                     block.show(text, || self.keys.next(), steps);
                 }
             }
-            // A block's stop is not read: its whole message is the truth about it, stopped or not.
-            _ => {}
+            ValidatedStream::Other => {}
         }
-        Ok(())
     }
 
-    fn whole(&mut self, message_id: &str, raw_blocks: Vec<ParsedBlock<'_>>, steps: &mut Vec<Step>) {
+    fn whole(&mut self, message_id: &str, raw_blocks: Vec<MapOr<BlockObject<'_>>>, steps: &mut Vec<Step>) {
         let count = raw_blocks.len();
         let blocks = read_assistant_blocks(raw_blocks, steps);
         let (first, mut streamed) = match self.streaming.as_mut().filter(|streaming| streaming.id == message_id) {
@@ -1522,9 +1524,9 @@ impl Translator {
             ToolResultContent::Text(text) => attach_text(text, steps),
             ToolResultContent::Parts(parts) => {
                 for (position, part) in parts.into_iter().enumerate() {
-                    match part {
-                        DirectToolResultPart::Text(text) => attach_text(text, steps),
-                        DirectToolResultPart::Image(ImageSource::Base64 { media_type, data }) => {
+                    match part.valid().and_then(RawToolResultPart::into_part) {
+                        Some(ToolResultPart::Text(text)) => attach_text(text, steps),
+                        Some(ToolResultPart::Image { media_type, data }) => {
                             let Some(image) = decode_base64(data.as_ref()) else {
                                 continue;
                             };
@@ -1536,8 +1538,8 @@ impl Translator {
                                 }));
                             }
                         }
-                        DirectToolResultPart::Image(ImageSource::Other) | DirectToolResultPart::Other => {}
-                        DirectToolResultPart::Unexpected => {
+                        Some(ToolResultPart::Other) => {}
+                        None => {
                             steps.push(Step::Skipped(SkipReason::Unexpected {
                                 item: "part",
                                 number: position + 1,
@@ -1758,23 +1760,17 @@ struct AskedOption {
 }
 
 /// Each is read as absent if it is not of the shape expected.
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 struct RequestOptions {
-    #[serde(default, deserialize_with = "lenient")]
     tool_use_id: Option<String>,
     /// The whole sentence Claude Code would ask the user, when it has one.
-    #[serde(default, deserialize_with = "lenient")]
     title: Option<String>,
     /// Why Claude Code asks, where a check of its own says.
-    #[serde(default, deserialize_with = "lenient")]
     decision_reason: Option<String>,
-    #[serde(default, deserialize_with = "lenient")]
     matched_ask_rule: Option<serde_json::Value>,
     /// The permission updates Claude Code suggests would allow it again.
-    #[serde(default, deserialize_with = "lenient")]
     permission_suggestions: Option<Vec<serde_json::Value>>,
     /// Set for a check that asks every time.
-    #[serde(default, deserialize_with = "lenient")]
     suppress_always_allow_rule: Option<bool>,
 }
 
@@ -1909,72 +1905,56 @@ fn mode_words(mode: String) -> String {
     words.to_owned()
 }
 
-#[derive(Default)]
-pub(super) enum OptEvent<'a> {
-    #[default]
-    Absent,
-    Valid(RawStreamEvent<'a>),
-    Invalid,
+enum ValidatedStream<'a> {
+    MessageStart(String),
+    ContentBlockStart { index: usize, block: ContentBlock },
+    TextDelta { index: usize, text: &'a str },
+    ThinkingDelta { index: usize, text: &'a str },
+    Other,
 }
 
-impl<'a> OptEvent<'a> {
-    fn kind(&self) -> Option<&str> {
-        match self {
-            Self::Valid(event) => event.kind.lenient(),
-            Self::Absent | Self::Invalid => None,
+fn validate_stream<'a>(event: &'a RawStreamEvent<'_>) -> Result<ValidatedStream<'a>, ()> {
+    match event.kind.required()? {
+        "message_start" => {
+            let raw = event.message.ok_or(())?;
+            let message: MessageId = serde_json::from_str(raw.get()).map_err(|_| ())?;
+            Ok(ValidatedStream::MessageStart(message.id))
         }
-    }
-
-    fn is_valid_kind(&self) -> bool {
-        self.kind().is_some()
+        "content_block_start" => {
+            let index = event.index.required_usize()?;
+            let raw = event.content_block.ok_or(())?;
+            let block: BlockObject<'_> = serde_json::from_str(raw.get()).map_err(|_| ())?;
+            let block = block.into_assistant_block().ok_or(())?;
+            Ok(ValidatedStream::ContentBlockStart { index, block })
+        }
+        "content_block_delta" => {
+            let index = event.index.required_usize()?;
+            let MapOr::Valid(delta) = &event.delta else {
+                return Err(());
+            };
+            match delta.kind.required()? {
+                "text_delta" => Ok(ValidatedStream::TextDelta { index, text: delta.text.required()? }),
+                "thinking_delta" => Ok(ValidatedStream::ThinkingDelta { index, text: delta.thinking.required()? }),
+                _ => Ok(ValidatedStream::Other),
+            }
+        }
+        // A block's stop is not read: its whole message is the truth about it, stopped or not.
+        _ => Ok(ValidatedStream::Other),
     }
 }
 
+#[derive(Deserialize)]
 pub(super) struct RawStreamEvent<'a> {
-    kind: OptStr<'a>,
+    #[serde(rename = "type", default, borrow)]
+    pub kind: OptStr<'a>,
+    #[serde(default)]
     index: OptU64,
+    #[serde(default, borrow)]
     message: Option<&'a RawValue>,
+    #[serde(default, borrow)]
     content_block: Option<&'a RawValue>,
-    delta: OptDelta<'a>,
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for OptEvent<'a> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct EventVisitor;
-
-        impl<'de> Visitor<'de> for EventVisitor {
-            type Value = OptEvent<'de>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a stream event")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut kind = OptStr::Absent;
-                let mut index = OptU64::Absent;
-                let mut message = None;
-                let mut content_block = None;
-                let mut delta = OptDelta::Absent;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "type" => kind = map.next_value()?,
-                        "index" => index = map.next_value()?,
-                        "message" => message = map.next_value()?,
-                        "content_block" => content_block = map.next_value()?,
-                        "delta" => delta = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(OptEvent::Valid(RawStreamEvent { kind, index, message, content_block, delta }))
-            }
-
-            ignore_non_map!(OptEvent::Invalid);
-        }
-
-        deserializer.deserialize_any(EventVisitor)
-    }
+    #[serde(default, borrow)]
+    delta: MapOr<RawDelta<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -1982,53 +1962,14 @@ struct MessageId {
     id: String,
 }
 
-#[derive(Default)]
-enum OptDelta<'a> {
-    #[default]
-    Absent,
-    Valid(RawDelta<'a>),
-    Invalid,
-}
-
+#[derive(Deserialize)]
 struct RawDelta<'a> {
+    #[serde(rename = "type", default, borrow)]
     kind: OptStr<'a>,
+    #[serde(default, borrow)]
     text: OptStr<'a>,
+    #[serde(default, borrow)]
     thinking: OptStr<'a>,
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for OptDelta<'a> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct DeltaVisitor;
-
-        impl<'de> Visitor<'de> for DeltaVisitor {
-            type Value = OptDelta<'de>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a stream delta")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut kind = OptStr::Absent;
-                let mut text = OptStr::Absent;
-                let mut thinking = OptStr::Absent;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "type" => kind = map.next_value()?,
-                        "text" => text = map.next_value()?,
-                        "thinking" => thinking = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(OptDelta::Valid(RawDelta { kind, text, thinking }))
-            }
-
-            ignore_non_map!(OptDelta::Invalid);
-        }
-
-        deserializer.deserialize_any(DeltaVisitor)
-    }
 }
 
 /// Parsed in one single pass directly from `Envelope.message` so `Natives`, parent `Translator`, and subagent
@@ -2038,15 +1979,14 @@ pub(super) enum OptMessage<'a> {
     #[default]
     Absent,
     Valid(ParsedMessage<'a>),
+    /// Consumed by `Natives` -> `Translator::subagent_envelope` before the parent `Translator::read_envelope` runs
+    /// on the same `Envelope`. `subagent_envelope` takes a message only after verifying that kind's strict shape, so
+    /// parent `read_envelope` treats `Taken` as already validated when `parent_tool_use_id` is set.
     Taken,
     Invalid,
 }
 
 impl<'a> OptMessage<'a> {
-    fn is_present(&self) -> bool {
-        matches!(self, Self::Valid(_) | Self::Taken)
-    }
-
     pub(super) fn as_ref(&self) -> Option<&ParsedMessage<'a>> {
         match self {
             Self::Valid(message) => Some(message),
@@ -2065,47 +2005,25 @@ impl<'a> OptMessage<'a> {
     }
 }
 
+#[derive(Deserialize)]
 pub(super) struct ParsedMessage<'a> {
+    #[serde(default, borrow)]
     pub id: OptStr<'a>,
+    #[serde(default, borrow)]
     pub model: OptStr<'a>,
+    #[serde(default, borrow)]
     pub usage: Option<&'a RawValue>,
+    #[serde(default, borrow)]
     pub content: OptMessageContent<'a>,
 }
 
 impl<'de: 'a, 'a> Deserialize<'de> for OptMessage<'a> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct MessageVisitor;
-
-        impl<'de> Visitor<'de> for MessageVisitor {
-            type Value = OptMessage<'de>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a message object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut id = OptStr::Absent;
-                let mut model = OptStr::Absent;
-                let mut usage = None;
-                let mut content = OptMessageContent::Absent;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "id" => id = map.next_value()?,
-                        "model" => model = map.next_value()?,
-                        "usage" => usage = map.next_value()?,
-                        "content" => content = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(OptMessage::Valid(ParsedMessage { id, model, usage, content }))
-            }
-
-            ignore_non_map!(OptMessage::Invalid);
-        }
-
-        deserializer.deserialize_any(MessageVisitor)
+        Ok(match MapOr::<ParsedMessage<'a>>::deserialize(deserializer)? {
+            MapOr::Absent => Self::Absent,
+            MapOr::Valid(message) => Self::Valid(message),
+            MapOr::Null | MapOr::Invalid => Self::Invalid,
+        })
     }
 }
 
@@ -2113,7 +2031,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptMessage<'a> {
 pub(super) enum OptMessageContent<'a> {
     #[default]
     Absent,
-    Blocks(Vec<ParsedBlock<'a>>),
+    Blocks(Vec<MapOr<BlockObject<'a>>>),
     Other,
 }
 
@@ -2130,7 +2048,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptMessageContent<'a> {
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut blocks = Vec::new();
-                while let Some(block) = seq.next_element::<ParsedBlock<'de>>()? {
+                while let Some(block) = seq.next_element::<MapOr<BlockObject<'de>>>()? {
                     blocks.push(block);
                 }
                 Ok(OptMessageContent::Blocks(blocks))
@@ -2144,88 +2062,43 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptMessageContent<'a> {
                 Ok(OptMessageContent::Other)
             }
 
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptMessageContent::Other)
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptMessageContent::Other)
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptMessageContent::Other)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptMessageContent::Other)
-            }
-
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(OptMessageContent::Other)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptMessageContent::Other)
-            }
+            ignore_types!(OptMessageContent::Other; bool, i64, u64, f64, str, map);
         }
 
         deserializer.deserialize_any(ContentVisitor)
     }
 }
 
-#[derive(Default)]
-pub(super) enum OptFields {
-    #[default]
-    Absent,
-    Valid(Fields),
-    Invalid,
-}
-
-impl<'de> Deserialize<'de> for OptFields {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct FieldsVisitor;
-
-        impl<'de> Visitor<'de> for FieldsVisitor {
-            type Value = OptFields;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a tool input object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-                Fields::deserialize(MapAccessDeserializer::new(map)).map(OptFields::Valid)
-            }
-
-            ignore_non_map!(OptFields::Invalid);
-        }
-
-        deserializer.deserialize_any(FieldsVisitor)
-    }
-}
-
-pub(super) struct ParsedBlock<'a>(pub(super) Option<BlockObject<'a>>);
-
+#[derive(Deserialize)]
 pub(super) struct BlockObject<'a> {
+    #[serde(rename = "type", default, borrow)]
     pub kind: OptStr<'a>,
+    #[serde(default, borrow)]
     pub text: OptStr<'a>,
+    #[serde(default, borrow)]
     pub thinking: OptStr<'a>,
+    #[serde(default, borrow)]
     pub id: OptStr<'a>,
+    #[serde(default, borrow)]
     pub name: OptStr<'a>,
-    pub input: OptFields,
+    #[serde(default)]
+    pub input: MapOr<Fields>,
+    #[serde(default, borrow)]
     pub tool_use_id: OptStr<'a>,
+    #[serde(default)]
     pub is_error: OptBool,
+    #[serde(default, borrow)]
     pub content: OptToolResultContent<'a>,
 }
 
-impl<'a> ParsedBlock<'a> {
+impl<'a> BlockObject<'a> {
     fn into_assistant_block(self) -> Option<ContentBlock> {
-        let BlockObject { kind, text, thinking, id, name, input, .. } = self.0?;
+        let Self { kind, text, thinking, id, name, input, .. } = self;
         match kind.required().ok()? {
             "text" => Some(ContentBlock::Text { text: text.into_required().ok()? }),
             "thinking" => Some(ContentBlock::Thinking { thinking: thinking.into_required().ok()? }),
             "tool_use" => {
-                let OptFields::Valid(fields) = input else {
+                let MapOr::Valid(fields) = input else {
                     return None;
                 };
                 Some(ContentBlock::ToolUse {
@@ -2239,7 +2112,7 @@ impl<'a> ParsedBlock<'a> {
     }
 
     fn into_user_block(self) -> Option<UserBlock<'a>> {
-        let BlockObject { kind, text, tool_use_id, is_error, content, .. } = self.0?;
+        let Self { kind, text, tool_use_id, is_error, content, .. } = self;
         match kind.required().ok()? {
             "text" => Some(UserBlock::Text { text: text.into_cow_required().ok()? }),
             "tool_result" => {
@@ -2255,63 +2128,6 @@ impl<'a> ParsedBlock<'a> {
             }
             _ => Some(UserBlock::Other),
         }
-    }
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for ParsedBlock<'a> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BlockVisitor;
-
-        impl<'de> Visitor<'de> for BlockVisitor {
-            type Value = ParsedBlock<'de>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a message block")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut kind = OptStr::Absent;
-                let mut text = OptStr::Absent;
-                let mut thinking = OptStr::Absent;
-                let mut id = OptStr::Absent;
-                let mut name = OptStr::Absent;
-                let mut input = OptFields::Absent;
-                let mut tool_use_id = OptStr::Absent;
-                let mut is_error = OptBool::Absent;
-                let mut content = OptToolResultContent::Absent;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "type" => kind = map.next_value()?,
-                        "text" => text = map.next_value()?,
-                        "thinking" => thinking = map.next_value()?,
-                        "id" => id = map.next_value()?,
-                        "name" => name = map.next_value()?,
-                        "input" => input = map.next_value()?,
-                        "tool_use_id" => tool_use_id = map.next_value()?,
-                        "is_error" => is_error = map.next_value()?,
-                        "content" => content = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(ParsedBlock(Some(BlockObject {
-                    kind,
-                    text,
-                    thinking,
-                    id,
-                    name,
-                    input,
-                    tool_use_id,
-                    is_error,
-                    content,
-                })))
-            }
-
-            ignore_non_map!(ParsedBlock(None));
-        }
-
-        deserializer.deserialize_any(BlockVisitor)
     }
 }
 
@@ -2357,10 +2173,10 @@ enum ContentBlock {
 
 /// Positions count from 0. Each item that could not be read is a [`Step::Skipped`], named as block `number` of an
 /// assistant message, counting from 1.
-fn read_assistant_blocks(raw_blocks: Vec<ParsedBlock<'_>>, steps: &mut Vec<Step>) -> Vec<(usize, ContentBlock)> {
+fn read_assistant_blocks(raw_blocks: Vec<MapOr<BlockObject<'_>>>, steps: &mut Vec<Step>) -> Vec<(usize, ContentBlock)> {
     let mut read = Vec::with_capacity(raw_blocks.len());
     for (position, parsed) in raw_blocks.into_iter().enumerate() {
-        match parsed.into_assistant_block() {
+        match parsed.valid().and_then(BlockObject::into_assistant_block) {
             Some(block) => read.push((position, block)),
             None => steps.push(Step::Skipped(SkipReason::Unexpected {
                 item: "block",
@@ -2400,7 +2216,7 @@ enum UserBlock<'a> {
 
 enum ToolResultContent<'a> {
     Text(Cow<'a, str>),
-    Parts(Vec<DirectToolResultPart<'a>>),
+    Parts(Vec<MapOr<RawToolResultPart<'a>>>),
     None,
 }
 
@@ -2410,7 +2226,7 @@ pub(super) enum OptToolResultContent<'a> {
     Absent,
     Null,
     Text(Cow<'a, str>),
-    Parts(Vec<DirectToolResultPart<'a>>),
+    Parts(Vec<MapOr<RawToolResultPart<'a>>>),
     Invalid,
 }
 
@@ -2420,7 +2236,7 @@ impl OptToolResultContent<'_> {
             Self::Text(text) => text.as_ref().to_owned(),
             Self::Parts(parts) => {
                 let texts = parts.iter().filter_map(|part| match part {
-                    DirectToolResultPart::Text(text) => Some(text.as_ref()),
+                    MapOr::Valid(part) if part.kind.lenient() == Some("text") => part.text.lenient(),
                     _ => None,
                 });
                 texts.collect::<Vec<_>>().join("\n")
@@ -2455,7 +2271,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptToolResultContent<'a> {
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let mut parts = Vec::new();
-                while let Some(part) = seq.next_element::<DirectToolResultPart<'de>>()? {
+                while let Some(part) = seq.next_element::<MapOr<RawToolResultPart<'de>>>()? {
                     parts.push(part);
                 }
                 Ok(OptToolResultContent::Parts(parts))
@@ -2469,138 +2285,57 @@ impl<'de: 'a, 'a> Deserialize<'de> for OptToolResultContent<'a> {
                 Ok(OptToolResultContent::Null)
             }
 
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptToolResultContent::Invalid)
-            }
-
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptToolResultContent::Invalid)
-            }
-
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptToolResultContent::Invalid)
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptToolResultContent::Invalid)
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(OptToolResultContent::Invalid)
-            }
+            ignore_types!(OptToolResultContent::Invalid; bool, i64, u64, f64, map);
         }
 
         deserializer.deserialize_any(ContentVisitor)
     }
 }
 
-pub(super) enum DirectToolResultPart<'a> {
+#[derive(Deserialize)]
+pub(super) struct RawToolResultPart<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: OptStr<'a>,
+    #[serde(default, borrow)]
+    text: OptStr<'a>,
+    #[serde(default, borrow)]
+    source: MapOr<RawImageSource<'a>>,
+}
+
+#[derive(Deserialize)]
+struct RawImageSource<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: OptStr<'a>,
+    #[serde(default, borrow)]
+    media_type: OptStr<'a>,
+    #[serde(default, borrow)]
+    data: OptStr<'a>,
+}
+
+enum ToolResultPart<'a> {
     Text(Cow<'a, str>),
-    Image(ImageSource<'a>),
-    Other,
-    Unexpected,
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for DirectToolResultPart<'a> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct PartVisitor;
-
-        impl<'de> Visitor<'de> for PartVisitor {
-            type Value = DirectToolResultPart<'de>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a tool result part")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut kind = OptStr::Absent;
-                let mut text = OptStr::Absent;
-                let mut source = OptImageSource::Absent;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "type" => kind = map.next_value()?,
-                        "text" => text = map.next_value()?,
-                        "source" => source = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                let part = match kind.required() {
-                    Ok("text") => {
-                        text.into_cow_required().map_or(DirectToolResultPart::Unexpected, DirectToolResultPart::Text)
-                    }
-                    Ok("image") => match source {
-                        OptImageSource::Valid(source) => DirectToolResultPart::Image(source),
-                        OptImageSource::Absent | OptImageSource::Invalid => DirectToolResultPart::Unexpected,
-                    },
-                    Ok(_) => DirectToolResultPart::Other,
-                    Err(()) => DirectToolResultPart::Unexpected,
-                };
-                Ok(part)
-            }
-
-            ignore_non_map!(DirectToolResultPart::Unexpected);
-        }
-
-        deserializer.deserialize_any(PartVisitor)
-    }
-}
-
-pub(super) enum ImageSource<'a> {
-    Base64 { media_type: Cow<'a, str>, data: Cow<'a, str> },
+    Image { media_type: Cow<'a, str>, data: Cow<'a, str> },
     Other,
 }
 
-#[derive(Default)]
-enum OptImageSource<'a> {
-    #[default]
-    Absent,
-    Valid(ImageSource<'a>),
-    Invalid,
-}
-
-impl<'de: 'a, 'a> Deserialize<'de> for OptImageSource<'a> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SourceVisitor;
-
-        impl<'de> Visitor<'de> for SourceVisitor {
-            type Value = OptImageSource<'de>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an image source")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut kind = OptStr::Absent;
-                let mut media_type = OptStr::Absent;
-                let mut data = OptStr::Absent;
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "type" => kind = map.next_value()?,
-                        "media_type" => media_type = map.next_value()?,
-                        "data" => data = map.next_value()?,
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                let source = match kind.required() {
-                    Ok("base64") => match (media_type.into_cow_required(), data.into_cow_required()) {
-                        (Ok(media_type), Ok(data)) => OptImageSource::Valid(ImageSource::Base64 { media_type, data }),
-                        _ => OptImageSource::Invalid,
-                    },
-                    Ok(_) => OptImageSource::Valid(ImageSource::Other),
-                    Err(()) => OptImageSource::Invalid,
+impl<'a> RawToolResultPart<'a> {
+    fn into_part(self) -> Option<ToolResultPart<'a>> {
+        match self.kind.required().ok()? {
+            "text" => Some(ToolResultPart::Text(self.text.into_cow_required().ok()?)),
+            "image" => {
+                let MapOr::Valid(source) = self.source else {
+                    return None;
                 };
-                Ok(source)
+                match source.kind.required().ok()? {
+                    "base64" => Some(ToolResultPart::Image {
+                        media_type: source.media_type.into_cow_required().ok()?,
+                        data: source.data.into_cow_required().ok()?,
+                    }),
+                    _ => Some(ToolResultPart::Other),
+                }
             }
-
-            ignore_non_map!(OptImageSource::Invalid);
+            _ => Some(ToolResultPart::Other),
         }
-
-        deserializer.deserialize_any(SourceVisitor)
     }
 }
 
@@ -3346,5 +3081,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             [&fail(1), &denied, &fail(2), &missing, &fail(3)]
         );
+    }
+
+    #[test]
+    fn a_line_with_a_malformed_body_fails_without_changing_steer_or_turn_state() {
+        let malformed = [
+            json!({"type": "result", "subtype": "error", "errors": [123], "user_message_uuid": "steer-1"}),
+            json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": []}, "user_message_uuid": "steer-1"}),
+            json!({"type": "user", "parent_tool_use_id": null, "message": {}, "user_message_uuid": "steer-1"}),
+            json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta"}}, "user_message_uuid": "steer-1"}),
+        ];
+        for line in malformed {
+            let mut translator = Translator::answering(Some("turn-1".to_owned()));
+            translator.steer("steer-1".to_owned());
+            assert!(translator.read(&line.to_string()).is_err(), "expected error for {line}");
+            assert_eq!(translator.unread(), ["steer-1"], "steer state mutated for {line}");
+        }
     }
 }

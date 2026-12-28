@@ -3,10 +3,11 @@
 //! message's.
 
 use super::translate::{
-    BlockObject, Envelope, OptFields, OptMessageContent, ParsedBlock, SUBAGENT_TOOL, SYNTHETIC, Step as Translated,
-    Translator, extract_tool_use_result,
+    BlockObject, Envelope, OptMessageContent, SUBAGENT_TOOL, SYNTHETIC, Step as Translated, Translator,
+    extract_tool_use_result,
 };
 use crate::agent::item::{self, Key};
+use crate::agent::reading::{Fields, MapOr};
 use crate::subagents::{NewSubagent, StopSender, Subagent, Subagents};
 use lithium_protocol::{ItemKind, TaskStatus};
 use serde_json::Value;
@@ -99,7 +100,7 @@ impl Natives {
                 if let Some(msg) = heard.message.as_ref() {
                     if let OptMessageContent::Blocks(blocks) = &msg.content {
                         for block in blocks {
-                            if let ParsedBlock(Some(BlockObject { kind, id, name, input, .. })) = block
+                            if let MapOr::Valid(BlockObject { kind, id, name, input, .. }) = block
                                 && kind.lenient() == Some("tool_use")
                                 && name.lenient() == Some(SUBAGENT_TOOL)
                                 && let Some(id) = id.lenient()
@@ -120,7 +121,7 @@ impl Natives {
                 {
                     let mut tool_use_result: Option<Option<Value>> = None;
                     for block in blocks {
-                        if let ParsedBlock(Some(BlockObject { kind, tool_use_id, is_error, content, .. })) = block
+                        if let MapOr::Valid(BlockObject { kind, tool_use_id, is_error, content, .. }) = block
                             && kind.lenient() == Some("tool_result")
                             && let Some(tool_use_id) = tool_use_id.lenient()
                             && owner.as_deref() != Some(tool_use_id)
@@ -169,10 +170,10 @@ impl Natives {
         reply.then_some(Activity::Reply)
     }
 
-    fn launch(&mut self, id: &str, input: &OptFields, owner: Option<&str>) {
+    fn launch(&mut self, id: &str, input: &MapOr<Fields>, owner: Option<&str>) {
         let fields = match input {
-            OptFields::Valid(fields) => fields.0.as_slice(),
-            OptFields::Absent | OptFields::Invalid => &[],
+            MapOr::Valid(fields) => fields.0.as_slice(),
+            MapOr::Absent | MapOr::Null | MapOr::Invalid => &[],
         };
         let asked = fields
             .iter()
