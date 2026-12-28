@@ -454,9 +454,11 @@ impl Palette {
                         true.hash(&mut hasher);
                         summary.title.hash(&mut hasher);
                         summary.project.hash(&mut hasher);
-                        if let Some(Head::Branch(branch)) = &summary.head {
-                            branch.hash(&mut hasher);
-                        }
+                        let branch = match &summary.head {
+                            Some(Head::Branch(branch)) => Some(branch.as_str()),
+                            _ => None,
+                        };
+                        branch.hash(&mut hasher);
                         list.project_title(ProjectAt::new(machine, summary.project)).hash(&mut hasher);
                     } else {
                         false.hash(&mut hasher);

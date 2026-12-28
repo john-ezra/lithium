@@ -700,23 +700,27 @@ impl Chooser {
         id(self.reported.as_ref()).or_else(|| id(default.as_ref()))
     }
 
-    fn current(&self, models: &impl Models) -> Option<(String, String)> {
-        let agent = self.agent.as_deref()?;
+    fn with_current_model<R>(&self, models: &impl Models, agent: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
         if let Some(model) = &self.selection.model {
-            return Some((agent.to_owned(), model.clone()));
+            return f(Some(model.as_str()));
         }
         if self.choosing_defaults() {
-            return None;
+            return f(None);
         }
         let revision = models.revision();
-        if let Some((cached_rev, cached_id)) = self.current_cache.borrow().as_ref()
-            && *cached_rev == revision
-        {
-            return cached_id.as_ref().map(|id| (agent.to_owned(), id.clone()));
+        let hit = self.current_cache.borrow().as_ref().is_some_and(|(cached_rev, _)| *cached_rev == revision);
+        if !hit {
+            let resolved = self.resolve_default_model(models, agent);
+            *self.current_cache.borrow_mut() = Some((revision, resolved));
         }
-        let resolved = self.resolve_default_model(models, agent);
-        *self.current_cache.borrow_mut() = Some((revision, resolved.clone()));
-        resolved.map(|id| (agent.to_owned(), id))
+        let cache = self.current_cache.borrow();
+        let cached = cache.as_ref().and_then(|(_, id)| id.as_deref());
+        f(cached)
+    }
+
+    fn current(&self, models: &impl Models) -> Option<(String, String)> {
+        let agent = self.agent.as_deref()?;
+        self.with_current_model(models, agent, |id| id.map(|id| (agent.to_owned(), id.to_owned())))
     }
 
     fn choosing_defaults(&self) -> bool {
@@ -872,25 +876,8 @@ impl Chooser {
     pub fn chosen(&self, models: &impl Models, choice: &Choice) -> bool {
         match choice {
             Choice::Model(agent, model) => {
-                if self.agent.as_deref() != Some(agent.as_str()) {
-                    return false;
-                }
-                if let Some(selected) = &self.selection.model {
-                    return *selected == model.id;
-                }
-                if self.choosing_defaults() {
-                    return false;
-                }
-                let revision = models.revision();
-                if let Some((cached_rev, cached_id)) = self.current_cache.borrow().as_ref()
-                    && *cached_rev == revision
-                {
-                    return cached_id.as_deref() == Some(model.id.as_str());
-                }
-                let resolved = self.resolve_default_model(models, agent);
-                let matches = resolved.as_deref() == Some(model.id.as_str());
-                *self.current_cache.borrow_mut() = Some((revision, resolved));
-                matches
+                self.agent.as_deref() == Some(agent.as_str())
+                    && self.with_current_model(models, agent, |id| id == Some(model.id.as_str()))
             }
             // An option with no value chosen holds its default.
             Choice::Value(option, value) => match self.selection.options.get(option) {

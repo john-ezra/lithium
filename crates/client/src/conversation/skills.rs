@@ -3,7 +3,7 @@
 
 use crate::change::ThreadChange;
 use crate::daemons::Since;
-use crate::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState, Thread};
+use crate::data::{Attachment, Input, Item, ItemKind, ItemState, Thread};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,23 +42,24 @@ impl Loaded {
                     return;
                 }
                 let previously_observed = self.observed_len;
+                let mut touched: Vec<usize> = hints
+                    .iter()
+                    .filter_map(|hint| match *hint {
+                        ThreadChange::Item(id) => {
+                            thread.items.iter().rposition(|item| item.id == id).filter(|&pos| pos < previously_observed)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                touched.sort_unstable();
+                touched.dedup();
+                for pos in touched {
+                    self.observe(&thread.items[pos]);
+                }
                 for item in &thread.items[previously_observed..] {
                     self.observe(item);
                 }
                 self.observed_len = thread.items.len();
-                let mut checked: Vec<ItemId> = Vec::new();
-                for hint in hints {
-                    if let ThreadChange::Item(id) = *hint
-                        && !checked.contains(&id)
-                    {
-                        checked.push(id);
-                        if let Some(pos) = thread.items.iter().rposition(|item| item.id == id)
-                            && pos < previously_observed
-                        {
-                            self.observe(&thread.items[pos]);
-                        }
-                    }
-                }
             }
         }
     }
@@ -156,8 +157,7 @@ fn read_paths(command: &str) -> Vec<String> {
     if !script.contains([';', '|', '&', '<', '>', '\n', '(', ')']) {
         return simple_read(script, Path::new(""));
     }
-    let mut paths = Vec::new();
-    BASH_PARSER.with(|slot| {
+    let tree = BASH_PARSER.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
             let mut parser = Parser::new();
@@ -165,16 +165,16 @@ fn read_paths(command: &str) -> Vec<String> {
                 *slot = Some(parser);
             }
         }
-        if let Some(parser) = slot.as_mut()
-            && let Some(tree) = parser.parse(script, None)
-        {
-            let root = tree.root_node();
-            let mut folder = PathBuf::new();
-            for statement in root.named_children(&mut root.walk()) {
-                collect_reads(statement, script, &mut folder, &mut paths);
-            }
-        }
+        slot.as_mut().and_then(|parser| parser.parse(script, None))
     });
+    let mut paths = Vec::new();
+    if let Some(tree) = tree {
+        let root = tree.root_node();
+        let mut folder = PathBuf::new();
+        for statement in root.named_children(&mut root.walk()) {
+            collect_reads(statement, script, &mut folder, &mut paths);
+        }
+    }
     paths
 }
 
@@ -423,12 +423,32 @@ cd project && sed -n '1,40p' skills/four/SKILL.md""#,
         });
         thread.apply(&ThreadEvent::InputGiven {
             item: call2,
-            input: Input::Tool { input: inline(r#"{"file_path":"/skills/beta/SKILL.md"}"#) },
+            input: Input::Tool { input: inline(r#"{"file_path":"/skills/early/beta/SKILL.md"}"#) },
         });
-        thread.apply(&ThreadEvent::ItemCompleted { item: call2, at: None });
         loaded.sync(&thread, &Since::Hints(vec![ThreadChange::Other, ThreadChange::Item(call2)]));
+        assert!(!loaded.files.contains_key("beta"));
+
+        // An earlier open call completing and a later call loading the same skill from a different path in the same
+        // delta must preserve item order so the later call's path wins, matching `from_items`.
+        let call3 = ItemId(5);
+        thread.apply(&ThreadEvent::ItemStarted {
+            item: call3,
+            kind: ItemKind::ToolCall,
+            text: "Read".into(),
+            at: None,
+        });
+        thread.apply(&ThreadEvent::InputGiven {
+            item: call3,
+            input: Input::Tool { input: inline(r#"{"file_path":"/skills/late/beta/SKILL.md"}"#) },
+        });
+        thread.apply(&ThreadEvent::ItemCompleted { item: call3, at: None });
+        thread.apply(&ThreadEvent::ItemCompleted { item: call2, at: None });
+        loaded.sync(
+            &thread,
+            &Since::Hints(vec![ThreadChange::Other, ThreadChange::Item(call3), ThreadChange::Item(call2)]),
+        );
         assert_eq!(loaded.files, Loaded::from_items(&thread.items).files);
-        assert!(loaded.files.contains_key("beta"));
+        assert_eq!(loaded.files["beta"].as_deref(), Some("/skills/late/beta/SKILL.md"));
 
         // Rewinding past turn2 must remove skills loaded after the rewind point.
         thread.apply(&ThreadEvent::Rewound { message: turn2 });

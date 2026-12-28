@@ -10,7 +10,9 @@ use crate::revision::Revision;
 use crate::thread_list::ThreadList;
 use lithium_protocol::request::AddCheckout;
 use lithium_protocol::{Defaults, ProjectAction};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 /// The commands, each as [`Daemons`]' own says.
@@ -65,6 +67,13 @@ impl Snapshot {
     /// The projects and threads each machine's daemon lists.
     pub fn list(&self) -> Arc<ThreadList> {
         self.list.told.list.clone()
+    }
+
+    /// Moves whenever the threads list, projects, grouping, or machine roster changes.
+    pub fn list_revision(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.list.told.revisions.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Of the times the machine's daemon listed its threads and projects anew, in place of all that was held of them.

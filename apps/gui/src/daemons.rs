@@ -7,7 +7,7 @@ use crate::reopen;
 use futures::StreamExt;
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use gpui::{App, AppContext, AsyncApp, Entity, EventEmitter, Global};
-use lithium_client::client::{Client, Notice, Observer, Part, Snapshot, StartFailed};
+use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
 use lithium_client::down;
 use lithium_client::link::{Disconnected, Outage};
 use lithium_client::local::local_socket_path;
@@ -36,8 +36,6 @@ pub struct Daemons {
     /// Why the client could not start, the last time it tried.
     failed: Option<Disconnected>,
     snapshot: Arc<Snapshot>,
-    /// Moves whenever the threads list, machines roster, groups, or offers change.
-    list_revision: u64,
 }
 
 /// What the daemons told the app, emitted by [`Daemons::entity`] once [`Daemons::snapshot`] holds it.
@@ -72,11 +70,6 @@ impl Daemons {
     /// What the library held when it last told the app something. Empty until the client starts.
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
-    }
-
-    /// Moves whenever the threads list, machines roster, groups, or offers change.
-    pub fn list_revision(&self) -> u64 {
-        self.list_revision
     }
 
     /// Whether that machine's daemon can be reached now.
@@ -151,27 +144,14 @@ impl Observer for Forward {
 /// from what it hears. With `on`, a linked machine's name, it opens on that machine. What the app an update replaced
 /// had typed, the client holds from its first snapshot.
 pub fn start(on: Option<String>, cx: &mut App) {
-    let daemons = cx.new(|_| Daemons { client: None, failed: None, snapshot: Arc::default(), list_revision: 0 });
+    let daemons = cx.new(|_| Daemons { client: None, failed: None, snapshot: Arc::default() });
     cx.set_global(Held(daemons.clone()));
     let typed = reopen::take_typed(cx);
     cx.spawn(async move |cx| {
         let Some((client, mut notices)) = started(&daemons, on, typed, cx).await else { return };
         while let Some(notice) = notices.next().await {
             daemons.update(cx, |daemons, cx| {
-                let prev_list = daemons.snapshot.list();
-                let prev_roster = daemons.snapshot.roster();
                 daemons.snapshot = client.snapshot();
-                if !Arc::ptr_eq(&prev_list, &daemons.snapshot.list())
-                    || !Arc::ptr_eq(&prev_roster, &daemons.snapshot.roster())
-                    || matches!(
-                        notice,
-                        Notice::Changed(Part::List | Part::Machines | Part::Group | Part::Offers)
-                            | Notice::Dropped { .. }
-                            | Notice::Reconnected(_)
-                    )
-                {
-                    daemons.list_revision = daemons.list_revision.wrapping_add(1);
-                }
                 let moved = matches!(notice, Notice::Dropped { .. } | Notice::Reconnected(_));
                 cx.emit(Told::Notice(notice));
                 if moved {
@@ -204,7 +184,6 @@ async fn started(
                 let client = Arc::new(client);
                 daemons.update(cx, |daemons, cx| {
                     daemons.snapshot = client.snapshot();
-                    daemons.list_revision = daemons.list_revision.wrapping_add(1);
                     daemons.client = Some(client.clone());
                     daemons.failed = None;
                     cx.emit(Told::Link);
