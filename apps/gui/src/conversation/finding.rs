@@ -6,7 +6,6 @@
 use super::Conversation;
 use crate::feature::Ask;
 use crate::find_line::{FindLine, marked};
-use crate::look::{HAIRLINE, Look, UNIT};
 use gpui::{Context, Div, Keystroke, ParentElement, Pixels, Styled, Task, Window, div, px};
 use gpui_component::text::RangeHighlight;
 use lithium_client::comments;
@@ -321,8 +320,7 @@ impl Conversation {
         if !self.finding() {
             return None;
         }
-        let line = self.find.line.line(find::count(self.find.found()), cx);
-        let line = line.w(WIDE).px(UNIT * 3.).border(HAIRLINE).border_color(Look::global(cx).colors.border);
-        Some(div().w_full().flex().justify_end().py(UNIT * 2.).child(line))
+        let line = self.find.line.line(find::count(self.find.found()), cx).w(WIDE);
+        Some(div().w_full().flex().justify_end().child(line))
     }
 }

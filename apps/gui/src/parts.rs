@@ -2,7 +2,8 @@
 //! tones of [`crate::look`]. A view calls the part and adds what it holds, its place and what a click on it does; no
 //! view draws one by hand, so that the look is changed in one place.
 //!
-//! - [`icon`] and [`small_icon`]: a line icon, named by its job in [`Icon`].
+//! - [`icon`] and [`small_icon`]: a line icon, named by its job in [`Icon`]. [`leading`] stands one before words
+//!   that may run to several lines.
 //! - [`keys`], [`keys_on`] and [`keys_wide`]: a run of keys, each chord in a chip, and how wide the run is drawn.
 //! - [`hint`] and [`hint_wide`]: a key and what it does, as a keys line names them.
 //! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
@@ -16,22 +17,28 @@
 //! - [`entry`], [`row`] and [`row_tall`]: what a list is made of, with its tone under the pointer and its fill
 //!   where it is set apart ([`Lit`], whose [`Lit::ink`] is what an icon on it is given, and [`Lit::note`] what is
 //!   said beside its words): an entry as high as what it holds, laid one thing under another; a row of one line;
-//!   and a row that holds more than a line.
+//!   and a row that holds more than a line. [`ROW_SIDE`] and [`ROW_WORDS`] say how far in a row sets what it holds,
+//!   for what has to stand in line with that.
 //! - [`rule`]: a hairline across.
 //! - [`meter`]: how much of something is used.
 //! - [`counts`]: the lines a change adds and removes.
 //! - [`instead`]: what a pane says in place of what it shows.
 //! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
 //! - [`field`] and [`message_field`]: the surface of where typing goes, a line's and the message box's, whose
-//!   [`Edge`] tells that it has the keys as a pane's does.
+//!   [`Edge`] tells that it has the keys as a pane's does. [`ring`] is the soft ring about one that has them, for
+//!   what else the keys are on.
 //! - [`float`], [`float_head`], [`float_foot`] and [`shade`]: the surface of what floats over the window, the head
 //!   and the foot of one, and what dims the window under it.
 //! - [`mark`] and [`small_mark`]: how a thread stands.
+//! - [`well`]: the surface of what is sunk into a pane, a piece of code or what a command printed.
+//! - [`card`], [`card_head`] and [`card_action`]: a block of its own set in what is read, the row along its top that
+//!   says what it is, and what that row offers at its end.
 //! - [`switch`]: a setting that is on or off.
 //!
 //! GPUI clips to rectangles, never to a rounded corner, so each rounded part that holds others says beside it what
 //! keeps a square corner from showing past its round one.
 
+mod card;
 mod choice;
 mod counts;
 mod field;
@@ -43,6 +50,7 @@ mod standing;
 mod switch;
 mod tag;
 mod tip;
+mod well;
 
 use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_ICON, SMALL_LINE, STROKE, STRONG, UNIT, round};
 use gpui::{
@@ -52,17 +60,19 @@ use gpui::{
 use lithium_client::limits::filled;
 use lithium_client::palette::Tone;
 
+pub use card::{card, card_action, card_head};
 pub use choice::{choice, choice_wide};
 pub use counts::counts;
-pub use field::{field, message_field};
+pub use field::{field, message_field, ring};
 pub use icon_button::icon_button;
-pub use icons::{Icon, Icons, icon, small_icon};
+pub use icons::{Icon, Icons, icon, leading, small_icon};
 pub use instead::instead;
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
 pub use switch::switch;
 pub use tag::tag;
 pub use tip::tip;
+pub use well::well;
 
 /// A chip's height, the room at each side of its key, the room between two chips of a run, and between a run and
 /// what it does.
@@ -283,11 +293,17 @@ impl Lit {
     }
 }
 
+/// The room at each side of a [`row`] or an [`entry`], and between two things a row holds.
+pub const ROW_SIDE: Pixels = px(8.);
+const ROW_GAP: Pixels = px(8.);
+/// How far in from a [`row`]'s edge its words stand where an icon leads it: its side, the icon, and the gap after.
+pub const ROW_WORDS: Pixels = px(32.);
+
 /// A row of a list: its height, its rounding and the room at its sides, its words in the tone of a row at rest and
 /// its ground lit under the pointer; set apart, its words in the foreground on a fill. It lays what it holds in a
 /// line, an icon's gap apart.
 pub fn row(lit: Lit, cx: &App) -> Div {
-    entry(lit, cx).h(ROW).flex().items_center().gap(UNIT * 2.)
+    entry(lit, cx).h(ROW).flex().items_center().gap(ROW_GAP)
 }
 
 /// An entry of a list that takes more than a line: a [`row`]'s rounding, the room at its sides, its words and its
@@ -295,7 +311,7 @@ pub fn row(lit: Lit, cx: &App) -> Div {
 pub fn entry(lit: Lit, cx: &App) -> Div {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
-    let entry = div().px(UNIT * 2.).rounded(round::ROW).text_color(lit.ink(cx));
+    let entry = div().px(ROW_SIDE).rounded(round::ROW).text_color(lit.ink(cx));
     match lit {
         Lit::No => entry.hover(|entry| entry.bg(tones.hover)),
         Lit::Chosen => entry.bg(tones.chosen),

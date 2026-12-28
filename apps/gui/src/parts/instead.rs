@@ -1,6 +1,6 @@
 //! What a pane says in place of what it shows.
 
-use super::icons::{Icon, icon};
+use super::icons::{Icon, icon, leading};
 use crate::look::{LINE, Look, MARGIN, TEXT, UNIT};
 use gpui::{App, Div, ParentElement, SharedString, Styled, div};
 
@@ -10,8 +10,7 @@ use gpui::{App, Div, ParentElement, SharedString, Styled, div};
 pub fn instead(said: impl Into<SharedString>, fault: bool, cx: &App) -> Div {
     let look = Look::global(cx);
     let color = if fault { look.colors.error } else { look.tones.note };
-    // The mark stands level with the first line of the words, however many lines they run to.
-    let mark = fault.then(|| div().flex_none().h(LINE).flex().items_center().child(icon(Icon::Failed, color)));
+    let mark = fault.then(|| leading(icon(Icon::Failed, color)));
     div()
         .p(MARGIN)
         .flex()

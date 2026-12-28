@@ -59,6 +59,9 @@ pub const STRONG: FontWeight = FontWeight::SEMIBOLD;
 pub const UNIT: Pixels = px(4.);
 /// A column's margin, and the page's.
 pub const MARGIN: Pixels = px(16.);
+/// The room at each side of what stands in the lane a conversation is read in: a message's words in its block, a
+/// reply, a step's row.
+pub const INSET: Pixels = px(14.);
 /// A hairline: the edge of a panel, a rule between two things.
 pub const HAIRLINE: Pixels = px(1.);
 /// A meter's thickness, and that of a line drawn as one.
@@ -72,12 +75,17 @@ pub const DETAIL: Pixels = px(24.);
 pub const CHOICE: Pixels = px(32.);
 /// How high the row along the top of a pane is.
 pub const HEAD: Pixels = px(44.);
+/// How high the row along the top of a card is.
+pub const CARD_HEAD: Pixels = px(32.);
 /// An icon's side, and that of one set small beside small text.
 pub const ICON: Pixels = px(16.);
 pub const SMALL_ICON: Pixels = px(14.);
 /// The most a line of the page runs: about ninety characters, as the terminal interface's lane of a hundred columns holds
 /// within its margins.
 pub const LANE: Pixels = px(760.);
+/// How readily what is said beside a name gives way to the name where the two do not fit a line: its share of
+/// what the two give up, to the name's one.
+pub const GIVES_WAY: f32 = 1000.;
 
 /// How round a corner is, by what it is the corner of. Nothing is rounder than what floats.
 pub mod round {
@@ -146,7 +154,7 @@ pub struct Tones {
     pub meter_track: Hsla,
     /// The edge of what has the keys.
     pub keyed: Hsla,
-    /// The glow outside that edge, around what is typed into.
+    /// The glow outside that edge, around what is typed into, and around a picture the keys are on.
     pub glow: Hsla,
     /// A row's words at rest, a step back from the foreground that the chosen row is drawn in.
     pub rest: Hsla,
@@ -158,6 +166,8 @@ pub struct Tones {
     /// Under what changed within such a line, a step stronger, over the line's own tone.
     pub added_within: Hsla,
     pub removed_within: Hsla,
+    /// Under what Find found, where it reads. The match stepped to is on the palette's warning itself.
+    pub found: Hsla,
     /// Over the window, under what floats.
     pub scrim: Hsla,
     /// The shadow of what floats, the wide one and the close one.
@@ -191,6 +201,7 @@ impl Tones {
                 removed: thin(palette.error, 0.11),
                 added_within: thin(palette.success, 0.2),
                 removed_within: thin(palette.error, 0.22),
+                found: thin(palette.warning, 0.3),
                 scrim: thin(ground, 0.58),
                 shadow: [gpui::black().opacity(0.6), gpui::black().opacity(0.45)],
             },
@@ -214,6 +225,7 @@ impl Tones {
                 removed: thin(palette.error, 0.11),
                 added_within: thin(palette.success, 0.2),
                 removed_within: thin(palette.error, 0.16),
+                found: thin(palette.warning, 0.3),
                 scrim: thin(ink, 0.22),
                 shadow: [thin(ink, 0.22), thin(ink, 0.12)],
             },
@@ -430,6 +442,17 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, scrim: Hsla, sans
     kit.warning = colors.warning;
     kit.success = colors.success;
     kit.overlay = scrim;
+}
+
+/// A heading in what is read, by its level: the first three each a step over [`READING`], and any deeper at its
+/// size, set apart by weight alone.
+pub fn reading_heading(level: u8) -> Pixels {
+    match level {
+        1 => px(18.),
+        2 => px(16.),
+        3 => px(15.),
+        _ => READING,
+    }
 }
 
 /// A heading in a column or a dialog: the size of what is under it, set apart by weight alone.

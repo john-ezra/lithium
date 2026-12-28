@@ -9,6 +9,7 @@
 
 mod cards;
 mod choosing;
+mod code;
 mod commands;
 mod finding;
 mod folding;
@@ -16,7 +17,7 @@ mod gallery;
 mod linking;
 mod rows;
 
-pub(crate) use rows::held;
+pub(crate) use rows::{held, note};
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View};
@@ -433,7 +434,7 @@ impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_ms();
         self.pictures.frame(window, cx);
-        // Within the lane, past a message's bar and its padding.
+        // Within the lane, past a message's block and its padding.
         let width = self.list.viewport_bounds().size.width - MARGIN * 4.;
         let room = (preferences::lane_within(width, cx) - UNIT * 8.).max(LINE);
         let lane = preferences::lane(cx);

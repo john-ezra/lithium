@@ -6,8 +6,8 @@
 //! icons are the app's asset source ([`Icons`]). Their paths are in a folder of their own: the kit asks the same
 //! source for its own icons by other paths, and is answered as before, with nothing.
 
-use crate::look::{ICON, SMALL_ICON};
-use gpui::{AssetSource, Hsla, SharedString, Styled, Svg, svg};
+use crate::look::{ICON, LINE, SMALL_ICON};
+use gpui::{AssetSource, Div, Hsla, IntoElement, ParentElement, SharedString, Styled, Svg, div, svg};
 use std::borrow::Cow;
 
 /// One of Lucide's drawings, by the name of its file.
@@ -66,9 +66,9 @@ icons! {
     Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
     /// The section of Settings that shows the archived threads.
     Archive = lucide!("archive"),
-    /// A thread that asks, and a check that waits on someone.
+    /// A thread that asks, a request while it does, and a check that waits on someone.
     Asking = lucide!("circle-alert"),
-    /// A thread whose terminal waits to be answered.
+    /// A thread whose terminal waits to be answered, and a notice of what went wrong.
     Blocked = lucide!("triangle-alert"),
     /// A thread's branch.
     Branch = lucide!("git-branch"),
@@ -78,12 +78,14 @@ icons! {
     Changes = lucide!("diff"),
     /// A side chat's pane.
     Chat = lucide!("messages-square"),
-    /// A task that is done.
+    /// A task that is done, and a copy just taken.
     Check = lucide!("check"),
-    /// A command the agent left running.
+    /// A command of the agent's: a step that ran one, and one it left running.
     Command = lucide!("terminal"),
     /// A comment written on the lines of a change.
     Comment = lucide!("message-square"),
+    /// What copies something.
+    Copy = lucide!("copy"),
     /// A thread being deleted.
     Deleting = lucide!("trash"),
     /// The task being done: [`Icon::Ring`] with a dot in it.
@@ -91,12 +93,14 @@ icons! {
         r#"<circle cx="8" cy="8" r="5.25"/><circle cx="8" cy="8" r="2.25" fill="currentColor" stroke="none"/>"#
     ),
     /// A new thread not yet started.
-    Draft = lucide!("pencil"),
+    Draft = lucide!("square-pen"),
     /// Beside a value the keys turn through those it can take: toward the one before it. [`Icon::Later`] is its pair.
     Earlier = lucide!("chevron-left"),
+    /// A step that changed a file.
+    Edit = lucide!("pencil"),
     /// A pane with nothing in it yet.
     Empty = lucide!("square-dashed"),
-    /// A thread that failed, a check that did, and what could not be shown.
+    /// A thread that failed, a step, a turn or a check that did, and what could not be shown.
     Failed = lucide!("circle-x"),
     /// A file's pane.
     File = lucide!("file-text"),
@@ -106,7 +110,7 @@ icons! {
     FileConflict = lucide!("square-exclamation-point"),
     FileMoved = lucide!("square-arrow-right"),
     FileRemoved = lucide!("square-minus"),
-    /// A row that shows more when chosen, while that is hidden.
+    /// What shows more when chosen, while that is hidden, and what opens to something more.
     Folded = lucide!("chevron-right"),
     /// A project, and a folder of a machine.
     Folder = lucide!("folder"),
@@ -122,6 +126,8 @@ icons! {
     Later = lucide!("chevron-right"),
     /// The section of Settings for the library of skills and instructions.
     Library = lucide!("library"),
+    /// The agent's list of its work.
+    List = lucide!("list-todo"),
     /// The section of Settings for the group's machines.
     Machines = lucide!("monitor"),
     /// A pull request that was merged.
@@ -170,11 +176,15 @@ icons! {
     Stop = own!(r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#),
     /// A terminal's pane, and a thread whose terminal is open.
     Terminal = lucide!("square-terminal"),
+    /// A step the agent thought in.
+    Thought = lucide!("lightbulb"),
     /// The section of Settings for how new threads start.
     Threads = lucide!("messages-square"),
     /// A choice ticked, of a question that takes several, and a file a commit takes, among those it may.
     Ticked = lucide!("square-check"),
-    /// A row that shows more when chosen, while that shows.
+    /// A step that used a tool.
+    Tool = lucide!("wrench"),
+    /// What shows more when chosen, while that shows.
     Unfolded = lucide!("chevron-down"),
     /// A thread whose standing is not known.
     Unknown = lucide!("circle-question-mark"),
@@ -211,4 +221,9 @@ pub fn icon(icon: Icon, color: Hsla) -> Svg {
 /// The icon set small, beside [`crate::look::SMALL`] text.
 pub fn small_icon(drawn: Icon, color: Hsla) -> Svg {
     icon(drawn, color).size(SMALL_ICON)
+}
+
+/// An icon before words that may run to several lines, in the middle of the first of them.
+pub fn leading(icon: impl IntoElement) -> Div {
+    div().flex_none().h(LINE).flex().items_center().child(icon)
 }
