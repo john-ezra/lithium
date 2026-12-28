@@ -752,7 +752,7 @@ GitHub Actions runs `bin/check` on pull requests and pushes to `dev` and `main`,
 
 ### The desktop app
 
-`apps/gui` requires Rust `1.100` or newer, recorded as `rust-version` in `apps/gui/Cargo.toml`. On Linux, building GPUI requires development headers for `xkbcommon`, `xcb`, Wayland, `fontconfig`, and FreeType.
+`apps/gui` requires Rust `1.100` or newer, recorded as `rust-version` in `apps/gui/Cargo.toml`. On Linux, building GPUI requires development headers for `xkbcommon`, `xcb`, Wayland, `fontconfig`, and FreeType. On macOS, it requires Xcode with its Metal Toolchain component, which `xcodebuild -downloadComponent MetalToolchain` adds.
 
 Put that toolchain's `cargo` first on `PATH`:
 
