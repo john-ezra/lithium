@@ -1,7 +1,7 @@
 //! The keys view: the keys of where it was asked for, then every command's, by where it works, each with what it does,
 //! filtered by what is typed.
 
-use crate::keys::{BoundKey, COMMANDS, CommandEntry, CommandPlace, Hint, Keys};
+use crate::keys::{BoundKey, COMMANDS, CommandEntry, CommandPlace, Hint, Keys, Reach};
 
 /// What the keys view writes for a command no key runs.
 pub const UNASSIGNED: &str = "unassigned";
@@ -43,6 +43,7 @@ pub enum Here {
     List,
     Details,
     Review,
+    Pane(Reach),
     /// A dialog, or a pane, that says nothing more of itself.
     Bare,
 }
@@ -54,7 +55,13 @@ impl Here {
             Here::List => "Here, in the projects list",
             Here::Details => "Here, in the details",
             Here::Review => "Here, in review",
-            Here::Bare => "Here",
+            Here::Pane(Reach::CHANGES) => "Here, in the changes",
+            Here::Pane(Reach::FILE) => "Here, in the file",
+            Here::Pane(Reach::PULL_REQUEST) => "Here, in the pull request",
+            Here::Pane(Reach::LAUNCHER) => "Here, in the new pane",
+            Here::Pane(Reach::CHILD) => "Here, in the agent's pane",
+            Here::Pane(Reach::SIDE_CHAT) => "Here, in the side chat",
+            Here::Pane(_) | Here::Bare => "Here",
         }
     }
 }

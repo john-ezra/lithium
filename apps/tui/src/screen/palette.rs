@@ -137,7 +137,9 @@ impl Screen {
             {
                 (Here::Review.heading(), child.borrow().answer_hints())
             }
-            Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => pane.keys(),
+            Layer::Pane(companion) if let Some(pane) = self.companions.get(companion) => {
+                (Here::Pane(pane.kind()).heading(), pane.keys())
+            }
             Layer::Page(PageLayer::Review) if let Some(page) = self.page_conversation() => {
                 (Here::Review.heading(), page.borrow().answer_hints())
             }

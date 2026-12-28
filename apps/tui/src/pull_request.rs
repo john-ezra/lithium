@@ -683,8 +683,8 @@ impl CompanionPane for PullRequestPane {
         &self.room
     }
 
-    fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in the pull request", self.named.all())
+    fn keys(&self) -> Vec<Hint> {
+        self.named.all()
     }
 
     fn kind(&self) -> Reach {

@@ -86,8 +86,8 @@ impl CompanionPane for Launcher {
         &self.room
     }
 
-    fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in the new pane", lithium_client::panes::offers::hints(&self.offered))
+    fn keys(&self) -> Vec<Hint> {
+        lithium_client::panes::offers::hints(&self.offered)
     }
 
     fn kind(&self) -> Reach {

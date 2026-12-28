@@ -382,8 +382,8 @@ impl CompanionPane for TerminalPage {
     }
 
     /// Its keys are its shell's.
-    fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here", Vec::new())
+    fn keys(&self) -> Vec<Hint> {
+        Vec::new()
     }
 
     fn kind(&self) -> Reach {

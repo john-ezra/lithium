@@ -700,14 +700,18 @@ impl Shell {
 
     /// The keys of what has them, as the keys view lists them first: those of its own, which no command names.
     fn here(&self, cx: &App) -> KeysOrigin {
+        let keyed = self.keyed(cx);
         let here = match self.stack(cx).keys() {
             Layer::Dialog(_) => Here::Bare,
             Layer::Column(Column::Threads) => Here::List,
             Layer::Column(Column::Details) => Here::Details,
             Layer::Page(PageLayer::Review) => Here::Review,
-            Layer::Pane(_) | Layer::Page(_) => Here::Page,
+            Layer::Pane(_) => {
+                keyed.and_then(|view| view.key_state(cx).pane).map_or(Here::Bare, |pane| Here::Pane(pane.kind))
+            }
+            Layer::Page(_) => Here::Page,
         };
-        let hints = self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default();
+        let hints = keyed.map(|feature| feature.hints(cx)).unwrap_or_default();
         KeysOrigin { heading: here.heading(), own: hints }
     }
 

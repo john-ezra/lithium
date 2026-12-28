@@ -35,8 +35,8 @@ pub trait CompanionPane: Feature {
 
     fn room(&self) -> &Room;
 
-    /// Where the keys view says the keys are while this has them, and the pane's own.
-    fn keys(&self) -> (&'static str, Vec<Hint>);
+    /// The pane's local keys for Keyboard shortcuts.
+    fn keys(&self) -> Vec<Hint>;
 
     /// Which of the kinds of pane the table's rows name it is, for the commands whose keys reach it.
     fn kind(&self) -> Reach;

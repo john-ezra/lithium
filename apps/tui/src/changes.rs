@@ -197,8 +197,8 @@ impl CompanionPane for Changes {
         &self.room
     }
 
-    fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in the changes", self.named.all())
+    fn keys(&self) -> Vec<Hint> {
+        self.named.all()
     }
 
     fn kind(&self) -> Reach {

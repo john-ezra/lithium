@@ -204,15 +204,15 @@ impl CompanionPane for ChildPane {
     }
 
     /// A side chat's page names the page's keys; what Escape does past them is the pane's.
-    fn keys(&self) -> (&'static str, Vec<Hint>) {
+    fn keys(&self) -> Vec<Hint> {
         match &self.shows {
-            Shows::Reading(reading) => ("Here, in the agent's pane", reading.named.all()),
+            Shows::Reading(reading) => reading.named.all(),
             Shows::SideChat(page) => {
                 let mut hints = page.named.all();
                 if !hints.iter().any(|hint| hint.key == "esc") {
                     hints.push(Hint::own("esc", "close"));
                 }
-                ("Here, in the side chat", hints)
+                hints
             }
         }
     }
