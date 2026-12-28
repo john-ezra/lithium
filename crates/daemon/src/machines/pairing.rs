@@ -129,17 +129,20 @@ pub(super) enum Agreement {
 
 impl Machines {
     /// The guard keeps this machine in the group the request was made to. That group can gain and lose members while the
-    /// request waits. Where the caller reviewed them, the hub compares them, since this machine's list can be behind.
+    /// request waits, which is a change only to a caller who reviewed them.
     fn hold_approved(
         &self,
         prior: &Roster,
+        agreement: &Agreement,
         kind: Option<MachineKind>,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
         let held = self.lifecycle.try_lock().map_err(|_| review::BUSY)?;
-        if !self.pairs_over_tailnet()
-            || self.roster()?.group_id() != prior.group_id()
-            || Some(self.standing().kind) != kind
-        {
+        let now = self.roster()?;
+        let same = match agreement {
+            Agreement::Invite(reviewed) => now.group_preview() == *reviewed,
+            _ => now.group_id() == prior.group_id(),
+        };
+        if !same || !self.pairs_over_tailnet() || Some(self.standing().kind) != kind {
             return Err(review::CHANGED.into());
         }
         Ok(held)
@@ -246,7 +249,7 @@ impl Machines {
             Consent::Accepting(invitation) => {
                 let mut decision = self.authorize(stream, transport, &offer, &other, host, invitation).await;
                 if invitation.is_none() && decision.is_ok() {
-                    match self.hold_approved(&prior, kind) {
+                    match self.hold_approved(&prior, &agreement, kind) {
                         Ok(held) => _changing = held,
                         Err(why) => decision = Err(why),
                     }
