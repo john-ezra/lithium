@@ -7,7 +7,7 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Confirmation, Feature, Heard, Opening, Place, View};
 use crate::keys::{self, DialogKind, Hint, Owner};
-use crate::look::{self, CHOICE, Look, MARGIN, TEXT, UNIT};
+use crate::look::{self, Look, MARGIN, TEXT, UNIT};
 use crate::parts::{self, Edge, Icon, Lit};
 use crate::shown::Showing;
 use gpui::{
@@ -215,7 +215,7 @@ impl Schedules {
                 let chosen = field == form.field();
                 let boxed = || {
                     let edge = if chosen { Edge::Keyed } else { Edge::Rest };
-                    parts::field(edge, cx).h(CHOICE).px(UNIT * 2.5).flex().items_center().gap(UNIT * 2.)
+                    dialog::line(edge, cx).gap(UNIT * 2.)
                 };
                 let typed = |input: &Entity<InputState>| {
                     div().flex_1().min_w_0().child(Input::new(input).appearance(false).px_0())
@@ -279,14 +279,13 @@ impl Schedules {
     /// Each day, ticked and bright where it is on, the one the keys are on lit while the days are chosen. A click turns
     /// one on or off.
     fn days(&self, cx: &mut Context<Self>) -> Div {
-        let note = Look::global(cx).tones.note;
         let Some(form) = self.tasks.form() else { return div() };
         let on_days = form.field() == Field::Days;
         let days = WEEKDAYS.iter().enumerate().map(|(day, name)| {
             let lit = if on_days && day == form.day() { Lit::Marked } else { Lit::No };
             let (tick, ink) = match form.day_on(day) {
                 true => (Icon::Ticked, lit.ink(cx)),
-                false => (Icon::Unticked, note),
+                false => (Icon::Unticked, lit.note(cx)),
             };
             parts::row(lit, cx)
                 .id(("day", day))

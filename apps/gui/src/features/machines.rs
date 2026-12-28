@@ -504,7 +504,7 @@ impl Render for Machines {
         let list = dialog::list("machines-rows", &self.scroll).children(rows);
         // What is typed where a code goes is the library's, and no text field's: it is shown in a field's place.
         let prompt = self.model.prompt(&DesktopFit).map(|(question, typed)| {
-            div().flex_none().pt(UNIT).pb(UNIT * 2.).child(dialog::hidden_as(question, typed, cx))
+            div().flex_none().pt(UNIT).pb(UNIT * 2.).child(dialog::typing(Some(&question), typed, cx))
         });
         let notice = match (self.model.notice(), self.copied) {
             (Some((said, refusing)), _) => Some((said, refusing)),

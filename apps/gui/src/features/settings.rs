@@ -682,7 +682,7 @@ fn chart(columns: &[String], rows: &[ChartRow], cx: &App) -> Div {
         .py(UNIT)
         .grid()
         .grid_cols_max_content(across)
-        .gap_x(MARGIN * 1.5)
+        .gap_x(MARGIN)
         .line_height(DETAIL)
         .children(heads)
         .child(div())
@@ -1116,7 +1116,7 @@ impl Render for Settings {
         let prompt = prompt.map(|Prompt { question, typed, about }| {
             let field = match typed {
                 Typed::Field(input) => dialog::typed(input, true, cx),
-                Typed::Masked(mask) => dialog::hidden(mask, colors.foreground, cx),
+                Typed::Masked(mask) => dialog::typing(None, mask, cx),
             };
             asked(question, field, about)
         });

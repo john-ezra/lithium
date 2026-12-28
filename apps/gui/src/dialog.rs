@@ -94,17 +94,28 @@ pub fn hidden(shown: impl Into<SharedString>, tone: Hsla, cx: &App) -> Div {
     line_field(Edge::Keyed, cx).child(div().min_w_0().truncate().text_color(tone).child(shown.into()))
 }
 
-/// As [`hidden`], behind what the line is, in the note tone: a secret's `Value`, or what a page asks for.
-pub fn hidden_as(label: impl Into<SharedString>, shown: impl Into<SharedString>, cx: &App) -> Div {
+/// How wide the insertion mark of [`typing`] is.
+const INSERTION: Pixels = px(1.5);
+
+/// A line typed where no text field holds what is typed, as a code, a name or a secret's marks are the library's: a
+/// text field at the dialog's margin that has the keys and shows `typed` with the insertion mark after it, as a text
+/// field's own. `label`, where the line has one, says before that what the line is, in the note tone.
+pub fn typing(label: Option<&str>, typed: impl Into<SharedString>, cx: &App) -> Div {
     let look = Look::global(cx);
-    let label = div().flex_none().text_color(look.tones.note).child(label.into());
-    let shown = div().min_w_0().truncate().text_color(look.colors.foreground).child(shown.into());
-    line_field(Edge::Keyed, cx).gap(UNIT * 3.).child(label).child(shown)
+    let label = label.map(|label| div().flex_none().mr(UNIT * 3.).text_color(look.tones.note).child(label.to_owned()));
+    let typed = div().min_w_0().truncate().text_color(look.colors.foreground).child(typed.into());
+    let mark = div().flex_none().w(INSERTION).h(LINE - UNIT).bg(look.colors.accent);
+    line_field(Edge::Keyed, cx).children(label).child(typed).child(mark)
 }
 
-/// A text field of one line, at the dialog's margin.
+/// A text field of one line as a dialog draws one: its height and the room inside it. Its place is the caller's.
+pub fn line(edge: Edge, cx: &App) -> Div {
+    parts::field(edge, cx).h(CHOICE).px(UNIT * 2.5).flex().items_center()
+}
+
+/// A [`line`] at the dialog's margin.
 fn line_field(edge: Edge, cx: &App) -> Div {
-    parts::field(edge, cx).flex_none().mx(MARGIN).h(CHOICE).px(UNIT * 2.5).flex().items_center()
+    line(edge, cx).flex_none().mx(MARGIN)
 }
 
 /// The box a dialog's rows scroll in, between its head and its foot, which stay where they are: as tall as its rows

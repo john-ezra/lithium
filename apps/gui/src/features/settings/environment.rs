@@ -237,7 +237,7 @@ pub(super) fn field_rows(rows: Vec<InputRow>, field: &Entity<InputState>, cx: &A
         InputRow::Help(help) => dialog::said(help, cx).py_0().into_any_element(),
         InputRow::Field { .. } => div().flex_none().py(UNIT).child(dialog::typed(field, true, cx)).into_any_element(),
         InputRow::Value(value) => {
-            div().flex_none().py(UNIT).child(dialog::hidden_as("Value", value.masked(64), cx)).into_any_element()
+            div().flex_none().py(UNIT).child(dialog::typing(Some("Value"), value.masked(64), cx)).into_any_element()
         }
         InputRow::Gap => div().flex_none().h(UNIT * 2.).into_any_element(),
     });
