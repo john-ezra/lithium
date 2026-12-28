@@ -146,7 +146,7 @@ fn user_task(daemon: &Daemon, new: NewSchedule) -> Result<ScheduleRequest, Strin
         None => (own.as_ref().map(|own| own.agent.clone()))
             .or_else(|| daemon.remembered().last_agent().filter(|last| agents.contains(last)))
             .or_else(|| agents.first().cloned())
-            .ok_or("Enable a provider in Settings > Providers on this machine.")?,
+            .ok_or("Open Providers in the machine’s settings and enable a provider.")?,
     };
     let started = match own.filter(|own| own.agent == agent) {
         Some(DefaultModel { model, options, .. }) => Selection { model: Some(model), options, ..Selection::default() },

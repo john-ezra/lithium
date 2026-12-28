@@ -93,7 +93,7 @@ impl Preferences {
     }
 }
 
-const NO_GROUP: &str = "Form or join a group first. Local preferences are in Settings > Interface.";
+const NO_GROUP: &str = "Form or join a group first. Local preferences are in Settings > This machine > Interface.";
 
 impl Roster {
     fn reported_preferences(&self, own: PublicKey, target: PublicKey) -> Report {

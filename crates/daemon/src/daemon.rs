@@ -482,7 +482,7 @@ impl Daemon {
         let (agent, folder, worktree, first) = (agent.as_deref(), folder.as_str(), worktree.as_ref(), first.as_deref());
         let default = if agent.is_none() { self.agents.first().map(|agent| self.preferred_agent(agent)) } else { None };
         let Some(agent) = agent.or(default.as_deref()) else {
-            return Err("Enable a provider in Settings > Providers on this machine.".to_owned());
+            return Err("Open Providers in the machine’s settings and enable a provider.".to_owned());
         };
         self.agents.require(agent)?;
         // The scratch folder may be gone, as after the user cleared it, and is made again.

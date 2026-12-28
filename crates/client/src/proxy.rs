@@ -60,7 +60,7 @@ impl NoAccounts {
     /// In a sentence, under the connection's name.
     pub fn said(&self) -> String {
         match self {
-            Self::Off => "Switched off in Settings > Providers > Proxies.".to_owned(),
+            Self::Off => "Switched off. Open Proxies in the machine’s settings.".to_owned(),
             Self::NotYetRead => "Not yet read. Its accounts show once the proxy has answered.".to_owned(),
             Self::Failed(why) => why.said(),
             Self::NonePooled => format!("{NONE_POOLED}."),

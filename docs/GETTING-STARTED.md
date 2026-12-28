@@ -6,9 +6,9 @@ Lithium puts Claude Code, Codex, and Antigravity in one workspace across your ma
 
 Run `lithium` in a terminal or open the desktop app. The background server starts on its own, and closing the app leaves agents and terminals running.
 
-On a new machine, choose **Start working on this machine**, **Form a group with another machine**, or **Join an existing group**. Local setup detects installed agent CLIs, enables one to begin, and asks for a project folder. Press `Esc` there to start in a scratch folder without a project, and turn on more providers later in **Settings > Providers**. Before your first message sends, Lithium asks for a default permission mode: **Supervised**, **Auto-accept edits**, **Auto**, or **Full access**.
+On a new machine, choose **Start working on this machine**, **Form a group with another machine**, or **Join an existing group**. Local setup detects installed agent CLIs, enables one to begin, and asks for a project folder. Press `Esc` there to start in a scratch folder without a project, and turn on more providers later in **Settings > This machine > Providers**. Before your first message sends, Lithium asks for a default permission mode: **Supervised**, **Auto-accept edits**, **Auto**, or **Full access**.
 
-To sign in to Claude Code or Codex, open **Settings > Accounts** and choose the machine that will run it. Use **Add or edit accounts** for another login. If a conversation needs you to sign in again, press `Leader a s` there. Your draft stays in place.
+To sign in to Claude Code or Codex, choose **This machine** or a machine under **Remote machines** in Settings, then open **Accounts**. Use **Add or edit accounts** for another login. If a conversation needs you to sign in again, press `Leader a s` there. Your draft stays in place.
 
 Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings** and **Usage** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows the model, permissions, context size and live limits, then tasks and agents, linked PRs and issues, and loaded skills, with the keys for panes at the foot. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
 
@@ -61,7 +61,7 @@ Add a project with `Leader p n`, switch with `Leader p p`, and start a thread wi
 
 Press `Leader a m` to pick any model across enabled providers. Type to search the list, and press `Ctrl+F` to star favorites across your machines. Switch providers mid-thread and Lithium passes the new agent your recorded conversation history while keeping each provider's session if you switch back. Reasoning effort and permissions also live under `Leader a`, including **Plan** mode to review a plan before edits.
 
-If you use a [proxy](TECHNICAL.md#choosing-providers), open **Settings > Providers**, choose the machine that runs your agents, then open **Proxies > Routing** under your connection. **Optional** lets you pick the proxy per thread. **Preferred** uses it for new threads unless you or your project choose an account. **Required** sends every Claude and Codex model request on that machine through the proxy, including existing threads, scheduled work and generated titles. Keep the providers enabled.
+If you use a [proxy](TECHNICAL.md#choosing-providers), choose the machine that runs your agents in Settings, open **Proxies** and select **Routing** under your connection. **Optional** lets you pick the proxy per thread. **Preferred** uses it for new threads unless you or your project choose an account. **Required** sends every Claude and Codex model request on that machine through the proxy, including existing threads, scheduled work and generated titles. Keep the providers enabled.
 
 Press `Enter` to send, and `Shift+Enter` for a newline, or `Ctrl+J` in the terminal. While an agent runs, `Enter` steers the current turn. If you change the agent, permissions, Plan, model or model options, the button says **Queue** and `Enter` saves the message for a turn with those settings. The current turn keeps its permissions. Use `Leader t x` to stop it or `Leader m q` to queue a message even when the settings match. `Leader m s` sends a waiting message on: a queued one into the current turn when its settings match, and one the agent has not read yet is read now, the agent breaking off what it was doing. Claude moves a command it is running to the background instead of ending it.
 
@@ -82,12 +82,19 @@ On a new thread, pick a branch or start in a Git worktree under `Leader g` to is
 
 Agents can delegate tasks across providers. Tell Codex to fix a bug and ask Claude Code to review it before opening a pull request. Press `Leader a a` to follow delegated agents side by side. One mark on the parent thread tracks ongoing work or an unread reply.
 
-Link your own computers into a group from **Settings > Machines** or `Leader s`, over Tailscale or a five-minute local network link. For a pairing link, choose the access it grants before sharing it.
+Link your own computers into a group from **Settings > Group > Members & roles** or `Leader s p`, over Tailscale or a five-minute local network link. For a pairing link, choose the access it grants before sharing it.
 
-When joining a group over Tailscale, leave the request open. On any **Controller** or machine set to **Both** in the group, open **Settings > Machines**, match the request number and approve the device and role. Pairing finishes automatically. If you are connecting two standalone machines or inviting a new machine from the group, approve on the other machine.
+When joining a group over Tailscale, leave the request open. On any **Controller** or machine set to **Both** in the group, open **Settings > Group > Members & roles**, match the request number and approve the device and role. Pairing finishes automatically. If you are connecting two standalone machines or inviting a new machine from the group, approve on the other machine.
 
 New members default to **Worker**. Choose a hub that usually stays online. It decides who is in the group and what kind each machine is, and introduces machines when they first need to work together. If the hub goes offline, you can still use an existing connection, even to follow up on a finished task. After either machine restarts, you need the hub to reconnect. Your conversations, files, and terminals stay on their owning machine. Set each machine's **kind** to **Both** to run threads, send work, and take delegated tasks, **Controller** for a laptop driving remote projects without local agents, or **Worker** for delegated tasks only. Only **Both** and **Controller** can open work on other machines. See [group permissions and upgrades](TECHNICAL.md#group-permissions-and-upgrades). Under `Leader p`, pick a new thread's machine or add any project to another machine with its setup command and private files.
 
-Press `Leader s s` to open Settings and type to search: tool output visibility, themes, group updates, project setup and private file sync, shared **Skills & Instructions**, **Linear** issues, and **Scheduled tasks**. Press `Leader a u` or `/usage` for live provider limits plus group token and estimated API cost totals.
+Press `Leader s s` to open Settings. Type to search, including for an option inside a closed menu. Open a menu to see the saved value marked with a check. Press `Enter` to apply a choice or `Esc` to cancel.
+
+- **This machine** holds the interface and keyboard shortcuts, plus the settings for the computer in front of you.
+- **Remote machines** lets you choose a computer, then manage its providers, accounts, proxies, thread defaults, installed skills, updates and connections. Use the machine name at the top or press `M` to switch machines without leaving the topic.
+- **Group** holds membership and roles, group updates, shared interface defaults, the skills library, account status and Linear.
+- **Workspace** holds Projects, Scheduled tasks and Archive.
+
+Press `Leader a u` or `/usage` for live provider limits plus group token and estimated API cost totals.
 
 For CLI commands, `keybindings.json`, login services, and pairing options, see the [technical manual](TECHNICAL.md). For what Lithium stores and sends, see the [privacy policy](../PRIVACY.md).

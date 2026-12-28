@@ -35,11 +35,11 @@ A built-in `test` agent is always available for local checks and needs no accoun
 
 ### Choosing providers
 
-All providers start disabled on a new machine. Enable them during first launch or in **Settings > Providers** on the machine that runs them. Manage subscriptions through the provider. Sign in from **Settings > Accounts** for Claude or Codex, or use the provider's CLI. Choose **Refresh providers** under that machine in **Settings > Providers** to recheck `PATH`, models, and usage limits.
+In Settings choose **This machine** or select the computer that runs your agents under **Remote machines**. All providers start disabled on a new machine. Enable them during first launch or in **Providers**. Choose **Refresh providers** there to recheck `PATH`, models and usage limits. Manage subscriptions through the provider. Sign in to Claude or Codex under **Accounts** or with the provider's CLI.
 
-**Settings > Accounts** groups Claude and Codex logins by provider and name. Each machine signs in independently. Matching names are labels you chose. **Show addresses** checks which identities are in use on one machine. Lithium shows a warning in Accounts during the last week before a sign-in deadline reported by Claude Code. Access can end sooner.
+**Settings > Group > Account overview** compares Claude and Codex logins by provider and name. Open a machine’s **Accounts** to make changes. Each machine signs in independently. Matching names are labels you chose. **Show addresses** checks which identities are in use on one machine. Lithium shows a warning in Accounts during the last week before a sign-in deadline reported by Claude Code. Access can end sooner.
 
-Select the machine under a login to connect or reconnect. **Add and connect** creates a new folder on a machine where the named login is missing. This runs `claude auth login` or `codex login --device-auth` there. Enable device code login in your ChatGPT settings if Codex requires it. Open the provider's link on the device in front of you with `Ctrl+O` or click **Open sign-in link**. Follow the provider's prompts in the browser and the private terminal. Only the requesting app receives that terminal. Its contents stay out of chat, saved terminal history and logs. Closing it or losing the connection cancels an unfinished attempt.
+Select a login in **Accounts** to connect or reconnect. **Add and connect** creates a new folder on a machine where the named login is missing. This runs `claude auth login` or `codex login --device-auth` there. Enable device code login in your ChatGPT settings if Codex requires it. Open the provider's link on the device in front of you with `Ctrl+O` or click **Open sign-in link**. Follow the provider's prompts in the browser and the private terminal. Only the requesting app receives that terminal. Its contents stay out of chat, saved terminal history and logs. Closing it or losing the connection cancels an unfinished attempt.
 
 From a conversation, use `Leader a s` to sign in on its machine with its account. Escape returns to the conversation. Your draft stays put and nothing is sent again automatically. After sign-in your next message resumes the conversation in a fresh provider process. If a background command is still running under the old login, let it finish before trying again.
 
@@ -47,10 +47,10 @@ From a conversation, use `Leader a s` to sign in on its machine with its account
 
 ![Provider settings showing the accounts on a connected machine](PROVIDERS.svg)
 
-- **Text generation model.** In **Settings > Providers**, the default is **Same as conversation**. A lightweight model from the conversation’s current provider writes titles, branch names, commit messages and pull request text. If it cannot write a title, a new thread keeps the first line of your message. Lithium never retries with another provider.
+- **Text generation model.** In the machine’s **Providers** page, the default is **Same as conversation**. A lightweight model from the conversation’s current provider writes titles, branch names, commit messages and pull request text. If it cannot write a title, a new thread keeps the first line of your message. Lithium never retries with another provider.
   - Choose a provider and model to use them for every conversation on that machine. Select **Same as conversation** to clear the override.
   - If you’re upgrading, Lithium keeps saved choices. Earlier versions sometimes left Codex unsaved because it was the default. If you want Codex to write for every conversation, select it here.
-- **Separate logins.** Choose a machine in **Settings > Providers**, enable Claude or Codex, then open **Launch options** and choose **Add Claude account** or **Add Codex account**. Select the account by name when starting a conversation. Each uses its own private CLI folder on that machine. Renaming the account keeps its folder and conversations. Removing it leaves the folder and sign-in on disk. Its threads stay listed and readable after a restart. Choose another agent with `/model` in a thread to continue it. Adding the same name again creates a fresh account.
+- **Separate logins.** In the machine’s **Providers** page, enable Claude or Codex, then open **Launch options** and choose **Add Claude account** or **Add Codex account**. Select the account by name when starting a conversation. Each uses its own private CLI folder on that machine. Renaming the account keeps its folder and conversations. Removing it leaves the folder and sign-in on disk. Its threads stay listed and readable after a restart. Choose another agent with `/model` in a thread to continue it. Adding the same name again creates a fresh account.
   - For example, adding Work on a machine with no folder of that name creates `~/.claude-work` or `~/.codex-work`. Run the CLI directly with `CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude` or `CODEX_HOME="$HOME/.codex-work" codex`. If a folder already exists, Lithium picks a fresh name. The machine keeps the path in its `userdata/accounts.json`. Your provider handles credentials in its own store. Other machines need their own sign-in.
   - When delegating to a different machine, select its agent ID. The available agents list includes the provider and your account label for separate logins. Matching labels do not establish that the provider identity is the same.
   - When you manage skills and instructions for that provider, the same selection applies to the added accounts. Existing files in their folders stay in place. Changes to shared skills reach the CLI even outside Lithium.
@@ -58,7 +58,7 @@ From a conversation, use `Leader a s` to sign in on its machine with its account
   - Open **Preferences** on an added account to override one setting. Press `r` on an override to follow the default again. For attribution, Enter switches between off and the provider’s built-in behavior. Custom attribution stays local.
   - Lithium updates just these fields in Claude’s `settings.json` or Codex’s `config.toml`. Changes also apply when you launch the CLI directly. A different existing choice, or a change you make in the CLI to an inherited field, becomes a local override. The original account can also have an override after a group default is published. Lithium records the last inherited values and override markers in `userdata/provider-preferences.json` on that machine. Linked or unreadable files are left alone.
 - **Launch presets.** In **Launch options**, select a provider and press `a` for a named set of CLI arguments that shares the default login. **Show accounts** checks each preset separately. Linked machines can see the arguments, so keep credentials out of them.
-- **Proxies.** If you run a proxy that pools several subscriptions behind one address, connect it on the machine that reaches it. Lithium connects to CLIProxyAPI and to proxies built on it, which answer the same management API. Choose that machine in **Settings > Providers**, open **Proxies** and choose **Connect a proxy**. Lithium asks for the proxy’s address, offering `http://127.0.0.1:8317`, where the proxy listens on its own machine unless you set it up otherwise, and then for its management key, which you type masked. The connection is named Proxy until you rename it.
+- **Proxies.** If you run a proxy that pools several subscriptions behind one address, connect it on the machine that reaches it. Lithium connects to CLIProxyAPI and to proxies built on it, which answer the same management API. Choose that machine in Settings, open **Proxies** and choose **Connect a proxy**. Lithium asks for the proxy’s address, offering `http://127.0.0.1:8317`, where the proxy listens on its own machine unless you set it up otherwise, and then for its management key, which you type masked. The connection is named Proxy until you rename it.
   - Once connected, the connection is a choice wherever you choose what a thread runs on, beside your own accounts: **Proxy · Claude** and **Proxy · Codex**, after the connection’s name. A thread started on one runs through the proxy, which picks the pooled account for each request. There is a choice for each provider that is on for that machine and that the proxy pools an account of. While the proxy cannot be reached, its choices stay as it last answered, and until it has answered once both are offered: a thread started then says that the proxy could not be reached, and runs on nothing else. An interface on another machine of the group can choose it for a thread on the machine that holds the connection. ![Choosing what a new thread runs on in the desktop app, where a connection’s Claude and Codex sit beside the machine’s own](PROXY-CHOICE.png)
   - Open **Routing** under an enabled connection in either app. The choice belongs to the machine running the agents, even if you make it from another machine. Keep Claude and Codex enabled there. Only one connection can be Preferred or Required. Return it to Optional before turning it off, removing it or picking another connection for the machine.
     - **Optional** is the initial setting. Use the proxy by choosing one of its accounts.
@@ -70,7 +70,7 @@ From a conversation, use `Leader a s` to sign in on its machine with its account
   - Choosing a proxy account uses the provider’s first account folder for settings, instructions, skills and history. Requiring a proxy keeps each selected account’s own folder.
   - A change to the connection’s address or management key, or switching it off and on, applies from the thread’s next message, which resumes the conversation in a fresh provider process. If a background command is still running in the old one, let it finish before trying again.
   - A thread never falls back to your own sign-in. While its connection is off, the proxy cannot be reached, the proxy refuses the management key or the proxy lists no API key, the thread starts nothing and says which of these it is. If the proxy lists no API key, add one under `api-keys` in the proxy’s configuration.
-  - The choice has no sign-in, so **Show accounts**, **Settings > Accounts** and `Leader a s` leave it out. **Launch options** lists it as **Runs through a proxy**, with nothing to set. A thread that runs through the proxy, by this choice or because Routing is Required, shows the pool’s limits in **Details**, under a heading that names the provider, such as **Claude pool limits**, and a line that says how many accounts the pool is of and on which connection, such as **Average of 3 accounts on Proxy**. Each window gives the average use of the accounts that have it and the first of their resets, such as **first reset in 2d**. Where the proxy says which account it keeps the conversation on, that account is under the pool, marked **this thread**, with its own use and resets. A pool of one account shows alone, since its limits are that account’s own. A new thread shows the limits of what it would start on in the same way, and they change with the account you choose. Every account counts the same, whatever its plan. An account without a window, such as one with no five-hour limit, is left out of that window’s average, and one that has used up its week counts as full in its shorter windows too. A window that belongs to one model family goes by the family’s name, such as **Fable**. The choice’s row in **Launch options** and the terminal interface’s row above the conversation show the pool alone, after the word **average**, or in a few words why there is none to show. `/usage` shows every pool with all of its accounts. ![The Limits section of a new thread’s Details in the terminal and in the desktop app, with the average use of the three Claude accounts its proxy pools](PROXY-LIMITS.png)
+  - The choice has no sign-in, so **Show accounts**, **Accounts** and `Leader a s` leave it out. **Launch options** lists it as **Runs through a proxy**, with nothing to set. A thread that runs through the proxy, by this choice or because Routing is Required, shows the pool’s limits in **Details**, under a heading that names the provider, such as **Claude pool limits**, and a line that says how many accounts the pool is of and on which connection, such as **Average of 3 accounts on Proxy**. Each window gives the average use of the accounts that have it and the first of their resets, such as **first reset in 2d**. Where the proxy says which account it keeps the conversation on, that account is under the pool, marked **this thread**, with its own use and resets. A pool of one account shows alone, since its limits are that account’s own. A new thread shows the limits of what it would start on in the same way, and they change with the account you choose. Every account counts the same, whatever its plan. An account without a window, such as one with no five-hour limit, is left out of that window’s average, and one that has used up its week counts as full in its shorter windows too. A window that belongs to one model family goes by the family’s name, such as **Fable**. The choice’s row in **Launch options** and the terminal interface’s row above the conversation show the pool alone, after the word **average**, or in a few words why there is none to show. `/usage` shows every pool with all of its accounts. ![The Limits section of a new thread’s Details in the terminal and in the desktop app, with the average use of the three Claude accounts its proxy pools](PROXY-LIMITS.png)
   - Lithium checks a connection as soon as you add or change it. Its row says what it found, such as **2 Claude accounts, 1 Codex account**, or what failed: the proxy did not answer within 15 seconds, it refused the management key, it answered with another HTTP status, or a provider refused or rate limited one account’s check. A failure never shows what the proxy or a provider answered, since an answer can hold credentials. ![A proxy connection in the desktop app, whose proxy pools two Claude accounts and one Codex account](PROXIES.png)
   - `/usage` shows a pool for each provider the proxy pools an account of, with each account’s limits under it. An account that fails alone keeps its last reading there, with the reason under its name. A proxy that fails shows only the reason.
   - A subscription that you sign in to directly on the machine and that the proxy also pools has one meter. `/usage` shows it once, in its pool, and a thread on the direct account shows the same numbers. Each window shows the latest reading, whether it came from the proxy or from a turn on the direct account. While the proxy reports the subscription, Lithium does not also ask the provider for the direct account’s limits. If the connection is off, removed or fails, or the proxy stops listing the account, the direct account shows and is asked about on its own again. If only that pooled account’s check fails, Lithium asks through the direct account instead, and the meter stays in the pool with the reason under it.
@@ -83,7 +83,7 @@ From a conversation, use `Leader a s` to sign in on its machine with its account
   - The address is `http` or `https`, with a host, any port, and any path that comes before the proxy’s own. A pasted address ending in `/management.html` works. Lithium refuses an address with a user name, a query or a fragment, one whose port is not a number from 1 to 65535, and a second connection to the same address. It never follows a redirect from the proxy and does not use the daemon’s own HTTP proxy settings to reach it. Changing the address asks for the management key again and deletes the one saved for the old address.
   - Enter on an Optional connection’s row switches it off or on. For a Preferred or Required connection it opens the routing choices. While it is off, Lithium does not contact the proxy, and its choices are not offered. A project whose default is one of its choices then starts new threads on another agent, as it does while a provider is off, and the thread’s header says which. `d` removes the connection and deletes its saved key. To pause a connection, switch it off: its threads go on when it is on again. Threads that ran through a removed connection stay listed and readable after a restart. Choose another agent with `/model` in a thread to continue it. Connecting the same proxy again makes a new connection, which they do not follow.
   - The machine keeps each connection’s name, address and routing choice in its `userdata/proxies.json` and the management key in a file of its own under `userdata/secrets`, which only your user can read. An interface managing that machine sees the name and the address. Other machines see the name, routing and limits. The key goes to the proxy at that address and to nothing else. Preferred and Required use file version 2. Choosing Optional restores version 1. Return to Optional before downgrading. Earlier builds that understand only version 1 refuse version 2, and builds from before `proxies.json` ignore the file entirely.
-- **Fast mode for subagents.** Under **Settings > Threads**, this starts off by default. Delegated threads run at standard speed unless you enable it on that machine.
+- **Fast mode for subagents.** Under **Thread defaults** on the machine delegating the work, this starts off by default. Delegated threads run at standard speed unless you enable it on that machine.
 
 ### The desktop download
 
@@ -93,7 +93,7 @@ Extract the full archive, keep the hidden `.install` directory beside **Install 
 
 ![The Dev desktop download offers to start the server at login and installs the desktop app](INSTALL-DESKTOP.png)
 
-If Lithium is already installed, use a download for the channel shown in **Settings > Updates**. Existing installations keep their running daemon, startup setting, and package owner. Where [mise](#packages-held-by-mise) holds the packages, setup downloads the desktop package through mise from the same release.
+If Lithium is already installed, use a download for the channel shown in **Settings > This machine > Updates**. Existing installations keep their running daemon, startup setting, and package owner. Where [mise](#packages-held-by-mise) holds the packages, setup downloads the desktop package through mise from the same release.
 
 ### The install script
 
@@ -180,7 +180,7 @@ Stable uses `version_prefix = "stable-"` and `prerelease = false`. The `versions
 
 To set up another machine from the same config, run `mise install`, then `lithium service install`, and `lithium-gui launcher install` if you use the desktop app.
 
-Lithium recognizes mise ownership from each binary's location beside its `latest` symlink under `<mise data>/installs/<tool>/`. Changing the channel in **Settings > Updates** updates `version_prefix` and `prerelease` for Lithium's tools in your global mise config. After a channel switch under mise, each package waits for a release that is newer in both version and release date.
+Lithium recognizes mise ownership from each binary's location beside its `latest` symlink under `<mise data>/installs/<tool>/`. Changing the channel in **Settings > This machine > Updates** updates `version_prefix` and `prerelease` for Lithium's tools in your global mise config. After a channel switch under mise, each package waits for a release that is newer in both version and release date.
 
 To move an existing installation between the install script and mise without disturbing conversations, settings, pairings, or service configuration, rerun the install script with `--mise` or `--no-mise`. Add `--migrate` when running unattended.
 
@@ -230,7 +230,11 @@ Doctor suggests a repair for each problem. It leaves files and services alone, r
 
 ### Upgrading
 
-Open **Settings > Updates** (`Leader s u`) to check for updates and install them on this machine or on all machines, to see the package versions on each machine, and to switch channels between Stable and Dev for this machine or the whole group. **Check for updates on startup** is off by default and can check this machine or all machines. To check, update or switch channels on one other machine, open it in **Settings > Machines** and choose **Updates**. From the terminal, run:
+Use **Settings > This machine > Updates** or select a computer under **Remote machines** and open **Updates** to check its versions, install an update or change its release channel between Stable and Dev. **Check for updates on startup** belongs to this machine and defaults to Off. It can check this machine or the group.
+
+**Settings > Group > Group updates** shows all versions together. Check all machines, update the ones that are ready or change the channel for the reachable machines. `Leader s u` opens group updates when you belong to a group and local updates otherwise.
+
+The terminal command updates this machine.
 
 ```sh
 lithium update [--yes]
@@ -341,17 +345,24 @@ Environment variables:
 
 A daemon run as a login service reads `LITHIUM_*` from the service definition, not your shell.
 
-Open Settings with `Leader s s` and type to search sections and settings.
+Open Settings with `Leader s s`. Type to search pages, machines, settings and menu options. Use `Enter` to open a dropdown and confirm a choice, or `Esc` to cancel.
+
+| Destination | Settings |
+| --- | --- |
+| This machine | Interface, Keybindings and the machine settings below |
+| Remote machines | Select a machine for Providers, Accounts, Proxies, Thread defaults, Installed skills, Updates and Connection & startup. Use the machine menu or `M` to switch machines. |
+| Group | Members & roles, Group updates, Interface defaults, Skills library, Account overview and Linear |
+| Workspace | Projects, Scheduled tasks and Archive |
 
 ![The Interface section shows the current value of each preference and whether it comes from the group, a preset or a machine override](SETTINGS.svg)
 
 ### Theme
 
-In **Settings > Interface > Theme**, the default depends on the app. **Desktop** follows your system's appearance, switching between Lithium's [light](PALETTE-LIGHT.png) and [dark](PALETTE-DARK.png) palettes. **Terminal** uses the colors your terminal reports and leaves its background visible. If it reports no colors, Lithium falls back to the dark palette. Where available, **Omarchy** follows theme changes in both apps.
+In **Settings > This machine > Interface > Theme**, the default depends on the app. **Desktop** follows your system's appearance, switching between Lithium's [light](PALETTE-LIGHT.png) and [dark](PALETTE-DARK.png) palettes. **Terminal** uses the colors your terminal reports and leaves its background visible. If it reports no colors, Lithium falls back to the dark palette. Where available, **Omarchy** follows theme changes in both apps.
 
 ### Shared preferences
 
-In a group, preferences resolve from most specific to least: machine override, then named preset, then group default. Change them in **Settings > Interface** or with `lithium preferences`:
+In a group, preferences resolve from most specific to least: machine override, then named preset, then group default. Use **Settings > This machine > Interface** for the preset and overrides. Reset an override to inherit the value again. Change shared values under **Settings > Group > Interface defaults**. The `lithium preferences` command accepts these keys.
 
 | Setting | Key | Values |
 | --- | --- | --- |
@@ -380,11 +391,11 @@ lithium preferences reset <key>
 - **Private file sharing.** Under **Settings > Projects**, select a project and open **Environment** to sync untracked, Git-ignored regular files up to 1 MiB between participating checkouts over encrypted links. Lithium copies selected files into new worktrees before running setup.
 - **Project secrets.** When you enter a secret in the masked dialog, Lithium writes it to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without putting it in chat history or logs. Any command or agent with file access can still read that file.
 - **Scheduled tasks.** Minimum interval under **Settings > Scheduled tasks** is 1 minute, or `60000` ms.
-- **Linear.** Connect once for the full members of a group with a personal API key under **Settings > Linear**, then open Issues with `Leader p i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
+- **Linear.** Connect once for the full members of a group with a personal API key under **Settings > Group > Linear**, then open Issues with `Leader p i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
 
 ### Agent configuration
 
-Management starts off. Turn it on in **Settings > Skills & Instructions** to link one shared library of global instructions and personal skills across harnesses and machines.
+Management starts off. Open **Installed skills** on a machine to manage its library of global instructions and personal skills. Use **Settings > Group > Skills library** to choose a source and share it across machines.
 
 The hub keeps a private copy of every shared skill, the shared global file and supporting documents. Its local selections control which files it uses. Members send and receive updates through the hub and keep working on local copies while it is offline. Moving the hub transfers the shared library.
 
@@ -592,7 +603,7 @@ Put a JSON array in `userdata/keybindings.json`. The terminal interface and the 
 
 ## Running as a service
 
-Toggle **Start server at login** for this machine or a reachable group member in **Settings > Machines**, or manage the service from the command line:
+Choose the machine in Settings and toggle **Start server at login** under **Connection & startup**, or manage the service from the command line:
 
 ```sh
 lithium service install [--kind (controller | worker | both)]
@@ -616,7 +627,7 @@ lithium service uninstall
 
 Connect only your own machines. A full member (Controller or Both) can open conversations, files, and terminals on other members and run agents with the accounts signed in there. Treat a full member as trusted with the entire group. Letting someone else use your account can break its provider's terms.
 
-Manage machines in **Settings > Machines** or with `lithium pair`:
+Manage machines in **Settings > Group > Members & roles** or with `lithium pair`:
 
 ```
 lithium pair --allow <name> [--as <kind>]
@@ -646,26 +657,26 @@ One full machine is the hub. It alone decides who is a member and what kind each
 
 **Adding a machine.** A one-use invitation grants Worker access by default. Choose another role on the inviting full machine if you trust the new device with the whole group. For example, `lithium pair --allow Laptop --as controller` allows a laptop to open work on other machines. Keep the link private. It lasts five minutes. Paste it in the app to keep the code out of your shell history. When joining by code, link or Tailscale, append `--kind <kind>` to require that role. A different approval stops the join. Pairing never changes an existing member’s role.
 
-**Tailscale requests.** Leave the request open for up to five minutes. In **Settings > Machines** on any connected Controller or machine set to Both in the group, match the request number and approve the device and role. If the other machine is standalone, approve there. Pairing finishes automatically. To withdraw a pending request, press Esc in the app or Ctrl+C in the terminal running the command.
+**Tailscale requests.** Leave the request open for up to five minutes. In **Settings > Group > Members & roles** on any connected Controller or machine set to Both in the group, match the request number and approve the device and role. If the other machine is standalone, approve there. Pairing finishes automatically. To withdraw a pending request, press Esc in the app or Ctrl+C in the terminal running the command.
 
 **A headless machine.** From any full member of the group, or on the standalone machine receiving an invitation, run `lithiumd pair --requests`, check the device and request number, and run `lithiumd pair --approve <id>`. A device asking to join gets Worker access unless you add `--as controller` or `--as both`. When a full machine invites this one into its group, the request names the role offered here, and approving it accepts that role. You can also issue a link with `lithiumd pair --allow <name> [--as <kind>]`. The first hub must be a full machine that listens for connections. To approve an existing Worker as a full member, run `lithiumd pair --kind both --of <name>` from a full machine. Use `controller` for a machine that only sends work.
 
 **Upgrading an existing group.** This version changes how machines recognize each other, so a machine that has it and one that does not exchange nothing. Pairings, kinds and local work carry over, and nothing waits for a review.
 
 1. Let delegated tasks finish and collect their results. An older parent can lose contact when its child upgrades. Finish any hub transfer.
-2. From the existing app, open **Settings > Updates**, check **All machines** for updates and choose **All machines** under **Install updates** while the machines still run compatible versions. It updates reachable members before the local machine. If you already upgraded, update any remaining older machines locally or over SSH. An upgraded daemon cannot manage an earlier one. Until a machine is updated, the others send it nothing. **Settings > Machines** and `lithiumd pair --hub` name it on the hub, or on each member when the hub is the one still to update.
-3. Check each machine's kind in **Settings > Machines**. Earlier versions let each machine choose its own kind and trusted every member alike. The hub now holds the kind each machine last gave, and changes one only when a full member asks. A hub that was a Worker becomes Both, because the machine that decides every kind is a full member. To keep that machine a Worker, transfer the hub to another full machine first.
+2. From the existing app, open **Settings > Updates**, check **All machines** for updates and choose **All machines** under **Install updates** while the machines still run compatible versions. It updates reachable members before the local machine. If you already upgraded, update any remaining older machines locally or over SSH. An upgraded daemon cannot manage an earlier one. Until a machine is updated, the others send it nothing. **Settings > Group > Members & roles** and `lithiumd pair --hub` name it on the hub, or on each member when the hub is the one still to update.
+3. Check each machine's kind in **Settings > Group > Members & roles**. Earlier versions let each machine choose its own kind and trusted every member alike. The hub now holds the kind each machine last gave, and changes one only when a full member asks. A hub that was a Worker becomes Both, because the machine that decides every kind is a full member. To keep that machine a Worker, transfer the hub to another full machine first.
 4. Earlier versions gave every member the Linear key. If the group has a Worker, revoke the key in Linear and connect a new one on a full member.
 
 **How a kind is enforced.** Each machine holds every other member to the kind the hub last gave it, whatever that member says of itself. A machine refuses a Worker every group request but the few a Worker needs, checks the kind of whoever opens each stream on a work connection, and takes its own kind from the hub. The hub introduces and passes on requests for full members only.
 
 **While the hub is offline.** Only the hub can change membership or kinds, and no machine takes over automatically. A machine acts on what the hub last told it. One that cannot reach the hub keeps serving a machine the hub has since demoted or removed on a connection already open between them, until it reaches the hub again. New connections need the hub.
 
-**After a demotion.** The hub ends its work connections with the demoted machine at once. Each other machine ends its own, and the demoted machine ends all of its own, as soon as the hub tells it. A full member that delegates to it afterwards opens a new one. A demotion cannot erase copies of data a full member already received. Where the group shares a Linear key, **Settings > Machines** asks you to replace it: revoke the old key in Linear and connect a new one in Lithium.
+**After a demotion.** The hub ends its work connections with the demoted machine at once. Each other machine ends its own, and the demoted machine ends all of its own, as soon as the hub tells it. A full member that delegates to it afterwards opens a new one. A demotion cannot erase copies of data a full member already received. Where the group shares a Linear key, **Settings > Group > Members & roles** asks you to replace it: revoke the old key in Linear and connect a new one in Lithium.
 
-**After restoring a backup.** A hub restored from a backup brings back the members and kinds of that backup, and the group follows it. A demotion or removal made since then is undone. When a full member reconnects with a newer copy of the group than the hub holds, the hub says so in **Settings > Machines** and `lithiumd pair --hub` until its daemon restarts. Check each machine's kind and remove any machine that no longer belongs.
+**After restoring a backup.** A hub restored from a backup brings back the members and kinds of that backup, and the group follows it. A demotion or removal made since then is undone. When a full member reconnects with a newer copy of the group than the hub holds, the hub says so in **Settings > Group > Members & roles** and `lithiumd pair --hub` until its daemon restarts. Check each machine's kind and remove any machine that no longer belongs.
 
-Remote updates, startup at login, machine kind, and **Skills & Instructions** go through the hub. You can manage a machine that connects out to the hub even if it has no listening address. Each machine along the way checks membership, its own switches, and that the request came from a full member. With the hub offline, you can still check for updates and change local settings on each machine.
+Remote updates, startup at login, machine roles and skill management go through the hub. You can manage a machine that connects out to the hub even if it has no listening address. Each machine along the way checks membership, its own switches, and that the request came from a full member. With the hub offline, you can still check for updates and change local settings on each machine.
 
 ### What a machine is for
 
@@ -677,7 +688,7 @@ A machine's kind governs where projects live and where work runs:
 | `controller` | No; opens remote projects | No | Yes |
 | `worker` | No; delegated tasks only | Yes | No |
 
-A full member can request a change in **Settings > Machines** or with `lithium pair --kind <kind> [--of <name>]`. Transfer the hub to another full machine before making it a Worker. Workers cannot promote themselves, change group settings, publish instructions or skills, or receive the Linear key. They receive their own work, assigned materials, and the list of the group's machines with their kinds and addresses. They do not receive other members' thread listings. Include any required issue context in the delegated task and make Linear updates from a full member.
+A full member can request a change in **Settings > Group > Members & roles** or with `lithium pair --kind <kind> [--of <name>]`. Transfer the hub to another full machine before making it a Worker. Workers cannot promote themselves, change group settings, publish instructions or skills, or receive the Linear key. They receive their own work, assigned materials, and the list of the group's machines with their kinds and addresses. They do not receive other members' thread listings. Include any required issue context in the delegated task and make Linear updates from a full member.
 
 ### How a machine can be reached
 
@@ -692,11 +703,11 @@ Listening addresses:
 - **Local network.** Off by default. Enable with `lithium pair --lan on` or when creating a LAN link in the app. Lithium never scans or broadcasts on the LAN.
 - **Explicit override.** Set `LITHIUM_LISTEN` to a space- or comma-separated list of `<ip>:<port>`, `tailscale[:<port>]`, or `lan[:<port>]`, defaulting to port `7300`. An empty `LITHIUM_LISTEN` also disables Tailscale discovery.
 
-If pairing fails, check four things: `lithiumd` is running on both machines, firewalls allow TCP port `7300` or the address under **Settings > Machines**, the hub is reachable, and both machines run compatible versions on the same channel under **Settings > Updates**.
+If pairing fails, check four things: `lithiumd` is running on both machines, firewalls allow TCP port `7300` or the address under **This machine > Connection & startup**, the hub is reachable, and both machines run compatible versions on the same channel under **Settings > Group > Group updates**.
 
 ### Moving or replacing the hub
 
-- **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Machines** or run `lithiumd pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
+- **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Group > Members & roles** or run `lithiumd pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
 - **Permanent loss.** On one surviving full member that accepts connections, run `lithium pair --recover-hub --confirm` to create a replacement group from its last confirmed state. For each other machine, including a returning former hub, run `lithium pair --allow <name>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine. On a headless machine, use `lithiumd pair` with the same options for all three steps.
 
 ## Working on Lithium

@@ -96,7 +96,7 @@ pub fn provider_notice(facts: &impl Facts, key: Option<&str>) -> Option<String> 
     let next = if can_choose {
         format!("Choose another agent{}.", shortcut())
     } else {
-        "Enable a provider in Settings > Providers, then choose another agent.".to_owned()
+        "Enable a provider in the machine’s settings, then choose another agent.".to_owned()
     };
     Some(format!("The {name} was removed. {next}"))
 }
