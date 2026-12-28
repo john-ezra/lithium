@@ -1,7 +1,9 @@
 //! Each of [`SETTINGS`] set where `install` runs is written into the service, and nothing else gives them to its
 //! daemon, so that an interface started where `install` ran agrees with it. An installation that takes the service
 //! over from another runs where none is set, so [`KEEP_SETTINGS`] has it keep those the service's file holds, and
-//! whether the service starts at login. The service runs the program by the path it was reached by, links and all, so
+//! whether the service starts at login. Whoever asks that has had a person agree to what a restart ends, but for the
+//! Mac app, which asks as it opens once it has been moved: [`KEEP_WORK`] has the service stay as it is while its
+//! daemon has work running. The service runs the program by the path it was reached by, links and all, so
 //! that one reached through a link an upgrade moves, as mise's for a version is, runs the new version once the service
 //! restarts. The daemon ends its terminals' processes as it stops, and its agents end their commands, either of which
 //! may be a command here. So each command changes the disk first, and ends with the one request that stops the daemon,
@@ -33,6 +35,7 @@ Usage: {lithium} service <command>
 
   install [--kind <kind>]  Start the daemon now and at login
   install --keep-settings  Take over the installed service, settings kept
+          [--keep-work]    Only when that ends no running work
   restart                  Restart the installed service
   uninstall                Stop and remove the service
 
@@ -53,6 +56,11 @@ processes in thread terminals."
 
 const KEEP_SETTINGS: &str = "--keep-settings";
 
+const KEEP_WORK: &str = "--keep-work";
+
+/// As long as a command waits for a daemon to say what its ending would end.
+const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 const SETTINGS: [&str; 4] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET", "LITHIUM_SERVICE"];
 
 /// Given named from the root: the service runs in the user's home, not where `install` ran.
@@ -71,7 +79,8 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
         ["install", "--kind", kind] => {
             kind.parse::<MachineKind>().map_err(str::to_owned).and_then(|kind| service()?.install(Some(kind)))
         }
-        ["install", KEEP_SETTINGS] => service().and_then(|service| service.take_over()),
+        ["install", KEEP_SETTINGS] => service().and_then(|service| service.take_over(false)),
+        ["install", KEEP_SETTINGS, KEEP_WORK] => service().and_then(|service| service.take_over(true)),
         ["restart"] => service().and_then(|service| service.restart()),
         ["uninstall"] => service().and_then(|service| service.uninstall()),
         _ => {
@@ -80,6 +89,9 @@ pub fn command(args: impl Iterator<Item = OsString>) -> ExitCode {
                 ["install", "--kind"] => "--kind requires controller, worker or both",
                 ["install", ..] if ["--kind", KEEP_SETTINGS].iter().all(|option| words.contains(option)) => {
                     "--kind does not go with --keep-settings, which leaves the machine's kind as it is"
+                }
+                ["install", ..] if words.contains(&KEEP_WORK) => {
+                    "--keep-work goes after --keep-settings, and nothing else"
                 }
                 ["install" | "restart" | "uninstall", ..] => "unexpected service argument",
                 _ => "unknown service command",
@@ -336,8 +348,10 @@ impl Service {
 
     /// Installs the service for this program with the settings its file has, and none from where this runs: the
     /// machine's kind and how it is reached are in the home those settings name, which may not be the one named here.
-    /// Whether it starts at login is kept as well, so one turned off is neither turned on nor started.
-    fn take_over(&self) -> Result<String, String> {
+    /// Whether it starts at login is kept as well, so one turned off is neither turned on nor started. With
+    /// `keep_work`, one that would be started is left wholly as it is while its daemon has work running, which
+    /// starting it anew would end: whoever asked asks again later.
+    fn take_over(&self, keep_work: bool) -> Result<String, String> {
         let program = launcher()?;
         let had = match std::fs::read(&self.file) {
             Ok(had) => had,
@@ -362,6 +376,16 @@ impl Service {
         let at_login = self.manager.enabled(&self.name).map_err(|why| {
             format!("cannot tell whether the service {} starts at login, so nothing was changed: {why}", self.name)
         })?;
+        if keep_work
+            && at_login
+            && let Some(work) = self.work(&settings)?
+        {
+            return Err(format!(
+                "the service {} was left as it is, since starting it anew would end {work}. Run this again once that \
+                 work is done.",
+                self.name
+            ));
+        }
         self.save(&self.manager.written(&self.home, &self.name, &program, &settings)?)?;
         let kept = format!(
             "{}, as the service it replaces did: {KEEP_SETTINGS} takes these from that service's file, and none from \
@@ -379,6 +403,50 @@ impl Service {
             program.display(),
             self.log()
         ))
+    }
+
+    /// What ending the daemon that serves with `settings` would end, in words, where that is any work. `Err` where a
+    /// daemon is there and does not say, which is no leave to end it.
+    #[cfg(unix)]
+    fn work(&self, settings: &[(&str, String)]) -> Result<Option<String>, String> {
+        let saved = settings.iter().find(|(name, _)| *name == "LITHIUM_SOCKET").map(|(_, socket)| socket.into());
+        let socket: PathBuf = saved.unwrap_or_else(lithium_local::usual_socket_path);
+        let unasked = |why: String| {
+            format!(
+                "the service {} was left as it is, since the daemon at {} did not say whether it has work running \
+                 ({why})",
+                self.name,
+                socket.display()
+            )
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+        let runtime = runtime.map_err(|error| unasked(error.to_string()))?;
+        let asked = runtime.block_on(async {
+            tokio::time::timeout(ANSWERED_WITHIN, crate::local_daemon::LocalDaemon::stop_offer(&socket)).await
+        });
+        let offer = match asked {
+            Ok(Ok(Some((_, offer)))) => offer,
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(why)) => return Err(unasked(why)),
+            Err(_) => return Err(unasked(format!("no answer in {} seconds", ANSWERED_WITHIN.as_secs()))),
+        };
+        let counted = |count: usize, one: &str, many: &str| match count {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            count => Some(format!("{count} {many}")),
+        };
+        let work = [
+            counted(offer.turns, "active turn", "active turns"),
+            counted(offer.terminals, "terminal's processes", "terminals' processes"),
+        ];
+        let work: Vec<String> = work.into_iter().flatten().collect();
+        Ok((!work.is_empty()).then(|| work.join(" and ")))
+    }
+
+    /// No service's settings are read back on Windows yet, so nothing there comes to ask.
+    #[cfg(windows)]
+    fn work(&self, _: &[(&str, String)]) -> Result<Option<String>, String> {
+        Err(format!("the service {} was left as it is, since its daemon cannot be asked on Windows yet", self.name))
     }
 
     fn start(&self, program: &Path, settings: &str) -> Result<String, String> {

@@ -9,7 +9,10 @@ impl Machines {
     pub(super) async fn stop(&self, offer: Option<u64>) -> Result<MachinesAnswer, String> {
         let ending = self.updates.ending()?;
         let Some(offer) = offer else {
-            let program = std::env::current_exe().and_then(lithium_protocol::canonical);
+            // A program that has moved since it started, as the Mac app's has once the app is moved, is named as it
+            // was started, which leads into no installation.
+            let program =
+                std::env::current_exe().map(|started| lithium_protocol::canonical(&started).unwrap_or(started));
             let program = program.map_err(|error| format!("Cannot name the daemon's program: {error}"))?;
             let offer = StopOffer {
                 offer: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64,

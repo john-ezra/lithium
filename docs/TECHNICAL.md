@@ -222,7 +222,7 @@ Known gaps:
 
 Run `lithium doctor` on the machine you want to check. If the terminal app won't start, `lithiumd doctor` runs the same checks. Use that [without the terminal app](#without-the-terminal-app) too.
 
-Doctor checks the selected packages and their protocol versions, the data folder and startup settings, the login service and the local daemon connection. It checks command links in the install script's command directory. If you moved the links, set `LITHIUM_INSTALL_BIN_DIR` to that directory. For a standalone build it skips the package checks.
+Doctor checks the selected packages and their protocol versions, the data folder and startup settings, the login service and the local daemon connection. It checks command links in the install script's command directory. If you moved the links, set `LITHIUM_INSTALL_BIN_DIR` to that directory. For the Mac app it checks the app's `lithium` link there, and where that directory is not on `PATH` it gives the line to add to your shell's startup file. For a standalone build it skips the package checks.
 
 An idle daemon is normal when startup at login is off. If a daemon answers, doctor compares its version and both protocols with the installed daemon. A headless installation needs no interface.
 
@@ -618,7 +618,7 @@ Choose the machine in Settings and toggle **Start server at login** under **Conn
 
 ```sh
 lithium service install [--kind (controller | worker | both)]
-lithium service install --keep-settings
+lithium service install --keep-settings [--keep-work]
 lithium service restart
 lithium service uninstall
 ```
@@ -629,7 +629,7 @@ lithium service uninstall
 | macOS | `~/Library/LaunchAgents/lithiumd.plist` | `~/Library/Logs/lithiumd.log` |
 
 - The service starts `lithiumd --login` so it takes your login shell's `PATH`, and restarts 5 seconds after an unexpected exit.
-- `install` records `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from the shell where you run it, dropping any that are unset. Run `install` again with every variable you want to keep, or pass `--keep-settings` to take over an existing service file without changing its settings or login startup state.
+- `install` records `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from the shell where you run it, dropping any that are unset. Run `install` again with every variable you want to keep, or pass `--keep-settings` to take over an existing service file without changing its settings or login startup state. With `--keep-work` after it, a service that starts at login is left as it is, and the command fails, while its daemon has turns or terminal processes running.
 - On a fresh machine with Tailscale installed, `install --kind <kind>` enables Tailscale pairing requests. A group member keeps the role assigned by the hub.
 - `restart` ends running turns and thread terminal processes.
 - On macOS, run `lithium service install` from your own terminal, not through an agent. launchd unloads the running daemon before loading the updated plist.
@@ -829,7 +829,15 @@ lithium-app-<version>-macos-arm64/
       in-use
 ```
 
-An installation in such an app belongs to the app, as others belong to the install script or to mise. Opened where no daemon answers, the app starts the one inside it. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings say that updates are not available for the app yet, and `lithium uninstall` removes nothing: move the app to the Trash. `components` from `bin/mac-app` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
+An installation in such an app belongs to the app, as others belong to the install script or to mise. Each time it opens, the app sets itself up with no question asked, by running `install.sh app` from `Contents/Resources`:
+
+- It links `lithium` into `~/.local/bin`, or `LITHIUM_INSTALL_BIN_DIR`, pointing into the app. A link that leads nowhere is replaced. Anything else named `lithium` there stays. It changes no shell startup file: `lithium doctor` gives the line to add where that directory is not on `PATH`.
+- Where there is no login service, it installs one that starts the daemon inside the app, as `lithium service install` does, so the first open starts the daemon now and at login.
+- Where the service's program is gone, as after the app is moved, it takes the service over with `lithium service install --keep-settings --keep-work`. A daemon with running work keeps the service as it is until an open that finds it idle.
+- A service whose program is still there stays as it is, on or off at login.
+- Where the install script's folders or mise hold Lithium, it sets up nothing, and the app uses that installation's daemon.
+
+An open that finds all of this in place changes nothing. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings say that updates are not available for the app yet, and `lithium uninstall` removes nothing: move the app to the Trash. `components` from `bin/mac-app` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
 
 Opened from its disk image, or from where macOS runs a download that Finder has not moved, the app only says that it must be moved to the Applications folder. It tells either by the volume being read-only.
 

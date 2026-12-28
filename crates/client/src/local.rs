@@ -33,6 +33,16 @@ pub fn misplaced() -> bool {
     installer.is_some_and(|installer| installer.misplaced())
 }
 
+/// Has an installation that sets itself up as its app opens do so: see [`lithium_update::Installer::set_up`]. Done
+/// before the app looks for its daemon, which is then the one its login service started. An app that cannot be set
+/// up still opens.
+pub fn set_up_installation() {
+    let installer = std::env::current_exe().and_then(canonical).ok().and_then(|p| lithium_update::Installer::at(&p));
+    if let Some(Err(error)) = installer.map(|installer| installer.set_up()) {
+        eprintln!("Could not set Lithium up: {error}");
+    }
+}
+
 /// A folder as an app names it to the user: from `~` where it is in their home.
 pub fn folder_as_shown(folder: &str, home: Option<&str>) -> String {
     // A home of only slashes is the root, from which folders show as they are rather than from a `~`.
