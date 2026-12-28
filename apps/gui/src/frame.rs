@@ -6,7 +6,8 @@
 //! window's edges. A column brings that margin with it, in its own padding, so on a side with no column the panes
 //! keep it themselves.
 
-use gpui::{Pixels, px};
+use crate::look::MARGIN;
+use gpui::{Pixels, TitlebarOptions, Window, point, px};
 use lithium_client::columns::kept::Shown;
 use lithium_client::columns::{self, WantedColumns, Widths};
 use lithium_client::keys::Column;
@@ -20,6 +21,9 @@ const PAGE_LEAST: f32 = 560.;
 
 /// How far in from the window's edges the panes are set, at their top and foot and on a side with no column.
 pub const EDGE: f32 = 8.;
+
+/// How high macOS draws the window's buttons.
+const BUTTONS: f32 = 14.;
 
 /// How far a divider drags each column.
 const NARROWEST: f32 = 200.;
@@ -55,6 +59,26 @@ impl Shared {
     pub fn spare(&self) -> Pixels {
         (self.details - px(EDGE)).max(px(0.))
     }
+}
+
+/// The window's title bar. On the Mac the system draws none: the app draws to the window's top edge, and the window's
+/// buttons stand on its base tone, a column's margin in from its side and as far from its top as the panes are from
+/// an edge. The title still names the window to the system. Every other system keeps the bar it gives a window.
+pub fn title_bar() -> TitlebarOptions {
+    let own = cfg!(target_os = "macos");
+    TitlebarOptions {
+        title: Some("Lithium".into()),
+        appears_transparent: own,
+        traffic_light_position: own.then(|| point(MARGIN, px(EDGE))),
+    }
+}
+
+/// How high the strip along the window's top is: the room the Mac's window buttons stand in, under a margin, so that
+/// everything below it is laid out as on a system that draws a bar of its own, where there is no strip. Full screen
+/// has none either, since macOS puts the buttons away.
+pub fn top(window: &Window) -> Pixels {
+    let buttons = cfg!(target_os = "macos") && !window.is_fullscreen();
+    if buttons { px(EDGE + BUTTONS) } else { px(0.) }
 }
 
 impl Frame {
