@@ -5,6 +5,7 @@
 //! history's bounds and the screen's size bound what it is sent however much was written.
 
 mod kept;
+mod output;
 mod private;
 #[cfg_attr(windows, path = "conpty.rs")]
 mod pty;
@@ -28,14 +29,20 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 const READ_AT_ONCE: usize = 16 * 1024;
 
 /// Beyond this the terminal's programs are not reading what is typed, and more typing is dropped.
 const TYPED_WAITING: usize = 1 << 20;
 
-const OUTPUT_BACKLOG: usize = 64;
+/// Maximum `READ_AT_ONCE` reads drained after the shell's session ends, bounding how much a stray process that left
+/// the session can keep writing before the terminal finishes.
+const DRAIN_READS: usize = 64;
+
+/// Minimum interval between lag-triggered full screen snapshots for one follower, preventing a slow remote consumer
+/// from triggering back-to-back scrollback snapshots during sustained output bursts.
+const RESYNC_FLOOR: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Ready {
@@ -115,13 +122,14 @@ impl Terminals {
         let live = Live {
             screen: Screen::new(size),
             reports: status::Reports::default(),
-            events: broadcast::channel(OUTPUT_BACKLOG).0,
+            output: output::OutputRing::new(),
             typed: Vec::new(),
             asked: None,
             wake: wake.clone(),
         };
         let state = State { stage: Stage::Running(live), followers: Vec::new(), next_follower: 0, ends: Some(ends) };
-        let shared = Arc::new(Shared { id, state: Mutex::new(state), closed: Condvar::new(), kept });
+        let shared =
+            Arc::new(Shared { id, state: Mutex::new(state), changed: Notify::new(), closed: Condvar::new(), kept });
         let ending = shared.clone();
         // How the shell exited is the user's to see, in the terminal, so it is not logged.
         tokio::spawn(async move {
@@ -253,7 +261,7 @@ pub(crate) struct Feed {
 
 enum Now {
     Starting,
-    Following(broadcast::Receiver<TerminalEvent>),
+    Following { cursor: output::Cursor, last_resync: Option<tokio::time::Instant> },
     Ended,
 }
 
@@ -261,36 +269,66 @@ impl Feed {
     /// `None` once the terminal has ended, its last screen given just before.
     pub(crate) async fn next(&mut self) -> Option<TerminalEvent> {
         loop {
-            let received = match &mut self.now {
-                Now::Starting => None,
-                Now::Following(events) => Some(events.recv().await),
-                Now::Ended => return None,
-            };
-            let mut state = self.shared.lock();
-            let live = match &state.stage {
-                Stage::Running(live) | Stage::Closing(live) => live,
-                Stage::Ended => {
-                    // What is left on its way is passed over, since the last screen shows all it did.
-                    self.now = Now::Ended;
-                    let last = state.followers.iter_mut().find(|follower| follower.id == self.id);
-                    match last.and_then(|follower| follower.last.take()) {
-                        Some(last) => {
-                            let (terminal, size, screen) = (self.shared.id, last.size, last.screen.clone());
-                            return Some(TerminalEvent::Screen { terminal, size, screen });
-                        }
-                        None => continue,
+            if matches!(self.now, Now::Ended) {
+                return None;
+            }
+            let notified = self.shared.changed.notified();
+            tokio::pin!(notified);
+            let throttle_until = {
+                let mut state = self.shared.lock();
+                match &state.stage {
+                    Stage::Ended => {
+                        // What is left on its way is passed over, since the last screen shows all it did.
+                        self.now = Now::Ended;
+                        let last = state.followers.iter_mut().find(|follower| follower.id == self.id);
+                        return last.and_then(|follower| follower.last.take()).map(|last| TerminalEvent::Screen {
+                            terminal: self.shared.id,
+                            size: last.size,
+                            screen: last.screen.clone(),
+                        });
                     }
+                    Stage::Running(live) | Stage::Closing(live) => match &mut self.now {
+                        Now::Starting => {
+                            let event = live.now(self.shared.id);
+                            self.now = Now::Following { cursor: live.output.cursor(), last_resync: None };
+                            return Some(event);
+                        }
+                        Now::Following { cursor, last_resync } => match live.output.next(cursor) {
+                            output::Next::Output(bytes) => {
+                                return Some(TerminalEvent::Output { bytes: Bytes(bytes) });
+                            }
+                            output::Next::Resized(size) => return Some(TerminalEvent::Resized { size }),
+                            output::Next::Reset => {
+                                let event = live.now(self.shared.id);
+                                *cursor = live.output.cursor();
+                                return Some(event);
+                            }
+                            output::Next::Lagged => {
+                                let now = tokio::time::Instant::now();
+                                if let Some(deadline) =
+                                    last_resync.map(|last| last + RESYNC_FLOOR).filter(|&at| at > now)
+                                {
+                                    Some(deadline)
+                                } else {
+                                    let event = live.now(self.shared.id);
+                                    *cursor = live.output.cursor();
+                                    *last_resync = Some(tokio::time::Instant::now());
+                                    return Some(event);
+                                }
+                            }
+                            output::Next::Waiting => {
+                                // Register before releasing `state` so no update between here and `.await` is missed.
+                                notified.as_mut().enable();
+                                None
+                            }
+                        },
+                        Now::Ended => unreachable!(),
+                    },
                 }
             };
-            match received {
-                Some(Ok(event)) => return Some(event),
-                // Nothing more is sent only once the terminal has ended, which the stage says above.
-                Some(Err(broadcast::error::RecvError::Closed)) => self.now = Now::Ended,
-                None | Some(Err(broadcast::error::RecvError::Lagged(_))) => {
-                    let now = live.now(self.shared.id);
-                    self.now = Now::Following(live.events.subscribe());
-                    return Some(now);
-                }
+            match throttle_until {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => notified.await,
             }
         }
     }
@@ -302,6 +340,8 @@ struct Shared {
     /// that whatever holds a lock of its own as it reaches for a terminal, as the daemon's table of threads does, never
     /// waits on what the terminal tells.
     state: Mutex<State>,
+    /// Wakes followers waiting for output, a resize, history restore, or terminal exit.
+    changed: Notify,
     /// Told when every process in the shell's session has ended.
     closed: Condvar,
     kept: HistoryFile,
@@ -336,7 +376,7 @@ enum Stage {
 struct Live {
     reports: status::Reports,
     screen: Screen,
-    events: broadcast::Sender<TerminalEvent>,
+    output: output::OutputRing,
     typed: Vec<u8>,
     asked: Option<TerminalSize>,
     wake: Arc<WakePipe>,
@@ -399,14 +439,15 @@ fn relay(shared: &Shared, master: Master, wake: &WakePipe, told: impl Fn(Update)
     // Once every process holding the terminal has closed it, the master says no more.
     let mut open = true;
     loop {
-        let writing = {
+        let (writing, resized) = {
             let mut state = shared.lock();
             let Stage::Running(live) = &mut state.stage else { break };
-            if let Some(size) = live.asked.take() {
-                resize(live, &master, size, &mut keeping);
-            }
-            open && !live.typed.is_empty()
+            let resized = live.asked.take().is_some_and(|size| resize(live, &master, size, &mut keeping));
+            (open && !live.typed.is_empty(), resized)
         };
+        if resized {
+            shared.changed.notify_waiters();
+        }
         let ready = match pty::wait(open.then_some(&master), writing, wake, keeping.within()) {
             Ok(ready) => ready,
             Err(error) => {
@@ -429,7 +470,7 @@ fn relay(shared: &Shared, master: Master, wake: &WakePipe, told: impl Fn(Update)
     }
     // What was written as the session ended, which the terminal holds a bounded amount of, unless a process that left
     // the session goes on writing.
-    for _ in 0..OUTPUT_BACKLOG {
+    for _ in 0..DRAIN_READS {
         if !open || read(shared, &master, &mut buffer, &mut keeping, &told) != ReadOutcome::Some {
             break;
         }
@@ -450,6 +491,7 @@ fn relay(shared: &Shared, master: Master, wake: &WakePipe, told: impl Fn(Update)
     }
     state.ends = None;
     drop(state);
+    shared.changed.notify_waiters();
     // Told once the terminal is taken to have ended, so that whatever acts on it, as a client that opens the thread's
     // terminal again once told none runs, finds it so, and holding nothing of the terminal.
     told(Update::Ended(shared.id, live.reports.ended()));
@@ -460,10 +502,13 @@ fn relay(shared: &Shared, master: Master, wake: &WakePipe, told: impl Fn(Update)
 fn take_up(shared: &Shared, size: TerminalSize) {
     let Some((at, written)) = shared.kept.read() else { return };
     let screen = Screen::taken_up(&written, at.unwrap_or(size), size);
-    let mut state = shared.lock();
-    let Stage::Running(live) = &mut state.stage else { return };
-    live.screen = screen;
-    let _ = live.events.send(live.now(shared.id));
+    {
+        let mut state = shared.lock();
+        let Stage::Running(live) = &mut state.stage else { return };
+        live.screen = screen;
+        live.output.reset();
+    }
+    shared.changed.notify_waiters();
 }
 
 /// What the terminal printed that is yet to reach its history's file, kept only by the relay, which alone writes it.
@@ -566,18 +611,24 @@ fn read(
     }
     // The one place output leaves the relay, which hands on only what ends where the screen's state does.
     if filled > 0 {
-        let mut state = shared.lock();
-        let (Stage::Running(live) | Stage::Closing(live)) = &mut state.stage else { unreachable!() };
-        let mut handed = live.screen.feed(&buffer[..filled]);
-        pty::answer(master, &mut handed, live.screen.cursor(), &mut live.typed);
-        live.reports.observe(&mut handed, &mut live.typed);
-        // As followers are, so that what is appended follows on from the screen the file was last written afresh from.
-        keeping.took(&handed);
-        if !handed.is_empty() {
-            let _ = live.events.send(TerminalEvent::Output { bytes: Bytes(handed) });
+        let (pushed, activity) = {
+            let mut state = shared.lock();
+            let (Stage::Running(live) | Stage::Closing(live)) = &mut state.stage else { unreachable!() };
+            let mut handed = live.screen.feed(&buffer[..filled]);
+            pty::answer(master, &mut handed, live.screen.cursor(), &mut live.typed);
+            live.reports.observe(&mut handed, &mut live.typed);
+            // As followers are, so that what is appended follows on from the screen the file was last written afresh from.
+            keeping.took(&handed);
+            let pushed = !handed.is_empty();
+            if pushed {
+                live.output.push(&handed);
+            }
+            (pushed, live.reports.change())
+        };
+        if pushed {
+            shared.changed.notify_waiters();
         }
-        if let Some(activity) = live.reports.change() {
-            drop(state);
+        if let Some(activity) = activity {
             told(Update::Activity(shared.id, activity));
         }
     }
@@ -600,14 +651,15 @@ fn write(typed: &mut Vec<u8>, mut master: &Master) {
     }
 }
 
-fn resize(live: &mut Live, master: &Master, size: TerminalSize, keeping: &mut HistoryBuffer) {
+fn resize(live: &mut Live, master: &Master, size: TerminalSize, keeping: &mut HistoryBuffer) -> bool {
     if let Err(error) = pty::set_size(master, size) {
         eprintln!("lithiumd: a terminal could not be resized: {error}");
-        return;
+        return false;
     }
     live.screen.resize(size);
     keeping.resized();
-    let _ = live.events.send(TerminalEvent::Resized { size });
+    live.output.resize(size);
+    true
 }
 
 #[cfg(test)]
