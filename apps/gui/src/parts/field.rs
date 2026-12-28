@@ -1,22 +1,37 @@
-//! A text field's ground and edge, which whatever is typed into stands in.
+//! Where typing goes: the surface a text field stands on. The kit's text input draws the text and the caret and is
+//! given no ground or edge of its own; this is what is around it, and what tells that it has the keys.
 
+use super::Edge;
 use crate::look::{HAIRLINE, Look, STROKE, round};
-use gpui::{App, BoxShadow, Div, Styled, div, point, px};
+use gpui::{App, Div, Hsla, ParentElement, Pixels, Styled, div};
 
-/// Where typing goes: the field tone within a hairline, and, while it has the keys (`keyed`), an edge in the tone of
-/// what has them with a glow around it. What is typed into is added to it, drawn with no ground or edge of its own.
-/// It is as round as a row, which is how high a field of one line is; one that is larger rounds itself to suit.
-pub fn field(keyed: bool, cx: &App) -> Div {
-    let tones = Look::global(cx).tones;
-    let field = div().rounded(round::ROW).border(HAIRLINE).bg(tones.field);
-    match keyed {
-        false => field.border_color(tones.edge),
-        true => field.border_color(tones.keyed).shadow(vec![BoxShadow {
-            color: tones.glow,
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: STROKE,
-            inset: false,
-        }]),
-    }
+/// The surface of a text field, as large as the input added to it: the field tone within a hairline that shows on any
+/// ground, as round as a row. With the keys, its edge is the one that tells where they are, with a soft ring about it.
+///
+/// The ring is drawn outside the field and takes no room, so whatever the field stands in leaves it [`STROKE`] clear
+/// on every side and does not clip it.
+pub fn field(edge: Edge, cx: &App) -> Div {
+    surface(round::ROW, Look::global(cx).tones.field, edge, cx)
+}
+
+/// The message box's surface, and that of what stands in its place: a [`field`] as large as a block of the page, so as
+/// round as the pane it stands in, and in a tone of its own.
+pub fn message_field(edge: Edge, cx: &App) -> Div {
+    surface(round::PANE, Look::global(cx).tones.message_box, edge, cx)
+}
+
+fn surface(round: Pixels, fill: Hsla, edge: Edge, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let tones = look.tones;
+    let line = match edge {
+        Edge::Rest => tones.edge,
+        Edge::Keyed => tones.keyed,
+        Edge::Asking => look.colors.warning,
+    };
+    // About the field's edge, from outside it: what is placed in a box is placed from inside that box's edge.
+    let ring = (edge == Edge::Keyed).then(|| {
+        let out = -(HAIRLINE + STROKE);
+        div().absolute().inset(out).rounded(round + STROKE).border(STROKE).border_color(tones.glow)
+    });
+    div().relative().rounded(round).border(HAIRLINE).border_color(line).bg(fill).children(ring)
 }

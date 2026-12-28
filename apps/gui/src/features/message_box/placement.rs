@@ -4,10 +4,14 @@
 //! the new thread is in another folder, and every two seconds while nothing is being asked, so that a branch changed
 //! outside Lithium shows.
 
-use super::{ChooserPage, MessageBox, chooser};
+use super::{ChooserPage, MessageBox, inset};
 use crate::daemons::Daemons;
-use crate::look::{LANE, Look, MARGIN, SMALL, UNIT};
-use gpui::{App, Context, Div, ParentElement, Styled, Task, div};
+use crate::feature::Ask;
+use crate::keys::Command;
+use crate::look::{HAIRLINE, Look, UNIT, round};
+use crate::parts::{self, Icon};
+use crate::preferences;
+use gpui::{App, Context, Div, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, Task, div};
 use lithium_client::machine::FolderAt;
 use lithium_client::message_box::RunSettings;
 use lithium_client::placement::{self, Part};
@@ -45,22 +49,40 @@ pub(super) fn watch(cx: &mut Context<MessageBox>) -> Task<()> {
 }
 
 /// The row, where the page shows a new thread with a folder: its machine and workspace at the left, and its branch and
-/// permission mode at the right, lined up with the text in the box.
-pub(super) fn row(runs: Option<&RunSettings>, inset: gpui::Pixels, cx: &mut Context<MessageBox>) -> Option<Div> {
+/// permission mode at the right, quiet under the box and in line with its text. A click on a part opens the chooser of
+/// what it says, as its key would.
+pub(super) fn row(runs: Option<&RunSettings>, cx: &mut Context<MessageBox>) -> Option<Div> {
     let mode = runs.map(|runs| runs.mode.as_str());
     let row = placement::row(&ChooserPage::of(None, cx), mode)?;
-    let colors = Look::global(cx).colors;
-    let mut side = |parts: Vec<Part>, id: &'static str| {
-        let mut drawn = div().flex().items_center().gap(UNIT * 2.).min_w_0().overflow_hidden().whitespace_nowrap();
-        for (at, part) in parts.into_iter().enumerate() {
+    let tones = Look::global(cx).tones;
+    let side = |said: Vec<Part>, id: &'static str| {
+        let mut drawn = div().flex().items_center().gap(UNIT / 2.).min_w_0().overflow_hidden().whitespace_nowrap();
+        for (at, part) in said.into_iter().enumerate() {
             if at > 0 {
-                drawn = drawn.child(div().text_color(colors.border).child("│"));
+                drawn = drawn.child(parts::aside("·", cx));
             }
-            drawn = drawn.child(chooser((id, at), part.said, colors.muted, part.opens, cx));
+            let opens = part.opens;
+            let branch = (opens == Command::Branch).then(|| parts::small_icon(Icon::Branch, tones.note));
+            // Its ground under the pointer reaches a little past its words, which is why the row starts that much
+            // further out.
+            let part = div()
+                .id((id, at))
+                .flex_none()
+                .px(UNIT)
+                .flex()
+                .items_center()
+                .gap(UNIT)
+                .rounded(round::CHIP)
+                .cursor_pointer()
+                .hover(|part| part.bg(tones.hover))
+                .children(branch)
+                .child(parts::aside(part.said, cx))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Run(opens))));
+            drawn = drawn.child(part);
         }
         drawn
     };
     let (left, right) = (side(row.left, "placed-left"), side(row.right, "placed-right"));
-    let row = div().w_full().max_w(LANE).flex().justify_between().gap(UNIT * 4.).text_size(SMALL);
-    Some(row.pl(MARGIN + inset).pr(MARGIN).pt(UNIT * 2.).child(left).child(right))
+    let row = div().w_full().max_w(preferences::lane(cx)).flex().justify_between().gap(UNIT * 4.);
+    Some(row.px(HAIRLINE + inset() - UNIT).pt(UNIT * 2.).child(left).child(right))
 }

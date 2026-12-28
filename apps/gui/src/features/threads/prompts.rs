@@ -12,7 +12,7 @@ use crate::feature::Ask;
 use crate::keys::{self, Command, CommandPlace, Hint, KeyContext, KeyResolution};
 use crate::listing::Listed;
 use crate::look::{self, HAIRLINE, MARGIN, ROW, TEXT, UNIT, one_line};
-use crate::parts::{self, Lit};
+use crate::parts::{self, Edge, Lit};
 use crate::shown::Showing;
 use gpui::{
     Anchor, AnchoredPositionMode, AnyElement, App, Bounds, Context, Div, InteractiveElement, IntoElement, Keystroke,
@@ -375,7 +375,7 @@ impl Threads {
                 div().flex().flex_col().children(rows).into_any_element()
             }
             // A row high, and what is typed at the size of the rows it is among.
-            _ => parts::field(self.keyed, cx)
+            _ => parts::field(if self.keyed { Edge::Keyed } else { Edge::Rest }, cx)
                 .h(ROW)
                 .flex()
                 .items_center()
