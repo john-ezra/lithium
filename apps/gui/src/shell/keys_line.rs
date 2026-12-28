@@ -3,25 +3,30 @@
 //! a dialog, or the confirmation, in a footer of its panel, the same; a page, the thread's or a side chat's, on one line
 //! at the foot of its pane, under the message box, the least useful giving way, and the details column on the thread's;
 //! and any other pane beside the thread its own, at its own foot, whether or not it has the keys, as the terminal's do.
-//! How hints are broken over lines or fitted to one is the client library's, [`line`]; a click on the hint of a command
-//! runs it, as its key would.
+//! How hints are broken over lines or fitted to one is the client library's, [`line`]; each is drawn as the look
+//! draws a key and what it does, [`parts::hint`], and a click on the hint of a command runs it, as its key would.
 
 use super::{Shell, confirming};
 use crate::keys::{self, Column, DialogKind, Hint, Layer};
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, UNIT};
+use crate::look::{HAIRLINE, Look, MARGIN, SMALL_LINE, UNIT};
+use crate::parts;
 use crate::preferences;
 use crate::shown::PaneOf;
 use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement,
-    Styled, TextRun, Window, canvas, div, font, px,
+    Styled, Window, canvas, div, px,
 };
 use lithium_client::keys::line;
 use lithium_client::panes::Pane;
 use lithium_client::panes::layout::Area;
 use std::collections::HashMap;
 
-/// Between two hints on a line.
+/// Between two hints on a line, and between two lines of them.
 const GAP: Pixels = px(16.);
+const BETWEEN: Pixels = px(4.);
+
+/// Between a pane's keys line and the foot of its panel.
+const FOOT: Pixels = px(12.);
 
 /// Where the keys of what has the keys are named.
 #[derive(PartialEq, Eq)]
@@ -79,8 +84,8 @@ impl Shell {
             let room = preferences::lane_within(wide - MARGIN * 4., cx);
             let hints = if here { self.hints_now(cx) } else { Vec::new() };
             let kept: Vec<&Hint> = line::fitting(&hints, whole(room), measure(&hints, window, cx));
-            let line = div().w_full().max_w(room).h(LINE).child(self.drawn(&[kept], None, cx));
-            let foot = div().w_full().flex_none().flex().justify_center().px(MARGIN * 2.).pb(MARGIN);
+            let line = div().w_full().max_w(room).h(SMALL_LINE).child(self.drawn(&[kept], None, cx));
+            let foot = div().w_full().flex_none().flex().justify_center().px(MARGIN * 2.).pb(FOOT);
             return Some(foot.child(line).into_any_element());
         }
         let Pane::Companion(companion) = pane else { return None };
@@ -89,26 +94,32 @@ impl Shell {
             return None;
         }
         let hints = line::row(&hints, &keys::bindings(cx));
-        let lines = line::wrapped(&hints, whole(wide - UNIT * 4.), measure(&hints, window, cx));
-        // Its last line as far from the pane's foot as the thread's, so that two panes side by side name theirs level.
-        let foot = div().flex_none().px(UNIT * 2.).pt(UNIT * 2.).pb(MARGIN);
-        Some(foot.child(self.drawn(&lines, Some(pane), cx)).into_any_element())
+        let lines = line::wrapped(&hints, whole(wide - MARGIN * 2.), measure(&hints, window, cx));
+        // Ruled off from what the pane shows, its last line as far from the pane's foot as the thread's, so that two
+        // panes side by side name theirs level.
+        let foot = div().px(MARGIN).pt(UNIT * 2.).pb(FOOT).child(self.drawn(&lines, Some(pane), cx));
+        Some(div().flex_none().child(parts::rule(cx)).child(foot).into_any_element())
     }
 
-    /// The projects column's keys, under what it shows, while it has them.
+    /// The projects column's keys, under what it shows and in line with its buttons' icons, while it has them.
     pub(super) fn column_keys(&self, wide: Pixels, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let Named::Column = self.named(cx) else { return None };
-        let lines = self.wrapped(wide - MARGIN * 2., window, cx)?;
-        Some(div().px(MARGIN).pb(MARGIN).child(lines))
+        let lines = self.wrapped(wide - UNIT * 4., window, cx)?;
+        Some(div().px(UNIT * 2.).pb(UNIT * 2.).child(lines))
     }
 
-    /// The dialog's keys, in a footer joined to the foot of its panel, as wide as the panel was last drawn.
+    /// The keys of what is over everything, in a footer as wide as its panel was last drawn: the foot of the
+    /// confirmation's floating surface, and joined to the foot of a dialog's own panel.
     pub(super) fn dialog_keys(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let Named::Dialog = self.named(cx) else { return None };
         let lines = self.wrapped(self.dialog_wide - MARGIN * 2. - HAIRLINE * 2., window, cx)?;
-        let colors = Look::global(cx).colors;
         // As wide as the panel, which alone sets how wide the two are.
-        let footer = div().w_0().min_w_full().flex_none().px(MARGIN).py(UNIT * 2.).child(lines);
+        let fitted = |footer: Div| footer.w_0().min_w_full().flex_none().child(lines);
+        if self.confirming.is_some() {
+            return Some(fitted(parts::float_foot(cx)));
+        }
+        let colors = Look::global(cx).colors;
+        let footer = fitted(div().px(MARGIN).py(UNIT * 2.));
         if self.covers() {
             return Some(footer.bg(colors.background));
         }
@@ -134,8 +145,10 @@ impl Shell {
         )
         .absolute()
         .size_full();
+        // The confirmation is one floating surface with its keys; a dialog draws a panel of its own.
+        let framed = if self.confirming.is_some() { parts::float(cx) } else { div() };
         // No wider than the window, so that a dialog narrows with it as the terminal's does.
-        let framed = div().relative().max_w_full().flex().flex_col().child(measured);
+        let framed = framed.relative().max_w_full().flex().flex_col().child(measured);
         let framed = match self.covers() {
             true => framed.size_full().child(div().flex_1().min_h_0().child(panel)),
             false if self.confirming.as_ref().is_some_and(|c| c.reviewing_updates()) => {
@@ -171,25 +184,12 @@ impl Shell {
     /// The hints, a line each. A click on one beside the thread gives that pane the keys first, for its command to
     /// run there.
     fn drawn(&self, lines: &[Vec<&Hint>], pane: Option<Pane>, cx: &mut Context<Self>) -> Div {
-        let look = Look::global(cx);
-        let (colors, mono) = (look.colors, look.mono.clone());
         let mut at = 0_usize;
         let mut shown = Vec::with_capacity(lines.len());
         for named in lines {
-            let mut row = div().h(LINE).flex().items_center().gap(GAP).overflow_hidden();
+            let mut row = div().h(SMALL_LINE).flex().items_center().gap(GAP).overflow_hidden();
             for hint in named {
-                let key = div()
-                    .flex_none()
-                    .font_family(mono.clone())
-                    .text_color(colors.foreground)
-                    .child(hint.key.to_string());
-                let part = div()
-                    .id(("hint", at))
-                    .min_w_0()
-                    .flex()
-                    .gap(UNIT)
-                    .child(key)
-                    .child(div().truncate().child(hint.does));
+                let part = parts::hint(&hint.key, hint.does, cx).id(("hint", at));
                 at += 1;
                 row = row.child(match hint.command {
                     Some(command) => part.cursor_pointer().on_click(cx.listener(move |shell, _, window, cx| {
@@ -205,22 +205,15 @@ impl Shell {
             }
             shown.push(row);
         }
-        div().flex().flex_col().text_size(SMALL).text_color(colors.muted).children(shown)
+        div().flex().flex_col().gap(BETWEEN).children(shown)
     }
 }
 
 /// How wide a run of the hints is drawn, the gaps between them included, in whole pixels.
 fn measure<'a>(hints: &'a [Hint], window: &Window, cx: &App) -> impl Fn(&[&Hint]) -> usize + use<'a> {
-    let look = Look::global(cx);
-    let width = |text: &str, family: &gpui::SharedString| {
-        let run = TextRun { len: text.len(), font: font(family.clone()), ..TextRun::default() };
-        window.text_system().shape_line(text.to_owned().into(), SMALL, &[run], None).width
-    };
     let widths: HashMap<(&str, &str), Pixels> = hints
         .iter()
-        .map(|hint| {
-            ((hint.key.as_ref(), hint.does), width(&hint.key, &look.mono) + UNIT + width(hint.does, &look.sans))
-        })
+        .map(|hint| ((hint.key.as_ref(), hint.does), parts::hint_wide(&hint.key, hint.does, window, cx)))
         .collect();
     move |named: &[&Hint]| {
         let gaps = GAP * named.len().saturating_sub(1) as f32;

@@ -207,27 +207,49 @@ pub fn branch(named: String, issues: &[IssueLink]) -> String {
     [named, badge(issues)].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
+/// The bar's left as it fits its room: the title, and each part after it, empty where it gave way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fitted {
+    pub title: String,
+    pub project: String,
+    pub branch: String,
+    pub agent: String,
+}
+
+impl Fitted {
+    /// What follows the title where the bar is a line of text: each part that shows, a separator before it.
+    pub fn rest(&self) -> String {
+        let shown = [&self.project, &self.branch, &self.agent].map(String::as_str);
+        let rest = shown.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+        if self.title.is_empty() || rest.is_empty() { rest } else { format!(" · {rest}") }
+    }
+}
+
 impl Parts<'_> {
-    /// The title, drawn apart, and the rest, in `room`. The agent goes first, then the branch, then the project, and
-    /// the title is cut last.
-    pub fn fit(&self, room: usize, measure: &impl Measure) -> (String, String) {
+    /// The title and what follows it, in `room`. The agent goes first, then the branch, then the project, and the
+    /// title is cut last.
+    pub fn fit(&self, room: usize, measure: &impl Measure) -> Fitted {
         let Self { title, project, branch, agent } = *self;
-        let rest = [project, branch, agent].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
-        let rest = if title.is_empty() || rest.is_empty() { rest } else { format!(" · {rest}") };
-        if measure.width(title) + measure.width(&rest) <= room {
-            return (title.to_owned(), rest);
+        let whole = Fitted {
+            title: title.to_owned(),
+            project: project.to_owned(),
+            branch: branch.to_owned(),
+            agent: agent.to_owned(),
+        };
+        if measure.width(title) + measure.width(&whole.rest()) <= room {
+            return whole;
         }
         let apart = measure.width(" · ");
         let beside_branch = room.checked_sub(apart + measure.width(branch)).filter(|_| !branch.is_empty());
         if let Some((title, project)) = beside_branch.and_then(|room| with_project(title, project, room, measure)) {
-            return (title, format!(" · {project} · {branch}"));
+            return Fitted { title, project, branch: branch.to_owned(), agent: String::new() };
         }
         if let Some((title, project)) = with_project(title, project, room, measure) {
-            return (title, format!(" · {project}"));
+            return Fitted { title, project, ..Fitted::default() };
         }
         let whole = measure.width(title) <= room;
         let cut = whole || room >= measure.chars(TITLE_LEAST);
-        (if cut { measure.cut(title, room) } else { String::new() }, String::new())
+        Fitted { title: if cut { measure.cut(title, room) } else { String::new() }, ..Fitted::default() }
     }
 }
 

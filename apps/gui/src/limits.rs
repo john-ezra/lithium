@@ -3,6 +3,7 @@
 
 use crate::look::{self, LINE, UNIT, tabular};
 use crate::measure::Shaped;
+use crate::parts;
 use gpui::{App, Div, FontWeight, ParentElement, Pixels, Styled, Window, div, px};
 use lithium_client::limits::Gauge;
 use lithium_client::measure::Measure;
@@ -41,14 +42,14 @@ impl Columns {
     /// The window's name and how much of it is used, with when it resets at the right, over a meter as wide as they.
     pub fn head(&self, gauge: Gauge, cx: &App) -> Div {
         let meter =
-            gauge.used.map(|(used, tone)| div().pt(UNIT / 2.).pb(UNIT * 1.5).child(look::meter(used, tone, cx)));
+            gauge.used.map(|(used, tone)| div().pt(UNIT / 2.).pb(UNIT * 1.5).child(parts::meter(used, tone, cx)));
         let reset = gauge.reset.clone().map(|reset| look::note(reset, cx).flex_none().whitespace_nowrap());
         div().child(self.figure(&gauge, cx).child(div().flex_1()).children(reset)).children(meter)
     }
 
     /// In one row: the window's name, how much of it is used, a meter of that, and when it resets.
     pub fn row(&self, gauge: Gauge, cx: &App) -> Div {
-        let meter = gauge.used.map(|(used, tone)| look::meter(used, tone, cx));
+        let meter = gauge.used.map(|(used, tone)| parts::meter(used, tone, cx));
         let reset = look::note(gauge.reset.clone().unwrap_or_default(), cx);
         self.figure(&gauge, cx)
             .items_center()

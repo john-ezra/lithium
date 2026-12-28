@@ -47,4 +47,6 @@ cp "$native/libopentui.so" "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATEN
 test "$("$app/bin/lithium-gui" --version)" = "lithium-gui $version"
 cp LICENSE.md "$app/lib/lithium-gui/"
 bin/crate-notices < "$work/artifacts.jsonl" > "$app/lib/lithium-gui/licenses/Rust"
+# The face is in the program, and its license asks that its notice go wherever the face does.
+cp apps/gui/fonts/inter/LICENSE "$app/lib/lithium-gui/licenses/Inter"
 bin/archive "$app" "$root/target/dist"

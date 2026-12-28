@@ -3,7 +3,7 @@
 //! cell is the face's advance across and its height down, measured as the screen is laid out.
 
 use super::emulator::{Cell, CursorShape, Grid};
-use crate::look::{TEXT, hsla};
+use crate::look::{CODE, hsla};
 use gpui::{
     App, Bounds, Font, FontStyle, FontWeight, Hsla, IntoElement, Pixels, Point, Size, StrikethroughStyle, Styled,
     TextAlign, TextRun, UnderlineStyle, Window, canvas, fill, font, outline, point, px, size,
@@ -16,9 +16,9 @@ use lithium_client::palette::Rgb;
 pub fn cell(mono: &gpui::SharedString, window: &Window) -> Size<Pixels> {
     let text = window.text_system();
     let id = text.resolve_font(&font(mono.clone()));
-    let width = text.advance(id, TEXT, 'm').map_or(TEXT * 0.6, |advance| advance.width);
-    let height = (text.ascent(id, TEXT) + text.descent(id, TEXT)).ceil();
-    size(width, height.max(TEXT))
+    let width = text.advance(id, CODE, 'm').map_or(CODE * 0.6, |advance| advance.width);
+    let height = (text.ascent(id, CODE) + text.descent(id, CODE)).ceil();
+    size(width, height.max(CODE))
 }
 
 /// The screen, which says where it was laid out and how many cells it holds each time it is.
@@ -57,7 +57,7 @@ pub fn screen(
                         continue;
                     }
                     let run = run_of(&cells[from], &face, text.len());
-                    let shaped = window.text_system().shape_line(text.into(), TEXT, &[run], None);
+                    let shaped = window.text_system().shape_line(text.into(), CODE, &[run], None);
                     let at = point(bounds.origin.x + cell.width * from as f32, top);
                     _ = shaped.paint(at, cell.height, TextAlign::Left, None, window, cx);
                 }
@@ -74,7 +74,7 @@ pub fn screen(
                     let under = grid.row(cursor.row).get(usize::from(cursor.col));
                     if let Some(under) = under.filter(|under| !under.text.trim().is_empty()) {
                         let run = TextRun { color: hsla(background), ..run_of(under, &face, under.text.len()) };
-                        let shaped = window.text_system().shape_line(under.text.clone().into(), TEXT, &[run], None);
+                        let shaped = window.text_system().shape_line(under.text.clone().into(), CODE, &[run], None);
                         _ = shaped.paint(at, cell.height, TextAlign::Left, None, window, cx);
                     }
                 }

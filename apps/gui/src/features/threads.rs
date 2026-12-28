@@ -21,7 +21,7 @@ use crate::shown::Showing;
 use actions::Awaiting;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, ParentElement, Pixels, Render, ScrollHandle, Styled, Subscription, Task, Window, canvas, div, px,
+    MouseButton, ParentElement, Pixels, Render, ScrollHandle, Styled, Subscription, Window, canvas, div, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
@@ -54,10 +54,6 @@ pub struct Threads {
     scroll: ScrollHandle,
     /// The column's width as last laid out, which says whether a row's state is a word or a mark.
     wide: Pixels,
-    turn: usize,
-    spinning: bool,
-    /// Turns the marks while one that turns shows.
-    spinner: Option<Task<()>>,
     /// Whether it has the keys.
     keyed: bool,
     /// What it asked to confirm deleting or removing.
@@ -479,9 +475,6 @@ impl Feature for Threads {
             shelving: None,
             scroll: ScrollHandle::new(),
             wide: px(0.),
-            turn: 0,
-            spinning: false,
-            spinner: None,
             keyed: false,
             confirming: None,
             questioned: false,

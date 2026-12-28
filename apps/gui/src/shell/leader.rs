@@ -1,8 +1,8 @@
 //! After the leader: a thing's letter, then an action's, as in the terminal interface. A pause shows the list the keys
 //! so far have opened, over everything, and only the showing waits, never a key. What a list holds, what each of its
 //! keys does where the keys are, and how its rows and heading read are the client library's
-//! ([`lithium_client::keys::guide`]), so the lists are the terminal's own; this waits out the pause, draws the list as
-//! a panel of the window, and carries out the key chosen.
+//! ([`lithium_client::keys::guide`]), so the lists are the terminal's own; this waits out the pause, draws the list
+//! floating over the window, and carries out the key chosen.
 
 use super::controls::Controls;
 use super::routing::Seen;
@@ -10,20 +10,25 @@ use super::{OVER_FROM, Shell};
 use crate::daemons::Daemons;
 use crate::feature::{Heard, Place, Word};
 use crate::keys::{self, Command, CommandPlace, Key, Press, Shown as _, guide};
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, SMALL, TEXT, UNIT, one_line};
+use crate::look::{EMPHASIS, MARGIN, ROW, UNIT, one_line};
+use crate::parts::{self, Lit};
 use crate::shown::{PaneOf, Showing};
 use gpui::{
-    AnyElement, App, Context, Font, FontWeight, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
-    Pixels, StatefulInteractiveElement, Styled, Task, TextRun, Window, deferred, div, font, px,
+    AnyElement, App, Context, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement, Pixels,
+    StatefulInteractiveElement, Styled, Task, Window, deferred, div, px,
 };
 use guide::{Choice, Does, Row};
 use lithium_client::agents::thread_title;
 use lithium_client::keys::map::About;
 
-/// The least a column of a list is given, and the room between two: the terminal's 30 columns and 4, at about the
-/// width of a character.
+/// The least a column of a list is given, and the room between two: the terminal's 30 columns, at about the width of
+/// a character, and what sets two columns of rows apart.
 const NARROWEST: Pixels = px(240.);
-const BETWEEN: Pixels = px(32.);
+const BETWEEN: Pixels = px(16.);
+
+/// What the list takes of the window's height beside its rows: the room about them, its heading and its foot, and
+/// what is left under it.
+const BESIDE: Pixels = px(144.);
 
 /// The keys pressed since the leader, until one of them runs something.
 pub(super) struct Led {
@@ -218,17 +223,15 @@ impl Shell {
         guide::named(after, |about| on(about).map(|on| one_line(&on)))
     }
 
-    /// The list the keys since the leader have opened, once the pause is over: a panel over everything, where a
-    /// dialog stands, with the terminal's heading and rows. A click on a row presses its key, and one beside the panel
-    /// lets the leader go.
+    /// The list the keys since the leader have opened, once the pause is over: floating over everything, where a
+    /// dialog stands, with the terminal's heading and rows, and its own keys named at its foot. A click on a row
+    /// presses its key, and one beside the list lets the leader go.
     pub(super) fn led_list(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let led = self.led.as_ref().filter(|led| led.shows)?;
         let rows = guide::rows(&self.choices(&led.after, led.from_commands, window, cx));
-        let look = Look::global(cx);
-        let (colors, mono) = (look.colors, look.mono.clone());
         let viewport = window.viewport_size();
         // As the terminal lays it out: as many rows as the window has room for, in as many columns as fit across.
-        let most = (((viewport.height - OVER_FROM - MARGIN * 6.) / LINE).floor().max(1.)) as usize;
+        let most = (((viewport.height - OVER_FROM - BESIDE) / ROW).floor().max(1.)) as usize;
         let room = (viewport.width - MARGIN * 6.).max(NARROWEST);
         let fits = ((room + BETWEEN) / (NARROWEST + BETWEEN)).floor() as usize;
         let count = guide::columns(rows.len(), most, fits);
@@ -245,29 +248,23 @@ impl Shell {
             (pages > 1).then_some((page, pages)),
             self.to_shell(&led.after, cx),
         );
-        let key = || div().flex_none().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD);
+        // In line with the words of the rows under it.
         let heading = div()
-            .h(LINE)
+            .h(ROW)
+            .px(UNIT * 2.)
             .flex()
             .items_center()
-            .gap(UNIT * 3.)
-            .child(key().child(pressed))
-            .child(div().min_w_0().truncate().child(self.led_named(&led.after, cx)))
-            .child(div().flex_1().min_w(UNIT * 4.))
-            .child(div().flex_none().text_size(SMALL).text_color(colors.muted).child(controls));
+            .gap(UNIT * 2.5)
+            .child(parts::keys(&pressed, cx))
+            .child(div().min_w_0().truncate().font_weight(EMPHASIS).child(self.led_named(&led.after, cx)));
 
         let mut at = 0_usize;
         let mut drawn = |row: &Row, key_wide: Pixels| {
-            let (lit, ink) = if row.works { (colors.accent, colors.foreground) } else { (colors.muted, colors.muted) };
             at += 1;
-            let line = div()
+            let line = parts::row(if row.works { Lit::No } else { Lit::Off }, cx)
                 .id(("led", at))
-                .h(LINE)
-                .flex()
-                .items_center()
-                .gap(UNIT * 2.)
-                .child(key().min_w(key_wide).flex().justify_end().text_color(lit).child(row.keys.clone()))
-                .child(div().min_w_0().truncate().text_color(ink).child(row.title.clone()));
+                .child(div().flex_none().min_w(key_wide).flex().justify_end().child(parts::keys(&row.keys, cx)))
+                .child(div().min_w_0().truncate().child(row.title.clone()));
             match row.press.filter(|_| row.works) {
                 Some(key) => line.cursor_pointer().on_click(cx.listener(move |shell, _, window, cx| {
                     shell.follow_leader(&Press::of(key), window, cx);
@@ -276,45 +273,37 @@ impl Shell {
             }
         };
         // The keys of a column end level: each has the room of the widest, as drawn.
-        let face = Font { weight: FontWeight::SEMIBOLD, ..font(mono.clone()) };
-        let wide = |keys: &str| {
-            let run = TextRun { len: keys.len(), font: face.clone(), ..TextRun::default() };
-            window.text_system().shape_line(keys.to_owned().into(), TEXT, &[run], None).width
-        };
         let columns: Vec<_> = shown
             .chunks(tall)
             .map(|column| {
-                let key_wide = column.iter().map(|row| wide(&row.keys)).max().unwrap_or_default();
+                let wide = column.iter().map(|row| parts::keys_wide(&row.keys, window, cx));
+                let key_wide = wide.fold(px(0.), Pixels::max);
                 let lines: Vec<_> = column.iter().map(|row| drawn(row, key_wide)).collect();
                 div().min_w_0().max_w(cell).flex().flex_col().children(lines)
             })
             .collect();
 
-        let panel = div()
+        let keys = controls.iter().map(|(key, does)| parts::hint(key, does.clone(), cx));
+        let panel = parts::float(cx)
             .id("leader-list")
             .occlude()
             .min_w(NARROWEST + MARGIN * 2.)
             .max_w_full()
-            .p(MARGIN)
             .flex()
             .flex_col()
-            .gap(UNIT * 3.)
-            .bg(colors.surface)
-            .border(HAIRLINE)
-            .border_color(colors.border)
-            .child(heading)
-            .child(div().flex().gap(BETWEEN).children(columns))
+            .child(
+                div()
+                    .p(UNIT * 2.)
+                    .flex()
+                    .flex_col()
+                    .gap(UNIT)
+                    .child(heading)
+                    .child(div().flex().gap(BETWEEN).children(columns)),
+            )
+            .child(parts::float_foot(cx).flex().gap(MARGIN).children(keys))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         // All under it is dimmed, a dialog too, since the list takes every key until it goes.
-        let layer = div()
-            .id("leader")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .bg(colors.background.opacity(0.45))
-            .flex()
-            .justify_center()
-            .items_start()
+        let layer = parts::shade("leader", cx)
             .pt(OVER_FROM)
             .px(MARGIN * 2.)
             .on_mouse_down(MouseButton::Left, cx.listener(|shell, _, _, cx| shell.dismiss_leader(cx)))

@@ -1,6 +1,6 @@
-//! The thread's own page: its bar, which names the thread and how it stands, what is said on the page under it, and
-//! its conversation. With no thread there is a new one, which has said nothing yet. A side chat shows on a page of its
-//! own in its pane, made by [`Page::of`].
+//! The thread's own page: its bar, which is the head of its pane and names the thread and how it stands, what is said
+//! on the page under it, and its conversation. With no thread there is a new one, which has said nothing yet. A side
+//! chat shows on a page of its own in its pane, made by [`Page::of`].
 
 use crate::conversation::Conversation;
 use crate::daemons::Daemons;
@@ -31,7 +31,7 @@ pub struct Page {
     conversation: Option<(Entity<Conversation>, Subscription)>,
     /// How many machines the check for updates as the app opened found an update for, which it tells of under its bar.
     updates_found: usize,
-    /// How wide its bar is, as last laid out, for what the bar fits in.
+    /// How wide its bar is, as last laid out, for what the bar fits in it.
     wide: Pixels,
 }
 
@@ -157,7 +157,7 @@ impl View for Page {
                     Part::Machines | Part::List | Part::Offers | Part::NewThread | Part::Group
                 ))
         );
-        // Its head keeps to the lane the conversation keeps to.
+        // What is said on the page keeps to the lane the conversation keeps to.
         if moved || preferences::moved(heard) {
             cx.notify();
         }
@@ -197,12 +197,16 @@ impl Render for Page {
         )
         .absolute()
         .size_full();
-        let bar = div().relative().w_full().child(measure).child(bar::bar(shown, self.wide, window, cx));
+        let side_chat = self.side_chat.is_some();
+        let head = div().relative().flex_none().child(measure).child(bar::bar(shown, side_chat, self.wide, window, cx));
         let about = about::about(self.side_chat, self.updates_found, cx)
             .into_iter()
             .map(|(said, tone)| look::note(said, cx).text_color(look::tone(tone, cx)));
         let said = Showing::global(cx).notes(shown);
-        let notes = about.chain(said.iter().map(|note| look::note(note.clone(), cx)));
+        let notes: Vec<_> = about.chain(said.iter().map(|note| look::note(note.clone(), cx))).collect();
+        // What is said on the page stands under its head, in the lane the conversation keeps to.
+        let notes = (!notes.is_empty())
+            .then(|| look::in_lane(div().flex().flex_col().gap(UNIT).children(notes), cx).flex_none().pt(UNIT * 3.));
         let conversation = match (&self.conversation, &self.home) {
             (Some((conversation, _)), _) => Some(gpui::AnyView::from(conversation.clone())),
             (None, home) => home.as_ref().map(|(home, _)| gpui::AnyView::from(home.clone())),
@@ -221,7 +225,8 @@ impl Render for Page {
                     }
                 }),
             )
-            .child(look::page_head(div().flex().flex_col().gap(UNIT).child(bar).children(notes), cx).pb(UNIT * 3.))
-            .child(div().flex_1().min_h_0().children(conversation))
+            .child(head)
+            .children(notes)
+            .child(div().flex_1().min_h_0().pt(UNIT * 3.).children(conversation))
     }
 }

@@ -1,4 +1,4 @@
-//! The pane menu, which a right click on a pane's bar opens over the pane, and what its rows do: as the terminal
+//! The pane menu, which a right click on a pane's head opens floating over the pane, and what its rows do: as the terminal
 //! interface's, whose rows, lists and keys are the client library's ([`menu`]). The leader's commands that arrange
 //! the panes go through its rows' actions too. While it is up it takes every key but the leader and one bound to
 //! quit, as the terminal's does, so nothing under it is typed into.
@@ -8,12 +8,13 @@ use super::confirming::Asker;
 use crate::daemons::Daemons;
 use crate::feature::{Confirmation, Place};
 use crate::keys::{self, Command, CommandPlace, KeyResolution, PaneDirection, entry_of};
-use crate::look::{self, LINE, Look, UNIT};
+use crate::look::{self, EMPHASIS, HEAD, ROW, UNIT};
 use crate::panes;
+use crate::parts::{self, Lit};
 use crate::shown::{PaneOf, Showing};
 use gpui::{
-    AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::panes::layout::PaneLayout;
@@ -208,49 +209,33 @@ impl Shell {
         }
     }
 
-    /// What is up over the panes, at the top left of the pane with the keys.
+    /// What is up over the panes: a floating surface under the head of the pane with the keys, at its left.
     pub(super) fn controls(&self, laid: &PaneLayout, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let colors = Look::global(cx).colors;
         let area = laid.area(Showing::global(cx).panes().keys())?;
-        let row = |id: ElementId, fill, color| {
-            div()
-                .id(id)
-                .h(LINE + UNIT * 2.)
-                .px(UNIT * 3.)
-                .flex()
-                .items_center()
-                .gap(UNIT * 4.)
-                .bg(fill)
-                .text_color(color)
-        };
+        // A line of the menu that is no row of it: its heading, or what it says in place of rows.
+        let said = || div().flex_none().h(ROW).px(UNIT * 2.).flex().items_center();
         let lines: Vec<AnyElement> = match &self.workspace.controls {
             Controls::Off => return None,
-            Controls::Resize => {
-                vec![row("resizing".into(), colors.surface, colors.foreground).child(menu::RESIZING).into_any_element()]
-            }
+            Controls::Resize => vec![said().child(menu::RESIZING).into_any_element()],
             Controls::List(menu) => {
                 let found = menu.found();
                 let marked = menu.marked();
-                let mut lines =
-                    vec![row("heading".into(), colors.surface, colors.muted).child(menu.heading()).into_any_element()];
+                let heading = parts::aside(menu.heading(), cx).font_weight(EMPHASIS);
+                let mut lines = vec![said().child(heading).into_any_element()];
                 if found.is_empty() {
-                    lines.push(
-                        row("none".into(), colors.surface, colors.foreground)
-                            .child(menu::NO_MATCHES)
-                            .into_any_element(),
-                    );
+                    lines.push(said().child(menu::NO_MATCHES).into_any_element());
                 }
                 for (at, shown) in found.into_iter().enumerate() {
-                    let (fill, words) = match marked == Some(at) {
-                        true => (colors.highlight, colors.foreground),
-                        false => (colors.surface, colors.foreground),
-                    };
-                    let key = div().flex_none().text_color(colors.muted).children(shown.key.clone());
-                    let line = row(("row", at).into(), fill, words)
+                    let lit = if marked == Some(at) { Lit::Marked } else { Lit::No };
+                    let key = shown.key.as_deref().map(|key| parts::keys_on(key, lit, cx));
+                    let line = parts::row(lit, cx)
+                        .id(("row", at))
+                        .flex_none()
                         .justify_between()
+                        .gap(UNIT * 4.)
                         .cursor_pointer()
                         .child(div().min_w_0().truncate().child(shown.label.clone()))
-                        .child(key)
+                        .children(key)
                         .on_click(cx.listener(move |shell, _, window, cx| {
                             let chosen = match &shell.workspace.controls {
                                 Controls::List(menu) => menu.at(at),
@@ -265,23 +250,26 @@ impl Shell {
                 lines
             }
         };
-        let left = f32::from(area.x).min((laid_width(laid) - NARROWEST).max(0.));
-        let menu = div()
+        // Clear of the pane's edge, and of its head where the pane is high enough to show the menu under it.
+        let inset = UNIT * 2.;
+        let left = (px(f32::from(area.x)) + inset).min(px((laid_width(laid) - NARROWEST).max(0.)));
+        let high = px(f32::from(area.height));
+        let down = if high > HEAD * 4. { HEAD - UNIT } else { inset };
+        // The rows scroll in a box of their own, clear of the surface's round corners.
+        let rows = div().id("pane-menu-rows").min_h_0().overflow_y_scroll().flex().flex_col().children(lines);
+        let menu = parts::float(cx)
             .id("pane-menu")
             .occlude()
             .absolute()
-            .left(px(left))
-            .top(px(f32::from(area.y)))
+            .left(left)
+            .top(px(f32::from(area.y)) + down)
             .min_w(px(NARROWEST))
             .max_w(px(WIDEST))
-            .max_h(px(f32::from(area.height)).max(px(240.)))
-            .overflow_y_scroll()
-            .bg(colors.surface)
-            .border_1()
-            .border_color(colors.border)
+            .max_h((high - down - inset).max(px(240.)))
+            .p(UNIT * 1.5)
             .flex()
             .flex_col()
-            .children(lines)
+            .child(rows)
             .on_mouse_down_out(cx.listener(|shell, _, window, cx| {
                 if matches!(shell.workspace.controls, Controls::List(_)) {
                     shell.reset_controls();

@@ -21,7 +21,7 @@ pub(crate) use rows::held;
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Heard, KeyState, View};
 use crate::keys::{Command, Hint, PageLayer, ThreadPane, entry_of};
-use crate::look::{LINE, MARGIN, UNIT, one_line};
+use crate::look::{LINE, MARGIN, READING, READING_LINE, UNIT, one_line};
 use crate::pictures::Pictures;
 use crate::preferences;
 use crate::shown::Showing;
@@ -462,7 +462,8 @@ impl Render for Conversation {
         let find = self.find_line(cx).map(|line| {
             div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(lane).child(line))
         });
-        div().size_full().flex().flex_col().children(find).child(
+        // What is read is set a step larger than the window's own text, its lines further apart.
+        div().size_full().flex().flex_col().text_size(READING).line_height(READING_LINE).children(find).child(
             div().flex_1().min_h_0().child(
                 list(self.list.clone(), move |at, window, cx| row(at, window, cx).into_any_element()).size_full(),
             ),

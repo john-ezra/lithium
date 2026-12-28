@@ -1,5 +1,5 @@
-//! The confirmation the shell asks for a view, over everything: the question, what going on costs and loses, and a
-//! button for each named choice, the safe one chosen as it opens. Which is chosen, and what a key or a click chooses,
+//! The confirmation the shell asks for a view, floating over everything: the question, what going on costs and loses,
+//! and a button for each named choice, the safe one chosen as it opens. Which is chosen, and what a key or a click chooses,
 //! is the client library's [`lithium_client::confirm`], as the terminal interface chooses: the arrows move the choice,
 //! Enter makes it, Escape backs out, and a key held down makes none.
 
@@ -7,7 +7,8 @@ use super::Shell;
 use crate::dialog;
 use crate::feature::{Confirmation, Heard, Question};
 use crate::keys;
-use crate::look::{self, HAIRLINE, LINE, Look, MARGIN, UNIT};
+use crate::look::{self, LINE, Look, MARGIN, UNIT};
+use crate::parts;
 use crate::shown::PaneOf;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -124,7 +125,8 @@ impl Shell {
         self.give_keys(window, cx);
     }
 
-    /// The question, what going on costs, and a button for each choice.
+    /// The question, what going on costs, and a button for each choice: what the confirmation's floating surface
+    /// holds over its keys, which [`Shell::with_keys`] puts it in.
     pub(super) fn confirmation(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let Confirming { confirmation, choosing, scroll, .. } = self.confirming.as_ref()?;
         let colors = Look::global(cx).colors;
@@ -135,7 +137,7 @@ impl Shell {
                 None => cx.notify(),
             }
         };
-        let buttons = dialog::buttons(confirmation.choices.clone(), Some(choosing.at()), clicked, cx);
+        let buttons = parts::buttons(confirmation.choices.clone(), Some(choosing.at()), clicked, cx);
         let review = confirmation.updates.as_deref().map(|review| {
             // The keys line needs the scroll range of this layout, which GPUI measures after this view returns.
             let paging = scroll.max_offset().y > px(0.);
@@ -167,9 +169,6 @@ impl Shell {
                 .flex()
                 .flex_col()
                 .gap(UNIT * 2.)
-                .bg(colors.surface)
-                .border(HAIRLINE)
-                .border_color(colors.border)
                 .child(question.flex_none())
                 .children(review)
                 .children(says)

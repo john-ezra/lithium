@@ -13,6 +13,7 @@ use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View, Word};
 use crate::keys::{self, Command, Hint, entry_of};
 use crate::limits::Columns;
 use crate::look::{self, LINE, Look, MARGIN, UNIT, one_line};
+use crate::parts;
 use crate::preferences;
 use crate::shown::{PaneOf, Showing};
 use gpui::prelude::FluentBuilder as _;
@@ -32,7 +33,7 @@ use lithium_client::machine::ThreadAt;
 use lithium_client::meters::{Meter, Shows};
 use lithium_client::palette::Tone;
 use lithium_client::revision::Revision;
-use lithium_client::standing::{self, SPIN_EVERY};
+use lithium_client::standing;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -53,9 +54,6 @@ pub struct Details {
     skills: Option<(ThreadAt, Revision, Loaded)>,
     /// The thread whose previous agents show, while it is the page's.
     previous: Option<ThreadAt>,
-    /// Of the agents' marks, which turn in step while one that turns shows.
-    turn: usize,
-    spinner: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _again: Task<()>,
 }
@@ -116,27 +114,6 @@ impl Details {
     fn lineage(cx: &App) -> Option<Lineage> {
         let at = Showing::global(cx).page().thread()?;
         Daemons::global(cx).snapshot().lineage(at, now())
-    }
-
-    /// Turns the marks that turn, in step, for as long as one shows.
-    fn spin(&mut self, turning: bool, cx: &mut Context<Self>) {
-        if turning == self.spinner.is_some() {
-            return;
-        }
-        self.spinner = turning.then(|| {
-            cx.spawn(async move |details, cx| {
-                loop {
-                    cx.background_executor().timer(SPIN_EVERY).await;
-                    let turned = details.update(cx, |details, cx| {
-                        details.turn = details.turn.wrapping_add(1);
-                        cx.notify();
-                    });
-                    if turned.is_err() {
-                        break;
-                    }
-                }
-            })
-        });
     }
 
     /// What the library is told of the page.
@@ -290,8 +267,6 @@ impl Feature for Details {
             scrolled: 0,
             skills: None,
             previous: None,
-            turn: 0,
-            spinner: None,
             _subscriptions: subscriptions,
             _again: again,
         }
@@ -307,7 +282,7 @@ impl Render for Details {
         let skills = self.skills.as_ref().map(|(_, _, loaded)| loaded);
         let said = Self::said(of.as_deref(), thread.as_deref(), skills, cx);
         let lineage = Self::lineage(cx);
-        let agents = lineage.as_ref().map(|lineage| (lineage, self.previous_open(cx), self.turn));
+        let agents = lineage.as_ref().map(|lineage| (lineage, self.previous_open(cx)));
         let marked = self.marked.as_ref();
         let (rows, foot, choices) = (Vec::new(), Vec::new(), Vec::new());
         let mut pen = Pen { rows, foot, footing: false, apart: false, choices, marked, agents, window, cx };
@@ -324,12 +299,6 @@ impl Render for Details {
         }
         let Pen { rows, foot, choices, .. } = pen;
         self.scrolled = rows.len();
-        let turning = lineage.as_ref().is_some_and(|lineage| {
-            let open = self.previous_open(cx);
-            let previous = lineage.previous.iter().filter(|_| open);
-            lineage.related.iter().chain(&lineage.active).chain(previous).any(|agent| agent.stands().turns())
-        });
-        self.spin(turning, cx);
         self.choices = choices;
         // A mark whose row is gone goes on the first row that does something.
         if let Some(marked) = &self.marked
@@ -366,8 +335,8 @@ struct Pen<'a, 'b> {
     /// What each row that does something does, at its place among `rows`.
     choices: Vec<(usize, Choice)>,
     marked: Option<&'a Choice>,
-    /// The page's thread's agents, whether its previous agents show, and how far their marks have turned.
-    agents: Option<(&'a Lineage, bool, usize)>,
+    /// The page's thread's agents, and whether its previous agents show.
+    agents: Option<(&'a Lineage, bool)>,
     window: &'a Window,
     cx: &'a Context<'b, Details>,
 }
@@ -454,14 +423,14 @@ impl Pen<'_, '_> {
     /// any agent, the threads delegated or forked from and those delegated to that still run, then the previous agents
     /// behind a row that shows them.
     fn agents(&mut self) {
-        let Some((lineage, previous_open, turn)) = self.agents else { return };
+        let Some((lineage, previous_open)) = self.agents else { return };
         let listed: Vec<(&Agent, bool)> = lineage.listed().collect();
         if listed.is_empty() && lineage.previous.is_empty() {
             return;
         }
         let heading = div().font_weight(FontWeight::SEMIBOLD).child(lineage.heading());
         self.row(true, spread(heading, None::<Div>), None);
-        self.entries(&listed, lineage.most_listed(), AgentGroup::Active, turn);
+        self.entries(&listed, lineage.most_listed(), AgentGroup::Active);
         if lineage.previous.is_empty() {
             return;
         }
@@ -474,14 +443,14 @@ impl Pen<'_, '_> {
         self.row(false, spread(name, Some(right)), Some(Choice::Run(Command::PreviousAgents)));
         if previous_open {
             let previous: Vec<(&Agent, bool)> = lineage.previous.iter().map(|agent| (agent, false)).collect();
-            self.entries(&previous, agents::FIRST_SHOWN, AgentGroup::Previous, turn);
+            self.entries(&previous, agents::FIRST_SHOWN, AgentGroup::Previous);
         }
     }
 
     /// No more than `most` of them, and a row that counts the rest and shows them all in the agents' view.
-    fn entries(&mut self, agents: &[(&Agent, bool)], most: usize, group: AgentGroup, turn: usize) {
+    fn entries(&mut self, agents: &[(&Agent, bool)], most: usize, group: AgentGroup) {
         for &(agent, related) in agents.iter().take(most) {
-            self.row(false, self.agent(agent, related, turn), Choice::agent(agent, related));
+            self.row(false, self.agent(agent, related), Choice::agent(agent, related));
         }
         if let Some(rest) = details::more(agents.len().saturating_sub(most)) {
             self.row(false, self.muted(rest), Some(Choice::MoreAgents(group)));
@@ -489,16 +458,16 @@ impl Pen<'_, '_> {
     }
 
     /// Its mark, its title and how long it ran or that it failed, and under them how it stands and where it runs.
-    fn agent(&self, agent: &Agent, related: bool, turn: usize) -> Div {
+    fn agent(&self, agent: &Agent, related: bool) -> Div {
         let colors = self.colors();
-        let stands = agent.stands();
-        let mark = div().flex_none().w(UNIT * 4.).text_color(look::tone(stands.tone(), self.cx));
         let ending = agent.ending().map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
         let title = div()
             .flex()
-            .child(mark.child(stands.mark(turn)))
+            .items_center()
+            .gap(UNIT)
+            .child(parts::mark(agent.stands(), self.cx))
             .child(div().min_w_0().truncate().child(one_line(&agent.title)));
-        let beneath = self.muted(one_line(&agent.beneath(related))).pl(UNIT * 4.);
+        let beneath = self.muted(one_line(&agent.beneath(related))).pl(look::ICON + UNIT);
         div().child(spread(title.text_color(colors.foreground), ending)).child(beneath)
     }
 
@@ -574,7 +543,7 @@ impl Pen<'_, '_> {
                 let percent = context.percent();
                 let percent = percent.map(|(said, tone)| div().text_color(look::tone(tone, self.cx)).child(said));
                 let said = div().flex().gap(UNIT * 2.).child(context.says).children(percent);
-                let meter = context.full.map(|(full, tone)| div().py(UNIT).child(look::meter(full, tone, self.cx)));
+                let meter = context.full.map(|(full, tone)| div().py(UNIT).child(parts::meter(full, tone, self.cx)));
                 self.row(starts, div().child(self.named(name, said)).children(meter), None);
             }
         }
