@@ -22,6 +22,12 @@ pub const MOST_COLUMNS: usize = 3;
 /// What the first list is called.
 pub const FIRST: &str = "Shortcuts";
 
+/// The one introduction to the leader, in the first empty conversation.
+pub fn invitation(leader: Key) -> String {
+    let key = leader.to_string().split('+').map(capitalized).collect::<Vec<_>>().join("+");
+    format!("Press {key} to explore shortcuts.")
+}
+
 /// What a key of the list the keys have opened does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Does {
