@@ -226,10 +226,7 @@ pub enum Heard<'a> {
 #[expect(dead_code, reason = "contract for the views of later slices; the first to use all of it removes this")]
 pub enum Word {
     /// The thread goes on the page's message box as a reference to read.
-    Refer {
-        thread: ThreadAt,
-        title: String,
-    },
+    Refer { thread: ThreadAt, title: String },
     /// What the page's message box holds changed, as though typed: the conversation marks the message edited, and the
     /// panes show what goes with it.
     Typed,
@@ -242,9 +239,8 @@ pub enum Word {
     Goal(Page, String),
     /// Said in the place's own notice line.
     Say(SaidIn, String),
-    /// On first use, browse the machine's folders or select one of its projects.
-    FirstFolder(Machine),
-    FirstProject(Option<ProjectAt>),
+    /// Select the project in the list without opening a conversation.
+    SelectProject(Option<ProjectAt>),
     /// The projects list shows the archived threads, with the keys, as Settings' Archive opens it.
     Archive,
     /// The projects list, which has the keys, asks whether the page's new thread goes, and gives the keys back to the
@@ -290,7 +286,7 @@ impl<S: Into<String>> From<S> for Remark {
 pub enum SaidIn {
     /// The projects list's status line, whether or not the list shows: as in the terminal interface, it shows while
     /// the list has the keys, until the list's next key.
-    List,
+    List(Tone),
     /// Settings' notice line where Settings shows, and else a note on the page.
     Settings,
 }
@@ -408,6 +404,10 @@ pub enum Opening {
     Defaults(ProjectAt),
     /// Settings, open at the projects page on the project's row for its new threads.
     Project(ProjectAt),
+    /// Add a new project, choosing a machine when several are available.
+    ProjectMachine(Machine),
+    /// First setup suggests the launch folder and continues to permissions.
+    ProjectFolder { on: Machine, first: bool },
     /// Settings, adding the project to another machine.
     AddProject(ProjectAt),
     /// Pictures shown large, one at a time.
@@ -439,6 +439,7 @@ impl Opening {
             | Self::Project(_)
             | Self::AddProject(_) => DialogKind::Settings,
             Self::Welcome { .. } | Self::ResumeSetup => DialogKind::Welcome,
+            Self::ProjectMachine(_) | Self::ProjectFolder { .. } => DialogKind::Projects,
             Self::Pairing(_) | Self::Connection(_) => DialogKind::Machines,
             Self::Writer(_) => DialogKind::Writer,
             Self::Private(..) => DialogKind::Private,
