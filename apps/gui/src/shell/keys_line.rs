@@ -1,10 +1,7 @@
-//! The keys line: the keys of what has the keys, each as its view names it, laid where that view is, as the terminal
-//! interface lays them. The projects column names its keys inside itself, at its foot, over as many lines as they take;
-//! a dialog, or the confirmation, in a footer of its panel, the same; a page, the thread's or a side chat's, on one line
-//! at the foot of its pane, under the message box, the least useful giving way, and the details column on the thread's;
-//! and any other pane beside the thread its own, at its own foot, whether or not it has the keys, as the terminal's do.
-//! How hints are broken over lines or fitted to one is the client library's, [`line`]; each is drawn as the look
-//! draws a key and what it does, [`parts::hint`], and a click on the hint of a command runs it, as its key would.
+//! Prompts in Projects show their keys above Settings and Usage. Dialogs and confirmations show them in the footer.
+//! A conversation shares one line under its message box with Details. Other panes keep their own keys visible even
+//! when another pane has focus. The client library fits the hints to the available space in [`line`]. Clicking a
+//! command in [`parts::hint`] runs it just like pressing its key.
 
 use super::{Shell, confirming};
 use crate::keys::{self, Column, DialogKind, Hint, Layer};
@@ -101,7 +98,7 @@ impl Shell {
         Some(div().flex_none().child(parts::rule(cx)).child(foot).into_any_element())
     }
 
-    /// The projects column's keys, under what it shows and in line with its buttons' icons, while it has them.
+    /// Keys for a prompt or menu in the projects column, in line with the buttons below.
     pub(super) fn column_keys(&self, wide: Pixels, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let Named::Column = self.named(cx) else { return None };
         let lines = self.wrapped(wide - UNIT * 4., window, cx)?;

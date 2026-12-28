@@ -60,7 +60,7 @@ use lithium_client::home::LastProject;
 use lithium_client::inbox::Inbox;
 use lithium_client::keys::{
     self, Answers, Column, Command, CommandPlace, DialogKind, KeyResolution, Keys, Owner, PageLayer, PaneDirection,
-    PaneKeys, Placed, Reaches, Routed,
+    PaneKeys, Reaches, Routed,
 };
 use lithium_client::link::{DROPPED, Disconnected, Opened, Outage, Transport};
 use lithium_client::machine::{ChildLocator, Machine, Machines, ProjectAt, ThreadAt};
@@ -1682,7 +1682,7 @@ impl Screen {
     fn page_facts(&self, app: &App, chat: Chat) -> PageFacts {
         let works = |command| self.works(app, command);
         let bindings = self.keys.borrow();
-        let on_button = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::Button);
+        let on_button = keys::COMMANDS.iter().filter(|entry| entry.on_button);
         let halts = on_button.map(|entry| entry.command).find(|command| self.names(app, chat, *command).is_some());
         let (page, shown) = (self.page_of(chat), self.thread_of(chat));
         let named = page.named_commands().chain(halts);
@@ -1977,7 +1977,6 @@ impl Screen {
             return;
         }
         self.list.ready(app, &here);
-        let named = if self.stack().place() == CommandPlace::List { self.list_names(app) } else { Vec::new() };
         let model = Model::new(
             &self.daemons,
             self.on,
@@ -1987,21 +1986,7 @@ impl Screen {
             &*self.now,
         )
         .standing(self.standing());
-        self.list.draw(app, &named, &model);
-    }
-
-    /// What the list's keys line names, as each command's owner names it while the list has the keys.
-    fn list_names(&self, app: &App) -> Vec<(Command, &'static str)> {
-        let in_list = keys::COMMANDS.iter().filter(|entry| entry.placed == Placed::List);
-        let named = in_list.filter_map(|entry| {
-            if entry.command == Command::Commands {
-                return Some((entry.command, entry.hint));
-            }
-            let hint = |feature: &dyn Feature, model: &Model| feature.hint(app, entry.command, model);
-            let word = self.reading(self.stack().owner(entry.command), entry.command, Seat::Keys, hint).flatten();
-            word.map(|word| (entry.command, word))
-        });
-        named.collect()
+        self.list.draw(app, &model);
     }
 
     /// Only the conversation whose pane has the keys shows, and none under a dialog, so that the answer keys act only on

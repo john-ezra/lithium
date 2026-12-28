@@ -164,17 +164,6 @@ pub enum PageOrder {
     AfterFind,
 }
 
-/// Where the page names the command's key, besides the palette and the keys view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Placed {
-    Nowhere,
-    /// The message box's button, in place of sending, while the command's owner names its key and nothing is typed.
-    /// The button says the command's hint.
-    Button,
-    /// The list's keys line, while the list has the keys and the command's owner names its key, in the table's order.
-    List,
-}
-
 /// Where a command's key reaches besides the page: the list and the details column while they have the keys, and the
 /// panes of some kinds while one has them. A pane is one kind of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,7 +231,8 @@ pub struct CommandEntry {
     pub on_row: bool,
     /// `None` for those the page's own keys do not reach in turn: those that work anywhere, the list's, and the panes'.
     pub page_order: Option<PageOrder>,
-    pub placed: Placed,
+    /// Can replace Send on the message box button when the input is empty.
+    pub on_button: bool,
     pub reach: Reach,
 }
 
@@ -296,7 +286,7 @@ const fn entry(
         owner,
         on_row: false,
         page_order: None,
-        placed: Placed::Nowhere,
+        on_button: false,
         reach: Reach::NOWHERE,
     }
 }
@@ -323,15 +313,11 @@ const fn after_find(entry: CommandEntry) -> CommandEntry {
 }
 
 const fn on_button(entry: CommandEntry) -> CommandEntry {
-    CommandEntry { placed: Placed::Button, ..entry }
+    CommandEntry { on_button: true, ..entry }
 }
 
 const fn reaching(reach: Reach, entry: CommandEntry) -> CommandEntry {
     CommandEntry { reach, ..entry }
-}
-
-const fn in_list(entry: CommandEntry) -> CommandEntry {
-    CommandEntry { placed: Placed::List, ..entry }
 }
 
 const LEADER: &str = if cfg!(target_os = "macos") { "ctrl+x" } else { "ctrl+space" };
@@ -340,12 +326,12 @@ const LEADER: &str = if cfg!(target_os = "macos") { "ctrl+x" } else { "ctrl+spac
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
     direct(&[LEADER], unlisted(entry(Command::Leader, Owner::Shell, "terminal.leader", CommandPlace::Anywhere, "shortcuts", "Show shortcuts", &["leader"]))),
-    direct(&["ctrl+k"], in_list(unlisted(entry(Command::Commands, Owner::Shell, "commandPalette.commands", CommandPlace::Anywhere, "commands", "Show commands", &["actions", "palette"])))),
+    direct(&["ctrl+k"], unlisted(entry(Command::Commands, Owner::Shell, "commandPalette.commands", CommandPlace::Anywhere, "commands", "Show commands", &["actions", "palette"]))),
     direct(&["ctrl+p"], unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[]))),
     entry(Command::Quit, Owner::Shell, "app.quit", CommandPlace::Anywhere, "quit", "Quit Lithium", &["quit", "exit", "close", "leave"]),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Threads, Owner::Shell, "sidebar.toggle", CommandPlace::PageOrList, "projects", "Show projects", &["sidebar", "list", "projects", "threads"]))),
-    in_list(reaching(Reach::BUT_TERMINAL, on_row(first(entry(Command::NewThread, Owner::MessageBox, "chat.new", CommandPlace::PageOrList, "new thread", "New thread", &["new thread", "chat", "create", "draft"]))))),
-    in_list(entry(Command::NewWithoutProject, Owner::List, "chat.newWithoutProject", CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"])),
+    reaching(Reach::BUT_TERMINAL, on_row(first(entry(Command::NewThread, Owner::MessageBox, "chat.new", CommandPlace::PageOrList, "new thread", "New thread", &["new thread", "chat", "create", "draft"])))),
+    entry(Command::NewWithoutProject, Owner::List, "chat.newWithoutProject", CommandPlace::Anywhere, "no project", "New thread without a project", &["new thread", "no project", "without project", "none", "chat"]),
     direct(&["tab"], reaching(Reach::SIDE_CHAT, after_find(entry(Command::Review, Owner::Conversation, "thread.review", CommandPlace::Page, "review", "Review approval or question", &["review", "answer", "request", "permission", "approval", "question", "respond"])))),
     reaching(Reach::SIDE_CHAT, on_button(after_find(entry(Command::Stop, Owner::Conversation, "thread.stop", CommandPlace::Page, "stop", "Stop thread", &["stop", "interrupt", "cancel"])))),
     reaching(Reach::SIDE_CHAT, after_find(entry(Command::Queue, Owner::MessageBox, "composer.sendAlternate", CommandPlace::Page, "queue", "Queue message", &["queue", "send later"]))),
@@ -445,7 +431,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::Archive, Owner::List, "thread.archive", CommandPlace::PageOrList, "archive", "Archive thread", &["archive", "settled"])),
     first(entry(Command::ArchiveSettled, Owner::List, "thread.archiveSettled", CommandPlace::PageOrList, "archive settled", "Archive settled threads", &["archive", "settled", "all", "shelf"])),
     first(entry(Command::TurnIntoProject, Owner::List, "thread.turnIntoProject", CommandPlace::PageOrList, "turn into project", "Turn into project", &["project", "turn into project", "promote", "no project"])),
-    in_list(first(entry(Command::AddProject, Owner::List, "project.add", CommandPlace::PageOrList, "add project", "Add project", &["add project", "folder", "directory", "browse"]))),
+    first(entry(Command::AddProject, Owner::List, "project.add", CommandPlace::PageOrList, "add project", "Add project", &["add project", "folder", "directory", "browse"])),
     first(entry(Command::AddToMachine, Owner::Dialog(DialogKind::Settings), "project.addToMachine", CommandPlace::PageOrList, "add to machine", "Add project to another machine", &["add project", "machine", "clone", "copy", "set up"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::ThreadsColumn, Owner::Shell, "sidebar.collapse", CommandPlace::PageOrList, "projects column", "Hide projects column", &["sidebar", "projects", "threads", "column", "collapse", "hide", "show"]))),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::DetailsColumn, Owner::Shell, "threadPanel.toggle", CommandPlace::PageOrList, "details column", "Hide details column", &["details", "panel", "column", "hide", "show"]))),

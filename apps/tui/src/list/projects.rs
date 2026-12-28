@@ -241,10 +241,6 @@ impl List {
         Ok((at.machine, project.folder.clone()))
     }
 
-    pub fn lists_projects(&self) -> bool {
-        !self.copy.read().projects.is_empty()
-    }
-
     pub(super) fn alone(&self, thread: ThreadAt) -> bool {
         let project = self.copy.read().threads.get(&thread).map(|held| ProjectAt::new(thread.machine, held.project));
         project.and_then(|project| self.key_of(project)) == Some(GroupKey::NoProject)

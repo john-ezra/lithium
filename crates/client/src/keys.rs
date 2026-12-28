@@ -21,8 +21,8 @@ pub use key::{Key, KeyCode, Modifiers, Press, Shortcut, Steps};
 pub use leader::Listed;
 pub use route::{Hears, Routed, Shown, can_review, for_the_list, held_enter, key_runs, key_shown, led, route, works};
 pub use table::{
-    COMMANDS, Command, CommandEntry, CommandPlace, DialogKind, Host, Owner, PageOrder, PaneDirection, Placed, Reach,
-    Scroll, entry_of,
+    COMMANDS, Command, CommandEntry, CommandPlace, DialogKind, Host, Owner, PageOrder, PaneDirection, Reach, Scroll,
+    entry_of,
 };
 pub use when::KeyContext;
 
