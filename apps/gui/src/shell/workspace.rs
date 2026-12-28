@@ -470,23 +470,19 @@ impl Shell {
                         let prompt = crate::home::prompt_height();
                         let page = self.features.page().flex_basis(HEAD + prompt).min_h(HEAD);
                         let message = self.features.at(Place::MessageBox).map(|field| field.view.clone());
-                        let below = div()
-                            .flex_1()
-                            .flex_basis(prompt)
-                            .flex_shrink(look::GIVES_WAY)
-                            .min_h(look::SMALL_LINE)
-                            .children(foot);
+                        let below =
+                            div().flex_1().flex_basis(prompt).flex_shrink(look::GIVES_WAY).min_h(look::SMALL_LINE);
                         holds.child(page).children(message).child(below)
                     }
                     Pane::Thread => {
                         let holds = holds.child(self.features.page());
-                        if thread_over { holds } else { holds.children(self.features.page_foot(cx)).children(foot) }
+                        if thread_over { holds } else { holds.children(self.features.page_foot(cx)) }
                     }
                     Pane::Companion(companion) => {
                         let head = (!self.shows_page(pane, cx))
                             .then(|| self.head(companion, said.unwrap_or_default(), width, window, cx));
                         let view = self.workspace.view(companion).map(|held| held.view.clone());
-                        holds.children(head).child(div().flex_1().min_h_0().children(view)).children(foot)
+                        holds.children(head).child(div().flex_1().min_h_0().children(view))
                     }
                 };
                 // A page draws its own head, which takes a right click as any other pane's does, and as the

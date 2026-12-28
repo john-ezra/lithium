@@ -112,9 +112,9 @@ const HELP: &str = "\
 Usage: lithium [options]
        lithium <command> [options]
 
-Open a new thread in your last project. Every command is the leader, then a thing,
-then what to do to it. The leader is Ctrl+Space, or Ctrl+X on macOS: press it and
-pause to see the lists. Leader p p chooses a project, Leader f f searches and
+Open a new thread in your last project. Press the leader and pause to see
+Shortcuts. The default is Ctrl+Space, or Ctrl+X on macOS. Leader k opens
+Keyboard shortcuts. Leader p p chooses a project, Leader f f searches and
 Leader s q quits.
 
 Commands:

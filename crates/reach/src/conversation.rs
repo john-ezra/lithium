@@ -321,7 +321,7 @@ fn converse_with_the_test_agent(
     // Shows only once the daemon has listed its threads, which may come after the thread has opened.
     terminal.wait_for("› idle", WAIT)?;
     terminal.type_keys(DELETE).map_err(|error| format!("cannot type into the interface: {error}"))?;
-    terminal.wait_for("enter choose", WAIT)?;
+    terminal.wait_for("Delete thread", WAIT)?;
     terminal.type_keys(b"\x1b[C\r").map_err(|error| format!("cannot type into the interface: {error}"))?;
     // Drawn only once the daemon has answered that the thread is deleted, which it does once its file is gone.
     terminal.wait_for("Deleted “", WAIT)?;
@@ -363,7 +363,7 @@ fn converse_with_claude(
     for (turn, answer) in [(1, b"\x1b[C\r".as_slice()), (2, b"\x1b[C\x1b[C\r")] {
         send(&mut terminal, CALL_A_TOOL)?;
         file.wait_until("a request for permission", |thread| answered(thread) == turn - 1 && asks(thread))?;
-        terminal.wait_for("tab review", WAIT)?;
+        terminal.wait_for("Approval waiting", WAIT)?;
         terminal.type_keys(b"\t").map_err(|error| format!("cannot open review: {error}"))?;
         terminal.wait_for("Allow once", WAIT)?;
         terminal.type_keys(answer).map_err(|error| format!("cannot answer: {error}"))?;
