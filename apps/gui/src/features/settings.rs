@@ -570,7 +570,9 @@ impl Settings {
                 let values = lines.get(at + 1).filter(|_| joins(lines, at + 1));
                 self.setting(at, (name, source.as_deref()), values, marked, cx).into_any_element()
             }
-            Line::Buttons { name, .. } => self.setting(at, (name, None), Some(&lines[at]), marked, cx).into_any_element(),
+            Line::Buttons { name, .. } => {
+                self.setting(at, (name, None), Some(&lines[at]), marked, cx).into_any_element()
+            }
             Line::Status { name, said } => status(name, said, cx).into_any_element(),
             Line::Chart { columns, rows } => chart(columns, rows, cx).into_any_element(),
             Line::Said(text) if text.is_empty() => div().flex_none().h(UNIT * 2.).into_any_element(),
@@ -587,7 +589,9 @@ impl Settings {
                         (dialog::led(Some(icon), on, name.clone(), said.clone(), cx), Vec::new())
                     }
                     // A provider is on or off, and the row turns it.
-                    (Mark::Act(Act::Chose(Choice::Provider(..))), _) => (switched(valued(false), *chosen, cx), Vec::new()),
+                    (Mark::Act(Act::Chose(Choice::Provider(..))), _) => {
+                        (switched(valued(false), *chosen, cx), Vec::new())
+                    }
                     _ => (valued(*chosen), Vec::new()),
                 };
                 dialog::row(("setting", at), on, name, None, cx)
@@ -663,10 +667,7 @@ fn chart(columns: &[String], rows: &[ChartRow], cx: &App) -> Div {
     let cells = rows.iter().flat_map(|row| {
         let cells = row.cells.iter().enumerate().map(|(at, cell)| {
             let figure = |cell: Div| cell.font_family(look.mono.clone()).text_size(SMALL_CODE).font_features(tabular());
-            div()
-                .text_color(if cell == "-" { tones.note } else { tones.rest })
-                .when(at > 0, figure)
-                .child(cell.clone())
+            div().text_color(if cell == "-" { tones.note } else { tones.rest }).when(at > 0, figure).child(cell.clone())
         });
         let short = (columns.len() - row.cells.len().min(columns.len())) as u16;
         cells.chain([div().col_span(short + 1).text_color(tones.note).child(row.said.clone())])
@@ -1096,7 +1097,16 @@ impl Render for Settings {
         let asked = |question: String, field: Div, about: Option<&'static str>| {
             let question = div().px(MARGIN).line_height(LINE).child(question);
             let about = about.map(|about| dialog::beside(about, Lit::No, cx).px(MARGIN).line_height(SMALL_LINE));
-            div().flex_none().pt(UNIT).pb(UNIT * 2.).flex().flex_col().gap(UNIT * 2.).child(question).child(field).children(about)
+            div()
+                .flex_none()
+                .pt(UNIT)
+                .pb(UNIT * 2.)
+                .flex()
+                .flex_col()
+                .gap(UNIT * 2.)
+                .child(question)
+                .child(field)
+                .children(about)
         };
         let search = self.page.is_none().then(|| dialog::field(Icon::Search, &self.search, cx));
         let prompt = self.within.as_ref().and_then(|page| page.prompt(cx));

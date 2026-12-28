@@ -245,7 +245,8 @@ impl Machines {
                 match mark {
                     Some(mark) => row(mark, *chosen, name, cx),
                     None => {
-                        let unmarked = div().flex_none().h(CHOICE).px(MARGIN).flex().items_center().text_color(tones.rest);
+                        let unmarked =
+                            div().flex_none().h(CHOICE).px(MARGIN).flex().items_center().text_color(tones.rest);
                         unmarked.child(div().flex_1().min_w_0().child(name)).into_any_element()
                     }
                 }
@@ -268,7 +269,9 @@ impl Machines {
                 .flex()
                 .gap(UNIT * 4.)
                 .line_height(DETAIL)
-                .child(div().w(NAMES - dialog::set_in() + MARGIN).flex_none().text_color(tones.note).child(name.clone()))
+                .child(
+                    div().w(NAMES - dialog::set_in() + MARGIN).flex_none().text_color(tones.note).child(name.clone()),
+                )
                 .child(div().min_w_0().truncate().text_color(tones.rest).child(value.clone()))
                 .into_any_element(),
             Line::Action { mark, chosen, name } => row(mark, *chosen, div().child(name.clone()).into_any_element(), cx),
@@ -289,7 +292,14 @@ impl Machines {
                     .gap(UNIT * 2.5)
                     .text_color(colors.foreground)
                     .children(first)
-                    .child(div().flex_1().min_w_0().flex().gap(UNIT * 2.5).children(cells.map(|said| cell(said, Lit::No, cx))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .gap(UNIT * 2.5)
+                            .children(cells.map(|said| cell(said, Lit::No, cx))),
+                    )
                     .children(right.as_ref().map(|stands| parts::tag(stands.tone, cx).child(stands.text.clone())))
                     .into_any_element()
             }
@@ -302,27 +312,26 @@ impl Machines {
                 .child(text.clone())
                 .into_any_element(),
             Line::Gap => div().flex_none().h(UNIT * 2.).into_any_element(),
+            // A secret is read as it is printed and copied whole, so it sits in a well, and a click on the well copies it.
             Line::Secret { text, code } => {
-                let mono = look.mono.clone();
                 let copied = text.clone();
-                div()
+                let secret = parts::well(cx)
                     .id(("secret", at))
-                    .flex_none()
-                    .pl(dialog::set_in())
-                    .pr(MARGIN)
-                    .py(UNIT / 2.)
+                    .min_w_0()
+                    .px(UNIT * 2.)
+                    .py(UNIT)
                     .line_height(LINE)
-                    .font_family(mono)
+                    .font_family(look.mono.clone())
                     .text_size(look::CODE)
-                    .text_color(if *code { colors.foreground } else { colors.muted })
+                    .text_color(if *code { colors.foreground } else { tones.rest })
                     .cursor_pointer()
                     .child(text.clone())
                     .on_click(cx.listener(move |page, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
                         page.copied = true;
                         cx.notify();
-                    }))
-                    .into_any_element()
+                    }));
+                div().flex_none().pl(dialog::set_in()).pr(MARGIN).py(UNIT).flex().child(secret).into_any_element()
             }
         }
     }

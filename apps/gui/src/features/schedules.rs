@@ -217,7 +217,9 @@ impl Schedules {
                     let edge = if chosen { Edge::Keyed } else { Edge::Rest };
                     parts::field(edge, cx).h(CHOICE).px(UNIT * 2.5).flex().items_center().gap(UNIT * 2.)
                 };
-                let typed = |input: &Entity<InputState>| div().flex_1().min_w_0().child(Input::new(input).appearance(false).px_0());
+                let typed = |input: &Entity<InputState>| {
+                    div().flex_1().min_w_0().child(Input::new(input).appearance(false).px_0())
+                };
                 let value: AnyElement = match (field, self.input(field)) {
                     (Field::Days, _) => self.days(cx).into_any_element(),
                     (Field::Every, Some(input)) => div()

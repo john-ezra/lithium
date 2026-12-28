@@ -126,6 +126,8 @@ impl Installer {
     fn new(package: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        // The desktop says whether it is dark only after the window opens, so the look follows it as the main window's does.
+        cx.observe_window_appearance(window, |_, window, cx| look::appeared(window.appearance(), cx)).detach();
         let installer = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             installer.upgrade().is_none_or(|installer| !matches!(installer.read(cx).stage, Stage::Installing))
@@ -243,7 +245,7 @@ impl Render for Installer {
             Stage::Failed(why) => {
                 body = body
                     .child(look::heading("Setup could not finish").text_center())
-                    .child(parts::instead(why.clone(), true, cx).p_0());
+                    .child(div().flex().justify_center().child(parts::instead(why.clone(), true, cx).p_0().min_w_0()));
                 Some("Try again")
             }
             Stage::Ready { channel, installation, mise } => {

@@ -169,13 +169,7 @@ pub fn valued(on: Lit, in_force: bool, name: impl Into<SharedString>, said: impl
 /// A row's name behind the room of a mark, which holds `mark` where the row has one: the mark of the value in force,
 /// or an icon for what the row opens, which may bring more room with it. Then its name, and beside it what is said
 /// of it, as [`valued`] lays them.
-pub fn led(
-    mark: Option<Svg>,
-    on: Lit,
-    name: impl Into<SharedString>,
-    said: impl Into<SharedString>,
-    cx: &App,
-) -> Div {
+pub fn led(mark: Option<Svg>, on: Lit, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .flex()
         .items_center()
