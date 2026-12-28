@@ -23,7 +23,7 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, Pixels, Rems, SharedString, StatefulInteractiveElement,
     StyleRefinement, Styled, StyledText, div, px, rems,
 };
-use gpui_base::text::CodeBlock;
+use gpui_base::{SelectableText, text::CodeBlock};
 use gpui_component::text::{TextView, TextViewState, TextViewStyle};
 use lithium_client::comments;
 use lithium_client::conversation::steps::{self, Fold, Run};
@@ -196,7 +196,7 @@ pub(super) fn foot(waiting: &[Waiting], drawing: &Drawing, cx: &mut Context<Conv
         message(Lit::No, waiting.edited, cx)
             .text_color(muted)
             .children(waiting.sent_by.clone().map(|sender| sent_by(sender, Lit::No, cx)))
-            .children((!waiting.said.is_empty()).then(|| div().child(waiting.said.clone())))
+            .children(prompt(waiting.message.id, waiting.said.clone(), drawing, cx))
             .children(carried)
             .children(word)
     });
@@ -250,10 +250,9 @@ fn body(
         ItemKind::UserMessage => {
             let lit = drawing.lit(Mark::Message(item.id));
             let sender = words::sent_by(thread, item, one_line).map(|sender| sent_by(sender, lit, cx));
-            let typed = comments::shown(&item.text);
             message(lit, false, cx)
                 .children(sender)
-                .children((!typed.is_empty()).then(|| div().child(found_in(typed, item.id, drawing, cx))))
+                .children(prompt(item.id, comments::shown(&item.text), drawing, cx))
                 .children(attached(item, drawing, cx))
                 .into_any_element()
         }
@@ -368,11 +367,15 @@ fn language(block: &CodeBlock) -> Option<SharedString> {
     block.lang().filter(|language| !language.is_empty())
 }
 
-/// A message's text, with what find found in it marked.
-fn found_in(text: String, id: ItemId, drawing: &Drawing, cx: &Context<Conversation>) -> StyledText {
+/// Replies register for selection during paint. Prompts must join them then to keep a drag in reading order.
+fn prompt(id: ItemId, text: String, drawing: &Drawing, cx: &App) -> Option<Div> {
+    if text.is_empty() {
+        return None;
+    }
     let found = drawing.find.in_message(id);
     let marks = found.into_iter().map(|(range, stepped)| (range, marked(stepped, cx)));
-    StyledText::new(text).with_highlights(marks.collect::<Vec<_>>())
+    let text = SelectableText::new(("prompt", id.0), text).in_paint_order().highlights(marks);
+    Some(div().cursor_text().child(text))
 }
 
 /// The oldest request still open about the call, which shows in the call's place.
