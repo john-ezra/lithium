@@ -102,10 +102,7 @@ impl Git {
             }
         };
         let remote_head = remote.as_deref().map(|remote| format!("refs/remotes/{remote}/HEAD"));
-        let remote_branch = remote
-            .as_deref()
-            .filter(|_| read.upstream.is_none())
-            .map(|remote| format!("refs/remotes/{remote}/{branch}"));
+        let remote_branch = remote.as_deref().map(|remote| format!("refs/remotes/{remote}/{branch}"));
         if let Some(reference) = &remote_head {
             push_unique(reference.clone());
         }
@@ -322,6 +319,7 @@ impl Git {
         // A hook may print as much as it likes, which is the user's to read in his own terminal, not the daemon's.
         let committed = self.output(folder, Purpose::Act, PRINTED, committing).await?;
         ran(committed).succeeded("Git would not commit")?;
+        self.file_index.invalidate(folder);
         let head = self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "HEAD"]).await?;
         Ok(Some(head.succeeded("Git cannot say which commit it made")?.value().to_owned()))
     }
@@ -388,6 +386,7 @@ impl Git {
     pub(crate) async fn switch_to_new(&self, folder: &Path, name: &str) -> Result<(), String> {
         let switching = ["switch", "--quiet", "-c", name];
         self.run(folder, Purpose::Act, PRINTED, switching).await?.succeeded("Git would not make the branch")?;
+        self.file_index.invalidate(folder);
         Ok(())
     }
 
@@ -403,6 +402,9 @@ impl Git {
     }
 
     pub(super) async fn primary_url(&self, folder: &Path) -> Option<String> {
+        if !super::in_repository(folder) && !folder.join("HEAD").is_file() {
+            return None;
+        }
         let asked = ["config", "--show-scope", "-z", "--get-regexp", r"^remote\..*\.url$"];
         let read = self.run(folder, Purpose::Read, PRINTED, asked).await.ok()?;
         if read.code == Some(0) {
@@ -410,10 +412,11 @@ impl Git {
             if in_repo {
                 return url;
             }
+            // Fallback only when remote URLs come solely from outside local/worktree config (e.g. includeIf/global).
+            let remote = self.primary_remote(folder).await?;
+            return self.setting(folder, &format!("remote.{remote}.url")).await;
         }
-        // Fallback for legacy `.git/remotes/` or remote URLs defined only outside local/worktree config.
-        let remote = self.primary_remote(folder).await?;
-        self.setting(folder, &format!("remote.{remote}.url")).await
+        None
     }
 
     pub(crate) async fn default_branch(&self, folder: &Path, remote: &str) -> Option<String> {
@@ -600,6 +603,9 @@ impl Git {
             self.output(folder, Purpose::Reach, PRINTED, ["pull", "--ff-only", "--no-stat", "--quiet"]).await?;
         ran(pulled).succeeded("git pull failed")?;
         let after = self.run(folder, Purpose::Read, PRINTED, ["rev-parse", "HEAD"]).await?.value().to_owned();
+        if before != after {
+            self.file_index.invalidate(folder);
+        }
         Ok(PullOutcome { moved: before != after, branch, upstream })
     }
 }
@@ -703,9 +709,9 @@ fn numstat(listed: &str) -> Vec<ChangedFile> {
         .collect()
 }
 
-/// Parses `git config --show-scope -z --get-regexp '^remote\..*\.url$'`. Keeps the last URL per remote in config
-/// order, prefers `origin` then the first remote, and notes whether any entry came from local or worktree config so a
-/// non-repository folder never reads a global remote.
+/// Parses `git config --show-scope -z --get-regexp '^remote\..*\.url$'`. Keeps the last URL per remote, prefers
+/// `origin` then the alphabetically first remote (matching `git remote`), and notes whether any entry came from local
+/// or worktree config so a non-repository folder never reads a global remote.
 fn primary_remote_url(listed: &str) -> (bool, Option<String>) {
     let mut in_repo = false;
     let mut remotes: Vec<(&str, &str)> = Vec::new();
@@ -725,7 +731,8 @@ fn primary_remote_url(listed: &str) -> (bool, Option<String>) {
             remotes.push((name, value));
         }
     }
-    let chosen = remotes.iter().find(|(name, _)| *name == "origin").or_else(|| remotes.first());
+    let chosen =
+        remotes.iter().find(|(name, _)| *name == "origin").or_else(|| remotes.iter().min_by_key(|(name, _)| *name));
     let url = chosen.map(|(_, url)| *url).filter(|url| !url.is_empty()).map(str::to_owned);
     (in_repo, url)
 }
@@ -900,19 +907,38 @@ mod tests {
             primary_remote_url("global\0remote.origin.url\nhttps://global.example/a/b.git\0"),
             (false, Some("https://global.example/a/b.git".to_owned())),
         );
+        // Without `origin`, alphabetical remote order matches `git remote` even when `upstream` appears first.
+        assert_eq!(
+            primary_remote_url(concat!(
+                "local\0remote.upstream.url\nhttps://example.com/org/upstream.git\0",
+                "local\0remote.fork.url\nhttps://example.com/org/fork.git\0",
+            )),
+            (true, Some("https://example.com/org/fork.git".to_owned())),
+        );
 
         let directory = TestDirectory::new();
         let plain = directory.beside("plain");
         let repo = directory.beside("repo");
+        let multi = directory.beside("multi");
         std::fs::create_dir_all(&plain).unwrap();
         std::fs::create_dir_all(&repo).unwrap();
-        let (plain, repo) = (lithium_protocol::canonical(plain).unwrap(), lithium_protocol::canonical(repo).unwrap());
+        std::fs::create_dir_all(&multi).unwrap();
+        let (plain, repo, multi) = (
+            lithium_protocol::canonical(plain).unwrap(),
+            lithium_protocol::canonical(repo).unwrap(),
+            lithium_protocol::canonical(multi).unwrap(),
+        );
         git(&repo, &["init", "--quiet", "--initial-branch=main"]);
         git(&repo, &["remote", "add", "my.dot.remote", "https://github.com/owner/dotted.git"]);
+        git(&multi, &["init", "--quiet", "--initial-branch=main"]);
+        git(&multi, &["remote", "add", "upstream", "https://github.com/owner/upstream.git"]);
+        git(&multi, &["remote", "add", "fork", "https://github.com/owner/fork.git"]);
 
         let git_runs = Git::with_settings("/dev/null");
         assert_eq!(git_runs.primary_url(&plain).await, None);
         assert_eq!(git_runs.primary_url(&repo).await.as_deref(), Some("https://github.com/owner/dotted.git"));
+        assert_eq!(git_runs.primary_remote(&multi).await.as_deref(), Some("fork"));
+        assert_eq!(git_runs.primary_url(&multi).await.as_deref(), Some("https://github.com/owner/fork.git"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

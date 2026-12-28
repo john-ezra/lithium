@@ -15,7 +15,7 @@ const MOST_FOUND: usize = 80;
 
 const CACHE_CAPACITY: usize = 8;
 
-const CACHE_TTL: Duration = Duration::from_secs(5);
+const CACHE_TTL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FolderStamp {
@@ -24,10 +24,34 @@ struct FolderStamp {
 }
 
 impl FolderStamp {
-    fn read(folder: &Path) -> Self {
+    fn read(folder: &Path, git_index: Option<&Path>) -> Self {
         let modified = |path: &Path| std::fs::metadata(path).ok().and_then(|meta| meta.modified().ok());
-        Self { folder: modified(folder), git_index: modified(&folder.join(".git").join("index")) }
+        Self { folder: modified(folder), git_index: git_index.and_then(modified) }
     }
+}
+
+/// Walks up from `folder` to find the repository's `.git` directory or linked worktree `gitdir:` pointer and returns
+/// its `index` path.
+fn resolve_git_index(folder: &Path) -> Option<PathBuf> {
+    for ancestor in folder.ancestors() {
+        let dot_git = ancestor.join(".git");
+        let Ok(meta) = std::fs::metadata(&dot_git) else { continue };
+        if meta.is_dir() {
+            return Some(dot_git.join("index"));
+        }
+        if meta.is_file() {
+            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let gitdir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+            if gitdir.is_empty() {
+                return None;
+            }
+            let gitdir = Path::new(gitdir);
+            let resolved = if gitdir.is_absolute() { gitdir.to_path_buf() } else { ancestor.join(gitdir) };
+            return Some(resolved.join("index"));
+        }
+        return None;
+    }
+    None
 }
 
 struct IndexedEntry {
@@ -91,6 +115,7 @@ impl FileIndex {
 
 struct CachedIndex {
     index: Arc<FileIndex>,
+    git_index: Option<PathBuf>,
     stamp: FolderStamp,
     built_at: Instant,
     last_used: Instant,
@@ -98,69 +123,102 @@ struct CachedIndex {
 
 #[derive(Default)]
 struct CacheState {
+    generation: u64,
     entries: HashMap<PathBuf, CachedIndex>,
     in_flight: HashMap<PathBuf, watch::Receiver<Option<Arc<FileIndex>>>>,
 }
 
-/// Short-TTL, stat-validated, singleflight cache of folder listings shared across `@` autocomplete keystrokes.
+struct ClearInFlight {
+    state: Arc<Mutex<CacheState>>,
+    folder: Option<PathBuf>,
+}
+
+impl Drop for ClearInFlight {
+    fn drop(&mut self) {
+        if let Some(folder) = self.folder.take()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.in_flight.remove(&folder);
+        }
+    }
+}
+
+/// Bounded, singleflight cache of folder listings shared across `@` autocomplete keystrokes. Validates entries against
+/// the folder's root mtime and the repository's resolved `.git/index` mtime (including linked worktrees and repo
+/// subdirectories), invalidates explicitly on Git mutations, and bounds stale untracked subdirectory changes by a short
+/// TTL.
 #[derive(Default)]
 pub(crate) struct Cache {
-    state: Mutex<CacheState>,
+    state: Arc<Mutex<CacheState>>,
 }
 
 impl Cache {
+    pub(crate) fn invalidate(&self, folder: &Path) {
+        let mut state = self.state.lock().expect("file index cache is consistent");
+        state.generation = state.generation.wrapping_add(1);
+        state.entries.retain(|cached, _| !cached.starts_with(folder) && !folder.starts_with(cached));
+    }
+
     async fn get_or_build(&self, git: &Git, folder: &Path) -> Arc<FileIndex> {
-        let stamp = FolderStamp::read(folder);
+        let candidate = {
+            let state = self.state.lock().expect("file index cache is consistent");
+            let now = Instant::now();
+            state
+                .entries
+                .get(folder)
+                .filter(|cached| now.saturating_duration_since(cached.built_at) < CACHE_TTL)
+                .map(|cached| (cached.index.clone(), cached.git_index.clone(), cached.stamp))
+        };
+        if let Some((index, git_index, expected)) = candidate
+            && FolderStamp::read(folder, git_index.as_deref()) == expected
+        {
+            if let Some(cached) = self.state.lock().expect("file index cache is consistent").entries.get_mut(folder) {
+                cached.last_used = Instant::now();
+            }
+            return index;
+        }
         let mut rx = {
             let mut state = self.state.lock().expect("file index cache is consistent");
-            let now = Instant::now();
-            if let Some(cached) = state.entries.get_mut(folder)
-                && now.saturating_duration_since(cached.built_at) < CACHE_TTL
-                && cached.stamp == stamp
-            {
-                cached.last_used = now;
-                return cached.index.clone();
-            }
             if let Some(running) = state.in_flight.get(folder) {
                 running.clone()
             } else {
                 let (tx, rx) = watch::channel(None);
+                let start_generation = state.generation;
                 state.in_flight.insert(folder.to_path_buf(), rx.clone());
+                let state_arc = Arc::clone(&self.state);
                 let git_owned = git.clone();
                 let folder_owned = folder.to_path_buf();
                 // Run in its own task so an overtaken keystroke does not abort the shared listing build.
                 tokio::spawn(async move {
-                    struct ClearInFlight {
-                        git: Git,
-                        folder: PathBuf,
-                    }
-                    impl Drop for ClearInFlight {
-                        fn drop(&mut self) {
-                            let mut state = self.git.file_index().state.lock().expect("file index cache is consistent");
-                            state.in_flight.remove(&self.folder);
-                        }
-                    }
-                    let _clear = ClearInFlight { git: git_owned.clone(), folder: folder_owned.clone() };
+                    let mut clear = ClearInFlight { state: Arc::clone(&state_arc), folder: Some(folder_owned.clone()) };
+                    let git_index = resolve_git_index(&folder_owned);
+                    let stamp = FolderStamp::read(&folder_owned, git_index.as_deref());
                     let index = Arc::new(build_index(&git_owned, &folder_owned).await);
                     {
-                        let mut state = git_owned.file_index().state.lock().expect("file index cache is consistent");
-                        state.in_flight.remove(&folder_owned);
-                        let built_at = Instant::now();
-                        state.entries.retain(|_, entry| built_at.saturating_duration_since(entry.built_at) < CACHE_TTL);
-                        if !state.entries.contains_key(&folder_owned)
-                            && state.entries.len() >= CACHE_CAPACITY
-                            && let Some(oldest) = state
-                                .entries
-                                .iter()
-                                .min_by_key(|(_, entry)| entry.last_used)
-                                .map(|(key, _)| key.clone())
-                        {
-                            state.entries.remove(&oldest);
+                        let mut state = state_arc.lock().expect("file index cache is consistent");
+                        if let Some(key) = clear.folder.take() {
+                            state.in_flight.remove(&key);
                         }
-                        state.entries.insert(
-                            folder_owned,
-                            CachedIndex { index: index.clone(), stamp, built_at, last_used: built_at },
-                        );
+                        if state.generation == start_generation {
+                            let built_at = Instant::now();
+                            state
+                                .entries
+                                .retain(|_, entry| built_at.saturating_duration_since(entry.built_at) < CACHE_TTL);
+                            if !state.entries.contains_key(&folder_owned)
+                                && state.entries.len() >= CACHE_CAPACITY
+                                && let Some(oldest) = state
+                                    .entries
+                                    .iter()
+                                    .min_by_key(|(_, entry)| entry.last_used)
+                                    .map(|(key, _)| key.clone())
+                            {
+                                state.entries.remove(&oldest);
+                            }
+                            state.entries.insert(
+                                folder_owned,
+                                CachedIndex { index: index.clone(), git_index, stamp, built_at, last_used: built_at },
+                            );
+                        }
                     }
                     let _ = tx.send(Some(index));
                 });
@@ -360,6 +418,7 @@ fn apart(value: &str, query: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::git;
     use crate::store::tests::TestDirectory;
 
     #[test]
@@ -368,7 +427,7 @@ mod tests {
         files.extend([
             "xa-a-a.txt".to_owned(),
             "xxa-a-x.txt".to_owned(),
-            "Café/Über.txt".to_owned(),
+            "\u{0130}/Über.txt".to_owned(),
             "README.md".to_owned(),
         ]);
         let index = FileIndex::from_files(files);
@@ -379,9 +438,9 @@ mod tests {
         assert_eq!(found[0].path, "xa-a-a.txt");
         assert_eq!(found[1].path, "xxa-a-x.txt");
 
-        // Unicode case-folding must keep `name_start` aligned to the lowered path.
+        // Lowercasing `İ` expands from 2 to 3 UTF-8 bytes (`i\u{307}`); `name_start` must align to the lowered path.
         let (found, _) = ranked(&index, "über");
-        assert_eq!(found.first().map(|entry| entry.path.as_str()), Some("Café/Über.txt"));
+        assert_eq!(found.first().map(|entry| entry.path.as_str()), Some("\u{0130}/Über.txt"));
 
         // More than 80 matches must return the exact lowest-scoring / lexicographically first 80 with truncated=true.
         let (found, truncated) = ranked(&index, "dir/file_");
@@ -393,20 +452,32 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn cache_refreshes_immediately_when_a_file_is_added_to_the_folder() {
+    async fn cache_resolves_linked_worktree_subdirectories_and_refreshes_on_git_mutation() {
         let directory = TestDirectory::new();
-        let folder = directory.beside("files-cache");
-        std::fs::create_dir_all(&folder).unwrap();
-        let folder = lithium_protocol::canonical(folder).unwrap();
-        std::fs::write(folder.join("first.txt"), "one\n").unwrap();
-        let git = Git::with_settings("/dev/null");
+        let root = directory.beside("worktree-cache");
+        let main_repo = root.join("main");
+        std::fs::create_dir_all(main_repo.join("sub")).unwrap();
+        let root = lithium_protocol::canonical(root).unwrap();
+        let (main_repo, worktree) = (root.join("main"), root.join("wt"));
+        git(&main_repo, &["init", "--quiet", "--initial-branch=main"]);
+        git(&main_repo, &["config", "user.name", "Test"]);
+        git(&main_repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(main_repo.join("sub/first.txt"), "one\n").unwrap();
+        git(&main_repo, &["add", "."]);
+        git(&main_repo, &["commit", "--quiet", "-m", "First"]);
+        git(&main_repo, &["worktree", "add", "--quiet", "-b", "wt", worktree.to_str().unwrap()]);
+        let sub = worktree.join("sub");
 
-        let (before, _) = find(&git, &folder, "second").await;
+        let resolved = resolve_git_index(&sub).expect("linked worktree subdir should resolve git index");
+        assert!(resolved.is_file(), "expected existing worktree index file at {}", resolved.display());
+
+        let git_runs = Git::with_settings("/dev/null");
+        let (before, _) = find(&git_runs, &sub, "second").await;
         assert!(before.is_empty());
 
-        std::thread::sleep(Duration::from_millis(15));
-        std::fs::write(folder.join("second.txt"), "two\n").unwrap();
-        let (after, _) = find(&git, &folder, "second").await;
+        std::fs::write(sub.join("second.txt"), "two\n").unwrap();
+        git_runs.commit_changes(&sub, "Add second", "", None).await.unwrap();
+        let (after, _) = find(&git_runs, &sub, "second").await;
         assert_eq!(after.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(), ["second.txt"]);
     }
 }

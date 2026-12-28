@@ -133,6 +133,7 @@ impl Git {
         let checkout = checkout.into_iter().chain(["--".to_owned()]);
         let checked_out = self.run(folder, Purpose::Reach, PRINTED, checkout).await?;
         checked_out.succeeded(&format!("Git would not switch to {branch}"))?;
+        self.file_index.invalidate(folder);
         Ok(())
     }
 

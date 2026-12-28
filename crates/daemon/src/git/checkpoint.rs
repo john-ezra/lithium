@@ -120,6 +120,7 @@ impl Git {
                 .map_err(|error| format!("the daemon could not make the thread's folder again: {error}"))
         };
         let put_back_index = async || {
+            self.file_index.invalidate(folder);
             remade()?;
             run(vec!["reset", "--quiet", "--", "."]).await?.succeeded("Git cannot put the index back")?;
             Ok::<(), String>(())
