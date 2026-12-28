@@ -20,8 +20,8 @@ use crate::pictures::Pictures;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, HighlightStyle, Hsla, ImageCacheError, ImageSource,
-    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, StyleRefinement,
-    Styled, StyledText, div, px, rems,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Rems, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, StyledText, div, px, rems,
 };
 use gpui_base::text::CodeBlock;
 use gpui_component::text::{TextView, TextViewState, TextViewStyle};
@@ -129,15 +129,15 @@ impl Rows {
         let mut blocks: Vec<AnyElement> = Vec::new();
         if let Some((run, opened)) = &place.run {
             let line = run_line(run, *opened, drawing, cx);
-            let head = (*opened && shown).then(|| div().pl(UNDER).child(body(item, said, false, drawing, cx)));
+            let head = (*opened && shown).then(|| div().pl(under_run()).child(body(item, said, false, drawing, cx)));
             blocks.push(div().child(line).children(head).into_any_element());
         } else if shown && place.in_run {
-            blocks.push(div().pl(UNDER).child(body(item, said, true, drawing, cx)).into_any_element());
+            blocks.push(div().pl(under_run()).child(body(item, said, true, drawing, cx)).into_any_element());
         } else if shown {
             blocks.push(body(item, said, false, drawing, cx));
         }
         if let Some(hanging) = gallery::returned_at(at, drawing.thread, drawing.folding) {
-            let indent = STEPS + ROW_WORDS + if place.in_run { UNDER } else { px(0.) };
+            let indent = steps_side() + ROW_WORDS + if place.in_run { under_run() } else { px(0.) };
             let pictures = div().pl(indent).child(gallery::draw(&hanging, drawing, cx));
             let together = div().flex().flex_col().gap(UNIT * 2.).children(blocks.pop()).child(pictures);
             blocks.push(together.into_any_element());
@@ -160,10 +160,14 @@ impl Rows {
 
 /// How far the lines of the agent's steps stand in from the lane's edge: a row's side short of [`INSET`], so that
 /// their icons stand in line with what is read above and under them.
-const STEPS: Pixels = px(6.);
+pub(super) fn steps_side() -> Pixels {
+    INSET - ROW_SIDE
+}
 
-/// How far the steps of an open run stand in under its line: under its words.
-const UNDER: Pixels = px(24.);
+/// How far the steps of an open run stand in under its line: their icons under its words.
+fn under_run() -> Pixels {
+    ROW_WORDS - ROW_SIDE
+}
 
 /// The block a message of the user's is read in: where typing goes, in a hairline. `edited`, its edge is that of what
 /// has the keys, since the message box holds it.
@@ -235,7 +239,7 @@ fn body(
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
     let thread = drawing.thread;
-    let step = |line: AnyElement| div().px(STEPS).child(line).into_any_element();
+    let step = |line: AnyElement| div().px(steps_side()).child(line).into_any_element();
     match item.kind {
         ItemKind::UserMessage if item.requests_compaction() => {
             note(words::note(item, one_line).unwrap_or_default(), None, cx).into_any_element()
@@ -303,6 +307,9 @@ fn sent_by(sender: String, cx: &App) -> Div {
     div().text_size(SMALL).line_height(SMALL_LINE).italic().text_color(Look::global(cx).tones.note).child(sender)
 }
 
+/// The room between two paragraphs of what is read, as the kit takes it.
+const PARAGRAPHS: Rems = rems(0.625);
+
 /// The Markdown of a reply or a thought as the look reads it: paragraphs a little apart, code in a line of text on a
 /// chip, a block of code as a card, a list's marks and a quote quiet, and a table in a block's corners.
 fn read(view: TextView, cx: &App) -> TextView {
@@ -310,7 +317,7 @@ fn read(view: TextView, cx: &App) -> TextView {
     let (colors, tones) = (look.colors, look.tones);
     let chip = HighlightStyle { background_color: Some(tones.chosen), ..HighlightStyle::default() };
     let style = TextViewStyle::default()
-        .paragraph_gap(rems(0.625))
+        .paragraph_gap(PARAGRAPHS)
         .heading_font_size(|level, _| look::reading_heading(level))
         .code_block(code::block(cx))
         .inline_code(chip)
@@ -661,7 +668,7 @@ fn run_line(run: &Run, opened: bool, drawing: &Drawing, cx: &mut Context<Convers
         thought.text_color(muted).child(under)
     });
     div()
-        .px(STEPS)
+        .px(steps_side())
         .child(row)
         .children(under)
         .id(("run", head.0))
@@ -677,7 +684,7 @@ fn fold_line(fold: &Fold, opened: bool, drawing: &Drawing, cx: &mut Context<Conv
     let under = fold.under;
     let line = Line::new(drawing.lit(Mark::Fold(under)), opened, false, cx);
     div()
-        .px(STEPS)
+        .px(steps_side())
         .child(line.row(Line::fold(opened), cx).child(line.said(&fold.label())))
         .id(("fold", under.0))
         .cursor_pointer()

@@ -4,10 +4,10 @@
 
 use super::Conversation;
 use super::choosing::Mark;
-use super::rows::{Drawing, Line};
+use super::rows::{Drawing, Line, steps_side};
 use crate::daemons::Daemons;
 use crate::feature::Ask;
-use crate::look::{EMPHASIS, INSET, LINE, Look, SMALL, SMALL_LINE, TEXT, UNIT, one_line};
+use crate::look::{EMPHASIS, LINE, Look, SMALL, SMALL_LINE, TEXT, UNIT, one_line};
 use crate::parts::{self, Icon, Lit};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -42,7 +42,7 @@ pub(super) fn group(tasks: &[u32], opened: bool, drawing: &Drawing, cx: &mut Con
         .cursor_pointer()
         .on_click(cx.listener(move |conversation, _, _, cx| conversation.toggle_group(lead, cx)));
     let members = cards.map(|cards| div().flex().flex_col().gap(UNIT * 2.).children(cards));
-    let head = div().px(INSET - parts::ROW_SIDE).child(head);
+    let head = div().px(steps_side()).child(head);
     div().flex().flex_col().gap(UNIT * 2.).child(head).children(members).into_any_element()
 }
 
