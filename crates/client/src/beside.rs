@@ -5,7 +5,7 @@
 
 use crate::agents::{listed_title, thread_title};
 use crate::data::{ItemKind, Thread, ThreadId, ThreadState};
-use crate::keys::{Command, Hint, entry_of};
+use crate::keys::Hint;
 use crate::machine::{Machine, ThreadAt};
 use crate::page_bar;
 use crate::standing::{ThreadStanding, waiting};
@@ -130,7 +130,7 @@ pub fn asking(thread: &Thread, down: bool) -> bool {
     !down && thread.state() == ThreadState::Asking
 }
 
-/// What a pane whose conversation is there to read is doing, as its keys line names its keys.
+/// The state of a read-only conversation pane.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Doing {
     /// Whether the library holds its thread, which Enter opens as the page's.
@@ -138,22 +138,15 @@ pub struct Doing {
     /// Whether the conversation is away from its end, and whether it scrolls.
     pub away: bool,
     pub scrolls: bool,
-    /// Whether it has steps to choose among.
-    pub steps: bool,
 }
 
-/// The pane's keys, in the order its keys line names them, where nothing is open on it that names its own. `named`
-/// names a command's key as doing what it says, where the key works.
-pub fn hints(doing: Doing, named: impl Fn(Command, &'static str) -> Option<Hint>) -> Vec<Hint> {
-    let key = |command| named(command, entry_of(command).hint);
+/// The local keys of a conversation pane when no review or menu has focus.
+pub fn hints(doing: Doing) -> Vec<Hint> {
     let hints = [
         doing.held.then(|| Hint::own("enter", "open thread")),
         Some(Hint::own("esc", "close")),
         doing.away.then(|| Hint::own("ctrl+end", "latest")),
         doing.scrolls.then(|| Hint::own("pgup pgdn", "scroll")),
-        doing.steps.then(|| key(Command::Steps)).flatten(),
-        key(Command::Threads),
-        key(Command::NextPane),
     ];
     hints.into_iter().flatten().collect()
 }

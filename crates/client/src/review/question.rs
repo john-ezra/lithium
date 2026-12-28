@@ -317,29 +317,22 @@ pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
             [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(BACK)]
         }
     };
-    hints.into_iter().flatten().chain((!call.writing()).then_some(STOP_TURN)).collect()
+    let mut hints: Vec<_> = hints.into_iter().flatten().collect();
+    if !call.writing() {
+        if let Some(question) = call.question(questions)
+            && call.mark() != Some(question.choices.len())
+        {
+            let count = (question.choices.len() + 1).min(9);
+            let key = if count == 1 { "1".into() } else { format!("1-{count}").into() };
+            hints.push(Hint { key, ..Hint::own("", "move to answer") });
+        }
+        hints.push(STOP_TURN);
+    }
+    hints
 }
 
 const BACK: Hint = Hint::own("esc", "back");
 const STOP_TURN: Hint = Hint::own(crate::keys::DISCARD, "stop turn");
-
-/// Every set [`hints`] can give for these questions, so that room can be kept for the widest.
-pub fn hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
-    let single = single(questions);
-    let tab = (!single).then(|| Hint::own("⇆", "tab"));
-    let set = |hints: [Option<Hint>; 4]| hints.into_iter().flatten().collect::<Vec<_>>();
-    let choosing =
-        |does| set([tab.clone(), Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", does)), Some(BACK)]);
-    let mut sets: Vec<Vec<Hint>> = ["write", "toggle", "submit", "confirm"].into_iter().map(choosing).collect();
-    for does in ["submit", "done", "confirm"] {
-        sets.push(set([tab.clone(), Some(Hint::own("enter", does)), Some(BACK), None]));
-    }
-    sets.push(set([tab.clone(), Some(Hint::own("enter", "submit")), Some(BACK), None]));
-    for hints in &mut sets {
-        hints.push(STOP_TURN);
-    }
-    sets
-}
 
 /// The words of a reply: the labels of the choices picked, or what the user wrote, each made one line by `one_line`.
 pub fn reply_words(question: &Question, reply: &Reply, one_line: impl Fn(&str) -> String) -> String {
