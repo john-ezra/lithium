@@ -1193,10 +1193,16 @@ async fn shared_provider_defaults_keep_existing_native_choices_until_reset() {
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["model"].clone()
     };
     let work = second.home().join(".claude-work/settings.json");
-    until("the new account follows the group", || model(&work) == "opus");
-    assert_eq!(model(&native), "sonnet");
-    let primary = member.workspace().await.accounts.into_iter().find(|a| a.id == "claude").unwrap();
-    let before = primary.preferences.into_iter().find(|p| p.key == ProviderSetting::Model).unwrap();
+    // The files are written before the change is listed, and an edit made from an earlier listing is refused.
+    let before = crate::client::until("listed the group's model", async || {
+        let primary = member.workspace().await.accounts.into_iter().find(|a| a.id == "claude")?;
+        primary
+            .preferences
+            .into_iter()
+            .find(|p| p.key == ProviderSetting::Model && p.default.as_deref() == Some("opus"))
+    })
+    .await;
+    assert_eq!((model(&work), model(&native)), ("opus".into(), "sonnet".into()));
     member.call(edit(before, PreferenceEdit::Inherit)).await.unwrap();
     assert_eq!(model(&native), "opus");
     let attribution = |path: &Path| {

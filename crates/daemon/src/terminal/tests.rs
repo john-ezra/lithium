@@ -339,8 +339,9 @@ async fn a_history_taken_up_shows_a_sequence_split_across_a_write_afresh_as_it_w
     let (following, feed) = terminal.open(SIZE);
     let mut watching = Watching::new(feed).await;
 
+    // Job control can have macOS's sh print an error as it starts a command, here into the middle of the sequence.
     following.type_in(
-        b"printf '\\033[3'; : > half; while [ ! -e go ]; do sleep 0.01; done; printf '1mred\\033[m done.\\n'\r",
+        b"set +m; printf '\\033[3'; : > half; while [ ! -e go ]; do sleep 0.01; done; printf '1mred\\033[m done.\\n'\r",
         false,
     );
     let half = scratch.folder.join("half");
