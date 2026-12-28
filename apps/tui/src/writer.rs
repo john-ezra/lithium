@@ -3,7 +3,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog;
 use crate::dialogs::{Dialog, DialogOutcome, DialogSurroundings};
 use crate::feature::{Answer, Ask, Context, Feature, SaidIn};
-use crate::fit::{cut_end, one_line, shown_reason, wrapped};
+use crate::fit::{one_line, shown_reason, wrapped};
 use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
@@ -23,6 +23,7 @@ use opentui::prelude::*;
 pub struct WriterPage {
     pub view: View,
     title: Text,
+    switcher: crate::settings::MachinePicker,
     rows: View,
     keys: Text,
     pub named: KeysLine,
@@ -30,6 +31,7 @@ pub struct WriterPage {
     models: Catalog,
     /// The machine and the offers as it last took the writer from them.
     drawn: (Machine, Revision),
+    on: Machine,
     offers: Offers,
     machine: Option<String>,
     window: Window<usize>,
@@ -41,23 +43,30 @@ impl WriterPage {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let keys = Text::new(app, "").wrap(WrapMode::None);
-        let view = dialog::content(app, &title, None, &rows, &keys);
+        let switcher = crate::settings::MachinePicker::new(app, clicks);
+        let view = dialog::content(app, &title, Some(&switcher.label), &rows, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
             view,
             title,
+            switcher,
             rows,
             keys,
             named,
             picker: WriterPicker::default(),
             models,
             drawn: (Machine::HERE, Revision::default()),
+            on: Machine::HERE,
             offers,
             machine: None,
             window,
             room: room.clone(),
         }
+    }
+
+    pub fn on_machine(&mut self, on: Machine) {
+        self.on = on;
     }
 
     fn show(&mut self, app: &App, on: Machine, told: Option<WriterOffer>, machine: Option<String>) {
@@ -79,11 +88,19 @@ impl WriterPage {
 
     pub fn draw(&mut self, app: &App) {
         let theme = app.theme();
-        dialog::apply_theme(app, &self.title, None, &self.keys);
+        dialog::apply_theme(app, &self.title, Some(&self.switcher.label), &self.keys);
         let (width, height) = self.room.size();
         let inside = usize::from(width).saturating_sub(2);
-        self.title.set_text(cut_end(app, &self.picker.title(self.machine.as_deref()), inside));
-        self.keys.set_text(self.named.row(app, self.picker.hints(&self.models), usize::from(width)));
+        self.title.set_text(self.picker.title(None));
+        self.switcher.draw(app, self.machine.as_deref().filter(|_| self.picker.on() != Machine::HERE), true, inside);
+        if self.switcher.waiting(app, &self.rows, &self.keys, &self.named, width) {
+            return;
+        }
+        self.keys.set_text(self.named.row(
+            app,
+            self.switcher.hints(self.picker.hints(&self.models)),
+            usize::from(width),
+        ));
         let accounts = self.offers.accounts(self.picker.on());
         let mut lines = Vec::new();
         for row in self.picker.rows(&self.models, &accounts) {
@@ -116,7 +133,8 @@ impl Dialog for WriterPage {
     }
 
     fn shown(&mut self, app: &App, around: &mut dyn DialogSurroundings) {
-        let on = around.on();
+        let on = self.on;
+        self.switcher.connect(app, on, around);
         let told = around.writer(on);
         let machine = around.machine_named(app, on);
         self.show(app, on, told, machine);
@@ -127,7 +145,10 @@ impl Dialog for WriterPage {
         }
     }
 
-    fn key(&mut self, app: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+    fn key(&mut self, app: &App, key: &KeyEvent, back: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
+        if let Some(outcome) = self.switcher.key(key, back) {
+            return outcome;
+        }
         let on = self.picker.on();
         if key.matches(STAR)
             && let Some((on, agent, id)) = self.picker.starring()
@@ -184,7 +205,11 @@ impl Feature for WriterPage {
     fn refresh(&mut self, app: &App, cx: &mut dyn Context) -> bool {
         let on = self.picker.on();
         let now = (on, self.offers.revision());
-        if now == self.drawn || !cx.model().has_keys() {
+        if !cx.model().has_keys() {
+            return false;
+        }
+        let changed = self.switcher.follow(app, on, cx);
+        if now == self.drawn && !changed {
             return false;
         }
         if let Some(told) = self.offers.of(on).and_then(|offered| offered.writer)
@@ -209,7 +234,7 @@ mod tests {
         let (app, sent) = showing(100, 24, earlier());
         let writers = vec!["claude".to_owned(), "codex".to_owned()];
         app.proxy().send(WorkspaceUpdate::Writer { writer: None, writers }).unwrap();
-        in_settings(&app, &["Providers", "This machine", "Text generation model"]);
+        in_settings(&app, &["This machine", "Providers", "Text generation model"]);
         mark(&app, "codex");
         app.press("enter");
         settled(&app);

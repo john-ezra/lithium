@@ -1008,7 +1008,9 @@ impl Screen {
                         }
                         self.back_to_settings(app);
                     }
-                    self.drive(app, DialogKind::Settings, |dialogs, _| dialogs.settings.navigate(target));
+                    self.drive(app, DialogKind::Settings, |dialogs, around| {
+                        dialogs.settings.navigate(target, &around.model())
+                    });
                     return Some(Some(PointerAction::Marked));
                 }
                 Some(self.dialogs.borrow_mut().get_mut(kind).point(app, row))
@@ -1904,8 +1906,12 @@ impl Screen {
         let dialogs = self.dialogs.borrow();
         let section = dialog.and_then(|kind| dialogs.settings_section(kind, self.cover.under_search()));
         let placement = match dialog {
-            Some(DialogKind::Settings) => dialogs.settings.navigation.placement(app, None),
-            _ if section.is_some() => dialogs.settings.navigation.placement(app, section),
+            Some(DialogKind::Settings) => dialogs.settings.navigation.placement(app, None, true),
+            _ if section.is_some() => dialogs.settings.navigation.placement(
+                app,
+                section.map(|page| page.root(dialogs.settings.remote())),
+                section != Some(crate::settings::Section::SourceControl),
+            ),
             Some(DialogKind::Search | DialogKind::Keys) => dialog::Placement::Center,
             Some(DialogKind::Large) => dialog::Placement::FullScreen,
             _ => dialog::Placement::Top,

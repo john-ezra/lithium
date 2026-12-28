@@ -53,9 +53,9 @@ fn build_listing(confirmed: u64, state: ThreadState, current: bool) -> GroupUpda
 fn a_remote_approval_rings_only_when_the_owner_reports_it_through_the_hub() {
     let (app, machines, _) = among(104, 24, thread_page(earlier()), &["Desk", "Build"], |_| Machine::HERE);
     let owner = machines.named("Build").unwrap();
-    in_settings(&app, &["Interface"]);
+    in_settings(&app, &["This machine", "Interface"]);
     choose_value(&app, "Thread notifications", "Sound only");
-    (0..2).for_each(|_| app.press("escape"));
+    (0..3).for_each(|_| app.press("escape"));
     let member = |name: &str, connected, other_links| Member {
         name: name.into(),
         addresses: Vec::new(),
@@ -116,9 +116,9 @@ fn a_remote_approval_rings_only_when_the_owner_reports_it_through_the_hub() {
 fn an_approval_reported_through_the_hub_survives_losing_the_direct_view() {
     let (app, machines, _) = among(104, 24, thread_page(earlier()), &["Build"], |_| Machine::HERE);
     let owner = machines.named("Build").unwrap();
-    in_settings(&app, &["Interface"]);
+    in_settings(&app, &["This machine", "Interface"]);
     choose_value(&app, "Thread notifications", "Sound only");
-    (0..2).for_each(|_| app.press("escape"));
+    (0..3).for_each(|_| app.press("escape"));
     let direct = WholeList {
         projects: vec![project("/build")],
         threads: vec![summary(1, "/build", "Deploy", ThreadState::Working)],
@@ -143,9 +143,9 @@ fn the_user_is_told_of_each_thread_that_comes_to_want_them_as_they_chose() {
     settled(&app);
     let while_off = notifications();
     app.proxy().send(listed(summary(2, PROJECT, "Fix the flaky test", ThreadState::Working))).unwrap();
-    in_settings(&app, &["Interface"]);
+    in_settings(&app, &["This machine", "Interface"]);
     choose_value(&app, "Thread notifications", "Notifications with sound");
-    (0..2).for_each(|_| app.press("escape"));
+    (0..3).for_each(|_| app.press("escape"));
     app.event(opentui::input::Event::Focus(false));
     app.proxy().send(listed(unseen(summary(2, PROJECT, "Fix the flaky test", ThreadState::Idle)))).unwrap();
     app.proxy().send(listed(unseen(summary(9, PROJECT, "Arrived done", ThreadState::Idle)))).unwrap();
