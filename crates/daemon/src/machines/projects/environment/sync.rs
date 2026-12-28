@@ -1,5 +1,5 @@
 use super::peer::{Answer, Request};
-use super::{CHANGED, Change, Checkout, Machines, PublicKey, Revision, View, files, hub, private_files, said};
+use super::{CHANGED, Change, Checkout, Machines, PublicKey, Revision, View, hub, private_files, said};
 use crate::machines::noise::random_id;
 use lithium_protocol::{Bytes, ProjectId};
 use serde::{Deserialize, Serialize};
@@ -222,12 +222,13 @@ impl Machines {
 
     fn participating(&self) -> Result<BTreeMap<ProjectId, Arc<Watch>>, String> {
         let mut watches = BTreeMap::new();
-        let Some(group) = self.roster()?.authority else { return Ok(watches) };
-        let Some(key) = files::read_key(&self.directory).map_err(said)? else { return Ok(watches) };
+        let roster = self.roster()?;
+        let Some(group) = roster.authority.as_ref() else { return Ok(watches) };
+        let Some(key) = self.existing_public().map_err(said)? else { return Ok(watches) };
         let projects = self.project_view.get().and_then(std::sync::Weak::upgrade).ok_or(CHANGED)?;
-        let own = key.public().member_id();
-        for definition in group.projects.0 {
-            let sharing = definition.environment;
+        let own = key.member_id();
+        for definition in &group.projects.0 {
+            let sharing = &definition.environment;
             if sharing.plan.files.is_empty() {
                 continue;
             }
@@ -300,7 +301,7 @@ impl Machines {
             return Ok(());
         }
         let _guard = self.environments.editing(id).await;
-        let mut view = self.environment_view(id, &self.roster()?)?;
+        let mut view = self.environment_view(id, &*self.roster()?)?;
         let verified = view.verify(&self.environments.git).await.is_ok();
         let mut offline = BTreeSet::new();
         for (file, mut observed) in dirty {

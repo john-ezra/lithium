@@ -130,8 +130,13 @@ pub(super) async fn first_reply(
     use io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
 
     let exchange = async {
-        stream.write_u8(first).await?;
-        write_handshake(stream, handshake).await?;
+        let mut frame = [0u8; 3 + HANDSHAKE_FRAME];
+        frame[0] = first;
+        let length = handshake.write_message(&[], &mut frame[3..]).map_err(failed)?;
+        let size = u16::try_from(length).expect("a Noise message is at most 65,535 bytes");
+        frame[1..3].copy_from_slice(&size.to_be_bytes());
+        stream.write_all(&frame[..3 + length]).await?;
+        stream.flush().await?;
         read_frame(stream, HANDSHAKE_FRAME).await
     };
     match exchange.await {

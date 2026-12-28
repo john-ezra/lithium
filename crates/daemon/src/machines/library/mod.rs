@@ -13,7 +13,7 @@ pub(super) use record::Record;
 use reports::Listing;
 pub(super) use reports::Reports;
 
-use super::{Machines, files, lock, noise::PublicKey, roster::Roster};
+use super::{Machines, lock, noise::PublicKey, roster::Roster};
 use crate::thread::ListChange;
 pub(super) use lithium_protocol::configuration::Publication;
 use lithium_protocol::configuration::{
@@ -182,7 +182,7 @@ impl Roster {
 impl Machines {
     pub(super) fn library_report(&self, roster: &Roster) -> io::Result<LibraryReport> {
         Ok(LibraryReport {
-            member: files::read_key(&self.directory)?.map(|key| key.public().member_id()),
+            member: self.existing_public()?.map(PublicKey::member_id),
             distribution: roster.authority.as_ref().map(|authority| authority.distribution.clone()),
             publication: roster.publication(),
             ..LibraryReport::default()

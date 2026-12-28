@@ -1,11 +1,11 @@
 //! The existing roster file is the commit point for group administration. Moving the
 //! hub first freezes changes here, then retires this writer before notifying the next.
-use super::exchange::{Answer, Request, ask_direct};
+use super::exchange::{Answer, Request};
 use super::noise::{PublicKey, random_id};
 use super::preferences::Preferences;
 use super::projects::Definitions;
 use super::roster::{MemberName, Roster, Shared};
-use super::{Machines, NOT_A_MEMBER, files, lock, named, said};
+use super::{Machines, NOT_A_MEMBER, lock, named, said};
 use lithium_protocol::configuration::{DistributionChange, Publication, SkillDistribution};
 use lithium_protocol::machines::{GroupPreview, HubAction, MachineKind, MachinesAnswer};
 use serde::{Deserialize, Serialize};
@@ -256,8 +256,7 @@ impl Machines {
 
     pub(super) fn hub_contact(&self, roster: &Roster, peer: PublicKey) -> bool {
         let Some(hub) = roster.hub() else { return false };
-        roster.enabled(peer)
-            && (peer == hub || files::read_key(&self.directory).ok().flatten().is_some_and(|own| own.public() == hub))
+        roster.enabled(peer) && (peer == hub || self.existing_public().ok().flatten() == Some(hub))
     }
 
     pub(super) fn require_listener(&self) -> Result<(), String> {
@@ -289,7 +288,7 @@ impl Machines {
         };
         let summary = match action {
             HubAction::Status => {
-                let own = files::read_key(&self.directory).map_err(said)?.map(|k| k.public());
+                let own = self.existing_public().map_err(said)?;
                 let roster = self.roster()?;
                 let mut lines = vec![format!("Hub · {}", roster.hub_name(own))];
                 lines.extend(self.group_trust(&roster, own).notices());
@@ -300,7 +299,7 @@ impl Machines {
                 if self.standing().kind == MachineKind::Worker {
                     return Err("A Worker cannot be the hub. Set this machine to Both or Controller first.".into());
                 }
-                let own = self.key()?.public();
+                let own = self.own_public()?;
                 self.change(|roster| {
                     if roster.hub().is_some() {
                         return Err("This machine already belongs to a group.".into());
@@ -315,7 +314,7 @@ impl Machines {
             HubAction::Move { name } => self.move_hub(&name).await?,
             HubAction::Recover => {
                 self.require_listener()?;
-                let own = self.key()?.public();
+                let own = self.own_public()?;
                 self.change(|roster| {
                     if !roster.full(own) {
                         return Err(super::kind::DENIED.into());
@@ -353,8 +352,8 @@ impl Machines {
     }
 
     /// On a member the caller can ask for a change but cannot publish it.
-    pub(super) async fn administer(&self, change: Change) -> Result<Roster, String> {
-        let own = self.key()?.public();
+    pub(super) async fn administer(&self, change: Change) -> Result<Arc<Roster>, String> {
+        let own = self.own_public()?;
         let roster = self.roster()?;
         let &Authority { hub, group, .. } = roster.authority.as_ref().ok_or("Form or join a group first.")?;
         if hub == own {
@@ -386,8 +385,8 @@ impl Machines {
         Ok(())
     }
 
-    fn commit_change(&self, caller: PublicKey, group: [u8; 16], change: Change) -> Result<Roster, String> {
-        let own = self.key()?.public();
+    fn commit_change(&self, caller: PublicKey, group: [u8; 16], change: Change) -> Result<Arc<Roster>, String> {
+        let own = self.own_public()?;
         let taken = self.rewrite(|roster| {
             if roster.group_id() != Some(group) || !(caller == own || roster.enabled(caller)) {
                 return Err(NOT_A_MEMBER.into());
@@ -431,7 +430,7 @@ impl Machines {
     }
 
     pub(super) fn hub_operation(&self, caller: PublicKey, operation: Operation) -> Result<Outcome, String> {
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let roster = self.roster()?;
         if !roster.enabled(caller) {
             return Err(NOT_A_MEMBER.into());
@@ -497,15 +496,15 @@ impl Machines {
         operation: Operation,
     ) -> Result<Outcome, String> {
         let request = Request::Hub { operation: Box::new(operation) };
-        match ask_direct(&self.key()?, &key, addresses, &request).await {
+        match self.ask_once(&key, addresses, &request).await {
             Ok(Answer::Hub { result }) => result,
             _ => Err("Machine unavailable. Update and connect it before continuing.".into()),
         }
     }
 
-    async fn move_hub(&self, name: &str) -> Result<String, String> {
+    async fn move_hub(self: &Arc<Self>, name: &str) -> Result<String, String> {
         let (next, addresses) = self.settings_target(name)?;
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let frozen = self
             .rewrite(|roster| {
                 if !roster.full(next) || !roster.full(own) {
@@ -536,6 +535,7 @@ impl Machines {
                 let Outcome::Prepared(verifier) = self.operation(next, addresses.clone(), request).await? else {
                     return Err("Could not verify the next hub.".to_owned());
                 };
+                self.flush_catalogue().await?;
                 self.sync_catalogue(next).await?;
                 self.transfer_library(next, &addresses).await?;
                 Ok(verifier)

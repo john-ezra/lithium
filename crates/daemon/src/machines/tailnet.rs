@@ -59,10 +59,10 @@ impl Machines {
     }
 
     fn identify(&self, status: &tailscale::Status, peer: PublicKey, source: SocketAddr) -> Result<(), String> {
-        let own = super::files::read_key(&self.directory).map_err(super::said)?;
+        let own = self.existing_public().map_err(super::said)?;
         self.rewrite(|roster| {
             if let (Some(own), Some(id)) = (own, &status.own_id) {
-                roster.identify(own.public(), id);
+                roster.identify(own, id);
             }
             if roster.needs_device(&peer)
                 && let Some(id) = status.device_at(source.ip())

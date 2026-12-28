@@ -1,6 +1,6 @@
 //! A Tailscale decision belongs to the live connection that proved the device's identity.
 //! The hub holds the group's requests. An invitation to a standalone machine stays there.
-use super::exchange::{Answer, Request, ask_direct};
+use super::exchange::{Answer, Request};
 use super::hub::{Operation, Outcome, UNAVAILABLE};
 use super::noise::{PublicKey, random_id};
 use super::{Machines, Roster, lock, review, said, since_epoch};
@@ -62,7 +62,7 @@ impl Roster {
 impl Machines {
     pub(super) fn inviting_group(&self, kind: MachineKind) -> Result<Option<[u8; 16]>, String> {
         let roster = self.roster()?;
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let local = self.standing().kind;
         if !roster.can_approve(own) {
             return Err("Only a Controller or Both can invite another machine.".into());
@@ -89,7 +89,7 @@ impl Machines {
         }
         let Some(group) = group else { return Ok(None) };
         let key = roster.hub().ok_or(UNAVAILABLE)?;
-        if key == self.key()?.public() {
+        if key == self.own_public()? {
             return Ok(None);
         }
         if !roster.enabled(key) {
@@ -173,7 +173,7 @@ impl Machines {
     ) -> Result<MachineKind, String> {
         if let Some(RemoteHub { group, key, addresses }) = self.approval_hub(group)? {
             let asked = Request::Pairing { group, request };
-            return match ask_direct(&self.key()?, &key, addresses, &asked).await {
+            return match self.ask_once(&key, addresses, &asked).await {
                 Ok(Answer::Pairing { result }) => result,
                 _ => Err("The hub could not take the pairing request. Check that it is online and up to date.".into()),
             };

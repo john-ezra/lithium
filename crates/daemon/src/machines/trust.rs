@@ -1,7 +1,7 @@
 //! What the owner should know about the group and act on. Nothing here grants or withholds access.
 
 use super::noise::{self, PublicKey, read_frame, read_handshake, remote};
-use super::{Machines, Roster, files, lock};
+use super::{Machines, Roster, lock};
 use lithium_protocol::machines::{GROUP_BEFORE_KINDS, GroupTrust, HANDSHAKE_FRAME};
 use std::collections::BTreeSet;
 use std::io;
@@ -33,7 +33,7 @@ impl Machines {
     /// `stream` opened as an earlier daemon opens a group exchange. It is sent nothing. Its first message still
     /// names the member, so that the owner can be told which machine to update.
     pub(super) async fn hear_outdated(&self, mut stream: TcpStream) -> io::Result<()> {
-        let Some(own) = files::read_key(&self.directory)? else { return Ok(()) };
+        let Some((own, _)) = self.load_key()? else { return Ok(()) };
         let mut handshake = noise::known_handshake(GROUP_BEFORE_KINDS, &own, None)?;
         let frame = read_frame(&mut stream, HANDSHAKE_FRAME).await?;
         if read_handshake(&mut handshake, &frame).is_ok() {

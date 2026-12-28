@@ -2,7 +2,7 @@
 //! The old hub signs the successor's two public keys in the same write that retires it.
 use super::hub::{Authority, Operation, Outcome};
 use super::noise::PublicKey;
-use super::{Machines, files, said};
+use super::{Machines, said};
 use ring::hkdf::{HKDF_SHA256, Salt};
 use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
@@ -57,7 +57,7 @@ impl Authority {
 impl Machines {
     // A separate signing key per group. Only public transfer records are kept or sent.
     fn signer(&self, group: &[u8; 16]) -> Result<Ed25519KeyPair, String> {
-        let key = files::read_key(&self.directory).map_err(said)?.ok_or(MISSING)?;
+        let (key, _) = self.load_key().map_err(said)?.ok_or(MISSING)?;
         let secret = Salt::new(HKDF_SHA256, group).extract(&key.0);
         let mut seed = [0; 32];
         secret.expand(&[PURPOSE], HKDF_SHA256).and_then(|bytes| bytes.fill(&mut seed)).map_err(|_| MISSING)?;

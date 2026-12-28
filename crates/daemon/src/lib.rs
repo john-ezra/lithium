@@ -108,6 +108,7 @@ pub async fn serve(
     listen: Vec<ListenAddress>,
 ) -> io::Result<Infallible> {
     let daemon = Arc::new(Daemon::open(store, agents, git, terminals)?);
+    let _flush_catalogue = daemon.machines.flush_on_drop();
     if let Err(error) = daemon.linear().upgrade(&daemon).await {
         eprintln!("lithiumd: upgrading Linear settings failed: {error}");
     }

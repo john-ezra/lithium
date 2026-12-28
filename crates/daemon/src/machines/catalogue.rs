@@ -9,18 +9,31 @@ use lithium_protocol::{
     encode,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
 const FORMAT: &str = "lithium-catalogue";
+const CATALOGUE_FLUSH_EVERY: Duration = Duration::from_secs(15);
+const HANDOVER_FLUSH_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct CatalogueState {
+    owners: BTreeMap<PublicKey, Arc<Record>>,
+    dirty: BTreeSet<PublicKey>,
+}
 
 pub(super) struct Catalogue {
+    directory: PathBuf,
     /// Serialize project registration with its listing, including when two exchanges overlap.
     accepting: Mutex<()>,
-    owners: Mutex<BTreeMap<PublicKey, Record>>,
+    /// Serialize disk writes and deletions of `catalogue-<owner>.json`, never acquired inside `writing` or `state`.
+    flushing: Mutex<()>,
+    state: Mutex<CatalogueState>,
+    dirty_ready: Notify,
+    handover_until: Mutex<Option<Instant>>,
     collected: watch::Sender<Option<u64>>,
     subscribers: Mutex<BTreeMap<PublicKey, Subscriber>>,
     via_hub: Mutex<Option<HubReport>>,
@@ -28,6 +41,24 @@ pub(super) struct Catalogue {
     published: watch::Sender<u64>,
     push: Notify,
     repositories: watch::Sender<Option<Vec<ProjectRepository>>>,
+}
+
+impl Drop for Catalogue {
+    fn drop(&mut self) {
+        if let Err(error) = self.flush_sync() {
+            eprintln!("lithiumd: could not save a catalogue listing: {error}");
+        }
+    }
+}
+
+pub(crate) struct FlushCatalogueOnDrop(Arc<Machines>);
+
+impl Drop for FlushCatalogueOnDrop {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.catalogue.flush_sync() {
+            eprintln!("lithiumd: could not save a catalogue listing: {error}");
+        }
+    }
 }
 
 /// Link IDs increase on the hub. A member confirms its listing for everyone who
@@ -125,15 +156,68 @@ fn metadata(thread: &ThreadSummary) -> ThreadSummary {
     }
 }
 
+/// Matches every field [`metadata`] and [`Machines::publish_listing`] copy from a [`ThreadSummary`].
+pub(crate) fn summary_affects_catalogue(before: &ThreadSummary, after: &ThreadSummary) -> bool {
+    let ThreadSummary {
+        id,
+        project,
+        started_by,
+        agent,
+        folder: _,
+        title,
+        state,
+        head,
+        worktree,
+        parent,
+        handed_off_from,
+        side_chat,
+        unseen,
+        place,
+        titling: _,
+        pull_request,
+        issue_keys,
+        tasks_running,
+        commands_running,
+        activity,
+        remote_children,
+        active,
+        allowed: _,
+    } = before;
+    *id != after.id
+        || *project != after.project
+        || *started_by != after.started_by
+        || *agent != after.agent
+        || *title != after.title
+        || *state != after.state
+        || *head != after.head
+        || *worktree != after.worktree
+        || *parent != after.parent
+        || *handed_off_from != after.handed_off_from
+        || *side_chat != after.side_chat
+        || *unseen != after.unseen
+        || *place != after.place
+        || *pull_request != after.pull_request
+        || *issue_keys != after.issue_keys
+        || *tasks_running != after.tasks_running
+        || *commands_running != after.commands_running
+        || activity.input_item != after.activity.input_item
+        || *remote_children != after.remote_children
+        || *active != after.active
+}
+
 fn filename(owner: PublicKey) -> String {
     format!("catalogue-{}.json", files::hex(&owner.0))
 }
 
 impl Catalogue {
-    pub(super) fn open(directory: &Path) -> Self {
+    pub(super) fn open(directory: &Path, roster: Option<&Roster>, own: Option<PublicKey>) -> Self {
         let catalogue = Self {
+            directory: directory.to_owned(),
             accepting: Mutex::default(),
-            owners: Mutex::default(),
+            flushing: Mutex::default(),
+            state: Mutex::default(),
+            dirty_ready: Notify::new(),
+            handover_until: Mutex::default(),
             collected: watch::channel(None).0,
             subscribers: Mutex::default(),
             via_hub: Mutex::default(),
@@ -142,26 +226,35 @@ impl Catalogue {
             push: Notify::new(),
             repositories: watch::channel(None).0,
         };
-        let Ok(roster) = files::read_group(directory) else { return catalogue };
+        let Some(roster) = roster else { return catalogue };
         let Some(group) = roster.group_id() else { return catalogue };
-        let Ok(Some(key)) = files::read_key(directory) else { return catalogue };
-        for owner in roster.member_keys().into_iter().chain([key.public()]) {
+        let Some(own) = own else { return catalogue };
+        let mut state = lock(&catalogue.state);
+        for owner in roster.member_keys().into_iter().chain([own]) {
             match files::read::<Record>(directory, &filename(owner), FORMAT) {
                 Ok(Some(record)) if record.group == group => {
-                    lock(&catalogue.owners).insert(owner, record);
+                    state.owners.insert(owner, Arc::new(record));
                 }
                 Ok(_) => {}
                 Err(error) => eprintln!("lithiumd: could not read a catalogue listing: {error}"),
             }
         }
+        drop(state);
         catalogue
     }
 
     pub(super) fn forget(&self, directory: &Path, owner: PublicKey) {
         lock(&self.subscribers).remove(&owner);
-        let mut owners = lock(&self.owners);
-        if owners.remove(&owner).is_some() {
-            if let Err(error) = std::fs::remove_file(directory.join(filename(owner))) {
+        let _flushing = lock(&self.flushing);
+        let removed = {
+            let mut state = lock(&self.state);
+            state.dirty.remove(&owner);
+            state.owners.remove(&owner).is_some()
+        };
+        if removed {
+            if let Err(error) = std::fs::remove_file(directory.join(filename(owner)))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
                 eprintln!("lithiumd: could not remove a former member's catalogue listing: {error}");
             }
             self.changed.send_replace(());
@@ -182,9 +275,9 @@ impl Catalogue {
     pub(super) fn confirmed(&self, viewer: u64, hub: Option<PublicKey>) -> (u64, BTreeMap<PublicKey, u64>) {
         let subscribers = lock(&self.subscribers);
         let latest = subscribers.values().map(|s| s.link).max().unwrap_or_default();
-        let owners = lock(&self.owners);
+        let state = lock(&self.state);
         let mut current = BTreeMap::new();
-        for (&key, record) in owners.iter() {
+        for (&key, record) in state.owners.iter() {
             if Some(key) == hub
                 || subscribers.get(&key).is_some_and(|s| s.confirmed_through != 0 && s.confirmed_through >= viewer)
             {
@@ -225,6 +318,56 @@ impl Catalogue {
             self.changed.send_replace(());
         }
     }
+
+    /// Writes every dirty catalogue listing to disk outside the roster and catalogue state locks.
+    pub(super) fn flush_sync(&self) -> Result<(), String> {
+        if lock(&self.state).dirty.is_empty() {
+            return Ok(());
+        }
+        let _flushing = lock(&self.flushing);
+        let batch: Vec<(PublicKey, Arc<Record>)> = {
+            let mut state = lock(&self.state);
+            let mut missing = Vec::new();
+            let mut batch = Vec::with_capacity(state.dirty.len());
+            for &owner in &state.dirty {
+                if let Some(record) = state.owners.get(&owner) {
+                    batch.push((owner, Arc::clone(record)));
+                } else {
+                    missing.push(owner);
+                }
+            }
+            for owner in missing {
+                state.dirty.remove(&owner);
+            }
+            batch
+        };
+        let mut failed = None;
+        for (owner, record) in batch {
+            let current = lock(&self.state).owners.get(&owner).is_some_and(|held| held.group == record.group);
+            if !current {
+                continue;
+            }
+            let bytes = encode(&*record);
+            match crate::store::replace(&self.directory.join(filename(owner)), &bytes) {
+                Ok(()) => {
+                    let mut state = lock(&self.state);
+                    if state
+                        .owners
+                        .get(&owner)
+                        .is_none_or(|held| held.group == record.group && held.revision == record.revision)
+                    {
+                        state.dirty.remove(&owner);
+                    }
+                }
+                Err(error) => {
+                    if failed.is_none() {
+                        failed = Some(said(error));
+                    }
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
 }
 
 impl Machines {
@@ -244,7 +387,7 @@ impl Machines {
     pub(crate) fn cached_listings(&self) -> Result<Vec<CachedListing>, String> {
         let roster = self.roster()?;
         let Some(group) = roster.group_id() else { return Ok(Vec::new()) };
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let Some(hub) = roster.hub() else { return Ok(Vec::new()) };
         if !roster.full(own) {
             return Ok(Vec::new());
@@ -260,9 +403,11 @@ impl Machines {
         };
         let mut listings = Vec::new();
         {
-            let owners = lock(&self.catalogue.owners);
+            let state = lock(&self.catalogue.state);
             for (entry, local) in roster.members().filter(|(_, local)| !local.off) {
-                let Some(record) = owners.get(&entry.key).filter(|record| record.group == group) else { continue };
+                let Some(record) = state.owners.get(&entry.key).filter(|record| record.group == group) else {
+                    continue;
+                };
                 let snapshot = &record.snapshot;
                 let mut threads = snapshot.threads.clone();
                 for &(thread, item) in &record.requests {
@@ -318,15 +463,15 @@ impl Machines {
     pub(crate) fn cached_usage(&self, starts: &[u64]) -> Result<Vec<CachedUsage>, String> {
         let roster = self.roster()?;
         let Some(group) = roster.group_id() else { return Ok(Vec::new()) };
-        if !roster.full(self.key()?.public()) {
+        if !roster.full(self.own_public()?) {
             return Ok(Vec::new());
         }
-        let owners = lock(&self.catalogue.owners);
+        let state = lock(&self.catalogue.state);
         Ok(roster
             .members()
             .filter(|(_, local)| !local.off)
             .map(|(entry, local)| {
-                let source = owners.get(&entry.key).filter(|record| record.group == group);
+                let source = state.owners.get(&entry.key).filter(|record| record.group == group);
                 let report =
                     source.map(|record| Reporting::from_hours(starts, &record.snapshot.hourly)).unwrap_or_default();
                 CachedUsage {
@@ -343,10 +488,51 @@ impl Machines {
         self.catalogue.published.subscribe()
     }
 
+    pub(super) fn mark_handover_pending(&self, pending: bool) {
+        *lock(&self.catalogue.handover_until) = pending.then(|| Instant::now() + HANDOVER_FLUSH_WINDOW);
+    }
+
+    pub(super) fn handover_pending(&self) -> bool {
+        let mut until = lock(&self.catalogue.handover_until);
+        if until.is_some_and(|deadline| Instant::now() < deadline) {
+            true
+        } else {
+            *until = None;
+            false
+        }
+    }
+
+    pub(crate) fn flush_on_drop(self: &Arc<Self>) -> FlushCatalogueOnDrop {
+        FlushCatalogueOnDrop(Arc::clone(self))
+    }
+
+    pub(super) async fn flush_catalogue(self: &Arc<Self>) -> Result<(), String> {
+        if lock(&self.catalogue.state).dirty.is_empty() {
+            return Ok(());
+        }
+        let machines = Arc::clone(self);
+        tokio::task::spawn_blocking(move || machines.catalogue.flush_sync()).await.map_err(|error| error.to_string())?
+    }
+
+    async fn flush_catalogue_periodically(self: &Arc<Self>) {
+        loop {
+            let notified = self.catalogue.dirty_ready.notified();
+            if lock(&self.catalogue.state).dirty.is_empty() {
+                notified.await;
+            }
+            tokio::time::sleep(CATALOGUE_FLUSH_EVERY).await;
+            if let Err(error) = self.flush_catalogue().await {
+                eprintln!("lithiumd: could not save a catalogue listing: {error}");
+            }
+        }
+    }
+
     pub(crate) async fn watch_catalogue(self: Arc<Self>, daemon: Weak<Daemon>) {
+        let _flush = self.flush_on_drop();
         tokio::select! {
             () = self.collect_catalogue(daemon) => {},
             () = self.push_catalogue() => {},
+            () = self.flush_catalogue_periodically() => {},
         }
     }
 
@@ -429,15 +615,18 @@ impl Machines {
     ) -> Result<(), String> {
         let roster = self.roster()?;
         let Some(group) = roster.group_id() else { return Ok(()) };
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         if fresh && roster.hub() == Some(own) && roster.moving.is_none() {
             let _accepting = lock(&self.catalogue.accepting);
             // A handover can accept a listing while project registration on the previous hub is frozen.
-            let projects: Vec<_> = lock(&self.catalogue.owners)
+            let projects: Vec<_> = lock(&self.catalogue.state)
+                .owners
                 .iter_mut()
                 .filter(|(key, record)| (**key == own || roster.enabled(**key)) && record.group == group)
                 .map(|(key, record)| {
-                    record.snapshot.restrict_projects(&roster, *key);
+                    if !roster.full(*key) {
+                        Arc::make_mut(record).snapshot.restrict_projects(&roster, *key);
+                    }
                     (*key, record.snapshot.projects.clone(), record.snapshot.repositories.clone())
                 })
                 .collect();
@@ -469,8 +658,8 @@ impl Machines {
         }
         let projects = daemon.projects().local_listing();
         let (folders, hours) = {
-            let owners = lock(&self.catalogue.owners);
-            let previous = owners.get(&own).filter(|record| record.group == group && !fresh).map(|r| &r.snapshot);
+            let state = lock(&self.catalogue.state);
+            let previous = state.owners.get(&own).filter(|record| record.group == group && !fresh).map(|r| &r.snapshot);
             let same_folders = |snapshot: &&Snapshot| {
                 snapshot.projects.len() == projects.len()
                     && snapshot.projects.iter().zip(&projects).all(|(a, b)| a.id == b.id && a.folder == b.folder)
@@ -498,7 +687,7 @@ impl Machines {
         let snapshot = Snapshot { threads, children, projects, repositories, scratch, hourly };
         let confirmed = now();
         let mut revision = confirmed.max(1);
-        if let Some(previous) = lock(&self.catalogue.owners).get(&own).filter(|held| held.group == group) {
+        if let Some(previous) = lock(&self.catalogue.state).owners.get(&own).filter(|held| held.group == group) {
             if !fresh && previous.snapshot == snapshot && previous.requests == requests {
                 return Ok(());
             }
@@ -529,10 +718,10 @@ impl Machines {
         if owner != own {
             record.snapshot.restrict_projects(&roster, owner);
         }
-        let current = |held: &Record| held.group == record.group && held.revision >= record.revision;
+        let current = |held: &Arc<Record>| held.group == record.group && held.revision >= record.revision;
         let project_change = {
-            let owners = lock(&self.catalogue.owners);
-            let previous = owners.get(&owner).filter(|held| held.group == record.group);
+            let state = lock(&self.catalogue.state);
+            let previous = state.owners.get(&owner).filter(|held| held.group == record.group);
             if previous.is_some_and(current) {
                 return Ok(());
             }
@@ -555,9 +744,10 @@ impl Machines {
             {
                 return Err("Group changed during catalogue update.".into());
             }
-            let mut owners = lock(&self.catalogue.owners);
-            crate::store::replace(&self.directory.join(filename(owner)), &encode(&record)).map_err(said)?;
-            owners.insert(owner, record);
+            let mut state = lock(&self.catalogue.state);
+            state.owners.insert(owner, Arc::new(record));
+            state.dirty.insert(owner);
+            self.catalogue.dirty_ready.notify_one();
             if own == hub {
                 self.catalogue.published.send_modify(|revision| *revision += 1);
             } else if owner == own {
@@ -575,7 +765,7 @@ impl Machines {
             return Err("Catalogue exchange needs the hub.".into());
         }
         let roster = self.roster()?;
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let group = roster.group_id().ok_or("The group has no hub.")?;
         let hub = roster.hub().ok_or("The group has no hub.")?;
         let (theirs, mut pending) = if let Some(mut packet) = incoming {
@@ -595,7 +785,7 @@ impl Machines {
         if roster.group_id() != Some(group) || roster.hub() != Some(hub) || !roster.enabled(peer) {
             return Err("The group changed during catalogue exchange.".into());
         }
-        let mut owners = lock(&self.catalogue.owners);
+        let mut state = lock(&self.catalogue.state);
         let mut known = BTreeMap::new();
         let mut requests = BTreeMap::new();
         let mut next = None;
@@ -605,7 +795,7 @@ impl Machines {
             if !roster.full(peer) && owner != peer || !roster.full(own) && owner != own {
                 continue;
             }
-            let record = owners.get_mut(&owner).filter(|record| record.group == group);
+            let record = state.owners.get_mut(&owner).filter(|record| record.group == group);
             let Some(record) = record else {
                 known.insert(owner, 0);
                 continue;
@@ -618,7 +808,7 @@ impl Machines {
                 && theirs.get(&owner) == Some(&record.revision)
                 && let Some(input) = pending.remove(&owner)
             {
-                record.requests = input;
+                Arc::make_mut(record).requests = input;
                 self.catalogue.changed.send_replace(());
             }
             known.insert(owner, record.revision);
@@ -631,7 +821,7 @@ impl Machines {
                 requests.insert(owner, record.requests.clone());
             }
             if next.is_none() && theirs.get(&owner).is_some_and(|revision| *revision < record.revision) {
-                next = Some((owner, record.clone()));
+                next = Some((owner, (**record).clone()));
             }
         }
         Ok(Packet { group, known, requests, next })
@@ -677,5 +867,28 @@ mod tests {
         let reply = ask().await;
         assert!(reply.empty() && reply.requests.is_empty());
         assert_eq!(reply.known, [(peer.public(), 0)].into());
+    }
+
+    #[tokio::test]
+    async fn debounced_catalogue_persists_on_flush_and_forget_prevents_resurrection() {
+        let (hub, member, _) = paired().await;
+        let own = hub.machines.own_public().unwrap();
+        let peer = member.machines.own_public().unwrap();
+        let group = hub.machines.roster().unwrap().group_id().unwrap();
+        let path = hub.machines.directory.join(filename(peer));
+
+        hub.machines.keep_listing(own, peer, peer, listing(group, vec![])).unwrap();
+        assert_eq!(hub.machines.cached_listings().unwrap().len(), 1);
+        assert!(!path.exists(), "keep_listing should defer disk persistence");
+
+        hub.machines.flush_catalogue().await.unwrap();
+        assert!(path.exists(), "explicit flush should persist catalogue file");
+
+        let mut newer = listing(group, vec![]);
+        newer.revision = 2;
+        hub.machines.keep_listing(own, peer, peer, newer).unwrap();
+        hub.machines.catalogue.forget(&hub.machines.directory, peer);
+        hub.machines.flush_catalogue().await.unwrap();
+        assert!(!path.exists(), "flushing must not resurrect a forgotten member's catalogue");
     }
 }

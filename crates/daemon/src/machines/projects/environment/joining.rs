@@ -36,7 +36,7 @@ impl Machines {
         to: &CheckoutId,
         files: BTreeSet<String>,
     ) -> Result<(), String> {
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let waited = Instant::now() + WITHIN;
         loop {
             let roster = self.roster()?;
@@ -92,7 +92,7 @@ impl Machines {
         from: &CheckoutId,
         files: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, String>, String> {
-        if self.roster()?.worker(self.key()?.public()) {
+        if self.roster()?.worker(self.own_public()?) {
             self.until(project, |view| {
                 let plan = &view.sharing.plan;
                 let assigned = plan.participants.contains(&view.here.id()) && files.is_subset(&plan.files);
@@ -109,7 +109,7 @@ impl Machines {
         let mut kept = BTreeMap::new();
         let mut accepted = BTreeSet::new();
         let mut held = BTreeSet::new();
-        let View { here, folder, .. } = self.environment_view(project, &self.roster()?)?;
+        let View { here, folder, .. } = self.environment_view(project, &*self.roster()?)?;
         for file in files {
             // Ignored where it comes from by a rule of that machine's own, a file could be committed here.
             match private_files::read(&self.environments.git, Path::new(&folder), file).await {
@@ -164,7 +164,7 @@ impl Machines {
     /// Returns once nothing is left to wait for, or with what still is.
     async fn until(&self, project: ProjectId, waiting: impl Fn(&View) -> Option<String>) -> Result<(), String> {
         let waited = Instant::now() + WITHIN;
-        while let Some(why) = waiting(&self.environment_view(project, &self.roster()?)?) {
+        while let Some(why) = waiting(&self.environment_view(project, &*self.roster()?)?) {
             if Instant::now() >= waited {
                 return Err(why);
             }
@@ -175,7 +175,7 @@ impl Machines {
 
     async fn share(self: &Arc<Self>, project: ProjectId, change: impl Fn(&mut SharedFiles)) -> Result<(), String> {
         for _ in 0..TRIES {
-            let expected = self.environment_view(project, &self.roster()?)?.choices();
+            let expected = self.environment_view(project, &*self.roster()?)?.choices();
             let mut choices = expected.clone();
             change(&mut choices.shared);
             if choices == expected {
@@ -192,7 +192,7 @@ impl Machines {
     /// Each shared file that is not here in its current copy, with why.
     async fn missing(self: &Arc<Self>, project: ProjectId) -> Result<BTreeMap<String, String>, String> {
         let _guard = self.environments.editing(project).await;
-        let mut view = self.environment_view(project, &self.roster()?)?;
+        let mut view = self.environment_view(project, &*self.roster()?)?;
         view.verify(&self.environments.git).await?;
         let mut offline = BTreeSet::new();
         let mut missing = BTreeMap::new();

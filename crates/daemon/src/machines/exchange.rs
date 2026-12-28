@@ -4,7 +4,7 @@
 use super::catalogue;
 use super::hub::{Change, Operation};
 use super::library::Packet;
-use super::link::{Fault, LINKED_WITHIN, StandingLink, dial};
+use super::link::{self, Fault, LINKED_WITHIN, StandingLink};
 use super::management::{self, Managed, Management, Route};
 use super::noise::{self, PrivateKey, PublicKey, read_frame};
 use super::presence::Snapshot;
@@ -231,6 +231,7 @@ impl Machines {
         let asked = lock(&self.exchanges.asked).take();
         let machines = self.clone();
         async move {
+            let _flush = machines.flush_on_drop();
             let Some(mut asked) = asked else { return };
             let mut running = JoinSet::new();
             // New changes during a transfer require one more pass, never concurrent
@@ -324,7 +325,7 @@ impl Machines {
     ) -> Result<Option<linear::Shared>, String> {
         let _writing = lock(&self.writing);
         let roster = self.roster()?;
-        let own = super::files::read_key(&self.directory).map_err(super::said)?.ok_or(NOT_A_MEMBER)?.public();
+        let own = self.existing_public().map_err(super::said)?.ok_or(NOT_A_MEMBER)?;
         if !roster.full(*member) || !roster.full(own) || !self.hub_contact(&roster, *member) {
             return Ok(None);
         }
@@ -444,7 +445,7 @@ impl Machines {
         standing: &StandingLink,
         sent: &mut Option<Snapshot>,
     ) -> Result<Answer, String> {
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let serving = || self.roster().is_ok_and(|r| r.enabled(caller) && r.hub() == Some(own));
         if !serving() {
             return Ok(Answer::Unknown);
@@ -549,13 +550,30 @@ impl Machines {
 
     async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, ExchangeFailure> {
         let own = self.key().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
-        let connection = Connection::open(&own, key, addresses).await.inspect_err(|error| {
+        let addresses = self.order_addresses(*key, addresses);
+        let (connection, connected_at) = Connection::open(&own, key, addresses).await.inspect_err(|error| {
             if matches!(error, ExchangeFailure::NotTaken) {
                 self.seems_outdated(*key);
             }
         })?;
+        self.remember_address(*key, connected_at);
         self.speaks_current(*key);
         Ok(connection)
+    }
+
+    pub(super) async fn ask_once(
+        &self,
+        key: &PublicKey,
+        addresses: Vec<SocketAddr>,
+        request: &Request,
+    ) -> Result<Answer, ExchangeFailure> {
+        let own = self.key().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
+        let addresses = self.order_addresses(*key, addresses);
+        let (mut connection, connected_at) = Connection::open(&own, key, addresses).await?;
+        self.remember_address(*key, connected_at);
+        let answer = connection.ask(request).await;
+        connection.close().await;
+        answer
     }
 
     /// Choose a connection before sending anything. After dispatch, even a timeout can mean success.
@@ -675,8 +693,8 @@ impl Machines {
     }
 
     /// Holds that member as given the present roster only where it answered with that roster whole.
-    pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<Roster, String> {
-        let own = self.key()?.public();
+    pub(super) fn take(&self, key: PublicKey, members: Shared) -> Result<Arc<Roster>, String> {
+        let own = self.own_public()?;
         let taken = self.rewrite(|roster| roster.receive(members.clone(), own, key))?;
         if taken.value {
             self.fell_behind();
@@ -725,7 +743,7 @@ impl Machines {
             let answered = match request {
                 Some(Request::Pairing { group, request }) => {
                     let waiting = async {
-                        let own = self.key()?.public();
+                        let own = self.own_public()?;
                         roster.check_pairing(own, group, caller)?;
                         let result = self.wait_for_approval(Some(group), request).await?;
                         self.roster()?.check_pairing(own, group, caller)?;
@@ -737,7 +755,29 @@ impl Machines {
                         _ = stream.peek(&mut byte) => return,
                     }
                 }
-                Some(Request::Hub { operation }) => Ok(Answer::Hub { result: self.hub_operation(caller, *operation) }),
+                Some(Request::Hub { operation }) => {
+                    let is_transfer = matches!(&*operation, Operation::Transfer { .. });
+                    let is_prepare = matches!(
+                        &*operation,
+                        Operation::Prepare { .. }
+                            | Operation::PrepareWithSkills { .. }
+                            | Operation::PrepareWithProviderDefaults { .. }
+                    );
+                    let result = if is_transfer {
+                        match self.flush_catalogue().await {
+                            Ok(()) => self.hub_operation(caller, *operation),
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        self.hub_operation(caller, *operation)
+                    };
+                    if is_prepare && result.is_ok() {
+                        self.mark_handover_pending(true);
+                    } else if is_transfer && result.is_ok() {
+                        self.mark_handover_pending(false);
+                    }
+                    Ok(Answer::Hub { result })
+                }
                 Some(Request::Observe { since, confirmed, callbacks }) => {
                     // Only one request can be outstanding. Detect a closed subscription even while idle.
                     let mut byte = [0u8];
@@ -754,9 +794,13 @@ impl Machines {
                 Some(Request::Manage { route, action }) => {
                     Ok(Answer::Managed { result: self.receive_management(caller, route, action).await })
                 }
-                Some(Request::Catalogue { packet }) => self
-                    .catalogue_packet(caller, Some(*packet))
-                    .map(|reply| Answer::Catalogue { packet: Box::new(reply) }),
+                Some(Request::Catalogue { packet }) => match self.catalogue_packet(caller, Some(*packet)) {
+                    Ok(reply) if self.handover_pending() && reply.empty() => {
+                        self.flush_catalogue().await.map(|()| Answer::Catalogue { packet: Box::new(reply) })
+                    }
+                    Ok(reply) => Ok(Answer::Catalogue { packet: Box::new(reply) }),
+                    Err(error) => Err(error),
+                },
                 Some(Request::Library { packet }) => self
                     .library_packet(caller, Some(*packet))
                     .await
@@ -817,17 +861,24 @@ pub(super) async fn ask_direct(
     addresses: Vec<SocketAddr>,
     request: &Request,
 ) -> Result<Answer, ExchangeFailure> {
-    let mut connection = Connection::open(own, key, addresses).await?;
+    let (mut connection, _) = Connection::open(own, key, addresses).await?;
     let answer = connection.ask(request).await;
     connection.close().await;
     answer
 }
 
 impl Connection {
-    async fn open(own: &PrivateKey, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Self, ExchangeFailure> {
-        for address in addresses {
-            match tokio::time::timeout(LINKED_WITHIN, dial(GROUP, address, own, key)).await {
-                Ok(Ok((stream, transport))) => return Ok(Self { stream, transport }),
+    async fn open(
+        own: &PrivateKey,
+        key: &PublicKey,
+        addresses: Vec<SocketAddr>,
+    ) -> Result<(Self, SocketAddr), ExchangeFailure> {
+        let mut remaining = link::dedup_addresses(addresses);
+        let mut tried = Vec::new();
+        while let Some((address, stream, started)) = link::connect_any(&mut remaining, &mut tried).await {
+            let budget = LINKED_WITHIN.saturating_sub(started.elapsed());
+            match tokio::time::timeout(budget, link::handshake_dial(GROUP, stream, own, key)).await {
+                Ok(Ok((stream, transport))) => return Ok((Self { stream, transport }, address)),
                 // The next address is the same machine.
                 Ok(Err(Fault::NotAllowed)) => return Err(ExchangeFailure::NotTaken),
                 Ok(Err(_)) | Err(_) => {}

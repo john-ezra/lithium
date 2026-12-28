@@ -16,7 +16,10 @@ const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
 
 pub(super) async fn connect(address: SocketAddr) -> Result<TcpStream, String> {
     let why = match tokio::time::timeout(ANSWERED_WITHIN, TcpStream::connect(address)).await {
-        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            return Ok(stream);
+        }
         Ok(Err(error)) => error.to_string(),
         Err(_) => "no answer after five seconds".into(),
     };
@@ -186,7 +189,7 @@ impl Machines {
     ) -> Result<String, String> {
         let replace = matches!(agreement, Agreement::Automatic { replace: true, .. });
         let Partner { key, naming, at, device } = peer;
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let prior = self.roster()?;
         let name = prior.pairing_name(key, naming)?;
         let group = if replace { None } else { prior.group_id() };

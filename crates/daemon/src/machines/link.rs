@@ -3,12 +3,14 @@
 use super::noise::{self, PrivateKey, PublicKey, read_frame, read_handshake, remote, write_handshake};
 use super::presence::Snapshot;
 use super::roster::Roster;
-use super::{Machines, files, lock, since_epoch};
+use super::{Machines, lock, since_epoch};
 use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK_PAYLOAD, MachinesAnswer, QUIET_FOR, SILENT_FOR};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
@@ -16,6 +18,9 @@ use tokio::net::TcpStream;
 
 /// For each address, from dialing to the end of the handshake.
 pub(super) const LINKED_WITHIN: Duration = Duration::from_secs(10);
+
+/// RFC 8305 connection attempt delay before racing the next address.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(150);
 
 pub(crate) struct Channel {
     pub(crate) stream: DuplexStream,
@@ -206,7 +211,7 @@ impl Machines {
     ) -> io::Result<Option<(TcpStream, snow::TransportState, PublicKey)>> {
         let from = stream.peer_addr()?.ip().to_string();
         let refused = |why: &str| self.answered.failed(&from, format!("refused a connection from {from}: {why}"));
-        let Some(own) = files::read_key(&self.directory)? else {
+        let Some((own, _)) = self.load_key()? else {
             refused("this machine has no key, as one never paired has none");
             return Ok(None);
         };
@@ -217,7 +222,7 @@ impl Machines {
             return Ok(None);
         }
         let caller = remote(&handshake)?;
-        if !takes(&self.roster().map_err(io::Error::other)?, &caller) {
+        if !takes(&*self.roster().map_err(io::Error::other)?, &caller) {
             refused("its key is not a member's of this machine's group");
             return Ok(None);
         }
@@ -239,15 +244,98 @@ impl Machines {
     }
 }
 
-/// A machine that closes the handshake has not taken this one, as one of whose group this is not a member does, and as
-/// one of an earlier Lithium that knows no such connection does.
-pub(super) async fn dial(
+pub(super) fn dedup_addresses(addresses: Vec<SocketAddr>) -> VecDeque<SocketAddr> {
+    let mut unique = VecDeque::with_capacity(addresses.len());
+    for address in addresses {
+        if !unique.contains(&address) {
+            unique.push_back(address);
+        }
+    }
+    unique
+}
+
+type ConnectFuture = Pin<Box<dyn Future<Output = (tokio::time::Instant, Result<TcpStream, Fault>)> + Send>>;
+
+fn start_connect(address: SocketAddr) -> (SocketAddr, ConnectFuture) {
+    let started = tokio::time::Instant::now();
+    let future = Box::pin(async move {
+        let outcome = match tokio::time::timeout(LINKED_WITHIN, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                Ok(stream)
+            }
+            Ok(Err(error)) => Err(Fault::Unreached(error)),
+            Err(_) => Err(Fault::Silent),
+        };
+        (started, outcome)
+    });
+    (address, future)
+}
+
+async fn next_connect(
+    attempts: &mut Vec<(SocketAddr, ConnectFuture)>,
+) -> Option<(SocketAddr, tokio::time::Instant, Result<TcpStream, Fault>)> {
+    std::future::poll_fn(|cx| {
+        for index in 0..attempts.len() {
+            if let Poll::Ready((started, outcome)) = attempts[index].1.as_mut().poll(cx) {
+                let (address, _) = attempts.remove(index);
+                return Poll::Ready(Some((address, started, outcome)));
+            }
+        }
+        if attempts.is_empty() { Poll::Ready(None) } else { Poll::Pending }
+    })
+    .await
+}
+
+/// Races only TCP connections with RFC 8305 staggering so losing sockets send zero protocol bytes.
+/// Any still-connecting addresses are pushed back to `remaining` for fallback if the winner's handshake fails.
+pub(super) async fn connect_any(
+    remaining: &mut VecDeque<SocketAddr>,
+    tried: &mut Vec<(SocketAddr, Fault)>,
+) -> Option<(SocketAddr, TcpStream, tokio::time::Instant)> {
+    let mut attempts = Vec::new();
+    let first = remaining.pop_front()?;
+    attempts.push(start_connect(first));
+    let mut stagger = Box::pin(tokio::time::sleep(HAPPY_EYEBALLS_DELAY));
+    loop {
+        if attempts.is_empty() {
+            let next = remaining.pop_front()?;
+            attempts.push(start_connect(next));
+            stagger.as_mut().reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY);
+        }
+        tokio::select! {
+            biased;
+            Some((address, started, outcome)) = next_connect(&mut attempts) => match outcome {
+                Ok(stream) => {
+                    // Drop every losing connect future before returning, keeping those addresses for fallback.
+                    remaining.extend(attempts.into_iter().map(|(pending, _)| pending));
+                    return Some((address, stream, started));
+                }
+                Err(fault) => {
+                    tried.push((address, fault));
+                    if let Some(next) = remaining.pop_front() {
+                        attempts.push(start_connect(next));
+                        stagger.as_mut().reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY);
+                    }
+                }
+            },
+            () = &mut stagger, if !remaining.is_empty() => {
+                if let Some(next) = remaining.pop_front() {
+                    attempts.push(start_connect(next));
+                    stagger.as_mut().reset(tokio::time::Instant::now() + HAPPY_EYEBALLS_DELAY);
+                }
+            }
+        }
+    }
+}
+
+/// Runs the Noise IK handshake over an already-connected TCP stream.
+pub(super) async fn handshake_dial(
     first: u8,
-    address: SocketAddr,
+    mut stream: TcpStream,
     own: &PrivateKey,
     target: &PublicKey,
 ) -> Result<(TcpStream, snow::TransportState), Fault> {
-    let mut stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
     let mut handshake = noise::known_handshake(first, own, Some(target)).map_err(Fault::Failed)?;
     let second = noise::first_reply(&mut stream, first, &mut handshake)
         .await
@@ -256,6 +344,19 @@ pub(super) async fn dial(
     read_handshake(&mut handshake, &second).map_err(Fault::Failed)?;
     let transport = handshake.into_transport_mode().map_err(|error| Fault::Failed(noise::failed(error)))?;
     Ok((stream, transport))
+}
+
+/// A machine that closes the handshake has not taken this one, as one of whose group this is not a member does, and as
+/// one of an earlier Lithium that knows no such connection does.
+pub(super) async fn dial(
+    first: u8,
+    address: SocketAddr,
+    own: &PrivateKey,
+    target: &PublicKey,
+) -> Result<(TcpStream, snow::TransportState), Fault> {
+    let stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
+    let _ = stream.set_nodelay(true);
+    handshake_dial(first, stream, own, target).await
 }
 
 /// A local client owns only its stream. Closing the client leaves the work connection open.

@@ -10,7 +10,7 @@ mod watch;
 
 use super::{Configuration, Machines, PublicKey, Roster, Settings, lock, source};
 use crate::machines::library::{INSTRUCTIONS, Offer, Packet, Partner, Profile, Publication, Record, SKILL};
-use crate::machines::{files::read_key, noise};
+use crate::machines::noise;
 use crate::thread::ListChange;
 use lithium_protocol::configuration::{AgentFolder, LibraryItem, PeerPlan, PeerUpdates};
 use lithium_protocol::machines::MachineKind;
@@ -187,7 +187,7 @@ impl Configuration {
     ) -> io::Result<Round> {
         let mut result = Round::default();
         let editor = !profile.plan.receive_only;
-        let key = read_key(&machines.directory)?.ok_or_else(|| io::Error::other("Missing pairing identity."))?.public();
+        let key = machines.existing_public()?.ok_or_else(|| io::Error::other("Missing pairing identity."))?;
         let (root, library) = settings.approved_library()?;
         let archive = self.history(library);
         // A receiver advertises what it has so the hub can skip unchanged files.

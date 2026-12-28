@@ -3,9 +3,9 @@ mod joining;
 mod peer;
 mod sync;
 
-use super::{Checkout, Definitions, Machines, PublicKey, Roster, files};
+use super::{Checkout, Definitions, Machines, PublicKey, Roster};
 use crate::git::Git;
-use crate::machines::{hub, lock, said};
+use crate::machines::{files, hub, lock, said};
 use crate::private_files;
 use crate::projects::no_such_project;
 use lithium_protocol::environment::{
@@ -193,7 +193,7 @@ impl Machines {
     fn environment_view(&self, project: ProjectId, roster: &Roster) -> Result<View, String> {
         let projects = self.project_view.get().and_then(std::sync::Weak::upgrade).ok_or("Projects unavailable.")?;
         let folder = projects.get(project).ok_or_else(|| no_such_project(project))?.folder;
-        let here = Checkout { owner: self.key()?.public(), project };
+        let here = Checkout { owner: self.own_public()?, project };
         let definition = roster
             .authority
             .as_ref()
@@ -251,7 +251,7 @@ impl Machines {
             if !view.grouped {
                 return Err("Connect this checkout to the hub before sharing files.".into());
             }
-            let available = self.checkouts(view, &self.roster()?);
+            let available = self.checkouts(view, &*self.roster()?);
             if choices
                 .shared
                 .participants
@@ -283,7 +283,7 @@ impl Machines {
         action: EnvironmentAction,
     ) -> Result<ProjectEnvironment, String> {
         let _guard = self.environments.editing(project).await;
-        let mut view = self.environment_view(project, &self.roster()?)?;
+        let mut view = self.environment_view(project, &*self.roster()?)?;
         let git = &self.environments.git;
         view.verify(git).await?;
         match action {
@@ -322,7 +322,7 @@ impl Machines {
         use peer::{Answer, Request};
         let machine = target.machine.as_deref().ok_or(CHANGED)?;
         let (key, _) = self.settings_target(machine)?;
-        let expected = self.environment_view(source.here.project, &self.roster()?)?.sharing;
+        let expected = self.environment_view(source.here.project, &*self.roster()?)?.sharing;
         if key.member_id() != target.id.member
             || expected.plan != source.choices.shared
             || !expected.plan.participants.contains(&target.id)
@@ -342,7 +342,7 @@ impl Machines {
         expected: &Sharing,
     ) -> Result<BTreeMap<String, String>, String> {
         let _guard = self.environments.editing(project).await;
-        let mut view = self.environment_view(project, &self.roster()?)?;
+        let mut view = self.environment_view(project, &*self.roster()?)?;
         if &view.sharing != expected || !expected.plan.participants.contains(&view.here.id()) {
             return Err("That checkout is still waiting for the hub. Check again before running setup.".into());
         }
@@ -402,7 +402,7 @@ impl Machines {
         worktree: Option<&Path>,
     ) -> Result<(), String> {
         let _guard = self.environments.editing(project).await;
-        let mut view = self.environment_view(project, &self.roster()?)?;
+        let mut view = self.environment_view(project, &*self.roster()?)?;
         view.verify(&self.environments.git).await?;
         self.set_secret(&mut view, expected, file, name, value, worktree).await?;
         if view.shares(file) {

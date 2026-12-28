@@ -71,7 +71,7 @@ impl Machines {
             }
             self.set_own_kind(kind).await?;
         } else {
-            let own = self.key()?.public();
+            let own = self.own_public()?;
             if !roster.full(own) {
                 return Err(DENIED.into());
             }

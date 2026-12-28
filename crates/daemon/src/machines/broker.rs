@@ -111,7 +111,7 @@ impl Machines {
 
     pub(super) async fn work_stream(self: &Arc<Self>, key: PublicKey, purpose: u8) -> Result<DuplexStream, NoLink> {
         let unmade = |why| NoLink(Why::Unmade(why));
-        let own = self.key().map_err(unmade)?;
+        let (own, own_public) = self.key_pair().map_err(unmade)?;
         let (peer, name, addresses, joining, hub) = {
             let _writing = lock(&self.writing);
             let roster = self.roster().map_err(unmade)?;
@@ -127,7 +127,7 @@ impl Machines {
             }
             let joining = local.last_connected.is_none_or(|last| last < entry.joining);
             let hub = roster.hub().ok_or_else(|| unmade("Choose a group hub before connecting.".into()))?;
-            if purpose == THREADS && !roster.full(own.public()) {
+            if purpose == THREADS && !roster.full(own_public) {
                 return Err(unmade(DENIED.into()));
             }
             (self.work.peer(key), name.clone(), entry.dialed_at(), joining, hub)
@@ -142,7 +142,7 @@ impl Machines {
             if addresses.is_empty() {
                 return Err(unmade(format!("{name} cannot be dialed. The group knows no listening address for it.")));
             }
-            let introduction = if own.public() == hub || key == hub {
+            let introduction = if own_public == hub || key == hub {
                 // An endpoint is already the broker. Its authenticated handshake suffices.
                 None
             } else {
@@ -190,22 +190,24 @@ impl Machines {
         own: &PrivateKey,
         introduction: Option<[u8; 16]>,
     ) -> Result<Option<Wire>, NoLink> {
+        let mut remaining = link::dedup_addresses(self.order_addresses(key, addresses));
         let mut tried = Vec::new();
         let mut wire = None;
-        for address in addresses {
-            let dial = || async {
-                tokio::time::timeout(LINKED_WITHIN, dial(address, own, &key, introduction))
-                    .await
-                    .unwrap_or(Err(Fault::Silent))
-            };
-            let mut result = dial().await;
+        while let Some((address, stream, started)) = link::connect_any(&mut remaining, &mut tried).await {
+            let budget = LINKED_WITHIN.saturating_sub(started.elapsed());
+            let mut result = tokio::time::timeout(budget, finish_dial(stream, own, &key, introduction))
+                .await
+                .unwrap_or(Err(Fault::Silent));
             if !joining && matches!(result, Err(Fault::NotAllowed)) {
                 // A daemon restarting can close a handshake just like a refusal.
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                result = dial().await;
+                result = tokio::time::timeout(LINKED_WITHIN, dial(address, own, &key, introduction))
+                    .await
+                    .unwrap_or(Err(Fault::Silent));
             }
             match result {
                 Ok(result) => {
+                    self.remember_address(key, address);
                     wire = Some(result);
                     break;
                 }
@@ -232,7 +234,7 @@ impl Machines {
         };
         // Only a caller that received the handshake response can produce this frame.
         let offered = noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await?;
-        let own = self.key().map_err(io::Error::other)?.public();
+        let own = self.own_public().map_err(io::Error::other)?;
         let peer = {
             let _writing = lock(&self.writing);
             let roster = self.roster().map_err(io::Error::other)?;
@@ -298,13 +300,11 @@ impl Machines {
     }
 }
 
-async fn dial(
-    address: SocketAddr,
-    own: &PrivateKey,
-    key: &PublicKey,
+async fn finish_work_handshake(
+    mut socket: TcpStream,
+    mut transport: snow::TransportState,
     invitation: Option<[u8; 16]>,
 ) -> Result<Option<Wire>, Fault> {
-    let (mut socket, mut transport) = link::dial(LINK, address, own, key).await?;
     let id = invitation.as_ref().map_or(&[][..], |i| &i[..]);
     noise::write_transport(&mut socket, &mut transport, id).await.map_err(Fault::Failed)?;
     match noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.map_err(Fault::Failed)?.as_slice() {
@@ -312,6 +312,26 @@ async fn dial(
         [CROSSING] => Ok(None),
         _ => Err(Fault::Failed(io::Error::other("invalid answer to work connection"))),
     }
+}
+
+async fn finish_dial(
+    stream: TcpStream,
+    own: &PrivateKey,
+    key: &PublicKey,
+    invitation: Option<[u8; 16]>,
+) -> Result<Option<Wire>, Fault> {
+    let (socket, transport) = link::handshake_dial(LINK, stream, own, key).await?;
+    finish_work_handshake(socket, transport, invitation).await
+}
+
+async fn dial(
+    address: SocketAddr,
+    own: &PrivateKey,
+    key: &PublicKey,
+    invitation: Option<[u8; 16]>,
+) -> Result<Option<Wire>, Fault> {
+    let (socket, transport) = link::dial(LINK, address, own, key).await?;
+    finish_work_handshake(socket, transport, invitation).await
 }
 
 impl Channel {

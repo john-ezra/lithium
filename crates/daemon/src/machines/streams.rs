@@ -1,6 +1,7 @@
 //! Either end of a work link can start a conversation. Each direction of each stream has its own window of
 //! unacknowledged blocks. The link reader never waits on a particular conversation or on the link writer.
 
+use lithium_protocol::machines::LINK_PAYLOAD;
 use std::collections::HashMap;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, DuplexStream};
@@ -47,11 +48,25 @@ impl Driver {
         let (mut reader, writer) = tokio::io::split(wire);
         let (outgoing, mut frames) = mpsc::channel::<(u64, Frame)>(WINDOW);
         let sending = async {
-            let mut writer = BufWriter::with_capacity(BLOCK + 10, writer);
-            while let Some((id, frame)) = frames.recv().await {
+            let mut writer = BufWriter::with_capacity(LINK_PAYLOAD, writer);
+            let mut pending = None;
+            loop {
+                let Some((id, frame)) = (match pending.take() {
+                    Some(next) => Some(next),
+                    None => frames.recv().await,
+                }) else {
+                    return Ok(());
+                };
                 frame.write(id, &mut writer).await?;
+                while let Ok((next_id, next_frame)) = frames.try_recv() {
+                    if writer.buffer().len() + next_frame.encoded_len() > LINK_PAYLOAD {
+                        pending = Some((next_id, next_frame));
+                        break;
+                    }
+                    next_frame.write(next_id, &mut writer).await?;
+                }
+                writer.flush().await?;
             }
-            Ok(())
         };
         let receiving = async {
             let mut active = HashMap::new();
@@ -150,8 +165,16 @@ impl Frame {
         Ok(Some((u64::from_be_bytes(id), frame)))
     }
 
+    fn encoded_len(&self) -> usize {
+        10 + match self {
+            Self::Data(data) => data.len(),
+            Self::Open | Self::Credit | Self::Finish | Self::Stop => 0,
+        }
+    }
+
     async fn write(self, id: u64, writer: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
-        writer.write_u64(id).await?;
+        let mut header = [0u8; 10];
+        header[..8].copy_from_slice(&id.to_be_bytes());
         let length = match &self {
             Self::Open => OPEN,
             Self::Credit => CREDIT,
@@ -159,11 +182,12 @@ impl Frame {
             Self::Stop => STOP,
             Self::Data(data) => data.len() as u16,
         };
-        writer.write_u16(length).await?;
+        header[8..10].copy_from_slice(&length.to_be_bytes());
+        writer.write_all(&header).await?;
         if let Self::Data(data) = self {
             writer.write_all(&data).await?;
         }
-        writer.flush().await
+        Ok(())
     }
 }
 

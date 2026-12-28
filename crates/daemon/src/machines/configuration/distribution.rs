@@ -1,7 +1,6 @@
 //! The hub carries the user's choice of members. Only the selected machine can resolve its
 //! own paths and create links. The peer exchange remains responsible for the actual files.
 use super::{AgentFolder, Configuration, Harness, Machines, Roster, Settings, lock, source};
-use crate::machines::files::read_key;
 use lithium_protocol::configuration::{LibraryReport, PeerPlan};
 use std::collections::BTreeSet;
 use std::io;
@@ -10,8 +9,8 @@ impl Roster {
     // Only the chosen folder publishes edits. A member may already have private local skills.
     pub(super) fn participation(&self, machines: &Machines) -> io::Result<Option<PeerPlan>> {
         let Some(plan) = self.distribution() else { return Ok(None) };
-        let Some(key) = read_key(&machines.directory)? else { return Ok(None) };
-        let id = key.public().member_id();
+        let Some(key) = machines.existing_public()? else { return Ok(None) };
+        let id = key.member_id();
         Ok(plan
             .enabled
             .contains(&id)

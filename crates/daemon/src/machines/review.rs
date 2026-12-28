@@ -97,7 +97,7 @@ impl Contact {
 
 impl Machines {
     fn describe(&self, invitation: Option<Invitation>) -> Result<Description, String> {
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let roster = self.roster()?;
         let name =
             roster.of(&own).filter(|m| !m.entry.removed && !m.entry.name.is_empty()).map(|m| m.entry.name.clone());

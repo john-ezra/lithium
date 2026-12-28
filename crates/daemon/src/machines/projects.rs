@@ -6,7 +6,7 @@ pub(super) mod environment;
 use super::hub::Change;
 use super::noise::PublicKey;
 use super::roster::Roster;
-use super::{Machines, NOT_A_MEMBER, files};
+use super::{Machines, NOT_A_MEMBER};
 use crate::projects::{ProjectSettings, Projects, SharedProject};
 use lithium_protocol::request::{EditProject, ProjectChange};
 use lithium_protocol::{Project, ProjectId, ProjectRepository};
@@ -140,8 +140,7 @@ impl Machines {
         let Some(projects) = self.project_view.get().and_then(std::sync::Weak::upgrade) else { return };
         let mut shared = std::collections::BTreeMap::new();
         if let Some(authority) = &roster.authority {
-            let Ok(Some(key)) = files::read_key(&self.directory) else { return };
-            let own = key.public();
+            let Ok(Some(own)) = self.existing_public() else { return };
             for definition in &authority.projects.0 {
                 if definition.accepting_initial_settings && definition.preferred.is_none() {
                     continue;
@@ -175,7 +174,7 @@ impl Machines {
         projects: &[Project],
         repositories: &[ProjectRepository],
     ) -> Result<(), String> {
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let local = self.project_view.get().filter(|_| owner == own).and_then(std::sync::Weak::upgrade);
         let current = local.as_ref().map(|local| local.for_registration(projects));
         let projects = current.as_ref().map_or(projects, |(_, current)| current.as_slice());
@@ -203,7 +202,7 @@ impl Machines {
             }
             return projects.edit_local(project, change).await;
         }
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let owner = match machine {
             None => own,
             Some(name) => roster.member(&name).filter(|(_, local)| !local.off).ok_or(NOT_A_MEMBER)?.0.key,

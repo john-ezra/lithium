@@ -85,15 +85,25 @@ impl ListSender {
 
     /// The change's number. No one following is not a failure.
     pub(crate) fn send(&self, change: ListChange) -> u64 {
-        let mut counted = self.0.lock().expect("the workspace's count is consistent");
-        counted.count += 1;
-        if matches!(
+        let notify_catalogue = matches!(
             change,
             ListChange::Listed(_) | ListChange::Unlisted(_) | ListChange::Project(_) | ListChange::ProjectGone(_)
-        ) {
+        );
+        self.send_with_catalogue(change, notify_catalogue)
+    }
+
+    pub(crate) fn send_listed(&self, summary: ThreadSummary, notify_catalogue: bool) -> u64 {
+        self.send_with_catalogue(ListChange::Listed(summary), notify_catalogue)
+    }
+
+    fn send_with_catalogue(&self, change: ListChange, notify_catalogue: bool) -> u64 {
+        let mut counted = self.0.lock().expect("the workspace's count is consistent");
+        counted.count += 1;
+        if notify_catalogue {
+            let unlisted = matches!(change, ListChange::Unlisted(_));
             counted.catalogue.send_modify(|updates| {
                 updates.revision = counted.count;
-                updates.usage += u64::from(matches!(change, ListChange::Unlisted(_)));
+                updates.usage += u64::from(unlisted);
             });
         }
         let _ = counted.sender.send(change);

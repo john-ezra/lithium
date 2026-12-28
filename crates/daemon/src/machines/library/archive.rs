@@ -6,7 +6,6 @@ use super::{
     SKILL, Version, lock, package, publication_directory,
 };
 use crate::machines::{
-    files,
     hub::{Operation, Outcome},
     said,
 };
@@ -178,8 +177,7 @@ impl Archive {
 
 impl Machines {
     fn holds_library(&self, roster: &Roster) -> io::Result<bool> {
-        Ok(roster.hub().is_some()
-            && files::read_key(&self.directory)?.is_some_and(|key| Some(key.public()) == roster.hub()))
+        Ok(roster.hub().is_some() && self.existing_public()? == roster.hub())
     }
 
     pub(in crate::machines) fn has_shared_library(&self, roster: &Roster) -> bool {

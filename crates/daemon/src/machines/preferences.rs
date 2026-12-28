@@ -147,7 +147,7 @@ impl Roster {
 impl Machines {
     #[cfg(unix)]
     pub(crate) fn provider_defaults(&self) -> Result<Option<ProviderDefaults>, String> {
-        Ok(self.roster()?.authority.map(|group| group.preferences.providers))
+        Ok(self.roster()?.authority.as_ref().map(|group| group.preferences.providers.clone()))
     }
 
     #[cfg(unix)]
@@ -185,7 +185,7 @@ impl Machines {
     ) -> Result<MachinesAnswer, String> {
         let roster = self.roster()?;
         roster.hub().ok_or(NO_GROUP)?;
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         let target = match machine {
             Some(name) if matches!(action, PreferenceAction::Show | PreferenceAction::Follow { .. }) => {
                 roster.member(&name).ok_or(NOT_A_MEMBER)?.0.key

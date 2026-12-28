@@ -718,3 +718,75 @@ async fn a_worker_cannot_use_a_full_members_sync_requests_or_reclaim_its_former_
     let status = MachinesRequest::Release { machine: None, action: ReleaseAction::Status };
     assert!(matches!(hub.ask(status).await, MachinesAnswer::Release { status } if status.channel == Channel::Stable));
 }
+
+#[tokio::test]
+async fn dialing_falls_back_past_unreachable_and_bad_handshake_and_remembers_working_address() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (hub, caller, live_addr) = paired().await;
+    let hub_key = hub.machines.own_public().unwrap();
+
+    // Closed port gives immediate ECONNREFUSED.
+    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    // Stray server accepts TCP then sends garbage so the Noise handshake fails with Fault::Failed.
+    let stray_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stray_addr = stray_listener.local_addr().unwrap();
+    let stray_hits = Arc::new(AtomicUsize::new(0));
+    let hits = stray_hits.clone();
+    let stray = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = stray_listener.accept().await {
+            hits.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.write_all(&[0xff, 0xff, 0xff, 0xff]).await;
+        }
+    });
+
+    let group_before = std::fs::read(caller.machines.directory.join(files::GROUP)).unwrap();
+    let group = caller.machines.roster().unwrap().group_id().unwrap();
+    let addresses = vec![dead_addr, stray_addr, live_addr];
+
+    let locate = || exchange::Request::Hub { operation: Box::new(hub::Operation::Locate { group }) };
+
+    // First dial falls back past dead_addr and stray_addr to live_addr and remembers live_addr.
+    let answer = caller.machines.ask_once(&hub_key, addresses.clone(), &locate()).await;
+    assert!(matches!(answer, Ok(exchange::Answer::Hub { result: Ok(hub::Outcome::Applied(_)) })));
+    let hits_after_first = stray_hits.load(Ordering::Relaxed);
+    assert_eq!(hits_after_first, 1);
+
+    // Second dial hits remembered live_addr first without contacting stray_addr again.
+    let answer = caller.machines.ask_once(&hub_key, addresses, &locate()).await;
+    assert!(matches!(answer, Ok(exchange::Answer::Hub { result: Ok(hub::Outcome::Applied(_)) })));
+    assert_eq!(stray_hits.load(Ordering::Relaxed), hits_after_first);
+    // last_good is strictly in-memory and must not alter group.json on disk.
+    assert_eq!(std::fs::read(caller.machines.directory.join(files::GROUP)).unwrap(), group_before);
+    stray.abort();
+}
+
+#[test]
+fn roster_and_key_caches_never_create_key_on_read_preserve_rollback_and_recover_repaired_group() {
+    let daemon = Daemon::new();
+    let key_path = daemon.machines.directory.join(files::KEY);
+    let group_path = daemon.machines.directory.join(files::GROUP);
+
+    assert!(daemon.machines.list().is_ok());
+    assert!(!key_path.exists(), "read-only list must not create machines/key");
+
+    let before = daemon.machines.roster().unwrap();
+    let aborted = daemon.machines.rewrite(|roster| {
+        roster.favorites.merge(&Favorites::default());
+        roster.moving = Some(PublicKey([9; 32]));
+        Err::<(), _>("refused".into())
+    });
+    assert!(aborted.is_err());
+    assert_eq!(*daemon.machines.roster().unwrap(), *before);
+
+    // An unreadable group.json at startup leaves the cache empty so manual repair is picked up on retry.
+    std::fs::create_dir_all(&daemon.machines.directory).unwrap();
+    std::fs::write(&group_path, "not valid json").unwrap();
+    let broken = Machines::new(&daemon.store, ListSender::new(8), crate::linear::ENDPOINT);
+    assert!(broken.roster().is_err());
+    std::fs::remove_file(&group_path).unwrap();
+    assert_eq!(*broken.roster().unwrap(), Roster::default());
+}

@@ -254,9 +254,11 @@ impl Log {
             || active(thread, self.activity) != summary.active
             || !thread.remote_children().eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
         {
-            self.summary = ThreadSummary { active: active(thread, self.activity), ..thread.summary() };
+            let next = ThreadSummary { active: active(thread, self.activity), ..thread.summary() };
+            let affects_catalogue = crate::machines::summary_affects_catalogue(&self.summary, &next);
+            self.summary = next;
             // Before the thread's followers, any of whom may change another thread the moment they hear of this.
-            self.listed = self.list.send(ListChange::Listed(self.summary.clone()));
+            self.listed = self.list.send_listed(self.summary.clone(), affects_catalogue);
         }
         if let Some(followers) = &self.followers {
             followers.tell(event);

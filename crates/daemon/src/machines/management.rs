@@ -124,7 +124,7 @@ impl Machines {
     /// Resolve the hub locally. Even a directly reachable destination needs its hub's authorization.
     pub(super) async fn manage(self: &Arc<Self>, target: PublicKey, action: Management) -> Result<Managed, String> {
         let roster = self.roster()?;
-        let origin = self.key()?.public();
+        let origin = self.own_public()?;
         let group = roster.group_id().ok_or(CHANGED)?;
         let hub = roster.hub().ok_or(CHANGED)?;
         let route = Route { group, hub, origin, target };
@@ -139,7 +139,7 @@ impl Machines {
         target: PublicKey,
         action: Management,
     ) -> Result<Managed, String> {
-        let hub = self.key()?.public();
+        let hub = self.own_public()?;
         self.dispatch_management(hub, Route { group, hub, origin, target }, action).await
     }
 
@@ -149,7 +149,7 @@ impl Machines {
         route: Route,
         action: Management,
     ) -> Result<Managed, String> {
-        let own = self.key()?.public();
+        let own = self.own_public()?;
         if own == route.hub && caller == route.origin {
             return self.route_management(route.group, caller, route.target, action).await;
         }
@@ -166,7 +166,7 @@ impl Machines {
         action: ReleaseAction,
     ) -> Result<ReleaseStatus, String> {
         let roster = self.roster()?;
-        let target = self.key()?.public();
+        let target = self.own_public()?;
         let hub = roster.hub().ok_or(CHANGED)?;
         let group = roster.group_id().ok_or(CHANGED)?;
         let route = Route { group, hub, origin: caller, target };
@@ -175,7 +175,7 @@ impl Machines {
         }
         route.check(&roster, target)?;
         let result = self.handle_release(action).await;
-        route.check(&self.roster()?, target)?;
+        route.check(&*self.roster()?, target)?;
         result
     }
 
@@ -211,7 +211,7 @@ impl Machines {
                 Err(_) => Ok(Managed::Unreachable),
             }
         };
-        route.check(&self.roster()?, own)?;
+        route.check(&*self.roster()?, own)?;
         result
     }
 

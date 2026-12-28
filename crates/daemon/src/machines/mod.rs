@@ -33,6 +33,7 @@ mod tailnet;
 mod tests;
 mod trust;
 
+pub(crate) use catalogue::summary_affects_catalogue;
 #[cfg(unix)]
 pub(crate) use configuration::UninstallLibrary;
 pub(crate) use departure::{Departure, Membership};
@@ -57,7 +58,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -98,6 +99,9 @@ pub(crate) struct Machines {
     coded: AtomicU64,
     /// Held while the key is made, and while the roster is read and written again.
     writing: Mutex<()>,
+    roster: RwLock<Option<Arc<Roster>>>,
+    own_key: RwLock<Option<(PrivateKey, PublicKey)>>,
+    last_good: Mutex<HashMap<PublicKey, SocketAddr>>,
     listening: Mutex<Vec<SocketAddr>>,
     work: broker::Work,
     /// From before the tasks delegated to each are told to stop until it is off.
@@ -129,7 +133,7 @@ pub(crate) enum MachinesReply {
 
 struct Rewritten<T> {
     value: T,
-    roster: Roster,
+    roster: Arc<Roster>,
     present: u64,
     changed: bool,
 }
@@ -173,9 +177,19 @@ struct Code {
 
 impl Machines {
     pub(crate) fn new(store: &crate::store::Store, list: ListSender, endpoint: &str) -> Self {
+        let roster = files::read_group(store.machines()).ok().map(Arc::new);
+        let own_key = files::read_key(store.machines()).ok().flatten().map(|private| {
+            let public = private.public();
+            (private, public)
+        });
+        let catalogue = catalogue::Catalogue::open(
+            store.machines(),
+            roster.as_deref(),
+            own_key.as_ref().map(|(_, public)| *public),
+        );
         let machines = Self {
             child_owners: Mutex::default(),
-            catalogue: catalogue::Catalogue::open(store.machines()),
+            catalogue,
             #[cfg(unix)]
             configuration: Arc::new(configuration::Configuration::new(store.home())),
             #[cfg(not(unix))]
@@ -192,6 +206,9 @@ impl Machines {
             pending: Mutex::default(),
             coded: AtomicU64::default(),
             writing: Mutex::default(),
+            roster: RwLock::new(roster),
+            own_key: RwLock::new(own_key),
+            last_good: Mutex::default(),
             listening: Mutex::default(),
             work: broker::Work::default(),
             going_off: Mutex::default(),
@@ -439,8 +456,8 @@ impl Machines {
         }
         let (first, own) = if purpose == CodeUse::Inspect {
             // Keep the self-pairing check without saving a new identity just to inspect an invitation.
-            let own = match files::read_key(&self.directory).map_err(said)? {
-                Some(key) => key,
+            let own = match self.load_key().map_err(said)? {
+                Some((key, _)) => key,
                 None => PrivateKey::generate().map_err(said)?,
             };
             (review::CODE, own)
@@ -480,7 +497,7 @@ impl Machines {
         let seen = lock(&self.seen);
         let roster = self.roster()?;
         let members = seen.members(&roster);
-        let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
+        let own = self.existing_public().map_err(said)?;
         let pairing_requests = match roster.hub() {
             Some(_) if own.is_none_or(|key| !roster.full(key)) => Vec::new(),
             Some(hub) if Some(hub) != own => seen.hub_requests(hub),
@@ -519,18 +536,60 @@ impl Machines {
         Ok(MachinesAnswer::Done)
     }
 
-    fn key(&self) -> Result<PrivateKey, String> {
-        let _writing = lock(&self.writing);
-        if let Some(key) = files::read_key(&self.directory).map_err(said)? {
-            return Ok(key);
+    fn load_key(&self) -> io::Result<Option<(PrivateKey, PublicKey)>> {
+        if let Some(pair) = read(&self.own_key).as_ref() {
+            return Ok(Some(pair.clone()));
         }
-        let key = PrivateKey::generate().map_err(said)?;
-        files::write_key(&self.directory, &key).map_err(said)?;
-        Ok(key)
+        let Some(private) = files::read_key(&self.directory)? else {
+            return Ok(None);
+        };
+        let public = private.public();
+        let mut cached = write(&self.own_key);
+        Ok(Some(cached.get_or_insert((private, public)).clone()))
+    }
+
+    fn existing_public(&self) -> io::Result<Option<PublicKey>> {
+        if let Some((_, public)) = read(&self.own_key).as_ref() {
+            return Ok(Some(*public));
+        }
+        Ok(self.load_key()?.map(|(_, public)| public))
+    }
+
+    fn key_pair(&self) -> Result<(PrivateKey, PublicKey), String> {
+        if let Some(pair) = read(&self.own_key).as_ref() {
+            return Ok(pair.clone());
+        }
+        let _writing = lock(&self.writing);
+        if let Some(pair) = read(&self.own_key).as_ref() {
+            return Ok(pair.clone());
+        }
+        let private = match files::read_key(&self.directory).map_err(said)? {
+            Some(key) => key,
+            None => {
+                let key = PrivateKey::generate().map_err(said)?;
+                files::write_key(&self.directory, &key).map_err(said)?;
+                key
+            }
+        };
+        let public = private.public();
+        let pair = (private, public);
+        *write(&self.own_key) = Some(pair.clone());
+        Ok(pair)
+    }
+
+    fn key(&self) -> Result<PrivateKey, String> {
+        Ok(self.key_pair()?.0)
+    }
+
+    fn own_public(&self) -> Result<PublicKey, String> {
+        if let Some((_, public)) = read(&self.own_key).as_ref() {
+            return Ok(*public);
+        }
+        Ok(self.key_pair()?.1)
     }
 
     pub(crate) fn favorites(&self) -> Favorites {
-        self.roster().map(|roster| roster.favorites).unwrap_or_default()
+        self.roster().map(|roster| roster.favorites.clone()).unwrap_or_default()
     }
 
     pub(crate) fn merge_favorites(&self, favorites: Favorites) -> Result<((), u64), String> {
@@ -541,8 +600,28 @@ impl Machines {
         Ok(((), self.list.count()))
     }
 
-    fn roster(&self) -> Result<Roster, String> {
-        files::read_group(&self.directory).map_err(said)
+    fn roster(&self) -> Result<Arc<Roster>, String> {
+        if let Some(roster) = read(&self.roster).as_ref() {
+            return Ok(Arc::clone(roster));
+        }
+        let loaded = Arc::new(files::read_group(&self.directory).map_err(said)?);
+        let mut cached = write(&self.roster);
+        Ok(Arc::clone(cached.get_or_insert(loaded)))
+    }
+
+    fn order_addresses(&self, key: PublicKey, mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        if let Some(&good) = lock(&self.last_good).get(&key)
+            && let Some(position) = addresses.iter().position(|&address| address == good)
+            && position > 0
+        {
+            addresses.remove(position);
+            addresses.insert(0, good);
+        }
+        addresses
+    }
+
+    fn remember_address(&self, key: PublicKey, address: SocketAddr) {
+        lock(&self.last_good).insert(key, address);
     }
 
     /// The one way the roster changes. Where `change` refuses, or the roster cannot be kept, nothing changes.
@@ -550,10 +629,10 @@ impl Machines {
         let (rewritten, gone, revised) = {
             let _writing = lock(&self.writing);
             let before = self.roster()?;
-            let mut roster = before.clone();
+            let mut roster = (*before).clone();
             let value = change(&mut roster)?;
             self.say_own(&mut roster)?;
-            let own = files::read_key(&self.directory).map_err(said)?.map(|key| key.public());
+            let own = self.existing_public().map_err(said)?;
             // Before the hub decided every kind, one could call itself a Worker. The machine that decides is full.
             if let Some(own) = own.filter(|own| roster.hub() == Some(*own) && roster.worker(*own)) {
                 roster.is_kind(own, MachineKind::Both);
@@ -577,22 +656,27 @@ impl Machines {
                     authority.publication = authority.revision;
                 }
             }
-            let changed = roster != before;
-            if changed {
+            let changed = roster != *before;
+            let roster = if changed {
                 roster.check_stamps()?;
                 files::write_group(&self.directory, &roster).map_err(said)?;
-                let new_library = before.publication() != roster.publication();
+                let updated = Arc::new(roster);
+                *write(&self.roster) = Some(Arc::clone(&updated));
+                let new_library = before.publication() != updated.publication();
                 if new_library {
                     self.configuration.peer_status().clear();
                 }
-                if new_library || before.distribution() != roster.distribution() {
-                    self.configuration.follow_distribution(&roster, self);
+                if new_library || before.distribution() != updated.distribution() {
+                    self.configuration.follow_distribution(&updated, self);
                     self.list.send(ListChange::ConfigurationChanged);
                 }
-                if before.authority.as_ref().map(|a| &a.projects) != roster.authority.as_ref().map(|a| &a.projects) {
-                    self.apply_projects(&roster);
+                if before.authority.as_ref().map(|a| &a.projects) != updated.authority.as_ref().map(|a| &a.projects) {
+                    self.apply_projects(&updated);
                 }
-            }
+                updated
+            } else {
+                Arc::clone(&before)
+            };
             if let Some(own) = own {
                 // Either end opens streams on a work connection. One whose access shrank loses the connection
                 // with every stream on it, and whatever it may still do opens another.
@@ -620,6 +704,7 @@ impl Machines {
             (Rewritten { value, roster, present, changed }, gone, revised)
         };
         for key in gone {
+            lock(&self.last_good).remove(&key);
             self.catalogue.forget(&self.directory, key);
             if let Err(e) = self.configuration.forget_peer(key) {
                 eprintln!("lithiumd: could not forget library choices: {e}");
@@ -665,6 +750,7 @@ impl Machines {
                 incoming = listener.accept() => match incoming {
                     Ok((_, from)) if matches!(place, ListenAddress::Lan { .. }) && !nearby(from.ip()) => {}
                     Ok((stream, from)) => {
+                        let _ = stream.set_nodelay(true);
                         let (machines, handshaking) = (self.clone(), handshaking.clone());
                         accepted.spawn(async move {
                             let Some(held) = handshaking.hold(from.ip()) else { return };
@@ -813,6 +899,14 @@ fn since_epoch(time: SystemTime) -> u64 {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Connections yet to finish their handshake, by where they come from.
