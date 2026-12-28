@@ -25,7 +25,7 @@ use crate::Places;
 use crate::daemons::{self, Daemons, Told};
 use crate::feature::{Features, Heard, Opening, Place, Registered};
 use crate::features;
-use crate::frame::{EDGE, Frame};
+use crate::frame::{self, EDGE, Frame};
 use crate::keys::{
     self, Answers, COMMANDS, Column, Command, CommandPlace, DialogKind, KeyContext, KeyResolution, Layer, Owner,
     PageLayer, Routed, Shown, Stack, entry_of,
@@ -38,8 +38,8 @@ use confirming::{Asker, Confirming};
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, CursorStyle, Div, EntityId, FocusHandle, InputPreference,
     InteractiveElement, IntoElement, KeyUpEvent, Keystroke, KeystrokeEvent, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, TitlebarOptions, WeakFocusHandle, Window,
-    WindowBounds, WindowOptions, deferred, div, prelude::*, px, size,
+    ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, WeakFocusHandle, Window, WindowBounds,
+    WindowOptions, deferred, div, prelude::*, px, size,
 };
 use lithium_client::agents::thread_title;
 use lithium_client::daemons::Page;
@@ -66,7 +66,7 @@ pub fn open(places: Places, on: Option<String>, request: Request, cx: &mut App) 
     let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some("Lithium".into()), ..Default::default() }),
+        titlebar: Some(frame::title_bar()),
         window_min_size: Some(size(px(480.), px(320.))),
         ..crate::launcher::window(cx)
     };
@@ -890,11 +890,22 @@ impl Render for Shell {
             .filter(|(shows, ..)| *shows)
             .map(|(_, column, seam)| self.divider(column, seam, cx).into_any_element())
             .collect::<Vec<_>>();
+        // macOS drags the window by the strip itself, and leaves a double click there to the app to hand back.
+        let top = frame::top(window);
+        let strip = (top > px(0.)).then(|| {
+            div().id("top").flex_none().h(top).on_click(|click, window, _| {
+                if click.click_count() == 2 {
+                    window.titlebar_double_click();
+                }
+            })
+        });
         div()
             .id("shell")
             .track_focus(&self.own)
             .size_full()
             .relative()
+            .flex()
+            .flex_col()
             .bg(base)
             .text_color(colors.foreground)
             .font_family(sans)
@@ -935,8 +946,8 @@ impl Render for Shell {
                     cx.notify();
                 }
             }))
-            .child(row)
-            .children(dividers)
+            .children(strip)
+            .child(div().flex_1().min_h_0().relative().child(row).children(dividers))
             .children(self.layer(window, cx))
             .children(self.led_list(window, cx))
     }

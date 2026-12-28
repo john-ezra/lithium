@@ -4,6 +4,7 @@
 //! command in [`parts::hint`] runs it just like pressing its key.
 
 use super::{Shell, confirming};
+use crate::frame;
 use crate::keys::{self, Column, DialogKind, Hint, Layer};
 use crate::look::{HAIRLINE, Look, MARGIN, SMALL_LINE, UNIT};
 use crate::parts;
@@ -139,7 +140,7 @@ impl Shell {
         // A dialog or the confirmation is one floating surface with its keys; a picture shown large covers the
         // window instead, on the window's own tone.
         let framed = match self.covers() {
-            true => div().bg(Look::global(cx).tones.base),
+            true => div().bg(Look::global(cx).tones.base).pt(frame::top(window)),
             false => parts::float(cx),
         };
         // No wider than the window, so that a dialog narrows with it as the terminal's does.

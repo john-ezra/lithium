@@ -11,7 +11,7 @@ use super::controls::Controls;
 use super::dividers::Grip;
 use crate::daemons::Daemons;
 use crate::feature::{BarPart, Heard, PaneBar, Registered, Remark, SaidIn, Word};
-use crate::frame::EDGE;
+use crate::frame::{self, EDGE};
 use crate::keys::{Column, Command, CommandPlace, PaneDirection};
 use crate::look::{self, EMPHASIS, HAIRLINE, HEAD, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::panes;
@@ -116,7 +116,7 @@ fn whole(pixels: Pixels) -> u16 {
 
 /// How far down the panes' room runs in the window.
 fn room_down(window: &Window) -> u16 {
-    whole(window.viewport_size().height - px(EDGE * 2.))
+    whole(window.viewport_size().height - frame::top(window) - px(EDGE * 2.))
 }
 
 impl Shell {
