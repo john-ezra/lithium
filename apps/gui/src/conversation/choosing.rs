@@ -10,9 +10,13 @@ use crate::feature::Ask;
 use crate::keys::{Command, Hint};
 use gpui::{App, ClipboardItem, Context, Keystroke, ListOffset, px};
 use lithium_client::comments;
-use lithium_client::conversation::words;
 use lithium_client::data::{Item, ItemId, ItemKind, ItemState, Thread};
 use lithium_client::machine::ThreadAt;
+use lithium_client::pictures::pictured;
+use std::time::Duration;
+
+/// How often a code block reveal checks again while a lazily materialized reply is still parsing.
+const CODE_PARSED: Duration = Duration::from_millis(50);
 
 /// A line by what it stands for: a fold's by the message it shows under, a run's by the step that leads it, a group's
 /// by its first task.
@@ -37,16 +41,16 @@ impl Conversation {
         let mut marks = Vec::new();
         for (row, item) in thread.items.iter().enumerate() {
             let Some(place) = self.folding.place(row) else { continue };
-            let shown = !place.hidden && super::rows::shows(item, thread);
+            let shown = !place.hidden && self.rows.shows(item, thread);
             if let Some((run, opened)) = &place.run {
                 marks.push((Mark::Run(run.head()), row));
                 if *opened && shown {
                     marks.push((Mark::Step(item.id), row));
                 }
             } else if shown {
-                marks.extend(item_marks(item, thread).into_iter().map(|mark| (mark, row)));
+                marks.extend(self.item_marks(row, item, thread).into_iter().map(|mark| (mark, row)));
             }
-            for hanging in gallery::at(row, thread, &self.folding) {
+            for hanging in gallery::at(row, thread, &self.folding, &self.rows) {
                 let hangs = hanging.hangs;
                 marks.extend((0..hanging.pictures.len()).map(|at| (Mark::Picture(hangs, at), row)));
             }
@@ -64,10 +68,13 @@ impl Conversation {
             }
         }
         // The messages waiting their turn are the row at the foot.
-        for waiting in self.waiting(thread, cx) {
-            let hangs = Hangs::Waiting(waiting.message.id);
-            let hung = gallery::of(hangs, thread, &self.folding).map_or(0, |hanging| hanging.pictures.len());
-            marks.extend((0..hung).map(|at| (Mark::Picture(hangs, at), thread.items.len())));
+        if !thread.waiting.is_empty() {
+            for waiting in self.waiting(thread, cx) {
+                let hangs = Hangs::Waiting(waiting.message.id);
+                let hung =
+                    gallery::of(hangs, thread, &self.folding, &self.rows).map_or(0, |hanging| hanging.pictures.len());
+                marks.extend((0..hung).map(|at| (Mark::Picture(hangs, at), thread.items.len())));
+            }
         }
         marks
     }
@@ -78,16 +85,46 @@ impl Conversation {
         Daemons::global(cx).snapshot().child(self.at.machine, task)
     }
 
+    /// Short-circuiting check for whether any step, message, fold, run, card, or picture can be marked, without
+    /// allocating a marks vector or parsing Markdown code blocks.
     pub(super) fn has_steps(&self, cx: &App) -> bool {
-        self.marked.is_some() || !self.marks(cx).is_empty()
+        if self.marked.is_some() {
+            return true;
+        }
+        let Some(thread) = &self.thread else { return false };
+        for (row, item) in thread.items.iter().enumerate() {
+            let Some(place) = self.folding.place(row) else { continue };
+            if place.run.is_some() || place.fold.is_some() {
+                return true;
+            }
+            let shown = !place.hidden && self.rows.shows(item, thread);
+            if shown && has_item_mark(item, thread) {
+                return true;
+            }
+            if gallery::has_at(row, thread, &self.folding, &self.rows) {
+                return true;
+            }
+            for (tasks, opened) in &place.cards {
+                if tasks.len() > 1 || (*opened && tasks.iter().any(|task| self.child(*task, cx).is_some())) {
+                    return true;
+                }
+            }
+        }
+        if !thread.waiting.is_empty() {
+            for waiting in self.waiting(thread, cx) {
+                if waiting.message.attachments.iter().any(|attachment| pictured(attachment).is_some()) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Marks the last line in sight, or the last of all; chosen again, it ends the choosing.
     pub(super) fn choose_steps(&mut self, cx: &mut Context<Self>) {
         self.end_links(cx);
-        if self.marked.take().is_some() {
-            self.redraw_all();
-            cx.notify();
+        if self.marked.is_some() {
+            self.mark(None, cx);
             return;
         }
         let marks = self.marks(cx);
@@ -97,24 +134,29 @@ impl Conversation {
     }
 
     fn mark(&mut self, chosen: Option<(Mark, usize)>, cx: &mut Context<Self>) {
+        let previous = self.marked_row;
         self.marked = chosen.map(|(mark, _)| mark);
+        self.marked_row = chosen.map(|(_, row)| row);
         self.copied = None;
+        self.revealing_code = None;
         if let Some((mark, row)) = chosen {
             self.reveal(row);
             if let Mark::Code(id, at) = mark {
                 self.reveal_code(id, at, cx);
             }
         }
-        self.redraw_all();
+        self.remeasure_mark(previous);
+        if self.marked_row != previous {
+            self.remeasure_mark(self.marked_row);
+        }
         cx.notify();
     }
 
-    /// The mark shows on whichever rows held it or hold it now, which are few, but are found from the thread's start;
-    /// the rows in sight are drawn each frame, so measuring them again is enough.
-    fn redraw_all(&self) {
-        let count = self.rows.len();
-        if count > 0 {
-            self.list.remeasure_items(0..count);
+    /// Measures only the row whose Steps mark appeared or disappeared, including the waiting-messages foot row.
+    fn remeasure_mark(&self, row: Option<usize>) {
+        let Some(row) = row else { return };
+        if row <= self.rows.len() {
+            self.list.remeasure_items(row..row + 1);
         }
     }
 
@@ -123,6 +165,9 @@ impl Conversation {
         let marked = self.marked?;
         let marks = self.marks(cx);
         let at = marks.iter().position(|(mark, _)| *mark == marked);
+        if let Some(current_row) = at.map(|at| marks[at].1) {
+            self.marked_row = Some(current_row);
+        }
         let held = &keystroke.modifiers;
         let plain = !(held.control || held.alt || held.shift || held.platform);
         match (keystroke.key.as_str(), plain) {
@@ -171,16 +216,16 @@ impl Conversation {
 
     fn copy(&mut self, mark: Mark, cx: &mut Context<Self>) {
         let (Mark::Message(id) | Mark::Code(id, _)) = mark else { return };
-        let Some(item) = self.thread.as_ref().and_then(|thread| super::rows::item(thread, id)) else { return };
+        let Some(item) = self.thread.as_ref().and_then(|thread| self.rows.item(thread, id)) else { return };
         let text = match mark {
-            Mark::Code(_, at) => words::code_blocks(&item.text).into_iter().nth(at).map(|block| block.code),
+            Mark::Code(_, at) => self.rows.code_blocks_for(item).get(at).map(|block| block.code.clone()),
             _ if item.kind == ItemKind::UserMessage => Some(comments::shown(&item.text)),
             _ => Some(item.text.clone()),
         };
         let Some(text) = text else { return };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied = Some(mark);
-        self.redraw_all();
+        self.remeasure_mark(self.marked_row.or_else(|| self.rows.row(id)));
         cx.notify();
     }
 
@@ -196,15 +241,28 @@ impl Conversation {
     }
 
     /// A long reply's code block, brought into sight once the reply's row is.
-    fn reveal_code(&self, id: ItemId, at: usize, cx: &mut Context<Self>) {
-        let (Some(said), Some(item)) =
-            (self.rows.said(id), self.thread.as_ref().and_then(|t| super::rows::item(t, id)))
-        else {
+    fn reveal_code(&mut self, id: ItemId, at: usize, cx: &mut Context<Self>) {
+        let written = self
+            .thread
+            .as_ref()
+            .and_then(|t| self.rows.item(t, id))
+            .and_then(|item| self.rows.code_blocks_for(item).get(at).map(|block| block.written.clone()));
+        let Some(written) = written else { return };
+        let Some(said) = self.ensure_reply_said(id, cx) else { return };
+        if let Some(shown) = said.read(cx).rendered_text().range_for_source(written) {
+            said.update(cx, |said, cx| _ = said.reveal_range(shown, cx));
             return;
-        };
-        let Some(block) = words::code_blocks(&item.text).into_iter().nth(at) else { return };
-        let Some(shown) = said.read(cx).rendered_text().range_for_source(block.written) else { return };
-        said.update(cx, |said, cx| _ = said.reveal_range(shown, cx));
+        }
+        if said.read(cx).is_parsing() {
+            self.revealing_code = Some(cx.spawn(async move |conversation, cx| {
+                cx.background_executor().timer(CODE_PARSED).await;
+                _ = conversation.update(cx, |conversation, cx| {
+                    if conversation.marked == Some(Mark::Code(id, at)) {
+                        conversation.reveal_code(id, at, cx);
+                    }
+                });
+            }));
+        }
     }
 
     /// While choosing, the keys it names.
@@ -252,21 +310,30 @@ impl Conversation {
             cx.notify();
         }
     }
+    /// What of an item shown alone a mark can rest on: a step's line, or a message that says something, and the code
+    /// blocks at a reply's top.
+    fn item_marks(&self, row: usize, item: &Item, thread: &Thread) -> Vec<Mark> {
+        match item.kind {
+            ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos | ItemKind::Setup => vec![Mark::Step(item.id)],
+            ItemKind::UserMessage if typed(item, thread) => vec![Mark::Message(item.id)],
+            // A reply is copied once it has ended, as the terminal's.
+            ItemKind::AssistantText if item.state != ItemState::Open => {
+                let blocks = self.rows.code_blocks(row, item).len();
+                let codes = (0..blocks).map(|at| Mark::Code(item.id, at));
+                std::iter::once(Mark::Message(item.id)).chain(codes).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
-/// What of an item shown alone a mark can rest on: a step's line, or a message that says something, and the code
-/// blocks at a reply's top.
-fn item_marks(item: &Item, thread: &Thread) -> Vec<Mark> {
+/// Whether [`Conversation::item_marks`] yields at least one mark for `item`, without parsing its code blocks.
+fn has_item_mark(item: &Item, thread: &Thread) -> bool {
     match item.kind {
-        ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos | ItemKind::Setup => vec![Mark::Step(item.id)],
-        ItemKind::UserMessage if typed(item, thread) => vec![Mark::Message(item.id)],
-        // A reply is copied once it has ended, as the terminal's.
-        ItemKind::AssistantText if item.state != ItemState::Open => {
-            let blocks = words::code_blocks(&item.text).len();
-            let codes = (0..blocks).map(|at| Mark::Code(item.id, at));
-            std::iter::once(Mark::Message(item.id)).chain(codes).collect()
-        }
-        _ => Vec::new(),
+        ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos | ItemKind::Setup => true,
+        ItemKind::UserMessage => typed(item, thread),
+        ItemKind::AssistantText => item.state != ItemState::Open,
+        _ => false,
     }
 }
 

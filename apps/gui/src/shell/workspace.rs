@@ -19,7 +19,7 @@ use crate::parts::{self, Edge};
 use crate::shown::{PaneOf, Showing};
 use gpui::{
     AnyElement, App, Context, Div, EntityId, Font, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
+    StyleRefinement, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
@@ -476,7 +476,10 @@ impl Shell {
                     Pane::Companion(companion) => {
                         let head = (!self.shows_page(pane, cx))
                             .then(|| self.head(companion, said.unwrap_or_default(), width, window, cx));
-                        let view = self.workspace.view(companion).map(|held| held.view.clone());
+                        let view = self
+                            .workspace
+                            .view(companion)
+                            .map(|held| held.view.clone().cached(StyleRefinement::default().size_full()));
                         holds.children(head).child(div().flex_1().min_h_0().children(view))
                     }
                 };

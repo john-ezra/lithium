@@ -91,13 +91,11 @@ impl Folding {
 
     /// Lays the thread out again, and returns the rows whose place changed. A thread may hold thousands of items, of
     /// which a change touches a few, so only those rows are measured again.
-    pub(super) fn lay_out(&mut self, thread: &Thread) -> Vec<usize> {
+    pub(super) fn lay_out(&mut self, thread: &Thread, at: &HashMap<ItemId, usize>) -> Vec<usize> {
         let Layout { folds, runs, delegations, left_out } = steps::layout(thread, &self.opened_folds, self.visibility);
-        let at: HashMap<ItemId, usize> = thread.items.iter().enumerate().map(|(at, item)| (item.id, at)).collect();
         let mut places = vec![Place::default(); thread.items.len()];
-        for item in &thread.items {
-            let place = &mut places[at[&item.id]];
-            place.hidden = left_out.contains(&item.id) || delegations.contains_key(&item.id);
+        for (row, item) in thread.items.iter().enumerate() {
+            places[row].hidden = left_out.contains(&item.id) || delegations.contains_key(&item.id);
         }
         let mut folded_cards = HashSet::new();
         for fold in &folds {
@@ -133,14 +131,18 @@ impl Folding {
         // Zen leaves the cards out with the work.
         let cards_out = self.visibility == Visibility::Zen;
         let mut groups: Vec<(Option<ItemId>, Vec<u32>)> = Vec::new();
+        let mut group_at: HashMap<Option<ItemId>, usize> = HashMap::new();
         for task in &thread.tasks {
             if task.after.is_some_and(|after| !at.contains_key(&after)) {
                 continue;
             }
             let after = steps::card_after(&delegations, task.after);
-            match groups.iter_mut().find(|(already, _)| *already == after) {
-                Some((_, tasks)) => tasks.push(task.id),
-                None => groups.push((after, vec![task.id])),
+            match group_at.get(&after).copied() {
+                Some(index) => groups[index].1.push(task.id),
+                None => {
+                    group_at.insert(after, groups.len());
+                    groups.push((after, vec![task.id]));
+                }
             }
         }
         self.cards_at.clear();

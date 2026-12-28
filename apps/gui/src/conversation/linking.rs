@@ -8,18 +8,23 @@ use super::Conversation;
 use crate::feature::{Ask, Word};
 use crate::keys::Hint;
 use crate::shown::{PaneOf, Showing};
-use gpui::{App, ClickEvent, Context, Keystroke, MouseButton, SharedString, px};
+use gpui::{App, ClickEvent, Context, Keystroke, MouseButton, SharedString, Task, px};
 use gpui_component::text::RangeHighlight;
 use lithium_client::conversation::links::{self, Target};
 use lithium_client::data::{ItemId, ItemKind, ItemState};
 use lithium_client::machine::Machine;
 use lithium_client::panes::{FileId, PullRequestId};
 use std::ops::Range;
+use std::time::Duration;
+
+/// How often a link reveal checks again while a lazily materialized reply is still parsing.
+const LINK_PARSED: Duration = Duration::from_millis(50);
 
 /// The links found as choosing began, and which is marked.
 pub(super) struct Links {
     found: Vec<Link>,
     at: usize,
+    waiting: Option<Task<()>>,
 }
 
 struct Link {
@@ -57,6 +62,15 @@ impl Conversation {
         self.links.is_some()
     }
 
+    pub(super) fn active_link_item(&self) -> Option<ItemId> {
+        let links = self.links.as_ref()?;
+        links.found.get(links.at).map(|link| link.item)
+    }
+
+    pub(super) fn has_link_mark(&self, id: ItemId) -> bool {
+        self.active_link_item() == Some(id)
+    }
+
     /// Begins choosing at the last link in sight, or the last of all, or ends it. Says whether it begins, which it does
     /// not where no reply shown names a file or an address.
     pub(super) fn choose_links(&mut self, cx: &mut Context<Self>) -> bool {
@@ -73,7 +87,7 @@ impl Conversation {
             row.is_some_and(|row| self.list.item_is_below_viewport(row) == Some(false))
         };
         let Some(at) = found.iter().rposition(in_sight).or(found.len().checked_sub(1)) else { return false };
-        self.links = Some(Links { found, at });
+        self.links = Some(Links { found, at, waiting: None });
         self.mark_link(at, cx);
         true
     }
@@ -124,17 +138,32 @@ impl Conversation {
 
     fn mark_link(&mut self, at: usize, cx: &mut Context<Self>) {
         let Some(links) = &mut self.links else { return };
+        links.waiting = None;
         let was = links.found[std::mem::replace(&mut links.at, at)].item;
         let (item, written) = (links.found[at].item, links.found[at].written.clone());
-        self.mark_reply(was, cx);
+        if was != item {
+            self.mark_reply(was, cx);
+        }
+        let said = self.ensure_reply_said(item, cx);
         self.mark_reply(item, cx);
         if let Some(row) = self.rows.row(item) {
             self.reveal(row);
         }
-        if let Some(said) = self.rows.said(item)
-            && let Some(shown) = said.read(cx).rendered_text().range_for_source(written)
-        {
-            said.update(cx, |said, cx| _ = said.reveal_range(shown, cx));
+        if let Some(said) = said {
+            if let Some(shown) = said.read(cx).rendered_text().range_for_source(written) {
+                said.update(cx, |said, cx| _ = said.reveal_range(shown, cx));
+            } else if said.read(cx).is_parsing()
+                && let Some(links) = &mut self.links
+            {
+                links.waiting = Some(cx.spawn(async move |conversation, cx| {
+                    cx.background_executor().timer(LINK_PARSED).await;
+                    _ = conversation.update(cx, |conversation, cx| {
+                        if conversation.links.as_ref().is_some_and(|links| links.at == at) {
+                            conversation.mark_link(at, cx);
+                        }
+                    });
+                }));
+            }
         }
         cx.notify();
     }
@@ -200,7 +229,7 @@ impl Conversation {
         }
         let (Some(thread), Some(said)) = (&self.thread, self.rows.said(id)) else { return };
         let Some(at) = said.read(cx).source_offset_for_point(click.up.position).map(|hit| hit.offset()) else { return };
-        let Some(item) = thread.items.iter().find(|item| item.id == id) else { return };
+        let Some(item) = self.rows.item(thread, id) else { return };
         let mut found = links::found(&item.text, &thread.folder).into_iter();
         // A code span's source opens with its backticks, and a link's never does.
         let code = found.find(|link| link.written.contains(&at) && item.text[link.written.clone()].starts_with('`'));

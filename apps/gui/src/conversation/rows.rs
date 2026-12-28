@@ -34,25 +34,61 @@ use lithium_client::data::{Attachment, Input, Item, ItemId, ItemKind, ItemState,
 use lithium_client::machine::ThreadAt;
 use lithium_client::review::{self, RowSaid, question};
 use lithium_client::standing::ThreadStanding;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Maximum number of materialized Markdown views kept at rest while scrolling through long threads. Visible rows,
+/// streaming rows, rows with active selection, and rows with active find/link highlights stay pinned above this cap.
+pub(super) const MAX_MATERIALIZED: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Rows {
     rows: Vec<Row>,
     /// Only a rewind changes it, which draws the thread afresh.
     at: HashMap<ItemId, usize>,
+    /// Oldest open permission request strictly after each tool call, for O(1) lookup when drawing calls.
+    open_requests: HashMap<ItemId, usize>,
+    /// Row indices whose `said` is currently `Some`, so LRU eviction scans only materialized rows.
+    materialized: Vec<usize>,
+    /// Monotonic access tick for LRU eviction.
+    touch_clock: u64,
+    /// Current render frame, and the last frame on which any row rendered.
+    render_frame: u64,
+    last_drawn_frame: u64,
 }
 
-#[derive(Default)]
+type CodeBlocks = Arc<[words::CodeBlock]>;
+type SaidPictures = Arc<[lithium_client::pictures::Said]>;
+
 struct Row {
-    /// A reply's Markdown, or an opened thought's, with how many bytes of the item's text it holds.
+    /// A reply's Markdown, or an opened thought's, materialized lazily, with how many bytes of the item's text it
+    /// holds.
     said: Option<(Entity<TextViewState>, usize)>,
+    /// Top-level code blocks of a completed reply, cached by text length so neither drawing nor Steps re-parses it.
+    code_blocks: RefCell<Option<(usize, CodeBlocks)>>,
+    /// Pictures named in a reply, cached by text length (`None` inside means no pictures).
+    said_pictures: RefCell<Option<(usize, Option<SaidPictures>)>>,
+    kind: ItemKind,
+    state: ItemState,
+    was_showing: bool,
+    attachments_len: usize,
+    touched: u64,
+    rendered_frame: u64,
+}
+
+/// What [`Rows::redraw`] found for an updated item.
+pub(super) struct Redrawn {
+    pub row: usize,
+    /// True only when an existing open reply or thought stayed visible and only its text changed.
+    pub open_text_only: bool,
 }
 
 /// What a row draws from beside its item.
 pub(super) struct Drawing<'a> {
     pub at: ThreadAt,
     pub thread: &'a Thread,
+    pub rows: &'a Rows,
     pub folding: &'a Folding,
     /// Milliseconds since the Unix epoch.
     pub now: u64,
@@ -77,45 +113,284 @@ impl Rows {
         self.rows.len()
     }
 
+    pub(super) fn index(&self) -> &HashMap<ItemId, usize> {
+        &self.at
+    }
+
     pub(super) fn row(&self, id: ItemId) -> Option<usize> {
         self.at.get(&id).copied()
     }
 
-    /// The Markdown a reply or an opened thought is drawn from.
+    pub(super) fn item<'a>(&self, thread: &'a Thread, id: ItemId) -> Option<&'a Item> {
+        let row = self.row(id)?;
+        thread.items.get(row).filter(|item| item.id == id)
+    }
+
+    /// The Markdown a reply or an opened thought is drawn from, where already materialized.
     pub(super) fn said(&self, id: ItemId) -> Option<&Entity<TextViewState>> {
         self.rows.get(self.row(id)?)?.said.as_ref().map(|(said, _)| said)
     }
 
-    /// The items the thread holds beyond the rows, each a row of its own.
-    pub(super) fn add_new(&mut self, thread: &Thread, cx: &mut Context<Conversation>) {
+    pub(super) fn materialized_count(&self) -> usize {
+        self.materialized.len()
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.render_frame += 1;
+    }
+
+    /// Drops the oldest unpinned `TextViewState`s once the materialized count exceeds [`MAX_MATERIALIZED`].
+    pub(super) fn evict(
+        &mut self,
+        thread: &Thread,
+        pinned: impl Fn(ItemId, &Entity<TextViewState>, &App) -> bool,
+        cx: &App,
+    ) {
+        let excess = self.materialized.len().saturating_sub(MAX_MATERIALIZED);
+        if excess == 0 {
+            return;
+        }
+        let mut candidates: Vec<(usize, u64)> = Vec::new();
+        for &row_ix in &self.materialized {
+            let Some(row) = self.rows.get(row_ix) else { continue };
+            let Some((said, _)) = &row.said else { continue };
+            if row.state == ItemState::Open || row.rendered_frame == self.last_drawn_frame {
+                continue;
+            }
+            let Some(item) = thread.items.get(row_ix) else { continue };
+            if pinned(item.id, said, cx) {
+                continue;
+            }
+            candidates.push((row_ix, row.touched));
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_unstable_by_key(|&(_, touched)| touched);
+        for (row_ix, _) in candidates.into_iter().take(excess) {
+            self.rows[row_ix].said = None;
+        }
+        self.materialized.retain(|&row_ix| self.rows.get(row_ix).is_some_and(|row| row.said.is_some()));
+    }
+
+    /// The items the thread holds beyond the rows, each a row of its own. Markdown views are created lazily when a row
+    /// renders or is searched.
+    pub(super) fn add_new(&mut self, thread: &Thread) {
         for item in &thread.items[self.rows.len().min(thread.items.len())..] {
-            self.at.insert(item.id, self.rows.len());
-            let said = (item.kind == ItemKind::AssistantText).then(|| markdown(&item.text, cx));
-            self.rows.push(Row { said });
+            let row = self.rows.len();
+            self.at.insert(item.id, row);
+            if item.kind == ItemKind::PermissionRequest
+                && item.state == ItemState::Open
+                && let Some(call) = item.request.as_ref().and_then(|request| request.call)
+                && self.row(call).is_some_and(|call_row| row > call_row)
+            {
+                self.open_requests.entry(call).or_insert(row);
+            }
+            self.rows.push(Row {
+                said: None,
+                code_blocks: RefCell::new(None),
+                said_pictures: RefCell::new(None),
+                kind: item.kind,
+                state: item.state,
+                was_showing: steps::shows(item),
+                attachments_len: item.attachments.len(),
+                touched: 0,
+                rendered_frame: 0,
+            });
         }
     }
 
     /// What the row holds of the item, brought up to what the item holds now.
-    pub(super) fn redraw(&mut self, thread: &Thread, id: ItemId, cx: &mut Context<Conversation>) -> Option<usize> {
+    pub(super) fn redraw(&mut self, thread: &Thread, id: ItemId, cx: &mut Context<Conversation>) -> Option<Redrawn> {
         let at = *self.at.get(&id)?;
         let item = thread.items.get(at).filter(|item| item.id == id)?;
-        if let Some((said, held)) = &mut self.rows[at].said
+        let now_showing = steps::shows(item);
+        let row = &mut self.rows[at];
+        let open_text_only = row.kind == item.kind
+            && matches!(item.kind, ItemKind::AssistantText | ItemKind::Thinking)
+            && row.state == ItemState::Open
+            && item.state == ItemState::Open
+            && row.was_showing
+            && now_showing
+            && row.attachments_len == item.attachments.len()
+            && item.request.is_none()
+            && item.questions.is_none();
+        row.kind = item.kind;
+        row.state = item.state;
+        row.was_showing = now_showing;
+        row.attachments_len = item.attachments.len();
+        if let Some((said, held)) = &mut row.said
             && *held != item.text.len()
         {
             said.update(cx, |said, cx| said.set_text(&item.text, cx));
             *held = item.text.len();
         }
-        Some(at)
+        if item.kind == ItemKind::PermissionRequest {
+            self.sync_open_request(at, item, thread);
+        }
+        Some(Redrawn { row: at, open_text_only })
     }
 
-    /// A thought opened shows whole, as Markdown, which it is parsed into only once it is first opened.
-    pub(super) fn open_thought(&mut self, thread: &Thread, id: ItemId, cx: &mut Context<Conversation>) {
-        let Some(at) = self.row(id) else { return };
-        if let Some(item) = thread.items.get(at).filter(|item| item.kind == ItemKind::Thinking)
-            && self.rows[at].said.is_none()
-        {
-            self.rows[at].said = Some(markdown(&item.text, cx));
+    fn sync_open_request(&mut self, at: usize, item: &Item, thread: &Thread) {
+        let Some(call) = item.request.as_ref().and_then(|request| request.call) else { return };
+        let Some(call_row) = self.row(call) else { return };
+        if item.state == ItemState::Open {
+            if at > call_row {
+                self.open_requests.entry(call).and_modify(|oldest| *oldest = (*oldest).min(at)).or_insert(at);
+            }
+        } else if self.open_requests.get(&call) == Some(&at) {
+            self.open_requests.remove(&call);
+            if let Some(offset) = thread.items[at + 1..].iter().position(|other| {
+                other.state == ItemState::Open
+                    && other.request.as_ref().is_some_and(|request| request.call == Some(call))
+            }) {
+                self.open_requests.insert(call, at + 1 + offset);
+            }
         }
+    }
+
+    /// Materializes the Markdown view for `at` if not already held, syncing its text if stale. Returns the entity and
+    /// whether it was newly created.
+    pub(super) fn ensure_said_at(
+        &mut self,
+        at: usize,
+        item: &Item,
+        cx: &mut Context<Conversation>,
+    ) -> (Entity<TextViewState>, bool) {
+        self.touch_clock += 1;
+        let touched = self.touch_clock;
+        let row = &mut self.rows[at];
+        row.touched = touched;
+        if let Some((said, held)) = &mut row.said {
+            if *held != item.text.len() {
+                said.update(cx, |said, cx| said.set_text(&item.text, cx));
+                *held = item.text.len();
+            }
+            return (said.clone(), false);
+        }
+        let (said, len) = markdown(&item.text, cx);
+        row.said = Some((said.clone(), len));
+        self.materialized.push(at);
+        (said, true)
+    }
+
+    /// Materializes the Markdown view for an `AssistantText` item by id, returning the entity and whether it was newly
+    /// created.
+    pub(super) fn ensure_said(
+        &mut self,
+        thread: &Thread,
+        id: ItemId,
+        cx: &mut Context<Conversation>,
+    ) -> Option<(Entity<TextViewState>, bool)> {
+        let at = self.row(id)?;
+        let item = thread.items.get(at).filter(|item| item.id == id && item.kind == ItemKind::AssistantText)?;
+        Some(self.ensure_said_at(at, item, cx))
+    }
+
+    /// Materializes `said` for a row about to be drawn and pins it to the current frame. Returns true if a new
+    /// `TextViewState` was just created.
+    pub(super) fn prepare_row(
+        &mut self,
+        at: usize,
+        thread: &Thread,
+        folding: &Folding,
+        cx: &mut Context<Conversation>,
+    ) -> bool {
+        let (Some(item), Some(place)) = (thread.items.get(at), folding.place(at)) else { return false };
+        let shown = !place.hidden && self.shows(item, thread);
+        let draws_body = match &place.run {
+            Some((_, opened)) => *opened && shown,
+            None => shown,
+        };
+        let needs_said = draws_body
+            && match item.kind {
+                ItemKind::AssistantText => true,
+                ItemKind::Thinking => folding.opened(item.id),
+                _ => false,
+            };
+        if !needs_said {
+            return false;
+        }
+        let (_, created) = self.ensure_said_at(at, item, cx);
+        let frame = self.render_frame;
+        self.rows[at].rendered_frame = frame;
+        self.last_drawn_frame = frame;
+        created
+    }
+
+    /// Whether the item draws anything: a reply only once it says something, a message, a thought or a list only once
+    /// it holds something, and an approval about a call never, since it shows in the call's place.
+    pub(super) fn shows(&self, item: &Item, thread: &Thread) -> bool {
+        match item.kind {
+            ItemKind::PermissionRequest
+                if item.request.as_ref().and_then(|request| request.call).is_some_and(|call| {
+                    self.item(thread, call).is_some_and(|item| item.kind == ItemKind::ToolCall)
+                }) =>
+            {
+                false
+            }
+            ItemKind::Todos => !item.todos.is_empty(),
+            ItemKind::UserMessage if !thread.is_wake(item.id) && !item.requests_compaction() => {
+                !comments::shown(&item.text).is_empty() || !item.attachments.is_empty()
+            }
+            _ => steps::shows(item),
+        }
+    }
+
+    /// Top-level code blocks of a reply, cached per row so neither drawing nor Steps re-parses Markdown.
+    pub(super) fn code_blocks(&self, row: usize, item: &Item) -> CodeBlocks {
+        let Some(slot) = self.rows.get(row) else {
+            return Arc::from(words::code_blocks(&item.text));
+        };
+        let mut cache = slot.code_blocks.borrow_mut();
+        if let Some((len, blocks)) = cache.as_ref()
+            && *len == item.text.len()
+        {
+            return blocks.clone();
+        }
+        let blocks: CodeBlocks = Arc::from(words::code_blocks(&item.text));
+        *cache = Some((item.text.len(), blocks.clone()));
+        blocks
+    }
+
+    pub(super) fn code_blocks_for(&self, item: &Item) -> CodeBlocks {
+        match self.row(item.id) {
+            Some(row) => self.code_blocks(row, item),
+            None => Arc::from(words::code_blocks(&item.text)),
+        }
+    }
+
+    /// Pictures named in a reply, cached per row with a fast-path skip when the reply has no `"!["`.
+    pub(super) fn said_pictures(&self, row: usize, item: &Item) -> Option<SaidPictures> {
+        let Some(slot) = self.rows.get(row) else {
+            if !item.text.contains("![") {
+                return None;
+            }
+            let found = lithium_client::pictures::said(&item.text);
+            return (!found.is_empty()).then(|| Arc::from(found));
+        };
+        let mut cache = slot.said_pictures.borrow_mut();
+        if let Some((len, cached)) = cache.as_ref()
+            && *len == item.text.len()
+        {
+            return cached.clone();
+        }
+        let parsed = if item.text.contains("![") {
+            let found = lithium_client::pictures::said(&item.text);
+            (!found.is_empty()).then(|| Arc::from(found))
+        } else {
+            None
+        };
+        *cache = Some((item.text.len(), parsed.clone()));
+        parsed
+    }
+
+    /// The oldest request still open about the call, which shows in the call's place.
+    fn open_request_about<'a>(&self, thread: &'a Thread, call: ItemId) -> Option<&'a Item> {
+        let row = *self.open_requests.get(&call)?;
+        thread.items.get(row).filter(|item| {
+            item.state == ItemState::Open && item.request.as_ref().is_some_and(|request| request.call == Some(call))
+        })
     }
 
     /// The row's blocks, each standing apart: a run's line where the item leads one, the item, the line of a fold under
@@ -125,18 +400,19 @@ impl Rows {
             return div().into_any_element();
         };
         let said = self.rows.get(at).and_then(|row| row.said.as_ref()).map(|(said, _)| said);
-        let shown = !place.hidden && shows(item, drawing.thread);
+        let shown = !place.hidden && self.shows(item, drawing.thread);
         let mut blocks: Vec<AnyElement> = Vec::new();
         if let Some((run, opened)) = &place.run {
             let line = run_line(run, *opened, drawing, cx);
-            let head = (*opened && shown).then(|| div().pl(under_run()).child(body(item, said, false, drawing, cx)));
+            let head =
+                (*opened && shown).then(|| div().pl(under_run()).child(body(at, item, said, false, drawing, cx)));
             blocks.push(div().child(line).children(head).into_any_element());
         } else if shown && place.in_run {
-            blocks.push(div().pl(under_run()).child(body(item, said, true, drawing, cx)).into_any_element());
+            blocks.push(div().pl(under_run()).child(body(at, item, said, true, drawing, cx)).into_any_element());
         } else if shown {
-            blocks.push(body(item, said, false, drawing, cx));
+            blocks.push(body(at, item, said, false, drawing, cx));
         }
-        if let Some(hanging) = gallery::returned_at(at, drawing.thread, drawing.folding) {
+        if let Some(hanging) = gallery::returned_at(at, drawing.thread, drawing.folding, self) {
             let indent = steps_side() + ROW_WORDS + if place.in_run { under_run() } else { px(0.) };
             let pictures = div().pl(indent).child(gallery::draw(&hanging, drawing, cx));
             let together = div().flex().flex_col().gap(UNIT * 2.).children(blocks.pop()).child(pictures);
@@ -209,27 +485,9 @@ fn markdown(text: &str, cx: &mut Context<Conversation>) -> (Entity<TextViewState
     (cx.new(|cx| TextViewState::markdown(&held, cx).hit_testable(true)), text.len())
 }
 
-/// Whether the item draws anything: a reply only once it says something, a message, a thought or a list only once it
-/// holds something, and an approval about a call never, since it shows in the call's place.
-pub(super) fn shows(item: &Item, thread: &Thread) -> bool {
-    match item.kind {
-        ItemKind::PermissionRequest
-            if item.request.as_ref().and_then(|request| request.call).is_some_and(|call| {
-                thread.items.iter().any(|item| item.id == call && item.kind == ItemKind::ToolCall)
-            }) =>
-        {
-            false
-        }
-        ItemKind::Todos => !item.todos.is_empty(),
-        ItemKind::UserMessage if !thread.is_wake(item.id) && !item.requests_compaction() => {
-            !comments::shown(&item.text).is_empty() || !item.attachments.is_empty()
-        }
-        _ => steps::shows(item),
-    }
-}
-
 /// `joined` is whether the item is a step that follows another of its run, which a rail joins it to.
 fn body(
+    at: usize,
     item: &Item,
     said: Option<&Entity<TextViewState>>,
     joined: bool,
@@ -266,7 +524,7 @@ fn body(
             .px(INSET)
             .rounded(round::BLOCK)
             .when(drawing.lit(Mark::Message(item.id)) == Lit::Marked, |said| said.bg(colors.highlight))
-            .children(said.map(|said| reply(item, said, drawing, cx)))
+            .children(said.map(|said| reply(at, item, said, drawing, cx)))
             .children(attached(item, drawing, cx))
             .into_any_element(),
         ItemKind::Thinking => {
@@ -275,15 +533,17 @@ fn body(
             let row = line.row(Icon::Thought, cx).child(line.said(&steps::opening(&item.text)));
             let row = row.children(opened.then(|| line.opened()));
             let whole = said.filter(|_| opened).map(|said| {
+                // Only attach the image plugin when Markdown image syntax is present, avoiding a first-render re-parse.
+                let images = item.text.contains("![").then(gallery::Images::none);
                 // The view takes its words' tone itself: given a style, it follows none its container sets.
-                let thought = read(markdown_view(said, gallery::Images::none()), Lit::No, cx)
+                let thought = read(markdown_view(said, images), Lit::No, cx)
                     .text_color(colors.muted)
                     .code_block_actions(|block, _, cx| code::across(code::head(language(block), None::<Div>, cx)));
                 div().pl(ROW_WORDS).pt(UNIT).pb(UNIT * 2.).text_size(TEXT).line_height(LINE).child(thought)
             });
             step(div().child(toggles_step(row, item.id, cx)).children(whole).into_any_element())
         }
-        ItemKind::ToolCall => match open_request_about(thread, item.id) {
+        ItemKind::ToolCall => match drawing.rows.open_request_about(thread, item.id) {
             Some(request) => div().px(INSET).child(request_line(request, thread, cx)).into_any_element(),
             None => step(call(item, joined, drawing, cx)),
         },
@@ -337,19 +597,26 @@ fn read(view: TextView, lit: Lit, cx: &App) -> TextView {
 /// A reply as Markdown. Each block of code has a head, which names its language; once the reply has ended, the head
 /// of each block at the reply's top offers to copy it, as choosing it and pressing enter does, and is lit where the
 /// choosing rests on the block.
-fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut Context<Conversation>) -> TextView {
+fn reply(
+    at: usize,
+    item: &Item,
+    said: &Entity<TextViewState>,
+    drawing: &Drawing,
+    cx: &mut Context<Conversation>,
+) -> TextView {
     let conversation = cx.weak_entity();
-    let view = markdown_view(said, gallery::Images::of(item, drawing, cx)).on_link_click(move |url, _, _, cx| {
+    // Skip attaching the Markdown image plugin when the reply has no `"!["`, avoiding a first-render re-parse.
+    let images = item.text.contains("![").then(|| gallery::Images::of(at, item, drawing, cx));
+    let view = markdown_view(said, images).on_link_click(move |url, _, _, cx| {
         _ = conversation.update(cx, |conversation, cx| conversation.click_link(url, cx));
     });
-    let starts: Vec<usize> = match item.state {
-        ItemState::Open => Vec::new(),
-        _ => words::code_blocks(&item.text).into_iter().map(|block| block.written.start).collect(),
-    };
+    let blocks = (item.state != ItemState::Open).then(|| drawing.rows.code_blocks(at, item));
     let (id, marked, copied) = (item.id, drawing.marked, drawing.copied);
     let conversation = cx.weak_entity();
     read(view, drawing.lit(Mark::Message(id)), cx).code_block_actions(move |block, _, cx| {
-        let at = block.span.and_then(|span| starts.iter().position(|start| *start == span.start));
+        let at = blocks
+            .as_deref()
+            .and_then(|blocks| block.span.and_then(|span| blocks.iter().position(|b| b.written.start == span.start)));
         let copy = at.map(|at| {
             let mark = Mark::Code(id, at);
             let conversation = conversation.clone();
@@ -373,14 +640,6 @@ fn found_in(text: String, id: ItemId, drawing: &Drawing, cx: &Context<Conversati
     let found = drawing.find.in_message(id);
     let marks = found.into_iter().map(|(range, stepped)| (range, marked(stepped, cx)));
     StyledText::new(text).with_highlights(marks.collect::<Vec<_>>())
-}
-
-/// The oldest request still open about the call, which shows in the call's place.
-fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
-    let after = thread.items.iter().rposition(|item| item.id == call)?;
-    thread.items[after + 1..].iter().find(|item| {
-        item.state == ItemState::Open && item.request.as_ref().is_some_and(|request| request.call == Some(call))
-    })
 }
 
 /// Whether the item is the request that asks now, of those the thread holds open.
@@ -465,7 +724,7 @@ fn carried(
     cx: &mut Context<Conversation>,
 ) -> Vec<AnyElement> {
     let colors = Look::global(cx).colors;
-    let hanging = gallery::of(hangs, drawing.thread, drawing.folding);
+    let hanging = gallery::of(hangs, drawing.thread, drawing.folding, drawing.rows);
     let mut pictures = hanging.map(|hanging| gallery::draw(&hanging, drawing, cx));
     let mut attached = Vec::new();
     for attachment in attachments {
@@ -482,13 +741,17 @@ fn carried(
     attached
 }
 
-/// A reply's Markdown, or a thought's, whose images show as `images` draws them. The view loads none itself, from
-/// Markdown or from HTML: GPUI would load one from what the reply names, which may be on the web.
-fn markdown_view(said: &Entity<TextViewState>, images: gallery::Images) -> TextView {
+/// A reply's Markdown, or a thought's, whose images show as `images` draws them when present. The view loads none
+/// itself, from Markdown or from HTML: GPUI would load one from what the reply names, which may be on the web.
+fn markdown_view(said: &Entity<TextViewState>, images: Option<gallery::Images>) -> TextView {
     let none = |_: &gpui::SharedUri| {
         ImageSource::Custom(std::sync::Arc::new(|_, _| Some(Err(ImageCacheError::Asset("not loaded".into())))))
     };
-    TextView::new(said).image_source(none).plugin(images)
+    let view = TextView::new(said).image_source(none);
+    match images {
+        Some(images) => view.plugin(images),
+        None => view,
+    }
 }
 
 fn attachments(item: &Item, color: Hsla) -> Vec<Div> {
@@ -641,7 +904,7 @@ fn call_row(call: &Item, line: &Line, opened: bool, cx: &App) -> Div {
 /// A finished run says in a line what its steps did; a live one shows the step at hand, and under it the opening of
 /// what the agent last thought.
 fn run_line(run: &Run, opened: bool, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
-    let steps: Vec<&Item> = run.steps.iter().filter_map(|step| item(drawing.thread, *step)).collect();
+    let steps: Vec<&Item> = run.steps.iter().filter_map(|step| drawing.rows.item(drawing.thread, *step)).collect();
     let head = run.head();
     let lit = drawing.lit(Mark::Run(head));
     let (row, under) = if !run.live {
@@ -810,8 +1073,3 @@ fn setup(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversa
 }
 
 const SETUP_LINES: usize = 4;
-
-pub(super) fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
-    // Searched from the end: almost always one of the newest.
-    thread.items.iter().rev().find(|item| item.id == id)
-}

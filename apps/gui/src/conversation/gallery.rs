@@ -9,7 +9,7 @@
 use super::Conversation;
 use super::choosing::Mark;
 use super::folding::Folding;
-use super::rows::{self, Drawing};
+use super::rows::{Drawing, Rows};
 use crate::feature::{Ask, Enlarged, Opening};
 use crate::look::{LINE, UNIT, one_line};
 use crate::pictures;
@@ -22,7 +22,7 @@ use gpui_component::text::{InlineElement, InlineRenderContext, MarkdownNode, Mar
 use lithium_client::conversation::words::size_in_words;
 use lithium_client::data::{Attachment, Item, ItemId, ItemKind, Thread};
 use lithium_client::message_box::attach;
-use lithium_client::pictures::{self as shared, Hung, Source, pictured};
+use lithium_client::pictures::{Hung, Source, pictured};
 
 /// Where a set of pictures hangs: under the item, or of a run, under the step that leads it; in a reply, counted
 /// among its sets as [`shared::said`] reads them; or on a message that waits to be sent.
@@ -46,12 +46,14 @@ fn step(item: &Item) -> bool {
 }
 
 /// The pictures hung there, where there are any.
-pub(super) fn of(hangs: Hangs, thread: &Thread, folding: &Folding) -> Option<Hanging> {
+pub(super) fn of(hangs: Hangs, thread: &Thread, folding: &Folding, rows: &Rows) -> Option<Hanging> {
     let id = match hangs {
         Hangs::Under(id) => id,
         Hangs::Said(id, at) => {
-            let reply = rows::item(thread, id)?;
-            let said = shared::said(&reply.text).into_iter().nth(at)?;
+            let row = rows.row(id)?;
+            let reply = thread.items.get(row).filter(|item| item.id == id)?;
+            let said_list = rows.said_pictures(row, reply)?;
+            let said = said_list.get(at)?;
             let pictures = said.pictures.iter().map(|named| (named.source(id), one_line(named.label())));
             return Some(Hanging { hangs, hung: Hung::Said, pictures: pictures.collect() });
         }
@@ -60,18 +62,41 @@ pub(super) fn of(hangs: Hangs, thread: &Thread, folding: &Folding) -> Option<Han
             return hanging(hangs, Hung::Waiting, &message.attachments);
         }
     };
-    let row = thread.items.iter().rposition(|item| item.id == id)?;
-    let item = &thread.items[row];
+    let row = rows.row(id)?;
+    let item = thread.items.get(row).filter(|item| item.id == id)?;
     let (hung, items): (Hung, Vec<&Item>) = match (step(item), folding.place(row).and_then(|place| place.run.as_ref()))
     {
-        (false, _) => (Hung::Sent, vec![item]),
+        (false, _) => {
+            if item.attachments.is_empty() {
+                return None;
+            }
+            (Hung::Sent, vec![item])
+        }
         (true, Some((run, _))) => {
-            (Hung::Returned, run.steps.iter().filter_map(|step| rows::item(thread, *step)).collect())
+            (Hung::Returned, run.steps.iter().filter_map(|step| rows.item(thread, *step)).collect())
         }
         (true, None) if folding.head(id).is_some() => return None,
-        (true, None) => (Hung::Returned, vec![item]),
+        (true, None) => {
+            if item.attachments.is_empty() {
+                return None;
+            }
+            (Hung::Returned, vec![item])
+        }
     };
     hanging(hangs, hung, items.into_iter().flat_map(|item| &item.attachments))
+}
+
+/// Whether `hangs` under an item holds at least one picture, without allocating.
+fn has_under(id: ItemId, thread: &Thread, folding: &Folding, rows: &Rows) -> bool {
+    let Some(row) = rows.row(id) else { return false };
+    let Some(item) = thread.items.get(row).filter(|item| item.id == id) else { return false };
+    let has_picture = |item: &Item| item.attachments.iter().any(|attachment| pictured(attachment).is_some());
+    match (step(item), folding.place(row).and_then(|place| place.run.as_ref())) {
+        (false, _) => has_picture(item),
+        (true, Some((run, _))) => run.steps.iter().filter_map(|step| rows.item(thread, *step)).any(has_picture),
+        (true, None) if folding.head(id).is_some() => false,
+        (true, None) => has_picture(item),
+    }
 }
 
 /// The pictures of the attachments, each once.
@@ -87,33 +112,65 @@ fn hanging<'a>(hangs: Hangs, hung: Hung, attachments: impl IntoIterator<Item = &
     (!pictures.is_empty()).then_some(Hanging { hangs, hung, pictures })
 }
 
+/// The step or run head whose returned pictures hang at `row`, if any.
+fn returned_id_at(row: usize, thread: &Thread, folding: &Folding, rows: &Rows) -> Option<ItemId> {
+    let (item, place) = (thread.items.get(row)?, folding.place(row)?);
+    match &place.run {
+        Some((run, false)) => Some(run.head()),
+        Some((_, true)) => None,
+        None if place.last_in_run => folding.head(item.id),
+        None if place.in_run || folding.head(item.id).is_some() => None,
+        None if place.hidden || !step(item) || !rows.shows(item, thread) => None,
+        None => Some(item.id),
+    }
+}
+
 /// The pictures of a step hung at the row, under what it draws of the item: a closed run's under its line, an open
 /// run's under its last step, and a step's alone under it. A message hangs its own inside its block, so has none here.
-pub(super) fn returned_at(row: usize, thread: &Thread, folding: &Folding) -> Option<Hanging> {
-    let (item, place) = (thread.items.get(row)?, folding.place(row)?);
-    let hangs = match &place.run {
-        Some((run, false)) => run.head(),
-        Some((_, true)) => return None,
-        None if place.last_in_run => folding.head(item.id)?,
-        None if place.in_run || folding.head(item.id).is_some() => return None,
-        None if place.hidden || !step(item) || !rows::shows(item, thread) => return None,
-        None => item.id,
-    };
-    of(Hangs::Under(hangs), thread, folding)
+pub(super) fn returned_at(row: usize, thread: &Thread, folding: &Folding, rows: &Rows) -> Option<Hanging> {
+    let hangs = returned_id_at(row, thread, folding, rows)?;
+    of(Hangs::Under(hangs), thread, folding, rows)
+}
+
+/// Whether `row` holds any picture (inline in a reply, attached, or returned by a step/run), without allocating.
+pub(super) fn has_at(row: usize, thread: &Thread, folding: &Folding, rows: &Rows) -> bool {
+    let Some((item, place)) = thread.items.get(row).zip(folding.place(row)) else { return false };
+    if step(item) || place.hidden || !rows.shows(item, thread) {
+        return returned_id_at(row, thread, folding, rows).is_some_and(|id| has_under(id, thread, folding, rows));
+    }
+    if item.kind == ItemKind::AssistantText && rows.said_pictures(row, item).is_some() {
+        return true;
+    }
+    if has_under(item.id, thread, folding, rows) {
+        return true;
+    }
+    returned_id_at(row, thread, folding, rows).is_some_and(|id| has_under(id, thread, folding, rows))
 }
 
 /// Every set of pictures hung at the row, in the order they read.
-pub(super) fn at(row: usize, thread: &Thread, folding: &Folding) -> Vec<Hanging> {
+pub(super) fn at(row: usize, thread: &Thread, folding: &Folding, rows: &Rows) -> Vec<Hanging> {
     let Some((item, place)) = thread.items.get(row).zip(folding.place(row)) else { return Vec::new() };
-    if step(item) || place.hidden || !rows::shows(item, thread) {
-        return returned_at(row, thread, folding).into_iter().collect();
+    if step(item) || place.hidden || !rows.shows(item, thread) {
+        return returned_at(row, thread, folding, rows).into_iter().collect();
     }
-    let said = match item.kind {
-        ItemKind::AssistantText => shared::said(&item.text).len(),
-        _ => 0,
-    };
-    let said = (0..said).filter_map(|at| of(Hangs::Said(item.id, at), thread, folding));
-    said.chain(of(Hangs::Under(item.id), thread, folding)).chain(returned_at(row, thread, folding)).collect()
+    let mut found = Vec::new();
+    if item.kind == ItemKind::AssistantText
+        && let Some(said_list) = rows.said_pictures(row, item)
+    {
+        for (index, said) in said_list.iter().enumerate() {
+            let pictures = said.pictures.iter().map(|named| (named.source(item.id), one_line(named.label())));
+            found.push(Hanging { hangs: Hangs::Said(item.id, index), hung: Hung::Said, pictures: pictures.collect() });
+        }
+    }
+    if !item.attachments.is_empty()
+        && let Some(under) = of(Hangs::Under(item.id), thread, folding, rows)
+    {
+        found.push(under);
+    }
+    if let Some(returned) = returned_at(row, thread, folding, rows) {
+        found.push(returned);
+    }
+    found
 }
 
 /// What a picture's line says, where the picture has yet to come or cannot be shown.
@@ -150,7 +207,7 @@ impl Conversation {
     /// The pictures hung there shown large, from the one at `at`.
     pub(super) fn enlarge(&mut self, hangs: Hangs, at: usize, cx: &mut Context<Self>) {
         let Some(thread) = &self.thread else { return };
-        let Some(hanging) = of(hangs, thread, &self.folding) else { return };
+        let Some(hanging) = of(hangs, thread, &self.folding, &self.rows) else { return };
         let pictures = hanging.pictures.into_iter().map(|(source, label)| {
             let image = self.pictures.standing(&source).image();
             (label, image)
@@ -184,11 +241,10 @@ impl Images {
         Self { said: None }
     }
 
-    pub fn of(reply: &Item, drawing: &Drawing, cx: &Context<Conversation>) -> Self {
-        let said = shared::said(&reply.text);
-        if said.is_empty() {
+    pub fn of(row: usize, reply: &Item, drawing: &Drawing, cx: &Context<Conversation>) -> Self {
+        let Some(said) = drawing.rows.said_pictures(row, reply) else {
             return Self::none();
-        }
+        };
         let written = said.iter().enumerate().flat_map(|(set, said)| {
             said.pictures
                 .iter()

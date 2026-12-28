@@ -7,7 +7,7 @@ use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
 use crate::home::Home;
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
-use crate::look::{self, UNIT};
+use crate::look::{self, HEAD, UNIT};
 use crate::parts::Icon;
 use crate::preferences;
 use crate::shown::Showing;
@@ -16,9 +16,10 @@ use gpui::{
     MouseButton, ParentElement, Pixels, Render, StyleRefinement, Styled, Subscription, Window, canvas, div, px,
 };
 use lithium_client::client::{Notice, Part};
-use lithium_client::daemons::Page as Shown;
+use lithium_client::daemons::{NextMessage, Page as Shown};
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
+use lithium_client::revision::Revision;
 
 mod about;
 mod bar;
@@ -27,14 +28,54 @@ pub struct Page {
     focus: FocusHandle,
     /// The side chat it shows, in its pane, or else what the window's page shows.
     side_chat: Option<ThreadAt>,
+    /// The page's bar, cached as a sibling of the conversation so streaming tokens do not rebuild it on every frame.
+    head: Entity<Head>,
     /// What the window's page shows with no thread open, with what it asks passed on as the page's own.
     home: Option<(Entity<Home>, Subscription)>,
     /// Of the page's thread, made as the page turns to it, with what it asks passed on as the page's own.
     conversation: Option<(Entity<Conversation>, Subscription)>,
     /// How many machines the check for updates as the app opened found an update for, which it tells of under its bar.
     updates_found: usize,
+    /// The last state of the shown thread observed, so pure open text appends do not redraw the page or its bar.
+    seen: Option<SeenThread>,
+}
+
+struct SeenThread {
+    at: ThreadAt,
+    revision: Revision,
+    follows: bool,
+    rewinding: bool,
+    next: NextMessage,
+    items: usize,
+}
+
+struct Head {
+    side_chat: Option<ThreadAt>,
     /// How wide its bar is, as last laid out, for what the bar fits in it.
     wide: Pixels,
+}
+
+impl Render for Head {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.side_chat.map_or_else(|| Showing::global(cx).page(), Shown::Thread);
+        let measured = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                _ = measured.update(cx, |head, cx| {
+                    if head.wide != bounds.size.width {
+                        head.wide = bounds.size.width;
+                        // GPUI does not hear a notice to draw again while it draws, so it is sent once it is done.
+                        cx.defer_in(window, |_, _, cx| cx.notify());
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let side_chat = self.side_chat.is_some();
+        div().relative().size_full().child(measure).child(bar::bar(shown, side_chat, self.wide, window, cx))
+    }
 }
 
 impl Page {
@@ -50,13 +91,58 @@ impl Page {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        let mut page = Self { focus, side_chat, home, conversation: None, updates_found: 0, wide: px(0.) };
+        let head = cx.new(|_| Head { side_chat, wide: px(0.) });
+        let mut page = Self { focus, side_chat, head, home, conversation: None, updates_found: 0, seen: None };
         page.follow(window, cx);
         page
     }
 
     fn shown(&self, cx: &App) -> Shown {
         self.side_chat.map_or_else(|| Showing::global(cx).page(), Shown::Thread)
+    }
+
+    fn sync_seen(&mut self, cx: &App) {
+        let at = self.shown(cx).thread();
+        self.seen = at.and_then(|at| {
+            let of = Daemons::global(cx).snapshot().thread(at)?;
+            Some(SeenThread {
+                at,
+                revision: of.revision(),
+                follows: of.follows(),
+                rewinding: of.rewinding(),
+                next: of.runs_next().clone(),
+                items: of.thread().items.len(),
+            })
+        });
+    }
+
+    /// Whether a notice for the shown thread changed anything the page's bar or notices draw, skipping pure open text
+    /// appends to replies or thoughts.
+    fn thread_changed(&mut self, at: ThreadAt, cx: &App) -> bool {
+        let Some(of) = Daemons::global(cx).snapshot().thread(at) else {
+            return self.seen.take().is_some();
+        };
+        let revision = of.revision();
+        let follows = of.follows();
+        let rewinding = of.rewinding();
+        let next = of.runs_next();
+        let thread = of.thread();
+        let items = thread.items.len();
+        let mut skip = false;
+        if let Some(prev) = &self.seen
+            && prev.at == at
+            && prev.follows == follows
+            && prev.rewinding == rewinding
+            && prev.next == *next
+            && prev.items == items
+        {
+            let since = of.since(prev.revision);
+            if conversation::open_text_only(&since, &thread) {
+                skip = true;
+            }
+        }
+        self.seen = Some(SeenThread { at, revision, follows, rewinding, next: next.clone(), items });
+        !skip
     }
 
     /// A conversation for the thread the page shows now, where it shows another than before.
@@ -70,6 +156,7 @@ impl Page {
             let asks = cx.subscribe(&conversation, |_, _, ask: &Ask, cx| cx.emit(ask.clone()));
             (conversation, asks)
         });
+        self.sync_seen(cx);
     }
 }
 
@@ -159,13 +246,19 @@ impl View for Page {
                     Part::Machines | Part::List | Part::Offers | Part::NewThread | Part::Group
                 ))
         );
-        // What is said on the page keeps to the lane the conversation keeps to.
-        if moved || preferences::moved(heard) {
+        let thread_moved = match heard {
+            Heard::Notice(Notice::Reopened(at)) if Some(*at) == shown => {
+                self.sync_seen(cx);
+                true
+            }
+            Heard::Notice(Notice::Thread(at)) if Some(*at) == shown => self.thread_changed(*at, cx),
+            _ => false,
+        };
+        if moved || thread_moved {
+            self.head.update(cx, |_, cx| cx.notify());
             cx.notify();
-        }
-        if let Heard::Notice(Notice::Thread(at) | Notice::Reopened(at)) = heard
-            && Some(*at) == shown
-        {
+        } else if preferences::moved(heard) {
+            // What is said on the page keeps to the lane the conversation keeps to.
             cx.notify();
         }
     }
@@ -182,25 +275,10 @@ impl Feature for Page {
 }
 
 impl Render for Page {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.shown(cx);
-        let measured = cx.entity().downgrade();
-        let measure = canvas(
-            move |bounds, window, cx| {
-                _ = measured.update(cx, |page, cx| {
-                    if page.wide != bounds.size.width {
-                        page.wide = bounds.size.width;
-                        // GPUI does not hear a notice to draw again while it draws, so it is sent once it is done.
-                        cx.defer_in(window, |_, _, cx| cx.notify());
-                    }
-                });
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
-        let side_chat = self.side_chat.is_some();
-        let head = div().relative().flex_none().child(measure).child(bar::bar(shown, side_chat, self.wide, window, cx));
+        let head =
+            div().flex_none().w_full().h(HEAD).child(self.head.clone().cached(StyleRefinement::default().size_full()));
         // What tells of something gone wrong is led by an icon in that tone, so that the tone alone never tells it.
         let about = about::about(self.side_chat, self.updates_found, cx).into_iter().map(|(said, tone)| match tone {
             Tone::Error => conversation::note(said, Some((Icon::Blocked, look::tone(tone, cx))), cx),

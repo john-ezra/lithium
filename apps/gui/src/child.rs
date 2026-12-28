@@ -23,13 +23,14 @@ use gpui::{
     ParentElement, Render, StyleRefinement, Styled, Window, div,
 };
 use lithium_client::beside::{self, Doing, Pressed};
-use lithium_client::client::{Notice, OfThread, Outcome, Ticket};
+use lithium_client::client::{Notice, OfThread, Outcome, Part, Ticket};
 use lithium_client::data::ThreadState;
 use lithium_client::keys::PaneKeys;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
 use lithium_client::response::Response;
+use lithium_client::revision::Revision;
 use lithium_client::standing::ThreadStanding;
 use lithium_client::unsent::{DraftOf, EDIT_IN_BOX, EditTakenUp};
 use std::sync::Arc;
@@ -44,6 +45,14 @@ pub struct ChildPane {
     unopened: Option<String>,
     /// Whether the question up is its own, whether to delete the side chat, rather than one a view within asked.
     deleting: bool,
+    /// The last state of this pane's thread observed, so pure open text appends skip redrawing the pane and its bar.
+    seen: Option<SeenThread>,
+}
+
+struct SeenThread {
+    revision: Revision,
+    follows: bool,
+    items: usize,
 }
 
 enum Shows {
@@ -88,10 +97,44 @@ impl ChildPane {
             opening: None,
             unopened: None,
             deleting: false,
+            seen: None,
         };
         pane.open(cx);
         pane.follow(window, cx);
+        pane.sync_seen(cx);
         pane
+    }
+
+    fn sync_seen(&mut self, cx: &App) {
+        self.seen = self.of(cx).map(|of| SeenThread {
+            revision: of.revision(),
+            follows: of.follows(),
+            items: of.thread().items.len(),
+        });
+    }
+
+    /// Whether a notice for this pane's thread changed anything the pane or its bar draws, skipping pure open text
+    /// appends to replies or thoughts.
+    fn thread_changed(&mut self, cx: &App) -> bool {
+        let Some(of) = self.of(cx) else {
+            return self.seen.take().is_some();
+        };
+        let revision = of.revision();
+        let follows = of.follows();
+        let thread = of.thread();
+        let items = thread.items.len();
+        let mut skip = false;
+        if let Some(prev) = &self.seen
+            && prev.follows == follows
+            && prev.items == items
+        {
+            let since = of.since(prev.revision);
+            if crate::conversation::open_text_only(&since, &thread) {
+                skip = true;
+            }
+        }
+        self.seen = Some(SeenThread { revision, follows, items });
+        !skip
     }
 
     /// The library follows the thread while the pane shows it, but opens it only where asked: a subagent's still
@@ -385,13 +428,35 @@ impl View for ChildPane {
         }
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => self.answered(*ticket, outcome, cx),
-            Heard::Notice(Notice::Reconnected(machine)) if *machine == self.at.machine => self.open(cx),
-            Heard::Link => self.open(cx),
+            Heard::Notice(Notice::Reconnected(machine)) if *machine == self.at.machine => {
+                self.open(cx);
+                self.follow(window, cx);
+                cx.notify();
+            }
+            Heard::Link => {
+                self.open(cx);
+                self.follow(window, cx);
+                cx.notify();
+            }
+            Heard::Notice(Notice::Thread(at)) if *at == self.at => {
+                self.follow(window, cx);
+                if self.thread_changed(cx) {
+                    cx.notify();
+                }
+            }
+            Heard::Notice(Notice::Reopened(at) | Notice::Gone { at, .. } | Notice::NotReopened { at, .. })
+                if *at == self.at =>
+            {
+                self.follow(window, cx);
+                self.sync_seen(cx);
+                cx.notify();
+            }
+            Heard::Notice(Notice::Dropped { machine, .. }) if *machine == self.at.machine => cx.notify(),
+            Heard::Notice(Notice::Changed(Part::List | Part::Offers | Part::Machines | Part::Group)) => {
+                self.follow(window, cx);
+                cx.notify();
+            }
             _ => {}
-        }
-        if let Heard::Notice(_) | Heard::Link = heard {
-            self.follow(window, cx);
-            cx.notify();
         }
     }
 

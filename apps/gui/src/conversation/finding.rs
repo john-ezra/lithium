@@ -9,8 +9,10 @@ use crate::find_line::{FindLine, marked};
 use gpui::{Context, Div, Keystroke, ParentElement, Pixels, Styled, Task, Window, div, px};
 use gpui_component::text::RangeHighlight;
 use lithium_client::comments;
-use lithium_client::data::{Item, ItemId, ItemKind, ItemState};
+use lithium_client::conversation::words;
+use lithium_client::data::{Item, ItemId, ItemKind, ItemState, folded};
 use lithium_client::find::{self, ASKS, PAUSE, Typing};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -28,10 +30,12 @@ pub(super) struct Find {
     /// The matches, in the order they read: in what the row shows of the item, a message's text or a reply's
     /// rendered text.
     matches: Vec<Found>,
+    /// Index range in `matches` for each item with at least one match, for O(1) lookup per item.
+    by_item: HashMap<ItemId, Range<usize>>,
     /// The match stepped to.
     at: Option<usize>,
-    /// The replies whose matches are marked, so that they are cleared again.
-    marked: Vec<ItemId>,
+    /// The replies whose matches are marked, so that they are pinned and cleared again.
+    marked: HashSet<ItemId>,
     /// While a reply it searched is still being read into Markdown, which holds no text to search until it is.
     waiting: Option<Task<()>>,
 }
@@ -49,8 +53,9 @@ impl Find {
             typing: Typing::default(),
             query: String::new(),
             matches: Vec::new(),
+            by_item: HashMap::new(),
             at: None,
-            marked: Vec::new(),
+            marked: HashSet::new(),
             waiting: None,
         }
     }
@@ -59,10 +64,22 @@ impl Find {
         self.typing.is_open()
     }
 
+    pub(super) fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
+    }
+
+    pub(super) fn has_item(&self, id: ItemId) -> bool {
+        self.by_item.contains_key(&id)
+    }
+
+    pub(super) fn has_reply(&self, id: ItemId) -> bool {
+        self.marked.contains(&id)
+    }
+
     /// The matches in a message, each with whether it is the one stepped to.
     pub(super) fn in_message(&self, id: ItemId) -> Vec<(Range<usize>, bool)> {
-        let found = self.matches.iter().enumerate().filter(|(_, found)| found.item == id);
-        found.map(|(at, found)| (found.range.clone(), self.at == Some(at))).collect()
+        let Some(span) = self.by_item.get(&id).cloned() else { return Vec::new() };
+        span.map(|at| (self.matches[at].range.clone(), self.at == Some(at))).collect()
     }
 
     /// Which match of how many, where something is looked for.
@@ -187,20 +204,34 @@ impl Conversation {
             return;
         };
         let mut parsing = false;
-        for item in &thread.items {
+        for (row, item) in thread.items.iter().enumerate() {
             let ranges = match item.kind {
                 ItemKind::UserMessage if !thread.is_wake(item.id) && !item.requests_compaction() => {
                     find::occurrences(&comments::shown(&item.text), &sought)
                 }
                 ItemKind::AssistantText if item.state != ItemState::Open => {
-                    let Some(said) = self.rows.said(item.id) else { continue };
+                    let said = match self.rows.said(item.id).cloned() {
+                        Some(said) => said,
+                        None if reply_may_match(&item.text, &sought) => {
+                            let (said, created) = self.rows.ensure_said_at(row, item, cx);
+                            if created && self.has_link_mark(item.id) {
+                                self.mark_reply(item.id, cx);
+                            }
+                            said
+                        }
+                        None => continue,
+                    };
                     let said = said.read(cx);
                     parsing |= said.is_parsing();
                     find::occurrences(said.rendered_text().as_str(), &sought)
                 }
                 _ => continue,
             };
-            self.find.matches.extend(ranges.into_iter().map(|range| Found { item: item.id, range }));
+            if !ranges.is_empty() {
+                let first = self.find.matches.len();
+                self.find.matches.extend(ranges.into_iter().map(|range| Found { item: item.id, range }));
+                self.find.by_item.insert(item.id, first..self.find.matches.len());
+            }
         }
         self.wait_for_parsing(parsing, cx);
         let row_of = |found: &Found| self.rows.row(found.item).unwrap_or(0);
@@ -215,15 +246,12 @@ impl Conversation {
                 self.find.matches.iter().position(|found| row_of(found) >= top)
             }
         };
-        self.mark_replies(cx);
         if !self.find.matches.is_empty() {
             let at = start.unwrap_or(0);
-            match moving {
-                true => self.step_to(at, cx),
-                false => {
-                    self.find.at = Some(at);
-                    self.mark_replies(cx);
-                }
+            self.find.at = Some(at);
+            self.mark_replies(cx);
+            if moving {
+                self.reveal_match(at, cx);
             }
         }
         cx.notify();
@@ -250,37 +278,52 @@ impl Conversation {
         self.step_to(at, cx);
     }
 
-    /// Steps to the match, opening the fold that hides it, and brings it into sight.
+    /// Steps to the match, updating highlights only on the previously and newly active replies, opening any fold that
+    /// hides it, and bringing it into sight.
     fn step_to(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(found) = self.find.matches.get(at).cloned() else { return };
+        let previous = self.find.at.and_then(|was| self.find.matches.get(was).map(|found| found.item));
+        self.find.at = Some(at);
+        if let Some(prev) = previous
+            && prev != found.item
+        {
+            self.mark_reply(prev, cx);
+        }
+        if self.ensure_reply_said(found.item, cx).is_some() {
+            self.find.marked.insert(found.item);
+            self.mark_reply(found.item, cx);
+        }
+        self.reveal_match(at, cx);
+        cx.notify();
+    }
+
+    fn reveal_match(&mut self, at: usize, cx: &mut Context<Self>) {
         let Some(found) = self.find.matches.get(at).cloned() else { return };
         if let Some(under) = self.folding.hiding_fold(found.item) {
             self.folding.toggle_fold(under);
             self.lay_out_again(cx);
         }
-        self.find.at = Some(at);
-        self.mark_replies(cx);
         if let Some(row) = self.rows.row(found.item) {
             self.reveal(row);
         }
         // A reply is taller than the window may be: the kit brings the line the match is on into sight.
-        if let Some(said) = self.rows.said(found.item) {
+        if let Some(said) = self.ensure_reply_said(found.item, cx) {
             said.update(cx, |said, cx| {
                 let _ = said.reveal_range(found.range.clone(), cx);
             });
         }
-        cx.notify();
     }
 
     /// The matches in each reply that holds any, marked where they read.
     fn mark_replies(&mut self, cx: &mut Context<Self>) {
-        let mut replies: Vec<ItemId> = Vec::new();
-        for found in &self.find.matches {
-            if self.rows.said(found.item).is_some() && replies.last() != Some(&found.item) {
-                replies.push(found.item);
+        let mut replies: HashSet<ItemId> = HashSet::new();
+        for &id in self.find.by_item.keys() {
+            if self.rows.said(id).is_some() {
+                replies.insert(id);
             }
         }
-        for id in &replies {
-            self.mark_reply(*id, cx);
+        for &id in &replies {
+            self.mark_reply(id, cx);
         }
         self.find.marked = replies;
     }
@@ -307,10 +350,11 @@ impl Conversation {
     fn stop_find(&mut self, cx: &mut Context<Self>) {
         let marked = std::mem::take(&mut self.find.marked);
         self.find.matches.clear();
+        self.find.by_item.clear();
+        self.find.at = None;
         for id in marked {
             self.mark_reply(id, cx);
         }
-        self.find.at = None;
         self.find.waiting = None;
     }
 
@@ -322,5 +366,60 @@ impl Conversation {
         }
         let line = self.find.line.line(find::count(self.find.found()), cx).w(WIDE);
         Some(div().w_full().flex().justify_end().child(line))
+    }
+}
+
+/// Fast pure-Rust filter for whether an unmaterialized Markdown reply can possibly contain `sought` once rendered,
+/// avoiding creating `TextViewState` entities for non-matching replies while preserving exact rendered offsets on hits.
+pub(super) fn reply_may_match(raw: &str, sought: &[char]) -> bool {
+    if contains_folded(raw, sought, false) {
+        return true;
+    }
+    if !raw.contains('&') && !has_folded_subsequence(raw, sought) {
+        return false;
+    }
+    contains_folded(&words::preview(raw), sought, true)
+}
+
+fn contains_folded(text: &str, sought: &[char], loose_ws: bool) -> bool {
+    let Some((&first, rest)) = sought.split_first() else { return false };
+    let matches_char =
+        |got: char, want: char| folded(got) == want || (loose_ws && want.is_whitespace() && got.is_whitespace());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if matches_char(ch, first) {
+            let mut probe = chars.clone();
+            if rest.iter().all(|&want| probe.next().is_some_and(|got| matches_char(got, want))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_folded_subsequence(text: &str, sought: &[char]) -> bool {
+    let mut want = sought.iter().copied().peekable();
+    for ch in text.chars() {
+        let Some(&next) = want.peek() else { return true };
+        if folded(ch) == next || (next.is_whitespace() && (ch.is_whitespace() || ch == '|')) {
+            want.next();
+        }
+    }
+    want.peek().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reply_may_match;
+    use lithium_client::find::sought;
+
+    #[test]
+    fn candidate_filter_matches_formatted_markdown_and_rejects_misses() {
+        assert!(reply_may_match("Hello **world**!", &sought("hello world")));
+        assert!(reply_may_match("first line\nsecond line", &sought("line second")));
+        assert!(reply_may_match("See [this guide](https://example.com) now", &sought("this guide now")));
+        assert!(reply_may_match("Tom &amp; Jerry", &sought("tom & jerry")));
+        assert!(!reply_may_match("first order of business and really", &sought("foobar")));
+        assert!(!reply_may_match("plain reply with nothing related", &sought("workspace")));
     }
 }

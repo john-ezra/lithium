@@ -23,10 +23,12 @@ use gpui::{
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
 use lithium_client::agents::{self, Agent, AgentGroup, Lineage};
+use lithium_client::change::ThreadChange;
 use lithium_client::client::{Notice, OfThread, Part};
 use lithium_client::conversation::skills::Loaded;
 use lithium_client::conversation::todos;
-use lithium_client::data::{PullRequestStanding, Thread, Todo, TodoState};
+use lithium_client::daemons::{NextMessage, Since};
+use lithium_client::data::{ItemKind, ItemState, PullRequestStanding, Thread, Todo, TodoState};
 use lithium_client::details::{
     self, Choice, Cost, Fact, Facts, Issue, Listed, PaneRow, PullRequest, Running, Section, Skill, Terminal, Workspace,
 };
@@ -52,12 +54,81 @@ pub struct Details {
     choices: Vec<(usize, Choice)>,
     /// How many of the column's rows scroll: those after them stand at its foot.
     scrolled: usize,
-    /// What the page's thread showed its agent loaded, as it stood at that revision.
-    skills: Option<(ThreadAt, Revision, Loaded)>,
+    /// What the page's thread showed its agent loaded, updated incrementally as the thread moves.
+    skills: Option<Skills>,
+    /// The last state of the page's thread observed, so pure open text appends skip redrawing the column.
+    seen: Option<SeenThread>,
     /// The thread whose previous agents show, while it is the page's.
     previous: Option<ThreadAt>,
     _subscriptions: Vec<Subscription>,
     _again: Task<()>,
+}
+
+/// Skills loaded by the page's thread, maintained incrementally from [`OfThread::since`].
+struct Skills {
+    at: ThreadAt,
+    revision: Revision,
+    /// How many items in `thread.items` have already been observed on addition.
+    observed: usize,
+    loaded: Loaded,
+}
+
+impl Skills {
+    fn rebuild(at: ThreadAt, revision: Revision, thread: &Thread) -> Self {
+        Self { at, revision, observed: thread.items.len(), loaded: Loaded::from_items(&thread.items) }
+    }
+
+    fn update(&mut self, at: ThreadAt, of: &OfThread, thread: &Thread) {
+        let revision = of.revision();
+        if self.at != at {
+            *self = Self::rebuild(at, revision, thread);
+            return;
+        }
+        self.update_since(revision, &of.since(self.revision), thread);
+    }
+
+    fn update_since(&mut self, revision: Revision, since: &Since, thread: &Thread) {
+        match since {
+            Since::Nothing => {}
+            Since::Afresh => *self = Self::rebuild(self.at, revision, thread),
+            Since::Hints(hints) => {
+                if thread.items.len() < self.observed
+                    || hints.iter().any(|hint| matches!(hint, ThreadChange::Rewound(_)))
+                {
+                    *self = Self::rebuild(self.at, revision, thread);
+                    return;
+                }
+                let prev_observed = self.observed;
+                for item in &thread.items[prev_observed..] {
+                    self.loaded.observe(item);
+                }
+                self.observed = thread.items.len();
+                let mut checked = Vec::new();
+                for hint in hints {
+                    let ThreadChange::Item(id) = *hint else { continue };
+                    if checked.contains(&id) {
+                        continue;
+                    }
+                    checked.push(id);
+                    if let Some(item) = thread.items[..prev_observed].iter().rev().find(|item| item.id == id)
+                        && item.kind == ItemKind::ToolCall
+                        && item.state == ItemState::Complete
+                    {
+                        self.loaded.observe(item);
+                    }
+                }
+                self.revision = revision;
+            }
+        }
+    }
+}
+
+struct SeenThread {
+    at: ThreadAt,
+    revision: Revision,
+    follows: bool,
+    next: NextMessage,
+    items: usize,
 }
 
 impl Details {
@@ -82,16 +153,62 @@ impl Details {
         self.marked = Some(choice.clone());
     }
 
-    /// What the page's thread's calls show its agent loaded, read again only as the thread moves.
-    fn read_skills(&mut self, of: Option<(ThreadAt, &OfThread)>) {
-        let Some((at, of)) = of else {
+    /// What the page's thread's calls show its agent loaded, updated incrementally as the thread moves.
+    fn read_skills(&mut self, of: Option<(ThreadAt, &OfThread, &Thread)>) {
+        let Some((at, of, thread)) = of else {
             self.skills = None;
             return;
         };
-        let revision = of.revision();
-        if !self.skills.as_ref().is_some_and(|(read, then, _)| *read == at && *then == revision) {
-            self.skills = Some((at, revision, Loaded::from_items(&of.thread().items)));
+        match &mut self.skills {
+            Some(skills) => skills.update(at, of, thread),
+            None => self.skills = Some(Skills::rebuild(at, of.revision(), thread)),
         }
+    }
+
+    fn sync_seen(&mut self, of: Option<(ThreadAt, &OfThread, &Thread)>) {
+        self.seen = of.map(|(at, of, thread)| SeenThread {
+            at,
+            revision: of.revision(),
+            follows: of.follows(),
+            next: of.runs_next().clone(),
+            items: thread.items.len(),
+        });
+    }
+
+    /// Whether a notice for the page's thread changed anything the details column draws, skipping pure open text
+    /// appends to replies or thoughts.
+    fn thread_changed(&mut self, at: ThreadAt, cx: &App) -> bool {
+        let Some(of) = Daemons::global(cx).snapshot().thread(at) else {
+            self.skills = None;
+            return self.seen.take().is_some();
+        };
+        let revision = of.revision();
+        let follows = of.follows();
+        let next = of.runs_next();
+        let thread = of.thread();
+        let items = thread.items.len();
+        let mut skip = false;
+        if let Some(prev) = &self.seen
+            && prev.at == at
+            && prev.follows == follows
+            && prev.next == *next
+            && prev.items == items
+        {
+            let since = of.since(prev.revision);
+            if crate::conversation::open_text_only(&since, &thread) {
+                skip = true;
+                // Keep cached skills' revision current when they had no pending structural updates.
+                if let Some(skills) = &mut self.skills
+                    && skills.at == at
+                    && skills.revision == prev.revision
+                    && skills.observed == items
+                {
+                    skills.revision = revision;
+                }
+            }
+        }
+        self.seen = Some(SeenThread { at, revision, follows, next: next.clone(), items });
+        !skip
     }
 
     /// As a click on its row does.
@@ -213,8 +330,8 @@ impl View for Details {
     fn heard(&mut self, heard: Heard, _window: &mut Window, cx: &mut Context<Self>) {
         let page = Showing::global(cx).page();
         let moved = match heard {
-            // Its agents are threads of their own.
-            Heard::Notice(Notice::Thread(_)) => page.thread().is_some(),
+            // Lineage reads the page's thread and the thread list (Part::List), never another thread's copy.
+            Heard::Notice(Notice::Thread(at)) => page.thread() == Some(*at) && self.thread_changed(*at, cx),
             Heard::Notice(Notice::Changed(part)) => {
                 matches!(
                     part,
@@ -268,6 +385,7 @@ impl Feature for Details {
             choices: Vec::new(),
             scrolled: 0,
             skills: None,
+            seen: None,
             previous: None,
             _subscriptions: subscriptions,
             _again: again,
@@ -280,8 +398,10 @@ impl Render for Details {
         let at = Showing::global(cx).page().thread();
         let of = at.and_then(|at| Daemons::global(cx).snapshot().thread(at));
         let thread: Option<Arc<Thread>> = of.as_ref().map(|of| of.thread());
-        self.read_skills(at.zip(of.as_deref()));
-        let skills = self.skills.as_ref().map(|(_, _, loaded)| loaded);
+        let held = at.and_then(|at| Some((at, of.as_deref()?, thread.as_deref()?)));
+        self.read_skills(held);
+        self.sync_seen(held);
+        let skills = self.skills.as_ref().map(|skills| &skills.loaded);
         let said = Self::said(of.as_deref(), thread.as_deref(), skills, cx);
         let lineage = Self::lineage(cx);
         let agents = lineage.as_ref().map(|lineage| (lineage, self.previous_open(cx)));
@@ -811,4 +931,62 @@ fn line() -> Div {
 /// Wrapped to no more than `rows` lines, the last cut short where it must be.
 fn clamped(text: String, rows: usize) -> Div {
     div().line_height(LINE).line_clamp(rows).text_ellipsis().child(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lithium_client::data::{Attachment, Input, Item, ItemId, ThreadId};
+    use lithium_client::machine::Machine;
+
+    fn inline(text: &str) -> Attachment {
+        Attachment::Inline { media_type: "text/plain".to_owned(), text: text.to_owned() }
+    }
+
+    fn skill_call(id: u64, cmd: &str, state: ItemState) -> Item {
+        Item {
+            id: ItemId(id),
+            kind: ItemKind::ToolCall,
+            text: "Run bash".to_owned(),
+            attachments: Vec::new(),
+            input: Some(Input::Command { command: inline(cmd) }),
+            state,
+            request: None,
+            questions: None,
+            todos: Vec::new(),
+            switch: None,
+            send_id: None,
+            scheduled_task: None,
+            started: Some(id),
+            ended: (state != ItemState::Open).then_some(id + 1),
+        }
+    }
+
+    #[test]
+    fn incremental_skills_match_full_scan_across_completion_append_and_rewind() {
+        let at = ThreadAt::new(Machine::HERE, ThreadId(1));
+        let rev = Revision::default();
+        let mut thread = Thread::new(ThreadId(1), "codex", "/work");
+        thread.items.push(skill_call(1, "cat skills/first/SKILL.md", ItemState::Open));
+        let mut skills = Skills::rebuild(at, rev, &thread);
+        assert!(skills.loaded.files.is_empty());
+
+        // Completing an already-observed tool call loads its skill via ThreadChange::Item.
+        thread.items[0].state = ItemState::Complete;
+        skills.update_since(rev, &Since::Hints(vec![ThreadChange::Item(ItemId(1))]), &thread);
+        assert_eq!(skills.loaded.files, Loaded::from_items(&thread.items).files);
+        assert!(skills.loaded.files.contains_key("first"));
+
+        // Appending a completed tool call loads its skill via the newly observed slice.
+        thread.items.push(skill_call(2, "cat skills/second/SKILL.md", ItemState::Complete));
+        skills.update_since(rev, &Since::Hints(vec![ThreadChange::Other]), &thread);
+        assert_eq!(skills.loaded.files, Loaded::from_items(&thread.items).files);
+        assert!(skills.loaded.files.contains_key("second"));
+
+        // Rewinding removes skills from discarded items by rebuilding from the remaining items.
+        thread.items.truncate(1);
+        skills.update_since(rev, &Since::Hints(vec![ThreadChange::Rewound(ItemId(1))]), &thread);
+        assert_eq!(skills.loaded.files, Loaded::from_items(&thread.items).files);
+        assert!(!skills.loaded.files.contains_key("second"));
+    }
 }

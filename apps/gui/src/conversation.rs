@@ -30,9 +30,10 @@ use choosing::Mark;
 use finding::Find;
 use folding::Folding;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, FollowMode, IntoElement, Keystroke, ListAlignment, ListOffset, ListState,
-    ParentElement, Render, Styled, Task, Window, div, list, px,
+    App, Context, Entity, EventEmitter, FocusHandle, FollowMode, IntoElement, Keystroke, ListAlignment, ListOffset,
+    ListState, ParentElement, Render, Styled, Task, Window, div, list, px,
 };
+use gpui_component::text::TextViewState;
 use lithium_client::change::ThreadChange;
 use lithium_client::client::{Notice, Part};
 use lithium_client::conversation::Visibility;
@@ -55,6 +56,19 @@ pub fn tool_calls(cx: &App) -> Visibility {
     preferences::in_force(cx).tool_calls.unwrap_or_default()
 }
 
+/// Whether `since` holds only updates to open replies or thoughts, which cannot change what a thread's bar, details
+/// column, or child pane shows outside the conversation.
+pub(crate) fn open_text_only(since: &Since, thread: &Thread) -> bool {
+    let Since::Hints(hints) = since else { return false };
+    !hints.is_empty()
+        && hints.iter().all(|hint| match hint {
+            ThreadChange::Item(id) => thread.items.iter().rev().find(|item| item.id == *id).is_some_and(|item| {
+                item.state == ItemState::Open && matches!(item.kind, ItemKind::AssistantText | ItemKind::Thinking)
+            }),
+            _ => false,
+        })
+}
+
 pub struct Conversation {
     at: ThreadAt,
     /// Of the thread's copy, as the conversation last drew from it.
@@ -68,6 +82,10 @@ pub struct Conversation {
     ticking: Option<Task<()>>,
     /// While choosing among what it shows, the line or message chosen.
     marked: Option<Mark>,
+    /// The row currently holding `marked`, so moving the mark remeasures only 1 or 2 rows.
+    marked_row: Option<usize>,
+    /// While waiting for a lazily materialized reply to finish parsing before revealing a marked code block.
+    revealing_code: Option<Task<()>>,
     /// The message last copied, while it is still the one marked.
     copied: Option<Mark>,
     /// Whether it last drew its lines to a readable length, so that a change of the thread width measures every row.
@@ -99,6 +117,8 @@ impl Conversation {
             list,
             ticking: None,
             marked: None,
+            marked_row: None,
+            revealing_code: None,
             copied: None,
             kept_to_lane: preferences::keeps_lane(cx),
             pictures: Pictures::default(),
@@ -113,6 +133,17 @@ impl Conversation {
 
     pub fn at(&self) -> ThreadAt {
         self.at
+    }
+
+    /// Materializes `said` for an `AssistantText` item on demand and applies any active find/link highlights if it was
+    /// newly created.
+    pub(super) fn ensure_reply_said(&mut self, id: ItemId, cx: &mut Context<Self>) -> Option<Entity<TextViewState>> {
+        let thread = self.thread.clone()?;
+        let (said, created) = self.rows.ensure_said(&thread, id, cx)?;
+        if created && (self.find.has_item(id) || self.has_link_mark(id)) {
+            self.mark_reply(id, cx);
+        }
+        Some(said)
     }
 
     /// What changed of the thread since it last drew, drawn: only the rows each change touched, as a reply streams in
@@ -132,12 +163,10 @@ impl Conversation {
         let Some(hints) = hints else {
             self.rows = Rows::default();
             self.links = None;
-            self.rows.add_new(&thread, cx);
-            // The thoughts the user opened stay open, whole.
-            for item in thread.items.iter().filter(|item| self.folding.opened(item.id)) {
-                self.rows.open_thought(&thread, item.id, cx);
-            }
-            self.folding.lay_out(&thread);
+            self.marked_row = None;
+            self.revealing_code = None;
+            self.rows.add_new(&thread);
+            self.folding.lay_out(&thread, self.rows.index());
             self.list.reset(self.rows.len() + 1);
             self.tick(cx);
             self.find_again(cx);
@@ -146,38 +175,60 @@ impl Conversation {
         };
         // New rows go in before the foot, which stays last.
         let before = self.rows.len();
-        self.rows.add_new(&thread, cx);
-        self.list.splice(before..before, self.rows.len() - before);
-        self.remeasure_foot();
+        self.rows.add_new(&thread);
+        let added = self.rows.len() - before;
+        if added > 0 {
+            self.list.splice(before..before, added);
+            if self.marked_row == Some(before) {
+                self.marked_row = Some(self.rows.len());
+            }
+        }
         let mut touched = BTreeSet::new();
+        let mut open_text_only = added == 0 && !hints.is_empty();
         for hint in &hints {
             match hint {
                 ThreadChange::Item(id) => {
-                    touched.extend(self.rows.redraw(&thread, *id, cx));
+                    match self.rows.redraw(&thread, *id, cx) {
+                        Some(redrawn) => {
+                            open_text_only &= redrawn.open_text_only;
+                            touched.insert(redrawn.row);
+                        }
+                        None => open_text_only = false,
+                    }
                     // A run's line says what its steps do.
                     touched.extend(self.folding.head(*id).and_then(|head| self.rows.row(head)));
                 }
-                ThreadChange::Task(task) => touched.extend(self.folding.card_row(*task)),
+                ThreadChange::Task(task) => {
+                    open_text_only = false;
+                    touched.extend(self.folding.card_row(*task));
+                }
                 ThreadChange::Setup => {
+                    open_text_only = false;
                     let running = thread
                         .items
                         .iter()
                         .filter(|item| item.kind == ItemKind::Setup && item.state == ItemState::Open);
                     touched.extend(running.filter_map(|item| self.rows.row(item.id)));
                 }
-                ThreadChange::Rewound(_) | ThreadChange::Other => {}
+                ThreadChange::Rewound(_) | ThreadChange::Other => {
+                    open_text_only = false;
+                }
             }
         }
-        touched.extend(self.folding.lay_out(&thread));
-        self.remeasure(touched);
-        self.tick(cx);
-        let found_anew = hints.iter().any(|hint| match hint {
-            ThreadChange::Item(id) => thread.items.iter().any(|item| item.id == *id && Self::searched(item)),
-            _ => false,
-        });
-        if found_anew {
-            self.find_again(cx);
+        if !open_text_only {
+            self.remeasure_foot();
+            touched.extend(self.folding.lay_out(&thread, self.rows.index()));
+            self.tick(cx);
+            let found_anew = hints.iter().any(|hint| match hint {
+                ThreadChange::Item(id) => self.rows.item(&thread, *id).is_some_and(Self::searched),
+                _ => false,
+            }) || (before..self.rows.len())
+                .any(|row| thread.items.get(row).is_some_and(Self::searched));
+            if found_anew {
+                self.find_again(cx);
+            }
         }
+        self.remeasure(touched);
         cx.notify();
     }
 
@@ -218,7 +269,7 @@ impl Conversation {
 
     fn lay_out_again(&mut self, cx: &mut Context<Self>) {
         let Some(thread) = self.thread.clone() else { return };
-        let changed = self.folding.lay_out(&thread);
+        let changed = self.folding.lay_out(&thread, self.rows.index());
         self.remeasure(changed);
         cx.notify();
     }
@@ -258,9 +309,6 @@ impl Conversation {
     pub(crate) fn toggle_step(&mut self, step: ItemId, cx: &mut Context<Self>) {
         self.hold_place();
         self.folding.toggle_step(step);
-        if let Some(thread) = self.thread.clone().filter(|_| self.folding.opened(step)) {
-            self.rows.open_thought(&thread, step, cx);
-        }
         self.remeasure(self.rows.row(step));
         cx.notify();
     }
@@ -434,15 +482,43 @@ impl Render for Conversation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_ms();
         self.pictures.frame(window, cx);
+        self.rows.begin_frame();
+        if self.rows.materialized_count() > rows::MAX_MATERIALIZED
+            && !gpui_base::TextSelection::has_selection(window, cx)
+            && !self.find.is_waiting()
+            && let Some(thread) = self.thread.as_ref()
+        {
+            let find = &self.find;
+            let link_item = self.active_link_item();
+            self.rows.evict(
+                thread,
+                |id, said, cx| {
+                    find.has_reply(id)
+                        || link_item == Some(id)
+                        || said.read(cx).is_selecting()
+                        || said.read(cx).selected_source_range().is_some()
+                },
+                cx,
+            );
+        }
         // Within the lane, past a message's block and its padding.
         let width = self.list.viewport_bounds().size.width - MARGIN * 4.;
         let room = (preferences::lane_within(width, cx) - UNIT * 8.).max(LINE);
         let lane = preferences::lane(cx);
         let row = cx.processor(move |conversation: &mut Self, at: usize, window, cx| {
             let Some(thread) = conversation.thread.clone() else { return div() };
+            if at < conversation.rows.len()
+                && conversation.rows.prepare_row(at, &thread, &conversation.folding, cx)
+                && let Some(item) = thread.items.get(at)
+                && item.kind == ItemKind::AssistantText
+                && (conversation.find.has_item(item.id) || conversation.has_link_mark(item.id))
+            {
+                conversation.mark_reply(item.id, cx);
+            }
             let drawing = Drawing {
                 at: conversation.at,
                 thread: &thread,
+                rows: &conversation.rows,
                 folding: &conversation.folding,
                 now,
                 marked: conversation.marked,
@@ -469,5 +545,47 @@ impl Render for Conversation {
                 list(self.list.clone(), move |at, window, cx| row(at, window, cx).into_any_element()).size_full(),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lithium_client::data::{Item, ThreadId};
+
+    fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
+        Item {
+            id: ItemId(id),
+            kind,
+            text: text.to_owned(),
+            attachments: Vec::new(),
+            input: None,
+            state,
+            request: None,
+            questions: None,
+            todos: Vec::new(),
+            switch: None,
+            send_id: None,
+            scheduled_task: None,
+            started: Some(id),
+            ended: (state != ItemState::Open).then_some(id + 1),
+        }
+    }
+
+    #[test]
+    fn open_text_only_gates_only_open_reply_and_thought_hints() {
+        let mut thread = Thread::new(ThreadId(1), "claude", "/work");
+        thread.items.push(item(1, ItemKind::ToolCall, "Read a.rs", ItemState::Open));
+        thread.items.push(item(2, ItemKind::Thinking, "Thinking", ItemState::Open));
+        thread.items.push(item(3, ItemKind::AssistantText, "Streaming", ItemState::Open));
+        thread.items.push(item(4, ItemKind::AssistantText, "Done", ItemState::Complete));
+
+        assert!(open_text_only(&Since::Hints(vec![ThreadChange::Item(ItemId(2))]), &thread));
+        assert!(open_text_only(&Since::Hints(vec![ThreadChange::Item(ItemId(3))]), &thread));
+        assert!(!open_text_only(&Since::Hints(vec![ThreadChange::Item(ItemId(1))]), &thread));
+        assert!(!open_text_only(&Since::Hints(vec![ThreadChange::Item(ItemId(4))]), &thread));
+        assert!(!open_text_only(&Since::Hints(vec![ThreadChange::Item(ItemId(3)), ThreadChange::Other]), &thread));
+        assert!(!open_text_only(&Since::Nothing, &thread));
+        assert!(!open_text_only(&Since::Afresh, &thread));
     }
 }
