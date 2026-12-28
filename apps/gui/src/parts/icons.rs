@@ -72,10 +72,18 @@ icons! {
     Changes = lucide!("diff"),
     /// A side chat's pane.
     Chat = lucide!("messages-square"),
+    /// A task that is done.
+    Check = lucide!("check"),
+    /// A command the agent left running.
+    Command = lucide!("terminal"),
     /// A comment written on the lines of a change.
     Comment = lucide!("message-square"),
     /// A thread being deleted.
     Deleting = lucide!("trash"),
+    /// The task being done: [`Icon::Ring`] with a dot in it.
+    Doing = own!(
+        r#"<circle cx="8" cy="8" r="5.25"/><circle cx="8" cy="8" r="2.25" fill="currentColor" stroke="none"/>"#
+    ),
     /// A pane with nothing in it yet.
     Empty = lucide!("square-dashed"),
     /// A thread that failed, a check that did, and what could not be shown.
@@ -88,8 +96,14 @@ icons! {
     FileConflict = lucide!("square-exclamation-point"),
     FileMoved = lucide!("square-arrow-right"),
     FileRemoved = lucide!("square-minus"),
+    /// A row that shows more when chosen, while that is hidden.
+    Folded = lucide!("chevron-right"),
+    /// A linked issue.
+    Issue = lucide!("circle-check"),
     /// A pull request that was merged.
     Merged = lucide!("git-merge"),
+    /// Beside the figure of a limit that is nearly spent, or of a context that is filling.
+    Near = lucide!("triangle-alert"),
     /// A check that ended neither passed nor failed.
     Neutral = lucide!("circle"),
     /// A check that passed.
@@ -106,7 +120,7 @@ icons! {
     Remove = lucide!("x"),
     /// The message box's button, where it has the daemon go on with the messages it holds.
     Resume = lucide!("play"),
-    /// The ring a working thread's arc turns on.
+    /// The ring a working thread's arc turns on, and a task yet to start.
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
     /// The message box's button, where it saves the edit of a waiting message.
     Save = lucide!("check"),
@@ -116,12 +130,18 @@ icons! {
     Settings = lucide!("settings-2"),
     /// A check that was skipped.
     Skipped = lucide!("circle-minus"),
+    /// Beside the figure of a limit that is spent, or of a context all but full.
+    Spent = lucide!("octagon-alert"),
+    /// The row that opens a new pane.
+    Split = lucide!("columns-2"),
     /// The message box's button, where it stops the turn.
     Stop = own!(r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none"/>"#),
     /// A terminal's pane, and a thread whose terminal is open.
     Terminal = lucide!("square-terminal"),
     /// A choice ticked, of a question that takes several.
     Ticked = lucide!("square-check"),
+    /// A row that shows more when chosen, while that shows.
+    Unfolded = lucide!("chevron-down"),
     /// A thread whose standing is not known.
     Unknown = lucide!("circle-question-mark"),
     /// A thread with a reply not yet read.
