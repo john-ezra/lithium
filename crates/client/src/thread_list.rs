@@ -471,13 +471,16 @@ mod tests {
         assert_eq!(ids(copy.read().side_chats(parent)), [5, 2]);
         assert_eq!(ids(copy.read().handoffs(parent)), [12, 10]);
 
-        // Archiving removes from side_chats; unarchiving restores in newest-first order.
-        copy.list(Machine::HERE, side_chat(5, 1, Some(1000)));
-        assert_eq!(ids(copy.read().side_chats(parent)), [2]);
+        // Unarchiving inserts mid-list in newest-first order; archiving and re-inserting at the head stay sorted.
         copy.list(Machine::HERE, side_chat(4, 1, None));
+        assert_eq!(ids(copy.read().side_chats(parent)), [5, 4, 2]);
+        copy.list(Machine::HERE, side_chat(5, 1, Some(1000)));
         assert_eq!(ids(copy.read().side_chats(parent)), [4, 2]);
+        copy.list(Machine::HERE, side_chat(6, 1, None));
+        assert_eq!(ids(copy.read().side_chats(parent)), [6, 4, 2]);
 
         // Unlisting removes from both indices cleanly.
+        copy.unlist(Machine::HERE, ThreadId(6));
         copy.unlist(Machine::HERE, ThreadId(4));
         copy.unlist(Machine::HERE, ThreadId(12));
         assert_eq!(ids(copy.read().side_chats(parent)), [2]);

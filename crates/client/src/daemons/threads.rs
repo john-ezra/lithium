@@ -42,7 +42,7 @@ fn thread_reader(
                 match unopened.take() {
                     Some(opening) => daemons.opened(machine, stream, opening, *snapshot),
                     None => {
-                        daemons.replaced(machine, stream, &snapshot);
+                        daemons.replaced(machine, stream, *snapshot);
                         None
                     }
                 }
@@ -273,7 +273,7 @@ impl Daemons {
                 self.told.push_back(Notice::NotReopened(id));
                 return None;
             }
-            held.replace_owned(thread);
+            held.replace(thread);
             self.settle_sent(id);
             self.drafts_take(id);
             self.told.push_back(Notice::Reopened(id));
@@ -281,7 +281,7 @@ impl Daemons {
         }
         let thread_id = thread.id;
         match daemon.copy(thread_id) {
-            Some(held) => held.replace_owned(thread),
+            Some(held) => held.replace(thread),
             None => self.hold(id, thread),
         }
         if let Some(chat) = side_chat {
@@ -330,19 +330,20 @@ impl Daemons {
     }
 
     /// The thread whole again, sent in place of the events the connection fell too far behind to be sent.
-    fn replaced(&mut self, machine: Machine, stream: RequestId, thread: &Thread) {
+    fn replaced(&mut self, machine: Machine, stream: RequestId, thread: Thread) {
         let Some(daemon) = self.each.get_mut(&machine) else { return };
-        if daemon.following(thread.id) != Some(stream) {
+        let id = thread.id;
+        if daemon.following(id) != Some(stream) {
             return;
         }
-        let Some(held) = daemon.copy(thread.id) else { return };
+        let Some(held) = daemon.copy(id).cloned() else { return };
+        let settled = daemon.settle(id, |send_id| thread.holds(send_id));
         held.replace(thread);
-        let settled = daemon.settle(thread.id, |send_id| thread.holds(send_id));
         if settled {
             self.drafts_revision.bump();
             self.bump_standing();
         }
-        let at = ThreadAt::new(machine, thread.id);
+        let at = ThreadAt::new(machine, id);
         self.drafts_take(at);
     }
 

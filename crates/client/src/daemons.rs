@@ -460,18 +460,7 @@ impl ThreadCopy {
         held.hints.push_back((at, hint));
     }
 
-    fn replace(&self, thread: &Thread) {
-        let mut held = self.0.borrow_mut();
-        match Arc::get_mut(&mut held.thread) {
-            Some(existing) => existing.clone_from(thread),
-            None => held.thread = Arc::new(thread.clone()),
-        }
-        held.revision.bump();
-        held.whole = held.revision;
-        held.hints.clear();
-    }
-
-    fn replace_owned(&self, thread: Thread) {
+    fn replace(&self, thread: Thread) {
         let mut held = self.0.borrow_mut();
         held.thread = Arc::new(thread);
         held.revision.bump();

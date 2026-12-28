@@ -127,16 +127,51 @@ pub(super) struct Owner {
     checked: Checked,
 }
 
-type ListInputs = ((Revision, (Revision, Revision), Revision), Revision);
-type NewThreadInputs = (Machine, Revision, Revision, (Revision, Revision), Revision, Revision, Revision);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MachinesInputs {
+    machines: Revision,
+    link: Revision,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ListInputs {
+    list: Revision,
+    grouping: (Revision, Revision),
+    machines: Revision,
+    removing: Revision,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DraftsInputs {
+    unsent: Revision,
+    daemons: Revision,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NewThreadInputs {
+    machine: Machine,
+    unsent: Revision,
+    projects: Revision,
+    offers: Revision,
+    grouping: (Revision, Revision),
+    machines: Revision,
+    link: Revision,
+    git: Revision,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GitInputs {
+    git: Revision,
+    pending: Revision,
+}
 
 #[derive(Default)]
 struct Checked {
-    machines: Option<(Revision, Revision)>,
+    machines: Option<MachinesInputs>,
     list: Option<ListInputs>,
-    drafts: Option<(Revision, Revision)>,
+    drafts: Option<DraftsInputs>,
     new_thread: Option<NewThreadInputs>,
-    git: Option<(Revision, Revision)>,
+    git: Option<GitInputs>,
     standing: Option<Revision>,
 }
 
@@ -416,24 +451,28 @@ impl Owner {
         let mut after = Snapshot::clone(&before);
         let mut moved = Vec::new();
         let list = self.daemons.thread_list();
-        let machines_rev = self.daemons.machines().revision();
-        let link_rev = self.daemons.link_revision();
-        let grouping_rev = self.daemons.grouping().revision();
-        let git_rev = self.daemons.git_revision();
+        let machines = self.daemons.machines().revision();
+        let link = self.daemons.link_revision();
+        let offers = self.daemons.offers().revision();
+        let grouping = self.daemons.grouping().revision();
+        let git = self.daemons.git_revision();
 
-        let machines_inputs = (machines_rev, link_rev);
-        let list_inputs = ((list.revision(), grouping_rev, machines_rev), self.daemons.removing_revision());
-        let drafts_inputs = (self.daemons.unsent().drafts_revision(), self.daemons.drafts_revision());
-        let new_thread_inputs = (
-            self.shown.page.machine(),
-            self.daemons.unsent().new_thread_revision(),
-            list.projects_revision(),
-            grouping_rev,
-            machines_rev,
-            link_rev,
-            git_rev,
-        );
-        let git_inputs = (git_rev, self.daemons.git_pending_revision());
+        let machines_inputs = MachinesInputs { machines, link };
+        let list_inputs =
+            ListInputs { list: list.revision(), grouping, machines, removing: self.daemons.removing_revision() };
+        let drafts_inputs =
+            DraftsInputs { unsent: self.daemons.unsent().drafts_revision(), daemons: self.daemons.drafts_revision() };
+        let new_thread_inputs = NewThreadInputs {
+            machine: self.shown.page.machine(),
+            unsent: self.daemons.unsent().new_thread_revision(),
+            projects: list.projects_revision(),
+            offers,
+            grouping,
+            machines,
+            link,
+            git,
+        };
+        let git_inputs = GitInputs { git, pending: self.daemons.git_pending_revision() };
 
         let mut parts = Parts { daemons: &self.daemons, shown: &self.shown, moved: &mut moved };
         if self.checked.machines != Some(machines_inputs) {
