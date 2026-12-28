@@ -11,7 +11,7 @@ use crate::look::{self, CHOICE, EMPHASIS, FINDING, HAIRLINE, ICON, LINE, Look, M
 use crate::parts::{self, Edge, Icon, Lit};
 use gpui::{
     App, Context, Div, ElementId, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px, relative,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Svg, Window, div, px, relative,
 };
 use gpui_component::input::{Input, InputState};
 
@@ -95,6 +95,14 @@ pub fn hidden(shown: impl Into<SharedString>, tone: Hsla, cx: &App) -> Div {
     line_field(Edge::Keyed, cx).child(div().min_w_0().truncate().text_color(tone).child(shown.into()))
 }
 
+/// As [`hidden`], behind what the line is, in the note tone: a secret's `Value`, or what a page asks for.
+pub fn hidden_as(label: impl Into<SharedString>, shown: impl Into<SharedString>, cx: &App) -> Div {
+    let look = Look::global(cx);
+    let label = div().flex_none().text_color(look.tones.note).child(label.into());
+    let shown = div().min_w_0().truncate().text_color(look.colors.foreground).child(shown.into());
+    line_field(Edge::Keyed, cx).gap(UNIT * 3.).child(label).child(shown)
+}
+
 /// A text field of one line, at the dialog's margin.
 fn line_field(edge: Edge, cx: &App) -> Div {
     parts::field(edge, cx).flex_none().mx(MARGIN).h(CHOICE).px(UNIT * 2.5).flex().items_center()
@@ -130,6 +138,11 @@ pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text.into())
 }
 
+/// A group's [`heading`] where another group stands over it: ruled off from that one, at the dialog's margin.
+pub fn ruled(heading: Div, cx: &App) -> Div {
+    div().flex_none().pt(UNIT * 2.).child(parts::rule(cx).mx(MARGIN)).child(heading)
+}
+
 /// What is said of a row lit so on it, beside its name or at its right: small, and in the tone that reads on the
 /// row.
 pub fn beside(text: impl Into<SharedString>, on: Lit, cx: &App) -> Div {
@@ -151,12 +164,24 @@ pub fn kept(beside: Div) -> Div {
 /// its name, and beside it what is said of it, which gives way first where the two do not fit.
 pub fn valued(on: Lit, in_force: bool, name: impl Into<SharedString>, said: impl Into<SharedString>, cx: &App) -> Div {
     let accent = Look::global(cx).colors.accent;
-    let mark = div().flex_none().size(ICON).children(in_force.then(|| parts::icon(Icon::InForce, accent)));
+    led(in_force.then(|| parts::icon(Icon::InForce, accent)), on, name, said, cx)
+}
+
+/// A row's name behind the room of a mark, which holds `mark` where the row has one: the mark of the value in force,
+/// or an icon for what the row opens, which may bring more room with it. Then its name, and beside it what is said
+/// of it, as [`valued`] lays them.
+pub fn led(
+    mark: Option<Svg>,
+    on: Lit,
+    name: impl Into<SharedString>,
+    said: impl Into<SharedString>,
+    cx: &App,
+) -> Div {
     div()
         .flex()
         .items_center()
         .gap(UNIT)
-        .child(mark)
+        .child(div().flex_none().min_w(ICON).h(ICON).children(mark))
         .child(div().min_w_0().truncate().child(name.into()))
         .child(giving_way(beside(said, on, cx).pl(UNIT * 1.5)))
 }

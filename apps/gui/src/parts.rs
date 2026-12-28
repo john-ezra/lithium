@@ -27,6 +27,7 @@
 //! - [`float`], [`float_head`], [`float_foot`] and [`shade`]: the surface of what floats over the window, the head
 //!   and the foot of one, and what dims the window under it.
 //! - [`mark`] and [`small_mark`]: how a thread stands.
+//! - [`switch`]: a setting that is on or off.
 //!
 //! GPUI clips to rectangles, never to a rounded corner, so each rounded part that holds others says beside it what
 //! keeps a square corner from showing past its round one.
@@ -39,6 +40,7 @@ mod icons;
 mod instead;
 mod pane;
 mod standing;
+mod switch;
 mod tag;
 mod tip;
 
@@ -58,6 +60,7 @@ pub use icons::{Icon, Icons, icon, small_icon};
 pub use instead::instead;
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
+pub use switch::switch;
 pub use tag::tag;
 pub use tip::tip;
 

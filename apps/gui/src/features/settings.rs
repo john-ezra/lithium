@@ -20,18 +20,19 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::look::{self, LINE, Look, MARGIN, TEXT, UNIT};
+use crate::look::{self, CHOICE, DETAIL, LINE, Look, MARGIN, SMALL, SMALL_CODE, SMALL_LINE, TEXT, UNIT, tabular};
 use crate::notify;
+use crate::parts::{self, Icon, Lit};
 use crate::preferences;
 use crate::shown::Showing;
 use asked::Asked;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, Keystroke, ParentElement, Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
-    Subscription, Window, div,
+    IntoElement, Keystroke, ParentElement, Pixels, Render, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, px, relative,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::data::MachineKind;
 use lithium_client::machine::Machine;
@@ -107,6 +108,10 @@ impl Act {
         }
     }
 }
+
+/// The most a page of Settings runs down before it scrolls: more than a dialog's rows do ([`dialog::TALL`]), so that
+/// the first page shows every section where the window has the room for them.
+const TALL: Pixels = px(560.);
 
 type Line = settings::Line<Act>;
 type Mark = settings::Mark<Act>;
@@ -298,7 +303,7 @@ impl Settings {
         while down < 0 && row > 0 && lines[row - 1].stop().is_none() {
             row -= 1;
         }
-        self.scroll.scroll_to_item(row);
+        self.scroll.scroll_to_item(drawn_at(&lines, row));
     }
 
     /// The page opens, or the view apart shows in Settings' place.
@@ -340,8 +345,9 @@ impl Settings {
         {
             self.cursor = Some(parent.into());
             let marked = self.cursor.map(Mark::Act);
-            if let Some(row) = self.lines(cx).iter().position(|line| marked.is_some_and(|m| line.holds(m))) {
-                self.scroll.scroll_to_item(row);
+            let lines = self.lines(cx);
+            if let Some(row) = lines.iter().position(|line| marked.is_some_and(|m| line.holds(m))) {
+                self.scroll.scroll_to_item(drawn_at(&lines, row));
             }
             return;
         }
@@ -500,20 +506,37 @@ impl Settings {
         }
     }
 
-    /// A row of buttons side by side, set in as the names of rows are: what the row is named, where it is, the
-    /// buttons, a click on one choosing it, and what is said beside them. The one the mark is at is filled, and the
-    /// one `in_force` is filled dimly where it is another. The row is `at` among the rows, which tells its buttons
-    /// from those of another row, so that a click reaches the one under it.
-    fn buttons(
+    /// A setting's row, set in as the names of rows are: what it is named, with where its value comes from under
+    /// that, and at the row's right its values as buttons, a click on one choosing it. The one the mark is at is
+    /// filled, and the one `in_force` is filled dimly where it is another. A row with no name begins with its
+    /// buttons, and what is said of them follows them. The row is `at` among the rows, which tells its buttons from
+    /// those of another row, so that a click reaches the one under it.
+    fn setting(
         &self,
         at: usize,
-        (name, said): (&str, &str),
-        buttons: &[(Mark, String)],
-        in_force: Option<usize>,
+        (name, source): (&str, Option<&str>),
+        values: Option<&Line>,
         marked: Option<Mark>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let colors = Look::global(cx).colors;
+        let tones = Look::global(cx).tones;
+        let named = (!name.is_empty()).then(|| {
+            let source = source.map(|source| dialog::beside(source.to_owned(), Lit::No, cx).truncate());
+            let name = div().truncate().text_color(tones.rest).child(name.to_owned());
+            div().flex_none().max_w(relative(0.5)).child(name).children(source)
+        });
+        let row = div()
+            .id(("buttons", at))
+            .flex_none()
+            .min_h(CHOICE)
+            .pl(dialog::set_in())
+            .pr(MARGIN)
+            .py(UNIT)
+            .flex()
+            .items_center()
+            .gap(MARGIN)
+            .line_height(LINE);
+        let Some(Line::Buttons { buttons, in_force, said, .. }) = values else { return row.children(named) };
         let (marks, labels): (Vec<Mark>, Vec<String>) = buttons.iter().cloned().unzip();
         let chosen = marks.iter().position(|mark| Some(*mark) == marked);
         let clicked = move |settings: &mut Self, at: usize, window: &mut Window, cx: &mut Context<Self>| {
@@ -522,48 +545,52 @@ impl Settings {
             settings.choose(marks[at], window, cx);
             cx.notify();
         };
-        div()
-            .id(("buttons", at))
-            .pl(MARGIN + UNIT * 5.)
-            .pr(MARGIN)
-            .py(UNIT)
-            .flex()
-            .items_center()
-            .gap(MARGIN)
-            .when(!name.is_empty(), |row| row.child(div().w(VALUES_NAME).flex_none().child(name.to_owned())))
-            .child(crate::parts::values(labels, chosen, in_force, clicked, cx))
-            .child(div().text_color(colors.muted).child(said.to_owned()))
+        let values = parts::values(labels, chosen, *in_force, clicked, cx);
+        // Beside a name they stand at the row's right, and wrap there where the row is too narrow for them.
+        let values = if named.is_some() { values.flex_1().min_w_0().justify_end() } else { values };
+        let said = (!said.is_empty()).then(|| dialog::giving_way(div().text_color(tones.note).child(said.clone())));
+        row.children(named).child(values).children(said)
     }
 
-    fn row(&self, at: usize, line: &Line, marked: Option<Mark>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        match line {
-            Line::Heading(text) => dialog::heading(text.clone(), cx).into_any_element(),
-            // What a setting is named, over its values and set in as they are, with where its value comes from.
-            Line::Setting { name, source } => div()
-                .pl(MARGIN + UNIT * 5.)
-                .pr(MARGIN)
-                .pt(UNIT * 2.)
-                .flex()
-                .gap(MARGIN)
-                .line_height(LINE)
-                .child(name.clone())
-                .children(source.clone().map(|source| div().text_color(Look::global(cx).colors.muted).child(source)))
-                .into_any_element(),
-            Line::Status { name, said } => dialog::note(format!("{name}   {said}"), cx).into_any_element(),
-            Line::Chart { columns, rows } => chart(columns, rows, cx).into_any_element(),
-            Line::Buttons { name, buttons, in_force, said } => {
-                self.buttons(at, (name, said), buttons, *in_force, marked, cx).into_any_element()
+    /// The row of the line `at`. A setting's name takes the values under it onto its own row ([`joins`]).
+    fn row(
+        &self,
+        at: usize,
+        lines: &[Line],
+        marked: Option<Mark>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match &lines[at] {
+            Line::Heading(text) => {
+                let heading = dialog::heading(text.clone(), cx);
+                if at == 0 { heading } else { dialog::ruled(heading, cx) }.into_any_element()
             }
-            Line::Said(text) if text.is_empty() => div().h(UNIT * 2.).into_any_element(),
+            Line::Setting { name, source } => {
+                let values = lines.get(at + 1).filter(|_| joins(lines, at + 1));
+                self.setting(at, (name, source.as_deref()), values, marked, cx).into_any_element()
+            }
+            Line::Buttons { name, .. } => self.setting(at, (name, None), Some(&lines[at]), marked, cx).into_any_element(),
+            Line::Status { name, said } => status(name, said, cx).into_any_element(),
+            Line::Chart { columns, rows } => chart(columns, rows, cx).into_any_element(),
+            Line::Said(text) if text.is_empty() => div().flex_none().h(UNIT * 2.).into_any_element(),
             Line::Said(text) => dialog::note(text.clone(), cx).into_any_element(),
             Line::Choice { mark, name, said, chosen } => {
                 let mark = *mark;
                 let on = dialog::lit(Some(mark) == marked);
+                let valued = |in_force| dialog::valued(on, in_force, name.clone(), said.clone(), cx);
                 let (name, under) = match (mark, &self.within) {
                     (Mark::Act(act), Some(page)) => page.row(act, name, said, on, window, cx),
-                    _ => (dialog::valued(on, *chosen, name.clone(), said.clone(), cx), Vec::new()),
+                    // A section, and a setting found on one, behind the section's icon.
+                    (Mark::Section(section) | Mark::Setting(section, _), _) => {
+                        let icon = parts::icon(icon(section), on.ink(cx)).mr(UNIT);
+                        (dialog::led(Some(icon), on, name.clone(), said.clone(), cx), Vec::new())
+                    }
+                    // A provider is on or off, and the row turns it.
+                    (Mark::Act(Act::Chose(Choice::Provider(..))), _) => (switched(valued(false), *chosen, cx), Vec::new()),
+                    _ => (valued(*chosen), Vec::new()),
                 };
-                dialog::row(("setting", at), Some(mark) == marked, name, None, cx)
+                dialog::row(("setting", at), on, name, None, cx)
                     .children(under)
                     .on_click(cx.listener(move |settings, _, window, cx| {
                         settings.said = None;
@@ -577,34 +604,85 @@ impl Settings {
     }
 }
 
-/// What a row of a setting's values is named, as wide for each such row so that their buttons begin together.
-const VALUES_NAME: gpui::Pixels = gpui::px(96.);
+/// Whether the line `at` is the values of the setting named over it, which are drawn on that setting's row.
+fn joins(lines: &[Line], at: usize) -> bool {
+    let Some(over) = at.checked_sub(1) else { return false };
+    matches!((&lines[over], &lines[at]), (Line::Setting { .. }, Line::Buttons { name, .. }) if name.is_empty())
+}
 
-/// A chart among the rows, set in to where their names begin, each column as wide as what it holds. What a row says
-/// after its cells takes a last column, from where the cells it has end.
+/// Which of the rows drawn holds the line `at`, for what scrolls a line into view.
+fn drawn_at(lines: &[Line], at: usize) -> usize {
+    at - (1..=at).filter(|at| joins(lines, *at)).count()
+}
+
+/// The icon of a section, before its name where the sections are listed.
+fn icon(section: Section) -> Icon {
+    match section {
+        Section::General => Icon::Interface,
+        Section::Updates => Icon::Updates,
+        Section::Keybindings => Icon::Keybindings,
+        Section::Providers => Icon::Providers,
+        Section::Accounts => Icon::Accounts,
+        Section::Configuration => Icon::Library,
+        Section::Threads => Icon::Threads,
+        Section::ScheduledTasks => Icon::Schedules,
+        Section::Projects => Icon::Folder,
+        Section::SourceControl => Icon::Issue,
+        Section::Environments => Icon::Machines,
+        Section::Archive => Icon::Archive,
+    }
+}
+
+/// A row's `name` with a switch at the row's right, `on` or off: a setting that the row itself turns.
+fn switched(name: Div, on: bool, cx: &App) -> Div {
+    div().flex().items_center().gap(UNIT * 4.).child(name.flex_1().min_w_0()).child(parts::switch(on, cx))
+}
+
+/// A name and what is said of it, which takes no key: set in as the names of rows are, and as high as a row.
+fn status(name: &str, said: &str, cx: &App) -> Div {
+    let rest = Look::global(cx).tones.rest;
+    div()
+        .flex_none()
+        .h(CHOICE)
+        .pl(dialog::set_in())
+        .pr(MARGIN)
+        .flex()
+        .items_center()
+        .child(div().flex_none().max_w(relative(0.5)).truncate().text_color(rest).child(name.to_owned()))
+        .child(dialog::giving_way(dialog::beside(said.to_owned(), Lit::No, cx).pl(UNIT * 2.5)))
+}
+
+/// A chart among the rows, set in to where their names begin, each column as wide as what it holds, with a hairline
+/// under what heads the columns. What a row says after its cells takes a last column, from where the cells it has
+/// end.
 fn chart(columns: &[String], rows: &[ChartRow], cx: &App) -> Div {
     let look = Look::global(cx);
-    let muted = look.colors.muted;
-    let heads = columns.iter().map(|head| div().text_color(muted).child(head.clone()));
+    let tones = look.tones;
+    let across = columns.len() as u16 + 1;
+    let heads = columns.iter().map(|head| div().text_size(SMALL).text_color(tones.note).child(head.clone()));
     let cells = rows.iter().flat_map(|row| {
         let cells = row.cells.iter().enumerate().map(|(at, cell)| {
+            let figure = |cell: Div| cell.font_family(look.mono.clone()).text_size(SMALL_CODE).font_features(tabular());
             div()
-                .when(at > 0, |cell| cell.font_family(look.mono.clone()).text_size(look::SMALL))
-                .when(cell == "-", |cell| cell.text_color(muted))
+                .text_color(if cell == "-" { tones.note } else { tones.rest })
+                .when(at > 0, figure)
                 .child(cell.clone())
         });
         let short = (columns.len() - row.cells.len().min(columns.len())) as u16;
-        cells.chain([div().col_span(short + 1).text_color(muted).child(row.said.clone())])
+        cells.chain([div().col_span(short + 1).text_color(tones.note).child(row.said.clone())])
     });
     div()
-        .pl(MARGIN + UNIT * 5.)
+        .flex_none()
+        .pl(dialog::set_in())
         .pr(MARGIN)
+        .py(UNIT)
         .grid()
-        .grid_cols_max_content(columns.len() as u16 + 1)
-        .gap_x(MARGIN)
-        .line_height(LINE)
+        .grid_cols_max_content(across)
+        .gap_x(MARGIN * 1.5)
+        .line_height(DETAIL)
         .children(heads)
         .child(div())
+        .child(parts::rule(cx).col_span(across))
         .children(cells)
 }
 
@@ -1008,51 +1086,36 @@ impl Render for Settings {
         let colors = Look::global(cx).colors;
         let lines = self.lines(cx);
         let marked = self.marked(&lines);
-        let rows: Vec<AnyElement> =
-            lines.iter().enumerate().map(|(at, line)| self.row(at, line, marked, window, cx)).collect();
-        // A field over the rows, with what it asks for said under it.
-        let asked = |question: Option<String>, typed: AnyElement, about: Option<&'static str>| {
-            let line = div()
-                .flex()
-                .items_center()
-                .gap(UNIT * 2.)
-                .children(question.map(|question| div().flex_none().line_height(LINE).child(question)))
-                .child(div().flex_1().min_w_0().child(typed));
-            div()
-                .px(MARGIN)
-                .pb(UNIT * 2.)
-                .border_b_1()
-                .border_color(colors.border)
-                .child(line)
-                .children(about.map(|about| look::note(about, cx)))
+        let drawn = (0..lines.len()).filter(|at| !joins(&lines, *at));
+        let rows: Vec<AnyElement> = match lines.iter().all(|line| matches!(line, Line::Said(_))) {
+            // A page that only says something, as that it waits on the daemon, says it in place of rows.
+            true => lines.iter().map(|line| said_alone(line, cx)).collect(),
+            false => drawn.map(|at| self.row(at, &lines, marked, window, cx)).collect(),
         };
-        let field = |input: &Entity<InputState>| Input::new(input).appearance(false).into_any_element();
-        let search = self.page.is_none().then(|| asked(None, field(&self.search), None));
+        // What a page asks, over its rows: the question, the field it is answered in, and what is asked for.
+        let asked = |question: String, field: Div, about: Option<&'static str>| {
+            let question = div().px(MARGIN).line_height(LINE).child(question);
+            let about = about.map(|about| dialog::beside(about, Lit::No, cx).px(MARGIN).line_height(SMALL_LINE));
+            div().flex_none().pt(UNIT).pb(UNIT * 2.).flex().flex_col().gap(UNIT * 2.).child(question).child(field).children(about)
+        };
+        let search = self.page.is_none().then(|| dialog::field(Icon::Search, &self.search, cx));
         let prompt = self.within.as_ref().and_then(|page| page.prompt(cx));
         let prompt = prompt.map(|Prompt { question, typed, about }| {
-            let typed = match typed {
-                Typed::Field(input) => field(input),
-                // As tall and as far in as the field it stands in for, so the rows under it stay put from one
-                // question to the next.
-                Typed::Masked(mask) => {
-                    let shown = div().h(UNIT * 8.).px(UNIT * 2.5).flex().items_center().truncate();
-                    shown.child(format!("{mask}▏")).into_any_element()
-                }
+            let field = match typed {
+                Typed::Field(input) => dialog::typed(input, true, cx),
+                Typed::Masked(mask) => dialog::hidden(mask, colors.foreground, cx),
             };
-            asked(Some(question), typed, about)
+            asked(question, field, about)
         });
         let configuring = self.page == Some(Section::Configuration);
-        let folder = self.configuration.field().filter(|_| configuring).map(|input| asked(None, field(input), None));
+        let folder = self.configuration.field().filter(|_| configuring);
+        let folder = folder.map(|input| div().flex_none().py(UNIT * 2.).child(dialog::typed(input, true, cx)));
         let body = match self.page {
             Some(Section::Projects) => self.projects.body(cx),
             _ => None,
         };
-        let list = div()
-            .id("settings-rows")
-            .max_h(window.viewport_size().height * 0.6)
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pb(UNIT * 2.)
+        let list = dialog::list("settings-rows", &self.scroll)
+            .max_h(TALL)
             .children(body.is_none().then_some(rows).into_iter().flatten())
             .children(body);
         let error = self.configuration.error().filter(|_| configuring);
@@ -1065,5 +1128,13 @@ impl Render for Settings {
             .child(list)
             .children(folder)
             .children(said)
+    }
+}
+
+/// A line of a page that only says something: at the dialog's margin, where a page's rows would begin.
+fn said_alone(line: &Line, cx: &App) -> AnyElement {
+    match line {
+        Line::Said(text) if !text.is_empty() => dialog::said(text.clone(), cx).into_any_element(),
+        _ => div().into_any_element(),
     }
 }

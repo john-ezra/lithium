@@ -13,12 +13,12 @@ use super::{Act, DesktopFit, Line, Settings};
 use crate::daemons::Daemons;
 use crate::dialog;
 use crate::keys::{self, Hint};
-use crate::look::{HAIRLINE, LINE, Look, MARGIN, UNIT, one_line};
+use crate::look::{UNIT, one_line};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
     Styled, Window, div,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::InputState;
 use lithium_client::client::{Outcome, Ticket};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::response::Response;
@@ -228,23 +228,18 @@ impl Page {
     }
 }
 
-/// The rows of what is asked to be typed, where a text is typed in `field`.
+/// The rows of what is asked to be typed, where a text is typed in `field`. A secret's value is typed out of sight,
+/// behind what it is, in a field that has the keys as the other does.
 pub(super) fn field_rows(rows: Vec<InputRow>, field: &Entity<InputState>, cx: &App) -> AnyElement {
-    let colors = Look::global(cx).colors;
-    let framed = || div().mx(MARGIN).my(UNIT).px(UNIT * 2.).py(UNIT).border(HAIRLINE).border_color(colors.accent);
     let drawn = rows.into_iter().map(|row| match row {
         InputRow::Heading(heading) => dialog::heading(one_line(&heading), cx).into_any_element(),
-        InputRow::Named(named) => dialog::note(one_line(&named), cx).truncate().into_any_element(),
-        InputRow::Help(help) => dialog::note(help, cx).into_any_element(),
-        InputRow::Field { .. } => framed().child(Input::new(field).appearance(false)).into_any_element(),
-        InputRow::Value(value) => framed()
-            .flex()
-            .gap(UNIT * 4.)
-            .line_height(LINE)
-            .child(div().flex_none().text_color(colors.muted).child("Value"))
-            .child(div().min_w_0().truncate().child(format!("{}▏", value.masked(64))))
-            .into_any_element(),
-        InputRow::Gap => div().h(UNIT * 2.).into_any_element(),
+        InputRow::Named(named) => dialog::said(one_line(&named), cx).py_0().truncate().into_any_element(),
+        InputRow::Help(help) => dialog::said(help, cx).py_0().into_any_element(),
+        InputRow::Field { .. } => div().flex_none().py(UNIT).child(dialog::typed(field, true, cx)).into_any_element(),
+        InputRow::Value(value) => {
+            div().flex_none().py(UNIT).child(dialog::hidden_as("Value", value.masked(64), cx)).into_any_element()
+        }
+        InputRow::Gap => div().flex_none().h(UNIT * 2.).into_any_element(),
     });
-    div().pb(UNIT * 2.).flex().flex_col().children(drawn).into_any_element()
+    div().pb(UNIT).flex().flex_col().children(drawn).into_any_element()
 }
