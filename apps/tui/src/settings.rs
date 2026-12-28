@@ -221,6 +221,8 @@ pub struct Settings {
     stops: Vec<Stop<Act>>,
     /// The page beside the sidebar can also be opened by clicking one of its controls.
     preview_stops: Vec<Stop<Act>>,
+    /// A link clicked beside a search result can point to another topic on that same machine.
+    preview_link: Option<Mark>,
     /// Each row that cannot be chosen now, with why, as last drawn.
     refused: Vec<(Act, String)>,
     window: Window<Mark>,
@@ -242,7 +244,7 @@ pub struct Settings {
     open: Option<Mark>,
     before_switch: Option<Act>,
     /// A separate editor temporarily covered by the machine selector.
-    switching: Option<Choice>,
+    switching: Option<(Choice, Option<Section>)>,
     preference_request: Option<Ticket>,
     refreshed: HashMap<Machine, Result<(), String>>,
     preferences: Preferences,
@@ -283,6 +285,7 @@ impl Settings {
             said: None,
             stops: Vec::new(),
             preview_stops: Vec::new(),
+            preview_link: None,
             refused: Vec::new(),
             window,
             room: room.clone(),
@@ -352,6 +355,7 @@ impl Settings {
         self.positions.clear();
         self.open = None;
         self.before_switch = None;
+        self.preview_link = None;
         self.switching = None;
         self.window.to_first();
     }
@@ -508,6 +512,9 @@ impl Settings {
             () if key.matches("enter") => {
                 if self.stops.is_empty() {
                     return None;
+                }
+                if let Some(link) = self.preview_link.take() {
+                    return self.activate(link, model);
                 }
                 let mark = self.mark()?;
                 if let Some(current) = settings::dropdown(&self.stops, mark) {
@@ -840,7 +847,17 @@ impl Dialog for Settings {
             return crate::keys::key_named("ctrl+o").map(PointerAction::Press);
         }
         if self.page.is_none() {
-            let Some(Mark::Section(section)) = self.at else { return None };
+            let Some(Mark::Section(section) | Mark::Setting(section, _)) = self.at else { return None };
+            if !self.navigation.input.value().is_empty()
+                && let Mark::Act(Act::Chose(choice @ (Choice::Open(_) | Choice::Proxies(_) | Choice::Remote(_)))) = mark
+            {
+                let link = match (self.displayed_remote(), choice) {
+                    (Some(machine), Choice::Open(topic)) => Choice::On(machine, topic),
+                    _ => choice,
+                };
+                self.preview_link = Some(Mark::Setting(section, Act::Chose(link)));
+                return Some(PointerAction::enter());
+            }
             // A press on a row of the preview acts on that row of its page.
             self.stops = std::mem::take(&mut self.preview_stops);
             self.searched = (!self.navigation.input.value().is_empty()).then_some(section);
