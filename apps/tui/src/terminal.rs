@@ -188,6 +188,18 @@ impl TerminalPage {
         self.shown.as_mut()?.session.resized(room)
     }
 
+    /// Delivers streamed terminal output directly without redrawing the pane bar.
+    /// Returns whether this page owns `ticket` and wants to keep hearing it.
+    pub fn take_output(&mut self, ticket: Ticket, bytes: &[u8]) -> bool {
+        if self.following() != Some(ticket) {
+            return false;
+        }
+        if let Some(emulator) = self.shown.as_ref().and_then(|shown| shown.emulator.as_ref()) {
+            emulator.write(bytes);
+        }
+        true
+    }
+
     /// Only what its following is answered.
     pub fn take(&mut self, app: &App, said: TerminalResponse) {
         let Some(shown) = self.shown.as_mut() else { return };

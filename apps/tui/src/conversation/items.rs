@@ -5,7 +5,7 @@ use crate::fit::pre_wrapped;
 use crate::todos;
 use lithium_client::conversation::input;
 use lithium_client::data::Todo;
-use lithium_client::pictures::Named;
+use lithium_client::pictures;
 use lithium_client::review as asked;
 use std::iter;
 
@@ -111,6 +111,10 @@ impl Items {
         Some((column, rows.start, rows.end - rows.start))
     }
 
+    pub(super) fn streaming_shown(&self, id: ItemId, attachments: usize) -> bool {
+        matches!(self.display(id), Some(ItemDisplay::Own { shown: true, attached, .. }) if *attached == attachments)
+    }
+
     pub(super) fn gallery<'a>(&'a self, hangs: Hangs, waiting: &'a [WaitingRow]) -> Option<&'a Gallery> {
         match hangs {
             Hangs::Under(id) => match self.display(id)? {
@@ -127,54 +131,138 @@ impl Items {
 }
 
 impl Conversation {
-    pub(super) fn add_items(&mut self, app: &App, thread: &Thread) {
-        // A task started before the first turn has no preceding item, even on replay.
-        self.add_cards(app);
-        while let Some(item) = thread.items.get(self.items.displays.len()) {
-            let (id, shown) = (item.id, self.way_to_show(app, thread, item));
-            self.folding.reserve(app, &self.column, item);
-            self.items.at.insert(id, self.items.displays.len());
-            self.items.displays.push(shown);
-            self.draw(app, id);
-            self.add_cards(app);
+    pub(super) fn add_items(&mut self, app: &App, thread: &Thread) -> bool {
+        let has_new_items = self.items.displays.len() < thread.items.len();
+        let has_new_tasks =
+            self.cards.count() < thread.tasks.len() || thread.tasks.iter().any(|task| !self.cards.has_task(task.id));
+        if !has_new_items && !has_new_tasks {
+            return false;
         }
+        let theme = self.theme(app);
+        let mut added = false;
+
+        // Precompute delegations and pending cards once for the whole batch instead of per item.
+        let mut delegations = HashMap::new();
+        let mut pending_by_after: HashMap<ItemId, Vec<(u32, Option<ItemId>)>> = HashMap::new();
+        if has_new_tasks {
+            let mut ready_now = Vec::new();
+            for task in &thread.tasks {
+                if self.cards.has_task(task.id) {
+                    continue;
+                }
+                match task.after {
+                    None => ready_now.push((task.id, None)),
+                    Some(after) if self.items.position(after).is_some() => ready_now.push((task.id, Some(after))),
+                    Some(after) => pending_by_after.entry(after).or_default().push((task.id, Some(after))),
+                }
+            }
+            if !ready_now.is_empty() || !pending_by_after.is_empty() {
+                delegations = steps::delegations(thread);
+            }
+            if !ready_now.is_empty() {
+                self.add_cards_batch(app, &theme, thread, &delegations, ready_now);
+                added = true;
+            }
+        }
+
+        if has_new_items {
+            let start = self.items.displays.len();
+            let needs_requests = thread.items[start..]
+                .iter()
+                .any(|item| matches!(item.kind, ItemKind::ToolCall | ItemKind::PermissionRequest | ItemKind::Question));
+            let asking_id = needs_requests.then(|| asking(thread).map(|request| request.id)).flatten();
+            let mut open_by_call: HashMap<ItemId, &Item> = HashMap::new();
+            if needs_requests {
+                for item in thread.items.iter().filter(|item| item.state == ItemState::Open) {
+                    if let Some(call) = item.request.as_ref().and_then(|request| request.call) {
+                        open_by_call.entry(call).or_insert(item);
+                    }
+                }
+            }
+            let picture_room = self.picture_room();
+            while let Some(item) = thread.items.get(self.items.displays.len()) {
+                let at = self.items.displays.len();
+                let (id, shown) = (item.id, self.way_to_show(app, thread, item, &theme));
+                self.folding.reserve(app, &self.column, item);
+                self.items.at.insert(id, at);
+                self.items.displays.push(shown);
+                let drawn_id = self.items.drawn_by(id);
+                let drawn_at = if drawn_id == id { Some(at) } else { self.items.position(drawn_id) };
+                if let Some(drawn_at) = drawn_at {
+                    self.draw_item_at(
+                        app,
+                        thread,
+                        &theme,
+                        picture_room,
+                        drawn_id,
+                        drawn_at,
+                        RequestContext::Batch { asking: asking_id, open: &open_by_call },
+                    );
+                }
+                let head = self.folding.head(drawn_id);
+                if let Some(head) = head {
+                    self.draw_run(app, head);
+                }
+                self.hang_pictures(app, head.unwrap_or(drawn_id));
+                if let Some(tasks) = pending_by_after.remove(&id) {
+                    self.add_cards_batch(app, &theme, thread, &delegations, tasks);
+                }
+                added = true;
+            }
+        }
+
+        added
     }
 
-    fn way_to_show(&self, app: &App, thread: &Thread, item: &Item) -> ItemDisplay {
-        let theme = self.theme(app);
+    fn way_to_show(&self, app: &App, thread: &Thread, item: &Item, theme: &Theme) -> ItemDisplay {
         if let Some(call) = item.request.as_ref().and_then(|request| request.call)
             && let Some(ItemDisplay::Own { body: Body::Step(step), .. }) = self.items.display(call)
             && step.thought.is_none()
         {
             return ItemDisplay::Through(call);
         }
-        let (column, body) = Body::new(app, item, thread, &theme, &self.replies);
+        let (column, body) = Body::new(app, item, thread, theme, &self.replies);
         match &body {
             Body::Plain(_) if !item.text.trim().is_empty() => self.steps.text(&column, [Mark::Message(item.id)], |_| 0),
             Body::Step(step) => self.steps.row(&step.lines.row, Mark::Step(item.id)),
             _ => {}
         }
         self.column.add(&column);
-        ItemDisplay::Own { column, body, attached: 0, gallery: None }
+        ItemDisplay::Own { column, body, attached: 0, gallery: None, shown: false }
     }
 
     pub(super) fn draw_item(&mut self, app: &App, id: ItemId) {
+        let Some(at) = self.items.position(id) else { return };
         let theme = self.theme(app);
-        let (thread, theme, room) = (&self.thread.read(), &theme, self.step_room(id));
+        let thread = self.thread.read();
         let picture_room = self.picture_room();
-        let Some(item) = item(thread, id) else { return };
+        self.draw_item_at(app, &thread, &theme, picture_room, id, at, RequestContext::Single);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_item_at(
+        &mut self,
+        app: &App,
+        thread: &Thread,
+        theme: &Theme,
+        picture_room: usize,
+        id: ItemId,
+        at: usize,
+        requests: RequestContext<'_>,
+    ) {
+        let Some(item) = thread.items.get(at).filter(|item| item.id == id) else { return };
         if let Some(skills) = self.skills.get_mut() {
             skills.observe(item);
         }
-        let Some(at) = self.items.position(id) else { return };
+        let room = self.step_room(id);
         let display = &mut self.items.displays[at];
         let drawing =
             Drawing { room, thread, marked: self.marked, opened: &self.items.opened, contents: &self.contents, theme };
-        let hung = display.update(app, item, &drawing, &mut self.pictures, picture_room, &self.steps);
+        let hung = display.update(app, item, at, requests, &drawing, &mut self.pictures, picture_room, &self.steps);
         for (hangs, hung) in hung {
             self.choosable(app, hangs, hung);
         }
-        self.place(id);
+        self.place_in(thread, id);
     }
 
     fn step_room(&self, id: ItemId) -> usize {
@@ -215,9 +303,12 @@ impl Conversation {
 
     /// The conversation's gap parts only the items that show, so one with nothing to show must take no place.
     pub(super) fn place(&self, id: ItemId) {
-        let thread = self.thread.read();
+        self.place_in(&self.thread.read(), id);
+    }
+
+    fn place_in(&self, thread: &Thread, id: ItemId) {
         let (Some(ItemDisplay::Own { column, body, .. }), Some(item)) =
-            (self.items.display(id), self.items.item(&thread, id))
+            (self.items.display(id), self.items.item(thread, id))
         else {
             return;
         };
@@ -305,6 +396,22 @@ impl Conversation {
         marks.extend(self.picture_marks(Hangs::Under(id)));
     }
 
+    pub(super) fn item_has_marks(&self, item: &Item) -> bool {
+        let Some(ItemDisplay::Own { body, gallery, .. }) = self.items.display(item.id) else { return false };
+        match body {
+            Body::Step(_) if !body.shows(item) => return false,
+            Body::Step(_) => return true,
+            Body::Plain(_) if !item.text.trim().is_empty() => return true,
+            Body::Markdown(_, said)
+                if said.codes.is_some() || said.galleries.iter().any(|gallery| gallery.len() > 0) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        gallery.as_ref().is_some_and(|gallery| gallery.len() > 0)
+    }
+
     /// As the last frame laid the reply out.
     pub(super) fn place_band(&self, app: &App) {
         let placed = match self.marked {
@@ -333,7 +440,7 @@ impl Conversation {
         self.items.opened.insert(call);
         let thread = self.thread.clone();
         let thread = thread.read();
-        let held = item(&thread, call);
+        let held = self.items.item(&thread, call);
         let given = held.and_then(|held| held.input.as_ref()).and_then(Input::attachment);
         let attachments = held.map(|held| held.attachments.as_slice()).unwrap_or_default();
         for attachment in given.into_iter().chain(attachments) {
@@ -367,7 +474,7 @@ impl Conversation {
             .opened
             .iter()
             .copied()
-            .filter(|call| item(&self.thread.read(), *call).is_some_and(holds))
+            .filter(|call| self.items.item(&self.thread.read(), *call).is_some_and(holds))
             .collect();
         // What a call opened was waiting for comes after the frame that held its line, so its line is held again,
         // unless the user has since gone where it is out of sight.
@@ -389,8 +496,15 @@ struct Step {
     thought: Option<Thought>,
 }
 
-/// `held` is how many bytes of the item's text the Markdown holds.
+/// Built only when the user opens the thought step, so closed thoughts on thread open and streaming cost no
+/// native Markdown widgets.
+#[derive(Default)]
 struct Thought {
+    opened: Option<OpenedThought>,
+}
+
+/// `held` is how many bytes of the item's text the Markdown holds.
+struct OpenedThought {
     whole: View,
     markdown: Markdown,
     held: usize,
@@ -399,7 +513,8 @@ struct Thought {
 enum ItemDisplay {
     /// Its attachments show under it, as many as `attached`, unless its body is a step or glances at them: those that
     /// are pictures in `gallery`, made with the first of them. A step's gallery holds the pictures its calls returned.
-    Own { column: View, body: Body, attached: usize, gallery: Option<Gallery> },
+    /// `shown` records whether `body.shows(item)` held after the last update.
+    Own { column: View, body: Body, attached: usize, gallery: Option<Gallery>, shown: bool },
     /// In that call's place while it waits for an answer; once it has ended, not at all, since what became of the call
     /// says how it was answered.
     Through(ItemId),
@@ -442,9 +557,11 @@ struct Said {
     codes: Option<Vec<usize>>,
     /// How many bytes of the item's text it was read from.
     held: usize,
+    /// Whether `![` has appeared anywhere in the reply so far; while false, streaming appends skip `pulldown-cmark`.
+    has_image_syntax: bool,
     /// One for each block of the reply that holds images, in the order they come.
     galleries: Vec<Gallery>,
-    /// The galleries' views, which the reply's Markdown draws where [`blocks::read`] gave each a block.
+    /// The galleries' views, which the reply's Markdown draws where [`blocks::read_pictures`] gave each a block.
     places: Rc<RefCell<Vec<View>>>,
 }
 
@@ -470,7 +587,8 @@ impl Body {
                 Body::Plain(typed)
             }
             ItemKind::AssistantText => {
-                let markdown = Markdown::new(app).syntax_theme(theme::syntax());
+                let markdown =
+                    Markdown::new(app).syntax_theme(theme::syntax()).streaming(item.state == ItemState::Open);
                 markdown.colors(said_colors(theme));
                 replies.hook_links(&markdown, item.id);
                 let said = Said::default();
@@ -489,19 +607,7 @@ impl Body {
             ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos | ItemKind::Setup => {
                 let view = View::new(app).column();
                 let lines = Lines::new(app, &view);
-                let thought = (item.kind == ItemKind::Thinking).then(|| {
-                    let markdown = Markdown::new(app).syntax_theme(theme::syntax());
-                    let muted = theme.muted;
-                    markdown.colors(MarkdownColors {
-                        text: muted,
-                        heading: muted,
-                        emphasis: muted,
-                        ..said_colors(theme)
-                    });
-                    let whole = View::new(app).padding_edge(Edge::Left, GLANCE_INDENT).child(&markdown).visible(false);
-                    view.add(&whole);
-                    Thought { whole, markdown, held: 0 }
-                });
+                let thought = (item.kind == ItemKind::Thinking).then(Thought::default);
                 column.add(&view);
                 Body::Step(Step { view, lines, thought })
             }
@@ -539,17 +645,25 @@ impl Body {
     }
 }
 
+enum RequestContext<'a> {
+    Single,
+    Batch { asking: Option<ItemId>, open: &'a HashMap<ItemId, &'a Item> },
+}
+
 impl ItemDisplay {
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         app: &App,
         item: &Item,
+        at: usize,
+        requests: RequestContext<'_>,
         drawing: &Drawing,
         pictures: &mut Pictures,
         picture_room: usize,
         steps: &Window<Mark>,
     ) -> Vec<(Hangs, Range<usize>)> {
-        let Self::Own { column, body, attached, gallery } = self else { return Vec::new() };
+        let Self::Own { column, body, attached, gallery, shown } = self else { return Vec::new() };
         let Drawing { thread, theme, room, .. } = *drawing;
         let id = item.id;
         let mut hung = Vec::new();
@@ -570,18 +684,40 @@ impl ItemDisplay {
                 text.set_text(printable(&words::failure(thread, item)));
             }
             Body::Markdown(markdown, reply) => {
-                let read = (item.text.len() != reply.held).then(|| blocks::read(&item.text));
-                if let Some(read) = &read {
-                    let said = reply.hang(app, pictures, id, &read.galleries, room);
-                    hung.extend(said.into_iter().enumerate().map(|(at, hung)| (Hangs::Said(id, at), hung)));
-                    markdown.set_markdown(&*read.drawn);
+                let streaming = item.state == ItemState::Open;
+                let mut read_said: Option<Vec<pictures::Said>> = None;
+                if item.text.len() != reply.held {
+                    let appended = item.text.len() > reply.held && item.text.is_char_boundary(reply.held);
+                    if appended {
+                        if !reply.has_image_syntax {
+                            // Start 1 byte earlier to catch `"!["` split across consecutive chunks.
+                            let scan_from = reply.held.saturating_sub(1);
+                            if blocks::has_image_syntax(&item.text.as_bytes()[scan_from..]) {
+                                reply.has_image_syntax = true;
+                            }
+                        }
+                    } else {
+                        reply.has_image_syntax = blocks::has_image_syntax(item.text.as_bytes());
+                    }
+
+                    if !reply.has_image_syntax && appended {
+                        markdown.append(&item.text[reply.held..]);
+                    } else {
+                        let streamed = blocks::read_pictures(&item.text, reply.has_image_syntax);
+                        let said = reply.hang(app, pictures, id, &streamed.said, room);
+                        hung.extend(said.into_iter().enumerate().map(|(at, hung)| (Hangs::Said(id, at), hung)));
+                        markdown.set_markdown(&*streamed.drawn);
+                        read_said = Some(streamed.said);
+                    }
                     reply.held = item.text.len();
                 }
-                markdown.streaming(item.state == ItemState::Open);
+                markdown.streaming(streaming);
 
-                if item.state != ItemState::Open && !item.text.trim().is_empty() && reply.codes.is_none() {
-                    let read = read.unwrap_or_else(|| blocks::read(&item.text));
-                    let blocks: Vec<_> = read.code_blocks.iter().map(|code| code.block).collect();
+                if !streaming && !item.text.trim().is_empty() && reply.codes.is_none() {
+                    let blocks = match &read_said {
+                        Some(said) => blocks::code_block_positions_with(&item.text, said),
+                        None => blocks::code_block_positions(&item.text, reply.has_image_syntax),
+                    };
                     let marks = iter::once(Mark::Message(id)).chain((0..blocks.len()).map(|at| Mark::Code(id, at)));
                     let (markdown, under) = (markdown.clone(), blocks.clone());
                     steps.text(column, marks, move |y| {
@@ -593,15 +729,49 @@ impl ItemDisplay {
                 }
             }
             Body::Step(_) | Body::Request { .. } | Body::Question { .. } => {
-                if let Body::Step(Step { thought: Some(Thought { markdown, held, .. }), .. }) = body {
-                    if let Some(new) = item.text.get(*held..).filter(|new| !new.is_empty()) {
-                        markdown.append(new);
+                if let Body::Step(Step { view, thought: Some(thought), .. }) = body {
+                    if drawing.opened.contains(&id) {
+                        let opened = thought.opened.get_or_insert_with(|| {
+                            let markdown = Markdown::new(app)
+                                .syntax_theme(theme::syntax())
+                                .streaming(item.state == ItemState::Open);
+                            let muted = theme.muted;
+                            markdown.colors(MarkdownColors {
+                                text: muted,
+                                heading: muted,
+                                emphasis: muted,
+                                ..said_colors(theme)
+                            });
+                            let whole = View::new(app).padding_edge(Edge::Left, GLANCE_INDENT).child(&markdown);
+                            view.add(&whole);
+                            OpenedThought { whole, markdown, held: 0 }
+                        });
+                        if let Some(new) = item.text.get(opened.held..).filter(|new| !new.is_empty()) {
+                            opened.markdown.append(new);
+                        }
+                        opened.held = item.text.len();
+                        opened.markdown.streaming(item.state == ItemState::Open);
                     }
-                    *held = item.text.len();
-                    markdown.streaming(item.state == ItemState::Open);
+                    draw_rows(body, app, item, None, None, drawing);
+                } else {
+                    let needs_open =
+                        matches!(body, Body::Step(_)) && item.kind != ItemKind::Todos && item.kind != ItemKind::Setup;
+                    let (open, asking_id) = match requests {
+                        RequestContext::Batch { asking, open } => {
+                            (needs_open.then(|| open.get(&id).copied()).flatten(), asking)
+                        }
+                        RequestContext::Single => {
+                            let open = needs_open.then(|| open_request_about(thread, at, id)).flatten();
+                            let asking_id = if open.is_some() || !matches!(body, Body::Step(_)) {
+                                asking(thread).map(|request| request.id)
+                            } else {
+                                None
+                            };
+                            (open, asking_id)
+                        }
+                    };
+                    draw_rows(body, app, item, open, asking_id, drawing);
                 }
-                let asking = asking(thread).map(|request| request.id);
-                draw_rows(body, app, item, open_request_about(thread, id), asking, drawing);
             }
         }
         if let Body::Plain(_) | Body::Markdown(..) = body {
@@ -626,6 +796,7 @@ impl ItemDisplay {
             }
             *attached = item.attachments.len();
         }
+        *shown = body.shows(item);
 
         hung
     }
@@ -651,7 +822,9 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, asking: O
             let opened = drawing.opened.contains(&item.id);
             if let Some(thought) = thought {
                 lines.show(app, room, THOUGHT.fg(theme.muted), &steps::opening(&item.text), "", true);
-                thought.whole.visible(opened);
+                if let Some(thought_opened) = &thought.opened {
+                    thought_opened.whole.visible(opened);
+                }
                 return;
             }
             if item.kind == ItemKind::Todos {
@@ -907,9 +1080,8 @@ fn glance(attachment: &Attachment) -> Vec<String> {
     glance
 }
 
-fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
-    let after = thread.items.iter().rposition(|item| item.id == call)?;
-    thread.items[after + 1..].iter().find(|item| {
+fn open_request_about(thread: &Thread, after: usize, call: ItemId) -> Option<&Item> {
+    thread.items.get(after + 1..)?.iter().find(|item| {
         item.state == ItemState::Open && item.request.as_ref().is_some_and(|request| request.call == Some(call))
     })
 }
@@ -922,15 +1094,15 @@ impl Said {
         app: &App,
         pictures: &mut Pictures,
         id: ItemId,
-        galleries: &[Vec<Named>],
+        galleries: &[pictures::Said],
         room: usize,
     ) -> Vec<Range<usize>> {
         self.galleries.truncate(galleries.len());
         self.galleries.resize_with(galleries.len(), || Gallery::said(app));
         let mut hung = Vec::with_capacity(galleries.len());
-        for (gallery, images) in self.galleries.iter_mut().zip(galleries) {
-            let named = |image: &Named| (image.source(id), printable_line(image.label()));
-            hung.push(gallery.show(app, pictures, &images.iter().map(named).collect::<Vec<_>>(), room));
+        for (gallery, said) in self.galleries.iter_mut().zip(galleries) {
+            let named = |image: &pictures::Named| (image.source(id), printable_line(image.label()));
+            hung.push(gallery.show(app, pictures, &said.pictures.iter().map(named).collect::<Vec<_>>(), room));
         }
         *self.places.borrow_mut() = self.galleries.iter().map(|gallery| gallery.view.clone()).collect();
         hung

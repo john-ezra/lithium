@@ -33,15 +33,10 @@ impl Replies {
         markdown.inline_hook(move |spans, context| links::linked(&linking, id, spans, context.source));
     }
 
-    fn count_links(&self, markdown: &Markdown, item: &Item) -> Vec<FoundLink> {
-        self.linking.borrow_mut().count(item.id, &item.text);
-        markdown.rerun_inline_hook(|_| true);
-        self.linking.borrow_mut().counted()
-    }
-
     fn mark_matches(&self, finding: &mut Finding, markdown: &Markdown, item: &Item) {
         let (marking, id) = (Rc::downgrade(&finding.marking), item.id);
-        finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
+        finding.marking.borrow_mut().counting =
+            Some(Counting { item: id, from: 0, occurrences: HashMap::new(), found: Vec::new() });
         let (text, linking) = (item.text.clone(), Rc::downgrade(&self.linking));
         markdown.inline_hook(move |spans, context| {
             let spans = links::linked(&linking, id, spans, context.source);
@@ -50,7 +45,7 @@ impl Replies {
         finding.hooked.push(id);
         let counted = finding.marking.borrow_mut().counting.take();
         let found = counted.map(|counted| counted.found).unwrap_or_default();
-        finding.matches.extend(found.into_iter().map(|offset| Match { item: id, offset }));
+        finding.matches.extend(found.into_iter().map(|(offset, block)| Match { item: id, offset, block: Some(block) }));
     }
 }
 
@@ -65,14 +60,16 @@ impl Conversation {
     }
 
     pub fn reply_links(&self) -> Vec<FoundLink> {
+        let linking = self.replies.linking.borrow();
+        let folder = linking.folder();
         let mut found = Vec::new();
         for item in &self.thread.read().items {
             if item.kind == ItemKind::AssistantText
                 && item.state != ItemState::Open
                 && !self.folding.hidden(item.id)
-                && let Some(Message::Reply(markdown)) = self.items.message(item.id)
+                && matches!(self.items.message(item.id), Some(Message::Reply(_)))
             {
-                found.extend(self.replies.count_links(markdown, item));
+                found.extend(links::extract(item.id, &item.text, folder));
             }
         }
         found
@@ -174,7 +171,7 @@ impl Conversation {
     }
 
     fn link_row(&self, app: &App, link: &FoundLink) -> Option<f64> {
-        self.row_of(app, &Match { item: link.place.item, offset: link.offset })
+        self.row_of(app, &Match { item: link.place.item, offset: link.offset, block: None })
     }
 
     /// Scrolled no further than brings its row into sight.
@@ -259,7 +256,11 @@ impl Conversation {
             }
             match self.items.message(item.id) {
                 Some(Message::Plain(_)) => {
-                    finding.matches.extend(ranges.iter().map(|range| Match { item: item.id, offset: range.start }));
+                    finding.matches.extend(ranges.iter().map(|range| Match {
+                        item: item.id,
+                        offset: range.start,
+                        block: None,
+                    }));
                 }
                 Some(Message::Reply(markdown))
                     if item.kind == ItemKind::AssistantText && item.state != ItemState::Open =>
@@ -285,7 +286,7 @@ impl Conversation {
         self.replies.finding = Some(finding);
         self.lay_out_for_find(app);
         for id in dedup(plain) {
-            self.mark_found(id);
+            self.mark_found_blocks(id, None, None);
         }
         if total == 0 {
             return Some((0, 0));
@@ -322,7 +323,7 @@ impl Conversation {
         }
         for found in dedup(finding.matches.iter().map(|found| found.item).collect()) {
             if let (Some(Message::Plain(text)), Some(item)) =
-                (self.items.message(found), item(&self.thread.read(), found))
+                (self.items.message(found), self.items.item(&self.thread.read(), found))
             {
                 text.set_text(shown_text(item).into_owned());
             }
@@ -336,24 +337,36 @@ impl Conversation {
             self.open_fold(app, under, true);
         }
         let Some(finding) = self.replies.finding.as_mut() else { return };
-        let was = finding.at.replace(at).map(|was| finding.matches[was].item);
+        let was = finding.at.replace(at).map(|was| {
+            let previous = &finding.matches[was];
+            (previous.item, previous.block.as_ref().map(|block| block.source.clone()))
+        });
+        let now_block = finding.matches[at].block.clone();
         let nth = finding.matches[..at].iter().rev().take_while(|found| found.item == now).count();
-        finding.marking.borrow_mut().active = Some((now, nth));
-        if let Some(was) = was.filter(|was| *was != now) {
-            self.mark_found(was);
+        finding.marking.borrow_mut().active =
+            Some(ActiveMatch { item: now, nth, block: now_block.clone(), seen_occurrences: 0 });
+        let now_source = now_block.as_ref().map(|block| block.source.as_str());
+        match was {
+            Some((was_item, was_source)) if was_item == now => {
+                self.mark_found_blocks(now, was_source.as_deref(), now_source);
+            }
+            Some((was_item, was_source)) => {
+                self.mark_found_blocks(was_item, was_source.as_deref(), None);
+                self.mark_found_blocks(now, None, now_source);
+            }
+            None => self.mark_found_blocks(now, None, now_source),
         }
-        self.mark_found(now);
         self.once_laid_out(app, Self::scroll_to_found);
     }
 
-    fn mark_found(&self, id: ItemId) {
+    fn mark_found_blocks(&self, id: ItemId, was_source: Option<&str>, now_source: Option<&str>) {
         let thread = self.thread.read();
-        let (Some(finding), Some(item)) = (&self.replies.finding, item(&thread, id)) else { return };
+        let (Some(finding), Some(item)) = (&self.replies.finding, self.items.item(&thread, id)) else { return };
         match self.items.message(id) {
             Some(Message::Plain(text)) => {
                 let marking = finding.marking.borrow();
                 let ranges = find::occurrences(&shown_text(item), &marking.sought);
-                let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
+                let active = marking.active.as_ref().filter(|active| active.item == id).map(|active| active.nth);
                 let pieces = find::marked(
                     vec![Span::raw(shown_text(item).into_owned())],
                     |piece| piece,
@@ -364,10 +377,13 @@ impl Conversation {
                 text.set_text(pieces);
             }
             Some(Message::Reply(markdown)) if finding.hooked.contains(&id) => {
-                // The hook numbers the matches only as it runs over the whole reply.
-                finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
-                markdown.rerun_inline_hook(|_| true);
-                finding.marking.borrow_mut().counting = None;
+                if let Some(active) = &mut finding.marking.borrow_mut().active {
+                    active.seen_occurrences = 0;
+                }
+                markdown.rerun_inline_hook(|source| Some(source) == was_source || Some(source) == now_source);
+                if let Some(active) = &mut finding.marking.borrow_mut().active {
+                    active.seen_occurrences = 0;
+                }
             }
             _ => {}
         }
@@ -388,7 +404,7 @@ impl Conversation {
             return Some(self.folding.fold_line(under)?.rect().screen_y - top);
         }
         let thread = self.thread.read();
-        let item = item(&thread, found.item)?;
+        let item = self.items.item(&thread, found.item)?;
         match self.items.message(found.item)? {
             Message::Plain(text) => {
                 let rect = text.rect();
@@ -417,11 +433,26 @@ struct Finding {
 struct Match {
     item: ItemId,
     offset: usize,
+    block: Option<BlockMatch>,
+}
+
+#[derive(Clone)]
+struct BlockMatch {
+    source: String,
+    occurrence: usize,
+    local_nth: usize,
+}
+
+struct ActiveMatch {
+    item: ItemId,
+    nth: usize,
+    block: Option<BlockMatch>,
+    seen_occurrences: usize,
 }
 
 struct Marking {
     sought: Vec<char>,
-    active: Option<(ItemId, usize)>,
+    active: Option<ActiveMatch>,
     look: FindStyles,
     counting: Option<Counting>,
 }
@@ -431,7 +462,8 @@ struct Marking {
 struct Counting {
     item: ItemId,
     from: usize,
-    found: Vec<usize>,
+    occurrences: HashMap<String, usize>,
+    found: Vec<(usize, BlockMatch)>,
 }
 
 fn mark_reply(
@@ -448,21 +480,29 @@ fn mark_reply(
     if ranges.is_empty() {
         return pieces;
     }
-    let first = match &mut marking.counting {
-        Some(counting) if counting.item == item => {
-            let at = text
-                .get(counting.from..)
-                .and_then(|rest| rest.find(source))
-                .map_or(counting.from, |at| counting.from + at);
-            counting.from = at;
-            let first = counting.found.len();
-            counting.found.extend(std::iter::repeat_n(at, ranges.len()));
-            Some(first)
+    if let Some(counting) = &mut marking.counting
+        && counting.item == item
+    {
+        let at =
+            text.get(counting.from..).and_then(|rest| rest.find(source)).map_or(counting.from, |at| counting.from + at);
+        counting.from = at;
+        let occurrence = *counting.occurrences.entry(source.to_owned()).and_modify(|n| *n += 1).or_insert(0);
+        for local_nth in 0..ranges.len() {
+            counting.found.push((at, BlockMatch { source: source.to_owned(), occurrence, local_nth }));
         }
-        _ => None,
-    };
-    let active = match (first, marking.active) {
-        (Some(first), Some((at, nth))) if at == item => nth.checked_sub(first).filter(|nth| *nth < ranges.len()),
+    }
+    let active = match &mut marking.active {
+        Some(active) if active.item == item => {
+            if let Some(block) = &active.block
+                && block.source == source
+            {
+                let occurrence = active.seen_occurrences;
+                active.seen_occurrences += 1;
+                (occurrence == block.occurrence).then_some(block.local_nth)
+            } else {
+                None
+            }
+        }
         _ => None,
     };
     find::marked(pieces, |piece| &mut piece.span, &ranges, active, &marking.look)

@@ -52,7 +52,9 @@ use lithium_client::agents::thread_title;
 use lithium_client::daemons::{
     self, DaemonOffer, Daemons, DroppedConnection, NotChanged, NotReopened, Notice, Shown, ThreadCopy, Ticket,
 };
-use lithium_client::data::{BranchList, GitStanding, ItemId, SendId, Thread, ThreadState, ThreadSummary, Upload};
+use lithium_client::data::{
+    BranchList, GitStanding, ItemId, SendId, TerminalEvent, Thread, ThreadState, ThreadSummary, Upload,
+};
 use lithium_client::gone;
 use lithium_client::group::GroupKey;
 use lithium_client::history::Visited;
@@ -70,6 +72,7 @@ use lithium_client::page_bar;
 use lithium_client::panes::layout::{self, Area, PaneLayout};
 use lithium_client::panes::{self, Companion, FileId, Focus, Pane, Panes, PullRequestId};
 use lithium_client::response::Response;
+use lithium_client::response::terminal::TerminalResponse;
 use lithium_client::response::thread::ThreadResponse;
 use lithium_client::revision::Revision;
 use lithium_client::settings::{STARTUP_CHECK_AFTER, StoredToolCalls};
@@ -194,7 +197,10 @@ pub fn build(
         let flushed = this.clone();
         let marks = Marks::new(move |app| {
             if let Some(screen) = flushed.upgrade() {
-                screen.borrow_mut().flush(app);
+                let mut screen = screen.borrow_mut();
+                if screen.marks.pending() {
+                    screen.flush(app);
+                }
             }
         });
         RefCell::new(Screen {
@@ -434,6 +440,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
+            screen.flush_if_pending(cx.app());
             if screen.guide.visible() {
                 screen.guide.dismiss(cx.app());
                 let paste = Event::Paste(text.to_owned());
@@ -596,26 +603,118 @@ const PULL_REQUESTS_EVERY: Duration = Duration::from_secs(5);
 impl Screen {
     /// Everything heard that waits, each as the library applied it.
     fn hear(&mut self, app: &App) {
-        // Every view draws what the library holds before anything else is told, which may act on what one shows. What
-        // the library follows waits for what is told, which may show another thread.
-        while let Some(notice) = self.daemons.notice(&self.shown()) {
+        // Pure terminal output chunks do not mutate shared copy state, so deliver them directly to the emulator
+        // without running `views_catch_up` per chunk or bumping page/over redraws when nothing else moved.
+        let snapshot_before = (self.page_drawn == self.daemons.revision() && !self.companions.terminals().is_empty())
+            .then(|| self.silent_state());
+        let mut saw_output = false;
+        let mut saw_other = false;
+        let mut after_last_output = self.daemons.revision();
+        let mut shown = self.shown();
+        while let Some(notice) = self.daemons.notice(&shown) {
             match notice {
+                Notice::Response {
+                    ticket,
+                    response: Response::Terminal(TerminalResponse::Event(TerminalEvent::Output { bytes })),
+                } => {
+                    saw_output = true;
+                    if self.deliver_terminal_output(ticket, &bytes.0) {
+                        after_last_output = self.daemons.revision();
+                    } else {
+                        saw_other = true;
+                        self.views_catch_up(app);
+                        self.respond(
+                            app,
+                            ticket,
+                            Response::Terminal(TerminalResponse::Event(TerminalEvent::Output { bytes })),
+                        );
+                        shown = self.shown();
+                    }
+                }
                 Notice::Response { ticket, response } => {
+                    saw_other = true;
                     self.views_catch_up(app);
                     self.respond(app, ticket, response);
+                    shown = self.shown();
                 }
                 Notice::Dropped { machine, disconnected, dropped } => {
+                    saw_other = true;
                     self.views_catch_up(app);
                     self.disconnect(app, machine, &disconnected, dropped);
+                    shown = self.shown();
                 }
                 Notice::Reconnected(machine) => {
+                    saw_other = true;
                     self.views_catch_up(app);
                     self.reconnect(app, machine);
+                    shown = self.shown();
                 }
-                told => self.told(app, told),
+                told => {
+                    saw_other = true;
+                    self.told(app, told);
+                    shown = self.shown();
+                }
             }
         }
-        self.marks.refresh(app);
+        if saw_output
+            && !saw_other
+            && after_last_output == self.daemons.revision()
+            && !matches!(
+                self.stack().dialog(),
+                Some(DialogKind::Schedules | DialogKind::Branches | DialogKind::Chooser)
+            )
+            && snapshot_before.is_some_and(|before| before == self.silent_state())
+        {
+            self.page_drawn = self.daemons.revision();
+            return;
+        }
+        self.marks.refresh_by_frame(app);
+    }
+
+    fn deliver_terminal_output(&mut self, ticket: Ticket, bytes: &[u8]) -> bool {
+        match self.asked.answered(ticket) {
+            None => true,
+            Some(PendingRequest::Heard { by: Instance::Pane(opened), from }) => {
+                if let Some(page) = self.companions.terminal_mut(opened)
+                    && page.take_output(ticket, bytes)
+                {
+                    self.asked.expect(ticket, PendingRequest::Heard { by: Instance::Pane(opened), from });
+                    true
+                } else {
+                    self.asked.expect(ticket, PendingRequest::Heard { by: Instance::Pane(opened), from });
+                    false
+                }
+            }
+            Some(other) => {
+                self.asked.expect(ticket, other);
+                false
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn silent_state(&self) -> (Revision, (Revision, Revision), Revision, Revision, Revision, Revision, Vec<Revision>) {
+        let threads = self
+            .daemons
+            .followed()
+            .into_iter()
+            .filter_map(|id| self.daemons.copy(id).map(|copy| copy.revision()))
+            .collect();
+        (
+            self.daemons.thread_list().revision(),
+            self.daemons.group_told(),
+            self.daemons.models().revision(),
+            self.daemons.commands_revision(),
+            self.daemons.configuration_revision(),
+            self.daemons.offers().revision(),
+            threads,
+        )
+    }
+
+    fn flush_if_pending(&mut self, app: &App) {
+        if self.marks.pending() {
+            self.flush(app);
+        }
     }
 
     /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread,
@@ -710,6 +809,7 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        self.flush_if_pending(app);
         let press = crate::keys::press(key);
         if keys::held_enter(&press, &self.seen(app)) {
             return true;
@@ -784,6 +884,9 @@ impl Screen {
     /// text to copy it is not taken for a click. The right button, which selects nothing, clicks a thread's row, and
     /// text, which is the left button's to select. What it gives back is the key a click stands for.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<KeyEvent> {
+        if !matches!(event.kind, MouseEventKind::Moved) {
+            self.flush_if_pending(app);
+        }
         self.touch(app);
         if self.guide.pending() && !self.guide.visible() && matches!(event.kind, MouseEventKind::Down(_)) {
             self.guide.dismiss(app);

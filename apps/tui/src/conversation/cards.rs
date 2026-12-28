@@ -29,6 +29,14 @@ impl Cards {
         self.groups.clear();
     }
 
+    pub(super) fn count(&self) -> usize {
+        self.by_task.len()
+    }
+
+    pub(super) fn has_task(&self, id: u32) -> bool {
+        self.by_task.contains_key(&id)
+    }
+
     pub(super) fn visible_mark(&self, task: u32) -> Mark {
         match self.groups.iter().find(|group| group.tasks.contains(&task)) {
             Some(group) if group.tasks.len() > 1 && !self.opened.contains(&group.lead()) => Mark::Group(group.lead()),
@@ -70,17 +78,17 @@ impl Conversation {
         self.cards.children.of(self.thread.read().task(id)?)
     }
 
-    pub(super) fn add_cards(&mut self, app: &App) {
-        let theme = self.theme(app);
-        let new = |task: &&Task| {
-            !self.cards.by_task.contains_key(&task.id) && task.after.is_none_or(|id| self.items.position(id).is_some())
-        };
-        let tasks: Vec<(u32, Option<ItemId>)> =
-            self.thread.read().tasks.iter().filter(new).map(|task| (task.id, task.after)).collect();
-        let delegations = if tasks.is_empty() { HashMap::new() } else { steps::delegations(&self.thread.read()) };
+    pub(super) fn add_cards_batch(
+        &mut self,
+        app: &App,
+        theme: &Theme,
+        thread: &Thread,
+        delegations: &steps::Delegations,
+        tasks: Vec<(u32, Option<ItemId>)>,
+    ) {
         for (task, after) in tasks {
-            let after = steps::card_after(&delegations, after);
-            let card = Card::new(app, &theme);
+            let after = steps::card_after(delegations, after);
+            let card = Card::new(app, theme);
             self.steps.row(&card.row, Mark::Card(task));
             let group = match self.cards.groups.iter().position(|group| group.after == after) {
                 Some(group) => group,
@@ -94,7 +102,7 @@ impl Conversation {
             self.cards.groups[group].members.add(&card.view);
             self.cards.groups[group].tasks.push(task);
             self.cards.by_task.insert(task, card);
-            self.draw_card(app, task);
+            self.draw_card_in(app, theme, thread, task, Some(group));
         }
     }
 
@@ -129,12 +137,17 @@ impl Conversation {
     pub(super) fn draw_card(&self, app: &App, id: u32) {
         let theme = self.theme(app);
         let thread = self.thread.read();
+        let group = self.cards.groups.iter().position(|group| group.tasks.contains(&id));
+        self.draw_card_in(app, &theme, &thread, id, group);
+    }
+
+    fn draw_card_in(&self, app: &App, theme: &Theme, thread: &Thread, id: u32, group: Option<usize>) {
         let (Some(card), Some(task)) = (self.cards.by_task.get(&id), thread.task(id)) else { return };
         card.view.visible(!self.folding.card_folded(id));
         let chosen = self.marked == Some(Mark::Card(id));
         card.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
         card.gutter.visible(chosen);
-        card.chevron.visible(self.child(id).is_some());
+        card.chevron.visible(self.cards.children.of(task).is_some());
         let line = |text: &str| one_line(app, text);
         let model = task.selection.as_ref().and_then(|_| self.cards.children.model(task));
         let runs_on = words::runs_on(task, model, self.cards.children.remote_name(task).as_deref(), line);
@@ -142,8 +155,8 @@ impl Conversation {
         card.heading.set_text([line(task_name(task)), runs_on].join("\n"));
         let opening: Vec<String> = words::card_detail(task, line).iter().map(|line| printable(line)).collect();
         card.result.set_text(opening.join("\n")).visible(!opening.is_empty());
-        if let Some(group) = self.cards.groups.iter().position(|group| group.tasks.contains(&id)) {
-            self.draw_group(app, group);
+        if let Some(group) = group {
+            self.draw_group_in(app, theme, thread, group);
         }
     }
 
@@ -168,8 +181,12 @@ impl Conversation {
 
     fn draw_group(&self, app: &App, at: usize) {
         let theme = self.theme(app);
-        let (Some(group), theme) = (self.cards.groups.get(at), &theme) else { return };
         let thread = self.thread.read();
+        self.draw_group_in(app, &theme, &thread, at);
+    }
+
+    fn draw_group_in(&self, app: &App, theme: &Theme, thread: &Thread, at: usize) {
+        let Some(group) = self.cards.groups.get(at) else { return };
         let tasks: Vec<&Task> = group.tasks.iter().filter_map(|id| thread.task(*id)).collect();
         group.view.visible(!group.tasks.iter().all(|id| self.folding.card_folded(*id)));
         let together = tasks.len() > 1;
@@ -202,6 +219,16 @@ impl Conversation {
         for task in self.thread.read().tasks.iter().filter(|task| task.ended.is_none()) {
             self.draw_card(app, task.id);
         }
+    }
+
+    pub(super) fn has_card_marks(&self) -> bool {
+        self.cards.groups.iter().any(|group| {
+            if group.tasks.iter().all(|id| self.folding.card_folded(*id)) {
+                return false;
+            }
+            group.tasks.len() > 1
+                || group.tasks.iter().any(|id| !self.folding.card_folded(*id) && self.child(*id).is_some())
+        })
     }
 
     pub(super) fn add_card_marks(&self, after: Option<ItemId>, marks: &mut Vec<Mark>) {

@@ -76,6 +76,11 @@ impl Marks {
         self.due(app);
     }
 
+    /// As [`Marks::refresh`], coalesced to the next frame for daemon updates that can arrive many times per frame.
+    pub fn refresh_by_frame(&mut self, app: &App) {
+        self.by_frame(app);
+    }
+
     pub fn all(&mut self, app: &App) {
         self.mark_all();
         self.due(app);
@@ -85,13 +90,12 @@ impl Marks {
     /// frame, as turns of the wheel do.
     pub fn all_by_frame(&mut self, app: &App) {
         self.mark_all();
-        if !mem::replace(&mut self.due_by_frame, true) {
-            let flush = self.flush.clone();
-            app.animate(move |cx, _| {
-                flush(cx.app());
-                false
-            });
-        }
+        self.by_frame(app);
+    }
+
+    /// Whether any flush (immediate or frame-coalesced) is scheduled.
+    pub fn pending(&self) -> bool {
+        self.due || self.due_by_frame
     }
 
     /// What is marked, now to be drawn. Anything marked while it draws is drawn by another flush after it.
@@ -102,6 +106,16 @@ impl Marks {
 
     fn mark_all(&mut self) {
         self.marked = Marked { list: true, panes: Panes::All, over: true, page: true };
+    }
+
+    fn by_frame(&mut self, app: &App) {
+        if !self.due && !mem::replace(&mut self.due_by_frame, true) {
+            let flush = self.flush.clone();
+            app.animate(move |cx, _| {
+                flush(cx.app());
+                false
+            });
+        }
     }
 
     fn due(&mut self, app: &App) {

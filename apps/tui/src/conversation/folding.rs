@@ -84,6 +84,10 @@ impl Folding {
         self.folded.get(&id).copied().filter(|_| self.hidden(id))
     }
 
+    pub(super) fn has_lines(&self) -> bool {
+        !self.fold_lines.is_empty() || !self.run_lines.is_empty()
+    }
+
     pub(super) fn fold_line(&self, under: ItemId) -> Option<&Text> {
         self.fold_lines.get(&under).map(|line| &line.lines.line)
     }

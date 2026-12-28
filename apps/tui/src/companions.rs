@@ -426,6 +426,11 @@ impl Companions {
         &self.terminals
     }
 
+    pub fn terminal_mut(&mut self, Opened { companion, serial }: Opened) -> Option<&mut TerminalPage> {
+        let Companion::Terminal(number) = companion else { return None };
+        (self.opened.get(&companion) == Some(&serial)).then(|| self.terminals.get_mut(&number)).flatten()
+    }
+
     /// Each terminal of `id` follows again, asking through the context lent it.
     pub fn follow_again(&mut self, id: ThreadAt, around: &mut PaneSurroundings) {
         self.each_terminal(around, |page, around| page.follow_again(id.id, id.machine, around));

@@ -300,3 +300,34 @@ fn each_way_to_show_tool_calls_leaves_out_what_it_says_and_no_more() {
     assert!(!zen.contains("Bash") && zen.contains("Tests pass."), "{zen}");
     assert!(ended.contains("Tests pass.") && !ended.contains("Working"), "the turn's answer is hidden:\n{ended}");
 }
+
+#[test]
+fn stepping_find_across_duplicate_paragraphs_highlights_only_the_active_match() {
+    let mut thread = earlier();
+    thread.items[1].text =
+        "Repeated needle line.\n\nMiddle line.\n\nRepeated needle line.\n\nLast needle line.".to_owned();
+    let (app, _) = showing(80, 30, thread);
+    settled(&app);
+    crate::testing::shortcut(&app, "f t");
+    app.type_text("needle");
+    app.advance(crate::find::PAUSE);
+
+    let active_bg = app.app().theme().warning;
+    let active_rows = || {
+        let frame = app.render();
+        (0..frame.height)
+            .filter(|&y| (0..frame.width).any(|x| frame.cell(x, y).is_some_and(|cell| cell.bg == active_bg)))
+            .collect::<Vec<_>>()
+    };
+
+    let mut visited = Vec::new();
+    for _ in 0..3 {
+        let rows = active_rows();
+        assert_eq!(rows.len(), 1, "expected exactly one active highlighted row, got {rows:?}");
+        visited.push(rows[0]);
+        app.press("enter");
+    }
+    visited.sort_unstable();
+    visited.dedup();
+    assert_eq!(visited.len(), 3, "expected 3 distinct highlighted rows across steps: {visited:?}");
+}

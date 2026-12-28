@@ -470,7 +470,30 @@ impl Conversation {
             self.draw_afresh(app);
             return;
         }
-        self.add_new(app);
+        let added = self.add_new(app);
+        if !added && !hints.is_empty() && self.is_streaming_text_only(&hints) {
+            if hints.len() == 1 {
+                if let ThreadChange::Item(item) = hints[0] {
+                    self.draw(app, item);
+                }
+            } else {
+                let mut drawn = HashSet::new();
+                for hint in hints {
+                    if let ThreadChange::Item(item) = hint
+                        && drawn.insert(item)
+                    {
+                        self.draw(app, item);
+                    }
+                }
+            }
+            if self.in_force() == Visibility::Zen {
+                self.draw_activity(app);
+            }
+            if self.marked.is_some() {
+                self.settle_mark(app);
+            }
+            return;
+        }
         let (mut items, mut cards) = (Vec::new(), Vec::new());
         for hint in hints {
             match hint {
@@ -491,16 +514,34 @@ impl Conversation {
         self.lay_out(app);
     }
 
-    fn add_new(&mut self, app: &App) {
-        self.draw_waiting(app);
-        self.add_items(app, &self.thread.read());
+    fn is_streaming_text_only(&self, hints: &[ThreadChange]) -> bool {
+        let thread = self.thread.read();
+        hints.iter().all(|hint| {
+            let ThreadChange::Item(id) = *hint else { return false };
+            let Some(item) = self.items.item(&thread, id) else { return false };
+            item.state == ItemState::Open
+                && matches!(item.kind, ItemKind::AssistantText | ItemKind::Thinking)
+                && item.request.is_none()
+                && item.questions.is_none()
+                && self.items.streaming_shown(id, item.attachments.len())
+        })
     }
 
-    fn draw_waiting(&mut self, app: &App) {
-        let theme = self.theme(app);
+    fn add_new(&mut self, app: &App) -> bool {
+        let waiting_changed = self.draw_waiting(app);
+        let items_added = self.add_items(app, &self.thread.read());
+        waiting_changed || items_added
+    }
+
+    fn draw_waiting(&mut self, app: &App) -> bool {
         let thread = self.thread.read();
+        if thread.waiting.is_empty() && self.waiting_messages.is_empty() {
+            return false;
+        }
+        let theme = self.theme(app);
         let shown = waiting::shown(&thread, self.reachable, self.editing, |text| one_line(app, text));
         let picture_room = self.picture_room();
+        let before_len = self.waiting_messages.len();
         self.waiting_messages.retain(|row| {
             let waits = shown.iter().any(|waiting| waiting.message.id == row.id);
             if !waits {
@@ -514,8 +555,10 @@ impl Conversation {
         for row in self.waiting_messages.drain(in_place..) {
             row.view.detach();
         }
+        let mut changed = self.waiting_messages.len() != before_len;
         let muted = theme.muted;
         for waiting in &shown[self.waiting_messages.len()..] {
+            changed = true;
             let message = waiting.message;
             let text = Text::new(app, "").fg(muted);
             let label = Text::new(app, "").fg(muted).italic().padding_edge(Edge::Left, INDENT);
@@ -553,6 +596,7 @@ impl Conversation {
         for (row, waiting) in self.waiting_messages.iter_mut().zip(shown) {
             let drawn = (waiting.said, waiting.edited, waiting.word);
             if row.shown.as_ref() != Some(&drawn) {
+                changed = true;
                 let color = if waiting.edited { theme.accent } else { muted };
                 row.text.set_text(drawn.0.clone());
                 row.label.set_text(waiting.word).visible(!waiting.word.is_empty());
@@ -560,6 +604,7 @@ impl Conversation {
                 row.shown = Some(drawn);
             }
         }
+        changed
     }
 
     /// Milliseconds since the Unix epoch.
@@ -907,11 +952,11 @@ impl Conversation {
 
     fn copy(&mut self, app: &App, mark: Mark) -> Did {
         let text = match mark {
-            Mark::Message(id) => item(&self.thread.read(), id).map(|item| shown_text(item).into_owned()),
-            Mark::Code(id, at) => {
-                let read = item(&self.thread.read(), id).map(|item| blocks::read(&item.text).code_blocks);
-                read.and_then(|codes| Some(codes.into_iter().nth(at)?.code))
-            }
+            Mark::Message(id) => self.items.item(&self.thread.read(), id).map(|item| shown_text(item).into_owned()),
+            Mark::Code(id, at) => self
+                .items
+                .item(&self.thread.read(), id)
+                .and_then(|item| words::code_blocks(&item.text).into_iter().nth(at).map(|code| code.code)),
             _ => None,
         };
         if let Some(text) = text {
@@ -952,7 +997,20 @@ impl Conversation {
     }
 
     pub fn has_steps(&self) -> bool {
-        !self.marks().is_empty()
+        if self.folding.has_lines() || self.has_card_marks() {
+            return true;
+        }
+        if self.waiting_messages.iter().any(|row| row.gallery.as_ref().is_some_and(|gallery| gallery.len() > 0)) {
+            return true;
+        }
+        for item in &self.thread.read().items {
+            match self.folding.placement(item.id) {
+                Placement::Run(_) => return true,
+                Placement::Item if self.item_has_marks(item) => return true,
+                Placement::Item | Placement::Hidden => {}
+            }
+        }
+        false
     }
 
     /// While choosing among the steps or the links, the command whose key ends it.
@@ -1330,11 +1388,6 @@ fn attachment_text(attachment: &Attachment) -> String {
             attach::label(&printable_line(name), media_type, *size, *pasted)
         }
     }
-}
-
-fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
-    // Searched from the end: almost always one of the newest.
-    thread.items.iter().rev().find(|item| item.id == id)
 }
 
 struct Activity {
