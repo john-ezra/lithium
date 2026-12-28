@@ -1,10 +1,10 @@
 //! How the list draws, from the look's parts: its head, its rows as [`lithium_client::listing::ordered`] gives them
 //! with what each says, and the status line at its foot. A click on a row chooses it and does what enter does.
 //!
-//! A row is a mark, its words, and at its right what else it says, quiet and small. The words give way where room
-//! runs out, so that what is at the right still shows: a row's title is cut first, down to its least, and then the
-//! names beside it, which are as long as whoever named them made them. What the list says in a word of its own is
-//! never cut.
+//! A row is a mark, its words, and at its right what else it says, quiet and small, with how a thread stands last
+//! of all. The words give way where room runs out, so that what is at the right still shows: a row's title is cut
+//! first, down to its least. Past that a project's row cuts the name beside it, and a thread's row, which says more,
+//! leaves out from its right end what it says quietly, each whole or not there, and says whole how the thread stands.
 
 use super::{Threads, WORDS_FROM, current_draft};
 use crate::daemons::Daemons;
@@ -45,14 +45,20 @@ fn title(text: String) -> Div {
     div().flex_1().min_w(TITLE_LEAST).truncate().child(text)
 }
 
-/// A word of the list's own at a row's right, whole however little room there is.
+/// A word of the list's own at a row's right, which never gives way to the title or to a name.
 fn word(text: String, ink: gpui::Hsla, cx: &App) -> Div {
     parts::aside(text, cx).flex_none().text_color(ink)
 }
 
-/// A name at a row's right, which its user chose the length of: cut where even the title's least has no room.
+/// A name at a row's right, which its user chose the length of, so it is cut where it has less room than it asks.
 fn name(text: String, ink: gpui::Hsla, cx: &App) -> Div {
     parts::aside(text, cx).min_w_0().truncate().text_color(ink)
+}
+
+/// One of the things a thread's row says, in a cell as high as the row, so that those that wrap under the row are
+/// out of sight whole.
+fn cell(said: impl IntoElement) -> Div {
+    div().h(ROW).min_w_0().flex().items_center().child(said)
 }
 
 /// A figure at a row's right, its digits as wide as each other.
@@ -262,10 +268,16 @@ impl Threads {
                     self.deleting.contains(&at),
                 );
                 // The one mark a row has is how it stands. What only still runs beside the thread is told at the right
-                // too, so a reply not yet read comes before it, and a terminal left open, which is no news of the
-                // thread, leaves the mark's place empty.
+                // too, its commands and the agents it waits on, so a reply not yet read comes before it, and a
+                // terminal left open, which is no news of the thread, leaves the mark's place empty.
+                let beside = matches!(
+                    stands,
+                    ThreadStanding::Running
+                        | ThreadStanding::TerminalOpen
+                        | ThreadStanding::In(ThreadState::Working | ThreadState::Waiting)
+                );
                 let mark = match stands {
-                    ThreadStanding::Running | ThreadStanding::TerminalOpen if thread.unseen => ThreadStanding::Done,
+                    _ if beside && thread.unseen => ThreadStanding::Done,
                     ThreadStanding::TerminalOpen => ThreadStanding::In(ThreadState::Idle),
                     stands => stands,
                 };
@@ -299,18 +311,26 @@ impl Threads {
                 };
                 // A reply not yet read is drawn in the full ink, as the page's own row is.
                 let named = named.when(thread.unseen && lit == Lit::No, |named| named.text_color(colors.foreground));
-                line.child(parts::mark(mark, cx))
-                    .child(named.when(is_open, |named| named.font_weight(EMPHASIS)))
-                    .when_some(*project, |line, project| {
-                        line.child(name(one_line(project), quiet, cx).max_w(NAME_MOST))
-                    })
-                    .children(terminal)
-                    .children(counts)
-                    .when(!kept.is_empty(), |line| line.child(word(kept, quiet, cx)))
-                    .when_some(pulls, |line, (said, tone)| line.child(word(said, look::tone(tone, cx), cx)))
-                    .when(!narrow && !branch.is_empty(), |line| line.child(name(branch, quiet, cx).max_w(NAME_MOST)))
-                    .when(!narrow, |line| line.child(word(one_line(provider_name(&thread.agent)), quiet, cx)))
-                    .children(stood)
+                let named = cell(named.when(is_open, |named| named.font_weight(EMPHASIS))).flex_1().min_w(TITLE_LEAST);
+                let project = project.map(|project| name(one_line(project), quiet, cx).max_w(NAME_MOST));
+                let kept = (!kept.is_empty()).then(|| word(kept, quiet, cx));
+                let pulls = pulls.map(|(said, tone)| word(said, look::tone(tone, cx), cx));
+                let branch = (!narrow && !branch.is_empty()).then(|| name(branch, quiet, cx).max_w(NAME_MOST));
+                let agent = (!narrow).then(|| word(one_line(provider_name(&thread.agent)), quiet, cx));
+                let quietly = [
+                    project.map(cell),
+                    terminal.map(cell),
+                    counts.map(cell),
+                    kept.map(cell),
+                    pulls.map(cell),
+                    branch.map(cell),
+                    agent.map(cell),
+                ];
+                // The title and what is said quietly after it are one line that wraps: what does not fit beside the
+                // title at its least goes under the row, from the last, and the title has the room that leaves.
+                let said = div().flex_1().min_w_0().h(ROW).overflow_hidden().flex().flex_wrap().gap_x(UNIT * 2.);
+                let said = said.child(named).children(quietly.into_iter().flatten());
+                line.child(parts::mark(mark, cx)).child(said).children(stood)
             }
         }
     }

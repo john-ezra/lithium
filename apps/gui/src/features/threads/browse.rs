@@ -23,6 +23,9 @@ pub(super) type Browser = lithium_client::browse::Browser<Ticket>;
 /// How many of the folders show before they scroll: the last of them in part, which tells that more follow.
 const SHOWN: f32 = 8.5;
 
+/// Between one folder's row and the next.
+const BETWEEN: gpui::Pixels = gpui::px(2.);
+
 impl Threads {
     /// As what is typed changes: a row chosen no longer is, a path typed after another takes the field, and the folder
     /// the path names is asked for.
@@ -82,8 +85,20 @@ impl Threads {
             }
             Step::Adds(path) => self.add_folder(machine, &path, window, cx),
         }
+        self.follow_folder(cx);
         cx.notify();
         true
+    }
+
+    /// Brings the folder chosen into sight among those listed, as the arrows move through more than show, and the
+    /// first of them where none is chosen, as after a path is typed.
+    fn follow_folder(&self, cx: &gpui::App) {
+        let Some(browser) = &self.browser else { return };
+        let folders = browser.lines(&self.input.read(cx).value()).into_iter().filter_map(|line| match line {
+            Line::Folder { on_cursor, .. } => Some(on_cursor),
+            _ => None,
+        });
+        self.folders.scroll_to_item(folders.into_iter().position(|chosen| chosen).unwrap_or(0));
     }
 
     pub(super) fn folder_hints(&self, cx: &gpui::App) -> Option<Vec<Hint>> {
@@ -91,7 +106,7 @@ impl Threads {
     }
 
     /// The lines under the field: what it says of the folder typed, then the folders, `..` first, the one chosen lit,
-    /// a click choosing it as Enter would.
+    /// a click choosing it as Enter would. The folders scroll under what is said of them, which stays.
     pub(super) fn folders(&self, machine: Machine, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lines = self.browser.as_ref()?.lines(&self.input.read(cx).value());
         if lines.is_empty() {
@@ -99,17 +114,15 @@ impl Threads {
         }
         // In line with what is typed in the field over them.
         let said = |said: String, cx: &gpui::App| parts::aside(said, cx).flex_none().px(UNIT * 2.);
-        let mut row = 0;
-        let drawn: Vec<AnyElement> = lines
-            .into_iter()
-            .map(|line| match line {
-                Line::Said(words) => said(words, cx).into_any_element(),
-                Line::Heading(heading) => said(heading, cx).font_weight(EMPHASIS).into_any_element(),
+        let (mut told, mut rows): (Vec<AnyElement>, Vec<AnyElement>) = (Vec::new(), Vec::new());
+        for line in lines {
+            match line {
+                Line::Said(words) => told.push(said(words, cx).into_any_element()),
+                Line::Heading(heading) => told.push(said(heading, cx).font_weight(EMPHASIS).into_any_element()),
                 Line::Folder { name, on_cursor } => {
-                    let at = row;
-                    row += 1;
+                    let at = rows.len();
                     let lit = if on_cursor { Lit::Marked } else { Lit::No };
-                    parts::row(lit, cx)
+                    let row = parts::row(lit, cx)
                         .id(("folder", at))
                         .flex_none()
                         .cursor_pointer()
@@ -124,12 +137,22 @@ impl Threads {
                             }),
                         )
                         .child(parts::icon(Icon::Folder, lit.note(cx)))
-                        .child(div().min_w_0().truncate().child(name))
-                        .into_any_element()
+                        .child(div().min_w_0().truncate().child(name));
+                    rows.push(row.into_any_element());
                 }
-            })
-            .collect();
-        let folders = div().id("folders").max_h(ROW * SHOWN).overflow_y_scroll().flex().flex_col().gap(UNIT / 2.);
-        Some(folders.children(drawn).into_any_element())
+            }
+        }
+        let folders = (!rows.is_empty()).then(|| {
+            div()
+                .id("folders")
+                .max_h((ROW + BETWEEN) * SHOWN)
+                .overflow_y_scroll()
+                .track_scroll(&self.folders)
+                .flex()
+                .flex_col()
+                .gap(BETWEEN)
+                .children(rows)
+        });
+        Some(div().flex().flex_col().gap(BETWEEN).children(told).children(folders).into_any_element())
     }
 }

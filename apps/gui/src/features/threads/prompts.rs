@@ -312,7 +312,7 @@ impl Threads {
         Some(keys.to_vec())
     }
 
-    /// Whether a question shows under the bar, which says what it refuses.
+    /// Whether a question shows under the head, which says what it refuses.
     pub(super) fn questioning(&self) -> bool {
         self.asking.is_some_and(|asking| !matches!(asking, Asking::Actions(..)))
     }

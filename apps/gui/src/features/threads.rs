@@ -52,7 +52,9 @@ pub struct Threads {
     /// The settled threads archived together, told of in one line once each has its answer.
     shelving: Option<lithium_client::listing::Shelving>,
     scroll: ScrollHandle,
-    /// The column's width as last laid out, which says whether a row's state is a word or a mark.
+    /// Of the folders listed under the field of a project being added.
+    folders: ScrollHandle,
+    /// The column's width as last laid out, which says whether a row's state is told in a word beside its mark.
     wide: Pixels,
     /// Whether it has the keys.
     keyed: bool,
@@ -77,7 +79,7 @@ struct Said {
     refusing: bool,
 }
 
-/// How wide the column is for each state to be a word rather than a mark: the terminal's 48 columns.
+/// How wide the column is for each state to be told in a word beside its mark: the terminal's 48 columns.
 const WORDS_FROM: Pixels = px(360.);
 
 impl EventEmitter<Ask> for Threads {}
@@ -474,6 +476,7 @@ impl Feature for Threads {
             deleting: HashSet::new(),
             shelving: None,
             scroll: ScrollHandle::new(),
+            folders: ScrollHandle::new(),
             wide: px(0.),
             keyed: false,
             confirming: None,
