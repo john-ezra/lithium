@@ -407,6 +407,7 @@ impl Service {
 
     /// What ending the daemon that serves with `settings` would end, in words, where that is any work. `Err` where a
     /// daemon is there and does not say, which is no leave to end it.
+    #[cfg(unix)]
     fn work(&self, settings: &[(&str, String)]) -> Result<Option<String>, String> {
         let saved = settings.iter().find(|(name, _)| *name == "LITHIUM_SOCKET").map(|(_, socket)| socket.into());
         let socket: PathBuf = saved.unwrap_or_else(lithium_local::usual_socket_path);
@@ -440,6 +441,12 @@ impl Service {
         ];
         let work: Vec<String> = work.into_iter().flatten().collect();
         Ok((!work.is_empty()).then(|| work.join(" and ")))
+    }
+
+    /// No service's settings are read back on Windows yet, so nothing there comes to ask.
+    #[cfg(windows)]
+    fn work(&self, _: &[(&str, String)]) -> Result<Option<String>, String> {
+        Err(format!("the service {} was left as it is, since its daemon cannot be asked on Windows yet", self.name))
     }
 
     fn start(&self, program: &Path, settings: &str) -> Result<String, String> {
