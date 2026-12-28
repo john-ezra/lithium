@@ -439,7 +439,7 @@ Press `Leader a u`, type `/usage`, or click **Usage** to view live provider limi
 
 ## Keys
 
-Both apps use the same keys. You can reach every command in three steps. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release the leader, press the thing's letter, then the action's. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Keys pressed without a pause run at once and show nothing. Search, the command palette and switching threads and projects also have direct shortcuts. You can [bind your own](#custom-keybindings) for any command.
+Both apps use the same keys. Press and release the leader, `Ctrl+Space` on Linux and Windows or `Ctrl+X` on macOS, to explore shortcuts. Press `k` to search the guide, or choose a category and then an action. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Keys pressed without a pause run at once and show nothing. Search, the command palette and switching threads and projects also have direct shortcuts. You can [bind your own](#custom-keybindings) for any command.
 
 An input method that claims `Ctrl+Space` for itself, as fcitx5 does unless told otherwise, takes the key before either app sees it. Free the key there, or [set another leader](#custom-keybindings).
 
@@ -456,13 +456,13 @@ An input method that claims `Ctrl+Space` for itself, as fcitx5 does unless told 
 | `f` | Find | Universal search, commands, and find in the thread or file |
 | `s` | Settings | Settings, keys, updates, pairing and quitting |
 
-Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. In the desktop app a click on a row presses its key, and a click beside the list cancels. Actions shared by several things have the same letter under each: `n` new, `r` rename, `d` delete, `j` next and `k` previous. `Leader w r` starts resizing: the arrows move the pane's edge, `Enter` keeps the size and `Esc` puts it back.
+Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. Click a single shortcut to run it, the page count to turn the page, or outside the menu to cancel. Shared actions use the same letter in each category, including `n` for new, `r` for rename, `d` for delete, `j` for next and `k` for previous. `Leader w r` starts resizing. The arrows move the pane's edge one step, or five with `Shift`. `Enter` keeps the size and `Esc` restores it.
 
-The desktop app shows each list as a panel over its window. This is a thread's list, and the [first list](SHORTCUTS-DESKTOP.png) names the things.
+The desktop app shows each list as a panel over its window. The [first list](SHORTCUTS-DESKTOP.png) shows categories, the guide and direct keys for commands and search where they work. Choosing Thread opens the actions for that thread.
 
 ![The desktop app lists a thread's actions under the thread's name, each beside its letter](SHORTCUTS-DESKTOP-THREAD.png)
 
-Movement keys work directly. `Alt+Arrow` gives the keys to the pane or column on that side, `Ctrl+Alt+Arrow` moves the pane's edge, and `Shift+PageUp`, `Shift+PageDown`, `Ctrl+Shift+Home` and `Ctrl+Shift+End` scroll an embedded terminal's history. The first two are also in the pane's list. The bottom line names the keys for moving, editing or choosing in the current view, including the arrows, `PageUp`, `PageDown`, `Enter`, `Esc`, `Tab`, paste with `Ctrl+V`, and `/` to search in an empty pane. The desktop app's text fields also copy and cut with `Ctrl+C` and `Ctrl+X`.
+Movement keys work directly. `Alt+Arrow` gives the keys to the pane or column on that side, `Ctrl+Alt+Arrow` moves the pane's edge, and `Shift+PageUp`, `Shift+PageDown`, `Ctrl+Shift+Home` and `Ctrl+Shift+End` scroll an embedded terminal's history. The first two are also in the pane's list. Open **Keyboard shortcuts** with `Leader k` or `Leader s k` to search by key or action. The keys for the current view come first. In an empty pane, `/` searches the available contents. The desktop app's text fields also copy and cut with `Ctrl+C` and `Ctrl+X`.
 
 `Alt+K` or `Alt+PageUp` moves to the previous thread. `Alt+J` or `Alt+PageDown` moves to the next. Both directions cross project boundaries. Add `Ctrl` to any of these shortcuts to switch projects and resume the last thread you visited there.
 
@@ -470,7 +470,7 @@ An embedded shell keeps every key except the leader and the keys for moving betw
 
 `Ctrl+P` or `Leader f f` searches commands, projects, threads and messages. `Ctrl+K` or `Leader f c` opens the command palette, the same as typing `>` in search. The terminal interface lists actions for the selected thread, project or pane first. `Leader p p` chooses a project. It moves an unstarted draft with its contents or resumes the last thread you visited in the project. Use `Leader t n` to start a new thread.
 
-Thread and project actions act on the open conversation or its project. While the projects list has focus, a thread's actions act on the highlighted thread, and a project's on the highlighted project or the project the highlighted thread is in. A thread's action is unavailable on a project row. Press `Leader s k` for the key guide.
+Thread and project actions act on the open conversation or its project. While the projects list has focus, a thread's actions act on the highlighted thread, and a project's on the highlighted project or the project the highlighted thread is in. A thread's action is unavailable on a project row.
 
 Insert a newline in the message box with `Shift+Enter`, or `Ctrl+J` in the terminal. While editing a waiting message or answering an agent question, `Ctrl+G` discards the edit or stops the turn.
 
@@ -577,7 +577,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Search commands | `commandPalette.commands` | `Leader f c` | `Ctrl+K` | Anywhere (direct shortcut outside embedded terminals) |
 | Find in current thread or file | `chat.find` | `Leader f t` | None | Page, agent or side chat pane, file viewer, list |
 | Open settings | `settings.open` | `Leader s s` | None | Workspace |
-| Show keys | `keybindings.toggle` | `Leader s k` | None | Workspace |
+| Keyboard shortcuts | `keybindings.toggle` | `Leader k` or `Leader s k` | None | Anywhere |
 | Check for updates | `settings.updates` | `Leader s u` | None | Workspace |
 | Pair a machine | `machines.pair` | `Leader s p` | None | Page and list |
 | Form a group | `machines.formGroup` | `Leader s f` | None | Page and list |
@@ -591,7 +591,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 
 ### Custom keybindings
 
-Put a JSON array in `userdata/keybindings.json`. The terminal interface and the desktop app read the same file, so a rule holds in both. The terminal interface reloads changes within a second, and the desktop app when its window next takes the focus. Invalid rules are skipped without warning, so check the key guide at `Leader s k` to verify.
+Put a JSON array in `userdata/keybindings.json`. The terminal interface and the desktop app read the same file, so a rule holds in both. The terminal interface reloads changes within a second, and the desktop app when its window next takes the focus. Invalid rules are skipped without warning, so check **Keyboard shortcuts** at `Leader k` to verify.
 
 ```json
 [

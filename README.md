@@ -101,7 +101,7 @@ Run `lithium uninstall`. It previews what it removes, asks first, and keeps loca
 
 Run `lithium` or open the desktop app. The local daemon starts automatically. Press `Esc` at the project step if you want to start without a project.
 
-In both apps you can reach every command in three steps. Press and release the leader (`Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS), then press the letter for a thing and the letter for what to do to it. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Pause after the leader to list the things, or after a thing's letter to list its actions. Inside an embedded terminal, the shell keeps `Ctrl+P` and `Ctrl+K`. Use the leader there for search and commands. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
+Press and release **`Ctrl+Space`** (`Ctrl+X` on macOS) to explore shortcuts, or click **Shortcuts** at the foot of Projects. This first key is the *leader*. Press a letter for a category, then another for an action. For example, `Leader t r` renames a thread. Pause after either step to see your choices. Inside an embedded terminal, the shell keeps `Ctrl+P` and `Ctrl+K`. Use the leader there for search and commands. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
 
 - `Ctrl+P` or `Leader f f` searches commands, projects, threads, and messages.
 - `Ctrl+K` or `Leader f c` opens the command palette.
@@ -110,7 +110,7 @@ In both apps you can reach every command in three steps. Press and release the l
 - `Alt+K` and `Alt+J` switch to the previous and next thread. `Alt+PageUp` and `Alt+PageDown` do the same. Add `Ctrl` to either pair to switch projects. The leader equivalents are `Leader t k` and `Leader t j` for threads, `Leader p k` and `Leader p j` for projects.
 - `Leader a m` chooses the agent and model. `Leader a p` changes permissions.
 - `Leader v t` toggles terminals, from inside one too. `Alt+Arrow` moves between panes.
-- `Leader s s` opens Settings, `Leader s k` shows every key and `Leader s q` quits.
+- `Leader s s` opens Settings, `Leader k` opens **Keyboard shortcuts**, and `Leader s q` quits.
 
 In the message box, type `/` for conversation commands (`/model`, `/side`, `/compact`, `/handoff`, `/usage`), `$` for skills, and `@` for files. Use `Shift+Enter` for a newline, or `Ctrl+J` in the terminal, and `Tab` to review an agent's approval or question. Read the [getting started guide](docs/GETTING-STARTED.md) for a tour of the leader key, panes, and workflows, or see [keys](docs/TECHNICAL.md#keys) for the full table and `keybindings.json`.
 
