@@ -1,5 +1,5 @@
-//! A page of one machine's that shows in place of the providers' page: its launch options, or its proxy
-//! connections. Settings lists the page's rows as it lists its own and hands it the keys; the page says what each row
+//! The launch options or proxy connections of one machine. Settings draws the rows and handles navigation.
+//! The page says what each row
 //! does, asks for what is typed, and asks the machine's daemon for each change.
 //!
 //! What a page asks is typed in a text field, but for a secret, which is typed or pasted into [`SecretInput`], as the
@@ -7,14 +7,12 @@
 //! clipboard ever holds the value.
 
 use super::{Act, Line, Settings};
-use crate::daemons::Daemons;
 use crate::feature::Confirmation;
 use crate::keys::{self, Hint};
 use crate::parts::Lit;
 use gpui::{App, AppContext, Context, Div, Entity, FocusHandle, Focusable, Keystroke, Window};
 use gpui_component::input::InputState;
 use lithium_client::client::{Outcome, Ticket};
-use lithium_client::machine::Machine;
 use lithium_client::review::secret::SecretInput;
 use lithium_client::settings::Choice;
 
@@ -22,10 +20,10 @@ pub(super) const UNREACHED: &str = "Cannot change it: the daemon could not be re
 pub(super) const DROPPED: &str = "Cannot change it: the connection dropped before the daemon answered.";
 
 pub(super) trait MachinePage {
-    /// The row of the providers' page that opened it, marked again as it goes.
+    /// The row to return to when going back.
     fn opened_by(&self) -> Choice;
 
-    fn title(&self, cx: &App) -> String;
+    fn title(&self) -> &'static str;
 
     fn lines(&self, cx: &App) -> Vec<Line>;
 
@@ -39,6 +37,11 @@ pub(super) trait MachinePage {
         window: &Window,
         cx: &Context<Settings>,
     ) -> (Div, Vec<Div>);
+
+    /// A shortcut to a menu on another row, such as a proxy whose routing prevents switching it off.
+    fn opens_menu(&self, _act: Act, _cx: &App) -> Option<Act> {
+        None
+    }
 
     /// Enter, or a click, on the row that does `act`.
     fn chose(&mut self, act: Act, window: &mut Window, cx: &mut App);
@@ -79,16 +82,6 @@ pub(super) trait MachinePage {
 
     /// What to say of the daemon's answer, where it was to a change asked here.
     fn answered(&mut self, ticket: Ticket, outcome: &Outcome) -> Option<String>;
-}
-
-/// `title`, and whose machine's it is where the group has several.
-pub(super) fn titled(title: &str, machine: Machine, cx: &App) -> String {
-    let snapshot = Daemons::global(cx).snapshot();
-    let on = snapshot.machines().into_iter().find(|state| state.machine == machine);
-    match on.filter(|_| snapshot.several_machines()) {
-        Some(state) => format!("{title} on {}", state.name),
-        None => title.to_owned(),
-    }
 }
 
 /// What a page asks, as Settings shows it over the rows.

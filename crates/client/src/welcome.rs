@@ -343,7 +343,7 @@ impl<T: Copy + PartialEq> Welcome<T> {
             Some(Choice::Here) => "Choose an agent to run tasks from another machine.".to_owned(),
             Some(Choice::Form) => FORM_HELP.to_owned(),
             Some(Choice::Join) => JOIN_HELP.to_owned(),
-            Some(Choice::Skip) => "You can enable agents later in Settings > Providers.".to_owned(),
+            Some(Choice::Skip) => "You can enable agents later in Settings > This machine > Providers.".to_owned(),
             _ if !up => DROPPED.to_owned(),
             None => "Waiting for agents…".to_owned(),
             Some(Choice::Agent(account)) => agent_help(account, host),

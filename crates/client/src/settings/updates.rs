@@ -2,8 +2,7 @@
 //! packages it has installed. An offer that includes the daemon must explain the cost of restarting.
 //! The apps ask through [`Releases`] and pass each answer to [`Updates::heard`].
 //!
-//! The page acts on this machine or on every machine, [`Scope`], and charts what each machine runs. One other
-//! machine is managed on a page of its own, which the machines page opens: [`Updates::show_machine`].
+//! A machine's settings act only on that machine. The group page charts all versions and offers bulk actions.
 
 mod review;
 pub use review::UpdateReview;
@@ -68,7 +67,7 @@ pub fn availability(member: &Member) -> Result<Availability, &'static str> {
     if member.off { Err("Switched off here") } else { Ok(member.availability()) }
 }
 
-/// What a check, an update or a channel covers: this machine, or every machine of its group.
+/// Which machines this interface checks on startup, when enabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
@@ -111,16 +110,27 @@ impl Manage {
     }
 }
 
-#[derive(Default)]
-enum Page {
+/// Which machine the user is managing. Group actions only appear under the group.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateTarget {
     #[default]
-    Overview,
-    /// Another machine of the group, by the daemon's name for it.
-    Machine(String),
+    Local,
+    Remote(String),
+    Group,
+}
+
+impl UpdateTarget {
+    fn includes(&self, machine: Option<&str>) -> bool {
+        match self {
+            Self::Local => machine.is_none(),
+            Self::Remote(name) => Some(name.as_str()) == machine,
+            Self::Group => true,
+        }
+    }
 }
 
 pub struct Updates<T> {
-    page: Page,
+    target: UpdateTarget,
     listing: Option<T>,
     group_check: bool,
     startup: Startup,
@@ -177,8 +187,8 @@ struct Row<T> {
 }
 
 impl<T: Copy + Eq> Row<T> {
-    fn ask(member: Option<&Member>, cx: &mut dyn Releases<Ticket = T>) -> Self {
-        let mut row = Row {
+    fn new(member: Option<&Member>, apart: &[String]) -> Self {
+        Self {
             machine: member.map(|m| m.name.clone()),
             pending: None,
             rereading: None,
@@ -186,13 +196,9 @@ impl<T: Copy + Eq> Row<T> {
             selected: false,
             behind: None,
             result: None,
-            availability: member.map_or(Ok(Availability::Online), |member| reached(member, &cx.apart())),
+            availability: member.map_or(Ok(Availability::Online), |member| reached(member, apart)),
             status: None,
-        };
-        if row.can_ask() {
-            row.send(ReleaseAction::Status, cx);
         }
-        row
     }
 
     fn can_ask(&self) -> bool {
@@ -399,7 +405,7 @@ fn reached(member: &Member, apart: &[String]) -> Result<Availability, &'static s
 impl<T> Default for Updates<T> {
     fn default() -> Self {
         Self {
-            page: Page::Overview,
+            target: UpdateTarget::Local,
             listing: None,
             group_check: false,
             startup: Startup::default(),
@@ -429,7 +435,6 @@ impl<T: Copy + Eq> Updates<T> {
         self.listing.is_some() || self.rows.iter().any(|row| row.pending.is_some())
     }
 
-    /// A check of this machine alone asks nothing of the others, whose rows come once the page shows.
     pub fn check_on_startup(&mut self, scope: Scope, cx: &mut dyn Releases<Ticket = T>) {
         if self.startup != Startup::Waiting {
             return;
@@ -437,16 +442,12 @@ impl<T: Copy + Eq> Updates<T> {
         self.startup = Startup::Checking;
         match scope {
             Scope::Group => {
-                if self.rows.is_empty() {
-                    self.refresh(cx);
-                }
+                self.enter(&UpdateTarget::Group, cx);
                 self.check_group(cx);
             }
             Scope::Machine => {
-                if self.rows.is_empty() {
-                    self.rows = vec![Row::ask(None, cx)];
-                }
-                self.rows[0].check(cx);
+                self.ensure_local();
+                self.rows[0].check_asked(cx);
             }
         }
     }
@@ -455,61 +456,54 @@ impl<T: Copy + Eq> Updates<T> {
         if self.startup == Startup::Checking { self.rows.iter().filter(|row| row.ready()).count() } else { 0 }
     }
 
-    pub fn review(&mut self) -> Option<Manage> {
-        self.page = Page::Overview;
-        let reviewing = self.unseen() > 0;
-        if self.startup == Startup::Checking {
-            // Include machines paired since startup when the user first opens Updates.
-            self.listed = Default::default();
+    /// The install to mark when opening the page to review an update found at startup.
+    pub fn review(&mut self, target: UpdateTarget) -> Option<Manage> {
+        self.target = target;
+        self.startup_offer()
+    }
+
+    fn startup_offer(&self) -> Option<Manage> {
+        if self.startup != Startup::Checking {
+            return None;
         }
-        reviewing.then_some(Manage::Install((self.rows.len() == 1).then_some(0)))
+        let i = self.rows.iter().position(|row| self.target.includes(row.machine.as_deref()) && row.ready())?;
+        Some(Manage::Install((self.target != UpdateTarget::Group).then_some(i)))
     }
 
-    pub fn detail_title(&self) -> Option<String> {
-        match &self.page {
-            Page::Overview => None,
-            Page::Machine(machine) => Some(machine.clone()),
-        }
-    }
-
-    /// The page of one other machine, which the machines page opens. Shown once the updates page has opened.
-    pub fn show_machine(&mut self, machine: String) {
-        self.page = Page::Machine(machine);
-    }
-
-    /// The row the user came from, where the first page has it.
-    pub fn back(&mut self) -> Option<Manage> {
-        match std::mem::take(&mut self.page) {
-            Page::Overview => None,
-            Page::Machine(_) => Some(Manage::Check(Some(0))),
+    // The local row always comes first, even when the first version requested is a remote one.
+    fn ensure_local(&mut self) {
+        if self.rows.is_empty() {
+            self.rows.push(Row::new(None, &[]));
         }
     }
 
-    // The rows outlive the page.
-    fn enter(&mut self, cx: &mut dyn Releases<Ticket = T>) {
-        if self.rows.is_empty() || (self.error.is_some() && !self.busy()) {
+    // The rows outlive the page. Opening a machine rereads only its own versions.
+    fn enter(&mut self, target: &UpdateTarget, cx: &mut dyn Releases<Ticket = T>) {
+        if *target == UpdateTarget::Group && (self.rows.is_empty() || self.error.is_some() && !self.busy()) {
             return self.refresh(cx);
         }
-        if !self.installing()
-            && let Some(MachinesListed { members, .. }) = cx.group()
-        {
-            self.rows.retain(|row| {
-                row.machine.as_ref().is_none_or(|name| members.iter().any(|member| &member.name == name))
-            });
+        self.ensure_local();
+        if *target != UpdateTarget::Local {
+            self.sync_group(cx, Some(target), true);
         }
-        self.follow_group(cx, true);
         for row in &mut self.rows {
-            row.reread(cx);
+            if target.includes(row.machine.as_deref()) {
+                row.reread(cx);
+            }
         }
     }
 
     pub fn look(&mut self, cx: &mut dyn Releases<Ticket = T>) {
-        if self.busy() {
+        self.startup = Startup::Done;
+        self.enter(&self.target.clone(), cx);
+        if self.installing() {
             return;
         }
-        self.startup = Startup::Done;
-        self.refresh(cx);
-        self.check_group(cx);
+        if self.target == UpdateTarget::Group {
+            self.check_group(cx);
+        } else if let Some(row) = self.rows.iter_mut().find(|row| self.target.includes(row.machine.as_deref())) {
+            row.check_asked(cx);
+        }
     }
 
     fn check_group(&mut self, cx: &mut dyn Releases<Ticket = T>) {
@@ -526,7 +520,8 @@ impl<T: Copy + Eq> Updates<T> {
         for row in &mut self.rows {
             row.stop_asking(cx);
         }
-        self.rows = vec![Row::ask(None, cx)];
+        self.rows = vec![Row::new(None, &[])];
+        self.rows[0].reread(cx);
         self.listing = Some(cx.list_machines());
     }
 
@@ -538,36 +533,49 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     pub fn follow_group(&mut self, cx: &mut dyn Releases<Ticket = T>, showing: bool) {
-        if showing && self.unseen() > 0 {
+        if showing && self.startup_offer().is_some() {
             self.startup = Startup::Done;
         }
-        if self.listing.is_some() || (!showing && self.startup != Startup::Checking) {
+        if showing || self.startup == Startup::Checking {
+            let visible = showing.then(|| self.target.clone());
+            self.sync_group(cx, visible.as_ref(), false);
+        }
+    }
+
+    fn sync_group(&mut self, cx: &mut dyn Releases<Ticket = T>, visible: Option<&UpdateTarget>, entering: bool) {
+        if self.listing.is_some() {
             return;
         }
         let told = (cx.group_told(), cx.apart());
-        if self.listed == told {
+        if !entering && self.listed == told {
             return;
         }
         self.listed = told;
         let Some(MachinesListed { members, .. }) = cx.group() else { return };
+        if entering && !self.installing() {
+            self.rows.retain(|row| {
+                row.machine.as_ref().is_none_or(|name| members.iter().any(|member| &member.name == name))
+            });
+        }
+        let showing = |name: &str| visible.is_some_and(|target| target.includes(Some(name)));
         for row in &mut self.rows {
             let Some(name) = &row.machine else { continue };
             let member = members.iter().find(|member| &member.name == name);
             let now = member.map_or(Err("No longer in this group"), |member| reached(member, &self.listed.1));
             // A protocol mismatch can be the first evidence that a skipped machine is reachable.
             let missed = row.check_after == Some(CheckAfter::ProtocolMismatch) && self.listed.1.contains(name);
-            if showing || missed || row.can_ask() {
+            if showing(name) || missed || now.is_err() {
                 row.observe(now, cx);
             }
             if missed {
                 row.check(cx);
             }
         }
-        if showing {
-            for member in &members {
-                if !self.rows.iter().any(|row| row.machine.as_ref() == Some(&member.name)) {
-                    self.rows.push(Row::ask(Some(member), cx));
-                }
+        for member in &members {
+            if showing(&member.name) && !self.rows.iter().any(|row| row.machine.as_ref() == Some(&member.name)) {
+                let mut row = Row::new(Some(member), &self.listed.1);
+                row.reread(cx);
+                self.rows.push(row);
             }
         }
     }
@@ -587,15 +595,34 @@ impl<T: Copy + Eq> Updates<T> {
         self.rows.iter().any(|row| matches!(row.pending, Some((_, ReleaseAction::Install { .. }))))
     }
 
+    // A control from a previous page may still refer to a cached row after switching machines.
+    fn in_scope(&self, action: Manage) -> bool {
+        let only = match action {
+            Manage::Enter => return true,
+            Manage::Reopen => return self.target == UpdateTarget::Local,
+            Manage::Refresh => None,
+            Manage::Retry(i) => Some(i),
+            Manage::Choose(only, _) | Manage::Check(only) | Manage::Install(only) => only,
+        };
+        match only {
+            None => self.target == UpdateTarget::Group,
+            Some(i) => {
+                self.target != UpdateTarget::Group
+                    && self.rows.get(i).is_some_and(|row| self.target.includes(row.machine.as_deref()))
+            }
+        }
+    }
+
     // A lost connection can withdraw an offer, but a late answer cannot add a restart to the question.
     pub fn select(&mut self, only: Option<usize>) {
+        let valid = self.in_scope(Manage::Install(only));
         for (i, row) in self.rows.iter_mut().enumerate() {
-            row.selected = only.is_none_or(|index| index == i) && row.ready();
+            row.selected = valid && only.is_none_or(|index| index == i) && row.ready();
         }
     }
 
     pub fn run(&mut self, action: Manage, cx: &mut dyn Releases<Ticket = T>) {
-        if self.installing() && action != Manage::Enter {
+        if !self.in_scope(action) || self.installing() && action != Manage::Enter {
             return;
         }
         // Reading versions leaves a scheduled check alone. A manual action takes over.
@@ -627,7 +654,7 @@ impl<T: Copy + Eq> Updates<T> {
                     }
                 }
             }
-            Manage::Enter => self.enter(cx),
+            Manage::Enter => self.enter(&self.target.clone(), cx),
             Manage::Reopen => cx.reopen(),
             Manage::Check(Some(i)) => {
                 if let Some(row) = self.rows.get_mut(i) {
@@ -670,7 +697,8 @@ impl<T: Copy + Eq> Updates<T> {
             self.listing = None;
             if let Some(Response::Machines(MachinesResponse::Machines { members, .. })) = answer {
                 for member in members {
-                    let mut row = Row::ask(Some(member), cx);
+                    let mut row = Row::new(Some(member), &cx.apart());
+                    row.reread(cx);
                     if self.group_check {
                         row.check(cx);
                     }
@@ -742,67 +770,53 @@ impl<T: Copy + Eq> Updates<T> {
         fit: &dyn Fit,
         startup: (Option<Scope>, impl Fn(Option<Scope>) -> A),
     ) -> Vec<Line<A>> {
-        match &self.page {
-            Page::Overview => self.overview(fit, startup),
-            Page::Machine(machine) => match self.rows.iter().position(|row| row.machine.as_ref() == Some(machine)) {
-                Some(i) => self.machine(i, fit),
-                None if self.listing.is_some() => vec![Line::Said("Reading versions…".into())],
-                None if self.error.is_some() => self.unlisted(fit),
-                None => vec![Line::Said("No longer in this group".into())],
-            },
+        match &self.target {
+            UpdateTarget::Group => self.group_lines(fit),
+            UpdateTarget::Local => {
+                let mut lines = if self.rows.is_empty() {
+                    vec![Line::Said("Reading versions…".into())]
+                } else {
+                    self.machine(0, fit)
+                };
+                let (startup, set_startup) = startup;
+                let scopes = [None, Some(Scope::Machine), Some(Scope::Group)];
+                let value =
+                    |scope: Option<Scope>| (Mark::Act(set_startup(scope)), scope.map_or("Off", Scope::name).to_owned());
+                lines.push(Line::values(
+                    "Check for updates on startup",
+                    scopes.map(value).into(),
+                    scopes.iter().position(|scope| *scope == startup),
+                ));
+                lines
+            }
+            UpdateTarget::Remote(machine) => {
+                match self.rows.iter().position(|row| row.machine.as_ref() == Some(machine)) {
+                    Some(i) => self.machine(i, fit),
+                    None if self.listing.is_some() => vec![Line::Said("Reading versions…".into())],
+                    None => vec![Line::Said(format!("{} is no longer in this group.", fit.one_line(machine)))],
+                }
+            }
         }
     }
 
-    fn overview<A: From<Manage>>(
-        &self,
-        fit: &dyn Fit,
-        (startup, set_startup): (Option<Scope>, impl Fn(Option<Scope>) -> A),
-    ) -> Vec<Line<A>> {
+    fn group_lines<A: From<Manage>>(&self, fit: &dyn Fit) -> Vec<Line<A>> {
         let mut lines = Vec::new();
-        let group = self.rows.len() > 1;
-        let here = self.rows.first();
         let installing = self.installing();
         if installing {
             lines.push(Line::Said("Updating… Keep Lithium open until the updates finish.".into()));
         } else {
-            lines.push(Line::Heading("Check for updates".into()));
-            let scopes = if group { &[Scope::Machine, Scope::Group][..] } else { &[Scope::Machine] };
-            let button = |scope: &Scope| {
-                let only = (*scope == Scope::Machine).then_some(0);
-                (Mark::Act(Manage::Check(only).into()), scope.name().to_owned())
-            };
             let count = |counted: fn(&Row<T>) -> bool| self.rows.iter().filter(|row| counted(row)).count();
             let (all, ready, current) = (self.rows.len(), count(Row::ready), count(Row::current));
-            // What the last check found, of however many machines it was.
             let found = match () {
                 () if count(Row::checking) > 0 => "Checking…".to_owned(),
-                () if ready > 0 && !group => "Update available".to_owned(),
-                () if ready > 0 => format!("{ready} of {all} machines have updates"),
-                () if current == 0 => String::new(),
+                () if ready > 0 || current == 0 => String::new(),
                 () if current == all => "Up to date".to_owned(),
                 () => format!("{current} of {all} machines up to date"),
             };
-            lines.push(Line::Buttons {
-                name: String::new(),
-                buttons: scopes.iter().map(button).collect(),
-                in_force: None,
-                said: found,
-            });
-
-            let offer = here.and_then(|row| row.status.as_ref()).and_then(|status| status.update.as_ref());
-            let reopens = here.and_then(|row| row.status.as_ref()).is_some_and(reopen);
-            if ready > 0 || reopens {
-                lines.push(Line::Heading("Install updates".into()));
-            }
-            if let Some(offer) = offer {
-                lines.push(choice(Manage::Install(Some(0)), Scope::Machine.name(), fit.one_line(&summary(offer))));
-            }
-            if group && ready > 0 {
+            lines.push(choice(Manage::Check(None), "Check all machines", found));
+            if ready > 0 {
                 let said = format!("{ready} of {all} machines ready");
-                lines.push(choice(Manage::Install(None), Scope::Group.name(), said));
-            }
-            if reopens {
-                lines.push(choice(Manage::Reopen, "Reopen Lithium", ""));
+                lines.push(choice(Manage::Install(None), "Update all ready machines", said));
             }
         }
 
@@ -823,20 +837,17 @@ impl<T: Copy + Eq> Updates<T> {
             return lines;
         }
 
-        lines.push(Line::Heading("Release channel".into()));
-        let named = |scope: Scope| if group { scope.name() } else { "" };
-        lines.push(channels(named(Scope::Machine), Some(0), here.and_then(Row::channel)));
-        if group {
-            let mut known = self.rows.iter().filter_map(Row::channel);
-            let first = known.next();
-            let shared = first.filter(|first| known.all(|channel| channel == *first));
-            lines.push(channels(named(Scope::Group), None, shared));
+        let mut known = self.rows.iter().filter_map(Row::channel);
+        if let Some(first) = known.next() {
+            let shared = known.all(|channel| channel == first).then_some(first);
+            lines.push(Line::Heading("Reachable machines".into()));
+            if self.busy() {
+                let said = shared.map_or_else(|| "Mixed".into(), |channel| format!("{channel:?}"));
+                lines.push(Line::Status { name: "Release channel".into(), said });
+            } else {
+                lines.push(channels(None, shared));
+            }
         }
-
-        lines.push(Line::Heading("Check for updates on startup".into()));
-        let scopes = [None, Some(Scope::Machine), Some(Scope::Group)];
-        let value = |scope: Option<Scope>| (Mark::Act(set_startup(scope)), scope.map_or("Off", Scope::name).to_owned());
-        lines.push(Line::values("", scopes.map(value).into(), scopes.iter().position(|scope| *scope == startup)));
         lines
     }
 
@@ -894,8 +905,10 @@ impl<T: Copy + Eq> Updates<T> {
         } else {
             lines.push(choice(Manage::Check(Some(i)), "Check for updates", ""));
         }
-        lines.push(Line::Heading("Release channel".into()));
-        lines.push(channels("", Some(i), row.channel()));
+        if row.machine.is_none() && reopen(status) {
+            lines.push(choice(Manage::Reopen, "Reopen Lithium", ""));
+        }
+        lines.push(channels(Some(i), row.channel()));
         lines
     }
 }
@@ -905,8 +918,12 @@ fn choice<A: From<Manage>>(action: Manage, name: &str, said: impl Into<String>) 
 }
 
 /// The release channels as the values of a setting: of the machine at `only`, or of every reachable one.
-fn channels<A: From<Manage>>(name: &str, only: Option<usize>, current: Option<Channel>) -> Line<A> {
+fn channels<A: From<Manage>>(only: Option<usize>, current: Option<Channel>) -> Line<A> {
     let channels = [Channel::Stable, Channel::Dev];
     let value = |channel: Channel| (Mark::Act(Manage::Choose(only, channel).into()), format!("{channel:?}"));
-    Line::values(name, channels.map(value).into(), channels.iter().position(|channel| Some(*channel) == current))
+    Line::values(
+        "Release channel",
+        channels.map(value).into(),
+        channels.iter().position(|channel| Some(*channel) == current),
+    )
 }

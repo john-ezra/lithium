@@ -331,7 +331,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         if !preview.can_pair {
             self.cursor = Some(Row::ByCode);
-            self.said = Some(("Use a Controller or Both. On that machine, open Settings > Machines and enable Tailscale pairing requests, or create a new pairing link.".into(), true));
+            self.said = Some(("Use a Controller or Both. On that machine, open Settings > Group > Members & roles and enable Tailscale pairing requests, or create a new pairing link.".into(), true));
             return;
         }
         if matches!(self.flow.stage, Stage::Tailscale) && !preview.over_tailscale {
@@ -679,9 +679,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
 fn approval_instructions(goal: PairingGoal) -> &'static str {
     if goal == PairingGoal::Join {
-        "Approve the matching request in Settings > Machines on any Controller or Both in the group."
+        "Approve the matching request in Settings > Group > Members & roles on any Controller or Both in the group."
     } else {
-        "Approve the matching request in Settings > Machines on the other machine."
+        "Approve the matching request in Settings > Group > Members & roles on the other machine."
     }
 }
 

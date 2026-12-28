@@ -282,10 +282,9 @@ fn each_way_to_show_tool_calls_leaves_out_what_it_says_and_no_more() {
         app.proxy().send(message).unwrap();
     }
     let choose = |mode: &str| {
-        in_settings(&app, &["Interface"]);
+        in_settings(&app, &["This machine", "Interface"]);
         choose_value(&app, "Tool calls in chat", mode);
-        app.press("escape");
-        app.press("escape");
+        (0..3).for_each(|_| app.press("escape"));
         settled(&app)
     };
     let successful = choose("Hide successful");

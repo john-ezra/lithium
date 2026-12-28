@@ -110,7 +110,8 @@ impl ProxyFailure {
     pub fn said(self) -> String {
         match self {
             Self::KeyLost => {
-                "The saved management key cannot be read. Enter it again in Settings > Providers > Proxies.".to_owned()
+                "The saved management key cannot be read. Choose the machine in Settings and reenter the key under Proxies."
+                    .to_owned()
             }
             Self::TimedOut => "The proxy did not answer within 15 seconds.".to_owned(),
             Self::Unreachable => "The proxy could not be reached at its address.".to_owned(),

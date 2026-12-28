@@ -24,7 +24,7 @@ const MOST_DOTS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Issues,
-    /// The key that connects Linear, as Settings > Linear opens it.
+    /// The key that connects Linear, as Settings > Group > Linear opens it.
     Key,
     /// The teams the page's project is bound to, the cursor on one of all the workspace's.
     Teams {

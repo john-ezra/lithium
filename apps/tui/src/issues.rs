@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn the_key_shows_only_as_dots_and_an_issue_chosen_links_to_the_thread_shown() {
         let (app, sent) = listing(100, 24, threads());
-        in_settings(&app, &["Linear"]);
+        in_settings(&app, &["Group", "Linear"]);
         assert_eq!(asked(&sent), LinearAsk::Status);
         answer(&app, &sent, LinearAnswer::Status { status: LinearStatus::default() });
         app.paste(KEY);
@@ -340,7 +340,7 @@ mod tests {
         assert!(typed.contains(&"•".repeat(KEY.len())) && !typed.contains(KEY), "{typed}");
         app.press("enter");
         assert_eq!(asked(&sent), LinearAsk::Connect { key: KEY.to_owned() });
-        (0..2).for_each(|_| app.press("escape"));
+        (0..3).for_each(|_| app.press("escape"));
         crate::testing::shortcut(&app, "p i");
         settled(&app);
         assert_eq!(asked(&sent), LinearAsk::Status);
