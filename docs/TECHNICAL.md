@@ -760,7 +760,7 @@ bin/package lithium 0.30.0         # single package archive
 Supported targets are `linux-x64`, `linux-arm64`, `macos-arm64`, and a combined archive for `windows-x64`.
 
 - **Crate notices.** `bin/crate-notices` reads Cargo compiler-artifact JSON on stdin, collects third-party notices offline, and emits MPL source locations automatically from `Cargo.toml` and `.cargo_vcs_info.json`. When a crate omits its top-level license file, add it at `licenses/<crate>-<version>` with the upstream source URL on line 1.
-- **macOS signing and notarization.** `bin/package` wraps `lithiumd` inside `lib/Lithium.app` so macOS keeps folder permissions across upgrades and shows **Lithium** in Login Items. Set `LITHIUM_MAC_SIGN_IDENTITY` to sign with a Developer ID instead of ad hoc, and optionally set `LITHIUM_MAC_NOTARY_PROFILE` to an `xcrun notarytool` keychain profile.
+- **macOS signing and notarization.** `bin/package` wraps `lithiumd` inside `lib/Lithium.app` so macOS keeps folder permissions across upgrades and shows **Lithium** in Login Items. `bin/archive`, which every package ends with, signs each library, each program in `bin`, and each app it finds in the package. Set `LITHIUM_MAC_SIGN_IDENTITY` to sign with a Developer ID instead of ad hoc, and optionally set `LITHIUM_MAC_NOTARY_PROFILE` to an `xcrun notarytool` keychain profile.
 
 ### Checking
 
@@ -786,6 +786,29 @@ bin/package-gui 0.30.0                     # build target/dist/lithium-gui-<vers
 
 On Linux, `bin/check-gui` drives the app in a headless Wayland session using `sway` or nested Hyprland, `wtype`, and isolated `dbus-daemon` and `dbus-monitor` processes, failing on disallowed file or bus access. CI runs it in `.github/workflows/check-gui.yml` on Linux and on macOS when `apps/gui` or shared crates change.
 
+On macOS on Apple silicon, `bin/package-gui` builds the app as `Lithium.app`, identifier `null.lithium.desktop`, signed as `bin/package` signs. The package holds the app and a link to its program:
+
+```text
+lithium-gui-<version>-macos-arm64/
+  bin/lithium-gui -> ../Lithium.app/Contents/MacOS/lithium-gui
+  Lithium.app/Contents/
+    Info.plist
+    MacOS/lithium-gui
+    Frameworks/libopentui.dylib
+    Resources/Lithium.icns
+    Resources/LICENSE.md
+    Resources/licenses/          # Rust, Inter
+    Resources/opentui/           # OpenTUI's licenses and FFmpeg source notice
+```
+
+The app connects to a daemon already on the Mac. To replace OpenTUI's library, swap `Frameworks/libopentui.dylib` and sign the app again with `codesign --force --sign - --entitlements bin/package.entitlements Lithium.app`.
+
+The app's Mac icon is `apps/gui/macos/Lithium.icns`, built from the master drawing `Lithium.svg` beside it: the logo's tile as an 824-point rounded square on a 1024-point canvas, which is Apple's icon grid. After changing the master, rebuild the icon on a Mac and commit both:
+
+```sh
+bin/mac-icon
+```
+
 `lithium-gui launcher install` writes `applications/lithium-gui.desktop` and the app icons under `icons/hicolor/` in `$XDG_DATA_HOME` (default `~/.local/share`). The entry points to the path the command was run through. `lithium-gui launcher uninstall` removes the entry and its icons when it still points to this binary.
 
 Contributors working in `apps/gui` can read the shell, view contract, and pane registration rules in [`apps/gui/src/feature.rs`](../apps/gui/src/feature.rs) and [`apps/gui/src/panes.rs`](../apps/gui/src/panes.rs).
@@ -794,7 +817,7 @@ The app's look lives in two files. [`apps/gui/src/look.rs`](../apps/gui/src/look
 
 A dialog floats as a confirmation does. The shell stands it on the floating surface, with its keys as that surface's foot, and keeps it clear of the window's edges, so in a small window its list shrinks and scrolls between a bar and a foot that stay put. [`apps/gui/src/dialog.rs`](../apps/gui/src/dialog.rs) holds what dialogs share inside that surface: the bar that titles one, the field that finds among its rows, and its headings, the rule between its groups, rows, and notes. A picture shown large covers the window instead.
 
-The app carries its typeface, Inter, as static files in `apps/gui/fonts/inter`, beside its license and a `SOURCES.md` naming the release they came from. The files are compiled into the program, so no font is fetched or installed, and `bin/package-gui` ships the license as `lib/lithium-gui/licenses/Inter`. Monospace text uses the system's monospace font. Icons are Lucide's. The build takes the files that `apps/gui/src/parts/icons.rs` names from the `gpui-kit-assets` crate, so only those are in the program, and Lucide's license ships with the other crate notices.
+The app carries its typeface, Inter, as static files in `apps/gui/fonts/inter`, beside its license and a `SOURCES.md` naming the release they came from. The files are compiled into the program, so no font is fetched or installed, and `bin/package-gui` ships the license as `licenses/Inter`, under `lib/lithium-gui` on Linux and the app's `Contents/Resources` on macOS. Monospace text uses the system's monospace font. Icons are Lucide's. The build takes the files that `apps/gui/src/parts/icons.rs` names from the `gpui-kit-assets` crate, so only those are in the program, and Lucide's license ships with the other crate notices.
 
 ### Measuring
 

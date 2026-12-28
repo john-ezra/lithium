@@ -11,7 +11,6 @@ use crate::listing::Listed;
 use crate::look::{Look, SMALL_CODE, STRONG, UNIT};
 use crate::parts::{self, Icon, Lit};
 use crate::shown::Showing;
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
     IntoElement, Keystroke, ParentElement, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
@@ -374,16 +373,15 @@ impl Render for Palette {
         let nothing = rows.is_empty().then(|| self.palette.nothing()).flatten().map(|said| dialog::said(said, cx));
         let said = self.palette.said().map(|said| dialog::said(said.to_owned(), cx).text_color(colors.error));
         let field = dialog::field(Icon::Search, &self.input, cx);
-        // The keys view is as tall with few keys found as with many, so that it stays where it is as it is typed in.
-        let list = dialog::list("palette-rows", &self.scroll)
-            .when(self.palette.is_keys(), |list| list.h(dialog::TALL))
-            .children(rows)
-            .children(nothing);
+        let list = dialog::list("palette-rows", &self.scroll).flex_1().children(rows).children(nothing);
+        // As tall with few rows found as with many, and with something said under them as without, so that the
+        // centered dialog and its field stay where they are as it is typed in.
+        let found = div().h(dialog::TALL).min_h_0().flex().flex_col().child(list).children(said);
         // What the chosen command acts on, in a pill that gives way where the bar has no room for all of it.
         let target = self.palette.target(&listed).map(|target| {
             parts::pill(cx).min_w_0().child(div().min_w_0().truncate().child(SharedString::from(target)))
         });
         let title = if self.by == Command::Commands { "Commands" } else { self.palette.title() };
-        dialog::frame(title, target, cx).child(field).child(list).children(said)
+        dialog::frame(title, target, cx).child(field).child(found)
     }
 }
