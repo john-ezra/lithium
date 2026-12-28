@@ -178,6 +178,8 @@ function check(home) {
   }
   for (const row of rows) {
     const name = row.split(" ")[0];
+    // The install script leaves the desktop app on a Mac to the app itself.
+    if (name === desktop.name && platform.startsWith("macos-")) continue;
     if (info(join(home, "bin", name)) !== row.split(" ").slice(0, 4).join(" ")) {
       throw Error(`The installer did not select the tested ${name}`);
     }

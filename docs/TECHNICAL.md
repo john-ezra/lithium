@@ -760,7 +760,7 @@ bin/package lithium 0.30.0         # single package archive
 Supported targets are `linux-x64`, `linux-arm64`, `macos-arm64`, and a combined archive for `windows-x64`.
 
 - **Crate notices.** `bin/crate-notices` reads Cargo compiler-artifact JSON on stdin, collects third-party notices offline, and emits MPL source locations automatically from `Cargo.toml` and `.cargo_vcs_info.json`. When a crate omits its top-level license file, add it at `licenses/<crate>-<version>` with the upstream source URL on line 1.
-- **macOS signing and notarization.** `bin/package` wraps `lithiumd` inside `lib/Lithium.app` so macOS keeps folder permissions across upgrades and shows **Lithium** in Login Items. `bin/archive`, which every package ends with, signs each library, each program in a `bin` folder, and each app it finds in the package, an app inside another first. Set `LITHIUM_MAC_SIGN_IDENTITY` to sign with a Developer ID instead of ad hoc, and optionally set `LITHIUM_MAC_NOTARY_PROFILE` to an `xcrun notarytool` keychain profile. A notarized app at the top of its package has its ticket stapled to it.
+- **macOS signing and notarization.** `bin/package` wraps `lithiumd` inside `lib/Lithium.app` so macOS keeps folder permissions across upgrades and shows **Lithium** in Login Items. `bin/archive`, which every package ends with, signs each library, each program in a `bin` folder, and each app it finds in the package, an app inside another first. Set `LITHIUM_MAC_SIGN_IDENTITY` to sign with a Developer ID instead of ad hoc, and optionally set `LITHIUM_MAC_NOTARY_PROFILE` to an `xcrun notarytool` keychain profile. A notarized app at the top of its package has its ticket stapled to it. For the Mac's desktop download it also makes the disk image, signed and notarized in its own right and stapled.
 
 ### Checking
 
@@ -803,16 +803,16 @@ lithium-gui-<version>-macos-arm64/
 
 That app alone connects to a daemon already on the Mac. To replace OpenTUI's library, swap `Frameworks/libopentui.dylib` and sign the app again with `codesign --force --sign - --entitlements bin/package.entitlements Lithium.app`.
 
-`bin/mac-app` builds the whole of Lithium for a Mac as one `Lithium.app`, from the three packages unpacked, and signs it as `bin/package` signs:
+`bin/mac-app` builds the whole of Lithium for a Mac as one `Lithium.app`, from the three packages unpacked, and signs it as `bin/package` signs. It writes the Mac's desktop download to `target/dist` twice, each with its `.sha256`: `lithium-desktop-macos-arm64.tar.gz` holds the app alone, and `lithium-desktop-macos-arm64.dmg` is a plain disk image named Lithium that holds the app beside a link to `/Applications`.
 
 ```sh
-bin/mac-app <lithium-gui package> <lithiumd package> <lithium package>   # build target/dist/lithium-app-<version>-macos-arm64.tar.gz
+bin/mac-app <lithium-gui package> <lithiumd package> <lithium package> [<components file>]
 ```
 
 The app is the desktop app's own, with the other two packages in `Contents/Resources`, laid out as the install script lays out a version set:
 
 ```text
-lithium-app-<version>-macos-arm64/
+lithium-desktop-macos-arm64/
   Lithium.app/Contents/
     MacOS/lithium-gui
     Frameworks/libopentui.dylib
@@ -837,7 +837,7 @@ An installation in such an app belongs to the app, as others belong to the insta
 - A service whose program is still there stays as it is, on or off at login.
 - Where the install script's folders or mise hold Lithium, it sets up nothing, and the app uses that installation's daemon.
 
-An open that finds all of this in place changes nothing. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings say that updates are not available for the app yet, and `lithium uninstall` removes nothing: move the app to the Trash. `components` from `bin/mac-app` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
+An open that finds all of this in place changes nothing. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings say that updates are not available for the app yet, and `lithium uninstall` removes nothing: move the app to the Trash. Given a release's `components` file for `macos-arm64`, `bin/mac-app` checks that its rows describe the three packages and makes it the app's record. Without one, `components` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
 
 Opened from its disk image, or from where macOS runs a download that Finder has not moved, the app only says that it must be moved to the Applications folder. It tells either by the volume being read-only.
 
@@ -891,6 +891,19 @@ Each release publishes a complete collection tagged `dev-YYYY-MM-DD.N` or `stabl
 - **Versioning.** Source builds report `0.0.0`. For each package, compare its minor line in `workspace.metadata.release-lines` in [Cargo.toml](../Cargo.toml) with the latest Stable release. Keep the Stable line for fixes alone. Advance it once for the first feature or breaking change since Stable. Keep that line for all further Dev builds until the next Stable release. `bin/next-version` calculates each package's next Stable patch or Dev `-build.<number>` version.
 - **Dev schedule.** [Release](../.github/workflows/release.yml) runs from `main` at 6 AM and 6 PM Pacific on the latest passing `dev` push, or on demand from **Actions > Release > Run workflow**.
 - **Stable.** Merging `dev` into `main` triggers Release after Check passes whenever `AUTOMATIC_RELEASES` is `true`.
+- **Mac desktop app.** No release holds it yet. `const publishMacDesktop = false;` in [bin/next-version](../bin/next-version) keeps `lithium-gui` for `macos-arm64` out of every release's plan, and with it the package, its inventory row, both downloads and their line in the notes. Changing that one line to `true` publishes them, from the first release planned after the change reaches `main`, whose tooling plans every release. A check plans the Mac app whatever the switch says, so a pull request's dry run and `bin/next-version check HEAD` build and check its files.
+
+With the switch on, a release adds these for the Mac:
+
+| File | What it is |
+| --- | --- |
+| `lithium-gui-<version>-macos-arm64.tar.gz` | The desktop app's package, with a `lithium-gui` row for `macos-arm64` in `components` |
+| `lithium-desktop-macos-arm64.tar.gz` | `lithium-desktop-macos-arm64/Lithium.app`, the whole app, signed, notarized and stapled |
+| `lithium-desktop-macos-arm64.dmg` | The disk image for a person, signed, notarized and stapled, holding the same app |
+
+Each has a `.sha256` beside it. Both downloads are made anew for every release, because the app's `Contents/Resources/components` is that release's record: the header of the release's `components` and its three `macos-arm64` rows, byte for byte. The first release with the switch on builds `lithium-gui` for every platform under a new version, as the release before it has no Mac archive to carry forward.
+
+The `package` job on macOS builds the app with `bin/mac-app` from the three tested packages and checks it in `bin/release-files check`: the app's signature, its three programs, its record, and that opening it, as `install.sh app`, links the command and registers the daemon under a service name of the check's own, which it then removes. The `sign` job runs no program from the app. It writes the record again with `bin/release-files record files macos-arm64`, as signing changes the digests of the changed packages' archives, and `bin/archive` then signs, notarizes and staples the app and its disk image.
 
 #### Setting up automatic releases
 
@@ -911,8 +924,8 @@ Turn off `AUTOMATIC_RELEASES` before merging into `main`, then wait for Check to
 1. Start from a clean checkout of the checked merge commit and run `git fetch origin --tags`. Set `stable=$(gh release view --json tagName --jq .tagName)` and download its inventory with `gh release download "$stable" --pattern components --dir "$stable"`.
 2. With Rust `1.100+` on `PATH`, run `export PLAN=$(bin/next-version stable HEAD "$stable")`. Export that same `PLAN` on every build machine, set `tag=$(jq -r .tag <<< "$PLAN")`, and create `files/$tag` on each.
 3. Build from the same commit on `linux-x64`, `linux-arm64`, and `macos-arm64`, using Ubuntu 24.04 for Linux because a newer system's builds can need a newer glibc than the 2.35 step 4 allows. For each package in `.packages` matching that platform, copy the unchanged archive and `.sha256` from the previous release if `rows` is present; otherwise run `bin/package <name> <version>` or `bin/package-gui <version>`. Put all outputs in `files/$tag`.
-4. Verify on each machine with `bin/release-files check files <platform>`, which on Linux also builds and tests `lithium-desktop-<platform>.tar.gz`. Collect the three `files/$tag` folders into one checkout as `files/linux-x64`, `files/linux-arm64`, and `files/macos-arm64`.
-5. On macOS, unpack each newly built archive into an empty staging directory so it yields `<package>-<version>-macos-arm64/`. Set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE`, then run `bin/archive <unpacked-package-folder> files/signed` for each inner package folder. Verify signatures with `codesign --verify` and copy `files/signed` beside the three platform folders.
+4. Verify on each machine with `bin/release-files check files <platform>`, which also builds and tests `lithium-desktop-<platform>.tar.gz` on Linux, and on macOS once the plan holds the Mac desktop app. Collect the three `files/$tag` folders into one checkout as `files/linux-x64`, `files/linux-arm64`, and `files/macos-arm64`.
+5. On macOS, unpack each newly built archive into an empty staging directory so it yields `<package>-<version>-macos-arm64/`. Set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE`, then run `bin/archive <unpacked-package-folder> files/signed` for each inner package folder. Verify signatures with `codesign --verify` and copy `files/signed` beside the three platform folders. Where the plan holds the Mac desktop app, then unpack `files/macos-arm64/lithium-desktop-macos-arm64.tar.gz` the same way, run `bin/release-files record files macos-arm64 > <unpacked-folder>/Lithium.app/Contents/Resources/components`, and run `bin/archive <unpacked-folder> files/signed`, which also makes the disk image. Check both with `spctl -a -vv <unpacked-folder>/Lithium.app` and `spctl -a -vv -t open --context context:primary-signature files/signed/lithium-desktop-macos-arm64.dmg`.
 6. Run `bin/release-files assemble files > files/notes`, inspect `files/notes` and `files/$tag`, and confirm `$stable` is still the latest Stable release.
 7. Publish via a verified draft:
 

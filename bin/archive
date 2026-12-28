@@ -105,6 +105,8 @@ case "$name" in
         # be offline when the image is first opened.
         image=$(mktemp -d "$work/image.XXXXXXXX")
         trap 'rm -rf "$image" "${submission:-}"' EXIT
+        # The folder becomes the volume's own, which whoever mounts it must be able to read.
+        chmod 755 "$image"
         cp -RPp "$root/Lithium.app" "$image/"
         ln -s /Applications "$image/Applications"
         hdiutil create -quiet -ov -volname Lithium -fs HFS+ -format UDZO -srcfolder "$image" "$image.dmg"
