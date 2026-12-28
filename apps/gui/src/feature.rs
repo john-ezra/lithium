@@ -448,7 +448,8 @@ pub enum Ask {
     PutUp(Opening),
     /// Asked in a dialog over everything. [`Heard::Confirmed`] comes back with the choice made where the user goes on.
     Confirm(Confirmation),
-    /// The command runs where it works, as its key would: from the palette, once the palette has gone.
+    /// The command runs where it works, as its key would, and from a terminal too where it works anywhere: from the
+    /// palette, once the palette has gone.
     Run(Command),
     /// The page shows the thread, opening it where the library holds no copy of it.
     Open(ThreadAt),

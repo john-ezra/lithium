@@ -12,7 +12,7 @@ use std::rc::Rc;
 pub use lithium_client::keys::{
     Answers, COMMANDS, Column, Command, CommandPlace, DISCARD, DialogKind, Hears, Hint, Key, KeyCode, KeyContext,
     KeyResolution, Layer, Modifiers, Owner, PageLayer, PaneDirection, Press, Routed, Shown, Stack, ThreadPane,
-    can_review, entry_of, guide, key_shown, returns_to_thread, route, works,
+    can_review, entry_of, guide, key_shown, led, returns_to_thread, route, works,
 };
 
 /// Shared, so that a key can be routed through them while the views it reaches change the app.

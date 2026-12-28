@@ -58,6 +58,8 @@ macro_rules! icons {
 
 // In the order of the alphabet, so that two added in different changes seldom land on the same line.
 icons! {
+    /// What a thread has running under it: its subagents.
+    Agents = lucide!("corner-down-right"),
     /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
     Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
     /// A thread that asks, and a check that waits on someone.
@@ -84,6 +86,8 @@ icons! {
     Doing = own!(
         r#"<circle cx="8" cy="8" r="5.25"/><circle cx="8" cy="8" r="2.25" fill="currentColor" stroke="none"/>"#
     ),
+    /// A new thread not yet started.
+    Draft = lucide!("pencil"),
     /// A pane with nothing in it yet.
     Empty = lucide!("square-dashed"),
     /// A thread that failed, a check that did, and what could not be shown.
@@ -98,6 +102,8 @@ icons! {
     FileRemoved = lucide!("square-minus"),
     /// A row that shows more when chosen, while that is hidden.
     Folded = lucide!("chevron-right"),
+    /// A project, and a folder of a machine.
+    Folder = lucide!("folder"),
     /// A linked issue.
     Issue = lucide!("circle-check"),
     /// A pull request that was merged.
@@ -106,6 +112,8 @@ icons! {
     Near = lucide!("triangle-alert"),
     /// A check that ended neither passed nor failed.
     Neutral = lucide!("circle"),
+    /// The button that starts something new.
+    New = lucide!("plus"),
     /// A check that passed.
     Passed = lucide!("circle-check"),
     /// The choice picked, of a question that takes one.
@@ -124,6 +132,8 @@ icons! {
     Ring = own!(r#"<circle cx="8" cy="8" r="5.25"/>"#),
     /// The message box's button, where it saves the edit of a waiting message.
     Save = lucide!("check"),
+    /// The button that opens search.
+    Search = lucide!("search"),
     /// The message box's button, where it sends what the box holds.
     Send = lucide!("arrow-up"),
     /// The button that opens Settings.

@@ -7,12 +7,15 @@
 //! - [`hint`] and [`hint_wide`]: a key and what it does, as a keys line names them.
 //! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
 //! - [`pill`] and [`pill_wide`]: a few words in an outline.
+//! - [`tag`]: a word that has to be seen, in its tone on a tint of it.
 //! - [`button`], [`button_off`] and [`buttons`]: a button, filled where it is the one Enter takes, one that does
 //!   nothing as things stand, and a row of them.
+//! - [`icon_button`] and [`tip`]: a button that is an icon alone, and what says in words what an icon stands for.
 //! - [`choice`] and [`choice_wide`]: a few values that all show, the one in force lit.
 //! - [`entry`], [`row`] and [`row_tall`]: what a list is made of, with its tone under the pointer and its fill
-//!   where it is set apart ([`Lit`], whose [`Lit::ink`] is what an icon on it is given): an entry as high as what
-//!   it holds, laid one thing under another; a row of one line; and a row that holds more than a line.
+//!   where it is set apart ([`Lit`], whose [`Lit::ink`] is what an icon on it is given, and [`Lit::note`] what is
+//!   said beside its words): an entry as high as what it holds, laid one thing under another; a row of one line;
+//!   and a row that holds more than a line.
 //! - [`rule`]: a hairline across.
 //! - [`meter`]: how much of something is used.
 //! - [`counts`]: the lines a change adds and removes.
@@ -30,10 +33,13 @@
 mod choice;
 mod counts;
 mod field;
+mod icon_button;
 mod icons;
 mod instead;
 mod pane;
 mod standing;
+mod tag;
+mod tip;
 
 use crate::look::{self, HAIRLINE, KEY, Look, ROW, SMALL, SMALL_ICON, SMALL_LINE, STROKE, STRONG, UNIT, round};
 use gpui::{
@@ -46,10 +52,13 @@ use lithium_client::palette::Tone;
 pub use choice::{choice, choice_wide};
 pub use counts::counts;
 pub use field::{field, message_field};
+pub use icon_button::icon_button;
 pub use icons::{Icon, Icons, icon, small_icon};
 pub use instead::instead;
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
+pub use tag::tag;
+pub use tip::tip;
 
 /// A chip's height, the room at each side of its key, the room between two chips of a run, and between a run and
 /// what it does.
@@ -232,6 +241,16 @@ impl Lit {
             Lit::No => look.tones.rest,
             Lit::Chosen | Lit::Marked => look.colors.foreground,
             Lit::Off => look.tones.note,
+        }
+    }
+
+    /// What is said beside the words of a row lit so, quieter than they are: a note, and on the fill of the row the
+    /// keys are on the tone that still reads there.
+    pub fn note(self, cx: &App) -> Hsla {
+        let look = Look::global(cx);
+        match self {
+            Lit::Marked => look.colors.muted,
+            Lit::No | Lit::Chosen | Lit::Off => look.tones.note,
         }
     }
 }
