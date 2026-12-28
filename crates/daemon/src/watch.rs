@@ -646,13 +646,7 @@ async fn look_group(
     now: u64,
 ) -> GroupOutcome {
     let WatchedGroup { index, key, target, members } = group;
-    let mut folders: Vec<PathBuf> = Vec::new();
-    for member in &members {
-        let folder = PathBuf::from(member.thread.folder());
-        if !folders.contains(&folder) {
-            folders.push(folder);
-        }
-    }
+    let folders: Vec<PathBuf> = members.iter().map(|member| PathBuf::from(member.thread.folder())).collect();
     let folder = access.folder_for_link(&git, &target, folders).await;
     let changed = match &folder {
         Ok(folder) => kept.validators.changed(&git, folder, &target).await.unwrap_or(true),

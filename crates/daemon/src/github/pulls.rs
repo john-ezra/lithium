@@ -199,8 +199,6 @@ pub(crate) struct Check {
     pub(crate) url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) required: Option<bool>,
-    #[serde(skip)]
-    pub(crate) run_id: Option<u64>,
 }
 
 impl Check {
@@ -266,7 +264,7 @@ pub(super) const CHECK_FIELDS: &str = "
     ... on StatusContext { context state targetUrl description createdAt isRequired(pullRequestNumber: $number) }
     ... on CheckRun {
         name status conclusion detailsUrl startedAt completedAt isRequired(pullRequestNumber: $number)
-        checkSuite { workflowRun { databaseId event runNumber workflow { id name } } }
+        checkSuite { workflowRun { event runNumber workflow { id name } } }
     }";
 
 /// Its head comes from GitHub, never from anything kept, since an agent pins a merge to it.
@@ -477,7 +475,6 @@ struct CheckSuite {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct WorkflowRun {
-    database_id: Option<u64>,
     event: String,
     run_number: u64,
     workflow: Workflow,
@@ -549,7 +546,6 @@ pub(super) fn checks(contexts: &[Value]) -> Vec<Check> {
             description: check.description.clone(),
             url: check.details_url.clone().or_else(|| check.target_url.clone()),
             required: check.is_required,
-            run_id: run.and_then(|run| run.database_id).filter(|&id| id > 0),
         };
         let key = format!("{}\u{0}{name}", workflow.unwrap_or_default());
         match kept.iter_mut().find(|(held, _, _)| *held == key) {
@@ -915,10 +911,10 @@ fn job_of(url: Option<&str>) -> Option<String> {
     None
 }
 
-/// Returns the Actions workflow run id only when the check's URL belongs to `target`, so a cross-repository check
-/// falls back to GitHub's job endpoint instead of targeting another repository's run.
-fn run_id_of(check: &Check, target: &Target) -> Option<u64> {
-    let rest = check.url.as_deref()?.trim().strip_prefix("https://")?.split(['?', '#']).next()?;
+/// Parses the Actions workflow run id from a matching `target` job URL, so cross-repository checks and non-Actions
+/// URLs fall back to GitHub's job endpoint instead of targeting another repository's run.
+fn run_id_of(url: Option<&str>, target: &Target) -> Option<u64> {
+    let rest = url?.trim().strip_prefix("https://")?.split(['?', '#']).next()?;
     let mut parts = rest.splitn(4, '/');
     let (host, owner, name, tail) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     let same_target = host.eq_ignore_ascii_case(&target.host)
@@ -928,15 +924,14 @@ fn run_id_of(check: &Check, target: &Target) -> Option<u64> {
         return None;
     }
     let mut tail = tail.split('/');
-    let url_run = match (tail.next(), tail.next(), tail.next(), tail.next(), tail.next()) {
+    match (tail.next(), tail.next(), tail.next(), tail.next(), tail.next()) {
         (Some("actions"), Some("runs"), Some(run), Some("job" | "jobs"), Some(job))
             if !job.is_empty() && job.bytes().all(|b| b.is_ascii_digit()) =>
         {
             run.parse::<u64>().ok().filter(|&id| id > 0)
         }
         _ => None,
-    };
-    check.run_id.filter(|&id| id > 0).or(url_run)
+    }
 }
 
 #[derive(Serialize)]
@@ -1079,11 +1074,11 @@ pub(crate) async fn rerun(git: &Git, folder: &Path, target: &Target, checks: Vec
     let mut lookups: JoinSet<(usize, Result<u64, String>)> = JoinSet::new();
     for (index, check) in checks.into_iter().enumerate() {
         let job = job_of(check.url.as_deref());
-        let run = match &job {
-            None => Some(Err(NOT_ACTIONS_RERUN.to_owned())),
-            Some(_) => run_id_of(&check, target).map(Ok),
+        let (run, fallback) = match (&job, run_id_of(check.url.as_deref(), target)) {
+            (None, _) => (Some(Err(NOT_ACTIONS_RERUN.to_owned())), None),
+            (Some(_), Some(run)) => (Some(Ok(run)), None),
+            (Some(job), None) => (None, Some(job.clone())),
         };
-        let fallback = run.is_none().then(|| job.clone()).flatten();
         located.push(LocatedCheck { check, job, run });
         if let Some(job) = fallback {
             if lookups.len() == CALLS_AT_ONCE
@@ -1249,8 +1244,8 @@ if [ "$method" = "POST" ]; then
 fi
 case "$endpoint" in
   repos/owner/repo/actions/jobs/301)
-    printf '{"id":301,"run_id":101}\n' ;;
-  repos/owner/repo/actions/runs/100/jobs*)
+    printf '{"id":301,"run_id":12345678902}\n' ;;
+  repos/owner/repo/actions/runs/12345678901/jobs*)
     printf '{"total_count":2,"jobs":[{"id":201,"conclusion":"failure"},{"id":202,"conclusion":"failure"}]}\n' ;;
   repos/owner/repo/actions/jobs/201/logs)
     printf 'log-201\n' ;;
@@ -1276,8 +1271,7 @@ esac
                 "name": "matrix-1",
                 "status": "COMPLETED",
                 "conclusion": "FAILURE",
-                "detailsUrl": "https://github.com/Owner/Repo/actions/runs/100/job/201",
-                "checkSuite": {"workflowRun": {"databaseId": 100, "event": "pull_request", "runNumber": 1, "workflow": {"id": "w1", "name": "CI"}}}
+                "detailsUrl": "https://github.com/Owner/Repo/actions/runs/12345678901/job/201"
             }),
             json!({
                 "__typename": "StatusContext",
@@ -1294,44 +1288,85 @@ esac
             }),
             json!({
                 "__typename": "CheckRun",
+                "name": "cross-repo",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/other/repo/actions/runs/12345678901/job/401"
+            }),
+            json!({
+                "__typename": "CheckRun",
+                "name": "cross-host",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://other.example/owner/repo/actions/runs/12345678901/job/402"
+            }),
+            json!({
+                "__typename": "CheckRun",
                 "name": "matrix-2",
                 "status": "COMPLETED",
                 "conclusion": "FAILURE",
-                "detailsUrl": "https://github.com/owner/repo/actions/runs/100/job/202"
+                "detailsUrl": "https://github.com/owner/repo/actions/runs/12345678901/job/202"
             }),
         ]);
-        assert!(serde_json::to_value(&parsed[0]).unwrap().get("runId").is_none());
 
-        // Cross-repository and cross-host URLs must never skip GitHub's job lookup.
-        let mut cross_repo = parsed[0].clone();
-        cross_repo.url = Some("https://github.com/other/repo/actions/runs/100/job/201".to_owned());
-        assert_eq!(run_id_of(&cross_repo, &target), None);
-        cross_repo.url = Some("https://other.example/owner/repo/actions/runs/100/job/201".to_owned());
-        assert_eq!(run_id_of(&cross_repo, &target), None);
-
-        let reruns = rerun(&git, &bin, &target, parsed.clone()).await.unwrap();
-        let summary: Vec<(&str, bool, Option<&str>)> =
-            reruns.iter().map(|entry| (entry.name.as_str(), entry.rerun, entry.detail.as_deref())).collect();
+        let reruns = rerun(&git, &bin, &target, parsed).await.unwrap();
+        let names: Vec<(&str, bool)> = reruns.iter().map(|entry| (entry.name.as_str(), entry.rerun)).collect();
         assert_eq!(
-            summary,
+            names,
             [
-                ("matrix-1", true, None),
-                ("not-actions", false, Some(NOT_ACTIONS_RERUN)),
-                ("fallback-job", true, None),
-                ("matrix-2", true, None),
+                ("matrix-1", true),
+                ("not-actions", false),
+                ("fallback-job", true),
+                ("cross-repo", false),
+                ("cross-host", false),
+                ("matrix-2", true),
             ]
         );
+        assert_eq!(reruns[1].detail.as_deref(), Some(NOT_ACTIONS_RERUN));
         let calls = std::fs::read_to_string(bin.join("gh.log")).unwrap();
         assert!(!calls.contains("actions/jobs/201"), "{calls}");
         assert!(!calls.contains("actions/jobs/202"), "{calls}");
         assert!(calls.contains("actions/jobs/301"), "{calls}");
-        assert!(calls.contains("actions/runs/100/rerun-failed-jobs"), "{calls}");
+        assert!(calls.contains("actions/jobs/401"), "{calls}");
+        assert!(calls.contains("actions/jobs/402"), "{calls}");
+        assert!(calls.contains("actions/runs/12345678901/rerun-failed-jobs"), "{calls}");
         assert!(calls.contains("actions/jobs/301/rerun"), "{calls}");
+    }
 
-        let fetched =
-            logs(&git, &bin, &target, vec![parsed[0].clone(), parsed[1].clone(), parsed[3].clone()], true, 10)
-                .await
-                .unwrap();
+    #[tokio::test]
+    async fn logs_fetches_matching_jobs_and_preserves_check_order() {
+        let directory = TestDirectory::new();
+        let bin = directory.beside("logs");
+        std::fs::create_dir_all(&bin).unwrap();
+        lithium_testing::program(&bin, "gh", RERUN_GH);
+        let path = lithium_testing::path_with(&bin);
+        let git = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
+        let target = Target::of("github.com", "owner/repo", 7).unwrap();
+
+        let parsed = checks(&[
+            json!({
+                "__typename": "CheckRun",
+                "name": "matrix-1",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/Owner/Repo/actions/runs/12345678901/job/201"
+            }),
+            json!({
+                "__typename": "StatusContext",
+                "context": "not-actions",
+                "state": "FAILURE",
+                "targetUrl": "https://ci.example/build/1"
+            }),
+            json!({
+                "__typename": "CheckRun",
+                "name": "matrix-2",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/owner/repo/actions/runs/12345678901/job/202"
+            }),
+        ]);
+
+        let fetched = logs(&git, &bin, &target, parsed, true, 10).await.unwrap();
         let shown: Vec<(&str, Option<&str>)> =
             fetched.iter().map(|entry| (entry.name.as_str(), entry.log.as_deref())).collect();
         assert_eq!(shown, [("matrix-1", Some("log-201")), ("not-actions", None), ("matrix-2", Some("log-202"))]);
