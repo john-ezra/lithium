@@ -389,4 +389,35 @@ esac
             assert_eq!(summaries(&thread), ["#7: checks passed"]);
         });
     }
+
+    #[test]
+    fn multiple_watched_pull_requests_on_one_thread_combine_into_one_wake() {
+        let directory = TestDirectory::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (daemon, thread, _, bin) = watching(&directory, quick()).await;
+            let caller = Caller { daemon: daemon.clone(), thread: thread.id() };
+            let second = json!({"url": "https://github.com/owner/repo/pull/8"});
+            (WATCH.call)(caller, second.as_object().unwrap().clone()).await.map_err(|failure| failure.message).unwrap();
+            let (_, mut events) = thread.subscribe().unwrap();
+
+            let failed =
+                json!({"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"});
+            std::fs::write(bin.join("pull.json"), pull("OPEN", &[failed], json!([]))).unwrap();
+            let mut memory = watch::Memory::default();
+            let now = watch::now();
+            watch::look(&daemon, &mut memory, watch::Scope::All, now).await;
+            turn_ends(&mut events).await;
+
+            assert_eq!(summaries(&thread), ["#7: checks failed; #8: checks failed"]);
+
+            let before = std::fs::read_to_string(bin.join("gh.log")).unwrap();
+            watch::look(&daemon, &mut memory, watch::Scope::Owed, now).await;
+            assert_eq!(std::fs::read_to_string(bin.join("gh.log")).unwrap(), before);
+
+            watch::look(&daemon, &mut memory, watch::Scope::All, now).await;
+            let after = std::fs::read_to_string(bin.join("gh.log")).unwrap();
+            assert_eq!(after.matches("api graphql").count(), before.matches("api graphql").count());
+        });
+    }
 }

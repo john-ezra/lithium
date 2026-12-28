@@ -149,31 +149,52 @@ impl Validators {
     pub(crate) async fn changed(&mut self, git: &Git, folder: &Path, target: &Target) -> Result<bool, String> {
         let root = format!("repos/{}/{}", target.owner, target.name);
         let pull = format!("{root}/pulls/{}", target.number);
+        let (pull_res, commit_res) = match self.head.as_deref() {
+            Some(head) => {
+                let (checks_path, statuses_path) = commit_paths(&root, head);
+                let (pull_res, checks_res, statuses_res) = tokio::join!(
+                    revalidate(git, folder, &target.host, &pull, self.pull.as_deref()),
+                    revalidate(git, folder, &target.host, &checks_path, self.checks.as_deref()),
+                    revalidate(git, folder, &target.host, &statuses_path, self.statuses.as_deref()),
+                );
+                (pull_res, Some((checks_res, statuses_res)))
+            }
+            None => (revalidate(git, folder, &target.host, &pull, self.pull.as_deref()).await, None),
+        };
         let mut changed = false;
-        if let Revalidation::Changed { etag, body } =
-            revalidate(git, folder, &target.host, &pull, self.pull.as_deref()).await?
-        {
+        let mut head_moved = false;
+        if let Revalidation::Changed { etag, body } = pull_res? {
             let said: Value =
                 serde_json::from_str(&body).map_err(|_| "GitHub CLI returned invalid JSON.".to_owned())?;
             let head = said["head"]["sha"].as_str().map(str::to_owned);
             if head != self.head {
                 (self.checks, self.statuses, self.head) = (None, None, head);
+                head_moved = true;
             }
             (self.pull, changed) = (etag, true);
         }
-        let Some(head) = self.head.clone() else { return Ok(changed) };
-        for (path, held) in [
-            (format!("{root}/commits/{head}/check-runs?per_page=100"), &mut self.checks),
-            (format!("{root}/commits/{head}/status?per_page=100"), &mut self.statuses),
-        ] {
-            if let Revalidation::Changed { etag, .. } =
-                revalidate(git, folder, &target.host, &path, held.as_deref()).await?
-            {
+        let Some(head) = self.head.as_deref() else { return Ok(changed) };
+        let (checks_res, statuses_res) = match commit_res {
+            Some(commit_res) if !head_moved => commit_res,
+            _ => {
+                let (checks_path, statuses_path) = commit_paths(&root, head);
+                tokio::join!(
+                    revalidate(git, folder, &target.host, &checks_path, self.checks.as_deref()),
+                    revalidate(git, folder, &target.host, &statuses_path, self.statuses.as_deref()),
+                )
+            }
+        };
+        for (result, held) in [(checks_res, &mut self.checks), (statuses_res, &mut self.statuses)] {
+            if let Revalidation::Changed { etag, .. } = result? {
                 (*held, changed) = (etag, true);
             }
         }
         Ok(changed)
     }
+}
+
+fn commit_paths(root: &str, head: &str) -> (String, String) {
+    (format!("{root}/commits/{head}/check-runs?per_page=100"), format!("{root}/commits/{head}/status?per_page=100"))
 }
 
 /// `iso` as GitHub writes a time, `2026-11-28T09:30:00Z`, to the second or finer, in UTC.
@@ -193,4 +214,83 @@ pub(super) fn millis(iso: &str) -> Option<u64> {
     let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
     u64::try_from(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + millis).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::TestDirectory;
+    use std::ffi::OsStr;
+
+    const GH: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+etag=""
+endpoint=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --header) shift; etag="$1" ;;
+    --hostname) shift ;;
+    --include|api) ;;
+    *) endpoint="$1" ;;
+  esac
+  shift
+done
+head=$(cat "$dir/head")
+pull_etag=$(cat "$dir/pull_etag")
+checks_etag=$(cat "$dir/checks_etag")
+status_etag=$(cat "$dir/status_etag")
+case "$endpoint" in
+  repos/owner/repo/pulls/7)
+    if [ "$etag" = "If-None-Match: $pull_etag" ]; then
+      printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1
+    fi
+    printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n{"head":{"sha":"%s"}}' "$pull_etag" "$head" ;;
+  "repos/owner/repo/commits/$head/check-runs?per_page=100")
+    if [ "$etag" = "If-None-Match: $checks_etag" ]; then
+      printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1
+    fi
+    printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n{}' "$checks_etag" ;;
+  "repos/owner/repo/commits/$head/status?per_page=100")
+    if [ "$etag" = "If-None-Match: $status_etag" ]; then
+      printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1
+    fi
+    printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n{}' "$status_etag" ;;
+  repos/owner/repo/commits/sha1/*)
+    printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1 ;;
+  *) exit 1 ;;
+esac
+"#;
+
+    #[tokio::test]
+    async fn validators_discard_old_head_etags_when_the_pull_request_moves_to_a_new_head() {
+        let directory = TestDirectory::new();
+        let bin = directory.beside("validators");
+        std::fs::create_dir_all(&bin).unwrap();
+        lithium_testing::program(&bin, "gh", GH);
+        let set = |name: &str, value: &str| std::fs::write(bin.join(name), value).unwrap();
+        set("head", "sha1");
+        set("pull_etag", "\"p1\"");
+        set("checks_etag", "\"c1\"");
+        set("status_etag", "\"s1\"");
+
+        let path = lithium_testing::path_with(&bin);
+        let git = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
+        let target = Target::of("github.com", "owner/repo", 7).unwrap();
+        let mut validators = Validators::default();
+
+        assert!(validators.changed(&git, &bin, &target).await.unwrap());
+        assert!(!validators.changed(&git, &bin, &target).await.unwrap());
+
+        set("checks_etag", "\"c2\"");
+        assert!(validators.changed(&git, &bin, &target).await.unwrap());
+        assert!(!validators.changed(&git, &bin, &target).await.unwrap());
+
+        // Moving to a new head must drop old-head validators and cache the new head's ETags.
+        set("head", "sha2");
+        set("pull_etag", "\"p2\"");
+        set("checks_etag", "\"c3\"");
+        set("status_etag", "\"s3\"");
+        assert!(validators.changed(&git, &bin, &target).await.unwrap());
+        assert!(!validators.changed(&git, &bin, &target).await.unwrap());
+    }
 }

@@ -11,8 +11,11 @@ use crate::git::actions::Scratch;
 use lithium_protocol::{PullRequestAddress, PullRequestSnapshot};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -333,6 +336,39 @@ pub(crate) async fn remote_host(git: &Git, folder: &Path) -> Option<String> {
     PullRequestAddress::valid_host(host).then(|| host.to_owned())
 }
 
+const NO_LINKED_FOLDER: &str = "No linked folder has this remote host and GitHub CLI is not signed in to it.";
+
+type AccessCells = HashMap<(String, PathBuf), Arc<OnceCell<bool>>>;
+
+/// Caches whether a folder can reach a host for one sweep, so concurrent tasks do not repeat the same check.
+#[derive(Clone, Default)]
+pub(crate) struct FolderAccess(Arc<Mutex<AccessCells>>);
+
+impl FolderAccess {
+    pub(crate) async fn folder_for_link(
+        &self,
+        git: &Git,
+        target: &Target,
+        folders: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<PathBuf, String> {
+        let mut seen = Vec::new();
+        for folder in folders {
+            if seen.contains(&folder) {
+                continue;
+            }
+            let cell = {
+                let mut held = self.0.lock().expect("folder access cache is consistent");
+                held.entry((target.host.clone(), folder.clone())).or_default().clone()
+            };
+            if *cell.get_or_init(|| target.allowed(git, &folder)).await {
+                return Ok(folder);
+            }
+            seen.push(folder);
+        }
+        Err(NO_LINKED_FOLDER.to_owned())
+    }
+}
+
 impl Target {
     /// `https://<host>/<owner>/<name>/pull/<number>`, with anything after.
     pub(crate) fn parse(url: &str) -> Option<Self> {
@@ -361,12 +397,17 @@ impl Target {
         git: &Git,
         folders: impl IntoIterator<Item = PathBuf>,
     ) -> Result<PathBuf, String> {
+        let mut seen = Vec::new();
         for folder in folders {
+            if seen.contains(&folder) {
+                continue;
+            }
             if self.allowed(git, &folder).await {
                 return Ok(folder);
             }
+            seen.push(folder);
         }
-        Err("No linked folder has this remote host and GitHub CLI is not signed in to it.".to_owned())
+        Err(NO_LINKED_FOLDER.to_owned())
     }
 
     pub(crate) async fn allowed(&self, git: &Git, folder: &Path) -> bool {

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
+use tokio::task::JoinSet;
 
 const LOG_PRINTED: usize = 16 * 1024 * 1024;
 
@@ -16,6 +17,10 @@ const LOG_TAIL_CHARS: usize = 32_000;
 
 /// Unless one is named, so that many fill no agent's context.
 const LOGS_READ: usize = 5;
+
+const CALLS_AT_ONCE: usize = 12;
+
+const NOT_ACTIONS_RERUN: &str = "This check is not a GitHub Actions job, so GitHub cannot re-run it.";
 
 pub(crate) enum LocateFailure {
     /// The thread's branch has none, or the folder is on no branch.
@@ -194,6 +199,8 @@ pub(crate) struct Check {
     pub(crate) url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) required: Option<bool>,
+    #[serde(skip)]
+    pub(crate) run_id: Option<u64>,
 }
 
 impl Check {
@@ -259,7 +266,7 @@ pub(super) const CHECK_FIELDS: &str = "
     ... on StatusContext { context state targetUrl description createdAt isRequired(pullRequestNumber: $number) }
     ... on CheckRun {
         name status conclusion detailsUrl startedAt completedAt isRequired(pullRequestNumber: $number)
-        checkSuite { workflowRun { event runNumber workflow { id name } } }
+        checkSuite { workflowRun { databaseId event runNumber workflow { id name } } }
     }";
 
 /// Its head comes from GitHub, never from anything kept, since an agent pins a merge to it.
@@ -470,6 +477,7 @@ struct CheckSuite {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct WorkflowRun {
+    database_id: Option<u64>,
     event: String,
     run_number: u64,
     workflow: Workflow,
@@ -541,6 +549,7 @@ pub(super) fn checks(contexts: &[Value]) -> Vec<Check> {
             description: check.description.clone(),
             url: check.details_url.clone().or_else(|| check.target_url.clone()),
             required: check.is_required,
+            run_id: run.and_then(|run| run.database_id).filter(|&id| id > 0),
         };
         let key = format!("{}\u{0}{name}", workflow.unwrap_or_default());
         match kept.iter_mut().find(|(held, _, _)| *held == key) {
@@ -906,6 +915,30 @@ fn job_of(url: Option<&str>) -> Option<String> {
     None
 }
 
+/// Returns the Actions workflow run id only when the check's URL belongs to `target`, so a cross-repository check
+/// falls back to GitHub's job endpoint instead of targeting another repository's run.
+fn run_id_of(check: &Check, target: &Target) -> Option<u64> {
+    let rest = check.url.as_deref()?.trim().strip_prefix("https://")?.split(['?', '#']).next()?;
+    let mut parts = rest.splitn(4, '/');
+    let (host, owner, name, tail) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let same_target = host.eq_ignore_ascii_case(&target.host)
+        && owner.eq_ignore_ascii_case(&target.owner)
+        && name.eq_ignore_ascii_case(&target.name);
+    if !same_target {
+        return None;
+    }
+    let mut tail = tail.split('/');
+    let url_run = match (tail.next(), tail.next(), tail.next(), tail.next(), tail.next()) {
+        (Some("actions"), Some("runs"), Some(run), Some("job" | "jobs"), Some(job))
+            if !job.is_empty() && job.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            run.parse::<u64>().ok().filter(|&id| id > 0)
+        }
+        _ => None,
+    };
+    check.run_id.filter(|&id| id > 0).or(url_run)
+}
+
 #[derive(Serialize)]
 pub(crate) struct Log {
     pub(crate) name: String,
@@ -923,35 +956,61 @@ pub(crate) async fn logs(
     named: bool,
     lines: usize,
 ) -> Result<Vec<Log>, String> {
-    let mut logs = Vec::new();
+    let mut ordered: Vec<Option<Log>> = (0..checks.len()).map(|_| None).collect();
+    let mut fetches: JoinSet<(usize, Log)> = JoinSet::new();
     for (index, check) in checks.into_iter().enumerate() {
-        let log = |log: Option<String>, truncated: bool, detail: Option<String>| Log {
-            name: check.name.clone(),
-            url: check.url.clone(),
-            log,
-            truncated,
-            detail,
-        };
         if !named && index >= LOGS_READ {
-            logs.push(log(None, false, Some("Not read, to keep the reply short. Ask for this check by name.".into())));
+            ordered[index] = Some(Log {
+                name: check.name,
+                url: check.url,
+                log: None,
+                truncated: false,
+                detail: Some("Not read, to keep the reply short. Ask for this check by name.".into()),
+            });
             continue;
         }
         let Some(job) = job_of(check.url.as_deref()) else {
             let why = "This check is not a GitHub Actions job, so GitHub holds no log for it.";
-            logs.push(log(None, false, Some(why.to_owned())));
+            ordered[index] = Some(Log {
+                name: check.name,
+                url: check.url,
+                log: None,
+                truncated: false,
+                detail: Some(why.to_owned()),
+            });
             continue;
         };
-        let path = format!("repos/{}/{}/actions/jobs/{job}/logs", target.owner, target.name);
-        match super::log(git, folder, &target.host, &path, LOG_PRINTED).await {
-            Ok(GhOutput { text, cut }) => {
-                let (tail, cut_tail) = tail(&text, lines);
-                let detail = cut.then(|| "The log is too large; this is from its start.".to_owned());
-                logs.push(log(Some(tail), cut_tail || cut, detail));
-            }
-            Err(failed) => logs.push(log(None, false, Some(missing_log(git, folder, target, &job, failed).await))),
+        if fetches.len() == CALLS_AT_ONCE
+            && let Some(Ok((done, log))) = fetches.join_next().await
+        {
+            ordered[done] = Some(log);
+        }
+        let (git, folder, target) = (git.clone(), folder.to_path_buf(), target.clone());
+        fetches.spawn(async move {
+            let path = format!("repos/{}/{}/actions/jobs/{job}/logs", target.owner, target.name);
+            let entry = match super::log(&git, &folder, &target.host, &path, LOG_PRINTED).await {
+                Ok(GhOutput { text, cut }) => {
+                    let (tail, cut_tail) = tail(&text, lines);
+                    let detail = cut.then(|| "The log is too large; this is from its start.".to_owned());
+                    Log { name: check.name, url: check.url, log: Some(tail), truncated: cut_tail || cut, detail }
+                }
+                Err(failed) => Log {
+                    name: check.name,
+                    url: check.url,
+                    log: None,
+                    truncated: false,
+                    detail: Some(missing_log(&git, &folder, &target, &job, failed).await),
+                },
+            };
+            (index, entry)
+        });
+    }
+    while let Some(ended) = fetches.join_next().await {
+        if let Ok((done, log)) = ended {
+            ordered[done] = Some(log);
         }
     }
-    Ok(logs)
+    Ok(ordered.into_iter().flatten().collect())
 }
 
 async fn missing_log(git: &Git, folder: &Path, target: &Target, job: &str, failed: String) -> String {
@@ -960,8 +1019,9 @@ async fn missing_log(git: &Git, folder: &Path, target: &Target, job: &str, faile
         let printed = rest(git, folder, &target.host, "GET", &path, None, super::PRINTED).await.ok()?;
         serde_json::from_str::<Value>(&printed.text).ok()
     };
-    let Some(run) = read(root.clone()).await else { return failed };
-    let annotations = read(format!("{root}/annotations?per_page=50")).await.unwrap_or_default();
+    let (run, annotations) = tokio::join!(read(root.clone()), read(format!("{root}/annotations?per_page=50")));
+    let Some(run) = run else { return failed };
+    let annotations = annotations.unwrap_or_default();
     let concluded = run["conclusion"].as_str().map(|conclusion| format!("; it concluded {conclusion}"));
     let mut lines = vec![format!("GitHub returned no log for this job{}.", concluded.unwrap_or_default())];
     lines.extend(
@@ -999,86 +1059,140 @@ impl Rerun {
     }
 }
 
+async fn rest_json(git: &Git, folder: &Path, host: &str, path: &str) -> Result<Value, String> {
+    let printed = rest(git, folder, host, "GET", path, None, super::PRINTED).await?;
+    json_of(&printed.text)
+}
+
+struct LocatedCheck {
+    check: Check,
+    job: Option<String>,
+    run: Option<Result<u64, String>>,
+}
+
 /// GitHub re-runs one job of a run at a time, so a run's failed jobs are re-run together only where they are just the
 /// ones chosen.
 pub(crate) async fn rerun(git: &Git, folder: &Path, target: &Target, checks: Vec<Check>) -> Result<Vec<Rerun>, String> {
     let root = format!("repos/{}/{}/actions", target.owner, target.name);
-    let read = |path: String| async move {
-        let printed = rest(git, folder, &target.host, "GET", &path, None, super::PRINTED).await?;
-        json_of(&printed.text)
-    };
     // Each check's job and the run it is of, or why it has none.
-    let mut located: Vec<(Check, Option<String>, Result<u64, String>)> = Vec::new();
-    for check in checks {
+    let mut located: Vec<LocatedCheck> = Vec::with_capacity(checks.len());
+    let mut lookups: JoinSet<(usize, Result<u64, String>)> = JoinSet::new();
+    for (index, check) in checks.into_iter().enumerate() {
         let job = job_of(check.url.as_deref());
         let run = match &job {
-            None => Err("This check is not a GitHub Actions job, so GitHub cannot re-run it.".to_owned()),
-            Some(job) => read(format!("{root}/jobs/{job}")).await.and_then(|job| {
-                job["run_id"]
-                    .as_u64()
-                    .ok_or_else(|| "This check is not a GitHub Actions job, so GitHub cannot re-run it.".to_owned())
-            }),
+            None => Some(Err(NOT_ACTIONS_RERUN.to_owned())),
+            Some(_) => run_id_of(&check, target).map(Ok),
         };
-        located.push((check, job, run));
+        let fallback = run.is_none().then(|| job.clone()).flatten();
+        located.push(LocatedCheck { check, job, run });
+        if let Some(job) = fallback {
+            if lookups.len() == CALLS_AT_ONCE
+                && let Some(Ok((done, run))) = lookups.join_next().await
+            {
+                located[done].run = Some(run);
+            }
+            let (git, folder, host, path) =
+                (git.clone(), folder.to_path_buf(), target.host.clone(), format!("{root}/jobs/{job}"));
+            lookups.spawn(async move {
+                let run = rest_json(&git, &folder, &host, &path)
+                    .await
+                    .and_then(|job| job["run_id"].as_u64().ok_or_else(|| NOT_ACTIONS_RERUN.to_owned()));
+                (index, run)
+            });
+        }
+    }
+    while let Some(ended) = lookups.join_next().await {
+        if let Ok((done, run)) = ended {
+            located[done].run = Some(run);
+        }
     }
     let mut runs: Vec<(u64, Vec<String>)> = Vec::new();
-    for (_, job, run) in &located {
-        if let (Some(job), Ok(run)) = (job, run) {
+    for entry in &located {
+        if let (Some(job), Some(Ok(run))) = (&entry.job, &entry.run) {
             match runs.iter_mut().find(|(held, _)| held == run) {
-                Some((_, jobs)) => jobs.push(job.clone()),
+                Some((_, jobs)) => {
+                    if !jobs.contains(job) {
+                        jobs.push(job.clone());
+                    }
+                }
                 None => runs.push((*run, vec![job.clone()])),
             }
         }
     }
-    let post =
-        |path: String| async move { rest(git, folder, &target.host, "POST", &path, None, super::PRINTED).await.err() };
     let mut outcomes: HashMap<String, Option<String>> = HashMap::new();
+    let mut rerunning: JoinSet<Vec<(String, Option<String>)>> = JoinSet::new();
     for (run, jobs) in runs {
-        if jobs.len() > 1 {
-            let failed = read(format!("{root}/runs/{run}/jobs?filter=latest&per_page=100")).await.ok();
-            let failed: Vec<String> = failed
-                .filter(|listed| {
-                    listed["total_count"].as_u64() == listed["jobs"].as_array().map(|jobs| jobs.len() as u64)
-                })
-                .map(|listed| {
-                    let jobs = listed["jobs"].as_array().cloned().unwrap_or_default();
-                    jobs.iter()
-                        .filter(|job| {
-                            matches!(
-                                job["conclusion"].as_str(),
-                                Some("failure" | "cancelled" | "timed_out" | "startup_failure")
-                            )
-                        })
-                        .filter_map(|job| job["id"].as_u64().map(|id| id.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if failed.len() == jobs.len() && jobs.iter().all(|job| failed.contains(job)) {
-                let outcome = post(format!("{root}/runs/{run}/rerun-failed-jobs")).await;
-                outcomes.extend(jobs.into_iter().map(|job| (job, outcome.clone())));
-                continue;
-            }
+        if rerunning.len() == CALLS_AT_ONCE
+            && let Some(Ok(done)) = rerunning.join_next().await
+        {
+            outcomes.extend(done);
         }
-        let (first, others) = jobs.split_first().expect("a run of at least one job");
-        outcomes.insert(first.clone(), post(format!("{root}/jobs/{first}/rerun")).await);
-        let one_at_a_time = "GitHub re-runs one job of a run at a time. Re-run this one after the other finishes.";
-        outcomes.extend(others.iter().map(|job| (job.clone(), Some(one_at_a_time.to_owned()))));
+        let (git, folder, host, root) = (git.clone(), folder.to_path_buf(), target.host.clone(), root.clone());
+        rerunning.spawn(async move { rerun_workflow(&git, &folder, &host, &root, run, jobs).await });
+    }
+    while let Some(ended) = rerunning.join_next().await {
+        if let Ok(done) = ended {
+            outcomes.extend(done);
+        }
     }
     Ok(located
         .into_iter()
-        .map(|(check, job, run)| {
+        .map(|LocatedCheck { check, job, run }| {
             let detail = match run {
-                Err(why) => Some(why),
-                Ok(_) => job.and_then(|job| outcomes.get(&job).cloned().flatten()),
+                Some(Err(why)) => Some(why),
+                Some(Ok(_)) => job.and_then(|job| outcomes.get(&job).cloned().flatten()),
+                None => Some(NOT_ACTIONS_RERUN.to_owned()),
             };
             Rerun { name: check.name, rerun: detail.is_none(), detail }
         })
         .collect())
 }
 
+async fn rerun_workflow(
+    git: &Git,
+    folder: &Path,
+    host: &str,
+    root: &str,
+    run: u64,
+    jobs: Vec<String>,
+) -> Vec<(String, Option<String>)> {
+    let post = |path: String| async move { rest(git, folder, host, "POST", &path, None, super::PRINTED).await.err() };
+    if jobs.len() > 1 {
+        let failed =
+            rest_json(git, folder, host, &format!("{root}/runs/{run}/jobs?filter=latest&per_page=100")).await.ok();
+        let failed: Vec<String> = failed
+            .filter(|listed| listed["total_count"].as_u64() == listed["jobs"].as_array().map(|jobs| jobs.len() as u64))
+            .map(|listed| {
+                let jobs = listed["jobs"].as_array().cloned().unwrap_or_default();
+                jobs.iter()
+                    .filter(|job| {
+                        matches!(
+                            job["conclusion"].as_str(),
+                            Some("failure" | "cancelled" | "timed_out" | "startup_failure")
+                        )
+                    })
+                    .filter_map(|job| job["id"].as_u64().map(|id| id.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if failed.len() == jobs.len() && jobs.iter().all(|job| failed.contains(job)) {
+            let outcome = post(format!("{root}/runs/{run}/rerun-failed-jobs")).await;
+            return jobs.into_iter().map(|job| (job, outcome.clone())).collect();
+        }
+    }
+    let (first, others) = jobs.split_first().expect("a run of at least one job");
+    let first_outcome = post(format!("{root}/jobs/{first}/rerun")).await;
+    let one_at_a_time = "GitHub re-runs one job of a run at a time. Re-run this one after the other finishes.";
+    std::iter::once((first.clone(), first_outcome))
+        .chain(others.iter().map(|job| (job.clone(), Some(one_at_a_time.to_owned()))))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::TestDirectory;
+    use std::ffi::OsStr;
 
     #[test]
     fn a_page_of_a_pull_requests_files_shows_each_files_change_and_says_which_github_gave_no_lines_of() {
@@ -1115,5 +1229,111 @@ mod tests {
         assert_eq!(more, None);
         let full = json!(vec![file("a.rs", "added", (0, 0), None); FILES_A_PAGE]).to_string();
         assert_eq!(listed_page(&full, 3).unwrap().1, Some(4));
+    }
+
+    const RERUN_GH: &str = r#"#!/bin/sh
+echo "$*" >> "$0.log"
+method="GET"
+endpoint=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --method) shift; method="$1" ;;
+    --hostname) shift ;;
+    --allow-escape-sequences|api) ;;
+    *) endpoint="$1" ;;
+  esac
+  shift
+done
+if [ "$method" = "POST" ]; then
+  printf '{}'; exit 0
+fi
+case "$endpoint" in
+  repos/owner/repo/actions/jobs/301)
+    printf '{"id":301,"run_id":101}\n' ;;
+  repos/owner/repo/actions/runs/100/jobs*)
+    printf '{"total_count":2,"jobs":[{"id":201,"conclusion":"failure"},{"id":202,"conclusion":"failure"}]}\n' ;;
+  repos/owner/repo/actions/jobs/201/logs)
+    printf 'log-201\n' ;;
+  repos/owner/repo/actions/jobs/202/logs)
+    printf 'log-202\n' ;;
+  *) exit 1 ;;
+esac
+"#;
+
+    #[tokio::test]
+    async fn rerun_uses_direct_run_ids_for_matching_target_checks_and_falls_back_otherwise() {
+        let directory = TestDirectory::new();
+        let bin = directory.beside("rerun");
+        std::fs::create_dir_all(&bin).unwrap();
+        lithium_testing::program(&bin, "gh", RERUN_GH);
+        let path = lithium_testing::path_with(&bin);
+        let git = Git::with_settings("/dev/null").with_variables(&[("PATH", OsStr::new(&path))]);
+        let target = Target::of("github.com", "owner/repo", 7).unwrap();
+
+        let parsed = checks(&[
+            json!({
+                "__typename": "CheckRun",
+                "name": "matrix-1",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/Owner/Repo/actions/runs/100/job/201",
+                "checkSuite": {"workflowRun": {"databaseId": 100, "event": "pull_request", "runNumber": 1, "workflow": {"id": "w1", "name": "CI"}}}
+            }),
+            json!({
+                "__typename": "StatusContext",
+                "context": "not-actions",
+                "state": "FAILURE",
+                "targetUrl": "https://ci.example/build/1"
+            }),
+            json!({
+                "__typename": "CheckRun",
+                "name": "fallback-job",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/owner/repo/runs/301"
+            }),
+            json!({
+                "__typename": "CheckRun",
+                "name": "matrix-2",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/owner/repo/actions/runs/100/job/202"
+            }),
+        ]);
+        assert!(serde_json::to_value(&parsed[0]).unwrap().get("runId").is_none());
+
+        // Cross-repository and cross-host URLs must never skip GitHub's job lookup.
+        let mut cross_repo = parsed[0].clone();
+        cross_repo.url = Some("https://github.com/other/repo/actions/runs/100/job/201".to_owned());
+        assert_eq!(run_id_of(&cross_repo, &target), None);
+        cross_repo.url = Some("https://other.example/owner/repo/actions/runs/100/job/201".to_owned());
+        assert_eq!(run_id_of(&cross_repo, &target), None);
+
+        let reruns = rerun(&git, &bin, &target, parsed.clone()).await.unwrap();
+        let summary: Vec<(&str, bool, Option<&str>)> =
+            reruns.iter().map(|entry| (entry.name.as_str(), entry.rerun, entry.detail.as_deref())).collect();
+        assert_eq!(
+            summary,
+            [
+                ("matrix-1", true, None),
+                ("not-actions", false, Some(NOT_ACTIONS_RERUN)),
+                ("fallback-job", true, None),
+                ("matrix-2", true, None),
+            ]
+        );
+        let calls = std::fs::read_to_string(bin.join("gh.log")).unwrap();
+        assert!(!calls.contains("actions/jobs/201"), "{calls}");
+        assert!(!calls.contains("actions/jobs/202"), "{calls}");
+        assert!(calls.contains("actions/jobs/301"), "{calls}");
+        assert!(calls.contains("actions/runs/100/rerun-failed-jobs"), "{calls}");
+        assert!(calls.contains("actions/jobs/301/rerun"), "{calls}");
+
+        let fetched =
+            logs(&git, &bin, &target, vec![parsed[0].clone(), parsed[1].clone(), parsed[3].clone()], true, 10)
+                .await
+                .unwrap();
+        let shown: Vec<(&str, Option<&str>)> =
+            fetched.iter().map(|entry| (entry.name.as_str(), entry.log.as_deref())).collect();
+        assert_eq!(shown, [("matrix-1", Some("log-201")), ("not-actions", None), ("matrix-2", Some("log-202"))]);
     }
 }
