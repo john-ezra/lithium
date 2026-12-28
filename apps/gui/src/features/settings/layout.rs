@@ -92,7 +92,7 @@ fn chart(columns: &[String], rows: &[ChartRow], cx: &App) -> Div {
 
 impl Settings {
     fn close(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        parts::icon_button("close-settings", Icon::Remove, "Close settings", None, cx)
+        parts::icon_button("close-settings", Icon::Remove, "Close settings", cx)
             .mr(-UNIT * 1.5)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Close)))
     }
@@ -203,12 +203,12 @@ impl Settings {
             page.name().to_owned()
         };
         let back = self.page.is_some().then(|| {
-            parts::icon_button("settings-back", Icon::Earlier, "Back", Some("esc".into()), cx).ml(-UNIT * 1.5).on_click(
-                cx.listener(|settings, _, window, cx| {
+            parts::icon_button("settings-back", Icon::Earlier, "Back", cx).ml(-UNIT * 1.5).on_click(cx.listener(
+                |settings, _, window, cx| {
                     let escape = Keystroke::parse("escape").expect("escape is a key");
                     settings.key(&escape, window, cx);
-                }),
-            )
+                },
+            ))
         });
         let mut head = bar().children(back);
         if let Some(remote) = self.remote {

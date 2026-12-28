@@ -37,15 +37,19 @@ pub const ALL_FIELDS: [Field; 9] = [
 /// Indexed from Sunday.
 pub const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-const TEXT_KEYS: &[Hint] = &[Hint::own("enter", "save"), Hint::own("↑↓", "field"), Hint::own("esc", "cancel")];
-const CHOICE_KEYS: &[Hint] =
-    &[Hint::own("enter", "save"), Hint::own("←→", "change"), Hint::own("↑↓", "field"), Hint::own("esc", "cancel")];
+const TEXT_KEYS: &[Hint] = &[Hint::control("enter", "save"), Hint::own("↑↓", "field"), Hint::control("esc", "cancel")];
+const CHOICE_KEYS: &[Hint] = &[
+    Hint::control("enter", "save"),
+    Hint::own("←→", "change"),
+    Hint::own("↑↓", "field"),
+    Hint::control("esc", "cancel"),
+];
 const DAY_KEYS: &[Hint] = &[
-    Hint::own("enter", "save"),
+    Hint::control("enter", "save"),
     Hint::own("←→", "day"),
     Hint::own("space", "on or off"),
     Hint::own("↑↓", "field"),
-    Hint::own("esc", "cancel"),
+    Hint::control("esc", "cancel"),
 ];
 
 impl Field {

@@ -10,19 +10,21 @@ On a new machine, choose **Start working on this machine**, **Form a group with 
 
 To sign in to Claude Code or Codex, choose **This machine** or a machine under **Remote machines** in Settings, then open **Accounts**. Use **Add or edit accounts** for another login. If a conversation needs you to sign in again, press `Leader a s` there. Your draft stays in place.
 
-Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings** and **Usage** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows the model, permissions, context size and live limits, then tasks and agents, linked PRs and issues, and loaded skills, with the keys for panes at the foot. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
+Both apps share three columns. **Projects** on the left lists folders and threads, newest activity first, with **Settings**, **Usage**, and **Shortcuts** at the foot. The center **workspace** holds your conversation and any panes beside it, and remembers each thread's layout. **Details** on the right shows the model, permissions, context size and live limits, then tasks and agents, linked PRs and issues, and loaded skills, with buttons for panes at the foot. Everything works from the keyboard, and clicks, drags, and right-clicks work everywhere too.
 
 In the desktop app, click outside a dialog to close it. If a confirmation is open, the click cancels just that confirmation.
 
 ## The leader key and shortcuts
 
-Both apps share one shortcut system built around a leader key: `Ctrl+Space` on Linux and Windows, `Ctrl+X` on macOS.
+Press and release **`Ctrl+Space`** on Linux and Windows or **`Ctrl+X`** on macOS. Pause to see the [shortcut menu](SHORTCUTS-TERMINAL.png). This first key is the *leader*. Click **Shortcuts** at the foot of Projects to open the same menu immediately. If Projects is hidden, right-click a pane header and choose **Show shortcuts**.
 
-Every command takes three steps. Tap and release the leader, press a letter for the thing to act on, then press a letter for the action. On Linux, starting a new thread is `Ctrl+Space`, then `t`, then `n`, written here as `Leader t n`. `Leader t r` renames a thread, `Leader g c` opens changes, and `Leader s q` quits. Directional pane actions end with an arrow, such as `Leader w s →` to split right.
+Choose **Keyboard shortcuts** with `k` to search by key or action. The [keys for the current view](KEYBOARD-SHORTCUTS.png) come first. For example, open the guide from Changes to find out how to comment on a line. Press `Esc` to return to your work, including an edit in an open dialog. Where the direct keys work, the menu also shows `Ctrl+K` for commands and `Ctrl+P` for search.
 
-Pause briefly after the leader to list all ten categories. Press a category letter and its actions appear under the project, thread, or pane they act on. Typing `Leader t` quickly and pausing there opens the Thread list straight away.
+To run a command, press the leader, a letter for the thing to act on, then a letter for the action. On Linux, starting a new thread is `Ctrl+Space`, then `t`, then `n`, written here as `Leader t n`. `Leader t r` renames a thread, `Leader g c` opens changes, and `Leader s q` quits. Directional pane actions end with an arrow, such as `Leader w s →` to split right.
 
-![The first leader list in the desktop app, showing the ten shortcut categories](SHORTCUTS-DESKTOP.png)
+Press one of the ten category letters and its actions appear under the project, thread, or pane they act on. Typing `Leader t` quickly and pausing there opens the Thread list straight away.
+
+![The shortcut menu in the desktop app, including Keyboard shortcuts, the command palette, and search](SHORTCUTS-DESKTOP.png)
 
 ![The Thread action list after pressing the leader and t, with unavailable actions dimmed](SHORTCUTS-DESKTOP-THREAD.png)
 
@@ -55,7 +57,7 @@ Use `Alt+Arrow` to focus a pane or column and `Ctrl+Alt+Arrow` to resize a pane.
 
 In the conversation, `Tab` reviews a waiting request and `Ctrl+V` attaches a clipboard image. In an empty pane, `/` lets you choose what to show.
 
-Press `Leader s k` at any time for the full key guide. If a Linux input method such as fcitx5 claims `Ctrl+Space`, free it there or change the leader in [custom keybindings](TECHNICAL.md#custom-keybindings), where you can also bind direct shortcuts of your own.
+Both `Leader k` and `Leader s k` open **Keyboard shortcuts**. If a Linux input method such as fcitx5 claims `Ctrl+Space`, free it there or change the leader in [custom keybindings](TECHNICAL.md#custom-keybindings), where you can also bind direct shortcuts of your own.
 
 ## Working with threads and agents
 

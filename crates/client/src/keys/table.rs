@@ -325,7 +325,7 @@ const LEADER: &str = if cfg!(target_os = "macos") { "ctrl+x" } else { "ctrl+spac
 /// In the order the palette lists them.
 #[rustfmt::skip]
 pub const COMMANDS: &[CommandEntry] = &[
-    direct(&[LEADER], unlisted(entry(Command::Leader, Owner::Shell, "terminal.leader", CommandPlace::Anywhere, "shortcuts", "Show shortcuts", &["leader"]))),
+    direct(&[LEADER], reaching(Reach::TERMINAL, unlisted(entry(Command::Leader, Owner::Shell, "terminal.leader", CommandPlace::Anywhere, "shortcuts", "Show shortcuts", &["leader"])))),
     direct(&["ctrl+k"], unlisted(entry(Command::Commands, Owner::Shell, "commandPalette.commands", CommandPlace::Anywhere, "commands", "Show commands", &["actions", "palette"]))),
     direct(&["ctrl+p"], unlisted(entry(Command::Palette, Owner::Shell, "commandPalette.toggle", CommandPlace::Anywhere, "search", "Search commands, projects, and threads", &[]))),
     entry(Command::Quit, Owner::Shell, "app.quit", CommandPlace::Anywhere, "quit", "Quit Lithium", &["quit", "exit", "close", "leave"]),
@@ -383,7 +383,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     reaching(Reach::PANES, first(entry(Command::UndoArrangement, Owner::Shell, "pane.undo", CommandPlace::PageOrList, "undo", "Undo pane arrangement", &["undo", "arrangement", "layout", "pane", "restore"]))),
     reaching(Reach::PANES, first(entry(Command::OpenIn, Owner::Shell, "pane.openIn", CommandPlace::PageOrList, "open in", "Open in a pane", &["open", "pane", "destination", "show", "contents"]))),
     reaching(Reach::TERMINAL, first(entry(Command::HidePane, Owner::Shell, "pane.hide", CommandPlace::PageOrList, "hide", "Hide terminal", &["hide", "terminal", "pane", "keep running"]))),
-    reaching(Reach::PANES, first(entry(Command::Resize, Owner::Shell, "pane.resize", CommandPlace::PageOrList, "resize", "Resize pane", &["resize", "pane", "edge", "size", "wider", "narrower", "taller", "shorter"]))),
+    reaching(Reach::PANES, first(entry(Command::Resize, Owner::Shell, "pane.resize", CommandPlace::PageOrList, "resize", "Resize pane with arrows", &["resize", "pane", "edge", "size", "wider", "narrower", "taller", "shorter"]))),
     direct(&["ctrl+alt+left"], reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Left), Owner::Shell, "pane.resizeLeft", CommandPlace::PageOrList, "resize", "Move pane edge left", &["resize", "pane", "edge", "narrower", "wider"])))),
     direct(&["ctrl+alt+right"], reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Right), Owner::Shell, "pane.resizeRight", CommandPlace::PageOrList, "resize", "Move pane edge right", &["resize", "pane", "edge", "narrower", "wider"])))),
     direct(&["ctrl+alt+up"], reaching(Reach::PANES, first(entry(Command::ResizePane(PaneDirection::Up), Owner::Shell, "pane.resizeUp", CommandPlace::PageOrList, "resize", "Move pane edge up", &["resize", "pane", "edge", "shorter", "taller"])))),
@@ -441,7 +441,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::JoinGroup, Owner::Dialog(DialogKind::Machines), "machines.joinGroup", CommandPlace::PageOrList, "join group", "Join an existing group", &["pair", "join a group", "connect"])),
     first(entry(Command::CreatePairingLink, Owner::Dialog(DialogKind::Machines), "machines.createPairingLink", CommandPlace::PageOrList, "create pairing link", "Create pairing link", &["pairing code", "local network", "invite"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Updates, Owner::Dialog(DialogKind::Settings), "settings.updates", CommandPlace::PageOrList, "updates", "Check for updates", &["update", "upgrade", "version", "release", "lithium"]))),
-    entry(Command::Keys, Owner::Shell, "keybindings.toggle", CommandPlace::Anywhere, "keys", "Show keys", &["keys", "keybindings", "shortcuts", "help"]),
+    entry(Command::Keys, Owner::Shell, "keybindings.toggle", CommandPlace::Anywhere, "keys", "Keyboard shortcuts", &["keys", "keybindings", "shortcuts", "help", "show keys"]),
 ];
 
 pub fn entry_of(command: Command) -> &'static CommandEntry {

@@ -8,16 +8,16 @@ use crate::confirm::Confirm;
 use crate::feature::{Answer, Confirmation, Context, Feature, Keyed, Model};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line};
 use crate::frame::Room;
-use crate::keys_line::{self, Line, NamedKeys};
+use crate::keys_line::{Line, NamedKeys};
 use lithium_client::beside;
 use lithium_client::commands::terminal::TerminalAt;
 use lithium_client::daemons::{Daemons, NotSent, Ticket};
 use lithium_client::data::{TerminalEvent, TerminalNumber, TerminalSize, Thread, ThreadId};
-use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Reach, Scroll};
+use lithium_client::keys::{Command, Hint, Reach, Scroll};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::response::Response;
 use lithium_client::response::terminal::TerminalResponse;
-use lithium_client::terminal_pane::{self, BarKeys, Said, Session, Typing};
+use lithium_client::terminal_pane::{self, Said, Session, Typing};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
 use opentui::prelude::*;
@@ -284,19 +284,16 @@ impl TerminalPage {
         emulator.write(osc(10, theme.foreground) + &osc(11, theme.background) + &osc(12, theme.cursor));
     }
 
-    pub fn draw(&self, app: &App, folder: &str, thread: &Thread, down: Option<&str>, keys: &BarKeys, lit: bool) {
+    pub fn draw(&self, app: &App, folder: &str, thread: &Thread, down: Option<&str>, several: bool, lit: bool) {
         let theme = app.theme();
         // `None` while its pane waits for room or for the daemon to open it.
         let session = self.shown.as_ref().map(|shown| &shown.session);
         let asking = beside::asking(thread, down.is_some());
         let word = terminal_pane::bar_word(session, down, asking, thread.terminal_hint(self.number));
         let name = self.name();
-        let named = |plain| {
-            let parts = terminal_pane::bar_parts(&word, session, down.is_some(), asking, keys, plain);
-            parts.into_iter().map(|part| (part.said(), part.key)).collect::<Vec<_>>()
-        };
-        let said = |parts: &[(String, Option<(String, Command)>)]| {
-            parts.iter().map(|(part, _)| part.as_str()).collect::<Vec<_>>().join(" · ")
+        let named = |plain| terminal_pane::bar_parts(&word, session, down.is_some(), asking, several, plain);
+        let said = |parts: &[terminal_pane::BarPart]| {
+            parts.iter().map(|part| part.words.as_str()).collect::<Vec<_>>().join(" · ")
         };
         let width = usize::from(self.room.width());
         // The 4 is the bar's margins and a gap.
@@ -307,23 +304,10 @@ impl TerminalPage {
             (false, false) => (theme.surface, theme.muted),
         };
         let parts = plain.unwrap_or_else(|| named(false));
-        let said = said(&parts);
-        let (mut keys, mut at) = (Vec::new(), 0);
-        for (part, key) in &parts {
-            keys.extend(key.as_ref().map(|(key, _)| at..at + key.len()));
-            at += part.len() + " · ".len();
-        }
-        // The bar's margins.
-        let status = cut_end(app, &said, width.saturating_sub(2));
+        let status = cut_end(app, &said(&parts), width.saturating_sub(2));
         let wide = columns(app, &status);
-        let pressed =
-            parts.iter().map(|(part, key)| (part.as_str(), key.as_ref().map(|(_, command)| Click::Command(*command))));
+        let pressed = parts.iter().map(|part| (part.words.as_str(), part.command.map(Click::Command)));
         self.named.show(vec![Line::of(app, 0, pressed, wide)]);
-        // Keys are not lit on the warning's fill, where only one color reads.
-        let (quiet, lit) = match asking {
-            true => (foreground, vec![Span::from(status.clone())]),
-            false => (theme.muted, keys_line::lit_in(&status, &said, &keys, foreground)),
-        };
         let room = width.saturating_sub(4 + wide);
         let folder = one_line(app, folder);
         // `2..`: a column of the folder and the ellipsis that marks the cut.
@@ -333,7 +317,7 @@ impl TerminalPage {
         };
         self.bar.bg(background);
         self.title.fg(foreground).set_text(title);
-        self.status.fg(quiet).set_text(lit);
+        self.status.fg(if asking { foreground } else { theme.muted }).set_text(status);
         let (said, color) = match session.and_then(Session::said) {
             Some(Said { text, fault: true }) => (one_line(app, &text), theme.error),
             Some(Said { text, fault: false }) => (text, theme.muted),
@@ -398,8 +382,8 @@ impl CompanionPane for TerminalPage {
     }
 
     /// Its keys are its shell's.
-    fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here", Vec::new())
+    fn keys(&self) -> Vec<Hint> {
+        Vec::new()
     }
 
     fn kind(&self) -> Reach {
@@ -441,25 +425,8 @@ impl CompanionPane for TerminalPage {
     fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
         let Some(thread) = model.thread_shown() else { return };
         let folder = one_line(app, &folder_as_shown(&thread.folder, self.home.as_deref()));
-        // Named as they act in the terminal, whether it has the keys or not.
-        let works = |command| drawing.works(command);
-        let bindings = drawing.keys.borrow();
-        let context = KeyContext {
-            terminal_focus: true,
-            terminal_open: true,
-            turn: thread.running_turn.is_some(),
-            ..KeyContext::default()
-        };
-        let key = |command| {
-            bindings.effective(command, |key| {
-                bindings.typed(key, CommandPlace::Page, |other| Some(other == command || works(other)), &context)
-                    == KeyResolution::Runs(command)
-            })
-        };
-        let keys =
-            BarKeys { back: key(Command::Terminal), close: key(Command::ClosePane), several: drawing.terminals > 1 };
         let down = model.down(model.on()).or_else(|| (!model.reachable()).then_some(page_bar::REFRESHING));
-        TerminalPage::draw(self, app, &folder, &thread, down, &keys, model.has_keys());
+        TerminalPage::draw(self, app, &folder, &thread, down, drawing.terminals > 1, model.has_keys());
     }
 
     fn released(&mut self, around: &mut PaneSurroundings) {

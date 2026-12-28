@@ -274,17 +274,7 @@ impl<K> Session<K> {
     }
 }
 
-/// The keys a terminal's bar names, by the bindings in force.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BarKeys {
-    pub back: Option<String>,
-    pub close: Option<String>,
-    /// Whether other terminals show beside it, which its back key hides with it.
-    pub several: bool,
-}
-
-/// What the terminal's bar says at its right: how it stands, then its keys. `down` is the word for its machine's link
-/// where that is down, and `asking` whether its thread asks the user something, which its back key answers.
+/// The status at the right of the terminal's bar. `down` names a lost connection and `asking` a pending request.
 pub fn bar_word<K>(session: Option<&Session<K>>, down: Option<&str>, asking: bool, hint: TerminalHint) -> String {
     match (session.map(|session| &session.stage), down) {
         (_, Some(down)) => down.to_owned(),
@@ -296,47 +286,38 @@ pub fn bar_word<K>(session: Option<&Session<K>>, down: Option<&str>, asking: boo
     }
 }
 
-/// One part of the bar's right: what is said, or a key with what it does.
+/// The status or a button beside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BarPart {
-    pub key: Option<(String, Command)>,
+    pub command: Option<Command>,
     pub words: String,
 }
 
-impl BarPart {
-    /// As the bar says it, the key first.
-    pub fn said(&self) -> String {
-        match &self.key {
-            Some((key, _)) => format!("{key} {}", self.words),
-            None => self.words.clone(),
-        }
-    }
-}
-
-/// The parts of the bar's right: in full where they fit, and else `plain` false, in short. The close key is named
-/// only while the shell may run and its daemon can be told.
+/// On a narrow pane the same buttons have shorter labels. Only offer to end a shell its daemon can still reach.
 pub fn bar_parts<K>(
     word: &str,
     session: Option<&Session<K>>,
     down: bool,
     asking: bool,
-    keys: &BarKeys,
+    several: bool,
     plain: bool,
 ) -> Vec<BarPart> {
-    let back = match (asking, plain, keys.several) {
+    let back = match (asking, plain, several) {
         (true, true, _) => "answer in thread",
         (true, false, _) => "answer",
         (false, true, false) => "hide terminal",
         (false, true, true) => "hide terminals",
         (false, false, _) => "hide",
     };
-    let keyed =
-        |key: &String, command, words: &str| BarPart { key: Some((key.clone(), command)), words: words.to_owned() };
-    let back = keys.back.as_ref().map(|key| keyed(key, Command::Terminal, back));
-    let runs = session.is_some_and(Session::may_run) && !down;
-    let close = keys.close.as_ref().filter(|_| runs);
-    let close = close.map(|key| keyed(key, Command::ClosePane, if plain { "close terminal" } else { "close" }));
-    [Some(BarPart { key: None, words: word.to_owned() }), back, close].into_iter().flatten().collect()
+    let mut parts = vec![
+        BarPart { command: None, words: word.to_owned() },
+        BarPart { command: Some(Command::Terminal), words: back.to_owned() },
+    ];
+    if session.is_some_and(Session::may_run) && !down {
+        let close = if plain { "close terminal" } else { "close" };
+        parts.push(BarPart { command: Some(Command::ClosePane), words: close.to_owned() });
+    }
+    parts
 }
 
 #[cfg(test)]

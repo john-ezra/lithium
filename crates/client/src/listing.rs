@@ -18,7 +18,8 @@ pub const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads wil
 pub const NO_THREADS: &str = "No threads yet";
 
 /// The buttons at the foot of the list, in order, each with the command a click runs.
-pub const BUTTONS: [(&str, Command); 2] = [("Settings", Command::Settings), ("Usage", Command::Usage)];
+pub const BUTTONS: [(&str, Command); 3] =
+    [("Settings", Command::Settings), ("Usage", Command::Usage), ("Shortcuts", Command::Leader)];
 
 /// An empty list can mean the hub has not been able to send its catalogue yet.
 pub fn empty_projects(group: Option<&lithium_protocol::MachinesListed>) -> &'static [&'static str] {

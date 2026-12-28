@@ -1,6 +1,6 @@
-//! What the leader reaches, for every app: the leader, then a thing, then what to do to it. The first list holds the
-//! things and nothing else. Each thing's list holds its actions, and a few of the pane's lead to a list of the ways
-//! to do one. An action shared by several things has the same letter under each: `n` new, `r` rename, `d` delete, `j`
+//! The leader opens a list of things and a way straight to Keyboard shortcuts. Each thing's list holds its
+//! actions. Some pane actions open a further list of directions.
+//! An action shared by several things has the same letter under each: `n` new, `r` rename, `d` delete, `j`
 //! next, `k` previous. The keybindings file moves an action by naming its place, as `leader p d`.
 
 use super::key::Key;
@@ -264,6 +264,8 @@ pub fn places() -> Vec<(Vec<Key>, Command)> {
     for thing in THINGS {
         under(thing, &[], &mut places);
     }
+    // Leave the guide under Settings as well, so existing sequences keep working.
+    places.push((vec![Key::parse("k").expect("the key for the guide")], Command::Keys));
     places
 }
 
@@ -283,7 +285,8 @@ mod tests {
         let apart = |command| matches!(command, Leader | TerminalScroll(_) | ResizePane(_));
         for entry in COMMANDS {
             let placed = places.iter().filter(|(_, command)| *command == entry.command).count();
-            assert_eq!(placed, usize::from(!apart(entry.command)), "{} is placed that often", entry.name);
+            let expected = if entry.command == Command::Keys { 2 } else { usize::from(!apart(entry.command)) };
+            assert_eq!(placed, expected, "{} is placed that often", entry.name);
         }
         for (at, (keys, command)) in places.iter().enumerate() {
             let plain = |key: &Key| {

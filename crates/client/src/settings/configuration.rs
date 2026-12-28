@@ -548,7 +548,7 @@ impl<T: Copy + Eq> AgentSettings<T> {
                 lines.push(choice(
                     Action::Instructions(i),
                     &fit.one_line(name),
-                    if chosen { "Selected · Enter to clear" } else { "Select" },
+                    if chosen { "Clear selection" } else { "Select" },
                     chosen,
                 ));
             }

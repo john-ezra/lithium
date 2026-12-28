@@ -223,7 +223,7 @@ pub fn earlier(count: usize) -> String {
 pub const PREVIOUS: &str = "‹";
 pub const NEXT: &str = "›";
 
-/// What the keys line says the keys do over a picture shown large, under its heading in the keys view.
+/// The keys available while viewing a picture at full size.
 pub const LARGE_KEYS: &str = "Here, over the image";
 
 /// A set of pictures looked through large, one at a time: the arrows go round the set, and a draft's image can be
@@ -287,7 +287,7 @@ impl Large {
     /// The keys it names, the most useful first.
     pub fn hints(&self) -> Vec<Hint> {
         let step = self.several().then_some(Hint::own("←→", "previous or next"));
-        let remove = self.draft.then_some(Hint::own("backspace", "remove image"));
+        let remove = self.draft.then_some(Hint::control("backspace", "remove image"));
         step.into_iter().chain(remove).chain([Hint::own("esc", "close")]).collect()
     }
 }

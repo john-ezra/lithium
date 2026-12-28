@@ -11,7 +11,7 @@ mod source;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, BarChoice, BarPart, Heard, KeyState, PaneBar, View, Word};
-use crate::keys::{self, Command, Hint, entry_of};
+use crate::keys::{self, Command, Hint};
 use crate::look::MARGIN;
 use crate::parts;
 use crate::selecting;
@@ -320,10 +320,7 @@ impl View for Viewer {
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
-        let bindings = keys::bindings(cx);
-        let [find, threads, next] = [Command::Find, Command::Threads, Command::NextPane]
-            .map(|command| bindings.hint(command, entry_of(command).hint, |_| true));
-        viewer::hints(&self.standing(cx), find, threads, next)
+        viewer::hints(&self.standing(cx))
     }
 
     /// The file named from its thread's folder where it is inside it, and its machine where that is another than the
@@ -356,8 +353,9 @@ impl View for Viewer {
             turns.then(|| BarChoice { values: [named(true), named(false)], in_force: usize::from(!standing.source) });
         let said = Standing { previews: standing.previews && !turns, ..standing };
         let status = viewer::status(read, &said, on.as_deref(), down);
-        let parts = (!status.is_empty()).then(|| BarPart { key: None, words: status.clone(), short: status });
-        Some(PaneBar { title: Some(title), parts: parts.into_iter().collect(), choice, ..PaneBar::default() })
+        let find = (standing.searchable && !standing.finding).then(|| BarPart::action(Command::Find, "Find"));
+        let parts = find.into_iter().chain(BarPart::status(status)).collect();
+        Some(PaneBar { title: Some(title), parts, choice, ..PaneBar::default() })
     }
 
     /// Source is the first of the two the bar offers, and the one clicked is never the one that shows.

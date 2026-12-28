@@ -253,9 +253,9 @@ impl Accounts {
     fn keys_now(&self) -> Vec<Hint> {
         if let Some((AccountPrompt::Edit(ask, _), typed)) = &self.asking {
             return vec![
-                Hint::own("enter", ask.submit(typed.trim().is_empty())),
-                Hint::own("esc", "cancel"),
-                Hint::own("ctrl+u", "clear"),
+                Hint::control("enter", ask.submit(typed.trim().is_empty())),
+                Hint::control("esc", "cancel"),
+                Hint::control("ctrl+u", "clear"),
             ];
         }
         let mut keys = self

@@ -184,7 +184,7 @@ impl Approval {
     /// The keys of the approval as it stands.
     pub fn hints(&self) -> Vec<Hint> {
         match self.writing {
-            true => vec![Hint::own("enter", "send denial"), Hint::own("esc", "back")],
+            true => vec![Hint::control("enter", "send denial"), Hint::control("esc", "back")],
             false => confirm::KEYS.to_vec(),
         }
     }
@@ -217,8 +217,8 @@ pub fn load_failed(why: &str) -> String {
 /// and else pages through them, with Ctrl+PageUp, where they are longer than their room.
 pub fn paging_hints(cut_short: bool, longer: bool) -> Vec<Hint> {
     match (cut_short, longer) {
-        (true, _) => vec![Hint::own("ctrl+pagedown", "load")],
-        (false, true) => vec![Hint::own("ctrl+pageup", "back"), Hint::own("ctrl+pagedown", "more")],
+        (true, _) => vec![Hint::control("ctrl+pagedown", "load")],
+        (false, true) => vec![Hint::control("ctrl+pageup", "back"), Hint::control("ctrl+pagedown", "more")],
         (false, false) => Vec::new(),
     }
 }
@@ -241,7 +241,7 @@ pub const PRIVATE_ENDED: &str = "This request has ended or the machine is offlin
 pub const PASTE_SECRET: &str = "Paste or type the secret";
 
 /// The keys of a private request that asks for a secret.
-pub const SECRET_KEYS: [Hint; 2] = [Hint::own("enter", "save"), Hint::own("esc", "decline")];
+pub const SECRET_KEYS: [Hint; 2] = [Hint::control("enter", "save"), Hint::control("esc", "decline")];
 
 /// The choices of a private request that asks for no secret, the safe one first.
 pub const PRIVATE_CHOICES: [&str; 2] = ["Decline", "Approve"];

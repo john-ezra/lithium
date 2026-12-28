@@ -19,7 +19,7 @@ use crate::shown::PageContents;
 use crate::theme::RIGHT;
 use lithium_client::beside::{self, Pressed};
 use lithium_client::daemons::Ticket;
-use lithium_client::keys::{Command, Hint, Keys, Owner, PageLayer, Reach, ThreadPane, entry_of};
+use lithium_client::keys::{Command, Hint, Owner, PageLayer, Reach, ThreadPane, entry_of};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::unsent::DraftOf;
 use opentui::input::KeyEvent;
@@ -35,7 +35,6 @@ pub struct ChildPane {
     /// What its conversation is made in, wherever that shows.
     lane: Room,
     shows: Shows,
-    keys: Rc<RefCell<Keys>>,
     clicks: Clicks,
 }
 
@@ -45,12 +44,12 @@ enum Shows {
 }
 
 impl ChildPane {
-    pub fn new(app: &App, id: ThreadAt, keys: &Rc<RefCell<Keys>>, clicks: &Clicks) -> Self {
+    pub fn new(app: &App, id: ThreadAt, clicks: &Clicks) -> Self {
         let lane = Room::new(0, 0);
-        let reading = Reading::new(app, lane.clone(), KeysLine::new(keys, clicks), clicks, beside::OPENING.to_owned());
+        let reading = Reading::new(app, lane.clone(), KeysLine::new(clicks), clicks, beside::OPENING.to_owned());
         let view = View::new(app).column().child(&reading.view).visible(false);
-        let (keys, clicks) = (keys.clone(), clicks.clone());
-        Self { view, id, room: Room::new(0, 0), lane, shows: Shows::Reading(reading), keys, clicks }
+        let clicks = clicks.clone();
+        Self { view, id, room: Room::new(0, 0), lane, shows: Shows::Reading(reading), clicks }
     }
 
     /// The page a side chat shows on, once its thread is held and so known to be one.
@@ -105,9 +104,8 @@ impl ChildPane {
         match &mut self.shows {
             Shows::Reading(reading) if !side_chat => reading.show(conversation),
             _ => {
-                let named = || KeysLine::new(&self.keys, &self.clicks);
                 let shown = PageContents::Thread(conversation);
-                let page = Page::new(app, shown, self.room.clone(), self.lane.clone(), &self.clicks, named);
+                let page = Page::new(app, shown, self.room.clone(), self.lane.clone(), &self.clicks);
                 self.view.clear();
                 self.view.add(&page.view);
                 self.shows = Shows::SideChat(Box::new(page));
@@ -117,7 +115,7 @@ impl ChildPane {
 
     /// Why its thread could not be opened, while it waits. What was typed for it is the library's to keep.
     pub fn unopened(&mut self, app: &App, said: String) {
-        let named = KeysLine::new(&self.keys, &self.clicks);
+        let named = KeysLine::new(&self.clicks);
         let reading = Reading::new(app, self.lane.clone(), named, &self.clicks, said);
         self.view.clear();
         self.view.add(&reading.view);
@@ -206,15 +204,15 @@ impl CompanionPane for ChildPane {
     }
 
     /// A side chat's page names the page's keys; what Escape does past them is the pane's.
-    fn keys(&self) -> (&'static str, Vec<Hint>) {
+    fn keys(&self) -> Vec<Hint> {
         match &self.shows {
-            Shows::Reading(reading) => ("Here, in the agent's pane", reading.named.all()),
+            Shows::Reading(reading) => reading.named.all(),
             Shows::SideChat(page) => {
                 let mut hints = page.named.all();
                 if !hints.iter().any(|hint| hint.key == "esc") {
                     hints.push(Hint::own("esc", "close"));
                 }
-                ("Here, in the side chat", hints)
+                hints
             }
         }
     }
@@ -299,14 +297,6 @@ impl Feature for ChildPane {
             Shows::Reading(reading) => reading.conversation.as_ref()?.borrow().why_not(app, command, beside),
             Shows::SideChat(_) if command == Command::AddToChat => Some(beside::NOT_ADDED),
             Shows::SideChat(page) => page.feature(command, |feature| feature.why_not(app, command, beside))?,
-        }
-    }
-
-    fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        let beside = &model.for_thread(self.id);
-        match (entry_of(command).owner, &self.shows) {
-            (Owner::Conversation, _) => self.conversation()?.borrow().hint(app, command, beside),
-            _ => self.available(app, command, model).then(|| entry_of(command).hint),
         }
     }
 
@@ -448,9 +438,8 @@ impl Reading {
                     held: true,
                     away: conversation.away_from_end(),
                     scrolls: conversation.scrolls(),
-                    steps: conversation.has_steps(),
                 });
-                beside::hints(doing, |command, does| drawing.hint(command, does))
+                beside::hints(doing)
             }
         };
         // Drawing fits the conversation to its rows.

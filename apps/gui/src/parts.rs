@@ -5,7 +5,7 @@
 //! - [`icon`] and [`small_icon`]: a line icon, named by its job in [`Icon`]. [`leading`] stands one before words
 //!   that may run to several lines.
 //! - [`keys`], [`keys_on`] and [`keys_wide`]: a run of keys, each chord in a chip, and how wide the run is drawn.
-//! - [`hint`] and [`hint_wide`]: a key and what it does, as a keys line names them.
+//! - [`hint`]: a key and what it does, for the shortcuts menu.
 //! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
 //! - [`pill`] and [`pill_wide`]: a few words in an outline.
 //! - [`tag`]: a word that has to be seen, in its tone on a tint of it.
@@ -129,16 +129,11 @@ pub fn keys_wide(chords: &str, window: &Window, cx: &App) -> Pixels {
     wide + CHIP_GAP * count.saturating_sub(1) as f32
 }
 
-/// A key and what it does, as a keys line names them: its chips, then the words as an [`aside`], which give way
+/// A key and what it does in the shortcuts menu: its chips, then the words as an [`aside`], which give way
 /// where room runs out.
 pub fn hint(chords: &str, does: impl Into<SharedString>, cx: &App) -> Div {
     let does = aside(does, cx).min_w_0().truncate();
     div().min_w_0().flex().items_center().gap(HINT_GAP).child(keys(chords, cx)).child(does)
-}
-
-/// How wide [`hint`] draws that key and those words, with all the room they want.
-pub fn hint_wide(chords: &str, does: &str, window: &Window, cx: &App) -> Pixels {
-    keys_wide(chords, window, cx) + HINT_GAP + aside_wide(does, window, cx)
 }
 
 /// What is said beside something: of a pane beside its title, of a key beside its chip. Small, in the note tone.
@@ -177,6 +172,14 @@ pub fn pill_wide(words: &str, marked: bool, window: &Window, cx: &App) -> Pixels
     aside_wide(words, window, cx) + mark + (PILL_SIDE + HAIRLINE) * 2.
 }
 
+/// The room at each side of a button's label.
+const BUTTON_SIDE: Pixels = px(10.);
+
+/// The width of a quiet text-only [`button`].
+pub fn button_wide(words: &str, window: &Window, cx: &App) -> Pixels {
+    aside_wide(words, window, cx) + (BUTTON_SIDE + HAIRLINE) * 2.
+}
+
 /// How strongly the button of a value in force is filled, of the fill of the one Enter takes.
 const IN_FORCE: f32 = 0.5;
 
@@ -192,7 +195,7 @@ pub fn button(lit: impl Into<Lit>, cx: &App) -> Div {
     let button = div()
         .flex_none()
         .h(UNIT * 6.5)
-        .px(UNIT * 2.5)
+        .px(BUTTON_SIDE)
         .flex()
         .items_center()
         .gap(UNIT)
@@ -379,8 +382,7 @@ pub fn float_head() -> Div {
     div().flex_none().px(look::MARGIN).pt(UNIT * 3.).rounded_t(round::FLOAT - HAIRLINE)
 }
 
-/// The foot of a [`float`], where its keys are named: ruled off, on a ground a step apart, and its lower corners
-/// rounded to lie inside the float's own, a hairline in from them.
+/// The shortcut menu's footer sits inside the panel's rounded corners.
 pub fn float_foot(cx: &App) -> Div {
     let tones = Look::global(cx).tones;
     div()
@@ -393,8 +395,8 @@ pub fn float_foot(cx: &App) -> Div {
         .rounded_b(round::FLOAT - HAIRLINE)
 }
 
-/// The shade blocks clicks on the window beneath it. The whole panel, including its empty space and footer,
-/// blocks clicks on the shade.
+/// The shade blocks clicks on the window beneath it. The whole panel, including its empty space, blocks clicks
+/// on the shade.
 pub fn shade(id: &'static str, panel: impl IntoElement + InteractiveElement, cx: &App) -> Stateful<Div> {
     let scrim = Look::global(cx).tones.scrim;
     div().id(id).occlude().absolute().inset_0().bg(scrim).flex().justify_center().items_start().child(panel.occlude())

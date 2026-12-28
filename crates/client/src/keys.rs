@@ -8,15 +8,12 @@ mod focus;
 pub mod guide;
 mod key;
 mod leader;
-pub mod line;
 pub mod map;
 mod route;
 mod table;
 mod when;
 
-pub use focus::{
-    Answers, Column, Layer, PageLayer, PaneKeys, Reaches, Stack, ThreadPane, returns_to_thread, takes_keys_in_panes,
-};
+pub use focus::{Answers, Column, Layer, PageLayer, PaneKeys, Reaches, Stack, ThreadPane, returns_to_thread};
 pub use key::{Key, KeyCode, Modifiers, Press, Shortcut, Steps};
 pub use leader::Listed;
 pub use route::{Hears, Routed, Shown, can_review, for_the_list, held_enter, key_runs, key_shown, led, route, works};
@@ -52,7 +49,7 @@ pub struct Keys {
 }
 
 /// Removes a waiting message being edited, or stops the turn that asks a question: a key of those two views' own,
-/// which each names on its keys line.
+/// listed with the other keys of the current view.
 pub const DISCARD: &str = "ctrl+g";
 
 const MOST_RULES: usize = 256;
@@ -177,12 +174,13 @@ impl Keys {
 
     /// The command's latest key that `resolves` says runs it, as a press would, including conditional rules and
     /// where the keys are.
-    pub fn effective(&self, command: Command, resolves: impl Fn(Shortcut) -> bool) -> Option<String> {
+    fn effective(&self, command: Command, resolves: impl Fn(Shortcut) -> bool) -> Option<Shortcut> {
         self.bindings
             .iter()
             .rev()
             .filter(|binding| binding.command == command)
-            .find_map(|binding| resolves(binding.key).then(|| self.label(binding.key)))
+            .map(|binding| binding.key)
+            .find(|&key| resolves(key))
     }
 
     /// Each key that runs the command and that no later rule, for a command that works now where the two meet, takes
@@ -219,11 +217,6 @@ impl Keys {
     pub fn key_of(&self, command: Command, works: impl Fn(Command) -> bool) -> Option<String> {
         self.bound(command, works).map(|bound| bound.key)
     }
-
-    pub fn hint(&self, command: Command, does: &'static str, works: impl Fn(Command) -> bool) -> Option<Hint> {
-        let key = self.key_of(command, works)?;
-        Some(Hint::command(command, key, does))
-    }
 }
 
 /// A key that runs a command, as shown, with the `when` its rule was written with.
@@ -233,27 +226,33 @@ pub struct BoundKey {
     pub when: Option<String>,
 }
 
-/// A key and what it does, as a keys line names it.
+/// A key in the guide for the current view.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hint {
     pub key: Cow<'static, str>,
     pub does: &'static str,
-    /// `None` for a key of the view's own, which no command in the table runs.
-    pub command: Option<Command>,
     /// For a view's own action with a place under the leader: its key pressed on its own, which runs it, and that
     /// place.
     pub local_sequence: Option<(Key, Steps)>,
+    /// The action needs a button of its own for a mouse user.
+    control: bool,
 }
 
 impl Hint {
     pub const NEWLINE: Self = Self::own("shift+enter", "new line");
 
     pub const fn own(key: &'static str, does: &'static str) -> Self {
-        Self { key: Cow::Borrowed(key), does, command: None, local_sequence: None }
+        Self { key: Cow::Borrowed(key), does, local_sequence: None, control: false }
     }
 
-    pub fn command(command: Command, key: String, does: &'static str) -> Self {
-        Self { key: key.into(), does, command: Some(command), local_sequence: None }
+    pub const fn control(key: &'static str, does: &'static str) -> Self {
+        let mut hint = Self::own(key, does);
+        hint.control = true;
+        hint
+    }
+
+    pub fn is_control(&self) -> bool {
+        self.control
     }
 
     /// A view's own action that the leader reaches too, at `led`: a thing's letter and a letter no command of the
@@ -261,18 +260,12 @@ impl Hint {
     pub fn local(key: &'static str, led: &'static str, does: &'static str) -> Self {
         let steps: Option<Vec<Key>> = led.split(' ').map(Key::parse).collect();
         let steps = steps.and_then(|steps| Steps::new(&steps)).expect("a place under the leader");
-        Self { local_sequence: Some((Key::parse(key).expect("a local shortcut"), steps)), ..Self::own(key, does) }
+        Self { local_sequence: Some((Key::parse(key).expect("a local shortcut"), steps)), ..Self::control(key, does) }
     }
 
     /// The key a click on the hint presses.
     pub fn pressed(&self) -> Option<Key> {
         self.local_sequence.map(|(key, _)| key).or_else(|| Key::parse(&self.key))
-    }
-}
-
-impl std::fmt::Display for Hint {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{} {}", self.key, self.does)
     }
 }
 

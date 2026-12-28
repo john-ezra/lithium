@@ -9,7 +9,7 @@
 use super::{Threads, WORDS_FROM, current_draft};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Remark};
-use crate::keys::{self, Command, entry_of};
+use crate::keys::{Command, entry_of};
 use crate::listing::Listed;
 use crate::look::{self, EMPHASIS, Look, ROW, SMALL, SMALL_LINE, UNIT, one_line};
 use crate::parts::{self, Icon, Lit};
@@ -108,8 +108,7 @@ impl Threads {
     /// there: a new thread started from the page starts in the page's project, as its key starts it.
     fn button(&self, drawn: Icon, command: Command, cx: &mut Context<Self>) -> Stateful<Div> {
         let entry = entry_of(command);
-        let key = keys::bindings(cx).key_of(command, |other| other == command);
-        parts::icon_button(entry.hint, drawn, entry.hint, key, cx)
+        parts::icon_button(entry.name, drawn, entry.title, cx)
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -285,7 +284,7 @@ impl Threads {
                 };
                 let terminal = (stands == ThreadStanding::TerminalOpen).then(|| {
                     let open = div().id(("terminal", nth)).flex_none().child(parts::small_icon(Icon::Terminal, quiet));
-                    open.tooltip(parts::tip(TERMINAL_OPEN, None::<String>))
+                    open.tooltip(parts::tip(TERMINAL_OPEN))
                 });
                 // How it stands in a word too, where there is room for words, and always of a thread that asks.
                 let asks = stands == ThreadStanding::In(ThreadState::Asking);
@@ -301,7 +300,7 @@ impl Threads {
                 let counts = (!counts.is_empty()).then(|| {
                     let words = running_badge(activity.tasks, activity.commands, false);
                     let run = div().id(("running", nth)).flex_none().flex().items_center().gap(UNIT * 1.5);
-                    run.children(counts).tooltip(parts::tip(words, None::<String>))
+                    run.children(counts).tooltip(parts::tip(words))
                 });
                 let kept = listing::kept(&thread.place, now);
                 let pulls = thread.pull_request.map(pull_requests_word);

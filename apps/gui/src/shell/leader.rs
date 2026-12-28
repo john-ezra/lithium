@@ -28,7 +28,7 @@ const BETWEEN: Pixels = px(16.);
 
 /// What the list takes of the window's height beside its rows: the room about them, its heading and its foot, and
 /// what is left under it.
-const BESIDE: Pixels = px(144.);
+const BESIDE: Pixels = px(112.);
 
 /// The keys pressed since the leader, until one of them runs something.
 pub(super) struct Led {
@@ -63,12 +63,12 @@ impl Shell {
             return false;
         };
         if !repeat {
-            self.begin_leader(leader, window, cx);
+            self.begin_leader(leader, false, window, cx);
         }
         true
     }
 
-    pub(super) fn begin_leader(&mut self, leader: Key, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn begin_leader(&mut self, leader: Key, at_once: bool, window: &mut Window, cx: &mut Context<Self>) {
         // The list of commands leaves the leader to what it was shown over.
         let commands = super::DialogKind::Search;
         let seen = Seen { shell: self, window, cx, under_dialog: false };
@@ -87,7 +87,7 @@ impl Shell {
             }
         }
         self.tell_all(Heard::Word(&Word::Led), window, cx);
-        self.await_key(leader, Vec::new(), from_commands, false, cx);
+        self.await_key(leader, Vec::new(), from_commands, at_once, cx);
     }
 
     /// Waits for the next key after those pressed, showing their list once the pause is over, or at once where the
@@ -283,7 +283,15 @@ impl Shell {
             })
             .collect();
 
-        let keys = controls.iter().map(|(key, does)| parts::hint(key, does.clone(), cx));
+        let keys = controls.into_iter().enumerate().map(|(at, row)| {
+            let hint = parts::hint(&row.keys, row.title, cx).id(("leader-control", at));
+            match row.press {
+                Some(key) => hint.cursor_pointer().on_click(cx.listener(move |shell, _, window, cx| {
+                    shell.follow_leader(&Press::of(key), window, cx);
+                })),
+                None => hint,
+            }
+        });
         let panel = parts::float(cx)
             .id("leader-list")
             .min_w(NARROWEST + MARGIN * 2.)

@@ -149,7 +149,11 @@ impl Settings {
             }
             None if self.configuration.input.is_some() => self.named.row(
                 app,
-                vec![Hint::own("enter", "confirm"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")],
+                vec![
+                    Hint::control("enter", "confirm"),
+                    Hint::control("esc", "cancel"),
+                    Hint::control("ctrl+u", "clear"),
+                ],
                 width,
             ),
             None => self.named.row(app, hints.collect(), width),

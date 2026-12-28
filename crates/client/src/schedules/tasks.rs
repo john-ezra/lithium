@@ -15,22 +15,22 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 const KEYS: &[Hint] = &[
-    Hint::own("n", "new task"),
-    Hint::own("r", "run now"),
-    Hint::own("p", "pause"),
-    Hint::own("d", "delete"),
+    Hint::control("n", "new task"),
+    Hint::control("r", "run now"),
+    Hint::control("p", "pause"),
+    Hint::control("d", "delete"),
     Hint::own("esc", "back"),
     Hint::own("↑↓", "choose"),
 ];
 const PAUSED_KEYS: &[Hint] = &[
-    Hint::own("n", "new task"),
-    Hint::own("r", "run now"),
-    Hint::own("p", "resume"),
-    Hint::own("d", "delete"),
+    Hint::control("n", "new task"),
+    Hint::control("r", "run now"),
+    Hint::control("p", "resume"),
+    Hint::control("d", "delete"),
     Hint::own("esc", "back"),
     Hint::own("↑↓", "choose"),
 ];
-const EMPTY_KEYS: &[Hint] = &[Hint::own("n", "new task"), Hint::own("esc", "back")];
+const EMPTY_KEYS: &[Hint] = &[Hint::control("n", "new task"), Hint::own("esc", "back")];
 
 /// The buttons of a deletion asked first, the safe one first.
 pub const DELETE_CHOICES: [&str; 2] = ["Keep", "Delete"];

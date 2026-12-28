@@ -723,7 +723,11 @@ impl Dialog for Settings {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in Settings", self.named.all())
+        let mut hints = self.named.all();
+        if self.asking.as_ref().is_some_and(|asking| matches!(asking.act, Act::Manage(Manage::Install(_)))) {
+            hints.push(Hint::own("pgup pgdn", "scroll"));
+        }
+        ("Here, in Settings", hints)
     }
 
     fn opened_by(&self) -> Option<Command> {
@@ -959,12 +963,6 @@ impl Feature for Settings {
             Command::AddToMachine => !model.starting() && model.project_to_add().is_some(),
             _ => !model.starting(),
         }
-    }
-
-    /// The archive's keys name only what acts on what it shows.
-    fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        let named = model.listed() != Some(Listed::Archive) && self.available(app, command, model);
-        named.then(|| lithium_client::keys::entry_of(command).hint)
     }
 
     /// Asks for the models of what it names while it shows, as only those are named, and a provider may start its

@@ -207,7 +207,7 @@ impl Stands {
         }
     }
 
-    /// What Enter does, as the keys line names it, where it sends.
+    /// What Enter does where it sends.
     pub fn enter(&self) -> Option<&'static str> {
         let word = match () {
             () if self.resumes() => "resume",

@@ -131,7 +131,7 @@ impl Rewind {
         self.said.set_text(said.join("\n")).height(u16::try_from(said.len()).unwrap_or(u16::MAX));
         let keys = match &self.confirming {
             Some(choice) => choice.draw(app, &self.named, width, height.saturating_sub(1)),
-            None => self.named.asked(app, &rewind::KEYS, width),
+            None => self.named.row(app, rewind::KEYS.to_vec(), width),
         };
         self.keys.set_text(keys);
         let room = height.saturating_sub(self.named.rows());

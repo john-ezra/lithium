@@ -4,7 +4,7 @@
 use super::Request;
 use crate::feature::Ask;
 use crate::features::message_box::inset;
-use crate::keys::{self, Command};
+use crate::keys::Command;
 use crate::look::{EMPHASIS, HAIRLINE, LINE, Look, MARGIN, ROW, SMALL, TEXT, UNIT, one_line, round};
 use crate::parts::{self, Edge, Icon, Lit};
 use crate::preferences;
@@ -53,13 +53,7 @@ fn waiting(request: &Request, review: &Review, thread: &Thread, cx: &mut Context
         (None, Some((_, _, title))) => format!("{PRIVATE_REQUEST} · {}", one_line(title)),
         (None, None) => return None,
     };
-    let action = match request.reachable(cx) {
-        false => parts::aside("offline", cx),
-        true => match keys::bindings(cx).key_of(Command::Review, |command| command == Command::Review) {
-            Some(key) => parts::hint(&key.to_string(), "review", cx),
-            None => parts::aside("Review", cx),
-        },
-    };
+    let action = parts::aside(if request.reachable(cx) { "Review" } else { "offline" }, cx);
     // It fills the surface, so its ground under the pointer is rounded to lie inside the surface's edge.
     let line = div()
         .id("review")
@@ -172,7 +166,7 @@ fn heading(call: &Call, questions: &[Question], asker: Option<String>, cx: &Cont
     Some(line.children(lead).children(tabs).child(review))
 }
 
-/// Each choice as a row, the key that marks it in a chip before it, a box ticked or not where the question takes
+/// Each choice as a row with a box ticked or not where the question takes
 /// several and a check after the one picked where it takes one, its description under it, and last the row of the
 /// user's own answer. The row marked is lit as the one the keys are on. A click on a row marks it, and on the marked
 /// one picks it.
@@ -186,9 +180,7 @@ fn choices(request: &Request, call: &Call, question: &Question, cx: &mut Context
         .map(|(at, row)| {
             let lit = if mark == Some(at) { Lit::Marked } else { Lit::No };
             let ink = lit.ink(cx);
-            // A digit marks a row, and there are nine of them.
-            let number = (at + 1).to_string();
-            let number = if at < 9 { parts::keys_on(&number, lit, cx) } else { parts::aside(number, cx) };
+            let number = parts::aside(format!("{}.", at + 1), cx).text_color(lit.note(cx));
             let (text, description, chosen) = match row {
                 Row::Choice(choice) => {
                     let choice_at = *choice;

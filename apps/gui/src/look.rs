@@ -32,7 +32,7 @@ pub const LINE: Pixels = px(20.);
 /// stand.
 pub const READING: Pixels = px(14.);
 pub const READING_LINE: Pixels = px(22.);
-/// Notes and labels: the keys line, what is said beside a title, the words in a pill. One step under [`TEXT`], and
+/// Notes and labels: what is said beside a title, the words in a pill. One step under [`TEXT`], and
 /// how far apart its lines stand.
 pub const SMALL: Pixels = px(12.);
 pub const SMALL_LINE: Pixels = px(18.);

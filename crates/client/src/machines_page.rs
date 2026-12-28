@@ -1371,7 +1371,11 @@ impl<T: Copy + Eq> MachinesPage<T> {
     /// The keys the page names now, but while it asks to confirm, when the app names the keys of its choices.
     pub fn hints(&self) -> Vec<Hint> {
         if self.asking.is_some() {
-            return vec![Hint::own("enter", "next"), Hint::own("esc", "cancel"), Hint::own("ctrl+u", "clear")];
+            return vec![
+                Hint::control("enter", "next"),
+                Hint::control("esc", "cancel"),
+                Hint::control("ctrl+u", "clear"),
+            ];
         }
         if self.opened == Some(Destination::Add) {
             return self.flow_hints();
@@ -1412,9 +1416,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
             };
             keys.extend(action.map(|action| Hint::own("enter", action)));
             if self.origin != Origin::Connection {
-                keys.extend([Hint::own("p", "paste link"), Hint::own("a", "named link")]);
+                keys.extend([Hint::control("p", "paste link"), Hint::control("a", "named link")]);
             }
-            keys.push(Hint::own("r", "refresh"));
+            keys.push(Hint::control("r", "refresh"));
         }
         keys.extend(MOVE_KEYS.iter().cloned());
         keys

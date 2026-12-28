@@ -203,7 +203,7 @@ fn single_uppercase(character: char) -> char {
     }
 }
 
-/// As the keys line, the palette, and the keys view show it, such as `ctrl+shift+k` or `alt+esc`, which
+/// As the palette and Keyboard shortcuts show it, such as `ctrl+shift+k` or `alt+esc`, which
 /// [`Key::parse`] reads back.
 impl fmt::Display for Key {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

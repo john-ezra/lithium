@@ -246,12 +246,6 @@ pub(super) fn runs_over_the_list(entry: &CommandEntry) -> bool {
     columns || entry.reach.holds(Reach::LIST)
 }
 
-/// Whether the command can take a key while a pane has the keys: one run anywhere, or one whose key reaches a kind of
-/// pane. A pane names only keys such a command runs.
-pub fn takes_keys_in_panes(entry: &CommandEntry) -> bool {
-    Ahead::Anywhere.holds(entry) || entry.reach.meets(Reach::PANES)
-}
-
 /// A pane beside the thread's, as the keys see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PaneKeys {

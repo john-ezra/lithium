@@ -420,14 +420,13 @@ impl<T> Default for Updates<T> {
 /// How long after an interface opens it checks the group for updates, where the user chose that it does.
 pub const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
 
-/// What the page says of the machines the check as the interface opened found an update for, with `key`, which opens
-/// Updates: in full, and in short where the full words do not fit.
-pub fn found(machines: usize, key: &str) -> (String, String) {
+/// The result of the startup check and the path to Updates, in full and in short.
+pub fn found(machines: usize, path: &str) -> (String, String) {
     let full = match machines {
-        1 => format!("Update available for 1 machine · {key}"),
-        n => format!("Updates available for {n} machines · {key}"),
+        1 => format!("Update available for 1 machine · {path}"),
+        n => format!("Updates available for {n} machines · {path}"),
     };
-    (full, format!("Updates ({machines}) · {key}"))
+    (full, format!("Updates ({machines}) · {path}"))
 }
 
 impl<T: Copy + Eq> Updates<T> {

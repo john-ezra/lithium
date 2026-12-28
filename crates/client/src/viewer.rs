@@ -329,29 +329,25 @@ fn scroll(is: &impl Fn(&str) -> bool) -> Option<Does> {
     Some(Does::Scroll(scroll))
 }
 
-/// The viewer's keys, the most useful first, with the table's `find`, `threads` and `next` pane keys where the app
-/// has them.
-pub fn hints(standing: &Standing, find: Option<Hint>, threads: Option<Hint>, next: Option<Hint>) -> Vec<Hint> {
+/// The viewer's local keys. The guide lists commands such as Find separately.
+pub fn hints(standing: &Standing) -> Vec<Hint> {
     let read = standing.read;
     let hints = match standing.finding {
         true => vec![
-            Some(Hint::own("esc", "end find")),
-            Some(Hint::own("enter", "next")),
-            Some(Hint::own("shift+enter", "previous")),
+            Some(Hint::control("esc", "end find")),
+            Some(Hint::control("enter", "next")),
+            Some(Hint::control("shift+enter", "previous")),
             read.then(|| Hint::own("↑↓", "scroll")),
         ],
         false => vec![
             Some(Hint::own("esc", "close")),
-            standing.previews.then(|| Hint::own("p", if standing.source { "preview" } else { "source" })),
+            standing.previews.then(|| Hint::control("p", if standing.source { "preview" } else { "source" })),
             standing
                 .previewing()
-                .then(|| Hint::own("w", if standing.readable { "full width" } else { "readable width" })),
+                .then(|| Hint::control("w", if standing.readable { "full width" } else { "readable width" })),
             read.then(|| Hint::own("↑↓", "scroll")),
-            find.filter(|_| read && standing.searchable),
-            standing.edits.then(|| Hint::own("e", "editor")),
-            Some(Hint::own("r", "read again")),
-            threads,
-            next,
+            standing.edits.then(|| Hint::control("e", "editor")),
+            Some(Hint::control("r", "read again")),
         ],
     };
     hints.into_iter().flatten().collect()

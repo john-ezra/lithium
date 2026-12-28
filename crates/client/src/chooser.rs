@@ -58,7 +58,7 @@ const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), 
 pub const STAR: &str = "ctrl+f";
 
 pub fn favorite_hint(starred: bool) -> Hint {
-    Hint::own(STAR, if starred { "unstar" } else { "star" })
+    Hint::control(STAR, if starred { "unstar" } else { "star" })
 }
 
 /// Whether what is typed finds the model, listed by the agent shown as `agent`: each word typed starts a word of the
@@ -936,7 +936,7 @@ impl Chooser {
         }
     }
 
-    /// The keys it takes, as the keys line names them.
+    /// The keys it takes.
     pub fn hints(&self, models: &impl Models) -> Vec<Hint> {
         let mut keys = if matches!(self.shows, Shows::Effort) && self.cursor.is_none() {
             vec![Hint::own("esc", "back")]
