@@ -59,7 +59,7 @@ impl Settings {
         let fit = TerminalFit { app, inside };
         let detail = self.project_title(held);
         let title = match () {
-            _ if let Some(choice) = self.switching => match choice {
+            _ if let Some((choice, _)) = self.switching => match choice {
                 Choice::Proxies(_) => "Proxies".to_owned(),
                 Choice::Accounts(_) => "Launch options".to_owned(),
                 Choice::Writer => "Writer".to_owned(),
@@ -383,9 +383,7 @@ impl Settings {
                         row.bg(theme.highlight_bg);
                     }
                     layout.value(app, &row, item, value, on, focused);
-                    if let Some(mark) = item.mark
-                        && (focused || matches!(self.at, Some(Mark::Section(_))))
-                    {
+                    if let Some(mark) = item.mark {
                         self.window.row(&row, mark);
                     }
                 }

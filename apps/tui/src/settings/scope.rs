@@ -59,7 +59,6 @@ impl Settings {
 
     pub(super) fn activate(&mut self, mark: Mark, model: &Model) -> Option<SettingsChoice> {
         self.remote = None;
-        self.at = Some(mark);
         let mut page = match mark {
             Mark::Setting(section, _) | Mark::Section(section) => section,
             Mark::Act(_) => return None,
@@ -99,6 +98,7 @@ impl Settings {
         if self.page.is_some() {
             self.navigation.input.set_value("");
         }
+        self.at = Some(mark);
         let choice = self.activate(mark, model);
         self.chose(choice)
     }
@@ -124,14 +124,16 @@ impl Settings {
             DialogKind::Writer => Choice::Writer,
             _ => return false,
         };
-        self.switching = Some(choice);
+        self.switching = Some((choice, self.page));
         self.page.get_or_insert(Section::Remote);
         self.open_switcher(machine);
         true
     }
 
     pub(super) fn resume_editor(&mut self) -> Option<SettingsChoice> {
-        let choice = match self.switching.take()? {
+        let (editor, previous) = self.switching.take()?;
+        self.page = previous;
+        let choice = match editor {
             Choice::Accounts(_) => Choice::Accounts(self.target()),
             Choice::Proxies(_) => Choice::Proxies(self.target()),
             other => other,
@@ -139,9 +141,6 @@ impl Settings {
         self.cursor = Some(Act::Chose(choice));
         if let Choice::Open(section) = choice {
             return self.visit(section);
-        }
-        if matches!(self.at, Some(Mark::Setting(_, Act::Chose(Choice::Proxies(_))))) {
-            self.page = None;
         }
         Some(SettingsChoice::Act(Act::Chose(choice)))
     }
