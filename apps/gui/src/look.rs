@@ -83,6 +83,9 @@ pub const SMALL_ICON: Pixels = px(14.);
 /// The most a line of the page runs: about ninety characters, as the terminal interface's lane of a hundred columns holds
 /// within its margins.
 pub const LANE: Pixels = px(760.);
+/// How readily what is said beside a name gives way to the name where the two do not fit a line: its share of
+/// what the two give up, to the name's one.
+pub const GIVES_WAY: f32 = 1000.;
 
 /// How round a corner is, by what it is the corner of. Nothing is rounder than what floats.
 pub mod round {

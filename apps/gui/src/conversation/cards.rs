@@ -11,7 +11,8 @@ use crate::look::{EMPHASIS, LINE, Look, SMALL, SMALL_LINE, TEXT, UNIT, one_line}
 use crate::parts::{self, Icon, Lit};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement, Styled,
+    div, px,
 };
 use lithium_client::agents::task_name;
 use lithium_client::conversation::words;
@@ -56,7 +57,11 @@ fn stands(task: &Task) -> ThreadStanding {
     }
 }
 
-/// Clicked, the card opens the thread the task runs in, where it is known.
+/// The least of a task's name that shows, however long what says how it stands: about eight letters.
+const NAME_LEAST: Pixels = px(64.);
+
+/// Clicked, the card opens the thread the task runs in, where it is known. Its name takes the room its head has left,
+/// and is cut where that runs out; where even its least does not fit, what says how the task stands is cut too.
 fn card(task: &Task, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyElement {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
@@ -68,25 +73,24 @@ fn card(task: &Task, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyEl
     let runs_on = words::runs_on(task, model, machine.as_deref(), one_line);
     let detail = words::card_detail(task, one_line);
     let lit = drawing.lit(Mark::Card(task.id));
-    // On the fill of the one the keys are on, every word is in the foreground, as a row's are.
-    let (name, quiet, note) = match lit {
-        Lit::Marked => (colors.foreground, colors.foreground, colors.foreground),
-        _ => (tones.rest, colors.muted, tones.note),
-    };
+    // On the fill of the one the keys are on, its words are in the foreground and its notes in what reads there, as
+    // a row's are.
+    let (name, note) = (lit.ink(cx), lit.note(cx));
+    let quiet = if lit == Lit::Marked { colors.foreground } else { colors.muted };
     let opens = child.map(|_| parts::small_icon(Icon::Folded, note));
     let head = parts::card_head(cx)
         .child(parts::mark(stands(task), cx))
         .child(
             div()
-                .min_w_0()
+                .flex_1()
+                .min_w(NAME_LEAST)
                 .truncate()
                 .text_size(TEXT)
                 .font_weight(EMPHASIS)
                 .text_color(name)
                 .child(one_line(task_name(task))),
         )
-        .child(div().flex_1())
-        .child(div().flex_none().text_color(note).child(words::card_standing(task, drawing.now)))
+        .child(div().min_w_0().truncate().text_color(note).child(words::card_standing(task, drawing.now)))
         .children(opens);
     let about = div().text_size(SMALL).line_height(SMALL_LINE).text_color(note).child(runs_on);
     let detail = (!detail.is_empty())

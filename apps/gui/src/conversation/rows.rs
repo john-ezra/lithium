@@ -12,8 +12,8 @@ use super::folding::Folding;
 use super::gallery;
 use crate::find_line::marked;
 use crate::look::{
-    self, CODE, EMPHASIS, HAIRLINE, ICON, INSET, LINE, Look, MARGIN, READING_CODE, SMALL, SMALL_CODE, SMALL_LINE, TEXT,
-    UNIT, one_line, round,
+    self, CODE, EMPHASIS, GIVES_WAY, HAIRLINE, ICON, INSET, LINE, Look, MARGIN, READING_CODE, SMALL, SMALL_CODE,
+    SMALL_LINE, TEXT, UNIT, one_line, round,
 };
 use crate::parts::{self, Icon, Lit, ROW_SIDE, ROW_WORDS};
 use crate::pictures::Pictures;
@@ -195,7 +195,7 @@ pub(super) fn foot(waiting: &[Waiting], drawing: &Drawing, cx: &mut Context<Conv
             .then(|| div().text_size(SMALL).line_height(SMALL_LINE).text_color(quiet).child(waiting.word));
         message(Lit::No, waiting.edited, cx)
             .text_color(muted)
-            .children(waiting.sent_by.clone().map(|sender| sent_by(sender, cx)))
+            .children(waiting.sent_by.clone().map(|sender| sent_by(sender, Lit::No, cx)))
             .children((!waiting.said.is_empty()).then(|| div().child(waiting.said.clone())))
             .children(carried)
             .children(word)
@@ -248,9 +248,10 @@ fn body(
             note(words::wake(thread, item.id, one_line).unwrap_or_default(), None, cx).into_any_element()
         }
         ItemKind::UserMessage => {
-            let sender = words::sent_by(thread, item, one_line).map(|sender| sent_by(sender, cx));
+            let lit = drawing.lit(Mark::Message(item.id));
+            let sender = words::sent_by(thread, item, one_line).map(|sender| sent_by(sender, lit, cx));
             let typed = comments::shown(&item.text);
-            message(drawing.lit(Mark::Message(item.id)), false, cx)
+            message(lit, false, cx)
                 .children(sender)
                 .children((!typed.is_empty()).then(|| div().child(found_in(typed, item.id, drawing, cx))))
                 .children(attached(item, drawing, cx))
@@ -275,7 +276,7 @@ fn body(
             let row = row.children(opened.then(|| line.opened()));
             let whole = said.filter(|_| opened).map(|said| {
                 // The view takes its words' tone itself: given a style, it follows none its container sets.
-                let thought = read(markdown_view(said, gallery::Images::none()), cx)
+                let thought = read(markdown_view(said, gallery::Images::none()), Lit::No, cx)
                     .text_color(colors.muted)
                     .code_block_actions(|block, _, cx| code::across(code::head(language(block), None::<Div>, cx)));
                 div().pl(ROW_WORDS).pt(UNIT).pb(UNIT * 2.).text_size(TEXT).line_height(LINE).child(thought)
@@ -297,22 +298,24 @@ fn body(
         }
         ItemKind::Wake | ItemKind::Interruption | ItemKind::Compaction | ItemKind::Cleared | ItemKind::Switched => {
             let said = words::note(item, one_line).unwrap_or_else(|| item.text.clone());
-            note(said, None, cx).text_color(tones.note).children(attached(item, drawing, cx)).into_any_element()
+            let carried = div().px(INSET).children(attached(item, drawing, cx));
+            div().child(note(said, None, cx).text_color(tones.note)).child(carried).into_any_element()
         }
     }
 }
 
-/// What is said over a message no person typed into the thread.
-fn sent_by(sender: String, cx: &App) -> Div {
-    div().text_size(SMALL).line_height(SMALL_LINE).italic().text_color(Look::global(cx).tones.note).child(sender)
+/// What is said over a message no person typed into the thread, the message lit as `lit`.
+fn sent_by(sender: String, lit: Lit, cx: &App) -> Div {
+    div().text_size(SMALL).line_height(SMALL_LINE).italic().text_color(lit.note(cx)).child(sender)
 }
 
 /// The room between two paragraphs of what is read, as the kit takes it.
 const PARAGRAPHS: Rems = rems(0.625);
 
 /// The Markdown of a reply or a thought as the look reads it: paragraphs a little apart, code in a line of text on a
-/// chip, a block of code as a card, a list's marks and a quote quiet, and a table in a block's corners.
-fn read(view: TextView, cx: &App) -> TextView {
+/// chip, a block of code as a card, a list's marks and a quote quiet, and a table in a block's corners. `lit` is how
+/// what it is read in is lit, whose fill its quiet marks have to read on.
+fn read(view: TextView, lit: Lit, cx: &App) -> TextView {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
     let chip = HighlightStyle { background_color: Some(tones.chosen), ..HighlightStyle::default() };
@@ -327,7 +330,7 @@ fn read(view: TextView, cx: &App) -> TextView {
     let code = StyleRefinement::default().px(UNIT * 1.25).rounded(round::CHIP).text_size(READING_CODE);
     view.style(style)
         .inline_code_style(code)
-        .list_style(StyleRefinement::default().text_color(tones.note))
+        .list_style(StyleRefinement::default().text_color(lit.note(cx)))
         .blockquote_style(StyleRefinement::default().border_color(tones.edge).text_color(colors.muted))
 }
 
@@ -345,7 +348,7 @@ fn reply(item: &Item, said: &Entity<TextViewState>, drawing: &Drawing, cx: &mut 
     };
     let (id, marked, copied) = (item.id, drawing.marked, drawing.copied);
     let conversation = cx.weak_entity();
-    read(view, cx).code_block_actions(move |block, _, cx| {
+    read(view, drawing.lit(Mark::Message(id)), cx).code_block_actions(move |block, _, cx| {
         let at = block.span.and_then(|span| starts.iter().position(|start| *start == span.start));
         let copy = at.map(|at| {
             let mark = Mark::Code(id, at);
@@ -425,15 +428,10 @@ fn said_line(said: &RowSaid, text: &str, cx: &Context<Conversation>) -> Div {
         .gap(UNIT * 2.)
         .text_size(TEXT)
         .line_height(LINE)
-        .child(leading(parts::icon(Icon::Asking, mark)))
+        .child(parts::leading(parts::icon(Icon::Asking, mark)))
         .children(ended)
         .child(div().min_w_0().text_color(color).child(one_line(text)))
         .children(after)
-}
-
-/// An icon before words that may run to several lines, in the middle of the first of them.
-fn leading(icon: impl IntoElement) -> Div {
-    div().flex_none().h(LINE).flex().items_center().child(icon)
 }
 
 /// What the thread says of itself between its messages: quiet words in the lane, led where it tells of something gone
@@ -441,7 +439,7 @@ fn leading(icon: impl IntoElement) -> Div {
 pub(crate) fn note(said: impl Into<SharedString>, told: Option<(Icon, Hsla)>, cx: &App) -> Div {
     let look = Look::global(cx);
     let color = if told.is_some() { look.tones.rest } else { look.colors.muted };
-    let icon = told.map(|(drawn, tone)| leading(parts::icon(drawn, tone)));
+    let icon = told.map(|(drawn, tone)| parts::leading(parts::icon(drawn, tone)));
     let words = div().flex_1().min_w_0().child(said.into());
     div()
         .px(INSET)
@@ -532,7 +530,7 @@ impl Line {
         let look = Look::global(cx);
         let (colors, tones) = (look.colors, look.tones);
         let (words, aside) = match (lit, bright) {
-            (Lit::Marked, _) => (colors.foreground, colors.foreground),
+            (Lit::Marked, _) => (colors.foreground, lit.note(cx)),
             (_, true) => (tones.rest, colors.muted),
             (_, false) => (colors.muted, tones.note),
         };
@@ -563,12 +561,13 @@ impl Line {
         div().flex_none().text_size(SMALL).text_color(self.aside).child(text.into())
     }
 
-    /// What a step acted on, small and in monospace, which gives way at its end: quieter than the name it follows,
-    /// and in the line's own tone where it is all the line says.
+    /// What a step acted on, small and in monospace, which gives way at its end, and before the name it follows does:
+    /// quieter than that name, and in the line's own tone where it is all the line says.
     fn acted_on(&self, text: &str, follows: bool, cx: &App) -> Div {
         let mono = Look::global(cx).mono.clone();
         let color = if follows { self.aside } else { self.words };
-        div().min_w_0().truncate().font_family(mono).text_size(SMALL_CODE).text_color(color).child(one_line(text))
+        let on = div().min_w_0().flex_shrink(GIVES_WAY).truncate().font_family(mono).text_size(SMALL_CODE);
+        on.text_color(color).child(one_line(text))
     }
 
     /// The mark after the words of a line that is open.
@@ -632,7 +631,7 @@ fn worded(call: &Item) -> (&str, &str) {
 fn call_row(call: &Item, line: &Line, opened: bool, cx: &App) -> Div {
     let (name, on) = worded(call);
     line.row(call_icon(call), cx)
-        .children((!name.is_empty()).then(|| div().flex_none().child(name.to_owned())))
+        .children((!name.is_empty()).then(|| div().min_w_0().truncate().child(name.to_owned())))
         .children((!on.is_empty()).then(|| line.acted_on(on, !name.is_empty(), cx)))
         .children(opened.then(|| line.opened()))
         .children((call.state == ItemState::Open).then(|| at_work(cx)))
@@ -706,10 +705,10 @@ fn call(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conversat
         .into_iter()
         .flatten()
         .map(|input::Line { muted, rest }| {
-            div()
-                .flex()
-                .child(div().text_color(colors.muted).child(muted))
-                .child(div().text_color(colors.foreground).child(rest))
+            // One run of text in two tones, so that a line longer than the well wraps as one.
+            let quiet = HighlightStyle { color: Some(colors.muted), ..HighlightStyle::default() };
+            let named = (!muted.is_empty()).then_some((0..muted.len(), quiet));
+            div().text_color(colors.foreground).child(StyledText::new(muted + &rest).with_highlights(named))
         })
         .collect();
     // With nothing held of what it was given, its line whole is all there is to say of that.
@@ -753,7 +752,7 @@ fn todo_list(item: &Item, joined: bool, drawing: &Drawing, cx: &mut Context<Conv
             div()
                 .flex()
                 .gap(UNIT * 2.)
-                .child(leading(parts::small_icon(todo_icon(todo.state), mark_color)))
+                .child(parts::leading(parts::small_icon(todo_icon(todo.state), mark_color)))
                 .child(div().flex_1().min_w_0().text_color(color).child(one_line(&todo.text)))
         }))
     });

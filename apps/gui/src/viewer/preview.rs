@@ -3,7 +3,8 @@
 
 use super::Viewer;
 use super::source::{colored, parsed};
-use crate::look::{CODE, LANE, LINE, Look, MARGIN, READING, READING_LINE, UNIT, round};
+use crate::look::{CODE, LANE, LINE, Look, MARGIN, READING, READING_LINE, UNIT};
+use crate::parts;
 use gpui::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
     StatefulInteractiveElement, Styled, div, point, px,
@@ -64,9 +65,7 @@ impl Preview {
         let look = Look::global(cx);
         // Rounded, it clips nothing, and its lines keep inside its padding.
         let metadata = self.metadata.as_ref().map(|(yaml, parsed)| {
-            div()
-                .rounded(round::BLOCK)
-                .bg(look.tones.well)
+            parts::well(cx)
                 .px(UNIT * 3.)
                 .py(UNIT * 2.)
                 .font_family(look.mono.clone())

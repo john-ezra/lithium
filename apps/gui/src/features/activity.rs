@@ -120,7 +120,7 @@ impl Render for Activity {
         let preview = self.now.as_ref().and_then(|now| now.preview.clone());
         let preview = preview.map(|preview| {
             let opening = div().min_w_0().line_clamp(THOUGHT_ROWS).child(look::one_line(&preview));
-            let thought = div().flex_none().h(LINE).flex().items_center().child(parts::icon(Icon::Thought, muted));
+            let thought = parts::leading(parts::icon(Icon::Thought, muted));
             div().flex().gap(UNIT * 2.).child(thought).child(opening)
         });
         let line = self.now.as_ref().map(|now| {

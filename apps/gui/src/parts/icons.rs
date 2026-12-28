@@ -6,8 +6,8 @@
 //! icons are the app's asset source ([`Icons`]). Their paths are in a folder of their own: the kit asks the same
 //! source for its own icons by other paths, and is answered as before, with nothing.
 
-use crate::look::{ICON, SMALL_ICON};
-use gpui::{AssetSource, Hsla, SharedString, Styled, Svg, svg};
+use crate::look::{ICON, LINE, SMALL_ICON};
+use gpui::{AssetSource, Div, Hsla, IntoElement, ParentElement, SharedString, Styled, Svg, div, svg};
 use std::borrow::Cow;
 
 /// One of Lucide's drawings, by the name of its file.
@@ -197,4 +197,9 @@ pub fn icon(icon: Icon, color: Hsla) -> Svg {
 /// The icon set small, beside [`crate::look::SMALL`] text.
 pub fn small_icon(drawn: Icon, color: Hsla) -> Svg {
     icon(drawn, color).size(SMALL_ICON)
+}
+
+/// An icon before words that may run to several lines, in the middle of the first of them.
+pub fn leading(icon: impl IntoElement) -> Div {
+    div().flex_none().h(LINE).flex().items_center().child(icon)
 }

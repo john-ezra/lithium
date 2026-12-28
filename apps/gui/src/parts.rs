@@ -2,7 +2,8 @@
 //! tones of [`crate::look`]. A view calls the part and adds what it holds, its place and what a click on it does; no
 //! view draws one by hand, so that the look is changed in one place.
 //!
-//! - [`icon`] and [`small_icon`]: a line icon, named by its job in [`Icon`].
+//! - [`icon`] and [`small_icon`]: a line icon, named by its job in [`Icon`]. [`leading`] stands one before words
+//!   that may run to several lines.
 //! - [`keys`], [`keys_on`] and [`keys_wide`]: a run of keys, each chord in a chip, and how wide the run is drawn.
 //! - [`hint`] and [`hint_wide`]: a key and what it does, as a keys line names them.
 //! - [`aside`] and [`aside_wide`]: what is said beside something, small and quiet.
@@ -62,7 +63,7 @@ pub use choice::{choice, choice_wide};
 pub use counts::counts;
 pub use field::{field, message_field, ring};
 pub use icon_button::icon_button;
-pub use icons::{Icon, Icons, icon, small_icon};
+pub use icons::{Icon, Icons, icon, leading, small_icon};
 pub use instead::instead;
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
