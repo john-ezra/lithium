@@ -71,7 +71,7 @@ impl Settings {
             _ if let Some(homing) = self.homing.and_then(|of| projects::homing(&held.projects, of)) => {
                 projects::homes_title(homing)
             }
-            _ if page.is_configuration() && self.page.is_some() => self.configuration.title(&fit),
+            _ if page == Section::Library && self.page.is_some() => self.configuration.title(&fit),
             _ if let Some(detail) = detail => format!("{} / {detail}", page.name()),
             _ => page.name().to_owned(),
         };

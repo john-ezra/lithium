@@ -96,9 +96,10 @@ impl<T: Copy + Eq> AgentSettings<T> {
             }
             _ => self.target.name(),
         };
+        let title = crate::settings::Section::Library.name();
         match name {
-            Some(name) => format!("Skills & Instructions / {}", fit.one_line(name)),
-            None => "Skills & Instructions".into(),
+            Some(name) => format!("{title} / {}", fit.one_line(name)),
+            None => title.to_owned(),
         }
     }
 
