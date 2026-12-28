@@ -426,7 +426,7 @@ fn agreed(options: &Options, question: &str) -> Result<bool, String> {
 
 enum Listening {
     Nothing,
-    Here(Running),
+    Here(Box<Running>),
     /// Another installation's daemon, by its program.
     Elsewhere(String),
 }
@@ -462,7 +462,7 @@ impl Listening {
         if !installer.holds(Path::new(&offer.program)) {
             return Ok(Self::Elsewhere(offer.program));
         }
-        Ok(Self::Here(Running { runtime, connection, offer }))
+        Ok(Self::Here(Box::new(Running { runtime, connection, offer })))
     }
 
     fn warnings(&self) -> Vec<String> {

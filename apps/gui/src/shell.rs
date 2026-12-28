@@ -695,7 +695,7 @@ impl Shell {
             Layer::Page(PageLayer::Review) => Here::Review,
             Layer::Pane(_) | Layer::Page(_) => Here::Page,
         };
-        let hints = self.keyed(cx).map(|feature| feature.hints(cx)).unwrap_or_default();
+        let hints = self.keyed(cx).map(|feature| feature.listed_keys(cx)).unwrap_or_default();
         KeysOrigin { heading: here.heading(), own: hints.into_iter().filter(|hint| hint.command.is_none()).collect() }
     }
 
