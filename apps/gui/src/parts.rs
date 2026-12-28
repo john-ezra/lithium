@@ -9,8 +9,9 @@
 //! - [`pill`]: a few words in an outline.
 //! - [`button`], [`button_off`] and [`buttons`]: a button, filled where it is the one Enter takes, one that does
 //!   nothing as things stand, and a row of them.
-//! - [`row`] and [`row_tall`]: a row of a list, with its tone under the pointer and its fill where it is set apart
-//!   ([`Lit`], whose [`Lit::ink`] is what an icon on the row is given), and one that holds more than a line.
+//! - [`entry`], [`row`] and [`row_tall`]: what a list is made of, with its tone under the pointer and its fill
+//!   where it is set apart ([`Lit`], whose [`Lit::ink`] is what an icon on it is given): an entry as high as what
+//!   it holds, laid one thing under another; a row of one line; and a row that holds more than a line.
 //! - [`rule`]: a hairline across.
 //! - [`meter`]: how much of something is used.
 //! - [`pane`] and [`head`]: a pane's panel, and the row along its top.
@@ -220,15 +221,20 @@ impl Lit {
 /// its ground lit under the pointer; set apart, its words in the foreground on a fill. It lays what it holds in a
 /// line, an icon's gap apart.
 pub fn row(lit: Lit, cx: &App) -> Div {
+    entry(lit, cx).h(ROW).flex().items_center().gap(UNIT * 2.)
+}
+
+/// An entry of a list that takes more than a line: a [`row`]'s rounding, the room at its sides, its words and its
+/// ground, as high as what it holds, which it lays one under another.
+pub fn entry(lit: Lit, cx: &App) -> Div {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
-    let row = div().h(ROW).px(UNIT * 2.).flex().items_center().gap(UNIT * 2.).rounded(round::ROW);
-    let row = row.text_color(lit.ink(cx));
+    let entry = div().px(UNIT * 2.).rounded(round::ROW).text_color(lit.ink(cx));
     match lit {
-        Lit::No => row.hover(|row| row.bg(tones.hover)),
-        Lit::Chosen => row.bg(tones.chosen),
-        Lit::Marked => row.bg(colors.highlight),
-        Lit::Off => row,
+        Lit::No => entry.hover(|entry| entry.bg(tones.hover)),
+        Lit::Chosen => entry.bg(tones.chosen),
+        Lit::Marked => entry.bg(colors.highlight),
+        Lit::Off => entry,
     }
 }
 
@@ -243,13 +249,20 @@ pub fn rule(cx: &App) -> Div {
     div().flex_none().h(HAIRLINE).bg(Look::global(cx).tones.line)
 }
 
-/// A window `percent` used, as long as it is given room for: the part used in its tone, over the track.
+/// A window `percent` used, as long as it is given room for: the part used over the track, in the accent until its
+/// tone tells of something, that it is nearly spent or spent, and then in that tone. The accent as a line's, not an
+/// area's: a bar this thin has to show against its track, which the pale fill of light mode does not.
 pub fn meter(percent: u8, used: Tone, cx: &App) -> Div {
+    let look = Look::global(cx);
     // In hundredths of the meter, any use at all showing.
     let share = filled(100, percent) as f32 / 100.;
     let round = STROKE / 2.;
-    let track = div().h(STROKE).w_full().rounded(round).bg(Look::global(cx).tones.chosen);
-    track.child(div().h_full().w(relative(share)).rounded(round).bg(look::tone(used, cx)))
+    let ink = match used {
+        Tone::Muted => look.colors.accent,
+        told => look::tone(told, cx),
+    };
+    let track = div().h(STROKE).w_full().rounded(round).bg(look.tones.meter_track);
+    track.child(div().h_full().w(relative(share)).rounded(round).bg(ink))
 }
 
 /// The surface of what floats over the window: a menu, a list, a confirmation. Its own tone, an edge that shows on
