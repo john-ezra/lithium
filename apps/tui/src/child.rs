@@ -16,7 +16,7 @@ use crate::keys_line::KeysLine;
 use crate::list::List;
 use crate::page::{Around, Page, Rows};
 use crate::shown::PageContents;
-use crate::theme::{self, RIGHT};
+use crate::theme::RIGHT;
 use lithium_client::beside::{self, Pressed};
 use lithium_client::daemons::Ticket;
 use lithium_client::keys::{Command, Hint, Keys, Owner, PageLayer, Reach, ThreadPane, entry_of};
@@ -459,7 +459,7 @@ impl Reading {
         let theme = app.theme();
         let lit = model.has_keys();
         let (fill, words) = match (asking, lit) {
-            (true, _) => (theme.warning, theme::painted(&theme).background),
+            (true, _) => (theme.warning, theme.background),
             (false, true) => (theme.highlight_bg, theme.highlight_fg),
             (false, false) => (theme.surface, theme.muted),
         };

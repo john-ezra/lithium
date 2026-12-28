@@ -632,7 +632,6 @@ impl Settings {
                 let page = General {
                     theme: held.theme,
                     themes: &held.themes,
-                    own_colors: "Terminal",
                     notifications,
                     profile: held.preferences.as_deref(),
                     presets: &held.presets,

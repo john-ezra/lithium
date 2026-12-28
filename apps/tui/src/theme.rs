@@ -2,17 +2,14 @@
 //! and code's colors from [`syntax`], where they draw, and keep no copy of any.
 
 use crate::frame::Room;
-use lithium_client::palette::{CODE, Given, Palette, RAISED, Rgb, Tone};
-pub use lithium_client::theme::{Look, ThemeChoice};
+use lithium_client::palette::{CODE, Mode, Palette, RAISED, Rgb, Tone};
+pub use lithium_client::theme::{Display, Look, ThemeChoice};
 use opentui::native::CursorStyle;
 use opentui::prelude::*;
 use opentui::syntax::SyntaxTheme;
-use opentui::term::TerminalPalette;
 use opentui::widget::DiffColors;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-
-pub const COLORS: u16 = 16;
 
 const CHANGED: f32 = 0.2;
 
@@ -57,8 +54,8 @@ impl Colors {
 
 thread_local! {
     /// Views live on the interface's one thread, as the theme in force does.
-    static SYNTAX: RefCell<Arc<SyntaxTheme>> = RefCell::new(Arc::new(drawn(&Palette::of(&Given::default())).syntax));
-    static FILL: Cell<Fill> = Cell::new(drawn(&Palette::of(&Given::default())).fill);
+    static SYNTAX: RefCell<Arc<SyntaxTheme>> = RefCell::new(Arc::new(drawn(&Palette::own(Mode::default())).syntax));
+    static FILL: Cell<Fill> = Cell::new(drawn(&Palette::own(Mode::default())).fill);
     static CURSOR: Cell<CursorStyle> = const { Cell::new(CursorStyle::Default) };
 }
 
@@ -79,38 +76,28 @@ pub fn fill() -> Fill {
     FILL.get()
 }
 
-/// The colors chosen, from what the terminal reports of its own where the terminal's are chosen.
 pub fn colors(look: &Look, app: &App) -> Colors {
-    drawn(&look.palette(&given(&app.palette().unwrap_or_default())))
+    let appearance = match app.theme_mode() {
+        Some(ThemeMode::Light) => Mode::Light,
+        Some(ThemeMode::Dark) | None => Mode::Dark,
+    };
+    drawn(&look.palette(appearance))
 }
 
-/// Omarchy's theme, where chosen, is followed as it switches.
 pub fn follow(look: &mut Look, app: &App) {
     let proxy = app.proxy();
     look.follow(move || proxy.send(Switched).is_ok());
-}
-
-fn given(terminal: &TerminalPalette) -> Given {
-    let rgb = |color: Color| Rgb { r: color.r, g: color.g, b: color.b };
-    Given {
-        ansi: terminal.colors.iter().map(|color| color.map(rgb)).collect(),
-        foreground: terminal.foreground.map(rgb),
-        background: terminal.background.map(rgb),
-        mode: None,
-        accent: None,
-    }
 }
 
 fn color(color: Rgb) -> Color {
     Color::rgb(color.r, color.g, color.b)
 }
 
-/// The base is left unpainted: a painted base would end where the terminal's cells end and leave the terminal's padding
-/// around it as a frame of another color.
 fn drawn(palette: &Palette) -> Colors {
     let text = color(palette.foreground);
     let theme = Theme {
-        background: color(palette.background).with_alpha(0),
+        // The chosen palette can be light on a dark terminal, or dark on a light one.
+        background: color(palette.background),
         surface: color(palette.surface),
         foreground: text,
         muted: color(palette.muted),
@@ -157,7 +144,7 @@ fn code(palette: &Palette) -> SyntaxTheme {
 /// from the room by the next step.
 pub fn in_room(theme: Theme, room: &Room) -> Theme {
     match room.filled() {
-        true => Theme { surface: mixed(painted(&theme).background, theme.foreground, RAISED), ..theme },
+        true => Theme { surface: mixed(theme.background, theme.foreground, RAISED), ..theme },
         false => theme,
     }
 }
@@ -183,21 +170,15 @@ pub fn mixed(from: Color, to: Color, by: f32) -> Color {
     color(rgb(from).mixed(rgb(to), by))
 }
 
-/// Opaque, because OpenTUI reads the base to choose between its light and dark colors.
-pub fn painted(theme: &Theme) -> Theme {
-    Theme { background: theme.background.with_alpha(255), ..*theme }
-}
-
 /// OpenTUI's own diff colors are fixed, so these are stepped from the page toward the success and error colors.
 pub fn diff(theme: &Theme) -> DiffColors {
-    let page = painted(theme);
     DiffColors {
         line_number: theme.muted,
-        added_bg: mixed(page.background, theme.success, CHANGED),
-        removed_bg: mixed(page.background, theme.error, CHANGED),
+        added_bg: mixed(theme.background, theme.success, CHANGED),
+        removed_bg: mixed(theme.background, theme.error, CHANGED),
         added_sign: theme.success,
         removed_sign: theme.error,
-        ..DiffColors::from_theme(&page)
+        ..DiffColors::from_theme(theme)
     }
 }
 

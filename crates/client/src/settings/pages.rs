@@ -32,8 +32,6 @@ pub struct General<'a, A> {
     pub theme: ThemeChoice,
     /// The themes offered, as [`crate::theme::Look::offered`] says.
     pub themes: &'a [ThemeChoice],
-    /// What the app calls the colors of where it runs, [`ThemeChoice::Terminal`]: a terminal's own, or the desktop's.
-    pub own_colors: &'a str,
     /// The app's own setting of how it tells of a thread, under the theme.
     pub notifications: Vec<Line<A>>,
     /// The group's preferences as this machine's daemon lists them, where it does.
@@ -85,13 +83,7 @@ pub fn general<A: From<Choice>>(page: General<'_, A>, fit: &dyn Fit) -> Vec<Line
         lines.push(Line::Heading("Appearance".into()));
         lines.push(select(
             "Theme",
-            page.themes.iter().map(|look| {
-                let name = match look {
-                    ThemeChoice::Terminal => page.own_colors,
-                    ThemeChoice::Omarchy => look.label(),
-                };
-                (Choice::Theme(*look), name, page.theme == *look)
-            }),
+            page.themes.iter().map(|&choice| (Choice::Theme(choice), choice.label(), page.theme == choice)),
         ));
         lines.extend(page.notifications);
         if let Some(profile) = page.profile.filter(|_| !page.presets.is_empty()) {

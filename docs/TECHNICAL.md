@@ -360,7 +360,16 @@ Open Settings with `Leader s s`. Type to search pages, machines, settings and me
 
 ### Theme
 
-In **Settings > This machine > Interface > Theme**, the default depends on the app. **Desktop** follows your system's appearance, switching between Lithium's [light](PALETTE-LIGHT.png) and [dark](PALETTE-DARK.png) palettes. **Terminal** uses the colors your terminal reports and leaves its background visible. If it reports no colors, Lithium falls back to the dark palette. Where available, **Omarchy** follows theme changes in both apps.
+Choose a theme in **Settings > This machine > Interface > Theme**. Both apps remember the same choice on this machine.
+
+| Theme | Colors |
+| --- | --- |
+| Light mode | Lithium’s [light palette](PALETTE-LIGHT.png) at all times |
+| Dark mode | Lithium’s [dark palette](PALETTE-DARK.png) at all times |
+| System (default) | Lithium’s colors, switching between light and dark with the desktop or terminal |
+| Omarchy | The full Omarchy palette, updated as you change themes. Available where Omarchy publishes a theme. |
+
+In System, the terminal interface follows Omarchy’s light or dark mode when available. Otherwise it uses the background your terminal reports to tell light from dark. If the terminal reports none, Lithium uses dark mode.
 
 ### Shared preferences
 

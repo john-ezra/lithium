@@ -302,7 +302,7 @@ impl TerminalPage {
         // The 4 is the bar's margins and a gap.
         let plain = Some(named(true)).filter(|parts| columns(app, &said(parts)) + columns(app, &name) + 4 <= width);
         let (background, foreground) = match (asking, lit) {
-            (true, _) => (theme.warning, crate::theme::painted(&theme).background),
+            (true, _) => (theme.warning, theme.background),
             (false, true) => (theme.highlight_bg, theme.highlight_fg),
             (false, false) => (theme.surface, theme.muted),
         };

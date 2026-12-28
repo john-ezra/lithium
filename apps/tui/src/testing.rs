@@ -1,7 +1,7 @@
 use crate::interface::Interface;
 use crate::notify::{Notifications, Notifier};
 use crate::screen::{StartPage, app_options, build};
-use crate::theme::Look;
+use crate::theme::{Display, Look};
 use crate::waker::AppWaker;
 use lithium_client::home::LastProject;
 use lithium_client::inbox::Inbox;
@@ -381,7 +381,7 @@ fn built(
         machines,
         notifications,
         lithium_client::settings::StoredToolCalls::kept_nowhere(),
-        Look::kept_nowhere(),
+        Look::new(Display::Terminal, None, None),
         RULES.with_borrow(|rules| rules.as_deref().map_or_else(Keys::defaults, Keys::with_rules)),
         NEXT_INTERFACE.take().unwrap_or_else(Interface::kept_nowhere),
         || NOW.get(),
