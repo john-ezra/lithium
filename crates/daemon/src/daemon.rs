@@ -260,8 +260,11 @@ impl Daemon {
         let machines =
             Arc::new(Machines::new(&store, list.clone(), endpoint).with_git(git.clone()).with_threads(&table));
         let agents = Arc::new(agents);
-        let projects =
-            Arc::new(Projects::open(store.projects().to_owned(), list.clone(), machines.follow_reachability())?);
+        let projects = Arc::new(Projects::open(
+            store.file_writer(store.projects().to_owned(), None),
+            list.clone(),
+            machines.follow_reachability(),
+        )?);
         machines.attach_projects(&projects);
         let remembered = Arc::new(Remembered::open(&store, list.clone()));
         let schedules = Schedules::open(store.schedules().to_owned())?;

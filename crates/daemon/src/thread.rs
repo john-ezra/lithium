@@ -41,7 +41,7 @@ use branch::{Branch, BranchState};
 use commands::{Commands, CommandsState};
 pub(crate) use fork::{ForkAt, ForkPoint, Forks};
 use fork::{ForkSource, InheritedItems};
-pub(crate) use links::{Issues, PullRequests};
+pub(crate) use links::{Issues, PullRequests, command_of};
 use log::{Log, Shown};
 use seats::{Attendance, Heard, Seats};
 pub(crate) use seats::{Seated, Seating};
@@ -405,15 +405,34 @@ impl Thread {
     /// the user, nothing of it is in the thread. A thread deleted, or whose daemon is stopping, takes nothing and says
     /// nothing here, as its clients are told of that otherwise. Returns, of a message new to the thread, how it joined.
     pub fn send(&self, sent: SentMessage) -> Result<Option<Sent>, String> {
-        self.standing.borrow().require_work()?;
-        // Another agent than the thread's may run where the thread's may not.
-        if sent.unattended || sent.agent.as_ref().is_none_or(|agent| *agent == self.record.peek().log.thread().agent) {
-            self.attendance.lock().state.require()?;
-        }
+        self.send_checked(sent, |_, _| Ok(())).map(|sent| sent.map(|(sent, ())| sent))
+    }
+
+    /// As [`Self::send`], after `check` approves a message the thread does not already hold, under the same lock
+    /// without waking a rested conversation.
+    pub(crate) fn send_checked<T>(
+        &self,
+        sent: SentMessage,
+        check: impl FnOnce(&Snapshot, Option<&str>) -> Result<T, String>,
+    ) -> Result<Option<(Sent, T)>, String> {
+        // Read standing and attendance before locking the record, since `Seats` locks attendance before peeking it.
+        let work = self.standing.borrow().require_work();
+        let attendance = self.attendance.lock().state.clone();
         let steer = sent.steer;
-        let (added, at, stopping, starts) = {
-            let mut state = self.record.lock();
-            let thread = state.log.thread();
+        let (added, at, stopping, starts, checked) = {
+            let mut state = self.record.peek();
+            let Some(thread) = state.log.live() else {
+                return Ok(None);
+            };
+            if state.log.holds(sent.send_id) {
+                return Ok(None);
+            }
+            let checked = check(thread, sent.agent.as_deref())?;
+            work?;
+            // Another agent than the thread's may run where the thread's may not.
+            if sent.unattended || sent.agent.as_ref().is_none_or(|agent| *agent == thread.agent) {
+                attendance.require()?;
+            }
             let command = goal::command(&sent.text).filter(|_| sent.attachments.is_empty());
             let here = sent.agent.as_ref().is_none_or(|agent| *agent == thread.agent);
             let stops = here && command.is_some_and(|command| command.stops(thread.goal.as_ref()));
@@ -422,7 +441,7 @@ impl Thread {
                 return Ok(None);
             };
             let next = state.log.thread().next_waiting().map(|next| next.id);
-            (added, state.log.at(), stopping, !state.turn.running() && next == Some(added))
+            (added, state.log.at(), stopping, !state.turn.running() && next == Some(added), checked)
         };
         self.wake_answering();
         let steered = steer.is_some_and(|turn| self.send_now(added, turn));
@@ -434,7 +453,7 @@ impl Thread {
             (false, true) => Joined::Started,
             (false, false) => Joined::Queued,
         };
-        Ok(Some(Sent { at, message: added, joined }))
+        Ok(Some((Sent { at, message: added, joined }, checked)))
     }
 
     pub fn resume(&self) -> At {
@@ -522,7 +541,7 @@ impl Thread {
 
     /// `watcher` is told each change from now on, under the thread's lock, so it must be quick and ask the thread
     /// nothing. It is dropped once the thread is deleted.
-    pub(crate) fn watch(&self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
+    pub(crate) fn watch(&self, watcher: impl Fn(&Snapshot, &ThreadEvent) + Send + 'static) {
         self.record.peek().log.watch(watcher);
     }
 
@@ -1077,7 +1096,7 @@ impl State {
     /// the task that answers, once the lock is let go.
     fn wait(&mut self, sent: SentMessage) -> Result<Option<ItemId>, String> {
         let SentMessage { text, send_id, agent, selection, steer: _, attachments, unattended, scheduled_task } = sent;
-        if self.log.thread().holds(send_id) {
+        if self.log.holds(send_id) {
             return Ok(None);
         }
         if self.log.thread().place.archived.is_some() {

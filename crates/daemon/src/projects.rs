@@ -5,14 +5,14 @@ use crate::child::watched::Stopping;
 use crate::git::Git;
 use crate::git::checkout::Remote;
 use crate::machines::Standing;
-use crate::store::{Worktree, replace};
+use crate::store::{FileWriter, Worktree};
 use crate::thread::{ListChange, ListSender};
 use lithium_protocol::request::{ProjectChange, ProjectCheckout};
 use lithium_protocol::{Defaults, Project, ProjectAction, ProjectFolder, ProjectId, ProjectRepository};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -21,7 +21,7 @@ use tokio::sync::watch;
 const VERSION: u32 = 1;
 
 pub(crate) struct Projects {
-    path: PathBuf,
+    writer: Arc<FileWriter>,
     held: Mutex<ProjectsFile>,
     // Registration installs the shared settings through apply(), which takes held itself.
     registration: Mutex<()>,
@@ -123,9 +123,13 @@ impl ProjectsFile {
 impl Projects {
     /// A file that is there but cannot be read is left as it is, since writing over it would lose every project it
     /// holds.
-    pub(crate) fn open(path: PathBuf, list: ListSender, standing: watch::Receiver<Standing>) -> io::Result<Self> {
-        let held = ProjectsFile::read(&path)?;
-        Ok(Self { path, held: Mutex::new(held), registration: Mutex::new(()), list, standing })
+    pub(crate) fn open(
+        writer: Arc<FileWriter>,
+        list: ListSender,
+        standing: watch::Receiver<Standing>,
+    ) -> io::Result<Self> {
+        let held = ProjectsFile::read(writer.path())?;
+        Ok(Self { writer, held: Mutex::new(held), registration: Mutex::new(()), list, standing })
     }
 
     fn cannot_host(&self) -> bool {
@@ -373,7 +377,9 @@ impl Projects {
         let at = held.projects.iter().position(|project| project.id == id)?;
         let kept = &mut held.projects[at];
         kept.active = Some(now().max(kept.active.unwrap_or(0)));
-        let _ = self.write(&held);
+        if let Ok(bytes) = serialize_projects(&held) {
+            self.writer.enqueue(bytes);
+        }
         Some(self.list.send(ListChange::Project(self.listed_as(&held, &held.projects[at]))))
     }
 
@@ -405,15 +411,20 @@ impl Projects {
     }
 
     fn write(&self, held: &ProjectsFile) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(held).map_err(io::Error::other)?;
-        bytes.push(b'\n');
-        replace(&self.path, &bytes)
+        let bytes = serialize_projects(held)?;
+        self.writer.write_now(&bytes)
     }
 
     fn lock(&self) -> MutexGuard<'_, ProjectsFile> {
         // Nothing panics while the lock is held, so it is never poisoned.
         self.held.lock().expect("the projects are consistent")
     }
+}
+
+fn serialize_projects(held: &ProjectsFile) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(held).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 /// Milliseconds since the Unix epoch.
@@ -509,10 +520,12 @@ mod tests {
         let list = ListSender::new(4);
 
         let standing = watch::channel(Standing::default()).1;
-        let projects = Projects::open(path.clone(), list.clone(), standing.clone()).unwrap();
+        let projects =
+            Projects::open(Arc::new(FileWriter::new(path.clone(), None)), list.clone(), standing.clone()).unwrap();
         let loaded = projects.get(ProjectId(2)).unwrap();
         projects.touch(ProjectId(2));
-        let reopened = Projects::open(path, list, standing).unwrap().get(ProjectId(2)).unwrap();
+        let reopened =
+            Projects::open(Arc::new(FileWriter::new(path, None)), list, standing).unwrap().get(ProjectId(2)).unwrap();
 
         assert_eq!((loaded.title.as_str(), loaded.added, loaded.active), ("site", None, None));
         assert!(reopened.active.is_some_and(|active| active > 0), "{reopened:?}");

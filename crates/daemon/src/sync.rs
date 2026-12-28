@@ -13,7 +13,7 @@ use crate::github::pulls::{self, Summary};
 use crate::thread::Thread;
 use crate::watch::{closes_any, now, target_of};
 use lithium_protocol::{
-    At, ItemId, ItemKind, PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId,
+    At, ItemKind, PullRequestLink, PullRequestSnapshot, PullRequestState, Thread as Snapshot, ThreadEvent, ThreadId,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -110,8 +110,8 @@ pub(crate) fn record(daemon: &Daemon, target: &Target, snapshot: &PullRequestSna
 /// Must be called inside a Tokio runtime.
 pub(crate) fn follow(thread: &Arc<Thread>, syncing: &Arc<SyncQueue>) {
     let (seeing, seen) = mpsc::unbounded_channel();
-    thread.watch(move |event| {
-        if let Some(seen) = ResyncCause::of(event) {
+    thread.watch(move |held, event| {
+        if let Some(seen) = ResyncCause::of(held, event) {
             // The follower ends only with the thread.
             let _ = seeing.send(seen);
         }
@@ -124,17 +124,23 @@ pub(crate) fn follow(thread: &Arc<Thread>, syncing: &Arc<SyncQueue>) {
 enum ResyncCause {
     /// A link yet to be read.
     Linked(Box<PullRequestLink>),
-    ItemEnded(ItemId),
+    /// A command of the turn under way had `gh` merge or close a pull request.
+    ClosingCommand,
     TurnEnded,
     Settled,
     Resumed,
 }
 
 impl ResyncCause {
-    fn of(event: &ThreadEvent) -> Option<Self> {
+    fn of(thread: &Snapshot, event: &ThreadEvent) -> Option<Self> {
         Some(match event {
             ThreadEvent::PullRequestLinked { link } if link.snapshot.is_none() => Self::Linked(link.clone()),
-            ThreadEvent::ItemCompleted { item, .. } | ThreadEvent::ItemFailed { item, .. } => Self::ItemEnded(*item),
+            ThreadEvent::ItemCompleted { item, .. } | ThreadEvent::ItemFailed { item, .. } => {
+                // Evaluated while the thread is already awake under its lock so `followed` never wakes a rested thread.
+                let call = thread.items.iter().rev().find(|held| held.id == *item)?;
+                let closes = call.kind == ItemKind::ToolCall && crate::thread::command_of(call).is_some_and(closes_any);
+                closes.then_some(Self::ClosingCommand)?
+            }
             ThreadEvent::TurnCompleted { .. } => Self::TurnEnded,
             ThreadEvent::Settled { .. } => Self::Settled,
             ThreadEvent::Unsettled | ThreadEvent::Unarchived => Self::Resumed,
@@ -150,11 +156,9 @@ async fn followed(thread: Weak<Thread>, mut seen: mpsc::UnboundedReceiver<Resync
         let Some(thread) = thread.upgrade() else { return };
         match seen {
             ResyncCause::Linked(link) => syncing.request(&link.host, &link.repository, link.number),
-            ResyncCause::ItemEnded(item) => {
-                if thread.pull_requests().command(item).is_some_and(|command| closes_any(&command)) {
-                    closing = true;
-                    syncing.request_unmerged(&thread);
-                }
+            ResyncCause::ClosingCommand => {
+                closing = true;
+                syncing.request_unmerged(&thread);
             }
             ResyncCause::TurnEnded => {
                 if std::mem::take(&mut closing) {
@@ -405,5 +409,69 @@ echo "{\"state\":\"$state\",\"title\":\"Add the greeting\",\"headRefName\":\"wor
         let mut merged = read(PullRequestState::Merged, Some(32_472_144_000_000));
         merged.lines = Some(lithium_protocol::Lines { added: 37, removed: 8 });
         assert_eq!((thread.pull_requests().links()[0].snapshot.clone(), settled()), (Some(merged), false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closing_command_requests_resync_without_waking_rested_threads_for_other_items() {
+        use crate::account::Account;
+        use crate::agent::{Agent, ItemInput, Turn, TurnFuture, TurnStart};
+        use crate::store::Origin;
+        use crate::thread::{ListSender, SentMessage};
+
+        struct Merging;
+        impl Agent for Merging {
+            fn run_turn<'a>(&'a mut self, _start: TurnStart<'a>, turn: &'a mut Turn) -> TurnFuture<'a> {
+                Box::pin(async move {
+                    let call = turn.start_item(ItemKind::ToolCall, "Bash");
+                    turn.give_input(&call, ItemInput::Command("gh pr merge 7".to_owned())).await;
+                    turn.complete(call);
+                    let reply = turn.start_item(ItemKind::AssistantText, "Merged");
+                    turn.complete(reply);
+                    Ok(())
+                })
+            }
+        }
+
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let thread =
+            Arc::new(Thread::start(stored, store.clone(), Box::new(Merging), ListSender::new(64), Account::new(false)));
+        let link = PullRequestLink {
+            host: "github.com".to_owned(),
+            repository: "owner/repo".to_owned(),
+            number: 7,
+            url: "https://github.com/owner/repo/pull/7".to_owned(),
+            source: LinkSource::Agent,
+            snapshot: Some(PullRequestSnapshot {
+                state: PullRequestState::Open,
+                title: "Add feature".to_owned(),
+                head_branch: "work".to_owned(),
+                base_branch: "main".to_owned(),
+                is_draft: false,
+                lines: None,
+                ended: None,
+            }),
+            watch: None,
+            linked: None,
+        };
+        thread.pull_requests().link(link).unwrap();
+        let syncing = Arc::new(SyncQueue::default());
+        follow(&thread, &syncing);
+
+        thread.send(SentMessage::typed("Merge")).unwrap();
+        let key = ("github.com".to_owned(), "owner/repo".to_owned(), 7);
+        let requested = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if syncing.asked().wanted.contains(&key) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(requested, Ok(true));
+        thread.stop().await;
+        store.close();
     }
 }

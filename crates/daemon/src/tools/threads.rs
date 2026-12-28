@@ -9,7 +9,8 @@ use crate::delegation::remote;
 use crate::thread::Thread;
 use lithium_protocol::runs::{Run, RunStatus, is_message, item_status, item_type};
 use lithium_protocol::{
-    Attachment, Item, ItemId, ItemKind, ProjectId, Question, Task, Thread as Snapshot, ThreadId, Todo, TodoState,
+    Attachment, Item, ItemId, ItemKind, ProjectId, Question, Task, Thread as Snapshot, ThreadEvent, ThreadId, Todo,
+    TodoState,
 };
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -462,7 +463,7 @@ fn wait(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
             let result = (settling && done).then(|| thread.runs().into_iter().rfind(|run| run.status.ended()));
             (status, done, result.flatten(), thread.pending_requests())
         };
-        let (status, done, result, pending) = target.until(deadline, evaluate, |now| now.1).await?;
+        let (status, done, result, pending) = target.until(deadline, may_affect_wait, evaluate, |now| now.1).await?;
         said["runId"] = json!(run.0);
         said["status"] = json!(status);
         said["timedOut"] = json!(!done);
@@ -523,6 +524,46 @@ fn interrupt(caller: Caller, arguments: Map<String, Value>) -> CallFuture {
         target.tell(&mut said);
         Ok(said)
     })
+}
+
+fn may_affect_wait(event: &ThreadEvent) -> bool {
+    !matches!(
+        event,
+        ThreadEvent::TextAppended { .. }
+            | ThreadEvent::AttachmentAdded { .. }
+            | ThreadEvent::TodosChanged { .. }
+            | ThreadEvent::UsageChanged { .. }
+            | ThreadEvent::ContextChanged { .. }
+            | ThreadEvent::HeadChanged { .. }
+            | ThreadEvent::Terminal { .. }
+            | ThreadEvent::SettingsChanged { .. }
+            | ThreadEvent::LimitsChanged { .. }
+            | ThreadEvent::GoalChanged { .. }
+            | ThreadEvent::Starting { .. }
+            | ThreadEvent::SetupPrinted { .. }
+            | ThreadEvent::Selected { .. }
+            | ThreadEvent::TaskSelected { .. }
+            | ThreadEvent::TaskProgressed { .. }
+            | ThreadEvent::WaitingEdited { .. }
+            | ThreadEvent::IssueLinked { .. }
+            | ThreadEvent::IssueUnlinked { .. }
+            | ThreadEvent::Seen { .. }
+            | ThreadEvent::Renamed { .. }
+            | ThreadEvent::Titled { .. }
+            | ThreadEvent::Titling { .. }
+            | ThreadEvent::Pinned { .. }
+            | ThreadEvent::Unpinned
+            | ThreadEvent::Settled { .. }
+            | ThreadEvent::Unsettled
+            | ThreadEvent::Archived { .. }
+            | ThreadEvent::Unarchived
+            | ThreadEvent::ProjectChanged { .. }
+            | ThreadEvent::PullRequestLinked { .. }
+            | ThreadEvent::PullRequestUnlinked { .. }
+            | ThreadEvent::PullRequestSynced { .. }
+            | ThreadEvent::PullRequestWatched { .. }
+            | ThreadEvent::PullRequestFound { .. }
+    )
 }
 
 fn no_run(target: &Target, run: ItemId) -> Failure {

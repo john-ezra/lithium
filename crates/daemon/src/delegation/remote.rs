@@ -43,21 +43,33 @@ pub(crate) struct FarThread {
 }
 
 impl FarThread {
+    /// Folds the line in where it is of this thread's stream. Returns `Ok(true)` if a snapshot arrived or an event
+    /// matched `relevant`, `Ok(false)` otherwise, and `Err(end)` when the stream ended.
+    fn take_with(&mut self, line: &DaemonLine, relevant: impl FnOnce(&ThreadEvent) -> bool) -> Result<bool, Ended<()>> {
+        let DaemonLine::Stream { stream, line } = line else { return Ok(false) };
+        if *stream != self.stream {
+            return Ok(false);
+        }
+        let changed = match line.read::<ThreadUpdate, ()>() {
+            Ok(Streamed::Item(ThreadUpdate::Event { event })) => {
+                self.thread.apply(&event);
+                relevant(&event)
+            }
+            Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) => {
+                self.thread = *thread;
+                true
+            }
+            Ok(Streamed::End(end)) => return Err(end),
+            Err(failure) => return Err(Ended::Failed(failure)),
+        };
+        self.number = line.number().unwrap_or(self.number);
+        Ok(changed)
+    }
+
     /// Folds the line in where it is of this thread's stream, and says how the stream ended where it did. An item not
     /// of its type ends it as failed.
     fn take(&mut self, line: &DaemonLine) -> Option<Ended<()>> {
-        let DaemonLine::Stream { stream, line } = line else { return None };
-        if *stream != self.stream {
-            return None;
-        }
-        match line.read::<ThreadUpdate, ()>() {
-            Ok(Streamed::Item(ThreadUpdate::Event { event })) => self.thread.apply(&event),
-            Ok(Streamed::Item(ThreadUpdate::Snapshot { thread })) => self.thread = *thread,
-            Ok(Streamed::End(end)) => return Some(end),
-            Err(failure) => return Some(Ended::Failed(failure)),
-        }
-        self.number = line.number().unwrap_or(self.number);
-        None
+        self.take_with(line, |_| true).err()
     }
 }
 
@@ -384,15 +396,16 @@ impl Reached {
             .map_err(|refused| Refusal::new("orchestration_error", format!("{machine} refused: {}", refused.message)))
     }
 
-    /// Returns once the thread's stream has said more, which the thread held here then shows.
-    pub(crate) async fn changed(&mut self) -> Result<(), Refusal> {
+    /// Returns once the thread's stream has said more, which the thread held here then shows, with whether that change
+    /// matched `relevant` (always true for a snapshot).
+    pub(crate) async fn changed(&mut self, relevant: impl FnOnce(&ThreadEvent) -> bool) -> Result<bool, Refusal> {
         let (machine, id) = (&self.machine, self.thread.thread.id.0);
         let dropped = || Refusal::new("orchestration_error", format!("The link to {machine} dropped. Ask again."));
         let line = self.far.next().await.map_err(|_| dropped())?.ok_or_else(dropped)?;
-        match self.thread.take(&line) {
-            None => Ok(()),
-            Some(Ended::Deleted) => Err(Refusal::new("thread_not_found", format!("{machine} has no thread {id}."))),
-            Some(_) => Err(dropped()),
+        match self.thread.take_with(&line, relevant) {
+            Ok(changed) => Ok(changed),
+            Err(Ended::Deleted) => Err(Refusal::new("thread_not_found", format!("{machine} has no thread {id}."))),
+            Err(_) => Err(dropped()),
         }
     }
 

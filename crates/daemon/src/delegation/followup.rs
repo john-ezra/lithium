@@ -51,20 +51,19 @@ pub(crate) fn send(
     sent: SentMessage,
     author: Author,
 ) -> Result<Option<Taken>, String> {
-    // One the thread holds already was taken, whatever it allows now, and is answered as before.
-    let judged = thread.read(|held| match held.holds(sent.send_id) {
-        true => (None, None),
-        false => (held.refuses(Action::Send), sent.agent.clone().filter(|agent| *agent != held.agent)),
-    });
-    let (refused, another) = judged.unwrap_or_default();
-    if let Some(refused) = refused {
-        return Err(refused.to_owned());
-    }
-    if let Some(agent) = &another {
-        daemon.agents().require(agent)?;
-    }
     let (selection, send_id) = (sent.selection.clone(), sent.send_id);
-    let Some(Sent { at, message, joined }) = thread.send(sent)? else {
+    // One the thread holds already was taken, whatever it allows now, and is answered as before.
+    let Some((Sent { at, message, joined }, another)) = thread.send_checked(sent, |held, agent| {
+        if let Some(refused) = held.refuses(Action::Send) {
+            return Err(refused.to_owned());
+        }
+        let another = agent.filter(|agent| *agent != held.agent).map(str::to_owned);
+        if let Some(agent) = &another {
+            daemon.agents().require(agent)?;
+        }
+        Ok(another)
+    })?
+    else {
         return Ok(None);
     };
     let (task, at) = match task_of(daemon, thread, send_id, another, selection, author) {

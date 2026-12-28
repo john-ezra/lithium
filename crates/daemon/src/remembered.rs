@@ -1,14 +1,14 @@
 //! What the user chose for the threads they start and for the text written for them, kept over a restart.
 
 use crate::agents::Agents;
-use crate::store::Store;
+use crate::store::{FileWriter, Store};
 use crate::thread::{ListChange, ListSender};
 use lithium_protocol::{RememberedChoice, RuntimeMode, Selection, Writer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Each change is told to the list under the lock it is made under, so that the list hears the changes in the order
 /// they were made, and the number each returns is the list's for that change.
@@ -21,8 +21,9 @@ pub(crate) struct Remembered {
 
 impl Remembered {
     pub(crate) fn open(store: &Store, list: ListSender) -> Self {
+        let choices = store.file_writer(store.remembered().to_owned(), Some("the choices remembered for new threads"));
         Self {
-            choices: RememberedChoices::open(store.remembered().to_owned()),
+            choices: RememberedChoices::open(choices),
             writer: RememberedWriter::open(store.writer().to_owned()),
             defaults: ThreadDefaults::open(store.defaults().to_owned()),
             list,
@@ -110,19 +111,19 @@ enum Read {
 }
 
 struct RememberedChoices {
-    path: PathBuf,
+    writer: Arc<FileWriter>,
     held: Mutex<RememberedFile>,
 }
 
 impl RememberedChoices {
     /// A file that cannot be read is taken as remembering nothing, and the next choice sent replaces it.
-    fn open(path: PathBuf) -> Self {
-        let held = match read(&path, "the choices remembered for new threads") {
+    fn open(writer: Arc<FileWriter>) -> Self {
+        let held = match read(writer.path(), "the choices remembered for new threads") {
             Some(Read::Held(held)) => held,
             Some(Read::Agents(agents)) => RememberedFile { agents, last: None },
             None => RememberedFile::default(),
         };
-        Self { path, held: Mutex::new(held) }
+        Self { writer, held: Mutex::new(held) }
     }
 
     fn all(&self) -> BTreeMap<String, RememberedChoice> {
@@ -142,9 +143,7 @@ impl RememberedChoices {
         }
         held.last = Some(agent.to_owned());
         let bytes = serde_json::to_vec(&*held).expect("what is remembered is JSON");
-        if let Err(error) = crate::store::replace(&self.path, &bytes) {
-            eprintln!("lithiumd: the choices remembered for new threads cannot be kept: {error}");
-        }
+        self.writer.enqueue(bytes);
         Some(tell(held.agents.get(agent).cloned()?))
     }
 

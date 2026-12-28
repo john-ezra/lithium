@@ -205,18 +205,21 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         Ok(())
     }
 
-    fn thread_feed(&self, thread: Arc<Thread>) -> Result<ThreadFeed, Failure> {
-        ThreadFeed::of(thread, self.linked.then(|| self.daemon.machines.clone()))
+    async fn thread_feed(&self, thread: Arc<Thread>) -> Result<ThreadFeed, Failure> {
+        ThreadFeed::of(thread, self.linked.then(|| self.daemon.machines.clone())).await
     }
 
     /// A thread deleted between its start and its stream's opening is started afresh, as a start sent again is.
     async fn opened(&mut self, starting: Starting, opened: Result<Arc<Thread>, Failure>) -> io::Result<()> {
-        let source = match opened.map(|thread| self.thread_feed(thread)) {
-            Ok(Err(_)) => {
-                self.start(starting);
-                return Ok(());
-            }
-            source => source.flatten(),
+        let source = match opened {
+            Ok(thread) => match self.thread_feed(thread).await {
+                Ok(feed) => Ok(feed),
+                Err(_) => {
+                    self.start(starting);
+                    return Ok(());
+                }
+            },
+            Err(failure) => Err(failure),
         };
         let Starting { reply, streamer, .. } = starting;
         let replied = self.open_numbered(reply, streamer, source);

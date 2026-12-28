@@ -22,8 +22,14 @@ pub(super) struct ThreadFeed {
 }
 
 impl ThreadFeed {
-    pub(super) fn of(thread: Arc<Thread>, linked: Option<Arc<Machines>>) -> Result<Self, Failure> {
-        let (snapshot, events) = thread.subscribe().ok_or_else(|| Failure::not_found(no_such_thread(thread.id())))?;
+    pub(super) async fn of(thread: Arc<Thread>, linked: Option<Arc<Machines>>) -> Result<Self, Failure> {
+        let id = thread.id();
+        let subscribing = thread.clone();
+        // Subscribing may replay a rested conversation from disk; keep blocking I/O off Tokio worker threads.
+        let subscribed = tokio::task::spawn_blocking(move || subscribing.subscribe())
+            .await
+            .map_err(|_| Failure::failed("the daemon failed in opening the thread"))?;
+        let (snapshot, events) = subscribed.ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
         Ok(Self { thread, linked, first: Some(snapshot), events })
     }
 
@@ -51,13 +57,16 @@ impl Source<(u64, ThreadUpdate), ()> for ThreadFeed {
                 }
                 Streamed::Item((number, ThreadUpdate::Event { event }))
             }
-            Err(RecvError::Lagged(_)) => match self.thread.subscribe() {
-                Some((thread, events)) => {
-                    self.events = events;
-                    self.snapshot(thread)
+            Err(RecvError::Lagged(_)) => {
+                let subscribing = self.thread.clone();
+                match tokio::task::spawn_blocking(move || subscribing.subscribe()).await.ok().flatten() {
+                    Some((thread, events)) => {
+                        self.events = events;
+                        self.snapshot(thread)
+                    }
+                    None => Streamed::End(Ended::Deleted),
                 }
-                None => Streamed::End(Ended::Deleted),
-            },
+            }
             // A thread's events end only once it is deleted.
             Err(RecvError::Closed) => Streamed::End(Ended::Deleted),
         }

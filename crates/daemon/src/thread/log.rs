@@ -6,10 +6,10 @@ use super::{ListChange, ListSender, Proxied};
 use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
 use lithium_protocol::{
-    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, PoolRecovery, SendId, Source,
-    TerminalActivity, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
+    At, BackgroundCommand, ContextUsage, Head, Item, ItemId, ItemKind, Limits, ModelUsage, PoolRecovery, SendId,
+    Source, TerminalActivity, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use tokio::sync::broadcast;
 
@@ -45,6 +45,8 @@ pub(super) struct Log {
     pooled: Option<(Proxied, SendId)>,
     /// As its file holds it, conversation set aside or not.
     usage: Usage,
+    /// Message send identifiers held by this thread, even while its conversation is set aside.
+    send_ids: HashSet<SendId>,
 }
 
 /// What the daemon learns while it runs, told to the thread's followers and never written to its file: each holds
@@ -102,15 +104,15 @@ struct Followers {
     watchers: Vec<Watcher>,
 }
 
-type Watcher = Box<dyn Fn(&ThreadEvent) + Send>;
+type Watcher = Box<dyn Fn(&Snapshot, &ThreadEvent) + Send>;
 
 /// Made as the first follows and dropped as the last goes: a channel allocates its whole backlog at once, some quarter
 /// of a megabyte, which a thread nobody follows would hold for nothing.
 type Channel = Option<broadcast::Sender<ThreadEvent>>;
 
 impl Followers {
-    fn tell(&self, event: ThreadEvent) {
-        self.watchers.iter().for_each(|watcher| watcher(&event));
+    fn tell(&self, thread: &Snapshot, event: ThreadEvent) {
+        self.watchers.iter().for_each(|watcher| watcher(thread, &event));
         if let Some(channel) = &self.channel {
             // No followers is not a failure: the log still holds the change.
             let _ = channel.send(event);
@@ -120,7 +122,7 @@ impl Followers {
 
 impl Log {
     pub(super) fn open(stored: StoredThread, list: ListSender) -> Self {
-        let StoredThread { thread, next_item, journal, activity, kept, usage, rested, .. } = stored;
+        let StoredThread { thread, next_item, journal, activity, kept, usage, send_ids, rested, .. } = stored;
         let summary = ThreadSummary { active: active(&thread, activity), ..thread.summary() };
         let listed = list.send(ListChange::Listed(summary.clone()));
         let followers = Some(Followers::default());
@@ -140,6 +142,7 @@ impl Log {
             kept,
             pooled: None,
             usage,
+            send_ids,
         }
     }
 
@@ -163,6 +166,10 @@ impl Log {
 
     pub(super) fn kept(&self, agent: &str) -> Option<&String> {
         self.kept.get(agent)
+    }
+
+    pub(super) fn holds(&self, send_id: SendId) -> bool {
+        self.send_ids.contains(&send_id)
     }
 
     /// Whether the store has closed, after which the file takes nothing more.
@@ -219,47 +226,68 @@ impl Log {
             return;
         }
         self.count += 1;
-        self.thread.apply(&event);
-        // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
-        // without building one.
-        let (thread, summary) = (&self.thread, &self.summary);
-        // A command can become awaited without changing the count or the turn's state.
-        let activity_changed = || {
-            (matches!(
-                event,
-                ThreadEvent::Commands { .. }
-                    | ThreadEvent::Terminal { .. }
-                    | ThreadEvent::PullRequestWatched { .. }
-                    | ThreadEvent::PullRequestUnlinked { .. }
-                    | ThreadEvent::PullRequestLinked { .. }
-            ) || matches!(
-                summary.state,
-                lithium_protocol::ThreadState::Asking | lithium_protocol::ThreadState::Waiting
-            )) && thread.listed_activity() != *summary.activity
-        };
-        if thread.state() != summary.state
-            || thread.agent != summary.agent
-            || thread.project != summary.project
-            || thread.title() != summary.title
-            || thread.head != summary.head
-            || thread.unseen() != summary.unseen
-            || thread.place != summary.place
-            || thread.titling != summary.titling
-            || thread.pull_request_badge() != summary.pull_request
-            || matches!(event, ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. })
-            || thread.tasks_running() != summary.tasks_running
-            || thread.commands_running() != summary.commands_running
-            || activity_changed()
-            || thread.listed_allows() != summary.allowed
-            || active(thread, self.activity) != summary.active
-            || !thread.remote_children().eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
+        if let ThreadEvent::WaitingRemoved { item } = &event
+            && let Some(send_id) =
+                self.thread.waiting.iter().find(|waiting| waiting.id == *item).and_then(|waiting| waiting.send_id)
         {
-            self.summary = ThreadSummary { active: active(thread, self.activity), ..thread.summary() };
-            // Before the thread's followers, any of whom may change another thread the moment they hear of this.
-            self.listed = self.list.send(ListChange::Listed(self.summary.clone()));
+            self.send_ids.remove(&send_id);
+        }
+        self.thread.apply(&event);
+        match &event {
+            ThreadEvent::MessageWaiting { send_id: Some(send_id), .. } => {
+                self.send_ids.insert(*send_id);
+            }
+            ThreadEvent::Rewound { .. } => {
+                self.send_ids = crate::store::send_ids_of(&self.thread);
+            }
+            _ => {}
+        }
+        if !leaves_summary_unchanged(&self.thread, &event) {
+            // Most changes, such as appended text, leave the summary as it was, and are told apart from those that do
+            // without building one.
+            let (thread, summary) = (&self.thread, &self.summary);
+            let state = thread.state();
+            // A command can become awaited without changing the count or the turn's state.
+            let activity_changed = || {
+                (matches!(
+                    event,
+                    ThreadEvent::Commands { .. }
+                        | ThreadEvent::Terminal { .. }
+                        | ThreadEvent::PullRequestWatched { .. }
+                        | ThreadEvent::PullRequestUnlinked { .. }
+                        | ThreadEvent::PullRequestLinked { .. }
+                ) || matches!(
+                    summary.state,
+                    lithium_protocol::ThreadState::Asking | lithium_protocol::ThreadState::Waiting
+                )) && thread.listed_activity_with_state(state) != *summary.activity
+            };
+            if state != summary.state
+                || thread.agent != summary.agent
+                || thread.project != summary.project
+                || thread.title() != summary.title
+                || thread.head != summary.head
+                || thread.unseen_with_state(state) != summary.unseen
+                || thread.place != summary.place
+                || thread.titling != summary.titling
+                || thread.pull_request_badge() != summary.pull_request
+                || matches!(event, ThreadEvent::IssueLinked { .. } | ThreadEvent::IssueUnlinked { .. })
+                || thread.tasks_running() != summary.tasks_running
+                || thread.commands_running() != summary.commands_running
+                || activity_changed()
+                || !thread.listed_allows_with_state(state).eq(summary.allowed.iter().copied())
+                || active(thread, self.activity) != summary.active
+                || !thread
+                    .remote_children()
+                    .eq(summary.remote_children.iter().map(|child| (&*child.machine, child.thread)))
+            {
+                self.summary =
+                    ThreadSummary { active: active(thread, self.activity), ..thread.summary_with_state(state) };
+                // Before the thread's followers, any of whom may change another thread the moment they hear of this.
+                self.listed = self.list.send(ListChange::Listed(self.summary.clone()));
+            }
         }
         if let Some(followers) = &self.followers {
-            followers.tell(event);
+            followers.tell(&self.thread, event);
         }
     }
 
@@ -368,7 +396,7 @@ impl Log {
     }
 
     /// Nothing once the thread is deleted.
-    pub(super) fn watch(&mut self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
+    pub(super) fn watch(&mut self, watcher: impl Fn(&Snapshot, &ThreadEvent) + Send + 'static) {
         if let Some(followers) = &mut self.followers {
             followers.watchers.push(Box::new(watcher));
         }
@@ -413,6 +441,31 @@ impl Log {
     }
 }
 
+/// Whether `event` cannot affect any field of [`ThreadSummary`] or [`active`].
+fn leaves_summary_unchanged(thread: &Snapshot, event: &ThreadEvent) -> bool {
+    match event {
+        ThreadEvent::TextAppended { item, .. } => thread
+            .items
+            .iter()
+            .rev()
+            .find(|held| held.id == *item)
+            .is_none_or(|held| matches!(held.kind, ItemKind::AssistantText | ItemKind::Thinking)),
+        ThreadEvent::AttachmentAdded { .. }
+        | ThreadEvent::TodosChanged { .. }
+        | ThreadEvent::UsageChanged { .. }
+        | ThreadEvent::ContextChanged { .. }
+        | ThreadEvent::Starting { .. }
+        | ThreadEvent::SetupPrinted { .. }
+        | ThreadEvent::LimitsChanged { .. }
+        | ThreadEvent::SettingsChanged { .. }
+        | ThreadEvent::GoalChanged { .. }
+        | ThreadEvent::Selected { .. }
+        | ThreadEvent::TaskSelected { .. }
+        | ThreadEvent::TaskProgressed { .. } => true,
+        _ => false,
+    }
+}
+
 /// What [`ThreadSummary::active`] says: a thread counts from its last turn's end until the user sends it another.
 fn active(thread: &Snapshot, activity: Activity) -> Option<u64> {
     activity.sent_or_made().max(thread.turn_ends.last().map(|end| end.at))
@@ -425,4 +478,102 @@ fn timed(mut event: ThreadEvent) -> ThreadEvent {
         *at = Some(crate::projects::now());
     }
     event
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tests::TestDirectory;
+    use crate::store::{Origin, Store};
+    use lithium_protocol::{Attachment, Input, ThreadState};
+
+    #[tokio::test]
+    async fn summary_short_circuit_still_updates_on_tool_call_and_input_changes_and_tracks_send_ids() {
+        let dir = TestDirectory::new();
+        let store = Store::open(&dir.0).unwrap();
+        let stored = store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap();
+        let mut log = Log::open(stored, ListSender::new(64));
+        let check = |log: &Log| {
+            let expected = ThreadSummary { active: active(log.thread(), log.activity()), ..log.thread().summary() };
+            assert_eq!(log.summary(), &expected);
+        };
+
+        let first = SendId::new().unwrap();
+        let removed = SendId::new().unwrap();
+        log.tell(ThreadEvent::MessageWaiting {
+            item: ItemId(0),
+            text: "First".into(),
+            send_id: Some(first),
+            agent: None,
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+            scheduled_task: None,
+        });
+        log.tell(ThreadEvent::MessageWaiting {
+            item: ItemId(1),
+            text: "Queued".into(),
+            send_id: Some(removed),
+            agent: None,
+            selection: None,
+            attachments: Vec::new(),
+            held: false,
+            unattended: false,
+            scheduled_task: None,
+        });
+        assert!(log.holds(first) && log.holds(removed));
+        log.tell(ThreadEvent::WaitingRemoved { item: ItemId(1) });
+        assert!(log.holds(first) && !log.holds(removed));
+
+        log.tell(ThreadEvent::TurnStarted { message: ItemId(0), at: Some(1) });
+        log.tell(ThreadEvent::TextAppended { item: ItemId(0), text: " title".into() });
+        assert_eq!(log.summary().title, "First title");
+        check(&log);
+
+        // Appending tool name text or giving input can transition Working -> Waiting.
+        log.tell(ThreadEvent::ItemStarted {
+            item: ItemId(2),
+            kind: ItemKind::ToolCall,
+            text: String::new(),
+            at: Some(2),
+        });
+        log.tell(ThreadEvent::TextAppended { item: ItemId(2), text: "lithium-direct/delegate_task".into() });
+        check(&log);
+        log.tell(ThreadEvent::InputGiven {
+            item: ItemId(2),
+            input: Input::Tool {
+                input: Attachment::Inline {
+                    media_type: "application/json".into(),
+                    text: r#"{"mode":"wait","title":"Child","task":"Check"}"#.into(),
+                },
+            },
+        });
+        assert_eq!(log.summary().state, ThreadState::Waiting);
+        check(&log);
+
+        // AssistantText and Thinking streaming deltas leave the summary unchanged.
+        log.tell(ThreadEvent::ItemStarted {
+            item: ItemId(3),
+            kind: ItemKind::AssistantText,
+            text: String::new(),
+            at: Some(3),
+        });
+        log.tell(ThreadEvent::TextAppended { item: ItemId(3), text: "streaming reply".into() });
+        check(&log);
+        log.tell(ThreadEvent::ItemCompleted { item: ItemId(2), at: Some(4) });
+        log.tell(ThreadEvent::ItemCompleted { item: ItemId(3), at: Some(5) });
+        log.tell(ThreadEvent::TurnCompleted { at: Some(6) });
+        check(&log);
+
+        // Resting keeps `send_ids`, and rewinding forgets rewound messages' `send_ids`.
+        log.rest();
+        assert!(log.holds(first));
+        let aside = log.aside().expect("idle thread rested");
+        let read = aside.read();
+        log.bring_back(&aside, read).unwrap();
+        log.tell(ThreadEvent::Rewound { message: ItemId(0) });
+        assert!(!log.holds(first));
+        check(&log);
+    }
 }

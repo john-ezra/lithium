@@ -3099,12 +3099,22 @@ impl Thread {
     }
 
     pub fn unseen(&self) -> bool {
+        self.unseen_with_state(self.state())
+    }
+
+    /// As [`Self::unseen`], using a `state` already read from this thread.
+    pub fn unseen_with_state(&self, state: ThreadState) -> bool {
         let interrupted = self.items.last().is_some_and(|last| last.kind == ItemKind::Interruption);
-        let settled = matches!(self.state(), ThreadState::Idle | ThreadState::Failed);
+        let settled = matches!(state, ThreadState::Idle | ThreadState::Failed);
         self.ended.is_some() && self.ended != self.seen && settled && !interrupted
     }
 
     pub fn summary(&self) -> ThreadSummary {
+        self.summary_with_state(self.state())
+    }
+
+    /// As [`Self::summary`], using a `state` already read from this thread.
+    pub fn summary_with_state(&self, state: ThreadState) -> ThreadSummary {
         ThreadSummary {
             id: self.id,
             project: self.project,
@@ -3112,20 +3122,20 @@ impl Thread {
             agent: self.agent.clone(),
             folder: self.folder.clone(),
             title: self.title().into_owned(),
-            state: self.state(),
+            state,
             head: self.head.clone(),
             worktree: self.worktree,
             parent: self.delegated_from.as_ref().map(|from| from.thread).or(self.side_chat_of()),
             handed_off_from: self.handed_off_from(),
             side_chat: self.side_chat_of().is_some(),
-            unseen: self.unseen(),
+            unseen: self.unseen_with_state(state),
             place: self.place,
             titling: self.titling,
             pull_request: self.pull_request_badge(),
             issue_keys: self.issues.iter().map(|issue| issue.display_key.clone()).collect(),
             tasks_running: self.tasks_running(),
             commands_running: self.commands_running(),
-            activity: Box::new(self.listed_activity()),
+            activity: Box::new(self.listed_activity_with_state(state)),
             remote_children: self
                 .tasks
                 .iter()
@@ -3138,7 +3148,7 @@ impl Thread {
                 })
                 .collect(),
             active: None,
-            allowed: self.listed_allows(),
+            allowed: self.listed_allows_with_state(state).collect(),
         }
     }
 }

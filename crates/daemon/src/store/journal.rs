@@ -440,6 +440,7 @@ pub(super) mod tests {
                 handed: None,
                 activity: Activity::default(),
                 usage: Usage::default(),
+                send_ids: std::collections::HashSet::new(),
                 rested: false,
                 file,
             }),

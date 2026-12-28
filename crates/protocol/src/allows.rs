@@ -80,6 +80,11 @@ impl Thread {
 
     /// Why the daemon would not do it now, in words for the user; `None` where it would.
     pub fn refuses(&self, action: Action) -> Option<&'static str> {
+        self.refuses_in(action, None)
+    }
+
+    fn refuses_in(&self, action: Action, state: Option<ThreadState>) -> Option<&'static str> {
+        let state = || state.unwrap_or_else(|| self.state());
         let native = self.delegated_from.as_ref().is_some_and(|from| from.native);
         let (archived, settled) = (self.place.archived.is_some(), self.place.settled.is_some());
         // A message's turn runs from when the message is to be handed to the agent, before the thread says it does.
@@ -107,16 +112,14 @@ impl Thread {
             Action::Archive if archived => "it is archived already",
             Action::Unarchive if !archived => "it is not archived",
             Action::Pin | Action::Settle | Action::Unsettle if archived => ARCHIVED,
-            Action::Settle if self.state() == ThreadState::Asking => SETTLING_WHILE_ASKING,
+            Action::Settle if state() == ThreadState::Asking => SETTLING_WHILE_ASKING,
             Action::Settle if self.running_turn.is_some() => SETTLING_WHILE_RUNNING,
             Action::Settle if !self.waiting.is_empty() => SETTLING_WITH_QUEUE,
             Action::Archive if works => ARCHIVING_WHILE_RUNNING,
             Action::Archive if self.tasks_running() > 0 => ARCHIVING_WITH_TASKS,
             Action::MarkUnread if self.ended.is_none() => "none of its turns has ended",
             // Marked or not while it runs, it shows as unread once it settles.
-            Action::MarkUnread if !matches!(self.state(), ThreadState::Idle | ThreadState::Failed) => {
-                MARKING_WHILE_RUNNING
-            }
+            Action::MarkUnread if !matches!(state(), ThreadState::Idle | ThreadState::Failed) => MARKING_WHILE_RUNNING,
             Action::MarkUnread if self.seen != self.ended => UNREAD,
             Action::ChangeProject if works => MOVING_WHILE_RUNNING,
             Action::Watch if self.delegated_from.is_some() => "A child thread does not watch pull requests.",
@@ -169,7 +172,12 @@ impl Thread {
 
     /// As [`ThreadSummary::allowed`] holds them.
     pub fn listed_allows(&self) -> Vec<Action> {
-        Action::LISTED.into_iter().filter(|action| self.allows(*action)).collect()
+        self.listed_allows_with_state(self.state()).collect()
+    }
+
+    /// As [`Self::listed_allows`], using a `state` already read from this thread.
+    pub fn listed_allows_with_state(&self, state: ThreadState) -> impl Iterator<Item = Action> + '_ {
+        Action::LISTED.into_iter().filter(move |&action| self.refuses_in(action, Some(state)).is_none())
     }
 }
 

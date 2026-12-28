@@ -6,7 +6,7 @@ use super::mcp::{Failure, NOT_ACTIVE};
 use crate::delegation::remote::Reached;
 use crate::delegation::{self, Author};
 use crate::thread::{SentMessage, Thread};
-use lithium_protocol::{Delivered, ItemId, Joined, Reply, SendId, Thread as Snapshot, ThreadId};
+use lithium_protocol::{Delivered, ItemId, Joined, Reply, SendId, Thread as Snapshot, ThreadEvent, ThreadId};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
@@ -111,40 +111,55 @@ impl Target {
         Ok(())
     }
 
-    /// What `read` makes of the thread once `done` says so of it, or else as `deadline` passes: it is read again at
-    /// each change until then.
+    /// What `read` makes of the thread once `done` says so of it, or else as `deadline` passes: it is read initially,
+    /// on each change for which `relevant` returns true (or after any lag), and at `deadline`.
     pub(super) async fn until<R>(
         &mut self,
         deadline: Instant,
+        relevant: impl Fn(&ThreadEvent) -> bool,
         read: impl Fn(&Snapshot) -> R,
         done: impl Fn(&R) -> bool,
     ) -> Result<R, Failure> {
         let id = self.id();
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
         match self {
             Self::Here(thread) => {
                 // Followed from before it is first read, so that no change between the two is missed.
                 let mut events = thread.events().ok_or_else(|| gone(id))?;
+                let mut now = thread.read(&read).ok_or_else(|| gone(id))?;
                 loop {
-                    let now = thread.read(&read).ok_or_else(|| gone(id))?;
                     if done(&now) {
                         return Ok(now);
                     }
                     tokio::select! {
-                        received = events.recv() => if let Err(RecvError::Closed) = received { return Err(gone(id)) },
-                        () = tokio::time::sleep_until(deadline) => return thread.read(&read).ok_or_else(|| gone(id)),
+                        received = events.recv() => match received {
+                            Ok(event) if !relevant(&event) => continue,
+                            Ok(_) | Err(RecvError::Lagged(_)) => {
+                                now = thread.read(&read).ok_or_else(|| gone(id))?;
+                            }
+                            Err(RecvError::Closed) => return Err(gone(id)),
+                        },
+                        () = &mut sleep => return thread.read(&read).ok_or_else(|| gone(id)),
                     }
                 }
             }
-            Self::There(far) => loop {
-                let now = read(far.thread());
-                if done(&now) {
-                    return Ok(now);
+            Self::There(far) => {
+                let mut now = read(far.thread());
+                loop {
+                    if done(&now) {
+                        return Ok(now);
+                    }
+                    tokio::select! {
+                        changed = far.changed(&relevant) => {
+                            if changed? {
+                                now = read(far.thread());
+                            }
+                        }
+                        () = &mut sleep => return Ok(now),
+                    }
                 }
-                tokio::select! {
-                    changed = far.changed() => changed?,
-                    () = tokio::time::sleep_until(deadline) => return Ok(now),
-                }
-            },
+            }
         }
     }
 

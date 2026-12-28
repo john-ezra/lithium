@@ -12,12 +12,12 @@ use crate::usage::{self, Reporting, Usage, Used};
 use content::{Content, sync_directory};
 use journal::{OnDisk, ThreadFile};
 use lithium_protocol::{
-    Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, NotLoadedReason, ProjectId,
-    Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private,
+    Attachment, Bytes, ContentHash, DelegatedFrom, ForkedFrom, Home, Item, ItemId, ItemKind, NotLoadedReason,
+    ProjectId, Selection, SendId, Thread, ThreadEvent, ThreadId, ThreadNotLoaded, Upload, decode, encode, make_private,
     private_file, private_folder, unfollowed,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -63,6 +63,8 @@ struct Inner {
     next_thread: AtomicU64,
     last_thread: (PathBuf, Mutex<u64>),
     journals: Mutex<Vec<journal::Shared>>,
+    /// Coalesced background writers for non-fatal sidecar files, flushed and closed when the store closes.
+    writers: Mutex<Vec<Arc<FileWriter>>>,
     /// Read-locked while the store writes, so that closing waits for those writes and nothing is written after it.
     open: RwLock<bool>,
     /// A closed store keeps it, so that the directory is not given up while what the daemon started is still ending.
@@ -89,6 +91,8 @@ pub(crate) struct LoadedThread {
     pub handed: Option<ItemId>,
     pub activity: Activity,
     pub usage: Usage,
+    /// Message send identifiers held by this thread, collected before its conversation is set aside.
+    pub send_ids: HashSet<SendId>,
     /// As [`StoredThread::rested`] says.
     pub rested: bool,
     file: ThreadFile,
@@ -110,6 +114,8 @@ pub(crate) struct StoredThread {
     pub handed: Option<ItemId>,
     pub activity: Activity,
     pub usage: Usage,
+    /// Message send identifiers held by this thread, even while its conversation is set aside.
+    pub send_ids: HashSet<SendId>,
     /// Its conversation was set aside, as [`Thread::rest`] does, and [`Store::conversation`] reads it back.
     pub rested: bool,
     pub journal: Journal,
@@ -379,6 +385,7 @@ impl Store {
             next_thread: AtomicU64::new(next_thread),
             last_thread: (last_thread, Mutex::new(written)),
             journals: Mutex::new(Vec::new()),
+            writers: Mutex::new(Vec::new()),
             open: RwLock::new(true),
             _lock: lock,
         })))
@@ -390,8 +397,24 @@ impl Store {
         let mut open = self.0.open.write().expect("the store's state is consistent");
         let journals = std::mem::take(&mut *self.0.journals.lock().expect("the list of journals is consistent"));
         let saved = journals.iter().fold(true, |saved, journal| journal.save() & saved);
+        let writers = std::mem::take(&mut *self.0.writers.lock().expect("the list of writers is consistent"));
+        for writer in writers {
+            writer.close();
+        }
         *open = false;
         saved
+    }
+
+    /// A serialized, coalescing writer for `path`, flushed when the store closes.
+    pub(crate) fn file_writer(&self, path: PathBuf, what: Option<&'static str>) -> Arc<FileWriter> {
+        let open = self.0.open.read().expect("the store's state is consistent");
+        let writer = Arc::new(FileWriter::new(path, what));
+        if *open {
+            self.0.writers.lock().expect("the list of writers is consistent").push(writer.clone());
+        } else {
+            writer.close();
+        }
+        writer
     }
 
     fn writing(&self) -> io::Result<RwLockReadGuard<'_, bool>> {
@@ -574,6 +597,7 @@ impl Store {
         for event in initial {
             thread.apply(event);
         }
+        let send_ids = send_ids_of(&thread);
         Ok(StoredThread {
             thread,
             next_item: first_item.unwrap_or(u64::from(first.is_some())),
@@ -582,6 +606,7 @@ impl Store {
             handed: None,
             activity,
             usage: Usage::default(),
+            send_ids,
             rested: false,
             journal: self.journal(open, file),
         })
@@ -611,7 +636,8 @@ impl Store {
             replay(id, &contents).map_err(refuse)?;
         let (length, whole) = (contents.len() as u64, whole as u64);
         let file = ThreadFile { path, target: Arc::new(OnDisk), length, whole };
-        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested: false, file })
+        let send_ids = send_ids_of(&thread);
+        Ok(LoadedThread { thread, next_item, kept, origin, handed, activity, usage, send_ids, rested: false, file })
     }
 
     /// The items of a thread whose conversation was set aside, read back from its file. The error, which holds
@@ -622,13 +648,13 @@ impl Store {
     }
 
     pub(crate) fn resume(&self, loaded: LoadedThread) -> StoredThread {
-        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, rested, file } = loaded;
+        let LoadedThread { thread, next_item, kept, origin, handed, activity, usage, send_ids, rested, file } = loaded;
         let open = self.0.open.read().expect("the store's state is consistent");
         if file.length > file.whole && *open {
             eprintln!("lithiumd: {} ends in a line cut short, which is dropped", file.path.display());
         }
         let journal = self.journal(&open, file);
-        StoredThread { thread, next_item, kept, origin, handed, activity, usage, rested, journal }
+        StoredThread { thread, next_item, kept, origin, handed, activity, usage, send_ids, rested, journal }
     }
 
     /// Only a thread the store has made or loaded, and not deleted, keeps content. Blocks on the disk.
@@ -726,6 +752,114 @@ impl Store {
             shared.end();
         }
         journal
+    }
+}
+
+pub(crate) fn send_ids_of(thread: &Thread) -> HashSet<SendId> {
+    let items = thread.items.iter().filter(|item| item.kind == ItemKind::UserMessage).filter_map(|item| item.send_id);
+    let waiting = thread.waiting.iter().filter_map(|message| message.send_id);
+    items.chain(waiting).collect()
+}
+
+/// Serializes atomic replacements of one file, coalescing non-fatal background writes off Tokio worker threads and
+/// flushing on close. Lock order: caller state -> `io` -> `state`.
+pub(crate) struct FileWriter {
+    path: PathBuf,
+    what: Option<&'static str>,
+    io: Mutex<()>,
+    state: Mutex<FileWriterState>,
+}
+
+#[derive(Default)]
+struct FileWriterState {
+    pending: Option<Vec<u8>>,
+    running: bool,
+    closed: bool,
+}
+
+impl FileWriter {
+    pub(crate) fn new(path: PathBuf, what: Option<&'static str>) -> Self {
+        Self { path, what, io: Mutex::new(()), state: Mutex::new(FileWriterState::default()) }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Queues `bytes` for replacement on the blocking pool when inside a Tokio runtime, coalescing rapid updates, or
+    /// writes synchronously outside a runtime. Must be called under the caller's state lock so newer snapshots always
+    /// supersede older ones.
+    pub(crate) fn enqueue(self: &Arc<Self>, bytes: Vec<u8>) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            let _io = self.io.lock().expect("the file writer is consistent");
+            let closed = self.state.lock().expect("the file writer is consistent").closed;
+            if !closed {
+                self.replace_logged(&bytes);
+            }
+            return;
+        };
+        let spawn = {
+            let mut state = self.state.lock().expect("the file writer is consistent");
+            if state.closed {
+                return;
+            }
+            state.pending = Some(bytes);
+            let spawn = !state.running;
+            state.running = true;
+            spawn
+        };
+        if spawn {
+            let writer = Arc::clone(self);
+            handle.spawn_blocking(move || writer.drain());
+        }
+    }
+
+    /// Writes `bytes` synchronously, waiting for any in-flight background write to finish and discarding any superseded
+    /// queued snapshot once this newer write succeeds.
+    pub(crate) fn write_now(&self, bytes: &[u8]) -> io::Result<()> {
+        let _io = self.io.lock().expect("the file writer is consistent");
+        replace(&self.path, bytes)?;
+        self.state.lock().expect("the file writer is consistent").pending = None;
+        Ok(())
+    }
+
+    /// Waits for any in-flight background write, writes the latest queued snapshot if any remains, and rejects later
+    /// background writes.
+    pub(crate) fn close(&self) {
+        let _io = self.io.lock().expect("the file writer is consistent");
+        let next = {
+            let mut state = self.state.lock().expect("the file writer is consistent");
+            state.closed = true;
+            state.pending.take()
+        };
+        if let Some(bytes) = next {
+            self.replace_logged(&bytes);
+        }
+    }
+
+    fn drain(&self) {
+        let _io = self.io.lock().expect("the file writer is consistent");
+        loop {
+            let next = {
+                let mut state = self.state.lock().expect("the file writer is consistent");
+                match state.pending.take() {
+                    Some(bytes) => bytes,
+                    None => {
+                        state.running = false;
+                        return;
+                    }
+                }
+            };
+            self.replace_logged(&next);
+        }
+    }
+
+    fn replace_logged(&self, bytes: &[u8]) {
+        if let Err(error) = replace(&self.path, bytes)
+            && let Some(what) = self.what
+        {
+            eprintln!("lithiumd: {what} cannot be kept: {error}");
+        }
     }
 }
 
@@ -1542,5 +1676,31 @@ pub(crate) mod tests {
             store.create("test", "/", &Origin::default(), SendId::new().unwrap()).unwrap().thread.id,
             ThreadId(13)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_writer_supersedes_queued_writes_on_write_now_and_flushes_on_store_close() {
+        let directory = TestDirectory::new();
+        let store = Store::open(&directory.0).unwrap();
+        let first = directory.beside("first.json");
+        let second = directory.beside("second.json");
+        let writer_one = store.file_writer(first.clone(), None);
+        let writer_two = store.file_writer(second.clone(), None);
+
+        // Hold `io` while queueing a stale write so the background drain cannot race ahead before `write_now`.
+        let held = writer_one.io.lock().unwrap();
+        writer_one.enqueue(b"stale".to_vec());
+        drop(held);
+        writer_one.write_now(b"newer").unwrap();
+
+        // Coalesced background writes must all be on disk by the time `store.close()` returns.
+        writer_two.enqueue(b"v1".to_vec());
+        writer_two.enqueue(b"v2".to_vec());
+        writer_two.enqueue(b"v3".to_vec());
+        store.close();
+        writer_two.enqueue(b"after-close".to_vec());
+
+        assert_eq!(std::fs::read(&first).unwrap(), b"newer");
+        assert_eq!(std::fs::read(&second).unwrap(), b"v3");
     }
 }

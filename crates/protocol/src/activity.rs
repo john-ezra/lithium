@@ -97,7 +97,11 @@ impl Thread {
     }
 
     pub fn listed_activity(&self) -> ThreadActivity {
-        let state = self.state();
+        self.listed_activity_with_state(self.state())
+    }
+
+    /// As [`Self::listed_activity`], using a `state` already read from this thread.
+    pub fn listed_activity_with_state(&self, state: ThreadState) -> ThreadActivity {
         let mut activity = ThreadActivity::default();
         if state == ThreadState::Waiting {
             activity.waiting_on = self.wait_reason();

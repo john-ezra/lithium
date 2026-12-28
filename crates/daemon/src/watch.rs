@@ -456,6 +456,9 @@ fn closings(call: &str) -> impl Iterator<Item = Option<u64>> {
             last = if word.is_empty() { last } else { [last[1], last[2], word] };
             gh(last[0]) && matches!(last[1..], ["pr", "merge" | "close"] | ["stack", "merge"])
         });
+        if !found {
+            return None;
+        }
         // A comment ends the command, and the first pull request it names is the one it merges or closes.
         let comment = |(bare, word): &(bool, &str)| {
             *bare && word.strip_prefix('#').is_some_and(|rest| rest.parse::<u64>().is_err())
@@ -464,7 +467,7 @@ fn closings(call: &str) -> impl Iterator<Item = Option<u64>> {
             .into_iter()
             .take_while(|word| !comment(word))
             .find_map(|(_, word)| named_number(word));
-        found.then_some(named)
+        Some(named)
     })
 }
 
