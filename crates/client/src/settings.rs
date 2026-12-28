@@ -67,14 +67,8 @@ pub const GROUPS: [(&str, &[Section]); 2] = [
 const INTERFACE: &[Section] = &[Section::General, Section::Keybindings];
 const AGENTS: &[Section] = &[Section::Providers, Section::Accounts, Section::Threads];
 const SYSTEM: &[Section] = &[Section::Updates, Section::Connection];
-const GROUP: &[Section] = &[
-    Section::Environments,
-    Section::GroupUpdates,
-    Section::Defaults,
-    Section::Library,
-    Section::AllAccounts,
-    Section::SourceControl,
-];
+const MEMBERSHIP: &[Section] = &[Section::Environments, Section::GroupUpdates];
+const SHARED: &[Section] = &[Section::Defaults, Section::Library, Section::AllAccounts, Section::SourceControl];
 
 /// A section that is a view of its own, which Settings shows in its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,34 +88,21 @@ impl Section {
         GROUPS
             .into_iter()
             .map(|(_, sections)| sections)
-            .chain([INTERFACE, AGENTS, &[Self::Configuration], SYSTEM, GROUP])
+            .chain([INTERFACE, AGENTS, &[Self::Configuration], SYSTEM, MEMBERSHIP, SHARED])
             .flatten()
             .copied()
     }
 
     /// The destination to return to from a page. Only the pages common to both machines follow the picker.
     pub fn root(self, remote: Option<Machine>) -> Self {
-        match self {
-            Self::General | Self::Keybindings => Self::Local,
-            Self::Providers
-            | Self::Accounts
-            | Self::Threads
-            | Self::Configuration
-            | Self::Updates
-            | Self::Connection => {
-                if remote.is_some() {
-                    Self::Remote
-                } else {
-                    Self::Local
-                }
-            }
-            Self::Defaults
-            | Self::Environments
-            | Self::GroupUpdates
-            | Self::AllAccounts
-            | Self::Library
-            | Self::SourceControl => Self::Group,
-            _ => self,
+        if INTERFACE.contains(&self) {
+            Self::Local
+        } else if AGENTS.contains(&self) || self == Self::Configuration || SYSTEM.contains(&self) {
+            if remote.is_some() { Self::Remote } else { Self::Local }
+        } else if MEMBERSHIP.contains(&self) || SHARED.contains(&self) {
+            Self::Group
+        } else {
+            self
         }
     }
 
@@ -176,7 +157,7 @@ impl Section {
         match self {
             Section::Local => "Interface, agents and system settings",
             Section::Remote => "Choose a machine to configure",
-            Section::Group => "Members, shared settings and updates",
+            Section::Group => "Members and shared settings",
             Section::Defaults => "Preferences shared by the group",
             Section::AllAccounts => "Compare sign-ins across machines",
             Section::Connection => "Connections and starting the server at login",
@@ -192,7 +173,7 @@ impl Section {
             Section::ScheduledTasks => "Prompts that run on a schedule",
             Section::Projects => "Defaults, setup, private files, secrets and machines",
             Section::SourceControl => "Connect Linear for the group",
-            Section::Environments => "Form or join a group, add machines and manage connections",
+            Section::Environments => "Form, join or manage a group",
             Section::Archive => "Archived threads",
         }
     }
@@ -252,7 +233,7 @@ impl Section {
                 "skill manager",
                 "import",
                 "sync",
-                "peer updates",
+                "peer sharing",
                 "harnesses",
                 "AGENTS.md",
                 "CLAUDE.md",
@@ -338,10 +319,6 @@ impl Section {
             Section::Archive => Some(Apart::Archived),
             _ => None,
         }
-    }
-
-    pub fn of_the_machine(self) -> bool {
-        matches!(self.root(None), Self::Local | Self::ScheduledTasks)
     }
 
     /// Only pages that can be read without starting a request are indexed down to the setting.
@@ -430,7 +407,12 @@ impl<A: Copy + Eq> Line<A> {
     }
 
     pub fn holds(&self, mark: Mark<A>) -> bool {
-        self.stop().is_some_and(|stop| stop.holds(mark))
+        match self {
+            Self::Choice { mark: m, .. } => *m == mark,
+            Self::Switch { mark: m, other, .. } => *m == mark || *other == mark,
+            Self::Select { options, .. } => options.iter().any(|(m, _)| *m == mark),
+            _ => false,
+        }
     }
 
     pub fn stops(lines: &[Self]) -> Vec<Stop<A>> {
@@ -598,7 +580,8 @@ pub fn search_on<A: Copy + Eq + From<Choice>>(
     if query.is_empty() {
         return sections();
     }
-    let entries = Section::all().flat_map(|section| {
+    let controller = hosts.iter().any(|host| host.machine == Machine::HERE && host.controller);
+    let entries = Section::all().filter(|section| !controller || !AGENTS.contains(section)).flat_map(|section| {
         let lines = if section.read_before_opening() { page(section) } else { Vec::new() };
         [index::section(section)].into_iter().chain(index::settings(section, &lines))
     });

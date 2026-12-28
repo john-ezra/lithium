@@ -131,7 +131,15 @@ fn groups(hosts: &[Host]) -> impl Iterator<Item = Group> {
     groups.into_values()
 }
 
+// Labels are shared by the group. Sign-in checks are confined to the selected machine.
+fn selected(hosts: &[Host], machine: Option<Machine>) -> impl Iterator<Item = &Host> {
+    hosts.iter().filter(move |host| !host.controller && machine.is_none_or(|m| host.machine == m))
+}
+
 fn target(group: &Group, host: &Host) -> Result<Target, &'static str> {
+    if host.dormant {
+        return Err("Not connected");
+    }
     let accounts = host.accounts.as_ref().ok_or(if host.up { "Connecting…" } else { "Offline" })?;
     let first = accounts.iter().find(|a| a.id == group.provider).ok_or("Unavailable")?;
     if !first.enabled {
@@ -183,7 +191,7 @@ impl<T: Copy + Eq> Logins<T> {
         }
         let mut previous = std::mem::take(&mut self.rows);
         for group in groups(hosts) {
-            for host in hosts.iter().filter(|host| !host.controller && self.machine.is_none_or(|m| host.machine == m)) {
+            for host in selected(hosts, self.machine) {
                 let Ok(target) = target(&group, host) else { continue };
                 if let Some(at) = previous.iter().position(|row| row.target == target) {
                     self.rows.push(previous.swap_remove(at));
@@ -365,7 +373,7 @@ impl<T: Copy + Eq> Logins<T> {
             if sign_ins.is_none() {
                 lines.push(Line::Heading(fit.one_line(&group.title())));
             }
-            for host in hosts.iter().filter(|host| !host.controller && self.machine.is_none_or(|m| host.machine == m)) {
+            for host in selected(hosts, self.machine) {
                 let name = if sign_ins.is_some() { fit.one_line(&group.title()) } else { fit.one_line(&host.name) };
                 let target = match target(&group, host) {
                     Ok(target) => target,
@@ -423,10 +431,17 @@ impl<T: Copy + Eq> Logins<T> {
         }
         lines.push(Line::Heading("Manage accounts".into()));
         lines.push(choice(Choice::Login(Action::Refresh), "Refresh sign-ins", "", false));
-        for host in hosts.iter().filter(|host| !host.controller && self.machine.is_none_or(|m| host.machine == m)) {
+        for host in selected(hosts, self.machine) {
             let name = fit.one_line(&host.name);
             let Some(sign_ins) = sign_ins else {
-                lines.push(choice(Choice::On(host.machine, Section::Accounts), &name, "Open accounts", false));
+                let link = if host.dormant {
+                    "Connect"
+                } else if host.up {
+                    "Open accounts"
+                } else {
+                    "Offline"
+                };
+                lines.push(choice(Choice::On(host.machine, Section::Accounts), &name, link, false));
                 continue;
             };
             if let Some(accounts) = &host.accounts {
@@ -543,12 +558,14 @@ mod tests {
     struct Link {
         ticket: usize,
         sent: Vec<(Machine, SendId)>,
+        asked: Vec<Machine>,
     }
 
     impl Provider for Link {
         type Ticket = usize;
 
-        fn ask(&mut self, _: Machine, _: Request) -> Option<usize> {
+        fn ask(&mut self, machine: Machine, _: Request) -> Option<usize> {
+            self.asked.push(machine);
             self.ticket += 1;
             Some(self.ticket)
         }
@@ -560,10 +577,8 @@ mod tests {
         fn stop(&mut self, _: usize) {}
     }
 
-    #[test]
-    fn a_late_screen_from_a_cancelled_sign_in_cannot_receive_the_next_accounts_input() {
-        let other = Machines::new(vec![Linked::both("Workshop")]).named("Workshop").unwrap();
-        let host = |machine| Host {
+    fn host(machine: Machine) -> Host {
+        Host {
             machine,
             name: String::new(),
             controller: false,
@@ -583,7 +598,23 @@ mod tests {
                 limits: crate::data::Limits::NotYetKnown,
             }]),
             proxies: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn opening_accounts_on_one_machine_checks_sign_ins_only_there() {
+        let other = Machines::new(vec![Linked::both("Workshop")]).named("Workshop").unwrap();
+        let mut link = Link::default();
+        let mut page = Logins::default();
+        page.set_machine(Some(other));
+        page.follow(&[host(Machine::HERE), host(other)], &mut link);
+
+        assert_eq!(link.asked, [other]);
+    }
+
+    #[test]
+    fn a_late_screen_from_a_cancelled_sign_in_cannot_receive_the_next_accounts_input() {
+        let other = Machines::new(vec![Linked::both("Workshop")]).named("Workshop").unwrap();
         let screen = |session| {
             Response::Agent(AgentResponse::LoginScreen(LoginScreen { session, text: String::new(), link: None }))
         };

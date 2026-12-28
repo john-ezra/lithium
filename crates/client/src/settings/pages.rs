@@ -1,7 +1,7 @@
 //! The pages every app draws alike, made from what Settings holds as it draws: their settings, in order, each with
 //! its values, the one in force told from the rest.
 
-use super::{AGENTS, Choice, GROUP, INTERFACE, Line, Mark, SYSTEM, Section, SignIns, proxies};
+use super::{AGENTS, Choice, INTERFACE, Line, MEMBERSHIP, Mark, SHARED, SYSTEM, Section, SignIns, proxies};
 use crate::chooser::mode_name;
 use crate::daemons::WriterOffer;
 use crate::data::{Account, Preference, Profile, ProxyConnection, ProxyReading, RuntimeMode, ToolCalls, Values};
@@ -183,18 +183,17 @@ impl Host {
         }
     }
 
-    pub fn summary(&self) -> String {
+    fn provider_summary(&self) -> String {
         if let Some(reason) = self.unavailable() {
             return reason.to_owned();
         }
-        let Some(accounts) = &self.accounts else { return "Not loaded".to_owned() };
-        let providers = accounts.iter().filter(|account| account.is_first());
-        let total = providers.clone().count();
-        if total == 0 {
-            return "No providers".to_owned();
-        }
-        let enabled = providers.filter(|account| account.enabled).count();
-        format!("{enabled} of {total} enabled")
+        let Some(accounts) = &self.accounts else { return String::new() };
+        let providers = accounts
+            .iter()
+            .filter(|account| account.is_first() && account.enabled)
+            .map(|account| provider_name(&account.provider))
+            .collect::<Vec<_>>();
+        if providers.is_empty() { "None enabled".into() } else { providers.join(", ") }
     }
 }
 
@@ -218,7 +217,8 @@ pub fn switcher<A: From<Choice>>(machine: Machine, hosts: &[Host], fit: &dyn Fit
 }
 
 fn open<A: From<Choice>>(section: Section) -> Line<A> {
-    choice(Choice::Open(section), section.name(), "", false)
+    let detail = if section == Section::Environments { section.holds() } else { "" };
+    choice(Choice::Open(section), section.name(), detail, false)
 }
 
 /// Both apps construct the same machine page. Opening it does not start a provider or contact another machine.
@@ -235,19 +235,10 @@ pub fn overview<A: From<Choice>>(
             Machine::HERE
         }
         Section::Group => {
-            for &section in GROUP {
-                if section == Section::Environments {
-                    lines.push(Line::Heading("Machines".into()))
-                }
-                if section == Section::Defaults {
-                    lines.push(Line::Heading("Shared settings".into()))
-                }
-                if section == Section::Environments {
-                    lines.push(choice(Choice::Open(section), section.name(), "Form, join or manage a group", false));
-                } else {
-                    lines.push(open(section))
-                }
-            }
+            lines.push(Line::Heading("Machines".into()));
+            lines.extend(MEMBERSHIP.iter().copied().map(open));
+            lines.push(Line::Heading("Shared settings".into()));
+            lines.extend(SHARED.iter().copied().map(open));
             return lines;
         }
         Section::Remote => {
@@ -280,19 +271,7 @@ pub fn overview<A: From<Choice>>(
     if !host.controller {
         for &section in AGENTS {
             if section == Section::Providers {
-                let summary = host
-                    .accounts
-                    .as_ref()
-                    .map(|accounts| {
-                        accounts
-                            .iter()
-                            .filter(|a| a.is_first() && a.enabled)
-                            .map(|a| provider_name(&a.provider))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| host.summary());
+                let summary = host.provider_summary();
                 lines.push(choice(Choice::Open(section), section.name(), fit.one_line(&summary), false));
             } else {
                 lines.push(open(section));
@@ -339,7 +318,7 @@ pub fn providers<A: From<Choice>, T>(page: &Providers<'_, T>, fit: &dyn Fit) -> 
 }
 
 impl<T> Providers<'_, T> {
-    pub fn switches<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Vec<Line<A>> {
+    fn switches<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Vec<Line<A>> {
         if let Some(reason) = host.unavailable() {
             return vec![Line::Said(reason.to_owned())];
         }
@@ -408,16 +387,14 @@ impl<T> Providers<'_, T> {
         lines
     }
 
-    pub fn options<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Vec<Line<A>> {
+    fn options<A: From<Choice>>(&self, host: &Host, fit: &dyn Fit) -> Vec<Line<A>> {
         let mut lines = Vec::new();
         if host.controller {
             return lines;
         }
         let Some(accounts) = &host.accounts else { return lines };
         lines.push(choice(Choice::Accounts(host.machine), "Launch options", "Accounts, presets and arguments", false));
-        if host.machine == self.on {
-            lines.push(choice(Choice::Writer, "Text generation model", writes(self, accounts, fit), false));
-        }
+        lines.push(choice(Choice::Writer, "Text generation model", writes(self, accounts, fit), false));
         lines
     }
 }
