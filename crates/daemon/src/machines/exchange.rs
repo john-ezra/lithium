@@ -19,6 +19,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -484,6 +485,7 @@ impl Machines {
     pub(super) async fn exchange(self: Arc<Self>, key: PublicKey, addresses: Vec<SocketAddr>) {
         let given = match self.connect(&key, addresses).await {
             Ok(mut connection) => {
+                let opened = Instant::now();
                 let given = self.give_roster(&key, &mut connection).await;
                 if let Ok(library) = given
                     && self.with_hub(key)
@@ -496,7 +498,7 @@ impl Machines {
                     let own_library = self.configuration.participating() && self.standing().kind != MachineKind::Worker;
                     if !library && !own_library {
                         self.configuration.peer_status().disabled(key);
-                    } else if self.share_library(key, &mut connection).await.is_err() {
+                    } else if self.share_library(key, opened, &mut connection).await.is_err() {
                         self.configuration.peer_status().offline(key);
                     }
                 }
@@ -656,18 +658,19 @@ impl Machines {
     async fn share_library(
         self: &Arc<Self>,
         key: PublicKey,
+        opened: Instant,
         connection: &mut Connection,
     ) -> Result<(), ExchangeFailure> {
         let mut incoming = None;
         loop {
-            let packet = self.library_packet(key, incoming).await.map_err(|_| ExchangeFailure::Unanswered)?;
+            let packet = self.library_packet(key, opened, incoming).await.map_err(|_| ExchangeFailure::Unanswered)?;
             let request = Request::Library { packet: Box::new(packet) };
             let Answer::Library { packet: reply } = connection.ask(&request).await? else {
                 return Err(ExchangeFailure::Unanswered);
             };
             let Request::Library { packet } = request else { unreachable!() };
             if packet.complete(&reply) {
-                self.library_packet(key, Some(*reply)).await.map_err(|_| ExchangeFailure::Unanswered)?;
+                self.library_packet(key, opened, Some(*reply)).await.map_err(|_| ExchangeFailure::Unanswered)?;
                 return Ok(());
             }
             incoming = Some(*reply);
@@ -702,6 +705,7 @@ impl Machines {
 
     pub(super) async fn serve_group(self: &Arc<Self>, grouped: GroupConnection) {
         let GroupConnection { mut stream, mut transport, caller } = grouped;
+        let opened = Instant::now();
         let subscription = StandingLink::new(self.clone(), caller);
         let mut reported = None;
         // A handover batch from the current hub may be the first request on a fresh connection.
@@ -758,7 +762,7 @@ impl Machines {
                     .catalogue_packet(caller, Some(*packet))
                     .map(|reply| Answer::Catalogue { packet: Box::new(reply) }),
                 Some(Request::Library { packet }) => self
-                    .library_packet(caller, Some(*packet))
+                    .library_packet(caller, opened, Some(*packet))
                     .await
                     .map(|packet| Answer::Library { packet: Box::new(packet) }),
                 Some(Request::Linear(shared)) => {

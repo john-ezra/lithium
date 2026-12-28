@@ -111,12 +111,17 @@ async fn a_disconnected_member_cannot_still_report_its_library_as_current() {
     let mut running = tokio::task::JoinSet::new();
     running.spawn(laptop.machines.keep_exchanging());
     connected(true).await;
+    let opened = std::time::Instant::now();
     laptop.sync("Mac mini").await;
     let status = async || hub.configure(Configure::Status).await.peers.unwrap().machines.remove(0).status;
     assert_eq!(status().await, "Current");
     running.shutdown().await;
     connected(false).await;
     fs::write(file, "New instructions").unwrap();
+    // The hub can still be reading a report as the link that brought it closes.
+    let [hub_key, laptop_key] = [&hub, &laptop].map(|daemon| daemon.machines.key().unwrap().public());
+    let report = laptop.machines.library_packet(hub_key, opened, None).await.unwrap();
+    hub.machines.library_packet(laptop_key, opened, Some(report)).await.unwrap();
     assert_eq!(status().await, "Offline");
 }
 
@@ -392,17 +397,18 @@ async fn an_interrupted_transfer_cannot_install_just_one_of_the_competing_versio
     first.sync("Mac mini").await;
     let relay_key = relay.machines.key().unwrap().public();
     let late_key = late.machines.key().unwrap().public();
-    let start = late.machines.library_packet(relay_key, None).await.unwrap();
-    let offer = relay.machines.library_packet(late_key, Some(start)).await.unwrap();
-    let wanted = late.machines.library_packet(relay_key, Some(offer)).await.unwrap();
-    let sent = relay.machines.library_packet(late_key, Some(wanted)).await.unwrap();
+    let opened = std::time::Instant::now();
+    let start = late.machines.library_packet(relay_key, opened, None).await.unwrap();
+    let offer = relay.machines.library_packet(late_key, opened, Some(start)).await.unwrap();
+    let wanted = late.machines.library_packet(relay_key, opened, Some(offer)).await.unwrap();
+    let sent = relay.machines.library_packet(late_key, opened, Some(wanted)).await.unwrap();
     // A batch can fit one package while the next waits for another message.
     // Deliver only that first batch, then check the live file after reopening.
     let mut packet = serde_json::to_value(sent).unwrap();
     let changes = packet["changes"].as_array_mut().unwrap();
     assert_eq!(changes.len(), 2);
     changes.truncate(1);
-    late.machines.library_packet(relay_key, Some(serde_json::from_value(packet).unwrap())).await.unwrap();
+    late.machines.library_packet(relay_key, opened, Some(serde_json::from_value(packet).unwrap())).await.unwrap();
     assert_eq!(fs::read_to_string(&live).unwrap(), "base");
     let reopened =
         std::sync::Arc::new(super::Machines::new(&late.store, super::ListSender::new(8), crate::linear::ENDPOINT));

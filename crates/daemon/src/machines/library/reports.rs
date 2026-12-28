@@ -3,6 +3,7 @@ use lithium_protocol::configuration::{LibraryMember, PeerPlan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::Instant;
 
 #[derive(Default)]
 pub(in crate::machines) struct Reports(Mutex<BTreeMap<PublicKey, Listing>>);
@@ -13,6 +14,8 @@ pub(in crate::machines) struct Listing {
     pub(super) plan: Option<PeerPlan>,
     pub(super) available: Vec<String>,
     offline: bool,
+    #[serde(skip)]
+    lost: Option<Instant>,
     pending: bool,
     conflict: bool,
 }
@@ -23,7 +26,9 @@ impl Reports {
     }
 
     pub(in crate::machines) fn offline(&self, peer: PublicKey) {
-        lock(&self.0).entry(peer).or_default().offline = true;
+        let mut reports = lock(&self.0);
+        let listing = reports.entry(peer).or_default();
+        (listing.offline, listing.lost) = (true, Some(Instant::now()));
     }
 
     pub(in crate::machines) fn disabled(&self, peer: PublicKey) {
@@ -77,20 +82,24 @@ impl Reports {
         reports.extend(directory.into_iter().filter(|(key, _)| *key != hub && roster.enabled(*key)));
     }
 
-    /// Only opening reports describe a member independently of batches in flight.
+    /// Only opening reports describe a member independently of batches in flight. One that came over a connection
+    /// `opened` before the member was lost tells what it holds, but not that it is back.
     pub(super) fn record(
         &self,
         roster: &Roster,
         peer: PublicKey,
-        listing: Listing,
-        hub: bool,
+        opened: Instant,
+        mut listing: Listing,
         initial: bool,
         packet: &mut Packet,
     ) -> bool {
         let mut reports = lock(&self.0);
-        let publish = hub && roster.members().any(|(entry, _)| entry.key != peer);
+        let publish = roster.hub() != Some(peer) && roster.members().any(|(entry, _)| entry.key != peer);
         if publish && !initial {
             return false;
+        }
+        if let Some(lost) = reports.get(&peer).and_then(|last| last.lost).filter(|lost| *lost >= opened) {
+            (listing.offline, listing.lost) = (true, Some(lost));
         }
         let changed = publish && reports.get(&peer) != Some(&listing);
         if publish {
@@ -116,6 +125,7 @@ impl From<Option<&Profile>> for Listing {
                 pending: p.pending || !p.ready,
                 conflict: p.conflict,
                 offline: false,
+                lost: None,
             })
             .unwrap_or_default()
     }
