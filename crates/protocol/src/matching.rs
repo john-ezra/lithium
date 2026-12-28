@@ -1,6 +1,7 @@
 //! Shared by the daemon, which finds threads by it, and the interface, which ranks its commands and projects by it.
 
 use crate::{Hint, HintField, MarkedSpan, folded};
+use std::borrow::Cow;
 
 pub const WHOLE_WORD: f64 = 1.0;
 pub const WHOLE_NAME: f64 = 1.5;
@@ -20,8 +21,13 @@ const DAEMON_BRANCHES: &str = "lithium-";
 const KEYWORD_QUALITY: f64 = 0.65;
 const KEYWORD_QUERY_LEAST: usize = 4;
 
+const ASCII_STACK: usize = 256;
+const TOKEN_STACK: usize = 16;
+const TERM_STACK: usize = 16;
+
+#[inline]
 pub fn alphanumeric(character: char) -> bool {
-    character.is_alphanumeric()
+    character.is_ascii_alphanumeric() || (!character.is_ascii() && character.is_alphanumeric())
 }
 
 /// Can be searched for, so it starts a word.
@@ -48,11 +54,46 @@ pub fn word_start(before_previous: Option<char>, previous: Option<char>, charact
         || cjk(character)
 }
 
-pub fn find(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+/// Equivalent to [`word_start`] on ASCII bytes, where `0` acts as `None` (NUL is non-alphanumeric and non-cased).
+#[inline]
+fn ascii_word_start(before_prev: u8, prev: u8, byte: u8, next: u8) -> bool {
+    let after_apostrophe = prev == b'\'' && before_prev.is_ascii_alphanumeric();
+    byte.is_ascii_alphanumeric()
+        && !after_apostrophe
+        && (!prev.is_ascii_alphanumeric()
+            || (prev.is_ascii_lowercase() && byte.is_ascii_uppercase())
+            || (prev.is_ascii_uppercase() && byte.is_ascii_uppercase() && next.is_ascii_lowercase())
+            || (prev.is_ascii_digit() != byte.is_ascii_digit()))
+}
+
+#[inline]
+fn ascii_starts_at(raw: &[u8], index: usize) -> bool {
+    let before_prev = if index >= 2 { raw[index - 2] } else { 0 };
+    let prev = if index >= 1 { raw[index - 1] } else { 0 };
+    let next = if index + 1 < raw.len() { raw[index + 1] } else { 0 };
+    ascii_word_start(before_prev, prev, raw[index], next)
+}
+
+fn find_slice<T: Copy + Eq>(haystack: &[T], needle: &[T], from: usize) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    let end = haystack.len().checked_sub(needle.len())?;
+    if from > end {
         return None;
     }
-    (from..=haystack.len() - needle.len()).find(|&at| haystack[at..].starts_with(needle))
+    let mut at = from;
+    while at <= end {
+        let offset = haystack[at..=end].iter().position(|&unit| unit == first)?;
+        at += offset;
+        if haystack[at + 1..].starts_with(rest) {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+pub fn find(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
+    find_slice(haystack, needle, from)
 }
 
 pub fn places<'a>(haystack: &'a [char], needle: &'a [char]) -> impl Iterator<Item = usize> + 'a {
@@ -71,30 +112,262 @@ pub struct Field {
 
 impl Field {
     pub fn new(source: &str) -> Self {
-        let characters: Vec<char> = source.chars().collect();
+        if source.is_ascii() {
+            let bytes = source.as_bytes();
+            let text: Vec<char> = bytes.iter().map(|&byte| char::from(byte.to_ascii_lowercase())).collect();
+            let mut starts = vec![false; bytes.len()];
+            let mut before_prev = 0u8;
+            let mut prev = 0u8;
+            let last = bytes.len().saturating_sub(1);
+            for (index, &byte) in bytes.iter().enumerate() {
+                let next = if index < last { bytes[index + 1] } else { 0 };
+                starts[index] = ascii_word_start(before_prev, prev, byte, next);
+                before_prev = prev;
+                prev = byte;
+            }
+            return Self { text, starts };
+        }
+        let mut characters: Vec<char> = source.chars().collect();
         let at = |index: Option<usize>| index.and_then(|index| characters.get(index).copied());
         let starts = (0..characters.len())
             .map(|index| {
                 word_start(at(index.checked_sub(2)), at(index.checked_sub(1)), characters[index], at(Some(index + 1)))
             })
             .collect();
-        Self { text: characters.into_iter().map(folded).collect(), starts }
+        for character in &mut characters {
+            *character = folded(*character);
+        }
+        Self { text: characters, starts }
     }
 
     pub fn starts_at(&self, index: usize) -> bool {
         self.starts.get(index).copied().unwrap_or(false)
     }
+}
 
+trait Unit: Copy + Eq {
+    const SPACE: Self;
+    fn is_alnum(self) -> bool;
+    fn is_alpha(self) -> bool;
+    fn is_sym(self) -> bool;
+    fn is_space(self) -> bool;
+    fn eq_ascii(slice: &[Self], ascii: &str) -> bool;
+    fn with_units<R>(text: &str, f: impl FnOnce(&[Self]) -> R) -> R;
+}
+
+impl Unit for u8 {
+    const SPACE: Self = b' ';
+
+    #[inline]
+    fn is_alnum(self) -> bool {
+        self.is_ascii_alphanumeric()
+    }
+
+    #[inline]
+    fn is_alpha(self) -> bool {
+        self.is_ascii_alphabetic()
+    }
+
+    #[inline]
+    fn is_sym(self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn is_space(self) -> bool {
+        // Matches `char::is_whitespace` on ASCII, including vertical tab (0x0B).
+        self == b' ' || (0x09..=0x0D).contains(&self)
+    }
+
+    #[inline]
+    fn eq_ascii(slice: &[Self], ascii: &str) -> bool {
+        slice == ascii.as_bytes()
+    }
+
+    #[inline]
+    fn with_units<R>(text: &str, f: impl FnOnce(&[Self]) -> R) -> R {
+        debug_assert!(text.is_ascii());
+        f(text.as_bytes())
+    }
+}
+
+impl Unit for char {
+    const SPACE: Self = ' ';
+
+    #[inline]
+    fn is_alnum(self) -> bool {
+        alphanumeric(self)
+    }
+
+    #[inline]
+    fn is_alpha(self) -> bool {
+        self.is_alphabetic()
+    }
+
+    #[inline]
+    fn is_sym(self) -> bool {
+        symbol(self)
+    }
+
+    #[inline]
+    fn is_space(self) -> bool {
+        self.is_whitespace()
+    }
+
+    #[inline]
+    fn eq_ascii(slice: &[Self], ascii: &str) -> bool {
+        slice.len() == ascii.len() && ascii.bytes().zip(slice.iter()).all(|(a, &b)| char::from(a) == b)
+    }
+
+    fn with_units<R>(text: &str, f: impl FnOnce(&[Self]) -> R) -> R {
+        let chars: Vec<char> = text.chars().collect();
+        f(&chars)
+    }
+}
+
+trait SearchField {
+    type Unit: Unit;
+
+    fn text(&self) -> &[Self::Unit];
+    fn starts_at(&self, index: usize) -> bool;
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.text().is_empty()
+    }
+
+    #[inline]
     fn word_end(&self, index: usize) -> usize {
+        let text = self.text();
         let mut end = index + 1;
-        while end < self.text.len() && !self.starts[end] && alphanumeric(self.text[end]) {
+        while end < text.len() && !self.starts_at(end) && text[end].is_alnum() {
             end += 1;
         }
         end
     }
 
+    #[inline]
     fn ends_word(&self, end: usize) -> bool {
-        end >= self.text.len() || self.starts[end] || !alphanumeric(self.text[end])
+        let text = self.text();
+        end >= text.len() || self.starts_at(end) || !text[end].is_alnum()
+    }
+}
+
+impl SearchField for Field {
+    type Unit = char;
+
+    #[inline]
+    fn text(&self) -> &[char] {
+        &self.text
+    }
+
+    #[inline]
+    fn starts_at(&self, index: usize) -> bool {
+        self.starts[index]
+    }
+}
+
+impl<F: SearchField> SearchField for &F {
+    type Unit = F::Unit;
+
+    #[inline]
+    fn text(&self) -> &[Self::Unit] {
+        (*self).text()
+    }
+
+    #[inline]
+    fn starts_at(&self, index: usize) -> bool {
+        (*self).starts_at(index)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AsciiField<'a> {
+    raw: &'a [u8],
+    folded: &'a [u8],
+}
+
+impl<'a> AsciiField<'a> {
+    const EMPTY: Self = Self { raw: &[], folded: &[] };
+
+    #[inline]
+    fn from_buffer(source: &'a str, span: Option<(usize, usize)>, folded: &'a [u8]) -> Self {
+        let raw = source.as_bytes();
+        let folded = match span {
+            Some((start, end)) => &folded[start..end],
+            None => raw,
+        };
+        Self { raw, folded }
+    }
+}
+
+impl SearchField for AsciiField<'_> {
+    type Unit = u8;
+
+    #[inline]
+    fn text(&self) -> &[u8] {
+        self.folded
+    }
+
+    #[inline]
+    fn starts_at(&self, index: usize) -> bool {
+        ascii_starts_at(self.raw, index)
+    }
+}
+
+enum SmallBuf<T: Copy, const N: usize> {
+    Stack([T; N], usize),
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallBuf<T, N> {
+    fn new(default: T) -> Self {
+        Self::Stack([default; N], 0)
+    }
+
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Stack(array, len) if *len < N => {
+                array[*len] = value;
+                *len += 1;
+            }
+            Self::Stack(array, len) => {
+                let mut vec = Vec::with_capacity(N * 2);
+                vec.extend_from_slice(&array[..*len]);
+                vec.push(value);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Stack(array, len) => &array[..*len],
+            Self::Heap(vec) => vec,
+        }
+    }
+
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::Stack(array, len) => array[..len].to_vec(),
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
+#[inline]
+fn has_ascii_upper(source: &str) -> bool {
+    source.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
+fn fill_ascii_folded(sources: &[&str], spans: &[Option<(usize, usize)>], dst: &mut [u8]) {
+    for (&source, &span) in sources.iter().zip(spans) {
+        if let Some((start, end)) = span {
+            for (slot, &byte) in dst[start..end].iter_mut().zip(source.as_bytes()) {
+                *slot = byte.to_ascii_lowercase();
+            }
+        }
     }
 }
 
@@ -108,28 +381,40 @@ struct TokenMatch {
 
 /// As ".ts" does, which brings its own word boundary.
 pub fn own_boundary(token: &[char]) -> bool {
-    token.first().is_some_and(|&first| !alphanumeric(first) && !symbol(first))
+    own_boundary_unit(token)
 }
 
-fn match_token(field: &Field, token: &[char], typos: bool, primary: bool, mid_word: bool) -> Option<TokenMatch> {
+#[inline]
+fn own_boundary_unit<U: Unit>(token: &[U]) -> bool {
+    token.first().is_some_and(|&first| !first.is_alnum() && !first.is_sym())
+}
+
+fn match_token<F: SearchField>(
+    field: &F,
+    token: &[F::Unit],
+    typos: bool,
+    primary: bool,
+    mid_word: bool,
+    need_ranges: bool,
+) -> Option<TokenMatch> {
+    let text = field.text();
     let mut best: Option<TokenMatch> = None;
-    let brings_boundary = own_boundary(token);
-    for index in places(&field.text, token) {
-        if field.starts[index] || brings_boundary {
+    let brings_boundary = own_boundary_unit(token);
+    let mut from = 0;
+    while let Some(index) = find_slice(text, token, from) {
+        from = index + 1;
+        if field.starts_at(index) || brings_boundary {
             let end = index + token.len();
+            if field.ends_word(end) {
+                return Some(TokenMatch { score: WHOLE_WORD, start: index, end, letters: None });
+            }
             let mut run_end = end;
-            while run_end < field.text.len() && alphanumeric(field.text[run_end]) {
+            while run_end < text.len() && text[run_end].is_alnum() {
                 run_end += 1;
             }
-            let score = match field.ends_word(end) {
-                true => WHOLE_WORD,
-                false => 0.7 + (0.2 * token.len() as f64) / (run_end - index) as f64,
-            };
+            let score = 0.7 + (0.2 * token.len() as f64) / (run_end - index) as f64;
             if best.as_ref().is_none_or(|best| score > best.score) {
                 best = Some(TokenMatch { score, start: index, end, letters: None });
-            }
-            if score == WHOLE_WORD {
-                return best;
             }
         } else if mid_word && token.len() >= 4 && best.is_none() {
             best = Some(TokenMatch { score: MID_WORD, start: index, end: index + token.len(), letters: None });
@@ -138,33 +423,37 @@ fn match_token(field: &Field, token: &[char], typos: bool, primary: bool, mid_wo
     let weak = best.as_ref().is_none_or(|best| best.score <= MID_WORD);
     if weak
         && primary
-        && let Some(joined) = joined_words(field, token)
+        && let Some(joined) = joined_words(field, token, need_ranges)
     {
         return Some(joined);
     }
-    if !weak || !typos || token.len() < 3 || !token.iter().any(|character| character.is_alphabetic()) {
+    if !weak || !typos || token.len() < 3 || !token.iter().any(|unit| unit.is_alpha()) {
         return best;
     }
-    for index in (0..field.text.len()).filter(|&index| field.starts[index]) {
-        let first = field.text[index];
+    // A short word forgives only a swap or one letter missing: any other edit of it matches too much.
+    let short = token.len() <= 4;
+    let (lengths, count) = if short {
+        ([token.len(), token.len() + 1, 0], 2)
+    } else {
+        ([token.len(), token.len() - 1, token.len() + 1], 3)
+    };
+    let max_word = token.len() + 1;
+    let first_tok = token[0];
+    let second_tok = token[1];
+    for (index, &first) in text.iter().enumerate() {
         let kept =
-            first == token[0] || (token.len() > 3 && first == token[1] && field.text.get(index + 1) == Some(&token[0]));
-        if !kept {
+            first == first_tok || (token.len() > 3 && first == second_tok && text.get(index + 1) == Some(&first_tok));
+        if !kept || !field.starts_at(index) {
             continue;
         }
         let mut run_end = index + 1;
-        while run_end < field.text.len() && alphanumeric(field.text[run_end]) {
+        let limit = text.len().min(index + max_word);
+        while run_end < limit && text[run_end].is_alnum() {
             run_end += 1;
         }
-        let word = &field.text[index..run_end];
-        // A short word forgives only a swap or one letter missing: any other edit of it matches too much.
-        let short = token.len() <= 4;
-        let lengths = match short {
-            true => vec![token.len(), token.len() + 1],
-            false => vec![token.len(), token.len() - 1, token.len() + 1],
-        };
-        for length in lengths.into_iter().filter(|&length| length <= word.len()) {
-            if within_one_edit(token, &word[..length], short && length == token.len()) {
+        let word = &text[index..run_end];
+        for &length in &lengths[..count] {
+            if length <= word.len() && within_one_edit(token, &word[..length], short && length == token.len()) {
                 return Some(TokenMatch { score: TYPO, start: index, end: index + length, letters: None });
             }
         }
@@ -173,13 +462,13 @@ fn match_token(field: &Field, token: &[char], typos: bool, primary: bool, mid_wo
 }
 
 /// One substitution, insertion, deletion, or swap of neighbours; with `swap_only`, one swap.
-fn within_one_edit(left: &[char], right: &[char], swap_only: bool) -> bool {
+fn within_one_edit<U: Copy + Eq>(left: &[U], right: &[U], swap_only: bool) -> bool {
     if left.len().abs_diff(right.len()) > usize::from(!swap_only) {
         return false;
     }
     let common = left.iter().zip(right).take_while(|(left, right)| left == right).count();
     let (left, right) = (&left[common..], &right[common..]);
-    let rest = |part: &[char]| if part.is_empty() { 0 } else { 1 };
+    let rest = |part: &[U]| usize::from(!part.is_empty());
     let swapped =
         left.len() > 1 && right.len() > 1 && left[0] == right[1] && left[1] == right[0] && left[2..] == right[2..];
     if swap_only {
@@ -191,47 +480,58 @@ fn within_one_edit(left: &[char], right: &[char], swap_only: bool) -> bool {
 
 /// As "vscode" for "VS Code". Short words followed by a short prefix are noise inside a title, so they count only at
 /// its start, before three letters, or as a whole word.
-fn joined_words(field: &Field, token: &[char]) -> Option<TokenMatch> {
-    let first_start = field.starts.iter().position(|&starts| starts);
-    for start in places(&field.text, &token[..1]) {
-        if !field.starts[start] {
+fn joined_words<F: SearchField>(field: &F, token: &[F::Unit], need_ranges: bool) -> Option<TokenMatch> {
+    if token.len() < 2 {
+        return None;
+    }
+    let text = field.text();
+    let first = token[0];
+    let mut from = 0;
+    while let Some(offset) = text[from..].iter().position(|&unit| unit == first) {
+        let start = from + offset;
+        from = start + 1;
+        if !field.starts_at(start) {
             continue;
         }
-        let (mut runs, mut at, mut rest) = (Vec::new(), start, token);
-        while !rest.is_empty() && at < field.text.len() {
+        let mut runs = SmallBuf::<(usize, usize), 8>::new((0, 0));
+        let (mut at, mut rest) = (start, token);
+        while !rest.is_empty() && at < text.len() {
             let end = field.word_end(at);
-            if rest.len() <= end - at && field.text[at..].starts_with(rest) {
+            if rest.len() <= end - at && text[at..].starts_with(rest) {
                 runs.push((at, at + rest.len()));
                 rest = &[];
-            } else if rest.starts_with(&field.text[at..end]) {
+            } else if rest.starts_with(&text[at..end]) {
                 runs.push((at, end));
                 rest = &rest[end - at..];
                 at = end;
-                while at < field.text.len() && !field.starts[at] {
+                while at < text.len() && !field.starts_at(at) {
                     at += 1;
                 }
             } else {
                 break;
             }
         }
-        let Some(&(last_start, last_end)) = runs.last() else { continue };
-        if !rest.is_empty() || runs.len() < 2 {
+        let slice = runs.as_slice();
+        let Some(&(last_start, last_end)) = slice.last() else { continue };
+        if !rest.is_empty() || slice.len() < 2 {
             continue;
         }
         let long = |&(start, end): &(usize, usize)| end - start >= 3;
         if last_end == field.word_end(last_start)
             || long(&(last_start, last_end))
-            || Some(start) == first_start
-            || runs[..runs.len() - 1].iter().all(long)
+            || slice[..slice.len() - 1].iter().all(long)
+            || !(0..start).any(|index| field.starts_at(index))
         {
-            return Some(TokenMatch { score: JOINED_WORDS, start, end: last_end, letters: Some(runs) });
+            let letters = need_ranges.then(|| runs.into_vec());
+            return Some(TokenMatch { score: JOINED_WORDS, start, end: last_end, letters });
         }
     }
     None
 }
 
-struct Weighted {
-    field: Field,
+#[derive(Clone, Copy)]
+struct Weighted<F> {
+    field: F,
     weight: f64,
     /// Helps a match without making it strong.
     context: bool,
@@ -239,21 +539,11 @@ struct Weighted {
     whole_words: bool,
     /// The user does not see a keyword, so could not tell why a loose match of it was listed.
     keyword: bool,
-    empty: bool,
 }
 
-impl Weighted {
-    fn new(value: &str, weight: f64) -> Self {
-        let empty = value.is_empty();
-        Self {
-            field: Field::new(value),
-            weight,
-            context: false,
-            mid_word: false,
-            whole_words: false,
-            keyword: false,
-            empty,
-        }
+impl<F> Weighted<F> {
+    fn new(field: F, weight: f64) -> Self {
+        Self { field, weight, context: false, mid_word: false, whole_words: false, keyword: false }
     }
 }
 
@@ -265,33 +555,66 @@ struct FieldsMatch {
     whole_words: bool,
     /// Every word matched at a word's start, without a typo.
     strong: bool,
+    primary_matched: bool,
     primary_ranges: Vec<(usize, usize)>,
 }
 
+#[inline]
 fn exact_phrase(query: &str) -> Option<&str> {
-    (query.chars().count() > 2 && query.starts_with('"') && query.ends_with('"')).then(|| &query[1..query.len() - 1])
+    (query.len() > 2 && query.starts_with('"') && query.ends_with('"')).then(|| &query[1..query.len() - 1])
+}
+
+fn split_tokens<U: Copy + Eq>(text: &[U], space: U) -> SmallBuf<&[U], TOKEN_STACK> {
+    let mut tokens = SmallBuf::new(&[][..]);
+    for token in text.split(|&unit| unit == space).filter(|token| !token.is_empty()) {
+        tokens.push(token);
+    }
+    tokens
 }
 
 /// The first of `fields` is the name.
-fn match_fields(query: &str, fields: &[Weighted], typos: bool) -> Option<FieldsMatch> {
+fn match_fields<F: SearchField>(
+    query: &str,
+    fields: &[Weighted<F>],
+    typos: bool,
+    need_ranges: bool,
+) -> Option<FieldsMatch> {
     if query.is_empty() {
         return None;
     }
     if let Some(phrase) = exact_phrase(query) {
-        return match_exact_phrase(phrase, fields);
+        return F::Unit::with_units(phrase, |units| {
+            let words = split_tokens(units, F::Unit::SPACE);
+            match_exact_phrase(words.as_slice(), fields, need_ranges)
+        });
     }
-    let tokens: Vec<Vec<char>> =
-        query.split(' ').filter(|token| !token.is_empty()).map(|t| t.chars().collect()).collect();
+    F::Unit::with_units(query, |units| {
+        let tokens = split_tokens(units, F::Unit::SPACE);
+        match_tokens(units, tokens.as_slice(), fields, typos, need_ranges)
+    })
+}
+
+fn is_filler<U: Unit>(token: &[U]) -> bool {
+    FILLER_WORDS.iter().any(|word| U::eq_ascii(token, word))
+}
+
+fn match_tokens<F: SearchField>(
+    full_query: &[F::Unit],
+    tokens: &[&[F::Unit]],
+    fields: &[Weighted<F>],
+    typos: bool,
+    need_ranges: bool,
+) -> Option<FieldsMatch> {
     if tokens.is_empty() {
         return None;
     }
-    let filler = |token: &[char]| FILLER_WORDS.iter().any(|word| word.chars().eq(token.iter().copied()));
-    let filler_optional = tokens.iter().any(|token| !filler(token));
-    let (mut ranges, mut total, mut counted, mut not_whole, mut strong) = (Vec::new(), 0.0, 0usize, false, true);
-    for token in &tokens {
+    let filler_optional = tokens.iter().any(|token| !is_filler(token));
+    let (mut ranges, mut primary_matched, mut total, mut counted, mut not_whole, mut strong) =
+        (Vec::new(), false, 0.0, 0usize, false, true);
+    for &token in tokens {
         let (mut best, mut best_primary, mut at_word_start) = (0.0, None, false);
         for (index, weighted) in fields.iter().enumerate() {
-            if weighted.empty || (best >= weighted.weight && index != 0 && at_word_start) {
+            if weighted.field.is_empty() || (best >= weighted.weight && index != 0 && at_word_start) {
                 continue;
             }
             let primary = index == 0;
@@ -301,7 +624,9 @@ fn match_fields(query: &str, fields: &[Weighted], typos: bool) -> Option<FieldsM
                 () if weighted.keyword => 0.7,
                 () => 0.0,
             };
-            let Some(matched) = match_token(&weighted.field, token, typos, primary, weighted.mid_word) else {
+            let Some(matched) =
+                match_token(&weighted.field, token, typos, primary, weighted.mid_word, need_ranges && primary)
+            else {
                 continue;
             };
             if matched.score < least {
@@ -318,43 +643,51 @@ fn match_fields(query: &str, fields: &[Weighted], typos: bool) -> Option<FieldsM
             }
         }
         if best == 0.0 {
-            if filler_optional && filler(token) {
+            if filler_optional && is_filler(token) {
                 continue;
             }
             return None;
         }
         strong &= at_word_start;
         if let Some(matched) = best_primary {
-            ranges.extend(matched.letters.unwrap_or_else(|| vec![(matched.start, matched.end)]));
+            primary_matched = true;
+            if need_ranges {
+                match matched.letters {
+                    Some(letters) => ranges.extend(letters),
+                    None => ranges.push((matched.start, matched.end)),
+                }
+            }
         }
         total += best;
         counted += 1;
-        not_whole |= match filler(token) {
+        not_whole |= match is_filler(token) {
             true => !filler_optional,
             false => token.len() < 3 || best < WHOLE_WORD,
         };
     }
     let mut quality = total / counted as f64;
-    if let Some(primary) = fields.first().filter(|primary| !primary.empty) {
-        let query: Vec<char> = query.chars().collect();
-        if primary.field.text == query {
+    if let Some(primary) = fields.first().filter(|primary| !primary.field.is_empty()) {
+        if primary.field.text() == full_query {
             quality += WHOLE_NAME - WHOLE_WORD;
-        } else if tokens.len() > 1 && find(&primary.field.text, &query, 0).is_some() {
+        } else if tokens.len() > 1 && find_slice(primary.field.text(), full_query, 0).is_some() {
             quality += 0.25;
         }
     }
-    Some(FieldsMatch { quality, whole_words: !not_whole, strong, primary_ranges: merged(ranges) })
+    let primary_ranges = if need_ranges { merged(ranges) } else { Vec::new() };
+    Some(FieldsMatch { quality, whole_words: !not_whole, strong, primary_matched, primary_ranges })
 }
 
-fn match_exact_phrase(phrase: &str, fields: &[Weighted]) -> Option<FieldsMatch> {
-    let words: Vec<Vec<char>> =
-        phrase.split(' ').filter(|word| !word.is_empty()).map(|w| w.chars().collect()).collect();
+fn match_exact_phrase<F: SearchField>(
+    words: &[&[F::Unit]],
+    fields: &[Weighted<F>],
+    need_ranges: bool,
+) -> Option<FieldsMatch> {
     if words.is_empty() {
         return None;
     }
     let (mut best, mut primary_range) = (0.0f64, None);
-    for (index, weighted) in fields.iter().enumerate().filter(|(_, weighted)| !weighted.empty) {
-        let Some(range) = whole_phrase(&weighted.field, &words) else { continue };
+    for (index, weighted) in fields.iter().enumerate().filter(|(_, weighted)| !weighted.field.is_empty()) {
+        let Some(range) = whole_phrase(&weighted.field, words) else { continue };
         best = best.max(weighted.weight);
         if index == 0 {
             primary_range = Some(range);
@@ -363,27 +696,35 @@ fn match_exact_phrase(phrase: &str, fields: &[Weighted]) -> Option<FieldsMatch> 
     if best == 0.0 {
         return None;
     }
-    let whole_name = primary_range.is_some_and(|(start, end)| start == 0 && end == fields[0].field.text.len());
+    let whole_name = primary_range.is_some_and(|(start, end)| start == 0 && end == fields[0].field.text().len());
     let bonus = match () {
         () if whole_name => WHOLE_NAME - WHOLE_WORD,
         () if primary_range.is_some() && words.len() > 1 => 0.25,
         () => 0.0,
     };
-    let primary_ranges = primary_range.into_iter().collect();
-    Some(FieldsMatch { quality: best + bonus, whole_words: best >= WHOLE_WORD, strong: true, primary_ranges })
+    let primary_ranges = if need_ranges { primary_range.into_iter().collect() } else { Vec::new() };
+    Some(FieldsMatch {
+        quality: best + bonus,
+        whole_words: best >= WHOLE_WORD,
+        strong: true,
+        primary_matched: primary_range.is_some(),
+        primary_ranges,
+    })
 }
 
-fn whole_phrase(field: &Field, words: &[Vec<char>]) -> Option<(usize, usize)> {
-    let text = &field.text;
-    let brings_boundary = own_boundary(&words[0]);
-    'starts: for start in places(text, &words[0]) {
-        if !field.starts[start] && !brings_boundary {
+fn whole_phrase<F: SearchField>(field: &F, words: &[&[F::Unit]]) -> Option<(usize, usize)> {
+    let text = field.text();
+    let brings_boundary = own_boundary_unit(words[0]);
+    let mut from = 0;
+    'starts: while let Some(start) = find_slice(text, words[0], from) {
+        from = start + 1;
+        if !field.starts_at(start) && !brings_boundary {
             continue;
         }
         let mut end = start + words[0].len();
-        for word in &words[1..] {
+        for &word in &words[1..] {
             let mut next = end;
-            while next < text.len() && text[next].is_whitespace() {
+            while next < text.len() && text[next].is_space() {
                 next += 1;
             }
             if next == end || !text[next..].starts_with(word) {
@@ -399,15 +740,22 @@ fn whole_phrase(field: &Field, words: &[Vec<char>]) -> Option<(usize, usize)> {
 }
 
 pub fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
     ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in ranges {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
+    let mut write = 0;
+    for read in 1..ranges.len() {
+        let (start, end) = ranges[read];
+        if start <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(end);
+        } else {
+            write += 1;
+            ranges[write] = (start, end);
         }
     }
-    merged
+    ranges.truncate(write + 1);
+    ranges
 }
 
 pub fn marked(ranges: &[(usize, usize)]) -> Vec<MarkedSpan> {
@@ -424,8 +772,13 @@ pub fn unwrap_query(query: &str) -> &str {
 
 pub fn is_exact(query: &str) -> bool {
     let trimmed = query.trim();
-    let double = |character: Option<char>| matches!(character, Some('"' | '“' | '”'));
-    trimmed.chars().count() > 2 && double(trimmed.chars().next()) && double(trimmed.chars().last())
+    let double = |character: char| matches!(character, '"' | '“' | '”');
+    match (trimmed.chars().next(), trimmed.chars().next_back()) {
+        (Some(first), Some(last)) => {
+            double(first) && double(last) && trimmed.len() > first.len_utf8() + last.len_utf8()
+        }
+        _ => false,
+    }
 }
 
 fn fold_query_words(query: &str) -> String {
@@ -446,14 +799,28 @@ fn searchable_branch(branch: &str) -> &str {
 }
 
 /// So that a word naming a daemon's branch reaches the branch as it is searched.
-fn thread_field_query(query: &str) -> String {
+fn thread_field_query(query: &str) -> Cow<'_, str> {
     let (phrase, words) = match exact_phrase(query) {
         Some(phrase) => (true, phrase),
         None => (false, query),
     };
-    let words: Vec<&str> = words.split(' ').map(searchable_branch).collect();
-    let stripped = words.join(" ");
-    if phrase && !stripped.is_empty() { format!("\"{stripped}\"") } else { stripped }
+    if !words.contains(DAEMON_BRANCHES) || words.split(' ').all(|word| searchable_branch(word).len() == word.len()) {
+        return Cow::Borrowed(query);
+    }
+    let mut stripped = String::with_capacity(query.len());
+    if phrase {
+        stripped.push('"');
+    }
+    for (index, word) in words.split(' ').enumerate() {
+        if index > 0 {
+            stripped.push(' ');
+        }
+        stripped.push_str(searchable_branch(word));
+    }
+    if phrase {
+        stripped.push('"');
+    }
+    Cow::Owned(stripped)
 }
 
 pub struct ThreadMatch {
@@ -472,46 +839,80 @@ pub fn score_thread(
     project: Option<&str>,
     typos: bool,
 ) -> Option<ThreadMatch> {
+    if query.is_empty() {
+        return None;
+    }
     let branch = branch.map(searchable_branch).unwrap_or_default();
     let project = project.unwrap_or_default();
-    let fields = [
-        Weighted { mid_word: true, ..Weighted::new(title, 1.0) },
-        Weighted::new(branch, 0.6),
-        Weighted { context: true, ..Weighted::new(project, 0.25) },
-    ];
     let query = thread_field_query(query);
-    let matched = match_fields(&query, &fields, typos)?;
-    let hint = match matched.primary_ranges.is_empty() {
-        true => {
-            let hint = hint(&query, branch, project, typos);
-            if hint.is_none() && query.contains(' ') {
-                return None;
-            }
-            hint
+    if query.is_ascii() && title.is_ascii() && branch.is_ascii() && project.is_ascii() {
+        return with_ascii_weighted::<3, _>(
+            &[title, branch, project],
+            |index, field| match index {
+                0 => Weighted { mid_word: true, ..Weighted::new(field, 1.0) },
+                1 => Weighted::new(field, 0.6),
+                _ => Weighted { context: true, ..Weighted::new(field, 0.25) },
+            },
+            |fields| finish_thread(&query, fields, branch, project, typos),
+        );
+    }
+    let fields = [
+        Weighted { mid_word: true, ..Weighted::new(Field::new(title), 1.0) },
+        Weighted::new(Field::new(branch), 0.6),
+        Weighted { context: true, ..Weighted::new(Field::new(project), 0.25) },
+    ];
+    finish_thread(&query, &fields, branch, project, typos)
+}
+
+fn finish_thread<F: SearchField>(
+    query: &str,
+    fields: &[Weighted<F>],
+    branch: &str,
+    project: &str,
+    typos: bool,
+) -> Option<ThreadMatch> {
+    let matched = match_fields(query, fields, typos, false)?;
+    let hint = if !matched.primary_matched {
+        let found = hint(query, (branch, &fields[1].field), (project, &fields[2].field), typos);
+        if found.is_none() && query.contains(' ') {
+            return None;
         }
-        false => None,
+        found
+    } else {
+        None
     };
     Some(ThreadMatch { quality: matched.quality, whole_words: matched.whole_words, strong: matched.strong, hint })
 }
 
-fn hint(query: &str, branch: &str, project: &str, typos: bool) -> Option<Hint> {
-    let candidates = [(HintField::Branch, branch), (HintField::Project, project)];
-    let holds = |text: &str, query: &str| {
-        let field = [Weighted::new(text, 1.0)];
-        match_fields(query, &field, typos).map(|matched| matched.primary_ranges)
+fn hint<F: SearchField>(query: &str, branch: (&str, &F), project: (&str, &F), typos: bool) -> Option<Hint> {
+    let candidates = [(HintField::Branch, branch.0, branch.1), (HintField::Project, project.0, project.1)];
+    let holds = |field: &F, query: &str, need_ranges: bool| {
+        let single = [Weighted::new(field, 1.0)];
+        match_fields(query, &single, typos, need_ranges).map(|matched| matched.primary_ranges)
     };
     let hint_for = |query: &str| {
-        candidates.iter().filter(|(_, text)| !text.is_empty()).find_map(|&(field, text)| {
-            let ranges = holds(text, query)?;
-            Some(Hint { field, text: text.to_owned(), marks: marked(&ranges) })
+        candidates.iter().filter(|(_, text, _)| !text.is_empty()).find_map(|&(kind, text, field)| {
+            let ranges = holds(field, query, true)?;
+            Some(Hint { field: kind, text: text.to_owned(), marks: marked(&ranges) })
         })
     };
     if let Some(whole) = hint_for(query) {
         return Some(whole);
     }
-    let rest: Vec<&str> =
-        query.split(' ').filter(|word| project.is_empty() || holds(project, word).is_none()).collect();
-    let rest = rest.join(" ");
+    if project.0.is_empty() || !query.contains(' ') {
+        return None;
+    }
+    let mut rest = String::new();
+    let mut first = true;
+    for word in query.split(' ') {
+        if holds(project.1, word, false).is_none() {
+            if !first {
+                rest.push(' ');
+            }
+            rest.push_str(word);
+            first = false;
+        }
+    }
     (!rest.is_empty() && rest != query).then(|| hint_for(&rest)).flatten()
 }
 
@@ -534,24 +935,229 @@ pub struct TermsMatch {
     pub ranges: Vec<(usize, usize)>,
 }
 
+fn is_short_keyword_query(query: &str) -> bool {
+    let words = exact_phrase(query).unwrap_or(query);
+    let ascii = words.is_ascii();
+    let (mut chars, mut count) = (0usize, 0usize);
+    for word in words.split(' ') {
+        if !FILLER_WORDS.contains(&word) {
+            chars += if ascii { word.len() } else { word.chars().count() };
+            count += 1;
+        }
+    }
+    let meaningful = if count == 0 { 0 } else { chars + count - 1 };
+    let effective = if meaningful == 0 { if ascii { words.len() } else { words.chars().count() } } else { meaningful };
+    effective < KEYWORD_QUERY_LEAST
+}
+
+fn with_ascii_weighted<const STACK: usize, R>(
+    sources: &[&str],
+    weight: impl for<'a> Fn(usize, AsciiField<'a>) -> Weighted<AsciiField<'a>>,
+    f: impl for<'a> FnOnce(&[Weighted<AsciiField<'a>>]) -> R,
+) -> R {
+    let mut spans = SmallBuf::<Option<(usize, usize)>, STACK>::new(None);
+    let mut needed = 0usize;
+    for &source in sources {
+        if has_ascii_upper(source) {
+            spans.push(Some((needed, needed + source.len())));
+            needed += source.len();
+        } else {
+            spans.push(None);
+        }
+    }
+    let spans = spans.as_slice();
+    let mut stack_buf = [0u8; ASCII_STACK];
+    let mut heap_buf = Vec::new();
+    let folded: &[u8] = if needed == 0 {
+        &[]
+    } else {
+        let dst = if needed <= ASCII_STACK {
+            &mut stack_buf[..needed]
+        } else {
+            heap_buf.resize(needed, 0);
+            &mut heap_buf
+        };
+        fill_ascii_folded(sources, spans, dst);
+        dst
+    };
+    let mut fields = SmallBuf::<Weighted<AsciiField<'_>>, STACK>::new(Weighted::new(AsciiField::EMPTY, 0.0));
+    for (index, (&source, &span)) in sources.iter().zip(spans).enumerate() {
+        fields.push(weight(index, AsciiField::from_buffer(source, span, folded)));
+    }
+    f(fields.as_slice())
+}
+
 /// Keywords count less, and against a short query only whole, so that a common prefix does not list most of them.
 pub fn score_search_terms(query: &str, terms: &[&str], typos: bool) -> Option<TermsMatch> {
-    let words = exact_phrase(query).unwrap_or(query);
-    let meaningful: Vec<&str> = words.split(' ').filter(|word| !FILLER_WORDS.contains(word)).collect();
-    let meaningful = meaningful.join(" ");
-    let short = if meaningful.is_empty() { words } else { &meaningful }.chars().count() < KEYWORD_QUERY_LEAST;
-    let fields: Vec<Weighted> = terms
+    if query.is_empty() || terms.is_empty() {
+        return None;
+    }
+    let short = is_short_keyword_query(query);
+    let keyword_weight = if short { 0.8 } else { 0.6 };
+    if query.is_ascii() && terms.iter().all(|term| term.is_ascii()) {
+        return with_ascii_weighted::<TERM_STACK, _>(
+            terms,
+            |index, field| match index {
+                0 => Weighted::new(field, 1.0),
+                _ => Weighted { whole_words: short, keyword: true, ..Weighted::new(field, keyword_weight) },
+            },
+            |fields| finish_terms(query, fields, typos),
+        );
+    }
+    let fields: Vec<_> = terms
         .iter()
         .enumerate()
         .map(|(index, term)| match index {
-            0 => Weighted::new(term, 1.0),
-            _ => Weighted { whole_words: short, keyword: true, ..Weighted::new(term, if short { 0.8 } else { 0.6 }) },
+            0 => Weighted::new(Field::new(term), 1.0),
+            _ => Weighted { whole_words: short, keyword: true, ..Weighted::new(Field::new(term), keyword_weight) },
         })
         .collect();
-    let matched = match_fields(query, &fields, typos)?;
-    let group_quality = match matched.primary_ranges.is_empty() {
-        true => matched.quality.min(KEYWORD_QUALITY),
-        false => matched.quality,
+    finish_terms(query, &fields, typos)
+}
+
+fn finish_terms<F: SearchField>(query: &str, fields: &[Weighted<F>], typos: bool) -> Option<TermsMatch> {
+    let matched = match_fields(query, fields, typos, true)?;
+    let group_quality = match matched.primary_matched {
+        false => matched.quality.min(KEYWORD_QUALITY),
+        true => matched.quality,
     };
     Some(TermsMatch { quality: matched.quality, group_quality, strong: matched.strong, ranges: matched.primary_ranges })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_field_and_matching_agree_with_unicode_path() {
+        // Exhaustively verify ASCII predicates match Unicode `char` semantics, including NUL and vertical tab.
+        for byte in 0u8..=127 {
+            let ch = char::from(byte);
+            assert_eq!(folded(ch), char::from(byte.to_ascii_lowercase()), "folded({byte})");
+            assert_eq!(byte.is_alnum(), ch.is_alnum(), "alnum({byte})");
+            assert_eq!(byte.is_alpha(), ch.is_alpha(), "alpha({byte})");
+            assert_eq!(byte.is_sym(), ch.is_sym(), "sym({byte})");
+            assert_eq!(byte.is_space(), ch.is_space(), "space({byte})");
+        }
+
+        let samples = [
+            "",
+            "a",
+            "A",
+            "1",
+            "'",
+            "don't stop",
+            "'quoted' text",
+            " 'quoted'",
+            "a''b 1's",
+            "camelCase HTTPServer IOError IO",
+            "v2ray HTTP2Client 2026-12-28",
+            "VS Code .ts file\x0Bnext\0after",
+            "Fix the sidebar overflow when resizing panel",
+        ];
+        for sample in samples {
+            let fast = Field::new(sample);
+            let chars: Vec<char> = sample.chars().collect();
+            let at = |index: Option<usize>| index.and_then(|index| chars.get(index).copied());
+            let expected_starts: Vec<bool> = (0..chars.len())
+                .map(|index| {
+                    word_start(at(index.checked_sub(2)), at(index.checked_sub(1)), chars[index], at(Some(index + 1)))
+                })
+                .collect();
+            let expected_text: Vec<char> = chars.into_iter().map(folded).collect();
+            assert_eq!(fast.text, expected_text, "Field::new text mismatch for {sample:?}");
+            assert_eq!(fast.starts, expected_starts, "Field::new starts mismatch for {sample:?}");
+
+            let lowered = sample.to_ascii_lowercase();
+            let ascii_field = AsciiField { raw: sample.as_bytes(), folded: lowered.as_bytes() };
+            for (index, &expected) in expected_starts.iter().enumerate() {
+                assert_eq!(ascii_field.starts_at(index), expected, "ascii_starts_at({sample:?}, {index})");
+            }
+        }
+
+        // Verify full scoring parity between ASCII fast path and `Field` Unicode path across all scoring modes.
+        let long_title = "HTTPServer ".repeat(35) + "SidebarOverflow";
+        let cases: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+            ("sidebar overflow", "Fix the sidebar overflow", Some("main"), Some("Lithium")),
+            ("vscode", "Open in VS Code editor", None, None),
+            (".ts", "Rename index.ts module", None, None),
+            ("\"foo bar\"", "Run foo\x0Bbar now", None, None),
+            ("base64 lithium", "Unrelated title", Some("feat/base64-codec"), Some("Lithium")),
+            ("lithium-42", "Unrelated title", Some("lithium-42"), Some("Lithium")),
+            ("sidebra ovreflow", "Fix sidebar overflow", Some("main"), Some("Lithium")),
+            ("fx", "Fix bug", None, None),
+            ("sdebar", "Fix sidebar", None, None),
+            ("sidebaroverflow", &long_title, Some("fix/long-branch"), Some("Big Project")),
+            (
+                "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17",
+                "w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17",
+                None,
+                None,
+            ),
+        ];
+        for &(query, title, branch, project) in cases {
+            for typos in [false, true] {
+                let fast = score_thread(query, title, branch, project, typos);
+                let branch_s = branch.map(searchable_branch).unwrap_or_default();
+                let project_s = project.unwrap_or_default();
+                let q = thread_field_query(query);
+                let unicode_fields = [
+                    Weighted { mid_word: true, ..Weighted::new(Field::new(title), 1.0) },
+                    Weighted::new(Field::new(branch_s), 0.6),
+                    Weighted { context: true, ..Weighted::new(Field::new(project_s), 0.25) },
+                ];
+                let reference = finish_thread(&q, &unicode_fields, branch_s, project_s, typos);
+                match (fast, reference) {
+                    (Some(a), Some(b)) => {
+                        assert_eq!(a.quality.to_bits(), b.quality.to_bits(), "quality: {query:?} / {title:?}");
+                        assert_eq!(a.whole_words, b.whole_words, "whole_words: {query:?} / {title:?}");
+                        assert_eq!(a.strong, b.strong, "strong: {query:?} / {title:?}");
+                        assert_eq!(a.hint, b.hint, "hint: {query:?} / {title:?}");
+                    }
+                    (None, None) => {}
+                    _ => panic!("match presence mismatch for query={query:?}, title={title:?}, typos={typos}"),
+                }
+            }
+        }
+
+        // Verify `score_search_terms` parity including >16 terms spill path and short-query filler counting.
+        let many_terms: Vec<&str> = (0..20)
+            .map(|i| match i {
+                0 => "Toggle Sidebar",
+                19 => "navigation",
+                _ => "other",
+            })
+            .collect();
+        for &(query, typos) in &[
+            ("sidebar", false),
+            ("nav", false),
+            ("navigation", false),
+            ("the a", false),
+            ("toggel", true),
+            ("\"toggle sidebar\"", false),
+        ] {
+            let fast = score_search_terms(query, &many_terms, typos);
+            let short = is_short_keyword_query(query);
+            let kw = if short { 0.8 } else { 0.6 };
+            let unicode_fields: Vec<_> = many_terms
+                .iter()
+                .enumerate()
+                .map(|(index, term)| match index {
+                    0 => Weighted::new(Field::new(term), 1.0),
+                    _ => Weighted { whole_words: short, keyword: true, ..Weighted::new(Field::new(term), kw) },
+                })
+                .collect();
+            let reference = finish_terms(query, &unicode_fields, typos);
+            match (fast, reference) {
+                (Some(a), Some(b)) => {
+                    assert_eq!(a.quality.to_bits(), b.quality.to_bits(), "terms quality: {query:?}");
+                    assert_eq!(a.group_quality.to_bits(), b.group_quality.to_bits(), "terms group: {query:?}");
+                    assert_eq!(a.strong, b.strong, "terms strong: {query:?}");
+                    assert_eq!(a.ranges, b.ranges, "terms ranges: {query:?}");
+                }
+                (None, None) => {}
+                _ => panic!("terms presence mismatch for query={query:?}, typos={typos}"),
+            }
+        }
+    }
 }

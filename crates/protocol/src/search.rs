@@ -15,7 +15,11 @@ pub struct Found {
 /// Both ends fold alike, so that the interface finds in a thread what the daemon found in it. A curly apostrophe folds
 /// straight, as a keyboard that types curly ones has them typed. A character that folds to more than one stays as it
 /// is, so that a text and its fold have the same characters.
+#[inline]
 pub fn folded(character: char) -> char {
+    if character.is_ascii() {
+        return character.to_ascii_lowercase();
+    }
     match character {
         'ς' => 'σ',
         '\u{2018}' | '\u{2019}' => '\'',

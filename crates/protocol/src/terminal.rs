@@ -201,40 +201,95 @@ impl From<&[u8]> for Bytes {
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const INVALID: u8 = 0xFF;
+
+const DECODE: [u8; 256] = {
+    let mut table = [INVALID; 256];
+    let mut index = 0;
+    while index < ALPHABET.len() {
+        table[ALPHABET[index] as usize] = index as u8;
+        index += 1;
+    }
+    table
+};
 
 fn encode(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let group = chunk.iter().enumerate().fold(0u32, |group, (at, &byte)| group | u32::from(byte) << (16 - 8 * at));
-        for at in 0..4 {
-            let digit = if at <= chunk.len() { ALPHABET[(group >> (18 - 6 * at) & 0x3f) as usize] } else { b'=' };
-            text.push(char::from(digit));
-        }
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    let mut out = vec![0u8; bytes.len().div_ceil(3) * 4];
+    let (out_chunks, _) = out.as_chunks_mut::<4>();
+    let (body_out, tail_out) = out_chunks.split_at_mut(chunks.len());
+    for (&[a, b, c], dst) in chunks.iter().zip(body_out) {
+        *dst = [
+            ALPHABET[(a >> 2) as usize],
+            ALPHABET[(((a & 0x03) << 4) | (b >> 4)) as usize],
+            ALPHABET[(((b & 0x0F) << 2) | (c >> 6)) as usize],
+            ALPHABET[(c & 0x3F) as usize],
+        ];
     }
-    text
+    match *remainder {
+        [a] => {
+            tail_out[0] = [ALPHABET[(a >> 2) as usize], ALPHABET[((a & 0x03) << 4) as usize], b'=', b'='];
+        }
+        [a, b] => {
+            tail_out[0] = [
+                ALPHABET[(a >> 2) as usize],
+                ALPHABET[(((a & 0x03) << 4) | (b >> 4)) as usize],
+                ALPHABET[((b & 0x0F) << 2) as usize],
+                b'=',
+            ];
+        }
+        _ => {}
+    }
+    String::from_utf8(out).expect("Base64 digits are ASCII")
 }
 
 fn decode(text: &str) -> Option<Vec<u8>> {
-    let text = text.as_bytes();
-    if !text.len().is_multiple_of(4) {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
-    let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
-    let groups = text.len() / 4;
-    for (index, quad) in text.chunks(4).enumerate() {
-        // Padding ends the last group alone, and takes its last digit, or its last two.
-        let padding = quad.iter().rev().take_while(|&&digit| digit == b'=').count();
-        if padding > 2 || padding > 0 && index + 1 < groups {
-            return None;
+    let (quads, _) = bytes.as_chunks::<4>();
+    let Some((last, body)) = quads.split_last() else {
+        return Some(Vec::new());
+    };
+    // Padding ends the last group alone, taking its last digit or its last two; unused low bits are ignored.
+    let (tail, tail_len) = match *last {
+        [c0, c1, b'=', b'='] => {
+            let (a, b) = (DECODE[c0 as usize], DECODE[c1 as usize]);
+            if (a | b) & 0x80 != 0 {
+                return None;
+            }
+            ([(a << 2) | (b >> 4), 0, 0], 1)
         }
-        let mut group = 0u32;
-        for (at, &digit) in quad[..4 - padding].iter().enumerate() {
-            let value = ALPHABET.iter().position(|&letter| letter == digit)? as u32;
-            group |= value << (18 - 6 * at);
+        [c0, c1, c2, b'='] => {
+            let (a, b, c) = (DECODE[c0 as usize], DECODE[c1 as usize], DECODE[c2 as usize]);
+            if (a | b | c) & 0x80 != 0 {
+                return None;
+            }
+            ([(a << 2) | (b >> 4), (b << 4) | (c >> 2), 0], 2)
         }
-        bytes.extend_from_slice(&group.to_be_bytes()[1..4 - padding]);
+        [c0, c1, c2, c3] => {
+            let (a, b, c, d) = (DECODE[c0 as usize], DECODE[c1 as usize], DECODE[c2 as usize], DECODE[c3 as usize]);
+            if (a | b | c | d) & 0x80 != 0 {
+                return None;
+            }
+            ([(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d], 3)
+        }
+    };
+    let mut out = vec![0u8; body.len() * 3 + tail_len];
+    let (body_out, tail_out) = out.split_at_mut(body.len() * 3);
+    let (body_chunks, _) = body_out.as_chunks_mut::<3>();
+    let mut bad = 0u8;
+    for (&[c0, c1, c2, c3], dst) in body.iter().zip(body_chunks) {
+        let (a, b, c, d) = (DECODE[c0 as usize], DECODE[c1 as usize], DECODE[c2 as usize], DECODE[c3 as usize]);
+        bad |= a | b | c | d;
+        *dst = [(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d];
     }
-    Some(bytes)
+    if bad & 0x80 != 0 {
+        return None;
+    }
+    tail_out.copy_from_slice(&tail[..tail_len]);
+    Some(out)
 }
 
 impl Serialize for Bytes {
@@ -282,9 +337,15 @@ mod tests {
 
     #[test]
     fn a_string_that_is_not_base64_is_refused() {
-        for wrong in ["Zg", "Zg=", "Z===", "Zg==Zg==", "Zm9v!A==", "Zm 9v", "=Zm9"] {
+        for wrong in [
+            "Zg", "Zg=", "Z===", "====", "Zm9vZ===", "Zm9v====", "Zg==Zg==", "Zm8=Zm9v", "Zm9v!A==", "Zm 9v", "Zm\n9",
+            "=Zm9", "Z=m9", "Zm=9", "=m==", "-_==", "éé", "Zm9véé",
+        ] {
             assert_eq!(decode(wrong), None, "{wrong} was taken");
         }
+        // Unused low bits in a padded final quad are ignored, preserving wire compatibility.
+        assert_eq!(decode("Zh==").as_deref(), Some(b"f".as_slice()));
+        assert_eq!(decode("Zm9=").as_deref(), Some(b"fo".as_slice()));
     }
 
     #[test]
