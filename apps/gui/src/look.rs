@@ -41,7 +41,6 @@ pub const CODE: Pixels = px(12.);
 /// Code where a conversation is read, under [`READING`] as [`CODE`] is under [`TEXT`].
 pub const READING_CODE: Pixels = px(12.5);
 /// Monospace in a note: a path, a count, a commit. Under [`SMALL`] in the same way.
-#[expect(dead_code, reason = "the scale is given whole, and the window's frame sets no monospace in a note")]
 pub const SMALL_CODE: Pixels = px(11.5);
 /// What is typed at the top of what floats, to find something in it.
 #[expect(dead_code, reason = "the scale is given whole, and nothing the window's frame floats is typed into")]
@@ -63,6 +62,8 @@ pub const HAIRLINE: Pixels = px(1.);
 pub const STROKE: Pixels = px(3.);
 /// How high a row of a list is.
 pub const ROW: Pixels = px(28.);
+/// How high a line of the details column is, closer than a list's [`ROW`]: it is read more than it is chosen from.
+pub const DETAIL: Pixels = px(24.);
 /// How high the row along the top of a pane is.
 pub const HEAD: Pixels = px(44.);
 /// An icon's side, and that of one set small beside small text.
@@ -136,9 +137,11 @@ pub struct Tones {
     pub edge: Hsla,
     /// A row under the pointer, and the ground of a key's chip.
     pub hover: Hsla,
-    /// The row that is open or in force, as against the one the keys are on, which is the palette's highlight. A
-    /// meter's track, and the ground of code in a line of text.
+    /// The row that is open or in force, as against the one the keys are on, which is the palette's highlight. The
+    /// ground of code in a line of text.
     pub chosen: Hsla,
+    /// A meter's track, under the part of it that is used.
+    pub meter_track: Hsla,
     /// The edge of what has the keys.
     pub keyed: Hsla,
     /// The glow outside that edge, around what is typed into.
@@ -177,6 +180,7 @@ impl Tones {
                 edge: thin(ink, 0.16),
                 hover: thin(ink, 0.05),
                 chosen: thin(ink, 0.09),
+                meter_track: thin(ink, 0.09),
                 keyed: thin(palette.accent, 0.62),
                 glow: thin(palette.accent, 0.13),
                 rest: into(ink, 0.88),
@@ -197,6 +201,7 @@ impl Tones {
                 edge: thin(ink, 0.2),
                 hover: thin(ink, 0.05),
                 chosen: thin(ink, 0.09),
+                meter_track: thin(ink, 0.13),
                 keyed: thin(palette.accent, 0.72),
                 glow: thin(palette.accent, 0.08),
                 rest: into(ink, 0.9),

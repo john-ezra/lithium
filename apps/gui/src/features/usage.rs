@@ -335,7 +335,7 @@ fn limits(window: &Window, cx: &App) -> Vec<AnyElement> {
         return vec![look::note(NO_LIMITS_HERE, cx).into_any_element()];
     }
     let meters = || shown.iter().flat_map(|source| [&source.meter].into_iter().chain(&source.accounts));
-    let columns = Columns::new(meters().flat_map(Meter::gauges), [], window, cx);
+    let columns = Columns::new(meters().flat_map(Meter::gauges), window, cx);
     let border = Look::global(cx).colors.border;
     let source = |(at, Source { meter, accounts }): (usize, Source)| {
         let accounts = accounts.into_iter().map(|account| limit_meter(account, false, &columns, cx));
