@@ -13,7 +13,7 @@ use crate::keys_line::KeysLine;
 use crate::private_prompt::SecretInput;
 use crate::window::Window;
 use lithium_client::daemons::{Offers, Ticket};
-use lithium_client::data::{ProxyChange, ProxyConnection};
+use lithium_client::data::{ProxyChange, ProxyConnection, ProxyRouting};
 use lithium_client::keys::Hint;
 use lithium_client::link::DROPPED;
 use lithium_client::machine::Machine;
@@ -53,7 +53,6 @@ pub struct Proxies {
     /// `None` where the interface links to only one machine.
     machine: Option<String>,
     cursor: Row,
-    options: proxies::Options,
     window: Window<Row>,
     /// What is asked, and what has been typed.
     asking: Option<(Prompt, String)>,
@@ -95,7 +94,6 @@ impl Proxies {
             offers,
             machine: None,
             cursor: Row::New,
-            options: proxies::Options::default(),
             window,
             asking: None,
             secret: SecretInput::default(),
@@ -116,17 +114,46 @@ impl Proxies {
         self.offers.proxies(self.on)
     }
 
-    fn lines(&self) -> Vec<proxies::Line<String>> {
-        let connections = self.connections();
-        let own = connections.iter().flat_map(|connection| self.options.lines(connection, connection.id.clone()));
-        std::iter::once(proxies::connect()).chain(own).collect()
+    fn routing(&self) -> Option<&str> {
+        match &self.cursor {
+            Row::Mode(id, _) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn lines(&self, connections: &[ProxyConnection]) -> Vec<proxies::Line<String>> {
+        let mut lines = vec![proxies::connect()];
+        for connection in connections {
+            let id = &connection.id;
+            for mut line in proxies::lines(connection, id.clone()) {
+                let routing = matches!(line.row, Row::Routing(_));
+                if routing {
+                    if self.routing() != Some(id.as_str()) {
+                        line.said.push_str(" ▾");
+                    }
+                    if connection.routing != ProxyRouting::Optional {
+                        line.said.push_str(" · ");
+                        line.said.push_str(proxies::TO_DISABLE);
+                    }
+                }
+                lines.push(line);
+                if routing && self.routing() == Some(id.as_str()) {
+                    lines.extend(proxies::MODES.map(|mode| proxies::Line {
+                        row: Row::Mode(id.clone(), mode),
+                        name: proxies::label(mode).into(),
+                        said: proxies::about(mode).into(),
+                        failed: Vec::new(),
+                    }));
+                }
+            }
+        }
+        lines
     }
 
     fn show(&mut self, app: &App, machine: Option<String>) {
         self.machine = machine;
         self.stop_asking();
         self.cursor = Row::New;
-        self.options = proxies::Options::default();
         self.notice.visible(false);
         self.view.visible(true);
         self.draw(app);
@@ -136,7 +163,7 @@ impl Proxies {
     /// The cursor stays on its row, on its connection's own row where the row has gone, and on the first where the
     /// connection has.
     fn listed(&mut self, app: &App) {
-        let rows: Vec<Row> = self.lines().into_iter().map(|line| line.row).collect();
+        let rows: Vec<Row> = self.lines(&self.connections()).into_iter().map(|line| line.row).collect();
         if !rows.contains(&self.cursor) {
             let own = self.cursor.connection().map(|id| Row::Connection(id.clone()));
             self.cursor = own.filter(|row| rows.contains(row)).unwrap_or(Row::New);
@@ -158,12 +185,18 @@ impl Proxies {
             self.draw(app);
             return change.map(Some);
         }
-        let rows: Vec<Row> = self.lines().into_iter().map(|line| line.row).collect();
-        let at = rows.iter().position(|row| *row == self.cursor).unwrap_or(0);
         let connections = self.connections();
+        let rows: Vec<Row> = self
+            .lines(&connections)
+            .into_iter()
+            .map(|line| line.row)
+            .filter(|row| self.routing().is_none() || matches!(row, Row::Mode(..)))
+            .collect();
+        let at = rows.iter().position(|row| *row == self.cursor)?;
         let own = self.cursor.connection().and_then(|id| connections.iter().find(|connection| connection.id == *id));
         if key.matches("escape") || back {
-            return Some(None);
+            let Some(id) = self.routing() else { return Some(None) };
+            self.cursor = Row::Routing(id.to_owned());
         } else if key.matches("up") {
             self.cursor = rows[at.saturating_sub(1)].clone();
         } else if key.matches("down") {
@@ -173,9 +206,24 @@ impl Proxies {
                 self.ask(Prompt::Remove { change, question, choice: Confirm::new("Keep", "Remove") }, "");
             }
         } else if key.matches("enter") && key.kind != KeyEventKind::Repeat {
-            match self.options.choose(&self.cursor, own, &connections) {
+            let action = if let Some(connection) = own
+                && let Some(saved) = self.cursor.routing(connection)
+            {
+                self.cursor = Row::Mode(connection.id.clone(), saved);
+                None
+            } else {
+                let action = proxies::choose(&self.cursor, own, &connections);
+                if let Some(id) = self.routing() {
+                    self.cursor = Row::Routing(id.to_owned());
+                }
+                action
+            };
+            match action {
                 Some(Action::Ask(ask, connection, text)) => self.ask(Prompt::Edit(ask, connection), &text),
-                Some(Action::Change(change)) => return Some(Some(change)),
+                Some(Action::Change(change)) => {
+                    self.draw(app);
+                    return Some(Some(change));
+                }
                 None => {}
             }
         }
@@ -238,7 +286,8 @@ impl Proxies {
         }
         let own = self.cursor.connection().and_then(|id| connections.iter().find(|connection| connection.id == *id));
         let mut keys = self.cursor.hints(own);
-        keys.extend([Hint::own("esc", "back"), Hint::own("↑↓", "move")]);
+        let escape = if self.routing().is_some() { "cancel" } else { "back" };
+        keys.extend([Hint::own("esc", escape), Hint::own("↑↓", "move")]);
         keys
     }
 
@@ -272,7 +321,7 @@ impl Proxies {
         self.switcher.draw(
             app,
             self.machine.as_deref().filter(|_| self.on != Machine::HERE),
-            self.asking.is_none(),
+            self.asking.is_none() && self.routing().is_none(),
             inside,
         );
         if self.switcher.waiting(app, &self.rows, &self.keys, &self.named, width) {
@@ -300,16 +349,17 @@ impl Proxies {
         self.rows.clear();
         let mut lines: Vec<(Option<Row>, View)> = Vec::new();
         let plain = |text: String, color| View::new(app).row().padding_x(1).child(&Text::new(app, text).fg(color));
-        for proxies::Line { row, name, said, failed } in self.lines() {
+        for proxies::Line { row, name, said, failed } in self.lines(&connections) {
             if matches!(row, Row::Connection(_)) {
                 lines.push((None, View::new(app).height(1)));
             }
-            let view = if row.field() {
-                self.field(app, &row, &name, &said, &connections)
+            if row.field() {
+                let fields = self.fields(app, &row, &name, &said, &connections);
+                lines.extend(fields.into_iter().map(|view| (Some(row.clone()), view)));
             } else {
-                self.heading(app, &row, &name, &said)
-            };
-            lines.push((Some(row), view));
+                let view = self.heading(app, &row, &name, &said);
+                lines.push((Some(row), view));
+            }
             // Under the connection's fields would part it from them, so what failed shows right under its name.
             for line in failed.iter().flat_map(|why| wrapped(app, why, inside.saturating_sub(FIELD.len()))) {
                 lines.push((None, plain(format!("{FIELD}{line}"), theme.error)));
@@ -323,7 +373,8 @@ impl Proxies {
         }
         let room = usize::from(height).saturating_sub(1 + self.named.rows() + below);
         let at = lines.iter().position(|(row, _)| row.as_ref() == Some(&self.cursor)).unwrap_or(0);
-        let shown = self.window.show(lines.len(), room, Some((self.cursor.clone(), at..at + 1)));
+        let count = lines[at..].iter().take_while(|(row, _)| row.as_ref() == Some(&self.cursor)).count();
+        let shown = self.window.show(lines.len(), room, Some((self.cursor.clone(), at..at + count)));
         for (row, line) in &lines[shown] {
             if let Some(row) = row {
                 self.window.row(line, row.clone());
@@ -335,7 +386,7 @@ impl Proxies {
     /// The row that connects a proxy, or a connection's own, with what the machine found at its proxy beside it.
     fn heading(&self, app: &App, row: &Row, name: &str, said: &str) -> View {
         let theme = app.theme();
-        let view = self.line(app, row);
+        let view = self.line(app, row, true);
         let room = usize::from(self.room.width()).saturating_sub(4);
         let said = cut_end(app, &one_line(app, said), room.saturating_sub(columns(app, name).min(room / 2) + 2));
         let taken = if said.is_empty() { 0 } else { columns(app, &said) + 2 };
@@ -345,31 +396,49 @@ impl Proxies {
         view
     }
 
-    fn field(&self, app: &App, row: &Row, label: &str, said: &str, connections: &[ProxyConnection]) -> View {
+    fn fields(&self, app: &App, row: &Row, label: &str, said: &str, connections: &[ProxyConnection]) -> Vec<View> {
         let theme = app.theme();
-        let view = self.line(app, row);
         // Under the mark's two columns, so that a field stands where what failed does.
         let label = if let Row::Mode(id, mode) = row {
             let selected = connections.iter().any(|c| c.id == *id && c.routing == *mode);
-            let dot = if selected { "●" } else { " " };
+            let dot = if selected { "✓" } else { " " };
             format!("{FIELD}{dot} {label:<12}")
         } else {
             format!("{}{label:<16}", &FIELD[2..])
         };
-        let room = usize::from(self.room.width()).saturating_sub(4 + columns(app, &label));
-        view.add(&Text::new(app, label).fg(theme.muted).wrap(WrapMode::None));
-        view.add(&Text::new(app, cut_end(app, &one_line(app, said), room)).wrap(WrapMode::None));
-        view
+        let indent = columns(app, &label);
+        let room = usize::from(self.room.width()).saturating_sub(4 + indent);
+        let parts = if matches!(row, Row::Routing(_) | Row::Mode(..) | Row::Key(_)) {
+            wrapped(app, said, room.max(1))
+        } else {
+            vec![cut_end(app, &one_line(app, said), room)]
+        };
+        parts
+            .into_iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let view = self.line(app, row, i == 0);
+                let name = if i == 0 { label.as_str() } else { "" };
+                let (name_color, value_color) = if matches!(row, Row::Mode(..)) {
+                    (theme.foreground, theme.muted)
+                } else {
+                    (theme.muted, theme.foreground)
+                };
+                view.add(&Text::new(app, name).width(indent as u16).fg(name_color).wrap(WrapMode::None));
+                view.add(&Text::new(app, part).fg(value_color).wrap(WrapMode::None));
+                view
+            })
+            .collect()
     }
 
-    fn line(&self, app: &App, row: &Row) -> View {
+    fn line(&self, app: &App, row: &Row, first: bool) -> View {
         let theme = app.theme();
         let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
         let chosen = *row == self.cursor;
         if chosen {
             view.bg(theme.highlight_bg);
         }
-        view.add(&Text::new(app, if chosen { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
+        view.add(&Text::new(app, if chosen && first { "› " } else { "  " }).shrink(0.0).wrap(WrapMode::None));
         view
     }
 }
@@ -431,7 +500,11 @@ impl Dialog for Proxies {
 
     /// Does nothing while the view asks for something, which enter would answer.
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        self.cursor = self.window.pointed(row).filter(|_| self.asking.is_none())?;
+        let pointed = self.window.pointed(row).filter(|_| self.asking.is_none())?;
+        if self.routing().is_some() && !matches!(pointed, Row::Mode(..)) {
+            return crate::keys::key_named("escape").map(PointerAction::Press);
+        }
+        self.cursor = pointed;
         Some(PointerAction::enter())
     }
 
@@ -467,6 +540,9 @@ impl Feature for Proxies {
         if now == self.drawn && !changed {
             return false;
         }
+        if changed && let Some(id) = self.routing() {
+            self.cursor = Row::Routing(id.to_owned());
+        }
         self.drawn = now;
         self.listed(app);
         true
@@ -480,5 +556,51 @@ impl Feature for Proxies {
         {
             self.tell(app, &reason);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::*;
+    use lithium_protocol::{ClientMessage, ProxyReading, ProxyRouting, WorkspaceUpdate};
+
+    #[test]
+    fn routing_sends_only_confirmed_changes_to_the_connection_owner() {
+        let (app, machines, sent) = among(90, 28, thread_page(earlier()), &["Studio"], |_| Machine::HERE);
+        let studio = machines.named("Studio").unwrap();
+        let mut said = WorkspaceUpdate::from(WholeList::default());
+        if let WorkspaceUpdate::Snapshot { ref mut workspace } = said {
+            workspace.proxies.push(ProxyConnection {
+                id: "proxy".into(),
+                name: "Office".into(),
+                address: None,
+                enabled: true,
+                routing: ProxyRouting::Preferred,
+                reading: ProxyReading::NotYetRead,
+            });
+        }
+        app.proxy().send(FromMachine { machine: studio, said }).unwrap();
+        settled(&app);
+        in_settings(&app, &["Remote machines", "Studio", "Proxies", "Routing"]);
+        mark(&app, "Optional");
+        app.press("esc");
+        // Reopening on the saved choice and accepting it should also leave routing unchanged.
+        app.press("enter");
+        app.press("enter");
+        choose_value(&app, "Routing", "Required");
+
+        let changes = sent
+            .borrow()
+            .iter()
+            .filter_map(|(on, msg)| match msg {
+                ClientMessage::ChangeProxy(request) => Some((*on, request.change.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            changes,
+            [(studio, ProxyChange::SetRouting { connection: "proxy".into(), routing: ProxyRouting::Required })]
+        );
     }
 }
