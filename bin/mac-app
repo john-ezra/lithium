@@ -42,9 +42,13 @@ ln -s ../../MacOS/lithium-gui "$set/bin/lithium-gui"
 
 # The record a set has: the release, then a row for each package as its program tells it. A release's rows end with
 # its archive's digest and its revision. A build from the repository comes from no release, so its rows name neither.
-for name in lithiumd lithium lithium-gui; do
-    info=$("$set/bin/$name" --package-info) || fail "$name does not run on this machine"
-    [ "${info%% *}" = "$name" ] || fail "$set/bin/$name is not $name"
+# Each program is asked in the package it came in, whose signature holds: the app's own seal is not made until
+# bin/archive signs it, and macOS ends a signed program run from an app whose seal does not cover it, telling the
+# person that the app is damaged.
+for package in "$lithiumd/bin/lithiumd" "$lithium/bin/lithium" "$gui/bin/lithium-gui"; do
+    name=${package##*/}
+    info=$("$package" --package-info) || fail "$name does not run on this machine"
+    [ "${info%% *}" = "$name" ] || fail "$package is not $name"
     echo "$info $platform"
 done > "$work/told"
 if [ -n "$record" ]; then

@@ -5,8 +5,8 @@ mod removal;
 
 pub use components::{Components, channel};
 pub use launcher::LauncherEntry;
-use lithium_protocol::canonical;
 use lithium_protocol::machines::Channel;
+use lithium_protocol::{Home, canonical};
 pub use removal::{Interface, PROGRAMS, command_folders};
 pub use semver::Version;
 use serde::Deserialize;
@@ -80,7 +80,8 @@ pub fn next_release(channel: Channel, current: &str) -> Result<Option<Version>, 
 /// The install script's sets and mise's packages are each an installation of separate packages, which
 /// [`Installer::components`] reads, [`Installer::plan`] finds the next release for, and [`Installer::install`]
 /// changes one package at a time. The older combined package gives every program one version, and is upgraded whole.
-/// The Mac app carries one set of the separate packages, which only a newer app replaces.
+/// The Mac app carries one set of the separate packages, and is read and planned for as a set is, but is sealed, so
+/// what [`Installer::install`] changes is the whole app, for the one a release holds.
 pub enum Installer {
     /// The Mac app that a person drags to their Applications folder, with every package inside it.
     App {
@@ -120,8 +121,9 @@ const IN_USE: &str = "in-use";
 /// Where the Mac app keeps its set, from the app's folder.
 const RESOURCES: &str = "Contents/Resources";
 
-/// What is said wherever an update of the Mac app would be found or installed.
-pub(crate) const NO_APP_UPDATE: &str = "Updates are not available for the Lithium app yet.";
+/// The folder in Lithium's home where an update sets aside the Mac app it replaced, each in a folder of its own,
+/// until no program started from it runs.
+const REPLACED: &str = "replaced";
 
 /// The folder the install script makes among the versions while it selects one, which is its lock and no version.
 const SWITCHING: &str = ".switching";
@@ -213,7 +215,7 @@ impl Installer {
     /// Upgrades the combined package whole.
     pub fn upgrade(&self, target: Option<&Version>) -> Result<(), String> {
         let (mut command, by) = match self {
-            Self::App { .. } => return Err(NO_APP_UPDATE.into()),
+            Self::App { .. } => return Err("The Lithium app holds separate packages. Check for updates again.".into()),
             Self::MisePackages { .. } => return Err("mise holds separate packages. Check for updates again.".into()),
             Self::Mise { mise, tool } => {
                 let mut command = Command::new(mise);
@@ -258,36 +260,25 @@ impl Installer {
     /// package, one left beside the sets that replaced it included, so their programs cannot say that they run: those
     /// go only where `no_older_daemon`, as a daemon gives its agents its own path for Lithium's tools until it ends.
     ///
-    /// mise removes its own packages, and itself keeps a version that a running program was started from. The app
-    /// holds its one set and nothing beside it.
+    /// mise removes its own packages, and itself keeps a version that a running program was started from. The app's
+    /// older versions are the apps its updates set aside, each kept by its own set.
     pub fn remove_unused(&self, no_older_daemon: bool) -> Vec<(PathBuf, io::Error)> {
-        let mut failed = Vec::new();
-        let versions = match self {
-            Self::Mise { .. } | Self::App { .. } => return failed,
+        let older = match self {
+            Self::Mise { .. } => Vec::new(),
             Self::MisePackages { mise, installs } => return mise::remove_unused(mise, installs),
-            Self::Script { versions, .. } => versions,
+            Self::App { .. } => Home::of_this_user().map(|home| replaced_apps(home.path())).unwrap_or_default(),
+            Self::Script { versions, .. } => older_sets(versions),
         };
-        // Listed before the link is read, so that a set an installer adds and selects meanwhile is not taken for an
-        // older one.
-        let Ok(folders) = std::fs::read_dir(versions) else { return failed };
-        let folders: Vec<_> = folders.flatten().collect();
-        let Some(selected) = selection(versions) else { return failed };
-        for folder in folders {
-            let path = versions.join(folder.file_name());
-            if !folder.file_type().is_ok_and(|kind| kind.is_dir())
-                || !canonical(&path).is_ok_and(|path| path != selected)
-                || folder.file_name() == SWITCHING
-            {
-                continue;
-            }
+        let mut failed = Vec::new();
+        for Older { folder, set } in older {
             // Held until the folder is gone, so that no program starts from a set that is going.
-            let in_use = File::open(path.join(IN_USE));
+            let in_use = File::open(set.join(IN_USE));
             let unused = match &in_use {
                 Ok(in_use) => in_use.try_lock().is_ok(),
                 Err(error) => no_older_daemon && error.kind() == io::ErrorKind::NotFound,
             };
-            if unused && let Err(error) = std::fs::remove_dir_all(&path) {
-                failed.push((path, error));
+            if unused && let Err(error) = std::fs::remove_dir_all(&folder) {
+                failed.push((folder, error));
             }
         }
         failed
@@ -299,9 +290,7 @@ impl Installer {
     /// installer has done it.
     pub fn set_up(&self) -> Result<(), String> {
         let Self::App { app } = self else { return Ok(()) };
-        let mut script = Command::new("sh");
-        script.current_dir(app.join(RESOURCES)).arg(format!("./{SCRIPT}")).arg("app").stdin(Stdio::null());
-        components::run(&mut script).map(drop)
+        components::run(app_script(app).stdin(Stdio::null())).map(drop)
     }
 
     /// Whether this is the Mac app, opened where it cannot stay: on its disk image, or in the folder macOS shows a
@@ -315,6 +304,47 @@ impl Installer {
         }
         false
     }
+}
+
+/// The install script the Mac app carries, asked as the app: from the folder that holds its programs, by which the
+/// script knows the app. It finds Lithium's home as this program does.
+pub(crate) fn app_script(app: &Path) -> Command {
+    let mut script = Command::new("sh");
+    script.current_dir(app.join(RESOURCES)).arg(format!("./{SCRIPT}")).arg("app");
+    script
+}
+
+/// A version that an update left behind: the folder to remove, and the set in it whose programs keep it.
+struct Older {
+    folder: PathBuf,
+    set: PathBuf,
+}
+
+/// The install script's folders beside the selected one.
+fn older_sets(versions: &Path) -> Vec<Older> {
+    // Listed before the link is read, so that a set an installer adds and selects meanwhile is not taken for an
+    // older one.
+    let Ok(folders) = std::fs::read_dir(versions) else { return Vec::new() };
+    let folders: Vec<_> = folders.flatten().collect();
+    let Some(selected) = selection(versions) else { return Vec::new() };
+    let older = folders.into_iter().filter(|folder| {
+        folder.file_type().is_ok_and(|kind| kind.is_dir())
+            && canonical(folder.path()).is_ok_and(|path| path != selected)
+            && folder.file_name() != SWITCHING
+    });
+    older.map(|folder| Older { folder: folder.path(), set: folder.path() }).collect()
+}
+
+/// The Mac apps that updates set aside in the home at `home`, each alone in a folder of its own, under the name it
+/// had.
+fn replaced_apps(home: &Path) -> Vec<Older> {
+    let folders = std::fs::read_dir(home.join(REPLACED)).into_iter().flatten().flatten();
+    let app = |folder: &Path| std::fs::read_dir(folder).ok()?.flatten().next().map(|app| app.path());
+    let older = folders.filter_map(|folder| {
+        let app = app(&folder.path())?;
+        Some(Older { folder: folder.path(), set: app.join(RESOURCES) })
+    });
+    older.collect()
 }
 
 /// Where an interface started as `started`, links kept, finds the daemon to start: beside itself, in the Mac app that

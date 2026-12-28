@@ -246,7 +246,9 @@ Lithium checks only the packages installed on each machine and verifies protocol
 
 Copy unsent work before switching off a machine or removing it from the group. Its threads disappear from the list. If the desktop app still holds a draft for that connection, it stays open after an update and explains why it could not reopen. Enabling the machine again creates a fresh connection that cannot take over the old draft.
 
-Lithium removes unused version sets, or unused mise versions of Lithium's tools, when `lithiumd` starts or an interface opens, once no running process still uses them.
+The Mac app updates as one thing. An update downloads the release's whole `Lithium.app` and puts it where the app is, under the same name, so any change to a package replaces the app. The app it replaces moves to `replaced/` in Lithium's home, where its running programs carry on, so an update that changes only an interface still leaves the daemon alone. Before anything moves, the download must match its SHA-256, be signed as the same app as the one installed, be accepted by macOS as notarized, and carry the packages that were offered. Otherwise the app stays as it was and the update says why. It also stays as it was where the app is on another disk than Lithium's home, or in a folder your account may not change: replace it then with the download from the [releases](https://github.com/john-ezra/lithium/releases).
+
+Lithium removes unused version sets, unused mise versions of Lithium's tools, or Mac apps that an update replaced, when `lithiumd` starts or an interface opens, once no running process still uses them.
 
 ### Uninstalling
 
@@ -328,6 +330,7 @@ Only one daemon at a time may use a home directory, `~/.lithium` by default:
     left-<pid>.json             temporary draft handoff while reopening after an update
   worktrees/                    Git worktrees created by the daemon
   versions/                     installed packages when managed by install.sh
+  replaced/                     Mac apps an update replaced, until nothing runs from them
   scratch/                      folders for threads started without a project
 ```
 
@@ -837,7 +840,7 @@ An installation in such an app belongs to the app, as others belong to the insta
 - A service whose program is still there stays as it is, on or off at login.
 - Where the install script's folders or mise hold Lithium, it sets up nothing, and the app uses that installation's daemon.
 
-An open that finds all of this in place changes nothing. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings say that updates are not available for the app yet, and `lithium uninstall` removes nothing: move the app to the Trash. Given a release's `components` file for `macos-arm64`, `bin/mac-app` checks that its rows describe the three packages and makes it the app's record. Without one, `components` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
+An open that finds all of this in place changes nothing. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings [update the app whole](#upgrading), by `install.sh app plan` and `install.sh app upgrade` from the same folder, and only an app whose `components` is a release's can be updated, so a build without one stays as it is. `lithium uninstall` removes nothing: move the app to the Trash. Given a release's `components` file for `macos-arm64`, `bin/mac-app` checks that its rows describe the three packages and makes it the app's record. Without one, `components` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
 
 Opened from its disk image, or from where macOS runs a download that Finder has not moved, the app only says that it must be moved to the Applications folder. It tells either by the volume being read-only.
 
@@ -898,7 +901,7 @@ With the switch on, a release adds these for the Mac:
 | File | What it is |
 | --- | --- |
 | `lithium-gui-<version>-macos-arm64.tar.gz` | The desktop app's package, with a `lithium-gui` row for `macos-arm64` in `components` |
-| `lithium-desktop-macos-arm64.tar.gz` | `lithium-desktop-macos-arm64/Lithium.app`, the whole app, signed, notarized and stapled |
+| `lithium-desktop-macos-arm64.tar.gz` | `lithium-desktop-macos-arm64/Lithium.app`, the whole app, signed, notarized and stapled, which an installed app updates itself from |
 | `lithium-desktop-macos-arm64.dmg` | The disk image for a person, signed, notarized and stapled, holding the same app |
 
 Each has a `.sha256` beside it. Both downloads are made anew for every release, because the app's `Contents/Resources/components` is that release's record: the header of the release's `components` and its three `macos-arm64` rows, byte for byte. The first release with the switch on builds `lithium-gui` for every platform under a new version, as the release before it has no Mac archive to carry forward.
