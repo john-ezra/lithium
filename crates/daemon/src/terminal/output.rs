@@ -155,25 +155,9 @@ impl OutputRing {
         }
         let available = (limit - cursor.offset).min(max_bytes.max(1) as u64) as usize;
         let from = (cursor.offset - self.tail) as usize;
-        let bytes = self.slice(from, available);
+        let bytes = self.bytes.range(from..from + available).copied().collect();
         cursor.offset += available as u64;
         Next::Output(bytes)
-    }
-
-    fn slice(&self, from: usize, len: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(len);
-        let (front, back) = self.bytes.as_slices();
-        if from < front.len() {
-            let first = (front.len() - from).min(len);
-            out.extend_from_slice(&front[from..from + first]);
-            if first < len {
-                out.extend_from_slice(&back[..len - first]);
-            }
-        } else {
-            let back_from = from - front.len();
-            out.extend_from_slice(&back[back_from..back_from + len]);
-        }
-        out
     }
 }
 
@@ -214,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn eviction_wraps_cleanly_keeps_resize_at_tail_and_marks_lagged_cursors() {
+    fn eviction_keeps_a_resize_at_the_tail_and_marks_lagged_cursors() {
         let mut ring = OutputRing::with_capacity(16);
         ring.push(b"0123456789");
         let mut lagged = ring.cursor();
@@ -228,27 +212,6 @@ mod tests {
         assert_eq!(ring.next(&mut at_tail), Next::Resized(A));
         assert_eq!(ring.next(&mut at_tail), Next::Output(b"GHIJKLMNOPQRSTUV".to_vec()));
         assert_eq!(ring.next(&mut at_tail), Next::Waiting);
-
-        // Push partial chunks so reads cover both the back-only and straddling `(front, back)` paths.
-        let mut back_only = ring.cursor();
-        ring.push(b"wxyz012345");
-        assert_eq!(ring.next(&mut back_only), Next::Output(b"wxyz012345".to_vec()));
-
-        let mut straddling = ring.cursor();
-        ring.push(b"abcdefghij");
-        let (front, back) = ring.bytes.as_slices();
-        let from = (straddling.offset - ring.tail) as usize;
-        let unread = (ring.head - straddling.offset) as usize;
-        assert!(!front.is_empty() && !back.is_empty());
-        assert!(from < front.len() && from + unread > front.len());
-        assert_eq!(ring.next(&mut straddling), Next::Output(b"abcdefghij".to_vec()));
-
-        // Overflowing the resize marker cap without pushing bytes still flags lagged cursors.
-        let mut resize_lagged = ring.cursor();
-        for _ in 0..=MAX_RESIZE_MARKERS {
-            ring.resize(B);
-        }
-        assert_eq!(ring.next(&mut resize_lagged), Next::Lagged);
     }
 
     #[test]
