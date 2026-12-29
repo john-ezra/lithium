@@ -218,7 +218,7 @@ impl Log {
         self.commit(event, Journal::record_whole)
     }
 
-    /// The one place a change is written and then told.
+    /// The one place a change is written and then told, but for text, which [`Self::append`] may tell later.
     fn commit(
         &mut self,
         event: ThreadEvent,
