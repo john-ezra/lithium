@@ -816,7 +816,7 @@ impl Screen {
         let on = self.clicks.under(event).filter(|click| right || !matches!(click, Click::Text(_)));
         if keys == Layer::Column(Column::Details)
             && matches!(event.kind, MouseEventKind::Down(_))
-            && !matches!(on, Some(Click::Command(Command::Leader)))
+            && !matches!(on, Some(Click::Command(Command::Leader | Command::Help)))
         {
             self.reveal(app);
         }
@@ -1906,17 +1906,20 @@ impl Screen {
         let dialogs = self.dialogs.borrow();
         let section = dialog.and_then(|kind| dialogs.settings_section(kind, self.cover.under_search()));
         let placement = match dialog {
-            Some(DialogKind::Settings) => dialogs.settings.navigation.placement(app, None, true),
-            _ if section.is_some() => dialogs.settings.navigation.placement(
-                app,
-                section.map(|page| page.root(dialogs.settings.remote())),
-                section != Some(crate::settings::Section::SourceControl),
-            ),
+            Some(DialogKind::Settings | DialogKind::Help) => crate::sidebar::placement(app),
+            _ if let Some(page) = section => {
+                dialogs.settings.navigation.editor(
+                    app,
+                    page.root(dialogs.settings.remote()),
+                    page != crate::settings::Section::SourceControl,
+                );
+                crate::sidebar::placement(app)
+            }
             Some(DialogKind::Search | DialogKind::Keys) => dialog::Placement::Center,
             Some(DialogKind::Large) => dialog::Placement::FullScreen,
             _ => dialog::Placement::Top,
         };
-        if !matches!(placement, dialog::Placement::Fixed { .. }) {
+        if dialog != Some(DialogKind::Settings) && section.is_none() {
             dialogs.settings.navigation.view.visible(false);
         }
         drop(dialogs);

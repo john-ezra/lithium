@@ -21,6 +21,7 @@ pub enum Command {
     Agents,
     PreviousAgents,
     Settings,
+    Help,
     Pair,
     JoinGroup,
     FormGroup,
@@ -443,7 +444,8 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::CreatePairingLink, Owner::Dialog(DialogKind::Machines), "machines.createPairingLink", CommandPlace::PageOrList, "create pairing link", "Create pairing link", &["pairing code", "local network", "invite"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Updates, Owner::Dialog(DialogKind::Settings), "settings.updates", CommandPlace::PageOrList, "updates", "Check for updates", &["update", "upgrade", "version", "release", "lithium"]))),
     reaching(Reach::BUT_TERMINAL.and(Reach::LIST), first(entry(Command::DismissUpdate, Owner::Dialog(DialogKind::Settings), "settings.dismissUpdate", CommandPlace::PageOrList, "dismiss update", "Dismiss update notice", &["dismiss", "hide", "update", "notification"]))),
-    entry(Command::Keys, Owner::Shell, "keybindings.toggle", CommandPlace::Anywhere, "keys", "Keyboard shortcuts", &["keys", "keybindings", "shortcuts", "help", "show keys"]),
+    reaching(Reach::BUT_TERMINAL.and(Reach::LIST).and(Reach::DETAILS), first(entry(Command::Help, Owner::Dialog(DialogKind::Help), "help.open", CommandPlace::PageOrList, "help", "Open help", &["getting started", "guide", "learn", "documentation"]))),
+    entry(Command::Keys, Owner::Shell, "keybindings.toggle", CommandPlace::Anywhere, "keys", "Keyboard shortcuts", &["keys", "keybindings", "shortcuts", "show keys"]),
 ];
 
 pub fn entry_of(command: Command) -> &'static CommandEntry {
@@ -491,6 +493,7 @@ pub enum DialogKind {
     Setup,
     Machines,
     Settings,
+    Help,
     Private,
     /// An image opened large.
     Large,
@@ -519,7 +522,8 @@ impl DialogKind {
             Self::Writer => Some(Self::Setup),
             Self::Setup => Some(Self::Machines),
             Self::Machines => Some(Self::Settings),
-            Self::Settings => Some(Self::Private),
+            Self::Settings => Some(Self::Help),
+            Self::Help => Some(Self::Private),
             Self::Private => Some(Self::Large),
             Self::Large => None,
         })

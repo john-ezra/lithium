@@ -146,7 +146,7 @@ impl Settings {
         };
         let switcher = (self.switchable() && self.open.is_none()).then(|| Hint::own("m", "switch machine"));
         let hints = enter.into_iter().chain([escape, movement]).chain(switcher);
-        let footer = if self.page.is_none() && !navigation::wide(app) { self.navigation.footer() } else { &self.keys };
+        let footer = if self.page.is_none() && !sidebar::wide(app) { self.navigation.footer() } else { &self.keys };
         footer.set_text(match &self.asking {
             Some(asking) => asking.choice.draw(app, &self.named, width, height),
             None if let Some(hints) = self.logins.hints() => self.named.row(app, hints, width),
@@ -176,7 +176,7 @@ impl Settings {
         let (width, height) = (usize::from(width), usize::from(height));
         let inside = width.saturating_sub(2);
         let preview = self.page.is_none();
-        let wide = navigation::wide(app);
+        let wide = sidebar::wide(app);
         let input = &self.navigation.input;
         if !preview && input.is_focused() {
             app.blur();

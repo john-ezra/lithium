@@ -105,7 +105,9 @@ Run `lithium uninstall`. It previews what it removes, asks first, and keeps loca
 
 Run `lithium` or open the desktop app. The local daemon starts automatically. Press `Esc` at the project step if you want to start without a project.
 
-Press and release **`Ctrl+Space`** (`Ctrl+X` on macOS) to explore shortcuts, or click **Shortcuts** at the foot of Projects. This first key is the *leader*. Press a letter for a category, then another for an action. For example, `Leader t r` renames a thread. Pause after either step to see your choices. Inside an embedded terminal, the shell keeps `Ctrl+P` and `Ctrl+K`. Use the leader there for search and commands. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
+Open **Help** at the foot of Projects or press `Leader s h` to [browse and search the feature guides](docs/GETTING-STARTED.md#help). The first page shows your keys for browsing shortcuts, searching, and running commands.
+
+Press and release **`Ctrl+Space`** (`Ctrl+X` on macOS) to explore shortcuts. This first key is the *leader*. Press a letter for a category, then another for an action. For example, `Leader t r` renames a thread. Pause after either step to see your choices. Inside an embedded terminal, the shell keeps `Ctrl+P` and `Ctrl+K`. Use the leader there for search and commands. You can [change the leader and add shortcuts of your own](docs/TECHNICAL.md#custom-keybindings).
 
 - `Ctrl+P` or `Leader f f` searches commands, projects, threads, and messages.
 - `Ctrl+K` or `Leader f c` opens the command palette.

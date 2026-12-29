@@ -86,9 +86,9 @@ impl SearchTarget {
 }
 
 impl Screen {
-    /// The other of the palette and the keys view goes first, so that this one shows over what that one covered.
+    /// Search and the guides act on the same selection, even when one opens another.
     pub(super) fn show_search(&mut self, app: &App, command: Command) {
-        if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys)) {
+        if matches!(self.stack().dialog(), Some(DialogKind::Search | DialogKind::Keys | DialogKind::Help)) {
             self.put_away(app);
         }
         // The keys view needs the current selection and any shortcuts the current prompt accepts.
@@ -109,6 +109,12 @@ impl Screen {
             self.searched = Some(target);
             (DialogKind::Search, palette)
         };
+        self.over_selection(app, which);
+        self.dialogs.borrow_mut().search.show(palette);
+        self.marks.over(app);
+    }
+
+    pub(super) fn over_selection(&mut self, app: &App, which: DialogKind) {
         let focused = app.focused();
         if self.stack().covered() {
             match self.stack().keys() {
@@ -122,8 +128,6 @@ impl Screen {
             self.cover.remember_search(dialog, focused);
         }
         self.put_up(app, which);
-        self.dialogs.borrow_mut().search.show(palette);
-        self.marks.over(app);
     }
 
     pub(super) fn keys_here(&self) -> KeysOrigin {
@@ -148,10 +152,12 @@ impl Screen {
         KeysOrigin { heading, own: hints }
     }
 
-    /// The palette or the keys view goes, and what it went over shows again as it was.
+    /// Return the keyboard to the view that opened search or a guide.
     pub(super) fn put_away(&mut self, app: &App) {
         let Some((dialog, focused)) = self.cover.take_searched_from() else { return self.reveal(app) };
-        self.hide(app, DialogKind::Search);
+        if let Some(kind) = self.cover.take_dialog() {
+            self.hide(app, kind);
+        }
         self.cover.restore_dialog(dialog);
         if let Some(dialog) = dialog {
             self.dialogs.borrow().get(dialog).view().visible(true);

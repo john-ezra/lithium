@@ -167,7 +167,7 @@ impl Screen {
         // A menu leaves shortcuts to the selection underneath it.
         let from_commands = self.stack().dialog() == Some(DialogKind::Search)
             && self.seen(app).opened_by(DialogKind::Search) == Some(Command::Commands);
-        if from_commands {
+        if from_commands || self.stack().dialog() == Some(DialogKind::Help) {
             self.put_away(app);
         }
         // The pane's menu goes, and a resize by key stays as made.

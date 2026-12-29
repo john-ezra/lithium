@@ -114,6 +114,7 @@ icons! {
     /// The value in force, among those a setting can take.
     InForce = lucide!("check"),
     Group = lucide!("network"),
+    Help = lucide!("circle-question-mark"),
     /// The section of Settings for how the app looks and tells of things.
     Interface = lucide!("palette"),
     /// A linked issue.
