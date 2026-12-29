@@ -1,20 +1,25 @@
 import SwiftUI
 
-/// The message box under a conversation: its field, and under that what the next message runs on beside the button that
-/// sends it. Over it stands why the last message was not taken, until its user closes that or sends the next.
+/// The message box, under a conversation or on the new thread's page: its field, and under that what the next message runs
+/// on beside the button that sends it. Over it stands why the last message was not taken, until its user closes that or
+/// sends the next.
 ///
 /// The return key starts a new line, as a phone's keyboard has no other key for one, and the button sends.
 struct Writing: View {
     @Environment(\.look) private var look
     @Environment(\.dynamicTypeSize) private var typeSize
     @FocusState private var keyed: Bool
-    let showing: Showing
+    let draft: Draft
+    /// Sends what the box holds, to wait for a turn of its own where this says so.
+    let send: (Bool) -> Void
+    /// Opens the chooser of what a pill says, on the page where that is chosen.
+    var choose: (Chooses) -> Void = { _ in }
 
     var body: some View {
-        if let box = showing.box {
+        if let box = draft.box {
             VStack(alignment: .leading, spacing: Size.unit * 2) {
                 if let untaken = box.untaken {
-                    InRoom { Untaken(why: untaken, close: showing.closeUntaken) }
+                    InRoom { Untaken(why: untaken) { draft.closeUntaken() } }
                 }
                 VStack(alignment: .leading, spacing: Size.unit * 2) {
                     field(box)
@@ -31,13 +36,12 @@ struct Writing: View {
                 .onTapGesture { keyed = true }
                 .layoutPriority(1)
             }
-            .padding(.bottom, Size.unit * 2)
         }
     }
 
     private func field(_ box: MessageBox) -> some View {
         TextField(
-            box.placeholder, text: Binding(get: { showing.text }, set: { showing.type($0) }),
+            box.placeholder, text: Binding(get: { draft.text }, set: { draft.type($0) }),
             prompt: Text(box.placeholder).foregroundStyle(Color(look.tones.note)), axis: .vertical
         )
         .focused($keyed)
@@ -56,26 +60,41 @@ struct Writing: View {
     }
 
     /// At the largest text sizes the buttons stand under the words, which need the width, and the words give their room
-    /// to what is typed while the keyboard is up.
+    /// to what is typed while the keyboard is up, but not where a thread is yet to start on what they say.
     private func line(_ box: MessageBox) -> some View {
-        let runs = Text(box.runsOn)
-            .font(.sans(Size.small, relativeTo: .footnote))
-            .foregroundStyle(Color(look.tones.note))
-            .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
-            .truncationMode(.middle)
+        let runs = Group {
+            if box.chooses.isEmpty {
+                Text(box.runsOn)
+                    .font(.sans(Size.small, relativeTo: .footnote))
+                    .foregroundStyle(Color(look.tones.note))
+                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
+                    .truncationMode(.middle)
+            } else {
+                // Where room runs out the model's name gives way, the longest of them, and at the largest text sizes each
+                // has a line of its own while the keyboard leaves room for one.
+                let row = HStackLayout(spacing: Size.unit * 1.5)
+                let lines = VStackLayout(alignment: .leading, spacing: Size.unit * 1.5)
+                let laid = typeSize.isAccessibilitySize && !keyed ? AnyLayout(lines) : AnyLayout(row)
+                laid {
+                    ForEach(box.chooses, id: \.what) { part in
+                        Pill(said: part.said) { choose(part.what) }.layoutPriority(part.what == .model ? 0 : 1)
+                    }
+                }
+            }
+        }
         let buttons = HStack(spacing: Size.unit * 2) {
             if let queue = box.queue {
-                Press(word: queue, look: .outlined) { showing.send(queued: true) }
+                Press(word: queue, look: .outlined) { send(true) }
             }
             Press(word: box.send, icon: icon(box.does), look: box.does == .nothing ? .off : .filled) {
-                showing.send(queued: false)
+                send(false)
             }
             .keyboardShortcut(.return, modifiers: .command)
         }
         return Group {
             if typeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: Size.unit * 2) {
-                    if !keyed {
+                    if !keyed || !box.chooses.isEmpty {
                         runs
                     }
                     buttons
@@ -87,6 +106,30 @@ struct Writing: View {
                 }
             }
         }
+    }
+}
+
+/// A few quiet words in an outline, which a tap opens the chooser of.
+struct Pill: View {
+    @Environment(\.look) private var look
+    let said: String
+    let open: () -> Void
+
+    var body: some View {
+        Button(action: open) {
+            Text(said)
+                .font(.sans(Size.small, relativeTo: .footnote))
+                .foregroundStyle(Color(look.palette.muted))
+                .lineLimit(1)
+                .padding(.horizontal, Size.unit * 2)
+                .padding(.vertical, Size.unit * 1.75)
+                .overlay {
+                    RoundedRectangle(cornerRadius: Round.row)
+                        .strokeBorder(Color(look.tones.line), lineWidth: Size.hairline)
+                }
+                .contentShape(.rect.inset(by: -Size.unit * 1.5))
+        }
+        .buttonStyle(.plain)
     }
 }
 

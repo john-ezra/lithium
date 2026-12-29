@@ -3,11 +3,12 @@
 
 mod mock;
 
+use lithium_client::client::NewThreadState;
 use lithium_client::link::{Disconnected, Heard, Outage};
 use lithium_client::machine::Machine;
 use lithium_client::new_thread::NewThread;
 use lithium_client::unsent::{DraftOf, Opens};
-use lithium_protocol::{ClientMessage, Thread, ThreadId, ThreadUpdate};
+use lithium_protocol::{ClientMessage, RuntimeMode, Selection, Thread, ThreadId, ThreadUpdate};
 use mock::Client;
 
 const PROJECT: &str = "/work/project";
@@ -41,6 +42,37 @@ fn a_thread_starting_as_the_link_drops_is_started_by_the_same_start_asked_again_
     assert_eq!(start, again, "the start was sent again by another name");
     assert_eq!((message.thread, message.text.as_str()), (ThreadId(7), "Hello"));
     assert!(client.daemons.unsent().draft(DraftOf::New).is_empty(), "the first message is back in the box");
+}
+
+#[test]
+fn a_new_thread_starts_once_where_and_on_what_the_app_last_drew_whatever_moved_since() {
+    let mut client = Client::new();
+    let choices = NewThread::named(Some("claude".to_owned()), PROJECT.to_owned());
+    let selection =
+        Selection { model: Some("drawn".to_owned()), mode: RuntimeMode::ApprovalRequired, ..Selection::default() };
+    let drawn = NewThreadState {
+        choices: choices.clone(),
+        agent: Some("claude".to_owned()),
+        selection: Some(selection.clone()),
+        ..NewThreadState::default()
+    };
+    client.daemons.open_new_thread(choices);
+    client.daemons.type_into(DraftOf::New, "Hello".to_owned());
+    client.daemons.move_new(Machine::HERE, OTHER.to_owned());
+    client.daemons.choose_new_model("codex".to_owned(), Selection::default());
+    client.daemons.choose_new_mode(RuntimeMode::FullAccess);
+    // Drawn before its machine said what the agent picked takes, it shows no permissions, and does not start.
+    client.daemons.start_drawn(&NewThreadState { selection: None, ..drawn.clone() }).unwrap();
+    client.daemons.start_drawn(&drawn).unwrap();
+    client.daemons.type_into(DraftOf::New, "Hello again".to_owned());
+    client.daemons.start_drawn(&drawn).unwrap();
+
+    let sent = client.sent.borrow();
+    let starts =
+        sent.iter().filter_map(|line| if let ClientMessage::Start(start) = &line.message { Some(start) } else { None });
+    let [start] = starts.collect::<Vec<_>>()[..] else { panic!("not one start: {sent:?}") };
+    assert_eq!((start.folder.as_str(), start.agent.as_deref()), (PROJECT, Some("claude")));
+    assert_eq!(start.selection.as_ref(), Some(&selection));
 }
 
 #[test]

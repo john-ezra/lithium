@@ -8,6 +8,7 @@
 
 use crate::change::ThreadChange;
 use crate::chooser;
+use crate::client::NewThreadState;
 use crate::command_lists::CommandLists;
 use crate::comments::{self, Comment, MessageContext};
 use crate::group::{self, GroupKey, Grouping};
@@ -1421,9 +1422,13 @@ impl Daemons {
 
     /// Of the project the new thread on `machine` is in, if any.
     fn new_defaults(&self, machine: Machine) -> Defaults {
-        let folder = &self.unsent.new_thread().folder;
+        self.defaults_of(machine, &self.unsent.new_thread().folder)
+    }
+
+    /// Of the project of that folder on `machine`, if any.
+    fn defaults_of(&self, machine: Machine, folder: &str) -> Defaults {
         let list = self.list.read();
-        let project = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == *folder);
+        let project = list.projects.iter().find(|(at, project)| at.machine == machine && project.folder == folder);
         project.map(|(_, project)| project.defaults.clone()).unwrap_or_default()
     }
 
@@ -1588,8 +1593,45 @@ impl Daemons {
         self.start_with(machine, alone, Some(text))
     }
 
+    /// As [`Self::start`], in a project, of the new thread as an app last drew it, which may be behind what is held here.
+    /// Nothing starts while another does, as where its button is tapped twice. One drawn without what it would run on,
+    /// which its machine would then settle, permissions and all, is refused, and so is one on a machine whose link is
+    /// not tried again, as of one that left the group.
+    pub fn start_drawn(&mut self, drawn: &NewThreadState) -> Result<(), NotSent> {
+        if self.unsent.starting() {
+            return Ok(());
+        }
+        let NewThreadState { machine, choices, agent, selection, base, .. } = drawn;
+        if selection.is_none() {
+            self.refuse_start("its machine has yet to say what it would run on".to_owned());
+            return Ok(());
+        }
+        if let Some(Disconnected { reason, outage: Outage::Newer | Outage::Refused | Outage::Removed }) =
+            self.down(*machine)
+        {
+            self.refuse_start(reason);
+            return Ok(());
+        }
+        let choice = StartChoice {
+            handoff: choices.handoff.as_ref().map(|from| from.source),
+            folder: choices.folder.clone(),
+            agent: agent.clone(),
+            selection: selection.clone(),
+            worktree: choices.worktree(base.clone()),
+            alone: false,
+        };
+        self.start_on(*machine, choice, None)
+    }
+
+    /// Told as a start its daemon refused is, the box's words put back in it, as an app empties its field as it sends.
+    fn refuse_start(&mut self, reason: String) {
+        let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::New);
+        self.unsent.put(DraftOf::New, vec![text], files, contexts);
+        self.start_refused = Some(reason);
+        self.told.push_back(Notice::NotStarted);
+    }
+
     fn start_with(&mut self, machine: Machine, alone: bool, action: Option<String>) -> Result<(), NotSent> {
-        let (send_id, first_id) = (SendId::new()?, SendId::new()?);
         let (new, defaults) = (self.unsent.new_thread(), self.new_defaults(machine));
         // A draft can reach a machine before its first provider listing. Keep any permissions already chosen.
         let mut selection = self.new_selection(machine);
@@ -1600,15 +1642,21 @@ impl Daemons {
             let chosen = new.choice.clone().unwrap_or_default();
             selection = Some(Selection { mode, plan: new.plan.unwrap_or(chosen.plan), ..chosen });
         }
-        // What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
         let choice = StartChoice {
             handoff: new.handoff.as_ref().map(|from| from.source),
             folder: new.folder.clone(),
             agent: self.new_agent(machine),
             selection,
-            worktree: new.worktree(self.branches(machine, &new.folder).as_ref()),
+            worktree: new.worktree(self.new_base(machine)),
             alone,
         };
+        self.start_on(machine, choice, action)
+    }
+
+    /// What a new thread starts on is settled as its first message is sent, and holds however often it is asked.
+    fn start_on(&mut self, machine: Machine, choice: StartChoice, action: Option<String>) -> Result<(), NotSent> {
+        let (send_id, first_id) = (SendId::new()?, SendId::new()?);
+        let defaults = self.defaults_of(machine, &choice.folder);
         let command = action.is_some();
         let Draft { text: first, files, contexts, .. } = self.outgoing(DraftOf::New, action);
         self.start_refused = None;

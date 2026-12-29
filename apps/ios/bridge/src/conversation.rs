@@ -3,6 +3,7 @@
 //! are the library's, in `lithium_client::conversation::rows`; what is here is following the thread, by the library's
 //! calls, and marking it read as the user sees it.
 
+use crate::message_box::{Writer, Writes};
 use crate::request::Reviewing;
 use crate::session::{Listener, Said, Shared};
 use crate::{Ink, ink};
@@ -16,7 +17,6 @@ use lithium_client::down;
 use lithium_client::history::Visited;
 use lithium_client::link::Outage;
 use lithium_client::machine::{Machine, ThreadAt};
-use lithium_client::message_box::typing::Typing;
 use lithium_client::page_bar::{self, NEW_THREAD};
 use lithium_client::phone::{said, sentence};
 use lithium_client::response::Response;
@@ -36,9 +36,7 @@ pub(crate) struct Held {
     pub(crate) at: ThreadAt,
     listener: Arc<dyn Listener>,
     state: Mutex<State>,
-    /// Of the message box's field. Apart from the rest, so that typing never waits for the rows being made.
-    typing: Mutex<Typing>,
-    /// Of what asks, apart from the rest as the box's field is.
+    /// Of what asks. Apart from the rest, so that writing an answer never waits for the rows being made.
     reviewing: Mutex<Reviewing>,
 }
 
@@ -97,6 +95,11 @@ impl Conversation {
         Update { edits, toggled: state.toggled.take(), around, again }
     }
 
+    /// Its message box.
+    pub fn writer(&self) -> Arc<Writer> {
+        Writer::of(self.shared.clone(), Writes::To(self.held.at))
+    }
+
     /// The reader opens or shuts what a row opens. The update that shows it says so, whichever that is.
     pub fn toggle(&self, row: RowId) {
         let mut state = self.held.state();
@@ -117,7 +120,7 @@ impl Conversation {
             visited: Visited::default(),
         };
         let reviewing = Mutex::new(Reviewing::new(at, shared.answers.clone()));
-        let held = Arc::new(Held { at, listener, state: Mutex::new(state), typing: Mutex::default(), reviewing });
+        let held = Arc::new(Held { at, listener, state: Mutex::new(state), reviewing });
         if let Some(client) = shared.client() {
             held.ask(&client);
         }
@@ -136,10 +139,6 @@ impl Drop for Conversation {
 impl Held {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn typing(&self) -> MutexGuard<'_, Typing> {
-        self.typing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn reviewing(&self) -> MutexGuard<'_, Reviewing> {
@@ -322,7 +321,7 @@ impl Doing {
     }
 }
 
-fn away(snapshot: &Snapshot, machine: Machine) -> Option<Away> {
+pub(crate) fn away(snapshot: &Snapshot, machine: Machine) -> Option<Away> {
     let machines = snapshot.machines();
     let state = machines.iter().find(|state| state.machine == machine && machine != Machine::HERE)?;
     let down = state.down.as_ref()?;

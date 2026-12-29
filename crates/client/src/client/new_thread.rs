@@ -69,6 +69,13 @@ impl Client {
         self.ask(move |daemons| daemons.start(machine, alone))
     }
 
+    /// As [`Client::start_new`], in a project, of the new thread as the app last drew it: it starts where `drawn` says
+    /// and on what `drawn` says, whatever moved since, as another app changing the project's defaults would move it.
+    /// Nothing starts while a new thread is already starting.
+    pub fn start_drawn(&self, drawn: NewThreadState) -> Ticket {
+        self.ask(move |daemons| daemons.start_drawn(&drawn))
+    }
+
     /// As [`Client::start_new`], with `text` as its first message in place of what the box holds.
     pub fn start_command(&self, machine: Machine, alone: bool, text: String) -> Ticket {
         self.ask(move |daemons| daemons.start_command(machine, alone, text))

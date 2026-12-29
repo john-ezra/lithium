@@ -17,6 +17,7 @@ use lithium_client::standing::{FADE, FAINT, Mark, TURN};
 
 mod conversation;
 mod message_box;
+mod new_thread;
 mod request;
 mod session;
 

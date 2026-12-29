@@ -74,6 +74,11 @@ pub mod said {
         format!("This phone cannot carry out {typed} yet. Use it at a machine.")
     }
 
+    /// Where a new thread cannot start, as its machine has no agent and a phone sets none up.
+    pub fn no_agent(machine: &str) -> String {
+        format!("No agent is set up on {machine}. Set one up there to start a thread.")
+    }
+
     pub fn version(version: &str) -> String {
         format!("Version {version}")
     }
