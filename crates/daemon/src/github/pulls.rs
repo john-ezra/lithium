@@ -1,4 +1,4 @@
-use super::{GhOutput, Target, graphql, graphql_tolerating, pr, rest};
+use super::{GhOutput, Target, at_once, graphql, graphql_tolerating, pr, rest};
 use crate::git::Git;
 use lithium_protocol::{
     Change, CheckRerun, CheckStatus, Contents, Diff, Discussion, FileDiff, Lines, MergeMethod, PullRequestAccess,
@@ -935,35 +935,42 @@ pub(crate) async fn logs(
     named: bool,
     lines: usize,
 ) -> Result<Vec<Log>, String> {
-    let mut logs = Vec::new();
-    for (index, check) in checks.into_iter().enumerate() {
-        let log = |log: Option<String>, truncated: bool, detail: Option<String>| Log {
-            name: check.name.clone(),
-            url: check.url.clone(),
-            log,
-            truncated,
-            detail,
-        };
-        if !named && index >= LOGS_READ {
-            logs.push(log(None, false, Some("Not read, to keep the reply short. Ask for this check by name.".into())));
-            continue;
+    let reads = checks.into_iter().enumerate().map(|(index, check)| {
+        let (git, folder, target) = (git.clone(), folder.to_owned(), target.clone());
+        async move {
+            let Check { name, url, .. } = check;
+            let (log, truncated, detail) = if named || index < LOGS_READ {
+                log_of(&git, &folder, &target, url.as_deref(), lines).await
+            } else {
+                (None, false, Some("Not read, to keep the reply short. Ask for this check by name.".to_owned()))
+            };
+            Log { name, url, log, truncated, detail }
         }
-        let Some(job) = job_of(check.url.as_deref()) else {
-            let why = "This check is not a GitHub Actions job, so GitHub holds no log for it.";
-            logs.push(log(None, false, Some(why.to_owned())));
-            continue;
-        };
-        let path = format!("repos/{}/{}/actions/jobs/{job}/logs", target.owner, target.name);
-        match super::log(git, folder, &target.host, &path, LOG_PRINTED).await {
-            Ok(GhOutput { text, cut }) => {
-                let (tail, cut_tail) = tail(&text, lines);
-                let detail = cut.then(|| "The log is too large; this is from its start.".to_owned());
-                logs.push(log(Some(tail), cut_tail || cut, detail));
-            }
-            Err(failed) => logs.push(log(None, false, Some(missing_log(git, folder, target, &job, failed).await))),
+    });
+    Ok(at_once(reads).await)
+}
+
+/// The end of the job's log, whether that is less than the whole, and what else there is to say of it.
+async fn log_of(
+    git: &Git,
+    folder: &Path,
+    target: &Target,
+    url: Option<&str>,
+    lines: usize,
+) -> (Option<String>, bool, Option<String>) {
+    let Some(job) = job_of(url) else {
+        let why = "This check is not a GitHub Actions job, so GitHub holds no log for it.";
+        return (None, false, Some(why.to_owned()));
+    };
+    let path = format!("repos/{}/{}/actions/jobs/{job}/logs", target.owner, target.name);
+    match super::log(git, folder, &target.host, &path, LOG_PRINTED).await {
+        Ok(GhOutput { text, cut }) => {
+            let (tail, cut_tail) = tail(&text, lines);
+            let detail = cut.then(|| "The log is too large; this is from its start.".to_owned());
+            (Some(tail), cut_tail || cut, detail)
         }
+        Err(failed) => (None, false, Some(missing_log(git, folder, target, &job, failed).await)),
     }
-    Ok(logs)
 }
 
 async fn missing_log(git: &Git, folder: &Path, target: &Target, job: &str, failed: String) -> String {
