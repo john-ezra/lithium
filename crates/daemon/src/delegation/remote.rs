@@ -120,7 +120,7 @@ async fn connect(machines: &Arc<Machines>, machine: &str) -> Result<RemoteDaemon
     let Some(hello) = decode::<Hello>(&hello).ok().filter(Hello::is_compatible) else {
         return Err(ReachFailure { reason: format!("the daemon of {machine} speaks another protocol"), lasting: true });
     };
-    writer.send(&Hello::current()).await.map_err(|_| dropped())?;
+    writer.send(&Hello::over_network()).await.map_err(|_| dropped())?;
     Ok(RemoteDaemon { member, lines, writer, hello, asked: 0, numbers: StreamNumbers::default() })
 }
 

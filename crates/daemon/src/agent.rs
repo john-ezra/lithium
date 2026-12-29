@@ -710,7 +710,7 @@ impl Turn {
     }
 
     pub fn append(&mut self, item: &OpenItem, text: &str) {
-        self.record.publish(ThreadEvent::TextAppended { item: item.0, text: text.to_owned() });
+        self.record.append(item.0, text);
     }
 
     /// On an error the item is left without it.
