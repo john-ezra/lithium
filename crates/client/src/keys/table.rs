@@ -26,6 +26,7 @@ pub enum Command {
     FormGroup,
     CreatePairingLink,
     Updates,
+    DismissUpdate,
     Changes,
     PullRequest,
     Terminal,
@@ -441,6 +442,7 @@ pub const COMMANDS: &[CommandEntry] = &[
     first(entry(Command::JoinGroup, Owner::Dialog(DialogKind::Machines), "machines.joinGroup", CommandPlace::PageOrList, "join group", "Join an existing group", &["pair", "join a group", "connect"])),
     first(entry(Command::CreatePairingLink, Owner::Dialog(DialogKind::Machines), "machines.createPairingLink", CommandPlace::PageOrList, "create pairing link", "Create pairing link", &["pairing code", "local network", "invite"])),
     reaching(Reach::BUT_TERMINAL, first(entry(Command::Updates, Owner::Dialog(DialogKind::Settings), "settings.updates", CommandPlace::PageOrList, "updates", "Check for updates", &["update", "upgrade", "version", "release", "lithium"]))),
+    reaching(Reach::BUT_TERMINAL.and(Reach::LIST), first(entry(Command::DismissUpdate, Owner::Dialog(DialogKind::Settings), "settings.dismissUpdate", CommandPlace::PageOrList, "dismiss update", "Dismiss update notice", &["dismiss", "hide", "update", "notification"]))),
     entry(Command::Keys, Owner::Shell, "keybindings.toggle", CommandPlace::Anywhere, "keys", "Keyboard shortcuts", &["keys", "keybindings", "shortcuts", "help", "show keys"]),
 ];
 

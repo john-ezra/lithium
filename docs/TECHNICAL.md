@@ -236,7 +236,9 @@ Doctor suggests a repair for each problem. It leaves files and services alone, r
 
 ### Upgrading
 
-Use **Settings > This machine > Updates** or select a computer under **Remote machines** and open **Updates** to check its versions, install an update or change its release channel between Stable and Dev. **Check for updates on startup** belongs to this machine and defaults to Off. It can check this machine or the group.
+Use **Settings > This machine > Updates** or select a computer under **Remote machines** and open **Updates** to check its versions, install an update or change its release channel between Stable and Dev.
+
+Both apps check once per launch, except when reopening after an update. Under **Check for updates on startup**, choose **This machine** (the default) or **All machines**. The choice applies to both apps on this computer. An upgrade keeps **All machines** if you selected it and changes **Off** to **This machine**.
 
 **Settings > Group > Group updates** shows all versions together. Check all machines, update the ones that are ready or change the channel for the reachable machines. `Leader s u` opens group updates when you belong to a group and local updates otherwise.
 
@@ -592,6 +594,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Open settings | `settings.open` | `Leader s s` | None | Workspace |
 | Keyboard shortcuts | `keybindings.toggle` | `Leader k` or `Leader s k` | None | Anywhere |
 | Check for updates | `settings.updates` | `Leader s u` | None | Workspace |
+| Dismiss update notice | `settings.dismissUpdate` | `Leader s d` | None | While the update notice is visible |
 | Pair a machine | `machines.pair` | `Leader s p` | None | Page and list |
 | Form a group | `machines.formGroup` | `Leader s f` | None | Page and list |
 | Join an existing group | `machines.joinGroup` | `Leader s j` | None | Page and list |

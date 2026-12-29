@@ -252,16 +252,15 @@ pub fn build(
     screen.borrow_mut().reveal(app);
     if let Some(left) = left {
         screen.borrow_mut().take_up(app, left);
-    } else if screen.borrow().interface.startup_check().is_some() {
+    } else {
         let screen = Rc::downgrade(&screen);
         app.set_timeout(STARTUP_CHECK_AFTER, move |cx| {
             let Some(screen) = screen.upgrade() else { return };
             let mut screen = screen.borrow_mut();
-            if let Some(scope) = screen.interface.refresh_startup_check() {
-                screen.lend(cx.app(), DialogKind::Settings, |dialogs, around| {
-                    dialogs.settings.updates.check_on_startup(scope, &mut crate::settings::Releasing(around));
-                });
-            }
+            let scope = screen.interface.refresh_startup_check();
+            screen.lend(cx.app(), DialogKind::Settings, |dialogs, around| {
+                dialogs.settings.updates.check_on_startup(scope, &mut crate::settings::Releasing(around));
+            });
         });
     }
     app.set_interval(AGES_EVERY, {
@@ -1398,6 +1397,8 @@ impl Screen {
         match instance {
             Instance::List => self.list_changed(app),
             Instance::Dialog(kind) if self.stack().dialog() == Some(*kind) => self.marks.over(app),
+            // Settings owns the update notice on the page even when the dialog is closed.
+            Instance::Dialog(DialogKind::Settings) => self.marks.page(app),
             Instance::Dialog(_) => {}
             Instance::Pane(opened) => self.marks.pane(app, opened.companion),
             Instance::Conversation(_) | Instance::MessageBox => self.marks.page(app),
