@@ -1,9 +1,10 @@
 //! A person removes the Mac app by moving it to the Trash, and macOS ends nothing that runs from an app so moved. So
 //! each program the app carries follows one rule about the app it started from: it holds the app's folder open, the
-//! kernel tells it when that folder is renamed or deleted, and it then looks at the place the app was in. Another
-//! copy there has taken its place, as an update's or a file manager's does, and the program goes on as that copy's.
-//! No copy there and this one in another folder means it was moved, and that folder is its place from then on. This
-//! copy in a Trash, or nowhere, with nothing in its place, means the app is removed, and the program ends.
+//! kernel tells it when that folder is renamed or deleted, and it then looks at the place the app was in. The same
+//! folder there means nothing has happened to it, whatever else cannot be told. Another copy there has taken its
+//! place, as an update's or a file manager's does, and the program goes on as that copy's. Nothing there and this
+//! copy in another folder means it was moved, and that folder is its place from then on. Nothing there and this copy
+//! in a Trash, or nowhere, means the app is removed, and the program ends.
 
 use crate::{Installer, PROGRAMS, command_folders};
 
@@ -17,7 +18,7 @@ impl Installer {
             std::env::current_exe().and_then(lithium_protocol::canonical).ok().and_then(|program| Self::at(&program))
         {
             std::thread::spawn(move || {
-                // A folder that cannot be watched is never taken to be removed.
+                // A folder that cannot be watched, or followed by name, is never taken to be removed.
                 let Ok(app) = watch::until_removed(app) else { return };
                 let installer = Self::App { app };
                 for link in installer.links(command_folders(), &PROGRAMS) {
@@ -62,8 +63,9 @@ mod watch {
     pub(super) fn until_removed(mut place: PathBuf) -> io::Result<PathBuf> {
         let queue = kqueue()?;
         let mut held = watched(&queue, &place)?;
-        // Named as the kernel names it, which is how it is named again after a move.
-        place = whereabouts(&held).unwrap_or(place);
+        // Named as the kernel names it, which is how it is named again after a move. A folder the kernel does not
+        // name cannot be followed.
+        place = whereabouts(&held).ok_or_else(|| io::Error::other("the kernel does not name the folder"))?;
         loop {
             // Each look comes once the watch is on, so that no change after it goes untold.
             match fate(&queue, &place, &held) {
@@ -78,20 +80,19 @@ mod watch {
         }
     }
 
+    /// Told first from what is at the place, and only where nothing is there from where the held folder is now.
     fn fate(queue: &OwnedFd, place: &Path, held: &OwnedFd) -> Fate {
-        let now = whereabouts(held);
-        if now.as_deref() == Some(place) {
-            return Fate::Stays;
-        }
-        // The same folder under another name, as one whose letters changed case, has only moved.
-        if let Ok(copy) = watched(queue, place)
-            && !same(&copy, held)
-        {
-            return Fate::Replaced(copy);
-        }
-        match now.filter(|folder| !in_trash(folder)) {
-            Some(folder) => Fate::Moved(folder),
-            None => Fate::Removed,
+        match watched(queue, place) {
+            Ok(there) if same(&there, held) => Fate::Stays,
+            Ok(copy) => Fate::Replaced(copy),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match whereabouts(held).filter(|folder| !in_trash(folder)) {
+                    Some(folder) => Fate::Moved(folder),
+                    None => Fate::Removed,
+                }
+            }
+            // Whether anything is there cannot be told, which is no leave to end anything.
+            Err(_) => Fate::Stays,
         }
     }
 
