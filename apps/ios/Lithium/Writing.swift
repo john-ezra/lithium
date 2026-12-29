@@ -37,7 +37,7 @@ struct Writing: View {
 
     private func field(_ box: MessageBox) -> some View {
         TextField(
-            box.placeholder, text: Binding(get: { showing.text }, set: showing.type),
+            box.placeholder, text: Binding(get: { showing.text }, set: { showing.type($0) }),
             prompt: Text(box.placeholder).foregroundStyle(Color(look.tones.note)), axis: .vertical
         )
         .focused($keyed)
