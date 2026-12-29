@@ -11,6 +11,7 @@ use crate::click::{Clicks, PointerAction, RowClick};
 use crate::dialog::Layer;
 use crate::feature::{Context, Feature};
 use crate::fork::Fork;
+use crate::help::Help;
 use crate::issues::Issues;
 use crate::keys_line::KeysLine;
 use crate::large::{self, Large};
@@ -190,6 +191,7 @@ pub struct Dialogs {
     pub setup: SetupPage,
     pub machines: MachinesPage,
     pub settings: Settings,
+    pub help: Help,
     private: PrivateDialog,
     pub large: Large,
 }
@@ -232,6 +234,8 @@ impl Dialogs {
         let machines = mounted(layer, MachinesPage::new(app, room, named(), clicks));
         let settings = mounted(layer, Settings::new(app, room, named(), clicks));
         layer.add(&settings.navigation.view);
+        let help = mounted(layer, Help::new(app, room, named(), clicks));
+        layer.add(&help.navigation.view);
         let private = mounted(layer, PrivateDialog::new(app, room, named()));
         let large = mounted(layer, Large::new(app, room, named(), clicks));
         Self {
@@ -255,6 +259,7 @@ impl Dialogs {
             setup,
             machines,
             settings,
+            help,
             private,
             large,
         }
@@ -316,6 +321,7 @@ impl Dialogs {
             DialogKind::Setup => &self.setup,
             DialogKind::Machines => &self.machines,
             DialogKind::Settings => &self.settings,
+            DialogKind::Help => &self.help,
             DialogKind::Large => &self.large,
             DialogKind::Private => &self.private,
         }
@@ -343,6 +349,7 @@ impl Dialogs {
             DialogKind::Setup => &mut self.setup,
             DialogKind::Machines => &mut self.machines,
             DialogKind::Settings => &mut self.settings,
+            DialogKind::Help => &mut self.help,
             DialogKind::Large => &mut self.large,
             DialogKind::Private => &mut self.private,
         }

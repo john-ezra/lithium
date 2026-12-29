@@ -294,3 +294,19 @@ fn a_shortcut_acts_on_the_marked_thread_only_while_the_list_has_focus() {
         |thread| ClientMessage::Organize(request::Organize { thread, change: lithium_protocol::OrganizeAction::Pin });
     assert_eq!(besides_visits(&sent.borrow()), [pin(ThreadId(3)), pin(THREAD)]);
 }
+
+#[test]
+fn a_command_from_help_still_acts_on_the_marked_thread() {
+    let (app, sent) = listing(120, 30, threads());
+    shortcut(&app, "v l");
+    choose(&app, "Deploy the site");
+    shortcut(&app, "s h");
+    // Open Getting started and its shortcut menu, then pin the selected thread.
+    app.press("enter");
+    app.press("enter");
+    app.press("t");
+    app.press("p");
+
+    let pin = request::Organize { thread: ThreadId(3), change: lithium_protocol::OrganizeAction::Pin };
+    assert_eq!(besides_visits(&sent.borrow()), [ClientMessage::Organize(pin)]);
+}

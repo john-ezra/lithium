@@ -490,7 +490,7 @@ An input method that claims `Ctrl+Space` for itself, as fcitx5 does unless told 
 | `w` | Pane | Splitting, moving, resizing, swapping, zooming, closing and focusing panes |
 | `g` | Git | Git actions, changes, the pull request, branch and worktree |
 | `f` | Find | Universal search, commands, and find in the thread or file |
-| `s` | Settings | Settings, keys, updates, pairing and quitting |
+| `s` | Settings | Settings, Help, keys, updates, pairing and quitting |
 
 Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. Click a single shortcut to run it, the page count to turn the page, or outside the menu to cancel. Shared actions use the same letter in each category, including `n` for new, `r` for rename, `d` for delete, `j` for next and `k` for previous. `Leader w r` starts resizing. The arrows move the pane's edge one step, or five with `Shift`. `Enter` keeps the size and `Esc` restores it.
 
@@ -613,6 +613,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Search commands | `commandPalette.commands` | `Leader f c` | `Ctrl+K` | Anywhere (direct shortcut outside embedded terminals) |
 | Find in current thread or file | `chat.find` | `Leader f t` | None | Page, agent or side chat pane, file viewer, list |
 | Open settings | `settings.open` | `Leader s s` | None | Workspace |
+| Open help | `help.open` | `Leader s h` | None | Workspace |
 | Keyboard shortcuts | `keybindings.toggle` | `Leader k` or `Leader s k` | None | Anywhere |
 | Check for updates | `settings.updates` | `Leader s u` | None | Workspace |
 | Dismiss update notice | `settings.dismissUpdate` | `Leader s d` | None | While the update notice is visible |
