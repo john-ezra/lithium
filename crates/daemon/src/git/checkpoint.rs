@@ -206,35 +206,48 @@ impl Git {
     }
 
     pub(crate) async fn forget_checkpoints(&self, folder: &Path, references: &[String]) {
+        if self.delete_together(folder, references).await.is_some() {
+            return;
+        }
+        // One reference Git cannot delete keeps all of them, and a `rewinding` left behind would stand in for what the
+        // folder holds at the next restore.
         for reference in references {
             let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
             let _ = self.run(folder, purpose, PRINTED, ["update-ref", "-d", reference]).await;
         }
     }
 
+    /// Deletes all of them or none, which is `None`.
+    async fn delete_together(&self, folder: &Path, references: &[String]) -> Option<()> {
+        if references.is_empty() {
+            return Some(());
+        }
+        let deleting: String = references.iter().map(|reference| format!("delete {reference}\0\0")).collect();
+        let scratch = Scratch::new().ok()?;
+        let file = scratch.0.join("deleting");
+        let input = std::fs::write(&file, deleting).and_then(|()| std::fs::File::open(&file)).ok()?;
+        let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
+        let deletion = ["update-ref", "--no-deref", "-z", "--stdin"];
+        let deleted = self.output_fed(folder, purpose, PRINTED, deletion, &[], Some(input)).await.ok()?;
+        deleted.status.success().then_some(())
+    }
+
     pub(crate) async fn forget_all_checkpoints(&self, places: &[&Path], prefix: &str) {
-        let purpose = || Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
         let named = |name: &str| name == "rewinding" || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()));
         for place in places {
+            let purpose = Purpose::Checkpoint(Deadline::after(CHECKPOINT_LIMIT));
             let listing = ["for-each-ref", "--format=%(refname)", prefix];
             let Ok(CommandOutput { code: Some(0), stdout, .. }) =
-                self.run(place, purpose(), STATUS_PRINTED, listing).await
+                self.run(place, purpose, STATUS_PRINTED, listing).await
             else {
                 continue;
             };
-            let deleting: String = stdout
+            let references: Vec<String> = stdout
                 .lines()
                 .filter(|reference| reference.strip_prefix(prefix).is_some_and(named))
-                .map(|reference| format!("delete {reference}\0\0"))
+                .map(str::to_owned)
                 .collect();
-            if deleting.is_empty() {
-                return;
-            }
-            let Ok(scratch) = Scratch::new() else { return };
-            let file = scratch.0.join("deleting");
-            let Ok(input) = std::fs::write(&file, deleting).and_then(|()| std::fs::File::open(&file)) else { return };
-            let deletion = ["update-ref", "--no-deref", "-z", "--stdin"];
-            let _ = self.output_fed(place, purpose(), PRINTED, deletion, &[], Some(input)).await;
+            self.delete_together(place, &references).await;
             return;
         }
     }
