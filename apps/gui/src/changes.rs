@@ -95,7 +95,6 @@ impl Changes {
             }
         }
         let turn = self.state.reading(thread, turns, mutations(thread, cx), quietly);
-        self.view.laid_again();
         // The daemon answers only the latest, so an earlier read is no longer waited on.
         self.asked = match Daemons::global(cx).client() {
             Some(client) => Some(Asked { ticket: client.diff_thread(thread, turn), quietly }),
@@ -132,7 +131,6 @@ impl Changes {
                 return;
             }
         }
-        self.view.laid_again();
         self.view.reveal_file(&self.state.diff);
         cx.notify();
         self.refresh(window, cx);
@@ -267,8 +265,17 @@ impl View for Changes {
     fn heard(&mut self, heard: Heard, window: &mut Window, cx: &mut Context<Self>) {
         match heard {
             Heard::Notice(Notice::Answered { ticket, outcome, .. }) => self.answered(*ticket, outcome, window, cx),
-            Heard::Notice(Notice::Thread(_) | Notice::Reconnected(_) | Notice::Changed(Part::Machines))
-            | Heard::Link => {
+            // Only what is done in the thread, or under it, changes its files.
+            Heard::Notice(Notice::Thread(at)) => {
+                let of = |thread: ThreadAt| {
+                    let delegated = || Daemons::global(cx).snapshot().delegated(thread);
+                    at.machine == thread.machine && (at.id == thread.id || delegated().contains(&at.id))
+                };
+                if self.state.thread().is_some_and(of) {
+                    self.refresh(window, cx);
+                }
+            }
+            Heard::Notice(Notice::Reconnected(_) | Notice::Changed(Part::Machines)) | Heard::Link => {
                 self.refresh(window, cx);
                 cx.notify();
             }

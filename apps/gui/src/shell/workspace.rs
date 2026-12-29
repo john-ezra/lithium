@@ -19,7 +19,7 @@ use crate::parts::{self, Edge};
 use crate::shown::{PaneOf, Showing};
 use gpui::{
     AnyElement, App, Context, Div, EntityId, Font, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
+    StyleRefinement, Styled, Subscription, TextRun, Window, div, font, prelude::*, px,
 };
 use lithium_client::daemons::Page;
 use lithium_client::data::TerminalNumber;
@@ -481,7 +481,12 @@ impl Shell {
                     Pane::Companion(companion) => {
                         let head = (!self.shows_page(pane, cx))
                             .then(|| self.head(companion, said.unwrap_or_default(), width, window, cx));
-                        let view = self.workspace.view(companion).map(|held| held.view.clone());
+                        let view = self.workspace.view(companion).map(|held| match companion {
+                            // It asks to be drawn again at every thread's notice, so keeping it would only cost more.
+                            PaneOf::Child(_) => held.view.clone().into_any_element(),
+                            // Drawn again only as it says it changed, so not for each piece of a reply beside it.
+                            _ => held.view.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+                        });
                         holds.children(head).child(div().flex_1().min_h_0().children(view))
                     }
                 };
