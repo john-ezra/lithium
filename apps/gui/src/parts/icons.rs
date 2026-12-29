@@ -1,6 +1,5 @@
-//! The icons: line drawings sixteen pixels square, each named here by its job in the app. All but a few are Lucide's,
-//! taken at build time from the files the kit's assets crate carries, so that only those named below are in the
-//! program; the marks of how a thread stands that Lucide has no drawing for are Lithium's own, written out here.
+//! The icons, each named here by its job in the app. Most are Lucide's, taken at build time from the files the kit's
+//! assets crate carries. Lithium supplies its logo and the thread marks that Lucide has no drawing for.
 //!
 //! GPUI draws a drawing by the path its asset source knows it by, and keeps what it has drawn by that path, so the
 //! icons are the app's asset source ([`Icons`]). Their paths are in a folder of their own: the kit asks the same
@@ -127,6 +126,8 @@ icons! {
     Library = lucide!("library"),
     /// The agent's list of its work.
     List = lucide!("list-todo"),
+    /// The launcher mark without its tile, so it takes the sidebar's colors.
+    Lithium = include_bytes!("lithium.svg"),
     /// The section of Settings for the group's machines.
     Machines = lucide!("monitor"),
     /// A pull request that was merged.

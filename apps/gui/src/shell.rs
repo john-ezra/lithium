@@ -768,7 +768,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The shell adds the margin and buttons around Projects. Details keeps its own margin.
+    /// The shell adds the margin, logo and buttons around Projects. Details keeps its own margin.
     fn column(&self, column: Column, wide: Pixels, cx: &mut Context<Self>) -> Div {
         let place = match column {
             Column::Threads => Place::Threads,
@@ -777,6 +777,11 @@ impl Shell {
         let view =
             self.features.at(place).map(|feature| feature.view.clone().cached(StyleRefinement::default().size_full()));
         let threads = column == Column::Threads;
+        let logo = threads.then(|| {
+            // Twice the mark's 15-unit grid keeps the dotted frame on whole pixels.
+            let mark = parts::icon(Icon::Lithium, Look::global(cx).colors.foreground).size(px(30.));
+            div().flex_none().h(look::HEAD).pl(UNIT * 2.).flex().items_center().child(mark)
+        });
         let buttons = threads.then(|| self.column_buttons(cx));
         div()
             .w(wide)
@@ -785,6 +790,7 @@ impl Shell {
             .when(threads, |column| column.p(px(EDGE)))
             .flex()
             .flex_col()
+            .children(logo)
             .child(div().flex_1().min_h_0().children(view))
             .children(buttons)
     }
