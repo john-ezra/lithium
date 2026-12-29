@@ -362,7 +362,7 @@ pub fn meter(percent: u8, used: Tone, cx: &App) -> Div {
 /// its foot, which [`float_head`] and [`float_foot`] round to match.
 pub fn float(cx: &App) -> Div {
     let tones = Look::global(cx).tones;
-    let [wide, close] = tones.shadow;
+    let (wide, close) = (tones.wide_shadow, tones.close_shadow);
     let cast = |color, down: f32, blur: f32| BoxShadow {
         color,
         offset: point(px(0.), px(down)),
