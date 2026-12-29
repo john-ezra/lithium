@@ -98,7 +98,13 @@ impl Daemons {
         review::asked_privately(copy.as_deref(), outline.map(|outline| &**outline))
     }
 
-    /// Follows the outline of each of `wanted`, and leaves every other but one an answer is kept for.
+    /// Whether its daemon has made the thread. A task is told of before its child is made, which a worktree of its own
+    /// can hold up for seconds, and a child asked for until then is refused.
+    pub(super) fn made(&self, id: ThreadAt) -> bool {
+        self.list.read().threads.contains_key(&id)
+    }
+
+    /// Follows the outline of each of `wanted`, once it is made, and leaves every other but one an answer is kept for.
     pub(super) fn follow_outlines(&mut self, wanted: &HashSet<ThreadAt>) {
         let shown = &self.shown;
         let mut left = Vec::new();
@@ -114,8 +120,9 @@ impl Daemons {
             self.leave_stream(machine, stream);
         }
         let held = self.outlines().map(|(id, ..)| id);
-        let asked = |id: &ThreadAt| self.outlined(*id).is_some_and(|held| held.stream.is_some());
-        let unasked: HashSet<ThreadAt> = held.chain(wanted.iter().copied()).filter(|id| !asked(id)).collect();
+        let asked = |id: ThreadAt| self.outlined(id).is_some_and(|held| held.stream.is_some());
+        let unasked = held.chain(wanted.iter().copied()).filter(|id| !asked(*id) && self.made(*id));
+        let unasked: HashSet<ThreadAt> = unasked.collect();
         for id in unasked {
             self.follow_outline(id);
         }

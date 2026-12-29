@@ -12,9 +12,9 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::unsent::DraftOf;
 use lithium_protocol::machines::{MachineKind, Member};
 use lithium_protocol::{
-    At, CachedListing, ClientLine, ClientMessage, DaemonLine, Favorites, GroupUpdate, ItemId, ItemKind, MachinesListed,
-    OrganizeAction, Project, ProjectId, ProjectRepository, Question, RequestId, Source, Task, Thread, ThreadEvent,
-    ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate,
+    At, CachedListing, ClientLine, ClientMessage, DaemonLine, Failure, Favorites, GroupUpdate, ItemId, ItemKind,
+    MachinesListed, OrganizeAction, Project, ProjectId, ProjectRepository, Question, RequestId, Source, Task, Thread,
+    ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate,
 };
 use mock::Client;
 
@@ -109,7 +109,7 @@ fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
 }
 
 /// The quiet fault is a subagent left waiting on an answer the user is never shown to give: here one two levels under
-/// the thread shown, before the link drops and once it is back.
+/// the thread shown, each level's task told before its child is made, before the link drops and once it is back.
 #[test]
 fn a_question_under_a_child_asks_on_the_thread_shown_and_again_once_the_link_is_back() {
     let mut client = Client::new();
@@ -151,8 +151,26 @@ fn a_question_under_a_child_asks_on_the_thread_shown_and_again_once_the_link_is_
     let asks =
         |client: &Client| client.daemons.asks_under(at).0.into_iter().map(|asked| asked.thread).collect::<Vec<_>>();
 
+    let workspace = client.request_id(|asked| matches!(asked, ClientMessage::Workspace(_)));
+    let snapshot = WorkspaceUpdate::Snapshot { workspace: Box::new(holding(ProjectId(1))) };
+    client.hear_line(lithium_testing::whole(workspace, 0, &snapshot));
+    let made = |client: &mut Client, number: u64, thread: &Thread| {
+        client.daemons.show(shown.clone());
+        let early = |line: &ClientLine| {
+            matches!(&line.message, ClientMessage::Outline(asked) if asked.thread == thread.id).then_some(line.id)
+        };
+        let early: Vec<RequestId> = client.sent.borrow().iter().filter_map(early).collect();
+        for asked in early {
+            client.hear_line(lithium_testing::reply::<()>(asked, Err(Failure::not_found("no such thread"))));
+        }
+        let listed = WorkspaceUpdate::Listed { thread: thread.summary() };
+        client.hear_line(lithium_testing::item(workspace, number, &listed));
+    };
+
     client.daemons.follow(at, Opened { thread: parent.clone(), stream: RequestId(1), number: 1 });
+    made(&mut client, 1, &child);
     outlined(&mut client, &child);
+    made(&mut client, 2, &asking);
     outlined(&mut client, &asking);
     let before = asks(&client);
     client.hear(Heard::Dropped(Disconnected { reason: "gone".to_owned(), outage: Outage::Retrying }));

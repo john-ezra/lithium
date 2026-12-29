@@ -98,6 +98,12 @@ impl Daemons {
         };
         let under: HashSet<ThreadAt> = self.chats_shown().into_iter().flat_map(children).collect();
         self.follow_outlines(&under);
+        // One opened before it was made was refused.
+        let unopened = |id: &ThreadAt| self.thread(*id).is_none() && !self.asked_for(*id) && self.made(*id);
+        let panes = self.shown.panes.iter().copied().filter(|id| under.contains(id));
+        for child in panes.filter(unopened).collect::<Vec<_>>() {
+            self.ask_open(child, false);
+        }
     }
 
     /// Of the agent each chat on screen runs on and of each task with a model chosen in the threads shown, as only those are named
