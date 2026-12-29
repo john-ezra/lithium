@@ -39,6 +39,7 @@ mod login;
 pub mod machines;
 pub mod matching;
 mod model_id;
+mod packed;
 mod places;
 pub mod preferences;
 mod proxy;
@@ -140,6 +141,9 @@ pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
 
+/// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed.
+pub const PACKED_WHOLES: &str = "packed_wholes";
+
 /// The version field never changes shape. An older peer offers no optional features.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -166,8 +170,19 @@ impl Hello {
         }
     }
 
+    /// Of a reader the daemon's lines reach over a network. On one machine, compressing takes longer than it saves.
+    pub fn over_network() -> Self {
+        let mut hello = Self::current();
+        hello.capabilities.push(PACKED_WHOLES.into());
+        hello
+    }
+
     pub fn is_compatible(&self) -> bool {
         self.protocol == PROTOCOL_VERSION
+    }
+
+    pub fn offers(&self, name: &str) -> bool {
+        self.capabilities.iter().any(|offered| offered == name)
     }
 }
 

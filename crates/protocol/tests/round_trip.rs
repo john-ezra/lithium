@@ -1275,6 +1275,30 @@ fn a_turn_the_agent_starts_by_itself_opens_with_its_reason_which_names_it() {
     );
 }
 
+/// A thread that came out other than it went in would be shown as the conversation it is not.
+#[test]
+fn a_whole_thread_reads_back_as_it_was_sent_and_is_compressed_only_for_a_reader_that_offered() {
+    let mut thread = Thread::new(ThreadId(1), "Test agent", "/");
+    for item in 0..200 {
+        let text = format!("Step {item}: \"naïve\" \\ 🏁\nline {}", item * 7919);
+        thread.apply(&ThreadEvent::ItemStarted { item: ItemId(item), kind: ItemKind::ToolCall, text, at: None });
+    }
+    let whole = ThreadUpdate::Snapshot { thread: Box::new(thread) };
+    let asked = request::Open { thread: ThreadId(1) };
+    let sent = |reader: &Hello| {
+        let line = encode(&asked.streamer(RequestId(7)).packing_for(reader).at(3, &whole));
+        let Ok(DaemonLine::Stream { line: read, .. }) = decode(std::str::from_utf8(&line).unwrap()) else {
+            panic!("not a line of the stream")
+        };
+        assert_eq!(read.number(), Some(3));
+        assert_eq!(read.read::<ThreadUpdate, ()>(), Ok(Streamed::Item(whole.clone())));
+        line.len()
+    };
+    let (plain, compressed) = (sent(&Hello::current()), sent(&Hello::over_network()));
+    assert!(plain > serde_json::to_string(&whole).unwrap().len(), "compressed for a reader that did not offer");
+    assert!(compressed * 2 < plain, "{compressed} of {plain} bytes");
+}
+
 /// Peers of different versions must still read each other's hello, so its wire form is fixed.
 #[test]
 fn the_hello_is_the_same_line_in_every_version() {
