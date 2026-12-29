@@ -105,8 +105,9 @@ New members default to **Worker**. Choose a hub that usually stays online. It de
 Press `Leader s s` to open Settings. Type to search, including for an option inside a closed menu. Open a menu to see the saved value marked with a check. Press `Enter` to apply a choice or `Esc` to cancel.
 
 - **This machine** holds the interface and keyboard shortcuts, plus the settings for the computer in front of you.
-- **Remote machines** lets you choose a computer, then manage its providers, accounts, proxies, thread defaults, installed skills, updates and connections. Use the machine name at the top or press `M` to switch machines without leaving the topic.
-- **Group** holds membership and roles, group updates, shared interface defaults, the skills library, account status and Linear.
+- **Remote machines** lets you choose a computer, then manage its providers, accounts, proxies, thread defaults, installed skills and connections. Use the machine name at the top or press `M` to switch machines without leaving the topic.
+- **Group** holds membership and roles, shared interface defaults, the skills library, account status and Linear.
+- **Updates** shows installed versions and release channels. Choose **Check for updates**, then **Update all** for every ready machine or **Update** beside just the one you want.
 - **Workspace** holds Projects, Scheduled tasks and Archive.
 
 Lithium checks for updates in the background when you open either app. Choose **Review** (`Leader s u`) to see what’s available or **Dismiss** (`Leader s d`) to hide the notice until you close the app. You can still [review updates in Settings](TECHNICAL.md#upgrading) at any time. Nothing installs until you confirm.

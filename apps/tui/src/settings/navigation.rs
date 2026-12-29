@@ -28,7 +28,9 @@ impl Sidebar<Mark> {
                     Entry::Choice { name, mark: *mark, detail: searching.then_some(path) }
                 }
                 Line::Said(text) => Entry::Note(text),
-                Line::Switch { .. } | Line::Status { .. } | Line::Select { .. } | Line::Chart { .. } => unreachable!(),
+                Line::Switch { .. } | Line::Status { .. } | Line::Select { .. } | Line::Release { .. } => {
+                    unreachable!()
+                }
             })
             .collect();
         self.show(app, &entries, at, focused, clickable);

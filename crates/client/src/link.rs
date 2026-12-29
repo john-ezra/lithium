@@ -384,7 +384,7 @@ fn unmatched(daemon: &str, on: Option<&str>, theirs: u32, ours: u32) -> ConnectF
     let (outage, reason) = match theirs < ours {
         true => {
             let upgrade = match on {
-                Some(on) => format!("open Settings > Remote machines > {on} > Updates"),
+                Some(on) => format!("open Settings > Updates and update {on}"),
                 None => "finish active work, then run lithium update or restart the updated daemon".to_owned(),
             };
             (Outage::Older, format!("{daemon} runs an older Lithium ({versions}): {upgrade}"))
