@@ -14,7 +14,11 @@ fn a_title_on_another_machine_opens_there_even_when_its_thread_number_matches_th
     app.advance(search::PAUSE);
     let frame = settled(&app);
     app.press("enter");
-    assert_eq!(sent.borrow().last(), Some(&(mini, ClientMessage::Open(request::Open { thread: THREAD }))), "{frame}");
+    assert_eq!(
+        sent.borrow().last(),
+        Some(&(mini, ClientMessage::Open(request::Open { thread: THREAD, held: None }))),
+        "{frame}"
+    );
 }
 
 #[test]
@@ -46,12 +50,12 @@ fn two_machines_threads_show_together_each_acted_on_at_its_own_machine_and_one_d
     assert_eq!(rows(&both)[0], "Projects 2 asking", "{both}");
     assert!(rows(&both).iter().any(|row| row.contains("Earlier question")), "{both}");
     assert!(rows(&both).iter().any(|row| row.contains("Port the app")), "{both}");
-    assert_eq!(opening, Some((mini, ClientMessage::Open(request::Open { thread: THREAD }))));
+    assert_eq!(opening, Some((mini, ClientMessage::Open(request::Open { thread: THREAD, held: None }))));
     assert!(rows(&far_page)[0].ends_with("on mini · idle"), "{far_page}");
     assert_eq!(rows(&one_down)[0], "Projects mini reconnecting · 1 asking", "{one_down}");
     assert_eq!(
         sent.borrow().last(),
-        Some(&(Machine::HERE, ClientMessage::Open(request::Open { thread: ThreadId(2) })))
+        Some(&(Machine::HERE, ClientMessage::Open(request::Open { thread: ThreadId(2), held: None })))
     );
 }
 

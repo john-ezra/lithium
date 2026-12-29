@@ -103,7 +103,7 @@ fn a_childs_request_asks_on_its_parents_page_and_is_answered_in_the_child() {
     app.proxy().send(event_of(ThreadId(5), answer)).unwrap();
     let after = settled(&app);
 
-    assert_eq!(asked_open, [ClientMessage::Open(request::Open { thread: ThreadId(5) })]);
+    assert_eq!(asked_open, [ClientMessage::Open(request::Open { thread: ThreadId(5), held: None })]);
     assert!(asking.contains("? Write the notes: Write notes.txt"), "{asking}");
     let allow = ClientMessage::Answer(request::Answer { thread: ThreadId(5), item: ItemId(2), answer: Answer::Allow });
     assert_eq!(answered.last(), Some(&allow), "{answered:?}");
