@@ -3,9 +3,10 @@
 
 use crate::dial::{Fault, dial_any, handshake};
 use crate::noise::{
-    self, PrivateKey, PublicKey, pre_shared_key, read_handshake, read_transport, receive, remote, send, write_handshake,
+    self, PrivateKey, PublicKey, pre_shared_key, read_handshake, read_transport, receive, remote, send,
+    write_handshake, write_transport,
 };
-use lithium_protocol::machines::{GRANTED, HANDSHAKE_FRAME, PHONE, PHONE_PAIRING, PairingLink, REFUSED};
+use lithium_protocol::machines::{GRANTED, HANDSHAKE_FRAME, PHONE, PHONE_LEAVING, PHONE_PAIRING, PairingLink, REFUSED};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::SocketAddr;
@@ -108,4 +109,17 @@ pub async fn connect(
         }
     };
     dial_any(addresses, last, greet).await
+}
+
+/// Has the daemon remove this phone, which the handshake alone names. `Ok` once it has.
+pub async fn leave(own: &PrivateKey, daemon: &PublicKey, addresses: &[SocketAddr]) -> Result<(), Tried> {
+    let ask = |stream| async {
+        let (mut stream, mut transport) = handshake(PHONE_LEAVING, stream, own, daemon).await?;
+        write_transport(&mut stream, &mut transport, &[]).await.map_err(Fault::Failed)?;
+        match read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await.map_err(Fault::Failed)?[..] {
+            [GRANTED] => Ok(()),
+            _ => Err(Fault::Failed(io::Error::other("its answer could not be read"))),
+        }
+    };
+    dial_any(addresses, None, ask).await.map(|_| ())
 }

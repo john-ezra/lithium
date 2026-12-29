@@ -2,10 +2,13 @@
 //! hub is not told of it. This machine alone pairs it, keeps its key and removes it.
 
 use super::link::Channel;
-use super::noise::{PublicKey, receive, send, write_transport};
+use super::noise::{PublicKey, read_transport, receive, send, write_transport};
 use super::streams::{Streams, carry};
 use super::{Admits, Code, Machines, files, lock, named, said, since_epoch};
-use lithium_protocol::machines::{GRANTED, MachinesAnswer, PHONE, PHONE_PAIRING, PairedPhone, REFUSED, name_fault};
+use lithium_protocol::machines::{
+    GRANTED, HANDSHAKE_FRAME, LONGEST_NAME, MachinesAnswer, PHONE, PHONE_LEAVING, PHONE_PAIRING, PairedPhone, REFUSED,
+    name_fault,
+};
 use lithium_remote::phone::{Introduced, Introduction, Welcome};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -41,8 +44,28 @@ impl Kept {
         self.phones.iter().any(|phone| phone.key == key)
     }
 
+    fn holds_or_removed(&self, key: PublicKey) -> bool {
+        self.holds(key) || self.removed.contains(&key)
+    }
+
     fn named(&self, name: &str) -> Option<usize> {
         self.phones.iter().position(|phone| phone.shown.name == name)
+    }
+
+    /// `own`, or where a phone has it, that with the lowest number no phone has it with, as in "iPhone 2".
+    fn free_name(&self, own: &str) -> String {
+        let numbered = |number: u32| {
+            let number = format!(" {number}");
+            let kept: String = own.chars().take(LONGEST_NAME - number.len()).collect();
+            format!("{}{number}", kept.trim_end())
+        };
+        let mut names = std::iter::once(own.to_owned()).chain((2..).map(numbered));
+        names.find(|name| self.named(name).is_none()).expect("there are more numbers than phones")
+    }
+
+    fn remove(&mut self, at: usize) {
+        let phone = self.phones.remove(at);
+        self.removed.insert(phone.key);
     }
 }
 
@@ -78,11 +101,28 @@ impl Machines {
 
     pub(super) fn forget_phone(&self, name: &str) -> Result<MachinesAnswer, String> {
         self.change_phones(|kept| {
-            let phone = kept.phones.remove(kept.named(name).ok_or(NO_SUCH_PHONE)?);
-            kept.removed.insert(phone.key);
+            kept.remove(kept.named(name).ok_or(NO_SUCH_PHONE)?);
             Ok(())
         })?;
         Ok(MachinesAnswer::Done)
+    }
+
+    /// The phone that asks is the one removed: its key is the one the handshake proved, and nothing else is read.
+    pub(super) async fn leave_phone(&self, stream: TcpStream) -> io::Result<()> {
+        let known = |key: &PublicKey| self.phones.0.borrow().holds_or_removed(*key);
+        let accepted = self.accept(PHONE_LEAVING, stream, |_, key| known(key)).await?;
+        let Some((mut stream, mut transport, key)) = accepted else { return Ok(()) };
+        // Until the phone has sent something of its own, its handshake could be a recorded one played again.
+        read_transport(&mut stream, &mut transport, HANDSHAKE_FRAME).await?;
+        let remove = |kept: &mut Kept| {
+            if let Some(at) = kept.phones.iter().position(|phone| phone.key == key) {
+                kept.remove(at);
+            }
+            Ok(())
+        };
+        self.change_phones(remove).map_err(io::Error::other)?;
+        write_transport(&mut stream, &mut transport, &[GRANTED]).await?;
+        stream.shutdown().await
     }
 
     /// Reads the file again first, so that one this daemon could not read is never written over.
@@ -104,7 +144,6 @@ impl Machines {
             return Ok(());
         }
         let Some(Code { admits: Admits::Phone { name }, .. }) = self.consume_code(&psk) else { return Ok(()) };
-        let name = name.unwrap_or_else(|| device.clone());
         let answer = match self.keep_phone(name, device, key) {
             Ok(()) => Introduced::Welcome(Welcome { name: self.name_for_phones(), addresses: self.published() }),
             Err(reason) => Introduced::Refused { reason },
@@ -113,20 +152,22 @@ impl Machines {
         stream.shutdown().await
     }
 
-    /// The error is for the phone to show.
-    fn keep_phone(&self, name: String, device: String, key: PublicKey) -> Result<(), String> {
+    /// Under the `name` the user gave it, or its own. The error is for the phone to show.
+    fn keep_phone(&self, name: Option<String>, device: String, key: PublicKey) -> Result<(), String> {
         let paired = since_epoch(SystemTime::now());
-        let phone = Phone { shown: PairedPhone { name, device, paired }, key };
-        self.change_phones(|kept| match kept.named(&phone.shown.name) {
-            Some(_) => Err(format!(
-                "{} already has a phone called {}. Run lithium pair --phone <name> there to give this one a name of its own.",
-                self.name_for_phones(),
-                phone.shown.name
-            )),
-            None => {
-                kept.phones.push(phone);
-                Ok(())
-            }
+        self.change_phones(|kept| {
+            let name = match name {
+                Some(name) if kept.named(&name).is_some() => {
+                    let machine = self.name_for_phones();
+                    return Err(format!(
+                        "{machine} already has a phone called {name}. Run lithium pair --phone there for another link."
+                    ));
+                }
+                Some(name) => name,
+                None => kept.free_name(&device),
+            };
+            kept.phones.push(Phone { shown: PairedPhone { name, device, paired }, key });
+            Ok(())
         })
     }
 
@@ -138,10 +179,7 @@ impl Machines {
 
     pub(super) async fn accept_phone(self: &Arc<Self>, stream: TcpStream) -> io::Result<()> {
         let mut kept = self.phones.0.subscribe();
-        let known = |key: &PublicKey| {
-            let kept = self.phones.0.borrow();
-            kept.holds(*key) || kept.removed.contains(key)
-        };
+        let known = |key: &PublicKey| self.phones.0.borrow().holds_or_removed(*key);
         let Some((mut stream, mut transport, key)) = self.accept(PHONE, stream, |_, key| known(key)).await? else {
             return Ok(());
         };

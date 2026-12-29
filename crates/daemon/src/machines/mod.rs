@@ -45,7 +45,7 @@ use crate::thread::{ListChange, ListSender};
 use exchange::{Exchanges, GroupConnection};
 use lithium_protocol::machines::{
     GROUP, GROUP_BEFORE_KINDS, HANDSHAKE_FRAME, LINK, MachineKind, MachinesAnswer, MachinesRequest, Member, PAIRING,
-    PHONE, PHONE_PAIRING, PairingCode, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
+    PHONE, PHONE_LEAVING, PHONE_PAIRING, PairingCode, SHARED_PORT, TAILNET_PAIRING, UnusedCode, name_fault,
 };
 use lithium_protocol::{Favorites, MachinesListed};
 use lithium_remote::{dial, noise, streams};
@@ -179,7 +179,7 @@ enum Admits {
         name: String,
         invitation: approval::Invitation,
     },
-    /// Without a name, the phone is kept under its own for itself.
+    /// Without a name, the phone is kept under its own for itself, numbered where another has it.
     Phone {
         name: Option<String>,
     },
@@ -754,6 +754,7 @@ impl Machines {
             GROUP_BEFORE_KINDS => self.hear_outdated(stream).await?,
             PHONE_PAIRING => self.pair_phone(stream).await?,
             PHONE => self.accept_phone(stream).await?,
+            PHONE_LEAVING => self.leave_phone(stream).await?,
             _ => {}
         }
         Ok(None)
