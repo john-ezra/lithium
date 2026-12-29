@@ -10,7 +10,7 @@ use crate::frame::Room;
 use crate::keys::press;
 use crate::keys_line::KeysLine;
 use crate::theme::Themed;
-use lithium_client::changes::{self, ChangesRequest, ChangesState, Mutation, Mutations};
+use lithium_client::changes::{self, ChangesRequest, ChangesState};
 use lithium_client::comments::{self, Comment};
 use lithium_client::daemons::Ticket;
 use lithium_client::data::ItemId;
@@ -25,10 +25,6 @@ use opentui::prelude::*;
 
 /// Three to write in, inside its border.
 const WRITING_ROWS: u16 = 5;
-
-fn mutations(model: &Model, at: ThreadAt) -> Option<Mutations> {
-    Mutation::under(at, |at| model.thread(at), model.delegated(at))
-}
 
 struct Asked {
     ticket: Ticket,
@@ -267,7 +263,7 @@ impl Feature for Changes {
         else {
             return false;
         };
-        if self.asked.is_none() && self.state.stale(&mutations(&model, thread)) {
+        if self.asked.is_none() && self.state.stale(&model.mutations(thread)) {
             self.read(app, thread, true, cx);
         }
         false
@@ -291,14 +287,14 @@ impl Changes {
     /// `quietly` for the changes of the thread shown since it started, read again as they show.
     fn read(&mut self, app: &App, thread: ThreadAt, quietly: bool, cx: &mut dyn Context) {
         let model = cx.model();
-        let turns: Vec<ItemId> = model.thread(thread).map(|shown| changes::ended_turns(&shown)).unwrap_or_default();
+        let turns: Vec<ItemId> = model.thread(thread).map(|shown| shown.ended_turns().collect()).unwrap_or_default();
         if !quietly {
             self.close_writing();
             if self.state.thread() != Some(thread) {
                 self.diff.forget(&mut self.state.diff);
             }
         }
-        let turn = self.state.reading(thread, turns, mutations(&model, thread), quietly);
+        let turn = self.state.reading(thread, turns, model.mutations(thread), quietly);
         self.diff.laid_again();
         // The daemon answers only the latest, so an earlier read is no longer waited on.
         if let Some(replaced) = self.asked.take() {

@@ -25,16 +25,14 @@ fn delegating_twice() -> (Thread, Thread, Thread, WholeList) {
 
 #[test]
 fn a_childs_pane_shows_that_childs_conversation_as_it_goes_on_and_once_the_link_is_back() {
-    let (parent, child, other, list) = delegating_twice();
+    let (parent, _, other, list) = delegating_twice();
     let (app, _) = showing(200, 30, parent.clone());
     app.proxy().send(list.clone()).unwrap();
     settled(&app);
-    for thread in [child.clone(), other.clone()] {
-        app.proxy().send(thread_given(thread)).unwrap();
-    }
-    settled(&app);
     crate::testing::shortcut(&app, "a a");
     app.press("enter");
+    settled(&app);
+    app.proxy().send(thread_given(other.clone())).unwrap();
     let said = |item, text: &str| ThreadEvent::ItemStarted {
         item: ItemId(item),
         kind: ItemKind::AssistantText,
@@ -42,19 +40,17 @@ fn a_childs_pane_shows_that_childs_conversation_as_it_goes_on_and_once_the_link_
         at: None,
     };
     app.proxy().send(event_of(ThreadId(6), said(3, "Reviewing the notes"))).unwrap();
-    app.proxy().send(event_of(ThreadId(5), said(3, "Writing the notes"))).unwrap();
     let going = settled(&app);
     app.proxy().send(dropped()).unwrap();
     app.proxy().send(Reconnected).unwrap();
     let reviewed = changed(other, &[said(3, "Reviewing the notes"), said(4, "Reviewed, and all is well")]);
     app.proxy().send(list).unwrap();
-    for thread in [parent, child, reviewed] {
+    for thread in [parent, reviewed] {
         app.proxy().send(thread_given(thread)).unwrap();
     }
     let back = settled(&app);
 
     assert!(going.contains("Reviewing the notes"), "{going}");
-    assert!(!going.contains("Writing the notes"), "the pane shows another child's conversation:\n{going}");
     assert_eq!(back.matches("Reviewing the notes").count(), 1, "{back}");
     assert!(back.contains("Reviewed, and all is well"), "{back}");
 }
@@ -67,15 +63,18 @@ fn a_childs_request_asks_again_on_its_parents_page_once_the_page_comes_back_to_t
     let (app, _) = showing(80, 24, parent);
     app.proxy().send(list).unwrap();
     settled(&app);
-    app.proxy().send(thread_given(child)).unwrap();
+    app.proxy().send(OutlineSaid(child.clone())).unwrap();
     settled(&app);
     app.type_text("draft");
     crate::testing::shortcut(&app, "a a");
     settled(&app);
     app.press("ctrl+enter");
     settled(&app);
+    app.proxy().send(thread_given(child.clone())).unwrap();
     let on_child = settled(&app);
     crate::testing::shortcut(&app, "v b");
+    settled(&app);
+    app.proxy().send(OutlineSaid(child)).unwrap();
     settled(&app);
     app.press("tab");
     let back = settled(&app);
@@ -87,23 +86,23 @@ fn a_childs_request_asks_again_on_its_parents_page_once_the_page_comes_back_to_t
 
 #[test]
 fn a_childs_request_asks_on_its_parents_page_and_is_answered_in_the_child() {
-    let (parent, child, list) = delegating();
+    let (parent, mut child, list) = delegating();
     let (app, sent) = showing(80, 24, parent);
     app.proxy().send(list).unwrap();
     settled(&app);
     let asked_open = unnamed(&sent.borrow());
-    app.proxy().send(thread_given(child)).unwrap();
+    app.proxy().send(OutlineSaid(child.clone())).unwrap();
     settled(&app);
     app.press("tab");
     let asking = settled(&app);
     app.press("right");
     app.press("enter");
     let answered = unnamed(&sent.borrow());
-    let answer = ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None };
-    app.proxy().send(event_of(ThreadId(5), answer)).unwrap();
+    child.apply(&ThreadEvent::Answered { item: ItemId(2), answer: Answer::Allow, at: None });
+    app.proxy().send(OutlineSaid(child)).unwrap();
     let after = settled(&app);
 
-    assert_eq!(asked_open, [ClientMessage::Open(request::Open { thread: ThreadId(5) })]);
+    assert_eq!(asked_open, [ClientMessage::Outline(request::Outline { thread: ThreadId(5) })]);
     assert!(asking.contains("? Write the notes: Write notes.txt"), "{asking}");
     let allow = ClientMessage::Answer(request::Answer { thread: ThreadId(5), item: ItemId(2), answer: Answer::Allow });
     assert_eq!(answered.last(), Some(&allow), "{answered:?}");

@@ -216,7 +216,7 @@ fn a_childs_partial_answer_survives_a_parent_approval() {
     let (app, sent) = showing(90, 30, parent);
     app.proxy().send(list).unwrap();
     settled(&app);
-    app.proxy().send(thread_given(child)).unwrap();
+    app.proxy().send(OutlineSaid(child)).unwrap();
     settled(&app);
     for key in ["tab", "up", "enter"] {
         app.press(key);

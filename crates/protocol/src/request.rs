@@ -48,6 +48,24 @@ pub struct Open {
     pub thread: ThreadId,
 }
 
+/// The thread's outline as it stands, then whole again each time any of it changes, numbered as [`Open`]'s stream is:
+/// what a client shows of a thread it does not show the conversation of. It ends as deleted once the thread is. Refused
+/// where the daemon has no such thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outline {
+    pub thread: ThreadId,
+}
+
+/// As [`Outline`], for the daemon of the machine a task was delegated from, whose thread works on it here. Once the
+/// thread has [settled](Thread::settled), the stream comes to what the task did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowTask {
+    pub thread: ThreadId,
+    /// The message the task began with, as [`crate::Task::child_message`] names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<SendId>,
+}
+
 /// Starts a thread on the same agent, in the same folder, that carries on `thread`'s conversation through the end of
 /// the turn `reply` answered in, leaving `thread` as it was. `reply` is one of the agent's replies the thread shows,
 /// its own or one it was forked with; the turn must have ended. Opens the new thread's stream as a start does,

@@ -2,7 +2,7 @@
 
 mod mock;
 
-use lithium_client::daemons::{Daemons, Notice, Shown, Ticket};
+use lithium_client::daemons::{Daemons, Notice, Page, Shown, Ticket};
 use lithium_client::group::GroupKey;
 use lithium_client::link::{Disconnected, Heard, Listener, Opened, Outage};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
@@ -12,9 +12,9 @@ use lithium_client::response::thread::ThreadResponse;
 use lithium_client::unsent::DraftOf;
 use lithium_protocol::machines::{MachineKind, Member};
 use lithium_protocol::{
-    At, CachedListing, ClientMessage, DaemonLine, Favorites, GroupUpdate, ItemId, ItemKind, MachinesListed,
-    OrganizeAction, Project, ProjectId, ProjectRepository, RequestId, Source, Thread, ThreadEvent, ThreadId,
-    ThreadUpdate, Workspace, WorkspaceUpdate,
+    At, CachedListing, ClientLine, ClientMessage, DaemonLine, Favorites, GroupUpdate, ItemId, ItemKind, MachinesListed,
+    OrganizeAction, Project, ProjectId, ProjectRepository, Question, RequestId, Source, Task, Thread, ThreadEvent,
+    ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate,
 };
 use mock::Client;
 
@@ -106,6 +106,69 @@ fn what_a_left_stream_still_says_changes_nothing_of_the_thread_opened_again() {
 
     let texts: Vec<String> = client.daemons.thread(id).unwrap().items.iter().map(|item| item.text.clone()).collect();
     assert_eq!(texts, ["Said since"]);
+}
+
+/// The quiet fault is a subagent left waiting on an answer the user is never shown to give: here one two levels under
+/// the thread shown, before the link drops and once it is back.
+#[test]
+fn a_question_under_a_child_asks_on_the_thread_shown_and_again_once_the_link_is_back() {
+    let mut client = Client::new();
+    let at = ThreadAt::new(Machine::HERE, ThreadId(3));
+    let delegating = |id: u64, child: u64| {
+        let mut thread = Thread::new(ThreadId(id), "test", "/work/project");
+        let task = Task {
+            id: 1,
+            child: ThreadId(child),
+            child_message: None,
+            machine: None,
+            member: None,
+            title: "Look into it".to_owned(),
+            agent: "test".to_owned(),
+            selection: None,
+            request: None,
+            after: None,
+            ended: None,
+            delivered: None,
+            native: None,
+            progress: None,
+            started: None,
+        };
+        thread.apply(&ThreadEvent::TaskStarted { task: Box::new(task) });
+        thread
+    };
+    let (parent, child) = (delegating(3, 4), delegating(4, 5));
+    let mut asking = Thread::new(ThreadId(5), "test", "/work/project");
+    let question =
+        Question { header: "Port".to_owned(), text: "Which port?".to_owned(), choices: Vec::new(), several: false };
+    asking.apply(&ThreadEvent::Questioned { item: ItemId(1), questions: vec![question], at: None });
+    let shown = Shown { page: Page::Thread(at), ..Shown::default() };
+    let outlined = |client: &mut Client, thread: &Thread| {
+        client.daemons.show(shown.clone());
+        let stream = client.request_id(|asked| matches!(asked, ClientMessage::Outline(of) if of.thread == thread.id));
+        client.hear_line(lithium_testing::whole(stream, 1, &thread.outline()));
+        client.daemons.show(shown.clone());
+    };
+    let asks =
+        |client: &Client| client.daemons.asks_under(at).0.into_iter().map(|asked| asked.thread).collect::<Vec<_>>();
+
+    client.daemons.follow(at, Opened { thread: parent.clone(), stream: RequestId(1), number: 1 });
+    outlined(&mut client, &child);
+    outlined(&mut client, &asking);
+    let before = asks(&client);
+    client.hear(Heard::Dropped(Disconnected { reason: "gone".to_owned(), outage: Outage::Retrying }));
+    let down = asks(&client);
+    client.hear(Heard::Reconnected);
+    let again = client.request_id(|asked| matches!(asked, ClientMessage::Open(_)));
+    client.hear_line(lithium_testing::whole(again, 1, &ThreadUpdate::Snapshot { thread: Box::new(parent) }));
+    // Every depth is asked for at once, so the deepest may answer first.
+    outlined(&mut client, &asking);
+    outlined(&mut client, &child);
+
+    assert_eq!(before, [ThreadId(5)]);
+    assert_eq!(down, [], "a question asked over a link that dropped cannot be answered");
+    assert_eq!(asks(&client), [ThreadId(5)]);
+    let opened = |line: &&ClientLine| matches!(&line.message, ClientMessage::Open(asked) if asked.thread != at.id);
+    assert_eq!(client.sent.borrow().iter().filter(opened).count(), 0, "a child's conversation was asked for");
 }
 
 /// The quiet fault is a project said to be added while the list does not hold it, so that nothing enters it: here a

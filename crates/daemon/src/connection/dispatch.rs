@@ -2,15 +2,16 @@ use super::follows::{GroupFeed, ScheduleFeed, WorkspaceFeed};
 use super::threads::Starting;
 use super::{Connection, Replying};
 use crate::daemon::{Daemon, Start, no_such_thread};
+use crate::delegation::{OutlineFeed, TaskFeed};
 use crate::github::Target;
 use crate::projects::no_such_project;
 use crate::pull_requests;
 use crate::setup::AskedBy;
-use crate::thread::{ForkAt, SentMessage};
+use crate::thread::{ForkAt, SentMessage, Thread};
 use lithium_protocol::request;
 use lithium_protocol::{
     At, Call, ClientMessage, Deleted, Delivered, Ended, Failure, FileMatches, Found, Replies, RequestId, Source,
-    Streamed, Subscription,
+    Streamed, Subscription, ThreadId,
 };
 use std::io;
 use std::path::Path;
@@ -126,6 +127,15 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let thread = daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
                 let source = thread.and_then(|thread| self.thread_feed(thread));
                 daemon.opened(id);
+                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+            }
+            ClientMessage::Outline(asked) => {
+                let source = self.thread(asked.thread).and_then(|thread| OutlineFeed::of(thread, self.linked()));
+                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+            }
+            ClientMessage::FollowTask(asked) => {
+                let thread = self.thread(asked.thread);
+                let source = thread.and_then(|thread| TaskFeed::of(thread, asked.message, self.linked()));
                 Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
             }
             ClientMessage::Workspace(asked) => {
@@ -593,14 +603,14 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
         })
     }
 
+    /// The thread, or that the daemon has no such thread.
+    fn thread(&self, id: ThreadId) -> Result<Arc<Thread>, Failure> {
+        self.daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))
+    }
+
     /// What the thread does with what was asked, or that the daemon has no such thread.
-    fn with_thread<T>(
-        &self,
-        id: lithium_protocol::ThreadId,
-        act: impl FnOnce(&crate::thread::Thread) -> T,
-    ) -> Result<T, Failure> {
-        let thread = self.daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)))?;
-        Ok(act(&thread))
+    fn with_thread<T>(&self, id: ThreadId, act: impl FnOnce(&Thread) -> T) -> Result<T, Failure> {
+        Ok(act(&*self.thread(id)?))
     }
 }
 

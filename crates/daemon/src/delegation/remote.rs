@@ -15,8 +15,8 @@ use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVE_SUBAGENTS, Call, ClientLine, ClientMessage, Commits, DaemonLine, Delivered, Ended, Failure, FailureKind,
     Hello, ItemId, Joined, MemberId, ModelList, OrganizeAction, Project, ProjectFolder, ProjectId, ProjectRepository,
-    Reads, Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task, TaskStatus,
-    Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
+    Reads, Reply, RequestId, Selection, SendId, Source, StreamNumbers, Streamed, Subscription, Task, TaskOutcome,
+    TaskStatus, Thread as Snapshot, ThreadEvent, ThreadId, ThreadUpdate, Workspace, WorkspaceUpdate, decode, request,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -474,9 +474,9 @@ impl Reached {
         parent.tasks().last_on(&self.machine, self.thread.thread.id)
     }
 
-    /// A new task of `parent`'s for the thread, which `ended` was delegated to, followed over the link held here. It
-    /// begins with `message`, and is titled as the thread is by now, as one for a child on this machine is.
-    fn follow_up(self, daemon: &Daemon, parent: &Arc<Thread>, ended: Task, message: SendId) -> Option<u32> {
+    /// A new task of `parent`'s for the thread, which `ended` was delegated to. It begins with `message`, and is titled
+    /// as the thread is by now, as one for a child on this machine is.
+    fn follow_up(&self, daemon: &Daemon, parent: &Arc<Thread>, ended: Task, message: SendId) -> Option<u32> {
         let title = self.thread.thread.title().into_owned();
         let again = |id, after| Task {
             id,
@@ -498,7 +498,7 @@ impl Reached {
             }
         };
         let (machines, store) = (daemon.machines.clone(), daemon.store().clone());
-        tokio::spawn(follow(machines, store, parent.clone(), task.id, Some((self.far, self.thread))));
+        tokio::spawn(follow(machines, store, parent.clone(), task.id));
         Some(task.id)
     }
 }
@@ -625,26 +625,26 @@ pub(crate) async fn delegate(
         send_id: start,
     };
     let started = far.subscribe(request::StartTask(starting)).await.map_err(dropped)?;
-    let mut child = started.map_err(|failure| {
+    let child = started.map_err(|failure| {
         let reason = failure.message;
         Refusal::new("invalid_request", format!("{machine} did not start the task's thread: {reason}"))
     })?;
+    let id = child.thread.id;
     // Named as the task is, so that the thread shows there by what it is for.
-    let renaming = request::Organize { thread: child.thread.id, change: OrganizeAction::Rename(title.clone()) };
-    let _ = far.call(renaming, Some(&mut child)).await.map_err(dropped)?;
+    let renaming = request::Organize { thread: id, change: OrganizeAction::Rename(title.clone()) };
+    let _ = far.call(renaming, None).await.map_err(dropped)?;
     let send = request::Send {
         agent: Some(agent.clone()),
-        thread: child.thread.id,
+        thread: id,
         text: prompt,
         send_id: message,
         selection: selection.clone(),
         attachments: Vec::new(),
         steer: None,
     };
-    let id = child.thread.id;
-    // Answered once the thread followed holds the message, so that it is not yet settled.
+    // Answered once the thread holds the message, so that it is not yet settled when it is followed.
     let prompt = request::AgentSend { send, restart: false };
-    far.commit(prompt, &mut child).await.map_err(dropped)?.map_err(|refused| {
+    far.call(prompt, None).await.map_err(dropped)?.map_err(|refused| {
         let reason = refused.message;
         Refusal::new("internal_error", format!("{machine} did not take the task's message: {reason}"))
     })?;
@@ -676,7 +676,7 @@ pub(crate) async fn delegate(
         }
     };
     let (machines, store) = (daemon.machines.clone(), daemon.store().clone());
-    tokio::spawn(follow(machines, store, parent, task.id, Some((far, child))));
+    tokio::spawn(follow(machines, store, parent, task.id));
     Ok(task)
 }
 
@@ -728,19 +728,13 @@ fn named(projects: &[Project]) -> String {
 }
 
 enum Followed {
-    Settled(Box<(RemoteDaemon, FarThread)>),
+    Settled(TaskOutcome),
     Gone,
     EndedHere,
     Dropped,
 }
 
-pub(crate) async fn follow(
-    machines: Arc<Machines>,
-    store: Store,
-    parent: Arc<Thread>,
-    task: u32,
-    mut live: Option<(RemoteDaemon, FarThread)>,
-) {
+pub(crate) async fn follow(machines: Arc<Machines>, store: Store, parent: Arc<Thread>, task: u32) {
     let mut wait = FIRST_RETRY;
     // Kept across reconnections, so that a question is told once.
     let mut questions = Questions::default();
@@ -748,29 +742,24 @@ pub(crate) async fn follow(
         let Some(held) = parent.tasks().get(task).filter(|task| task.ended.is_none()) else { return };
         let (Some(machine), agent) = (held.machine, held.agent) else { return };
         let requested = held.selection.and_then(|selection| selection.model);
-        let following = match live.take() {
-            Some(live) => Ok(Some(live)),
-            None => match connect(&machines, &machine).await {
-                Ok(far) => opened(far, &machine, held.child, held.member.as_ref()).await,
-                Err(unreached) => Err(unreached),
-            },
+        let reached = match connect(&machines, &machine).await {
+            Ok(far) => far.check_owner(held.member.as_ref()).map(|()| far),
+            Err(unreached) => Err(unreached),
         };
-        match following {
-            Ok(Some((far, snapshot))) => {
+        match reached {
+            Ok(mut far) => {
                 wait = FIRST_RETRY;
-                match watch(far, snapshot, &parent, task, &mut questions).await {
-                    Followed::Settled(settled) => {
-                        let (mut far, snapshot) = *settled;
+                let asked = request::FollowTask { thread: held.child, message: held.child_message };
+                match watch(&mut far, asked, &parent, task, &mut questions).await {
+                    Followed::Settled(outcome) => {
                         let models = async { far.models(&agent).await.ok().flatten() };
-                        let came_to = result(&snapshot.thread, held.child_message, requested.as_deref(), models).await;
-                        break (machine, came_to);
+                        break (machine, result(outcome, requested.as_deref(), models).await);
                     }
                     Followed::Gone => break (machine.clone(), gone(&machine, held.child)),
                     Followed::EndedHere => return,
                     Followed::Dropped => {}
                 }
             }
-            Ok(None) => break (machine.clone(), gone(&machine, held.child)),
             Err(ReachFailure { reason, lasting: true }) => break (machine, (TaskStatus::Failed, reason)),
             Err(ReachFailure { lasting: false, .. }) => {}
         }
@@ -797,30 +786,34 @@ fn gone(machine: &str, thread: ThreadId) -> (TaskStatus, String) {
 
 /// Stops the thread there first if the task was cancelled here while no link carried the stop.
 async fn watch(
-    mut far: RemoteDaemon,
-    mut thread: FarThread,
+    far: &mut RemoteDaemon,
+    asked: request::FollowTask,
     parent: &Thread,
     task: u32,
     questions: &mut Questions,
 ) -> Followed {
     let Some(mut events) = parent.events() else { return Followed::EndedHere };
-    if parent.tasks().disposed(task) && far.send(request::Stop { thread: thread.thread.id }).await.is_err() {
+    if parent.tasks().disposed(task) && far.send(request::Stop { thread: asked.thread }).await.is_err() {
         return Followed::Dropped;
     }
+    let Ok(stream) = far.send(asked).await else { return Followed::Dropped };
     let mut progress = super::Progress(parent.tasks().get(task).and_then(|task| task.progress));
     loop {
-        if thread.thread.settled() {
-            return Followed::Settled(Box::new((far, thread)));
-        }
-        progress.show(parent, task, &thread.thread);
-        questions.tell(parent, task, &thread.thread);
         tokio::select! {
             line = far.next() => match line {
-                Ok(Some(line)) => match thread.take(&line) {
-                    Some(Ended::Deleted) => return Followed::Gone,
-                    Some(_) => return Followed::Dropped,
-                    None => {}
+                Ok(Some(DaemonLine::Reply(replied))) if replied.request == stream && replied.read::<()>().is_err() => {
+                    return Followed::Gone;
+                }
+                Ok(Some(DaemonLine::Stream { stream: of, line })) if of == stream => match line.read() {
+                    Ok(Streamed::Item(outline)) => {
+                        progress.show(parent, task, &outline);
+                        questions.tell(parent, task, &outline);
+                    }
+                    Ok(Streamed::End(Ended::Completed(outcome))) => return Followed::Settled(outcome),
+                    Ok(Streamed::End(Ended::Deleted)) => return Followed::Gone,
+                    Ok(Streamed::End(_)) | Err(_) => return Followed::Dropped,
                 },
+                Ok(Some(_)) => {}
                 Ok(None) | Err(_) => return Followed::Dropped,
             },
             event = events.recv() => match event {

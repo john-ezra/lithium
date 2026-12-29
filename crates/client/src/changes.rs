@@ -4,52 +4,24 @@
 //! comment's text is in the app's own field.
 
 use crate::comments::Comment;
-use crate::data::{Item, ItemId, ItemKind, ItemState, Since, Thread, ThreadId};
+use crate::daemons::Under;
+use crate::data::{ItemId, Mutation, Since, Thread, ThreadId};
 use crate::diff::{DiffState, MarkRequest, Moved, Scrolled, pressed};
 use crate::keys::{Hint, Press};
 use crate::machine::ThreadAt;
 use std::iter;
-use std::sync::Arc;
 
-/// The turns that have ended, each by the item that opened it, oldest first.
-pub fn ended_turns(thread: &Thread) -> Vec<ItemId> {
-    thread.turns.iter().copied().filter(|turn| Some(*turn) != thread.running_turn).collect()
-}
-
-/// What may have changed the thread's files: the calls that have ended, since any call may change files without saying
-/// which, and the turns ended, since each end makes a checkpoint and a rewind takes turns away. The calls are counted,
-/// since the latest begun of those ended stays the same when, of two at once, the one begun first ends last.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mutation {
-    calls: usize,
-    turns: usize,
-}
-
-/// Of the thread, then of each thread at work under it in its folder.
+/// Of a thread, then of each thread at work under it in its folder.
 pub type Mutations = Vec<(ThreadId, Mutation)>;
 
-impl Mutation {
-    fn of(thread: &Thread) -> Self {
-        let ended =
-            |item: &&Item| matches!(item.kind, ItemKind::ToolCall | ItemKind::Setup) && item.state != ItemState::Open;
-        Self { calls: thread.items.iter().filter(ended).count(), turns: ended_turns(thread).len() }
-    }
-
-    /// Of the thread, then of each thread at work under it in its folder, a subagent's among them, whose calls change
-    /// the same files. Waiting for a subagent to end would leave a long one's edits unseen until then. `held` gives the
-    /// threads the app holds, and `delegated` those at work under `at`.
-    pub fn under(
-        at: ThreadAt,
-        held: impl Fn(ThreadAt) -> Option<Arc<Thread>>,
-        delegated: Vec<ThreadId>,
-    ) -> Option<Mutations> {
-        let thread = held(at)?;
-        let under = delegated.into_iter().filter_map(|child| {
-            let child_thread = held(ThreadAt::new(at.machine, child))?;
-            (child_thread.folder == thread.folder).then(|| (child, Self::of(&child_thread)))
-        });
-        Some(iter::once((at.id, Self::of(&thread))).chain(under).collect())
-    }
+/// A subagent's calls change the same files, and waiting for it to end would leave a long one's edits unseen until
+/// then.
+pub(crate) fn mutations(thread: &Thread, under: impl IntoIterator<Item = Under>) -> Mutations {
+    let beside = under.into_iter().filter_map(|(child, outline)| {
+        let outline = outline.filter(|outline| outline.folder == thread.folder)?;
+        Some((child, outline.mutation))
+    });
+    iter::once((thread.id, thread.mutation())).chain(beside).collect()
 }
 
 /// What a key asks of the pane's app.
