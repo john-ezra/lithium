@@ -5,7 +5,7 @@
 
 use crate::daemons::Daemons;
 use crate::listing::Listed;
-use crate::look::{self, Look, SMALL, TITLE_WEIGHT, UNIT};
+use crate::look::{self, EMPHASIS, Look, SMALL, UNIT};
 use crate::measure::Shaped;
 use crate::parts::{self, Icon};
 use gpui::{App, Div, ParentElement, Pixels, Styled, Window, div, px};
@@ -112,7 +112,7 @@ pub fn bar(page: Page, side_chat: bool, wide: Pixels, window: &Window, cx: &App)
     let stands = page_bar::marked(&activity, stands, down.is_none() && !catching_up);
     // All of it at the title's size and weight, which nothing on the head is drawn larger or heavier than, so what is
     // fitted is never wider than its room.
-    let measure = Shaped::new(TITLE_WEIGHT, window, cx);
+    let measure = Shaped::new(EMPHASIS, window, cx);
     let icon = if side_chat { look::ICON + UNIT * 2.5 } else { px(0.) };
     let room = f32::from((wide - BESIDE - icon).max(px(0.))) as usize;
     let tone = look::tone(status.tone(), cx);
@@ -129,7 +129,7 @@ pub fn bar(page: Page, side_chat: bool, wide: Pixels, window: &Window, cx: &App)
         .flex()
         .items_center()
         .gap(UNIT * 2.5)
-        .child(div().flex_none().font_weight(TITLE_WEIGHT).child(fitted.title))
+        .child(div().flex_none().font_weight(EMPHASIS).child(fitted.title))
         .child(crumbs(fitted.project, fitted.branch, fitted.agent, cx));
     let state = parts::pill(cx)
         .children(stands.map(|stands| parts::small_mark(stands, cx)))

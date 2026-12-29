@@ -33,7 +33,7 @@ struct Pairing: View {
                 .multilineTextAlignment(.center)
                 .padding(.top, Size.unit * 5)
             Text(said.pairHow)
-                .font(.sans(Size.text, relativeTo: .body))
+                .font(.sans(Size.text, relativeTo: .body, face: .regular))
                 .foregroundStyle(Color(look.palette.muted))
                 .multilineTextAlignment(.center)
                 .lineSpacing(Size.unit)

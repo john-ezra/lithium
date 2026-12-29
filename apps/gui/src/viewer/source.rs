@@ -125,6 +125,7 @@ impl Source {
             .size_full()
             .py(UNIT * 2.)
             .font_family(look.mono.clone())
+            .font_weight(gpui::FontWeight::NORMAL)
             .text_size(CODE)
             .line_height(LINE)
             .child(self.selecting.over(rows, &self.list))
