@@ -3,7 +3,7 @@
 use crate::dialog::{self, sections};
 use crate::feature::{Ask, Feature, KeyState, Opening, Place, View};
 use crate::keys::{self, Command, DialogKind, Hint, Owner};
-use crate::look::{EMPHASIS, HAIRLINE, LINE, Look, READING, SMALL, SMALL_LINE, UNIT, round};
+use crate::look::{HAIRLINE, LINE, Look, READING, SMALL, SMALL_LINE, TITLE_WEIGHT, UNIT, round};
 use crate::parts::{self, Icon, Lit};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -214,7 +214,7 @@ impl Help {
                 Lit::Chosen
             };
             let key = row.key(&bindings).map(|key| parts::keys_on(&key, on, cx));
-            let title = div().text_size(READING).font_weight(EMPHASIS).child(row.title);
+            let title = div().text_size(READING).font_weight(TITLE_WEIGHT).child(row.title);
             let label = div()
                 .flex()
                 .flex_wrap()

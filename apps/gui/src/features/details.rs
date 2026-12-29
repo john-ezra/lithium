@@ -377,8 +377,9 @@ impl Pen<'_, '_> {
         let titles = matches!(section, Section::Title(_));
         match section {
             Section::Title(title) => {
-                let title =
-                    clamped(title, details::TITLE_ROWS).font_weight(EMPHASIS).text_color(self.colors().foreground);
+                let title = clamped(title, details::TITLE_ROWS)
+                    .font_weight(look::TITLE_WEIGHT)
+                    .text_color(self.colors().foreground);
                 self.row(self.still().pt(UNIT).pb(UNIT * 1.5).child(title), None);
             }
             Section::Panes(rows) => {

@@ -41,9 +41,11 @@ while IFS= read -r file; do
     case ${name#*-} in
         Regular) face=regular ;;
         Medium) face=emphasis ;;
-        Bold | SemiBold) face=strong ;;
+        Bold | SemiBold) face=heading ;;
+        Black) face=strong ;;
         Italic) face=italic ;;
-        BoldItalic | SemiBoldItalic) face=strongItalic ;;
+        BoldItalic | SemiBoldItalic) face=headingItalic ;;
+        BlackItalic) face=strongItalic ;;
         *) echo "ios-bridge: unknown font face $file" >&2; exit 1 ;;
     esac
     if [ ! -s "$fonts/$family/$file" ]; then
@@ -54,6 +56,11 @@ while IFS= read -r file; do
     plutil -insert UIAppFonts -string "Fonts/$file" -append "$work/Info.plist"
     echo "    case $face = \"$name\"" >> "$work/SansFace.swift"
 done < "$fonts/$family.txt"
+if [ "$family" = inter ]; then
+    # Inter's semibold does both jobs.
+    echo '    static let strong = SansFace.heading' >> "$work/SansFace.swift"
+    echo '    static let strongItalic = SansFace.headingItalic' >> "$work/SansFace.swift"
+fi
 echo '}' >> "$work/SansFace.swift"
 
 # The paths of the sources, which a panic's message names, are given from Cargo's home and the repository, so that the

@@ -340,7 +340,7 @@ private struct Delegated: View {
                 HStack(spacing: Size.unit * 2) {
                     ThreadMark(mark: card.mark, ink: ink(tone: card.markTone))
                     Text(verbatim: card.name)
-                        .font(.sans(Size.step, relativeTo: .subheadline, face: .emphasis))
+                        .font(.sans(Size.step, relativeTo: .subheadline, face: .title))
                         .foregroundStyle(Color(look.palette.foreground))
                         .lineLimit(1)
                     Spacer(minLength: 0)
@@ -417,7 +417,7 @@ private struct Reads: View {
         case .text(let spans):
             text(spans, at: quiet ? Size.step : Size.text).lineSpacing(Size.unit)
         case .heading(let level, let spans):
-            text(spans, at: quiet ? Size.step : Size.heading(level), face: .strong)
+            text(spans, at: quiet ? Size.step : Size.heading(level), face: .heading)
                 .padding(.top, Size.unit)
                 .accessibilityAddTraits(.isHeader)
         case .code(let language, let code):
@@ -440,12 +440,11 @@ private struct Reads: View {
         let weight: SansFace = span.strong ? .strong : face
         if span.code {
             var font = Font.mono(size - 2, relativeTo: .body)
-            if weight == .strong { font = font.bold() }
+            if weight == .heading || weight == .strong { font = font.bold() }
             said.font = span.slanted ? font.italic() : font
             said.backgroundColor = Color(look.tones.chosen)
         } else {
-            let italic: SansFace = weight == .strong ? .strongItalic : .italic
-            said.font = Font.sans(size, relativeTo: .body, face: span.slanted ? italic : weight)
+            said.font = Font.sans(size, relativeTo: .body, face: span.slanted ? weight.slanted : weight)
         }
         if span.struck { said.strikethroughStyle = .single }
         if let link = span.link.flatMap(URL.init(string:)) {

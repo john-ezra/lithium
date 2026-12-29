@@ -28,7 +28,7 @@ struct Pairing: View {
                 .foregroundStyle(Color(look.palette.foreground))
                 .accessibilityHidden(true)
             Text(said.pair)
-                .font(.sans(Size.headline, relativeTo: .title2, face: .emphasis))
+                .font(.sans(Size.headline, relativeTo: .title2, face: .title))
                 .foregroundStyle(Color(look.palette.foreground))
                 .multilineTextAlignment(.center)
                 .padding(.top, Size.unit * 5)

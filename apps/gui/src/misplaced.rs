@@ -2,7 +2,7 @@
 //! moved, says that it must be moved and does nothing else: no settings are read, no daemon starts and nothing is
 //! written, since whatever the app set up from there would name a place that is gone the next time it opens.
 
-use crate::look::{self, EMPHASIS, HEADLINE, HEADLINE_LINE, LINE, Look, MARGIN, TEXT, UNIT};
+use crate::look::{self, HEADLINE, HEADLINE_LINE, LINE, Look, MARGIN, TEXT, TITLE_WEIGHT, UNIT};
 use crate::{Places, frame, menu, parts};
 use gpui::prelude::*;
 use gpui::{
@@ -58,7 +58,7 @@ impl Render for Misplaced {
         let headline = div()
             .text_size(HEADLINE)
             .line_height(HEADLINE_LINE)
-            .font_weight(EMPHASIS)
+            .font_weight(TITLE_WEIGHT)
             .child("Move Lithium to Applications");
         let why = "Lithium cannot run from here. Quit, drag Lithium into your Applications folder in Finder, then \
                    open it from there.";
