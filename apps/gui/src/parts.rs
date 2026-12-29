@@ -45,6 +45,7 @@ mod field;
 mod icon_button;
 mod icons;
 mod instead;
+mod key_label;
 mod pane;
 mod standing;
 mod switch;
@@ -67,6 +68,7 @@ pub use field::{field, message_field, ring};
 pub use icon_button::icon_button;
 pub use icons::{Icon, Icons, icon, leading, small_icon};
 pub use instead::instead;
+pub use key_label::start_key_labels;
 pub use pane::{Edge, head, pane};
 pub use standing::{mark, small_mark};
 pub use switch::switch;
@@ -99,7 +101,8 @@ fn key(chord: String, on: Lit, cx: &App) -> Div {
         .border(HAIRLINE)
         .font_family(look.mono.clone())
         .text_size(KEY)
-        .child(chord);
+        .line_height(CHIP)
+        .child(key_label::KeyLabel(chord.into()));
     match on {
         Lit::Marked => chip.border_color(look.colors.foreground.opacity(0.24)).text_color(look.colors.foreground),
         _ => chip.border_color(look.tones.edge).bg(look.tones.hover).text_color(look.colors.muted),
