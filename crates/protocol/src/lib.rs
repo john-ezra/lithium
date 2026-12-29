@@ -3097,19 +3097,21 @@ impl Thread {
     /// nothing holds it waiting. Its items are then cut to what [`Self::summary`] reads of them, the opening line of
     /// the user's first message and the kind of the last item, so the thread goes on saying of itself what it said
     /// whole, and every change but one to an item applies as before. Whoever holds it so puts the items back before
-    /// reading them or applying a change to one. Returns whether it was set aside.
-    pub fn rest(&mut self) -> bool {
+    /// reading them or applying a change to one. Returns what `keep` takes of the whole thread, or `None` where it was
+    /// not set aside.
+    pub fn rest<K>(&mut self, keep: impl FnOnce(&Self) -> K) -> Option<K> {
         let idle = matches!(self.state(), ThreadState::Idle | ThreadState::Failed) && self.waiting.is_empty();
         if !idle || self.items.iter().any(|item| item.state == ItemState::Open) {
-            return false;
+            return None;
         }
+        let kept = keep(self);
         let bare = |item: &Item, text: String| ItemData::new(item.id, item.kind, text, item.state, item.started).into();
         let first = self.items.iter().position(|item| item.kind == ItemKind::UserMessage);
         let first = first.map(|at| (at, bare(&self.items[at], opening_line(&self.items[at].text).into_owned())));
         let last = self.items.last().map(|last| bare(last, String::new()));
         let last = last.filter(|_| first.as_ref().is_none_or(|(at, _)| at + 1 < self.items.len()));
         self.items = first.map(|(_, first)| first).into_iter().chain(last).collect();
-        true
+        Some(kept)
     }
 
     /// A request, a question, or a call is open only while its turn runs, so only that turn's items are looked at, and
@@ -3357,7 +3359,7 @@ mod tests {
         ];
         for mut whole in wholes {
             let mut aside = whole.clone();
-            assert!(aside.rest(), "a thread nothing works in was not set aside: {whole:?}");
+            assert!(aside.rest(|_| ()).is_some(), "a thread nothing works in was not set aside: {whole:?}");
             assert!(
                 aside.items.len() <= 2 && aside.items.iter().all(|item| item.text.chars().count() <= TITLE_LIMIT + 1)
             );
@@ -3375,7 +3377,8 @@ mod tests {
         let mut open = thread(&[started(0, ItemKind::Setup)]);
         for working in [&mut running, &mut waiting, &mut open] {
             let whole = working.clone();
-            assert!(!working.rest() && *working == whole, "a thread something works in was set aside: {whole:?}");
+            assert_eq!(working.rest(|_| ()), None, "a thread something works in was set aside: {whole:?}");
+            assert_eq!(*working, whole);
         }
     }
 

@@ -6,9 +6,11 @@ use crate::agent::{self, CANNOT_REWIND, GoesOn, NotRewound, Turn, TurnFailed, Tu
 use crate::checkpoint::Checkpoints;
 use crate::goal;
 use crate::machines::Standing;
+use crate::search::{self, Message};
 use crate::store::{Activity, RecordFailure, Store, StoredThread};
 use crate::subagents::Natives;
 use crate::usage::Reporting;
+use lithium_protocol::runs::ListedThread;
 use lithium_protocol::{
     ARCHIVING_WHILE_RUNNING, Action, Answer, At, Attachment, CommandList, DelegatedFrom, Head, ItemId, Joined,
     OrganizeAction, Project, ProjectId, RememberedChoice, Reply, RuntimeMode, SETTLING_WHILE_RUNNING, Selection,
@@ -509,6 +511,30 @@ impl Thread {
     pub(crate) fn glance<R>(&self, read: impl FnOnce(&Snapshot) -> R) -> Option<R> {
         let state = self.record.peek();
         Some(read(state.log.live()?))
+    }
+
+    /// Gives `read` the thread and what a search reads of its messages, newest first, under the thread's lock, so it
+    /// should be quick. A conversation set aside is read back only for a thread unarchived since, which keeps its
+    /// messages from then on. Nothing once the thread is deleted.
+    pub(crate) fn search(&self, read: impl FnOnce(&Snapshot, &mut dyn Iterator<Item = Message<&str>>)) {
+        let mut state = self.record.peek();
+        let lacks = state.log.rested().is_some_and(|rested| rested.messages.is_none());
+        if lacks && search::searches(state.log.thread()) {
+            drop(state);
+            state = self.record.lock();
+        }
+        let Some(thread) = state.log.live() else { return };
+        match state.log.rested().and_then(|rested| rested.messages.as_ref()) {
+            Some(kept) => read(thread, &mut kept.iter().rev()),
+            None => read(thread, &mut search::messages(thread).rev()),
+        }
+    }
+
+    /// `None` once the thread is deleted, or while it is archived.
+    pub(crate) fn listed(&self) -> Option<ListedThread> {
+        let state = self.record.peek();
+        state.log.live().filter(|thread| thread.place.archived.is_none())?;
+        Some(state.log.listed())
     }
 
     /// Nothing, once the thread is deleted.

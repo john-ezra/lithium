@@ -52,6 +52,41 @@ impl Subject {
     }
 }
 
+/// Of a thread, as a search reads it.
+pub(crate) struct Message<T> {
+    item: ItemId,
+    user: bool,
+    text: T,
+}
+
+/// Whether a search looks at the thread at all.
+pub(crate) fn searches(thread: &Snapshot) -> bool {
+    thread.delegated_from.is_none() && thread.place.archived.is_none()
+}
+
+/// Oldest first. The thread's conversation must not be set aside.
+pub(crate) fn messages(thread: &Snapshot) -> impl DoubleEndedIterator<Item = Message<&str>> {
+    let read = thread.items.iter().filter(|item| match item.kind {
+        ItemKind::UserMessage => !thread.is_wake(item.id) && !item.requests_compaction(),
+        ItemKind::AssistantText => item.state != ItemState::Open,
+        _ => false,
+    });
+    read.map(|item| Message { item: item.id, user: item.kind == ItemKind::UserMessage, text: item.text.as_str() })
+}
+
+/// A copy of what [`messages`] gives, kept beside a thread whose conversation is set aside.
+pub(crate) struct KeptMessages(Box<[Message<Box<str>>]>);
+
+impl KeptMessages {
+    pub(crate) fn of(thread: &Snapshot) -> Self {
+        Self(messages(thread).map(|Message { item, user, text }| Message { item, user, text: text.into() }).collect())
+    }
+
+    pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = Message<&str>> {
+        self.0.iter().map(|Message { item, user, text }| Message { item: *item, user: *user, text: &**text })
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct SearchResults {
     pub threads: Vec<FoundThread>,
@@ -77,8 +112,8 @@ struct Hit {
     count: usize,
 }
 
-/// Off the runtime's threads, newest thread first. A conversation set aside is read back only for a thread whose
-/// messages are searched. `None` once the sender of `overtaken` has gone, which stops it between two threads.
+/// Off the runtime's threads, newest thread first. `None` once the sender of `overtaken` has gone, which stops it
+/// between two threads.
 pub(crate) fn search(
     mut threads: Vec<Arc<Thread>>,
     projects: Vec<Project>,
@@ -94,12 +129,9 @@ pub(crate) fn search(
                 if overtaken.try_recv() == Err(TryRecvError::Closed) {
                     return None;
                 }
-                let whole = thread.glance(|held| searching.reads_messages_of(held)) == Some(true);
-                let read = |held: &Snapshot| searching.read(held, titles.get(&held.project).map(String::as_str));
-                match whole {
-                    true => thread.read(read),
-                    false => thread.glance(read),
-                };
+                thread.search(|held, messages| {
+                    searching.read(held, messages, titles.get(&held.project).map(String::as_str));
+                });
             }
             Some(searching.found())
         });
@@ -120,18 +152,14 @@ impl ThreadSearch {
         Self { titles, matcher, query, subjects: Vec::new(), hits_left, best: HashMap::new() }
     }
 
-    /// Whether [`Self::read`] would read the thread's messages, which only a thread given whole has.
-    pub(crate) fn reads_messages_of(&self, thread: &Snapshot) -> bool {
-        Self::searches(thread) && self.matcher.is_some() && self.hits_left > 0
-    }
-
-    fn searches(thread: &Snapshot) -> bool {
-        thread.delegated_from.is_none() && thread.place.archived.is_none()
-    }
-
-    /// Threads must be given newest first.
-    pub(crate) fn read(&mut self, thread: &Snapshot, project: Option<&str>) {
-        if !Self::searches(thread) {
+    /// Threads must be given newest first, and so must the messages of each.
+    pub(crate) fn read<'a>(
+        &mut self,
+        thread: &Snapshot,
+        messages: impl Iterator<Item = Message<&'a str>>,
+        project: Option<&str>,
+    ) {
+        if !searches(thread) {
             return;
         }
         let branch = match &thread.head {
@@ -141,23 +169,16 @@ impl ThreadSearch {
         let title = thread.title().into_owned();
         self.subjects.push(Subject { id: thread.id, title, branch, project: project.map(str::to_owned) });
         let Some(matcher) = &self.matcher else { return };
-        let messages = thread.items.iter().rev().filter(|item| match item.kind {
-            ItemKind::UserMessage => !thread.is_wake(item.id) && !item.requests_compaction(),
-            ItemKind::AssistantText => item.state != ItemState::Open,
-            _ => false,
-        });
-        for item in messages {
+        for Message { item, user, text } in messages {
             if self.hits_left == 0 {
                 return;
             }
-            let folded: Vec<char> = item.text.chars().map(folded).collect();
-            if !matcher.tokens.iter().all(|token| find(&folded, &token.chars, 0).is_some()) {
+            if !matcher.all_in(text) {
                 continue;
             }
             self.hits_left -= 1;
-            let text = as_read(&item.text);
+            let text = as_read(text);
             let Some((quality, offset)) = matcher.grade(&text) else { continue };
-            let user = item.kind == ItemKind::UserMessage;
             match self.best.get_mut(&thread.id) {
                 Some(best) => {
                     let count = match quality.partial_cmp(&best.quality) {
@@ -168,12 +189,12 @@ impl ThreadSearch {
                     // Newest first, so a later one is older: it wins only by quality, or by being the user's.
                     let better = quality > best.quality || (quality == best.quality && user && !best.user);
                     if better {
-                        *best = Hit { item: item.id, user, quality, offset, text, count };
+                        *best = Hit { item, user, quality, offset, text, count };
                     } else {
                         best.count = count;
                     }
                 }
-                None => drop(self.best.insert(thread.id, Hit { item: item.id, user, quality, offset, text, count: 1 })),
+                None => drop(self.best.insert(thread.id, Hit { item, user, quality, offset, text, count: 1 })),
             }
         }
     }
@@ -239,6 +260,8 @@ impl ThreadSearch {
 
 struct MessageToken {
     chars: Vec<char>,
+    /// The same, as text.
+    text: String,
     must_start_word: bool,
     /// Long enough to grade a match, rather than only narrow it.
     grades: bool,
@@ -273,9 +296,26 @@ impl Matcher {
             .into_iter()
             .map(|word| (word, true))
             .chain(short_words.into_iter().map(|word| (word, false)))
-            .map(|(word, grades)| MessageToken { chars: word.clone(), must_start_word: word.len() < 4, grades })
+            .map(|(word, grades)| MessageToken {
+                chars: word.clone(),
+                text: word.iter().collect(),
+                must_start_word: word.len() < 4,
+                grades,
+            })
             .collect();
         Some(Self { tokens, words, exact: is_exact(query), long })
+    }
+
+    /// Whether each word is somewhere in `text`. ASCII text, as most is, is compared as it stands, since to fold it
+    /// only lowers its case.
+    fn all_in(&self, text: &str) -> bool {
+        if text.is_ascii() {
+            let text = text.as_bytes();
+            let holds = |word: &[u8]| text.windows(word.len()).any(|at| at.eq_ignore_ascii_case(word));
+            return self.tokens.iter().all(|token| holds(token.text.as_bytes()));
+        }
+        let folded: Vec<char> = text.chars().map(folded).collect();
+        self.tokens.iter().all(|token| find(&folded, &token.chars, 0).is_some())
     }
 
     /// `None` if a word is missing, or a short one is only inside words.
@@ -568,7 +608,7 @@ mod tests {
         ];
         let mut searching = ThreadSearch::new("sidebar");
         for thread in threads.iter().rev() {
-            searching.read(thread, Some("lithium"));
+            searching.read(thread, messages(thread).rev(), Some("lithium"));
         }
         let found = searching.found();
 
