@@ -3,13 +3,13 @@
 //! which the new program removes once it has it, so that a program that cannot open loses nothing. Every app writes and
 //! reads the same file, so either can take up what the other left.
 
-use crate::daemons::{Daemons, Untaken};
+use crate::daemons::{Daemons, Page, Untaken};
 use crate::files::write_whole;
 use crate::handoff;
 use crate::link::{Disconnected, Outage};
 use crate::machine::Machine;
 use crate::new_thread::NewThread;
-use crate::unsent::{Draft, Parked};
+use crate::unsent::{Draft, DraftOf, Parked};
 use lithium_protocol::ThreadId;
 use lithium_protocol::machines::PackageVersion;
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,9 @@ pub struct Typed {
     /// New threads written and left for another page.
     parked: Vec<LeftDraft>,
     untaken: Untaken,
+    /// A fresh connection, even with the same name, cannot take over a retired link's drafts.
+    #[serde(skip)]
+    unlinked_draft: bool,
 }
 
 /// A new thread written and left for another page, on the machine this machine's daemon names so, `None` for this one.
@@ -79,6 +82,11 @@ struct LeftDraft {
 
 impl Left {
     pub fn write(&self, state: &Path) -> io::Result<PathBuf> {
+        if self.typed.unlinked_draft {
+            return Err(io::Error::other(
+                "a draft belongs to a switched-off or removed machine. Copy unsent work before closing the app",
+            ));
+        }
         let name = format!("left-{}.json", std::process::id());
         let (incoming, file) = (state.join(format!(".incoming-{name}")), state.join(name));
         let written = write_whole(state, &incoming, &file, &serde_json::to_string(self)?);
@@ -111,20 +119,25 @@ impl Typed {
     pub fn of(daemons: &Daemons) -> Self {
         let machines = daemons.machines();
         let roster = machines.read();
+        let unsent = daemons.unsent();
+        let aside = unsent.aside();
+        let unlinked_draft = unsent.threads().any(|at| !roster.has(at.machine))
+            || aside.parked.iter().any(|(_, draft)| !roster.has(draft.machine) && !draft.input.is_empty())
+            || matches!(daemons.shows().page, Page::New(on) if !roster.has(on) && !unsent.draft(DraftOf::New).is_empty());
         let left = |parked: &Parked| LeftDraft {
             machine: roster.paired_name(parked.machine),
             new: NewThread::clone(&parked.new),
             input: Draft::clone(&parked.input),
         };
-        let parked = daemons.unsent().aside().parked.iter().map(|(_, parked)| left(parked)).collect();
-        Self { parked, untaken: daemons.untaken() }
+        let parked = aside.parked.iter().map(|(_, parked)| left(parked)).collect();
+        Self { parked, untaken: daemons.untaken(), unlinked_draft }
     }
 
     /// Taken up by a library that has typed and sent nothing yet: each message that was one of Lithium's own commands
     /// is known as one again, a handoff, a compaction or a goal, and the new threads are put aside again, oldest first.
     /// What was typed on a machine that has left the group goes, as it does when one leaves.
     pub fn take_up(self, daemons: &mut Daemons) {
-        let Self { parked, mut untaken } = self;
+        let Self { parked, mut untaken, .. } = self;
         untaken.identify_commands(|text| text == handoff::REQUEST || text == "/compact" || text.starts_with("/goal "));
         daemons.take_up(untaken);
         let machines = daemons.machines();
@@ -181,6 +194,28 @@ pub fn take_place(program: &Path, left: &Path, name: &str) -> String {
         Err(error) => error,
     };
     format!("cannot run {}: {failed}. {}", program.display(), kept_in(name, left))
+}
+
+/// macOS ends an app from inside the app's own loop, so nothing of the app's runs once it has ended, and it opens an
+/// app itself where a program would be run. So the app starts a waiter before it ends, which outlives it: once this
+/// program is gone, the waiter has macOS open the app that holds `program`, as one more of it, with the file `left`
+/// to it. A program in no app is run as it is.
+#[cfg(target_os = "macos")]
+pub fn take_place_once_ended(program: &Path, left: &Path) -> io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let held = crate::local::canonical(program)?;
+    let app = held.ancestors().find(|folder| folder.extension().is_some_and(|kind| kind == "app"));
+    let mut waiter = Command::new("sh");
+    waiter.args(["-c", r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; shift; exec "$@""#, "sh"]);
+    waiter.arg(std::process::id().to_string());
+    match app {
+        Some(app) => waiter.args(["open", "-n"]).arg(app).arg("--args"),
+        None => waiter.arg(program),
+    };
+    waiter.arg("--resume").arg(left);
+    // In a group of its own, so that what ends the app, a terminal's Ctrl+C included, does not end the waiter.
+    waiter.process_group(0).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    waiter.spawn().map(drop)
 }
 
 /// What becomes of an app that could not be replaced, for the reason given.
@@ -280,6 +315,41 @@ mod tests {
             }
             _ => read == left,
         }
+    }
+
+    #[test]
+    fn an_update_cannot_replace_the_app_with_a_draft_on_a_retired_link() {
+        use super::Typed;
+        use crate::daemons::Daemons;
+        use crate::inbox::{Inbox, Waker};
+        use crate::link::Links;
+        use crate::machine::{Linked, Machines, ThreadAt};
+        use crate::unsent::DraftOf;
+        use lithium_protocol::ThreadId;
+        use std::sync::Arc;
+
+        struct Idle;
+        impl Waker for Idle {
+            fn wake(&self) -> bool {
+                true
+            }
+        }
+        let folder = lithium_testing::TestFolder::new("retired-link", 0);
+        let inbox = Inbox::new(Arc::new(Idle));
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let links = Links::new(runtime, folder.path().into(), Arc::new(inbox.clone()));
+        let machines = Machines::new(vec![Linked::both("Laptop")]);
+        let laptop = machines.member("Laptop").unwrap();
+        let mut daemons = Daemons::new(Box::new(links), inbox, machines);
+        let draft = DraftOf::Thread(ThreadAt::new(laptop, ThreadId(7)));
+        daemons.type_into(draft, "unsent".to_owned());
+        let leave = |daemons: &Daemons| Left { typed: Typed::of(daemons), ..Default::default() }.write(folder.path());
+        leave(&daemons).unwrap();
+        daemons.retire(laptop);
+        assert!(leave(&daemons).is_err());
+        assert_eq!(daemons.unsent().draft(draft).text, "unsent");
+        daemons.clear_draft(draft);
+        leave(&daemons).unwrap();
     }
 
     #[test]

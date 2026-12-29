@@ -112,9 +112,9 @@ const HELP: &str = "\
 Usage: lithium [options]
        lithium <command> [options]
 
-Open a new thread in your last project. Every command is the leader, then a thing,
-then what to do to it. The leader is Ctrl+Space, or Ctrl+X on macOS: press it and
-pause to see the lists. Leader p p chooses a project, Leader f f searches and
+Open a new thread in your last project. Press the leader and pause to see
+Shortcuts. The default is Ctrl+Space, or Ctrl+X on macOS. Leader k opens
+Keyboard shortcuts. Leader p p chooses a project, Leader f f searches and
 Leader s q quits.
 
 Commands:
@@ -395,6 +395,13 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     // An upgrade can remove the folder of this interface before it is replaced.
     let running = std::env::current_exe().and_then(canonical).map_err(|error| error.to_string());
     app.on_message(move |cx, _: &Wanted| reopen::find(running.clone(), cx.app().proxy()));
+    // The Mac app is removed by moving it to the Trash, which is to end what runs from it, nobody asked.
+    struct Removed;
+    let proxy = app.proxy();
+    lithium_update::Installer::when_removed(move |_| {
+        let _ = proxy.send(Removed);
+    });
+    app.on_message(|cx, _: &Removed| cx.app().quit());
     let replaced = Rc::new(RefCell::new(None));
     app.on_message({
         let replaced = replaced.clone();
@@ -501,10 +508,7 @@ fn show(
     };
     let keys = state.as_deref().map_or_else(lithium_client::keys::Keys::defaults, lithium_client::keys::Keys::in_state);
     let visibility = state.as_deref().map_or_else(StoredToolCalls::kept_nowhere, StoredToolCalls::in_state);
-    let look = match &state {
-        Some(state) => theme::Look::in_state(state, home.as_deref().map(Path::new)),
-        None => theme::Look::kept_nowhere(),
-    };
+    let look = theme::Look::new(theme::Display::Terminal, state.as_deref(), home.as_deref().map(Path::new));
     screen::build(
         app,
         on,

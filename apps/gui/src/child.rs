@@ -11,10 +11,10 @@
 use crate::conversation::Conversation;
 use crate::daemons::Daemons;
 use crate::feature::{
-    Ask, Asked, BarStanding, Confirmation, Features, Heard, KeyState, Opening, PaneBar, Registered, View, Word,
+    Ask, Asked, BarPart, BarStanding, Confirmation, Features, Heard, KeyState, Opening, PaneBar, Registered, View, Word,
 };
 use crate::features::{Activity, MessageBox, Page, Request, chooses};
-use crate::keys::{self, Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
+use crate::keys::{Command, DialogKind, Hint, KeyContext, Owner, PageLayer, ThreadPane, entry_of};
 use crate::look;
 use crate::parts;
 use crate::shown::Showing;
@@ -349,9 +349,7 @@ impl View for ChildPane {
         if !open.is_empty() {
             return open;
         }
-        let steps = conversation.available(Command::Steps, cx);
-        let doing = Doing { held: self.held(cx), steps, ..Doing::default() };
-        beside::hints(doing, |command, does| self.named(command, does, cx))
+        beside::hints(Doing { held: self.held(cx), ..Doing::default() })
     }
 
     fn focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -415,7 +413,16 @@ impl View for ChildPane {
             mark: stands.filter(|stands| *stands != ThreadStanding::In(ThreadState::Idle)),
         });
         let detail = (!agent.is_empty()).then_some(agent);
-        Some(PaneBar { title: Some(titled), detail, standing, asking, ..PaneBar::default() })
+        let steps = (self.open_on_it(cx).over().is_none() && self.available(Command::Steps, cx))
+            .then(|| BarPart::action(Command::Steps, "Steps"));
+        Some(PaneBar {
+            title: Some(titled),
+            detail,
+            parts: steps.into_iter().collect(),
+            standing,
+            asking,
+            choice: None,
+        })
     }
 
     fn shows_page(&self, cx: &App) -> bool {
@@ -440,13 +447,6 @@ impl View for ChildPane {
         if let Some(client) = client {
             client.delete_thread(self.at, false);
         }
-    }
-}
-
-impl ChildPane {
-    /// The command's key as doing what it says, where it works in the pane.
-    fn named(&self, command: Command, does: &'static str, cx: &App) -> Option<Hint> {
-        keys::bindings(cx).hint(command, does, |other| self.available(other, cx))
     }
 }
 

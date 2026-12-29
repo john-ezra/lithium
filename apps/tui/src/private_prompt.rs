@@ -93,7 +93,11 @@ impl Dialog for PrivateDialog {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in the private request", self.named.all())
+        let mut hints = self.named.all();
+        if self.lines.len() > self.rows {
+            hints.push(Hint::own("pgup pgdn", "scroll"));
+        }
+        ("Here, in the private request", hints)
     }
 
     fn has_input(&self) -> bool {
@@ -176,7 +180,7 @@ impl Dialog for PrivateDialog {
             self.details.set_text(PRIVATE_ENDED).fg(theme.muted);
             self.position.set_text("");
             self.field.visible(false);
-            self.keys.set_text(self.named.row(app, vec![Hint::own("esc", "close")], width));
+            self.keys.set_text(self.named.row(app, vec![Hint::control("esc", "close")], width));
             return;
         };
         let prompt = &request.prompt;
@@ -202,8 +206,7 @@ impl Dialog for PrivateDialog {
         let mut position = String::new();
         if lines.len() > self.rows {
             self.offset = self.offset.min(lines.len() - self.rows);
-            let scroll = if prompt.secret { "" } else { "PgUp/PgDn · " };
-            position = format!("{scroll}{}–{} of {}", self.offset + 1, self.offset + self.rows, lines.len());
+            position = format!("{}–{} of {}", self.offset + 1, self.offset + self.rows, lines.len());
         } else {
             self.offset = 0;
         }

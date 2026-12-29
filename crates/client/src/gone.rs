@@ -23,7 +23,7 @@ pub fn in_place_of(thread: &Thread, project_folder: Option<&str>) -> NewThread {
 
 /// Said on the page that showed it, once it shows the new thread in its place.
 pub fn on_page(why: &str) -> String {
-    format!("The daemon no longer has this thread: {why}. Enter starts a new thread here.")
+    format!("The daemon no longer has this thread: {why}. Your next message starts a new thread here.")
 }
 
 /// Said of the pane that showed it, which is closed. `title` is the thread's, empty where it has none.

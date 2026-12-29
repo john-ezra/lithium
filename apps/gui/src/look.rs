@@ -20,8 +20,8 @@ use gpui::{
     App, Div, FontFeatures, FontWeight, Global, Hsla, ParentElement, Pixels, Rgba, SharedString, Styled,
     WindowAppearance, div, px,
 };
-use lithium_client::palette::{Given, Mode, Palette, Rgb, Tone, code_style};
-use lithium_client::theme;
+use lithium_client::palette::{Mode, Palette, Rgb, Tone, code_style};
+use lithium_client::theme::{self, ThemeChoice};
 use std::sync::Arc;
 
 /// The size the chrome is set in: lists, bars, headings and dialogs.
@@ -32,7 +32,7 @@ pub const LINE: Pixels = px(20.);
 /// stand.
 pub const READING: Pixels = px(14.);
 pub const READING_LINE: Pixels = px(22.);
-/// Notes and labels: the keys line, what is said beside a title, the words in a pill. One step under [`TEXT`], and
+/// Notes and labels: what is said beside a title, the words in a pill. One step under [`TEXT`], and
 /// how far apart its lines stand.
 pub const SMALL: Pixels = px(12.);
 pub const SMALL_LINE: Pixels = px(18.);
@@ -240,7 +240,6 @@ pub struct Look {
     pub sans: SharedString,
     pub mono: SharedString,
     chosen: theme::Look,
-    appearance: Mode,
 }
 
 impl Global for Look {}
@@ -285,30 +284,30 @@ impl Look {
     }
 
     /// The theme chosen, and those offered.
-    pub fn theme(&self) -> (theme::ThemeChoice, Vec<theme::ThemeChoice>) {
+    pub fn theme(&self) -> (ThemeChoice, Vec<ThemeChoice>) {
         (self.chosen.choice(), self.chosen.offered())
     }
+}
 
-    /// The palette chosen: Omarchy's theme where chosen and found, and else Lithium's own in the desktop's appearance,
-    /// which stands in for a terminal's own colors.
-    fn palette(&self) -> Palette {
-        self.chosen.palette(&Given { mode: Some(self.appearance), ..Given::default() })
-    }
+/// Match the native window edges on macOS. Clearing the override resumes system appearance notifications.
+fn window_appearance(choice: ThemeChoice, cx: &App) -> Mode {
+    cx.set_window_appearance(match choice {
+        ThemeChoice::Fixed(Mode::Light) => Some(WindowAppearance::Light),
+        ThemeChoice::Fixed(Mode::Dark) => Some(WindowAppearance::Dark),
+        ThemeChoice::System | ThemeChoice::Omarchy => None,
+    });
+    mode(cx.window_appearance())
 }
 
 /// Reads the choice kept in the state directory, sets the look from it, and follows what changes it.
 pub fn start(places: &Places, cx: &mut App) {
-    let chosen = match &places.state {
-        Some(state) => theme::Look::in_state(state, places.home.as_deref()),
-        None => theme::Look::kept_nowhere(),
-    };
+    let chosen = theme::Look::new(theme::Display::Desktop, places.state.as_deref(), places.home.as_deref());
     let faces = fonts::start(cx);
-    let appearance = mode(cx.window_appearance());
-    let palette = Palette::own(appearance);
+    let palette = chosen.palette(window_appearance(chosen.choice(), cx));
     let (colors, tones) = (Colors::of(&palette), Tones::of(&palette));
-    cx.set_global(Look { colors, tones, palette, sans: faces.sans, mono: faces.mono, chosen, appearance });
+    kit(&colors, tones.scrim, &palette, faces.sans.clone(), faces.mono.clone(), cx);
+    cx.set_global(Look { colors, tones, palette, sans: faces.sans, mono: faces.mono, chosen });
     follow(cx);
-    apply(cx);
 }
 
 /// Omarchy's switches come on a thread of the client library's, and are carried to the app's own.
@@ -317,32 +316,30 @@ fn follow(cx: &mut App) {
     cx.global_mut::<Look>().chosen.follow(move || switched.unbounded_send(()).is_ok());
     cx.spawn(async move |cx| {
         while switches.next().await.is_some() {
-            cx.update(apply);
+            cx.update(|cx| apply(mode(cx.window_appearance()), cx));
         }
     })
     .detach();
 }
 
 /// The user chose the theme, which is kept for every app and in force at once.
-pub fn choose(choice: theme::ThemeChoice, cx: &mut App) {
+pub fn choose(choice: ThemeChoice, cx: &mut App) {
     cx.global_mut::<Look>().chosen.choose(choice);
     follow(cx);
-    apply(cx);
+    apply(window_appearance(choice, cx), cx);
 }
 
-/// The desktop's appearance changed, as a window was told.
 pub fn appeared(appearance: WindowAppearance, cx: &mut App) {
-    let appearance = mode(appearance);
-    if cx.global::<Look>().appearance != appearance {
-        cx.global_mut::<Look>().appearance = appearance;
-        apply(cx);
-    }
+    apply(mode(appearance), cx);
 }
 
 /// Sets the palette in force, in the app's colors and the kit's, and draws every window again in it.
-fn apply(cx: &mut App) {
+fn apply(appearance: Mode, cx: &mut App) {
     let look = cx.global_mut::<Look>();
-    let palette = look.palette();
+    let palette = look.chosen.palette(appearance);
+    if look.palette == palette {
+        return;
+    }
     look.palette = palette;
     look.colors = Colors::of(&palette);
     look.tones = Tones::of(&palette);

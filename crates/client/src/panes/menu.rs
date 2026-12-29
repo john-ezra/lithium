@@ -10,7 +10,7 @@ use crate::keys::{Command, Key, KeyCode, Modifiers, PaneDirection, Press};
 pub const RESIZE_STEP: u16 = 5;
 
 /// What the menu says while resizing by key.
-pub const RESIZING: &str = "Resize   ← ↑ ↓ →   shift ×5   enter done   esc cancel";
+pub const RESIZING: &str = "Resizing pane";
 
 /// Said where typing leaves no row.
 pub const NO_MATCHES: &str = "No matches";
@@ -45,14 +45,12 @@ pub enum Action {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub label: String,
-    /// The key of the command it runs, where it has one.
-    pub key: Option<String>,
     pub action: Action,
 }
 
 impl Row {
     fn of(label: &str, action: Action) -> Self {
-        Self { label: label.to_owned(), key: None, action }
+        Self { label: label.to_owned(), action }
     }
 }
 
@@ -81,10 +79,10 @@ impl Menu {
         Self { title, rows, filter: String::new(), mark: 0 }
     }
 
-    /// Its first line: its title, and what is typed or how to type.
+    /// The title and any filter the user typed.
     pub fn heading(&self) -> String {
         match self.filter.is_empty() {
-            true => format!("{}   ·   type to filter", self.title),
+            true => self.title.to_owned(),
             false => format!("{}   / {}", self.title, self.filter),
         }
     }
@@ -144,7 +142,7 @@ pub struct Facts<'a> {
     pub views: bool,
     /// The panes can be resized by key, as the command to can run.
     pub resize: bool,
-    /// A row that runs the command, with the command's title and key as the app names them.
+    /// A row that runs the command, with the command's title as the app names it.
     pub command: &'a dyn Fn(Command) -> Row,
     /// Text as the app shows it on one line.
     pub line: &'a dyn Fn(&str) -> String,
@@ -187,6 +185,8 @@ pub fn pane_menu(facts: &Facts) -> Menu {
         }
         rows.push(command(Command::ClosePane));
     }
+    // Still reachable with the mouse when the window is too narrow for the projects column.
+    rows.push(command(Command::Leader));
     Menu::new("Pane", rows)
 }
 
@@ -234,7 +234,7 @@ pub fn then(action: Action, facts: &Facts) -> Then {
                     Aside::Kind(kind) => format!("{} · {kind}", offer.name),
                     Aside::Letter(_) => offer.name,
                 };
-                Row { label, key: None, action: Action::Replace(old, offer.companion) }
+                Row { label, action: Action::Replace(old, offer.companion) }
             });
             Then::List(Menu::new("Show in this pane", rows.collect()))
         }

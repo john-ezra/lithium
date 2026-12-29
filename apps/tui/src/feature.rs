@@ -47,11 +47,6 @@ pub trait Feature {
         None
     }
 
-    /// The word a keys line names its key by, or `None` where no keys line names it.
-    fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        self.available(app, command, model).then(|| entry_of(command).hint)
-    }
-
     /// What the palette calls the command.
     fn title(&self, _app: &App, command: Command, _model: &Model) -> &'static str {
         entry_of(command).title

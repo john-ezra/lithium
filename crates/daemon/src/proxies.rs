@@ -737,8 +737,7 @@ fn on(stored: &Stored) -> Result<(), String> {
     match stored.enabled {
         true => Ok(()),
         false => Err(format!(
-            "{} is switched off, so nothing runs through it. Switch it on in Settings > Providers > Proxies on its \
-             machine.",
+            "{} is switched off, so nothing runs through it. Open Proxies in the machine’s settings to switch it on.",
             stored.name
         )),
     }

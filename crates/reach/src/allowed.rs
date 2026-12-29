@@ -1,7 +1,7 @@
 //! The check's conversation sets up nothing to reach, its repository having no remote and its thread no pull request,
 //! so nothing but the daemon's own socket, and the C library's cache of who the user is, may be connected to. Any file
-//! outside the home directory may be opened; inside it, where other tools keep theirs, only Lithium's places. Lithium
-//! puts no fence around Git, so what the `git` the daemon runs opens is not judged.
+//! outside the home directory may be opened; inside it, where other tools keep theirs, only Lithium's places and what the
+//! interface needs to draw. Lithium puts no fence around Git, so what the daemon's `git` opens is not judged.
 
 use crate::reach::{Address, Bus, BusMessage, NamedPath, ProgramReach, Reach};
 use lithium_protocol::Home;
@@ -19,7 +19,7 @@ pub struct Places {
     pub lithium: Home,
     pub socket: PathBuf,
     pub folder: PathBuf,
-    /// Each a file or a directory it runs from, with everything in it.
+    /// A conversation runs the daemon and interface, in that order, followed by their helpers.
     pub programs: Vec<PathBuf>,
     /// Where their builds have the loader find them, as the interface finds OpenTUI's.
     pub libraries: Vec<PathBuf>,
@@ -94,6 +94,15 @@ impl ReachPolicy {
         let places = &self.places;
         match reach {
             Reach::Open { .. } if by.is_some_and(|by| under_any(by, &places.git)) => None,
+            // In System the terminal uses Omarchy's published mode. The desktop gets it from the portal.
+            Reach::Open { path }
+                if places.desktop.is_none()
+                    && matches!(places.programs.as_slice(), [_, interface, ..] if by == Some(interface.as_path()))
+                    && path.written == path.leads_to
+                    && path.written == places.home.join(".local/state/omarchy/current/theme/colors.toml") =>
+            {
+                None
+            }
             Reach::Open { path } => {
                 [&path.written, &path.leads_to].into_iter().find(|path| self.fenced(path)).map(|path| {
                     format!(
@@ -208,7 +217,11 @@ mod tests {
             lithium: Home::at("/home/user/.lithium"),
             socket: "/run/user/1000/lithium/lithiumd.sock".into(),
             folder: "/home/user/Projects/app".into(),
-            programs: vec!["/home/user/.local/bin/claude".into()],
+            programs: vec![
+                "/usr/bin/lithiumd".into(),
+                "/usr/bin/lithium".into(),
+                "/home/user/.local/bin/claude".into(),
+            ],
             libraries: vec!["/home/user/src/lithium/.native/opentui".into()],
             git: vec!["/usr/bin/git".into()],
             desktop: None,
@@ -244,6 +257,21 @@ mod tests {
         assert!(into_home.is_some(), "a link out of the folder was allowed");
         let by_git = judged(Some("/usr/bin/git"), "/home/user/.gitconfig", "/home/user/.gitconfig");
         assert_eq!(by_git, None, "the daemon's git was fenced");
+    }
+
+    #[test]
+    fn only_the_terminal_interface_can_open_omarchys_published_colors_in_system_mode() {
+        let allowed = allowed();
+        let colors = "/home/user/.local/state/omarchy/current/theme/colors.toml";
+        let other = "/home/user/.local/state/omarchy/current/theme/shell.toml";
+        let opened = |by: &str, written: &str, target: &str| {
+            allowed.judge(Some(Path::new(by)), &Reach::Open { path: named(written, target) })
+        };
+        let terminal = "/usr/bin/lithium";
+        assert_eq!(opened(terminal, colors, colors), None);
+        assert!(opened("/usr/bin/lithiumd", colors, colors).is_some());
+        assert!(opened(terminal, other, other).is_some());
+        assert!(opened(terminal, colors, other).is_some());
     }
 
     #[test]

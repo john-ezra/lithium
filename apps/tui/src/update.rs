@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 pub const HELP: &str = "\
 Usage: lithium update [--yes]
 
-Upgrade Lithium from the channel chosen in Settings > Updates (default Stable).
+Upgrade Lithium from the channel chosen in Settings > This machine > Updates (default Stable).
 Ask before updating multiple packages or restarting the daemon.
 A restart ends running turns and every process in thread terminals.
 

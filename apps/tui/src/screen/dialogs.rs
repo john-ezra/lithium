@@ -81,6 +81,11 @@ impl Screen {
                 self.cover(app, DialogKind::Welcome);
             }
             DialogOutcome::Close => self.put_away(app),
+            DialogOutcome::SwitchMachine => {
+                if self.dialogs.borrow_mut().settings.switch_editor(kind) {
+                    self.back_to_settings(app);
+                }
+            }
             DialogOutcome::Settings(said) => {
                 self.back_to_settings(app);
                 if let Some(said) = said {
@@ -179,14 +184,13 @@ impl Screen {
         }
     }
 
-    fn settings_values(&self, app: &App) -> settings::SettingsValues {
-        let offered = self.offered(self.on);
-        let providers = settings::hosts(app, &self.daemons, self.on);
+    fn settings_values(&self, app: &App, on: Machine) -> settings::SettingsValues {
+        let offered = self.offered(on);
+        let providers = settings::hosts(app, &self.daemons, on);
         let group = self.daemons.machines_listed();
         settings::SettingsValues {
-            on: self.on,
+            on,
             models: self.daemons.models().clone(),
-            machine: self.machine_named(app, self.on),
             local: group.and_then(|g| g.local_name.as_deref()).map(|name| one_line(app, name)),
             theme: self.look.choice(),
             themes: self.look.offered(),
@@ -219,11 +223,17 @@ impl Screen {
             Apart::Keys => self.show_search(app, Command::Keys),
             Apart::Schedules => self.cover(app, DialogKind::Schedules),
             Apart::Linear => {
-                self.dialogs.borrow_mut().issues.show_key(self.on);
+                self.dialogs.borrow_mut().issues.show_key(Machine::HERE);
                 self.cover(app, DialogKind::Issues);
             }
             Apart::Machines => {
-                self.lend(app, DialogKind::Machines, |dialogs, around| dialogs.machines.open(app, None, around));
+                self.lend(app, DialogKind::Machines, |dialogs, around| {
+                    if let Some(machine) = dialogs.settings.connection() {
+                        dialogs.machines.connection(app, machine, around);
+                    } else {
+                        dialogs.machines.open(app, None, around);
+                    }
+                });
             }
             Apart::Archived => {
                 self.show_list(app);
@@ -247,11 +257,11 @@ impl Screen {
                 }
             }
             Act::Chose(Choice::Mode(mode)) => {
-                let told = self.daemons.set_default_mode(self.on, mode).is_ok();
+                let told = self.daemons.set_default_mode(self.dialogs.borrow().settings.target(), mode).is_ok();
                 self.say_unless(told);
             }
             Act::Chose(Choice::AgentsStartFast(allowed)) => {
-                let told = self.daemons.let_agents_start_fast(self.on, allowed);
+                let told = self.daemons.let_agents_start_fast(self.dialogs.borrow().settings.target(), allowed);
                 self.say_unless(told);
             }
             Act::Chose(Choice::Theme(choice)) => {
@@ -302,7 +312,11 @@ impl Screen {
                 self.list.list_every_project(every);
                 self.list_changed(app);
             }
-            Act::Chose(Choice::Connect(machine)) => self.daemons.connect(machine),
+            Act::Chose(Choice::Connect(machine)) => {
+                if !self.machines.is_controller(machine) {
+                    self.daemons.connect(machine);
+                }
+            }
             Act::Chose(Choice::Accounts(machine)) => {
                 self.dialogs.borrow_mut().accounts.on_machine(machine);
                 self.cover(app, DialogKind::Accounts);
@@ -311,12 +325,16 @@ impl Screen {
                 self.dialogs.borrow_mut().proxies.on_machine(machine);
                 self.cover(app, DialogKind::Proxies);
             }
-            Act::Chose(Choice::Writer) => self.cover(app, DialogKind::Writer),
+            Act::Chose(Choice::Writer) => {
+                let machine = self.dialogs.borrow().settings.target();
+                self.dialogs.borrow_mut().writer.on_machine(machine);
+                self.cover(app, DialogKind::Writer);
+            }
             Act::Project(project) => self.show_defaults(app, project),
             Act::Setup(project) => self.show_setup(app, project),
             // Asked of the daemon by Settings itself.
             Act::Open(_)
-            | Act::Chose(Choice::EditGroup(_))
+            | Act::Chose(Choice::Open(_) | Choice::Remote(_) | Choice::On(..))
             | Act::Chose(Choice::FollowPreset(_))
             | Act::Chose(Choice::ResetPreference(_))
             | Act::Chose(Choice::Provider(..))
@@ -453,8 +471,8 @@ impl DialogSurroundings for DialogContext<'_> {
         self.screen.offered(machine).and_then(|offered| offered.writer)
     }
 
-    fn held(&self, app: &App) -> settings::SettingsValues {
-        self.screen.settings_values(app)
+    fn held(&self, app: &App, on: Machine) -> settings::SettingsValues {
+        self.screen.settings_values(app, on)
     }
 
     fn bindings(&self) -> Ref<'_, Keys> {

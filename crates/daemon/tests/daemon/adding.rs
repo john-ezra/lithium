@@ -70,7 +70,7 @@ async fn add_checkout(worker: bool) {
         folder: text(&folder).to_owned(),
         from: status.here,
         files: Some([".env".to_owned()].into()),
-        setup: Some("cp .env set-up".to_owned()),
+        setup: Some("cp .env set-up.part && mv set-up.part set-up".to_owned()),
     };
     initiator.subscribe(asked).await.unwrap();
     drop(initiator);

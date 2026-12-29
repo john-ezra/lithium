@@ -10,8 +10,8 @@ use super::Shell;
 use super::controls::Controls;
 use super::dividers::Grip;
 use crate::daemons::Daemons;
-use crate::feature::{BarPart, Heard, PaneBar, Registered, Remark, SaidIn, Word};
-use crate::frame::EDGE;
+use crate::feature::{BarPart, Heard, PaneBar, Place, Registered, Remark, SaidIn, Word};
+use crate::frame::{self, EDGE};
 use crate::keys::{Column, Command, CommandPlace, PaneDirection};
 use crate::look::{self, EMPHASIS, HAIRLINE, HEAD, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::panes;
@@ -116,7 +116,7 @@ fn whole(pixels: Pixels) -> u16 {
 
 /// How far down the panes' room runs in the window.
 fn room_down(window: &Window) -> u16 {
-    whole(window.viewport_size().height - px(EDGE * 2.))
+    whole(window.viewport_size().height - frame::top(window) - px(EDGE * 2.))
 }
 
 impl Shell {
@@ -374,7 +374,7 @@ impl Shell {
     pub(super) fn remark(&mut self, remark: impl Into<Remark>, window: &mut Window, cx: &mut Context<Self>) {
         let remark = remark.into();
         if self.stack(cx).place() == CommandPlace::List {
-            return self.tell_all(Heard::Word(&Word::Say(SaidIn::List, remark.said)), window, cx);
+            return self.tell_all(Heard::Word(&Word::Say(SaidIn::List(remark.tone), remark.said)), window, cx);
         }
         self.workspace.remark = Some(remark);
         cx.notify();
@@ -441,9 +441,6 @@ impl Shell {
         let thread_over = laid.alone && matches!(keys, Pane::Companion(_));
         // Where one pane shows, there is nothing to tell the one with the keys from.
         let several = !laid.alone && laid.panes.len() > 1;
-        // The page's keys line sits at the foot of the thread's pane, as the terminal draws it in the page; where only
-        // that pane's head shows, at the foot of the one pane under it.
-        let footed = if thread_over { keys } else { Pane::Thread };
         let placed: Vec<AnyElement> = laid
             .panes
             .iter()
@@ -463,12 +460,20 @@ impl Shell {
                     false if several && keyed => Edge::Keyed,
                     false => Edge::Rest,
                 };
-                let foot = self.pane_keys(pane, pane == footed, area, window, cx);
                 let width = px(f32::from(area.width));
-                // What the shell draws in a pane, its head and its keys, is named apart from the same in the next
-                // pane, or a click on a key or a choice would reach only the pane drawn first.
+                // Each pane needs a separate ID or a click on a header action would reach the first pane.
                 let holds = div().id(("pane", at)).relative().size_full().flex().flex_col();
                 let holds = match pane {
+                    Pane::Thread if matches!(Showing::global(cx).page(), Page::New(_)) => {
+                        // Balance the space below the header around the box. The space below it
+                        // shrinks first so the greeting still fits in a short pane.
+                        let prompt = crate::home::prompt_height();
+                        let page = self.features.page().flex_basis(HEAD + prompt).min_h(HEAD);
+                        let message = self.features.at(Place::MessageBox).map(|field| field.view.clone());
+                        let below =
+                            div().flex_1().flex_basis(prompt).flex_shrink(look::GIVES_WAY).min_h(look::SMALL_LINE);
+                        holds.child(page).children(message).child(below)
+                    }
                     Pane::Thread => {
                         let holds = holds.child(self.features.page());
                         if thread_over { holds } else { holds.children(self.features.page_foot(cx)) }
@@ -486,11 +491,8 @@ impl Shell {
                     div().absolute().top_0().left_0().right_0().h(HEAD).on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |shell, _, window, cx| {
-                            let showing = Showing::global(cx);
-                            if showing.views(cx) || showing.panes().has_companions() {
-                                shell.keys_to(pane, window, cx);
-                                shell.pane_menu(window, cx);
-                            }
+                            shell.keys_to(pane, window, cx);
+                            shell.pane_menu(window, cx);
                         }),
                     )
                 });
@@ -498,7 +500,7 @@ impl Shell {
                     self.workspace.remark.as_ref().filter(|_| pane == keys).map(|remark| said_over(remark, cx));
                 // Only the head of the thread's pane shows over a pane shown alone, the gap under it.
                 let high = if thread_over && pane == Pane::Thread { HEAD } else { px(f32::from(area.height)) };
-                parts::pane(holds.children(foot).children(menu).children(remark), edge, cx)
+                parts::pane(holds.children(menu).children(remark), edge, cx)
                     .absolute()
                     .left(px(f32::from(area.x)))
                     .top(px(f32::from(area.y)))
@@ -534,12 +536,8 @@ impl Shell {
         }
     }
 
-    /// The head of a pane beside the thread: its kind's icon, its name, what its view says of it, and at the right
-    /// what its view says there, a key in its chip, then the choice its view offers and how what it shows stands. A
-    /// name too long for the head gives way to them, down to a least, and then what is said is left out from the
-    /// last; the choice and the standing stay, the standing's words cut where they would take the name's least. One
-    /// that asks is named in the warning's color. A click on it gives the pane the keys, on a key does what the key
-    /// does, and on the choice turns the view to the value clicked; a right click opens its pane menu.
+    /// A pane's header gives it focus on mouse down so that its buttons run in that pane. A right click opens the
+    /// pane menu. In a narrow pane, the title gives way to the actions, choice and status down to [`TITLE_LEAST`].
     fn head(&self, pane: PaneOf, said: PaneBar, width: Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
         let look = Look::global(cx);
         let (colors, sans) = (look.colors, look.sans.clone());
@@ -569,15 +567,15 @@ impl Shell {
         // title has given way as far as it does.
         let room = within - titled - stays;
         let most = room + titled - titled.min(TITLE_LEAST);
-        let wide = |part: &BarPart, words: &str| match &part.key {
-            Some((key, _)) => parts::hint_wide(key, words, window, cx),
+        let wide = |part: &BarPart, words: &str| match part.command {
+            Some(_) => parts::button_wide(words, window, cx),
             None => parts::aside_wide(words, window, cx),
         };
         let spread = |widths: &[Pixels]| {
             widths.iter().fold(px(0.), |sum, wide| sum + *wide) + between * widths.len().saturating_sub(1) as f32
         };
         // Each in full where all of them fit beside the whole title, and else each in its short form; then as many,
-        // from the first, as fit whole beside the title at its least, so that no key is cut through.
+        // from the first, as fit whole beside the title at its least, so no label is cut through.
         let full: Vec<Pixels> = said.parts.iter().map(|part| wide(part, &part.words)).collect();
         let short = spread(&full) > room;
         let widths = if short { said.parts.iter().map(|part| wide(part, &part.short)).collect() } else { full };
@@ -587,18 +585,16 @@ impl Shell {
         let left = room - spread(&widths[..kept]) - gap;
         let stated = said.parts.iter().take(kept).enumerate().map(|(at, part)| {
             let words = if short { part.short.clone() } else { part.words.clone() };
-            match &part.key {
-                Some((key, command)) => {
-                    let command = *command;
-                    parts::hint(key, words, cx).id(("head", at)).flex_none().cursor_pointer().on_click(cx.listener(
-                        move |shell, _, window, cx| {
-                            if shell.works(command, window, cx) {
-                                shell.run(command, window, cx);
-                            }
-                        },
-                    ))
+            let id = ("head", at);
+            match part.command {
+                Some(command) => {
+                    parts::button(false, cx).id(id).child(words).on_click(cx.listener(move |shell, _, window, cx| {
+                        if shell.works(command, window, cx) {
+                            shell.run(command, window, cx);
+                        }
+                    }))
                 }
-                None => parts::aside(words, cx).id(("head", at)).flex_none(),
+                None => parts::aside(words, cx).id(id).flex_none(),
             }
         });
         // The title and its detail read as one, the detail cut at its start where room runs out. Without one the title

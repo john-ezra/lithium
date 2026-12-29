@@ -40,6 +40,10 @@ impl Asked for Shell {
     fn asked(&mut self, by: EntityId, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
         match ask {
             Ask::Close => self.close(by, window, cx),
+            Ask::LeaveSearch => {
+                self.dismiss_dialogs(window, cx);
+                self.give_keys(window, cx);
+            }
             Ask::PutUp(opening) => self.put_up(opening, window, cx),
             Ask::Confirm(confirmation) => self.confirm(super::confirming::Asker::View(by), confirmation, window, cx),
             Ask::Run(command) => {
@@ -126,9 +130,9 @@ impl Shell {
                 if let Some(client) = Daemons::global(cx).client() {
                     client.choose_new_mode(lithium_client::data::RuntimeMode::ApprovalRequired);
                 }
-                Word::FirstFolder(on)
+                return self.put_up(Opening::ProjectFolder { on, first: true }, window, cx);
             }
-            Next::Projects(project) => Word::FirstProject(project),
+            Next::Projects(project) => Word::SelectProject(project),
             Next::Unavailable => return,
         };
         if self.column != Some(Column::Threads) {

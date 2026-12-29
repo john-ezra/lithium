@@ -275,7 +275,7 @@ async fn daemon(report: &mut Report, home: Option<&Home>, socket: &Path, service
             report.problem(
                 &format!("Incompatible daemon at {at} (threads {threads}, machines {machines})."),
                 &format!(
-                    "Update {older} through Settings > Updates or the installer. Finish active work before restarting."
+                    "Use the installer or open Updates in the settings for {older}. Finish active work before restarting."
                 ),
             );
         }

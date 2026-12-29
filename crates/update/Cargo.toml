@@ -12,5 +12,9 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+rustix = { workspace = true, features = ["event"] }
+
 [dev-dependencies]
 lithium-testing.workspace = true

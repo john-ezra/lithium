@@ -29,14 +29,12 @@
 //!      anything else, as a reply's text.
 //!    - [`View::key`] takes the keys the view uses itself. A pane is offered keys there, never through
 //!      [`View::key_at`], which is the page's.
-//!    - [`View::hints`] names its keys, which the shell draws at the pane's foot whether or not it has the keys, but
-//!      for a pane that shows a page, whose foot is the page's; a kind that names them in its bar, as the terminal
-//!      does, names none. [`View::available`] and [`View::run`] answer for the commands that come to it, below.
+//!    - [`View::hints`] lists the pane's local keys in Keyboard shortcuts when the pane has focus.
+//!      [`View::available`] and [`View::run`] answer for the commands that come to it, below.
 //!    - A terminal sets `context.terminal_focus` in [`View::context`] while `keyed` is true, so that a rule with
 //!      `"when": "terminalFocus"` in `keybindings.json` holds while it has the keys.
-//!    - [`View::bar`] says what the pane's bar says beyond its name, where the terminal interface's bar for that kind
-//!      says more: a title, a detail such as a folder or a path, and its parts on the right, words and keys, as a
-//!      terminal's says its folder, its program's status and its keys. It is the one way a pane says more there.
+//!    - [`View::bar`] supplies the pane's title, detail, status and controls. For example, a terminal shows its
+//!      folder and the program's status, with buttons to hide or close the terminal.
 //! 3. Add one arm to the `match` in [`view_of`] that makes it:
 //!    `PaneOf::Terminal(number) => pane(cx.new(|cx| Terminal::new(number, window, cx)), window, cx),`
 //!    or, for a kind that carries nothing, `PaneOf::Changes => pane(cx.new(|cx| Changes::new(window, cx)), window, cx),`
@@ -55,7 +53,7 @@
 //! # The commands that come to a pane's view
 //!
 //! While the pane has the keys, the client library's router offers a key in this order, and the same rule decides
-//! where a command chosen from search or a hint runs:
+//! where a command chosen from search or the shortcut menu runs.
 //!
 //! 1. A command that runs anywhere, as search, runs first, but in a terminal, whose keys are its shell's.
 //! 2. A command whose row in the table reaches the pane's kind runs, and for the pane's view where the view is the one

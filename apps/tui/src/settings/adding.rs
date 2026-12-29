@@ -34,7 +34,7 @@ impl Settings {
 
     pub(super) fn add(&mut self, app: &App, add: Add, cx: &mut dyn DialogSurroundings) {
         if let Add::Open(project) = add {
-            if let Err(why) = self.adding.open(project, &cx.held(app).projects) {
+            if let Err(why) = self.adding.open(project, &cx.held(app, project.machine).projects) {
                 return self.tell(&why);
             }
             self.forward(Act::Adding(add));

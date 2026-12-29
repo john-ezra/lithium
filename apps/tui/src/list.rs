@@ -25,7 +25,7 @@ use lithium_client::daemons::{Daemons, Ticket};
 use lithium_client::data::{OrganizeAction, Thread};
 pub use lithium_client::group::PickableProject;
 use lithium_client::group::{GroupKey, Grouping};
-use lithium_client::keys::{Command, CommandPlace, Hint, KeyContext, KeyResolution, Keys};
+use lithium_client::keys::{Command, CommandPlace, KeyContext, KeyResolution, Keys};
 use lithium_client::link::{DROPPED, UNREACHED};
 pub use lithium_client::listing::REMOVE_DROPPED;
 use lithium_client::listing::{self, Chosen, Shelving};
@@ -98,7 +98,6 @@ pub struct List {
     title: Text,
     status: Text,
     body: View,
-    foot: View,
     said: Option<StatusLine>,
     removal: Removal,
     shelving: Option<Shelving>,
@@ -111,13 +110,8 @@ pub struct List {
     offered: Window<Command>,
     question: Question,
     notice: Text,
-    keys: Text,
-    keys_margin: View,
     buttons: composer::Row,
-    pub named: KeysLine,
-    foot_rows: usize,
-    /// Whether `named` and `foot_rows` were last worked out with the keyboard, as they stay while the list asks.
-    named_with_keys: bool,
+    named: KeysLine,
     copy: ListCopy,
     rows: Rows,
     grouping: Grouping,
@@ -166,7 +160,7 @@ const GUTTER: u16 = 3;
 
 const TITLE_LEAST: usize = 12;
 
-/// The height from which the buttons show, which leaves rows for threads over every key the column names.
+/// Short terminals keep the room for threads.
 const BUTTONS_FROM: u16 = 20;
 
 /// Their own and a blank one, which parts them from what is above.
@@ -182,7 +176,7 @@ pub struct PageContext<'a> {
     pub project: Option<ProjectAt>,
 }
 
-/// The palette draws a passive list behind it. Its commands still target the live list and use its full foot height.
+/// The palette draws a passive list behind it. Its commands still target the live list.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Presentation {
     Passive,
@@ -197,38 +191,22 @@ impl Presentation {
         self != Self::Passive
     }
 
-    fn asks(self) -> bool {
-        matches!(self, Self::Menu | Self::Prompt | Self::Confirmation)
+    fn notice(self, list: &List) -> Option<&StatusLine> {
+        list.said.as_ref().filter(|_| self == Self::List)
     }
 
     fn rows_left(self, list: &List) -> usize {
-        let head = match (list.column, self.keyboard()) {
-            (false, _) => 1,
-            (true, false) => 4,
-            (true, true) => 5,
-        };
-        usize::from(list.room.height()).saturating_sub(head + usize::from(list.button_rows()))
-    }
-
-    fn key_rows(self, list: &List) -> usize {
-        if !self.keyboard() {
-            return 0;
-        }
-        // The shortcuts and the space they leave under a menu must both leave room for its target.
-        list.foot_rows.max(1).min(self.rows_left(list).saturating_sub(1))
-    }
-
-    fn notice_rows(self, list: &List, app: &App) -> usize {
-        let said = list.said.as_ref().filter(|_| self == Self::List);
-        let lines = said.map_or(0, |said| wrapped(app, &said.text, list.inside()).len());
-        lines.min(self.rows_left(list).saturating_sub(self.key_rows(list)))
+        let head = if list.column { 4 } else { 1 };
+        let gap = usize::from(list.column && self.notice(list).is_some());
+        usize::from(list.room.height()).saturating_sub(head + gap + usize::from(list.button_rows()))
     }
 
     fn fits(self, list: &List, app: &App) -> usize {
         if list.room.width() < 3 {
             return 0;
         }
-        self.rows_left(list).saturating_sub(self.notice_rows(list, app) + self.key_rows(list))
+        let notice = self.notice(list).map_or(0, |said| wrapped(app, &said.text, list.inside()).len());
+        self.rows_left(list).saturating_sub(notice)
     }
 }
 
@@ -250,17 +228,13 @@ impl List {
         let bar = View::new(app).row().justify(Justify::SpaceBetween).padding_x(1).child(&title).child(&status);
         let body = View::new(app).column().grow(1.0).overflow(Overflow::Hidden);
         let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
-        let keys = Text::new(app, "").wrap(WrapMode::None);
-        let keys_margin = View::new(app).shrink(0.0).child(&keys);
-        let named = KeysLine::new(&bindings, clicks);
-        named.clicked_in(&keys);
-        let foot = View::new(app).column().shrink(0.0).child(&notice).child(&keys_margin);
+        let named = KeysLine::new(clicks);
         let popup = Layer::new(app, clicks, dialog::QUESTION);
         let question = Question::new(app, clicks, &popup, &named);
         let menu = AnchoredPopup::new(app, clicks);
         let buttons = composer::Row::new(app, clicks);
         buttons.view.shrink(0.0).padding_edge(Edge::Top, BUTTON_ROWS - 1);
-        let view = View::new(app).column().shrink(0.0).child(&bar).child(&body).child(&foot).child(&buttons.view);
+        let view = View::new(app).column().shrink(0.0).child(&bar).child(&body).child(&notice).child(&buttons.view);
         view.visible(false);
         let window = Window::over(clicks, &view);
         let mut list = Self {
@@ -272,7 +246,6 @@ impl List {
             title,
             status,
             body,
-            foot,
             said: None,
             removal: Removal::default(),
             shelving: None,
@@ -284,8 +257,6 @@ impl List {
             offered: Window::new(clicks),
             question,
             notice,
-            keys,
-            keys_margin,
             buttons,
             copy: daemons.thread_list(),
             rows: Rows::default(),
@@ -298,8 +269,6 @@ impl List {
             machines: daemons.machines(),
             down: HashMap::new(),
             named,
-            foot_rows: 1,
-            named_with_keys: false,
             bindings,
             turn: 0,
             spinning: Vec::new(),
@@ -314,8 +283,7 @@ impl List {
         self.view.padding_y(margin);
         self.bar.padding_edge(Edge::Bottom, margin);
         self.bar.padding_edge(Edge::Left, left);
-        self.notice.padding_edge(Edge::Left, left);
-        self.keys_margin.padding_edge(Edge::Left, left - 1);
+        self.notice.padding_edge(Edge::Left, left).margin_edge(Edge::Top, margin);
         self.buttons.view.padding_edge(Edge::Left, left);
     }
 
@@ -633,7 +601,7 @@ impl List {
         if self.covered { Presentation::Passive } else { self.live() }
     }
 
-    /// Settles what it shows for the page and the row chosen, before what its keys line names is asked and it is drawn.
+    /// Settle the chosen row before the screen builds its model.
     pub fn ready(&mut self, app: &App, here: &PageContext) {
         self.ready_rows(here);
         if !self.covered {
@@ -642,78 +610,32 @@ impl List {
         }
     }
 
-    /// `named` holds the commands its keys line names, in the table's order, with the word for each.
-    pub fn draw(&mut self, app: &App, named: &[(Command, &'static str)], model: &Model) {
+    pub fn draw(&mut self, app: &App, model: &Model) {
         let presentation = self.presentation();
         let theme = app.theme();
         let fill = if self.column { theme.surface } else { theme.background };
         self.view.bg(fill);
         self.bar.bg(fill);
         self.status.fg(theme.foreground);
-        self.keys.fg(theme.muted);
-        self.draw_foot(app, named, model, presentation);
+        self.draw_notice(app, presentation);
         self.draw_buttons(app);
         self.draw_question(app, presentation, model);
         self.menu.view.visible(false);
         let marked = self.draw_rows(app, model, presentation);
         if presentation == Presentation::Menu {
-            self.draw_menu(app, model, marked);
+            self.draw_menu(app, marked);
         }
     }
 
-    /// The row's own keys, around the commands their owners name: one the row's enter does is named by enter alone.
-    fn keys_now(&self, app: &App, named: &[(Command, &'static str)], model: &Model) -> Vec<Hint> {
-        let enter = self.enter_hint();
-        let rows = self.shows_archive() || self.lists_projects();
-        let bindings = self.bindings.borrow();
-        let works = |command: Command| self.works(app, command, model);
-        let commands = named.iter().filter(|(_, does)| enter != Some(*does));
-        let commands = commands.filter_map(|(command, does)| bindings.hint(*command, does, works));
-        let before = enter.map(|does| Hint::own("enter", does)).into_iter().chain([Hint::own("esc", "back")]);
-        let after = rows.then(|| Hint::own("↑↓", "choose")).into_iter();
-        before.chain(commands).chain(after).collect()
-    }
-
-    /// The word its keys line names one of its own commands by, where it would act on the row chosen.
-    fn word(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        let list = self.copy.read();
-        let mut chosen = self.chosen_for(self.chosen(app), &list);
-        // Its project's row names its commands whether or not a row fits.
-        chosen.spot = self.cursor().filter(|cursor| matches!(cursor, Spot::Project(_))).or(chosen.spot);
-        listing::hint(command, &chosen, self.lists_projects(), self.works(app, command, model))
-    }
-
-    /// While the list asks, its rows of keys stay as they were named with the keyboard, empty, so nothing under the dialog
-    /// moves.
-    fn draw_foot(&mut self, app: &App, named: &[(Command, &'static str)], model: &Model, presentation: Presentation) {
-        let theme = app.theme();
-        self.foot.padding_edge(Edge::Top, u16::from(self.column && presentation.keyboard()));
-        if !presentation.keyboard() {
+    fn draw_notice(&self, app: &App, presentation: Presentation) {
+        let Some(said) = presentation.notice(self) else {
             self.notice.visible(false);
-            self.keys.visible(false);
-            if !self.covered {
-                self.named.take(Vec::new());
-                (self.foot_rows, self.named_with_keys) = (0, false);
-            }
             return;
-        }
-        let asks = presentation.asks();
-        let named = if asks && self.named_with_keys {
-            Vec::new()
-        } else {
-            let keys = self.keys_now(app, named, model);
-            let named = self.named.row(app, keys, usize::from(self.room.width().saturating_sub(self.margin() - 1)));
-            (self.foot_rows, self.named_with_keys) = (self.named.rows(), true);
-            named
         };
-        let notice = presentation.notice_rows(self, app);
-        let said = self.said.as_ref().filter(|_| !asks);
-        let (said, refusing) = said.map_or(("", true), |said| (said.text.as_str(), said.refusing));
-        let said = wrapped_within(app, said, self.inside(), notice);
-        self.notice.fg(if refusing { theme.error } else { theme.muted }).visible(!said.is_empty());
-        self.notice.set_text(said.join("\n"));
-        let rows = presentation.key_rows(self);
-        self.keys.height(rows as u16).visible(rows > 0).set_text(if asks { Vec::new() } else { named });
+        let theme = app.theme();
+        let lines = wrapped_within(app, &said.text, self.inside(), presentation.rows_left(self));
+        self.notice.fg(if said.refusing { theme.error } else { theme.muted }).visible(!lines.is_empty());
+        self.notice.set_text(lines.join("\n"));
     }
 
     fn draw_buttons(&self, app: &App) {
@@ -900,10 +822,6 @@ impl Feature for List {
 
     fn why_not(&self, app: &App, command: Command, _: &Model) -> Option<&'static str> {
         self.why_not_at(command, self.chosen(app))
-    }
-
-    fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        model.has_keys().then(|| self.word(app, command, model)).flatten()
     }
 
     fn title(&self, app: &App, command: Command, _: &Model) -> &'static str {

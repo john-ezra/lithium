@@ -112,12 +112,16 @@ impl Conversation {
     pub fn links_hints(&self) -> Option<Vec<Hint>> {
         let (found, at) = self.replies.links.as_ref()?;
         let (enter, elsewhere) = match &found[*at].target {
-            Target::File { .. } => ("show", self.replies.linking.borrow().here().then(|| Hint::own("e", "editor"))),
-            Target::PullRequest { .. } => ("show", Some(Hint::own("b", "browser"))),
+            Target::File { .. } => ("show", self.replies.linking.borrow().here().then(|| Hint::control("e", "editor"))),
+            Target::PullRequest { .. } => ("show", Some(Hint::control("b", "browser"))),
             Target::Web(_) => ("open in browser", None),
         };
-        let hints =
-            [Some(Hint::own("↑↓", "link")), Some(Hint::own("enter", enter)), elsewhere, Some(Hint::own("esc", "back"))];
+        let hints = [
+            Some(Hint::own("↑↓", "link")),
+            Some(Hint::control("enter", enter)),
+            elsewhere,
+            Some(Hint::control("esc", "back")),
+        ];
         Some(hints.into_iter().flatten().collect())
     }
 

@@ -26,6 +26,7 @@ use lithium_client::link::DROPPED;
 use lithium_client::listing;
 use lithium_client::machine::{FolderAt, Machine, ProjectAt, ThreadAt};
 use lithium_client::new_thread::NewThread;
+use lithium_client::palette::Tone;
 use lithium_client::response::Response;
 use lithium_client::response::agent::AgentResponse;
 use lithium_client::revision::Revision;
@@ -381,7 +382,7 @@ impl View for Chooser {
                     _ => return,
                 };
                 let said = format!("Cannot set its defaults: {reason}");
-                cx.emit(Ask::Say(Word::Say(SaidIn::List, said)));
+                cx.emit(Ask::Say(Word::Say(SaidIn::List(Tone::Error), said)));
             }
             _ => {}
         }

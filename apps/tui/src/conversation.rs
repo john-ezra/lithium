@@ -24,8 +24,8 @@ use lithium_client::conversation::words;
 use lithium_client::conversation::{Visibility, activity, steps, waiting};
 use lithium_client::daemons::{Since, ThreadCopy, Ticket};
 use lithium_client::data::{
-    Action, Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task,
-    TaskStatus, Thread, ThreadId,
+    Answer, Attachment, ContentHash, Input, Item, ItemId, ItemKind, ItemState, Question, Reply, Task, TaskStatus,
+    Thread, ThreadId,
 };
 use lithium_client::keys::{Command, Hint, entry_of};
 use lithium_client::machine::{ChildLocator, Machine, ThreadAt};
@@ -937,7 +937,7 @@ impl Conversation {
     /// `None` while not choosing.
     pub fn steps_hints(&self) -> Option<Vec<Hint>> {
         let (enter, thread) = match self.marked? {
-            Mark::Card(_) => ("open", Some(Hint::own("ctrl+enter", "open thread"))),
+            Mark::Card(_) => ("open", Some(Hint::control("ctrl+enter", "open thread"))),
             mark @ (Mark::Message(_) | Mark::Code(..)) => match self.copied {
                 Some((copied, true)) if copied == mark => ("copied", None),
                 Some((copied, false)) if copied == mark => ("could not copy", None),
@@ -946,8 +946,12 @@ impl Conversation {
             Mark::Picture(..) => ("open large", None),
             _ => ("open or close", None),
         };
-        let hints =
-            [Some(Hint::own("↑↓", "step")), Some(Hint::own("enter", enter)), thread, Some(Hint::own("esc", "back"))];
+        let hints = [
+            Some(Hint::own("↑↓", "step")),
+            Some(Hint::control("enter", enter)),
+            thread,
+            Some(Hint::control("esc", "back")),
+        ];
         Some(hints.into_iter().flatten().collect())
     }
 
@@ -1050,14 +1054,6 @@ impl Conversation {
         })
     }
 
-    fn interrupts(&self) -> bool {
-        self.reachable && self.thread.read().allows(Action::Interrupt)
-    }
-
-    fn stops(&self) -> bool {
-        self.thread.read().allows(Action::Stop)
-    }
-
     fn open_setup(&self) -> Option<ItemId> {
         let open = |item: &&Item| item.kind == ItemKind::Setup && item.state == ItemState::Open;
         self.thread.read().items.iter().rev().find(open).map(|item| item.id)
@@ -1092,16 +1088,6 @@ impl Feature for Conversation {
 
     fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
         commands::title(command, &self.thread.read()).unwrap_or(entry_of(command).title)
-    }
-
-    /// Stop's key is named while the daemon can be reached.
-    fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        match command {
-            Command::Stop if !model.reachable() || self.stopping().is_none() => None,
-            Command::Stop if self.stops() => Some(entry_of(command).hint),
-            Command::Stop => self.interrupts().then_some(INTERRUPT),
-            command => self.available(app, command, model).then(|| entry_of(command).hint),
-        }
     }
 
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
@@ -1183,8 +1169,6 @@ impl Feature for Conversation {
         }
     }
 }
-
-const INTERRUPT: &str = "interrupt";
 
 fn call_mark(state: ItemState, theme: &Theme) -> Span<'static> {
     match state {

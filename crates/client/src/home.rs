@@ -212,7 +212,7 @@ impl Aside {
         }
     }
 
-    /// The command whose key it names; `None` names Enter.
+    /// The action beside the headline. Pairing uses the headline's action.
     pub fn command(self) -> Option<Command> {
         match self {
             Self::Pair => None,

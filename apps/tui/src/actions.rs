@@ -287,7 +287,7 @@ impl Actions {
         let mut lines: Vec<Line> = (self.actions.menu().into_iter())
             .map(|row| {
                 let color = if row.enabled { theme.foreground } else { theme.muted };
-                let item = Line::item(app, row.key, row.label, row.said, color, inside);
+                let item = Line::item(app, row.label, row.said, color, inside);
                 if row.enabled { item.pressing(row.key) } else { item }
             })
             .collect();
@@ -399,8 +399,8 @@ impl Line {
         Self::text(format!(" {name:<8}{value}"), color)
     }
 
-    fn item(app: &App, key: &str, label: &str, said: &str, color: Color, inside: usize) -> Self {
-        let text = format!(" {key:<7}{label}");
+    fn item(app: &App, label: &str, said: &str, color: Color, inside: usize) -> Self {
+        let text = format!(" {label}");
         let room = inside.saturating_sub(columns(app, &text) + 2);
         let said = (!said.is_empty()).then(|| cut_end(app, said, room));
         Self { text, color, end: said.map(|said| (said, color)), does: None, chosen: false }

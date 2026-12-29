@@ -27,7 +27,7 @@ use opentui::widget::DiffColors;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
-/// It fills a pane of `room` under the pane's bar of one row and above the keys line `named`, whose rows it leaves.
+/// It fills a pane of `room` under the pane's bar of one row and above the controls `named`, whose rows it leaves.
 pub struct DiffView {
     pub view: View,
     notes: Text,
@@ -214,9 +214,7 @@ impl DiffView {
         Some(PointerAction::Marked)
     }
 
-    /// The keys line, naming the keys `keys` gives from the view's own, as it shows `wide` or not and `scrolls` where
-    /// the change runs past its rows. Its keys name scrolling only where the change scrolls in the rows the keys leave
-    /// it, so they are named again if their rows changed.
+    /// Recheck whether the change scrolls once we know how many rows the buttons take.
     pub fn keys_line(
         &mut self,
         app: &App,
@@ -271,7 +269,7 @@ impl DiffView {
 
     /// One before they are first drawn.
     fn keys_rows(&self) -> usize {
-        self.named.rows().max(1)
+        self.named.rows()
     }
 
     pub fn draw(&mut self, app: &App, diff: &DiffState) {

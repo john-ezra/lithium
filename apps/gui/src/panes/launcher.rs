@@ -1,6 +1,4 @@
-//! A new pane, which offers what it can show, each offer a row behind the drawing of what it opens, with the key that
-//! chooses it in a chip: what is offered, in what order, and what each key does are the client library's ([`offers`]),
-//! as the terminal's new pane has them.
+//! A new pane offering the views of its thread. The client library supplies the offers and their keys.
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, BarPart, Heard, KeyState, PaneBar, View};
@@ -12,7 +10,7 @@ use gpui::{
     App, Context, EventEmitter, FocusHandle, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
     Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use lithium_client::keys::{Command, PaneKeys, Reach};
+use lithium_client::keys::{Command, Hint, PaneKeys, Reach};
 use lithium_client::panes::offers::{self, Aside, LauncherChoice, Offer, Offering};
 use lithium_client::panes::{self, Companion};
 
@@ -83,13 +81,14 @@ impl View for Launcher {
         Some(self.focus.clone())
     }
 
-    fn bar(&self, cx: &App) -> Option<PaneBar> {
-        let search = keys::bindings(cx).key_of(Command::ChoosePane, |_| true);
-        let part =
-            |key| BarPart { key: Some((key, Command::ChoosePane)), words: "search".into(), short: "search".into() };
+    fn hints(&self, cx: &App) -> Vec<Hint> {
+        offers::hints(&offered(cx))
+    }
+
+    fn bar(&self, _cx: &App) -> Option<PaneBar> {
+        let search = BarPart::action(Command::ChoosePane, "Search");
         // "New pane" as the terminal's bar says it, where lists of panes name it "Empty pane".
-        let parts = search.map(part).into_iter().collect();
-        Some(PaneBar { title: Some("New pane".into()), parts, ..PaneBar::default() })
+        Some(PaneBar { title: Some("New pane".into()), parts: vec![search], ..PaneBar::default() })
     }
 
     /// What it offers comes of the thread's terminals, pull requests and tasks, the list's side chats and the panes
@@ -110,13 +109,9 @@ impl Render for Launcher {
             .map(|(at, offer)| {
                 let companion = offer.companion;
                 let lit = if keyed && at == marked { Lit::Marked } else { Lit::No };
-                // The letter that chooses it in a chip, as a key; what kind it is, where none does, said beside it.
                 let aside = match offer.aside {
-                    Aside::Letter(letter) => parts::keys_on(letter, lit, cx),
-                    Aside::Kind(kind) if lit == Lit::Marked => {
-                        parts::aside(kind, cx).flex_none().text_color(lit.ink(cx))
-                    }
-                    Aside::Kind(kind) => parts::aside(kind, cx).flex_none(),
+                    Aside::Letter(_) => None,
+                    Aside::Kind(kind) => Some(parts::aside(kind, cx).flex_none().text_color(lit.note(cx))),
                 };
                 parts::row(lit, cx)
                     .id(("offer", at))
@@ -124,7 +119,7 @@ impl Render for Launcher {
                     .cursor_pointer()
                     .child(parts::icon(super::icon(companion), lit.ink(cx)))
                     .child(div().flex_1().min_w_0().truncate().child(offer.name))
-                    .child(aside)
+                    .children(aside)
                     .on_click(cx.listener(move |launcher, _, _, cx| {
                         launcher.choosing.point(at);
                         launcher.chose(Some(LauncherChoice::Chose(companion)), cx);

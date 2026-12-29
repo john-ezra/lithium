@@ -17,7 +17,7 @@ Lithium runs as a local daemon (`lithiumd`), a terminal interface (`lithium`), a
 
 Lithium supports Linux on x86-64 and ARM64 and macOS on Apple silicon. Windows on x86-64 is experimental and ships separately. You need no compiler, Node.js, npm, or provider SDK to install or run Lithium.
 
-`lithiumd`, `lithium`, and `lithium-gui` each have their own package and semantic version. The terminal installer and the Linux desktop download manage the same installation, so a machine with both interfaces runs one daemon and updates as a unit. Opening either interface starts the local daemon if it is not running. Closing the interface leaves agents and terminals running.
+`lithiumd`, `lithium`, and `lithium-gui` each have their own package and semantic version. The terminal installer and the Linux desktop download manage the same installation, so a machine with both interfaces runs one daemon and updates as a unit. On a Mac, the desktop app is all of Lithium in one app: it carries the daemon and the terminal interface and holds the installation itself. Opening either interface starts the local daemon if it is not running. Closing the interface leaves agents and terminals running.
 
 ### What each machine needs
 
@@ -35,11 +35,11 @@ A built-in `test` agent is always available for local checks and needs no accoun
 
 ### Choosing providers
 
-All providers start disabled on a new machine. Enable them during first launch or in **Settings > Providers** on the machine that runs them. Manage subscriptions through the provider. Sign in from **Settings > Accounts** for Claude or Codex, or use the provider's CLI. Choose **Refresh providers** under that machine in **Settings > Providers** to recheck `PATH`, models, and usage limits.
+In Settings choose **This machine** or select the computer that runs your agents under **Remote machines**. All providers start disabled on a new machine. Enable them during first launch or in **Providers**. Choose **Refresh providers** there to recheck `PATH`, models and usage limits. Manage subscriptions through the provider. Sign in to Claude or Codex under **Accounts** or with the provider's CLI.
 
-**Settings > Accounts** groups Claude and Codex logins by provider and name. Each machine signs in independently. Matching names are labels you chose. **Show addresses** checks which identities are in use on one machine. Lithium shows a warning in Accounts during the last week before a sign-in deadline reported by Claude Code. Access can end sooner.
+**Settings > Group > Account overview** compares Claude and Codex logins by provider and name. Open a machine’s **Accounts** to make changes. Each machine signs in independently. Matching names are labels you chose. **Show addresses** checks which identities are in use on one machine. Lithium shows a warning in Accounts during the last week before a sign-in deadline reported by Claude Code. Access can end sooner.
 
-Select the machine under a login to connect or reconnect. **Add and connect** creates a new folder on a machine where the named login is missing. This runs `claude auth login` or `codex login --device-auth` there. Enable device code login in your ChatGPT settings if Codex requires it. Open the provider's link on the device in front of you with `Ctrl+O` or click **Open sign-in link**. Follow the provider's prompts in the browser and the private terminal. Only the requesting app receives that terminal. Its contents stay out of chat, saved terminal history and logs. Closing it or losing the connection cancels an unfinished attempt.
+Select a login in **Accounts** to connect or reconnect. **Add and connect** creates a new folder on a machine where the named login is missing. This runs `claude auth login` or `codex login --device-auth` there. Enable device code login in your ChatGPT settings if Codex requires it. Open the provider's link on the device in front of you with `Ctrl+O` or click **Open sign-in link**. Follow the provider's prompts in the browser and the private terminal. Only the requesting app receives that terminal. Its contents stay out of chat, saved terminal history and logs. Closing it or losing the connection cancels an unfinished attempt.
 
 From a conversation, use `Leader a s` to sign in on its machine with its account. Escape returns to the conversation. Your draft stays put and nothing is sent again automatically. After sign-in your next message resumes the conversation in a fresh provider process. If a background command is still running under the old login, let it finish before trying again.
 
@@ -47,10 +47,10 @@ From a conversation, use `Leader a s` to sign in on its machine with its account
 
 ![Provider settings showing the accounts on a connected machine](PROVIDERS.svg)
 
-- **Text generation model.** In **Settings > Providers**, the default is **Same as conversation**. A lightweight model from the conversation’s current provider writes titles, branch names, commit messages and pull request text. If it cannot write a title, a new thread keeps the first line of your message. Lithium never retries with another provider.
+- **Text generation model.** In the machine’s **Providers** page, the default is **Same as conversation**. A lightweight model from the conversation’s current provider writes titles, branch names, commit messages and pull request text. If it cannot write a title, a new thread keeps the first line of your message. Lithium never retries with another provider.
   - Choose a provider and model to use them for every conversation on that machine. Select **Same as conversation** to clear the override.
   - If you’re upgrading, Lithium keeps saved choices. Earlier versions sometimes left Codex unsaved because it was the default. If you want Codex to write for every conversation, select it here.
-- **Separate logins.** Choose a machine in **Settings > Providers**, enable Claude or Codex, then open **Launch options** and choose **Add Claude account** or **Add Codex account**. Select the account by name when starting a conversation. Each uses its own private CLI folder on that machine. Renaming the account keeps its folder and conversations. Removing it leaves the folder and sign-in on disk. Its threads stay listed and readable after a restart. Choose another agent with `/model` in a thread to continue it. Adding the same name again creates a fresh account.
+- **Separate logins.** In the machine’s **Providers** page, enable Claude or Codex, then open **Launch options** and choose **Add Claude account** or **Add Codex account**. Select the account by name when starting a conversation. Each uses its own private CLI folder on that machine. Renaming the account keeps its folder and conversations. Removing it leaves the folder and sign-in on disk. Its threads stay listed and readable after a restart. Choose another agent with `/model` in a thread to continue it. Adding the same name again creates a fresh account.
   - For example, adding Work on a machine with no folder of that name creates `~/.claude-work` or `~/.codex-work`. Run the CLI directly with `CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude` or `CODEX_HOME="$HOME/.codex-work" codex`. If a folder already exists, Lithium picks a fresh name. The machine keeps the path in its `userdata/accounts.json`. Your provider handles credentials in its own store. Other machines need their own sign-in.
   - When delegating to a different machine, select its agent ID. The available agents list includes the provider and your account label for separate logins. Matching labels do not establish that the provider identity is the same.
   - When you manage skills and instructions for that provider, the same selection applies to the added accounts. Existing files in their folders stay in place. Changes to shared skills reach the CLI even outside Lithium.
@@ -58,7 +58,7 @@ From a conversation, use `Leader a s` to sign in on its machine with its account
   - Open **Preferences** on an added account to override one setting. Press `r` on an override to follow the default again. For attribution, Enter switches between off and the provider’s built-in behavior. Custom attribution stays local.
   - Lithium updates just these fields in Claude’s `settings.json` or Codex’s `config.toml`. Changes also apply when you launch the CLI directly. A different existing choice, or a change you make in the CLI to an inherited field, becomes a local override. The original account can also have an override after a group default is published. Lithium records the last inherited values and override markers in `userdata/provider-preferences.json` on that machine. Linked or unreadable files are left alone.
 - **Launch presets.** In **Launch options**, select a provider and press `a` for a named set of CLI arguments that shares the default login. **Show accounts** checks each preset separately. Linked machines can see the arguments, so keep credentials out of them.
-- **Proxies.** If you run a proxy that pools several subscriptions behind one address, connect it on the machine that reaches it. Lithium connects to CLIProxyAPI and to proxies built on it, which answer the same management API. Choose that machine in **Settings > Providers**, open **Proxies** and choose **Connect a proxy**. Lithium asks for the proxy’s address, offering `http://127.0.0.1:8317`, where the proxy listens on its own machine unless you set it up otherwise, and then for its management key, which you type masked. The connection is named Proxy until you rename it.
+- **Proxies.** If you run a proxy that pools several subscriptions behind one address, connect it on the machine that reaches it. Lithium connects to CLIProxyAPI and to proxies built on it, which answer the same management API. Choose that machine in Settings, open **Proxies** and choose **Connect a proxy**. Lithium asks for the proxy’s address, offering `http://127.0.0.1:8317`, where the proxy listens on its own machine unless you set it up otherwise, and then for its management key, which you type masked. The connection is named Proxy until you rename it.
   - Once connected, the connection is a choice wherever you choose what a thread runs on, beside your own accounts: **Proxy · Claude** and **Proxy · Codex**, after the connection’s name. A thread started on one runs through the proxy, which picks the pooled account for each request. There is a choice for each provider that is on for that machine and that the proxy pools an account of. While the proxy cannot be reached, its choices stay as it last answered, and until it has answered once both are offered: a thread started then says that the proxy could not be reached, and runs on nothing else. An interface on another machine of the group can choose it for a thread on the machine that holds the connection. ![Choosing what a new thread runs on in the desktop app, where a connection’s Claude and Codex sit beside the machine’s own](PROXY-CHOICE.png)
   - Open **Routing** under an enabled connection in either app. The choice belongs to the machine running the agents, even if you make it from another machine. Keep Claude and Codex enabled there. Only one connection can be Preferred or Required. Return it to Optional before turning it off, removing it or picking another connection for the machine.
     - **Optional** is the initial setting. Use the proxy by choosing one of its accounts.
@@ -70,7 +70,7 @@ From a conversation, use `Leader a s` to sign in on its machine with its account
   - Choosing a proxy account uses the provider’s first account folder for settings, instructions, skills and history. Requiring a proxy keeps each selected account’s own folder.
   - A change to the connection’s address or management key, or switching it off and on, applies from the thread’s next message, which resumes the conversation in a fresh provider process. If a background command is still running in the old one, let it finish before trying again.
   - A thread never falls back to your own sign-in. While its connection is off, the proxy cannot be reached, the proxy refuses the management key or the proxy lists no API key, the thread starts nothing and says which of these it is. If the proxy lists no API key, add one under `api-keys` in the proxy’s configuration.
-  - The choice has no sign-in, so **Show accounts**, **Settings > Accounts** and `Leader a s` leave it out. **Launch options** lists it as **Runs through a proxy**, with nothing to set. A thread that runs through the proxy, by this choice or because Routing is Required, shows the pool’s limits in **Details**, under a heading that names the provider, such as **Claude pool limits**, and a line that says how many accounts the pool is of and on which connection, such as **Average of 3 accounts on Proxy**. Each window gives the average use of the accounts that have it and the first of their resets, such as **first reset in 2d**. Where the proxy says which account it keeps the conversation on, that account is under the pool, marked **this thread**, with its own use and resets. A pool of one account shows alone, since its limits are that account’s own. A new thread shows the limits of what it would start on in the same way, and they change with the account you choose. Every account counts the same, whatever its plan. An account without a window, such as one with no five-hour limit, is left out of that window’s average, and one that has used up its week counts as full in its shorter windows too. A window that belongs to one model family goes by the family’s name, such as **Fable**. The choice’s row in **Launch options** and the terminal interface’s row above the conversation show the pool alone, after the word **average**, or in a few words why there is none to show. `/usage` shows every pool with all of its accounts. ![The Limits section of a new thread’s Details in the terminal and in the desktop app, with the average use of the three Claude accounts its proxy pools](PROXY-LIMITS.png)
+  - The choice has no sign-in, so **Show accounts**, **Accounts** and `Leader a s` leave it out. **Launch options** lists it as **Runs through a proxy**, with nothing to set. A thread that runs through the proxy, by this choice or because Routing is Required, shows the pool’s limits in **Details**, under a heading that names the provider, such as **Claude pool limits**, and a line that says how many accounts the pool is of and on which connection, such as **Average of 3 accounts on Proxy**. Each window gives the average use of the accounts that have it and the first of their resets, such as **first reset in 2d**. Where the proxy says which account it keeps the conversation on, that account is under the pool, marked **this thread**, with its own use and resets. A pool of one account shows alone, since its limits are that account’s own. A new thread shows the limits of what it would start on in the same way, and they change with the account you choose. Every account counts the same, whatever its plan. An account without a window, such as one with no five-hour limit, is left out of that window’s average, and one that has used up its week counts as full in its shorter windows too. A window that belongs to one model family goes by the family’s name, such as **Fable**. The choice’s row in **Launch options** and the terminal interface’s row above the conversation show the pool alone, after the word **average**, or in a few words why there is none to show. `/usage` shows every pool with all of its accounts. ![The Limits section of a new thread’s Details in the terminal and in the desktop app, with the average use of the three Claude accounts its proxy pools](PROXY-LIMITS.png)
   - Lithium checks a connection as soon as you add or change it. Its row says what it found, such as **2 Claude accounts, 1 Codex account**, or what failed: the proxy did not answer within 15 seconds, it refused the management key, it answered with another HTTP status, or a provider refused or rate limited one account’s check. A failure never shows what the proxy or a provider answered, since an answer can hold credentials. ![A proxy connection in the desktop app, whose proxy pools two Claude accounts and one Codex account](PROXIES.png)
   - `/usage` shows a pool for each provider the proxy pools an account of, with each account’s limits under it. An account that fails alone keeps its last reading there, with the reason under its name. A proxy that fails shows only the reason.
   - A subscription that you sign in to directly on the machine and that the proxy also pools has one meter. `/usage` shows it once, in its pool, and a thread on the direct account shows the same numbers. Each window shows the latest reading, whether it came from the proxy or from a turn on the direct account. While the proxy reports the subscription, Lithium does not also ask the provider for the direct account’s limits. If the connection is off, removed or fails, or the proxy stops listing the account, the direct account shows and is asked about on its own again. If only that pooled account’s check fails, Lithium asks through the direct account instead, and the meter stays in the pool with the reason under it.
@@ -83,17 +83,21 @@ From a conversation, use `Leader a s` to sign in on its machine with its account
   - The address is `http` or `https`, with a host, any port, and any path that comes before the proxy’s own. A pasted address ending in `/management.html` works. Lithium refuses an address with a user name, a query or a fragment, one whose port is not a number from 1 to 65535, and a second connection to the same address. It never follows a redirect from the proxy and does not use the daemon’s own HTTP proxy settings to reach it. Changing the address asks for the management key again and deletes the one saved for the old address.
   - Enter on an Optional connection’s row switches it off or on. For a Preferred or Required connection it opens the routing choices. While it is off, Lithium does not contact the proxy, and its choices are not offered. A project whose default is one of its choices then starts new threads on another agent, as it does while a provider is off, and the thread’s header says which. `d` removes the connection and deletes its saved key. To pause a connection, switch it off: its threads go on when it is on again. Threads that ran through a removed connection stay listed and readable after a restart. Choose another agent with `/model` in a thread to continue it. Connecting the same proxy again makes a new connection, which they do not follow.
   - The machine keeps each connection’s name, address and routing choice in its `userdata/proxies.json` and the management key in a file of its own under `userdata/secrets`, which only your user can read. An interface managing that machine sees the name and the address. Other machines see the name, routing and limits. The key goes to the proxy at that address and to nothing else. Preferred and Required use file version 2. Choosing Optional restores version 1. Return to Optional before downgrading. Earlier builds that understand only version 1 refuse version 2, and builds from before `proxies.json` ignore the file entirely.
-- **Fast mode for subagents.** Under **Settings > Threads**, this starts off by default. Delegated threads run at standard speed unless you enable it on that machine.
+- **Fast mode for subagents.** Under **Thread defaults** on the machine delegating the work, this starts off by default. Delegated threads run at standard speed unless you enable it on that machine.
 
 ### The desktop download
 
-Download `lithium-desktop-linux-x64.tar.gz` or `lithium-desktop-linux-arm64.tar.gz` from the [latest Stable release](https://github.com/john-ezra/lithium/releases/latest) or a [dated Dev release](https://github.com/john-ezra/lithium/releases). The desktop app requires Linux with glibc 2.35 or newer.
+On a Mac with Apple silicon, download `lithium-desktop-macos-arm64.dmg` from the [latest Stable release](https://github.com/john-ezra/lithium/releases/latest) or a [dated Dev release](https://github.com/john-ezra/lithium/releases). Open it and drag **Lithium** onto **Applications**, then open Lithium from there. Opened from the disk image, it says only that it must be moved to Applications.
+
+There is no setup step. Each time it opens, the app starts the daemon it carries if none is running, registers that daemon to start at login where no service is registered, and links the `lithium` command into the [command directory](#the-command-directory-and-path). Startup turned off stays off, and the app never changes a shell's startup file. Where the install script or mise already holds Lithium, the app [moves that installation into itself](#the-desktop-app) as it opens, and asks first only where that would end a running turn or a thread terminal process. The app [updates itself](#upgrading), and moving it to the Trash [removes it](#uninstalling).
+
+On Linux, download `lithium-desktop-linux-x64.tar.gz` or `lithium-desktop-linux-arm64.tar.gz` from the [latest Stable release](https://github.com/john-ezra/lithium/releases/latest) or a [dated Dev release](https://github.com/john-ezra/lithium/releases). The desktop app requires Linux with glibc 2.35 or newer.
 
 Extract the full archive, keep the hidden `.install` directory beside **Install Lithium** until setup finishes, and open **Install Lithium**. Setup installs the desktop app and a compatible daemon, adds a launcher entry, and leaves your shell startup files alone.
 
 ![The Dev desktop download offers to start the server at login and installs the desktop app](INSTALL-DESKTOP.png)
 
-If Lithium is already installed, use a download for the channel shown in **Settings > Updates**. Existing installations keep their running daemon, startup setting, and package owner. Where [mise](#packages-held-by-mise) holds the packages, setup downloads the desktop package through mise from the same release.
+If Lithium is already installed, use a download for the channel shown in **Settings > This machine > Updates**. Existing installations keep their running daemon, startup setting, and package owner. Where [mise](#packages-held-by-mise) holds the packages, setup downloads the desktop package through mise from the same release.
 
 ### The install script
 
@@ -114,7 +118,7 @@ For unattended or custom installs, pass flags with `| sh -s -- <options>`, such 
 | `--tui` | Install or add `lithium` beside `lithiumd`. Default for a new install. |
 | `--service`, `--no-service` | Enable or skip starting `lithiumd` now and at login. Default is on. |
 | `--path`, `--no-path` | Append or skip adding the command directory to your login shell's `PATH`. Default is off when unattended. |
-| `--mise`, `--no-mise` | Have [mise](#packages-held-by-mise) or the installer's own folders hold the packages. Naming the other owner moves the installation. |
+| `--mise`, `--no-mise` | Have [mise](#packages-held-by-mise) or the installer's own folders hold the packages. Naming the other owner moves the installation. Where the Mac app holds Lithium, naming either moves it out of the app. |
 | `--migrate` | Approve a move between owners or a migration from an [older combined package](#from-the-older-combined-package) without a terminal prompt. |
 
 Set environment overrides on the `sh` side of the pipe:
@@ -180,9 +184,11 @@ Stable uses `version_prefix = "stable-"` and `prerelease = false`. The `versions
 
 To set up another machine from the same config, run `mise install`, then `lithium service install`, and `lithium-gui launcher install` if you use the desktop app.
 
-Lithium recognizes mise ownership from each binary's location beside its `latest` symlink under `<mise data>/installs/<tool>/`. Changing the channel in **Settings > Updates** updates `version_prefix` and `prerelease` for Lithium's tools in your global mise config. After a channel switch under mise, each package waits for a release that is newer in both version and release date.
+Lithium recognizes mise ownership from each binary's location beside its `latest` symlink under `<mise data>/installs/<tool>/`. Changing the channel in **Settings > This machine > Updates** updates `version_prefix` and `prerelease` for Lithium's tools in your global mise config. After a channel switch under mise, each package waits for a release that is newer in both version and release date.
 
 To move an existing installation between the install script and mise without disturbing conversations, settings, pairings, or service configuration, rerun the install script with `--mise` or `--no-mise`. Add `--migrate` when running unattended.
+
+Where the [Mac app](#the-desktop-app) holds Lithium, the install script names the app, says so and changes nothing, since the app updates itself. Run with `--no-mise` or `--mise` it moves Lithium out of the app as it moves any installation, only to a release whose daemon is no older than the app's. The app stays where it is and moves Lithium back into itself when it is next opened, so move the app to the Trash to keep Lithium out of it.
 
 #### From the older combined package
 
@@ -222,7 +228,7 @@ Known gaps:
 
 Run `lithium doctor` on the machine you want to check. If the terminal app won't start, `lithiumd doctor` runs the same checks. Use that [without the terminal app](#without-the-terminal-app) too.
 
-Doctor checks the selected packages and their protocol versions, the data folder and startup settings, the login service and the local daemon connection. It checks command links in the install script's command directory. If you moved the links, set `LITHIUM_INSTALL_BIN_DIR` to that directory. For a standalone build it skips the package checks.
+Doctor checks the selected packages and their protocol versions, the data folder and startup settings, the login service and the local daemon connection. It checks command links in the install script's command directory. If you moved the links, set `LITHIUM_INSTALL_BIN_DIR` to that directory. For the Mac app it checks the app's `lithium` link there, and where that directory is not on `PATH` it gives the line to add to your shell's startup file. For a standalone build it skips the package checks.
 
 An idle daemon is normal when startup at login is off. If a daemon answers, doctor compares its version and both protocols with the installed daemon. A headless installation needs no interface.
 
@@ -230,7 +236,11 @@ Doctor suggests a repair for each problem. It leaves files and services alone, r
 
 ### Upgrading
 
-Open **Settings > Updates** (`Leader s u`) to check for updates and install them on this machine or on all machines, to see the package versions on each machine, and to switch channels between Stable and Dev for this machine or the whole group. **Check for updates on startup** is off by default and can check this machine or all machines. To check, update or switch channels on one other machine, open it in **Settings > Machines** and choose **Updates**. From the terminal, run:
+Use **Settings > This machine > Updates** or select a computer under **Remote machines** and open **Updates** to check its versions, install an update or change its release channel between Stable and Dev. **Check for updates on startup** belongs to this machine and defaults to Off. It can check this machine or the group.
+
+**Settings > Group > Group updates** shows all versions together. Check all machines, update the ones that are ready or change the channel for the reachable machines. `Leader s u` opens group updates when you belong to a group and local updates otherwise.
+
+The terminal command updates this machine.
 
 ```sh
 lithium update [--yes]
@@ -240,7 +250,11 @@ For remote updates, keep the hub online. Each machine checks its own channel and
 
 Lithium checks only the packages installed on each machine and verifies protocol compatibility before installing. An interface update leaves the daemon, running turns, and thread terminals alone. Open copies of the updated interface replace themselves through a private handoff file, `userdata/left-<pid>.json`, so unsent drafts carry over. If reopening fails, recover drafts with `lithium --resume <file>` or `lithium-gui --resume <file>`. A daemon update asks before restarting because restarting ends running turns and thread terminal processes.
 
-Lithium removes unused version sets, or unused mise versions of Lithium's tools, when `lithiumd` starts or an interface opens, once no running process still uses them.
+Copy unsent work before switching off a machine or removing it from the group. Its threads disappear from the list. If the desktop app still holds a draft for that connection, it stays open after an update and explains why it could not reopen. Enabling the machine again creates a fresh connection that cannot take over the old draft.
+
+The Mac app updates as one thing. An update downloads the release's whole `Lithium.app` and puts it where the app is, under the same name, so any change to a package replaces the app. The app it replaces moves to `replaced/` in Lithium's home, where its running programs carry on, so an update that changes only an interface still leaves the daemon alone. Before anything moves, the download must match its SHA-256, be signed as the same app as the one installed, be accepted by macOS as notarized, and carry the packages that were offered. Otherwise the app stays as it was and the update says why. It also stays as it was where the app is on another disk than Lithium's home, or in a folder your account may not change: replace it then with the download from the [releases](https://github.com/john-ezra/lithium/releases).
+
+Lithium removes unused version sets, unused mise versions of Lithium's tools, or Mac apps that an update replaced, when `lithiumd` starts or an interface opens, once no running process still uses them.
 
 ### Uninstalling
 
@@ -262,6 +276,10 @@ Use `lithiumd uninstall` [without the terminal app](#without-the-terminal-app).
 A full uninstall stops the daemon for that installation, removes its login service, command links, launcher entry, and installed binaries, and asks the hub to remove this machine from its group. Under mise it unuses and uninstalls Lithium's tools instead. Run it from your own terminal, not from a thread terminal or an agent. Transfer the hub before uninstalling a hub machine.
 
 Interactive full uninstalls keep local data by default. A separate cleanup prompt lets you delete `userdata/`, export an agent library inside `~/.lithium` to `~/Lithium-Config/` with numeric suffixes if needed, and pick individual scratch folders or worktrees to remove.
+
+To remove the Mac app, quit it and move it to the Trash, as Finder moves no app that is open. Within a few seconds everything that runs from it ends, with nothing asked: the daemon it carries, with its running turns and thread terminal processes, the desktop app, and terminal interfaces started from it. Its login service and the `lithium` link go with it, where they are the app's own. Lithium's home stays, and so does the machine's place in its group, so a fresh copy of the app picks up where the old one left off. An update, a new copy put in the app's place, and a move to another folder on the same disk end nothing. A move to another disk copies the app and deletes the original, which ends what runs from it until the copy is opened. Where the install script's folders or mise still hold Lithium, as when the app could not take the installation over or was not opened since, removing the app ends the app's own programs and leaves that installation as it is.
+
+`lithium uninstall` under the Mac app removes what the app set up, the login service and the `lithium` link, and the data it removes for any installation, with the same prompts. It leaves the app itself and ends by saying to move it to the Trash. Opening the app again sets Lithium up again. The app carries its programs as one, so `--tui` and `--desktop` remove nothing there.
 
 ## Running
 
@@ -322,6 +340,7 @@ Only one daemon at a time may use a home directory, `~/.lithium` by default:
     left-<pid>.json             temporary draft handoff while reopening after an update
   worktrees/                    Git worktrees created by the daemon
   versions/                     installed packages when managed by install.sh
+  replaced/                     Mac apps an update replaced, until nothing runs from them
   scratch/                      folders for threads started without a project
 ```
 
@@ -341,17 +360,33 @@ Environment variables:
 
 A daemon run as a login service reads `LITHIUM_*` from the service definition, not your shell.
 
-Open Settings with `Leader s s` and type to search sections and settings.
+Open Settings with `Leader s s`. Type to search pages, machines, settings and menu options. Use `Enter` to open a dropdown and confirm a choice, or `Esc` to cancel.
+
+| Destination | Settings |
+| --- | --- |
+| This machine | Interface, Keybindings and the machine settings below |
+| Remote machines | Select a machine for Providers, Accounts, Proxies, Thread defaults, Installed skills, Updates and Connection & startup. Use the machine menu or `M` to switch machines. |
+| Group | Members & roles, Group updates, Interface defaults, Skills library, Account overview and Linear |
+| Workspace | Projects, Scheduled tasks and Archive |
 
 ![The Interface section shows the current value of each preference and whether it comes from the group, a preset or a machine override](SETTINGS.svg)
 
 ### Theme
 
-In **Settings > Interface > Theme**, the default depends on the app. **Desktop** follows your system's appearance, switching between Lithium's [light](PALETTE-LIGHT.png) and [dark](PALETTE-DARK.png) palettes. **Terminal** uses the colors your terminal reports and leaves its background visible. If it reports no colors, Lithium falls back to the dark palette. Where available, **Omarchy** follows theme changes in both apps.
+Choose a theme in **Settings > This machine > Interface > Theme**. Both apps remember the same choice on this machine.
+
+| Theme | Colors |
+| --- | --- |
+| Light mode | Lithium’s [light palette](PALETTE-LIGHT.png) at all times |
+| Dark mode | Lithium’s [dark palette](PALETTE-DARK.png) at all times |
+| System (default) | Lithium’s colors, switching between light and dark with the desktop or terminal |
+| Omarchy | The full Omarchy palette, updated as you change themes. Available where Omarchy publishes a theme. |
+
+In System, the terminal interface follows Omarchy’s light or dark mode when available. Otherwise it uses the background your terminal reports to tell light from dark. If the terminal reports none, Lithium uses dark mode.
 
 ### Shared preferences
 
-In a group, preferences resolve from most specific to least: machine override, then named preset, then group default. Change them in **Settings > Interface** or with `lithium preferences`:
+In a group, preferences resolve from most specific to least: machine override, then named preset, then group default. Use **Settings > This machine > Interface** for the preset and overrides. Reset an override to inherit the value again. Change shared values under **Settings > Group > Interface defaults**. The `lithium preferences` command accepts these keys.
 
 | Setting | Key | Values |
 | --- | --- | --- |
@@ -380,11 +415,11 @@ lithium preferences reset <key>
 - **Private file sharing.** Under **Settings > Projects**, select a project and open **Environment** to sync untracked, Git-ignored regular files up to 1 MiB between participating checkouts over encrypted links. Lithium copies selected files into new worktrees before running setup.
 - **Project secrets.** When you enter a secret in the masked dialog, Lithium writes it to a Git-ignored `.env`, `.env.*`, or `.dev.vars` file without putting it in chat history or logs. Any command or agent with file access can still read that file.
 - **Scheduled tasks.** Minimum interval under **Settings > Scheduled tasks** is 1 minute, or `60000` ms.
-- **Linear.** Connect once for the full members of a group with a personal API key under **Settings > Linear**, then open Issues with `Leader p i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
+- **Linear.** Connect once for the full members of a group with a personal API key under **Settings > Group > Linear**, then open Issues with `Leader p i` and press `t` to choose teams for a project. Checkouts match across machines by primary Git remote.
 
 ### Agent configuration
 
-Management starts off. Turn it on in **Settings > Skills & Instructions** to link one shared library of global instructions and personal skills across harnesses and machines.
+Management starts off. Open **Installed skills** on a machine to manage its library of global instructions and personal skills. Use **Settings > Group > Skills library** to choose a source and share it across machines.
 
 The hub keeps a private copy of every shared skill, the shared global file and supporting documents. Its local selections control which files it uses. Members send and receive updates through the hub and keep working on local copies while it is offline. Moving the hub transfers the shared library.
 
@@ -417,7 +452,7 @@ Press `Leader a u`, type `/usage`, or click **Usage** to view live provider limi
 
 ## Keys
 
-Both apps use the same keys. You can reach every command in three steps. The leader is `Ctrl+Space` on Linux and Windows and `Ctrl+X` on macOS. Press and release the leader, press the thing's letter, then the action's. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Keys pressed without a pause run at once and show nothing. Search, the command palette and switching threads and projects also have direct shortcuts. You can [bind your own](#custom-keybindings) for any command.
+Both apps use the same keys. Press and release the leader, `Ctrl+Space` on Linux and Windows or `Ctrl+X` on macOS, to explore shortcuts. Press `k` to search the guide, or choose a category and then an action. For example, `Leader p d` removes a project and `Leader t r` renames a thread. Keys pressed without a pause run at once and show nothing. Search, the command palette and switching threads and projects also have direct shortcuts. You can [bind your own](#custom-keybindings) for any command.
 
 An input method that claims `Ctrl+Space` for itself, as fcitx5 does unless told otherwise, takes the key before either app sees it. Free the key there, or [set another leader](#custom-keybindings).
 
@@ -434,13 +469,13 @@ An input method that claims `Ctrl+Space` for itself, as fcitx5 does unless told 
 | `f` | Find | Universal search, commands, and find in the thread or file |
 | `s` | Settings | Settings, keys, updates, pairing and quitting |
 
-Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. In the desktop app a click on a row presses its key, and a click beside the list cancels. Actions shared by several things have the same letter under each: `n` new, `r` rename, `d` delete, `j` next and `k` previous. `Leader w r` starts resizing: the arrows move the pane's edge, `Enter` keeps the size and `Esc` puts it back.
+Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. Click a single shortcut to run it, the page count to turn the page, or outside the menu to cancel. Shared actions use the same letter in each category, including `n` for new, `r` for rename, `d` for delete, `j` for next and `k` for previous. `Leader w r` starts resizing. The arrows move the pane's edge one step, or five with `Shift`. `Enter` keeps the size and `Esc` restores it.
 
-The desktop app shows each list as a panel over its window. This is a thread's list, and the [first list](SHORTCUTS-DESKTOP.png) names the things.
+The desktop app shows each list as a panel over its window. The [first list](SHORTCUTS-DESKTOP.png) shows categories, the guide and direct keys for commands and search where they work. Choosing Thread opens the actions for that thread.
 
 ![The desktop app lists a thread's actions under the thread's name, each beside its letter](SHORTCUTS-DESKTOP-THREAD.png)
 
-Movement keys work directly. `Alt+Arrow` gives the keys to the pane or column on that side, `Ctrl+Alt+Arrow` moves the pane's edge, and `Shift+PageUp`, `Shift+PageDown`, `Ctrl+Shift+Home` and `Ctrl+Shift+End` scroll an embedded terminal's history. The first two are also in the pane's list. The bottom line names the keys for moving, editing or choosing in the current view, including the arrows, `PageUp`, `PageDown`, `Enter`, `Esc`, `Tab`, paste with `Ctrl+V`, and `/` to search in an empty pane. The desktop app's text fields also copy and cut with `Ctrl+C` and `Ctrl+X`.
+Movement keys work directly. `Alt+Arrow` gives the keys to the pane or column on that side, `Ctrl+Alt+Arrow` moves the pane's edge, and `Shift+PageUp`, `Shift+PageDown`, `Ctrl+Shift+Home` and `Ctrl+Shift+End` scroll an embedded terminal's history. The first two are also in the pane's list. Open **Keyboard shortcuts** with `Leader k` or `Leader s k` to search by key or action. The keys for the current view come first. In an empty pane, `/` searches the available contents. The desktop app's text fields also copy and cut with `Ctrl+C` and `Ctrl+X`.
 
 `Alt+K` or `Alt+PageUp` moves to the previous thread. `Alt+J` or `Alt+PageDown` moves to the next. Both directions cross project boundaries. Add `Ctrl` to any of these shortcuts to switch projects and resume the last thread you visited there.
 
@@ -448,7 +483,7 @@ An embedded shell keeps every key except the leader and the keys for moving betw
 
 `Ctrl+P` or `Leader f f` searches commands, projects, threads and messages. `Ctrl+K` or `Leader f c` opens the command palette, the same as typing `>` in search. The terminal interface lists actions for the selected thread, project or pane first. `Leader p p` chooses a project. It moves an unstarted draft with its contents or resumes the last thread you visited in the project. Use `Leader t n` to start a new thread.
 
-Thread and project actions act on the open conversation or its project. While the projects list has focus, a thread's actions act on the highlighted thread, and a project's on the highlighted project or the project the highlighted thread is in. A thread's action is unavailable on a project row. Press `Leader s k` for the key guide.
+Thread and project actions act on the open conversation or its project. While the projects list has focus, a thread's actions act on the highlighted thread, and a project's on the highlighted project or the project the highlighted thread is in. A thread's action is unavailable on a project row.
 
 Insert a newline in the message box with `Shift+Enter`, or `Ctrl+J` in the terminal. While editing a waiting message or answering an agent question, `Ctrl+G` discards the edit or stops the turn.
 
@@ -555,7 +590,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Search commands | `commandPalette.commands` | `Leader f c` | `Ctrl+K` | Anywhere (direct shortcut outside embedded terminals) |
 | Find in current thread or file | `chat.find` | `Leader f t` | None | Page, agent or side chat pane, file viewer, list |
 | Open settings | `settings.open` | `Leader s s` | None | Workspace |
-| Show keys | `keybindings.toggle` | `Leader s k` | None | Workspace |
+| Keyboard shortcuts | `keybindings.toggle` | `Leader k` or `Leader s k` | None | Anywhere |
 | Check for updates | `settings.updates` | `Leader s u` | None | Workspace |
 | Pair a machine | `machines.pair` | `Leader s p` | None | Page and list |
 | Form a group | `machines.formGroup` | `Leader s f` | None | Page and list |
@@ -569,7 +604,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 
 ### Custom keybindings
 
-Put a JSON array in `userdata/keybindings.json`. The terminal interface and the desktop app read the same file, so a rule holds in both. The terminal interface reloads changes within a second, and the desktop app when its window next takes the focus. Invalid rules are skipped without warning, so check the key guide at `Leader s k` to verify.
+Put a JSON array in `userdata/keybindings.json`. The terminal interface and the desktop app read the same file, so a rule holds in both. The terminal interface reloads changes within a second, and the desktop app when its window next takes the focus. Invalid rules are skipped without warning, so check **Keyboard shortcuts** at `Leader k` to verify.
 
 ```json
 [
@@ -592,11 +627,11 @@ Put a JSON array in `userdata/keybindings.json`. The terminal interface and the 
 
 ## Running as a service
 
-Toggle **Start server at login** for this machine or a reachable group member in **Settings > Machines**, or manage the service from the command line:
+Choose the machine in Settings and toggle **Start server at login** under **Connection & startup**, or manage the service from the command line:
 
 ```sh
 lithium service install [--kind (controller | worker | both)]
-lithium service install --keep-settings
+lithium service install --keep-settings [--keep-work]
 lithium service restart
 lithium service uninstall
 ```
@@ -607,7 +642,7 @@ lithium service uninstall
 | macOS | `~/Library/LaunchAgents/lithiumd.plist` | `~/Library/Logs/lithiumd.log` |
 
 - The service starts `lithiumd --login` so it takes your login shell's `PATH`, and restarts 5 seconds after an unexpected exit.
-- `install` records `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from the shell where you run it, dropping any that are unset. Run `install` again with every variable you want to keep, or pass `--keep-settings` to take over an existing service file without changing its settings or login startup state.
+- `install` records `LITHIUM_LISTEN`, `LITHIUM_HOME`, `LITHIUM_SOCKET`, and `LITHIUM_SERVICE` from the shell where you run it, dropping any that are unset. Run `install` again with every variable you want to keep, or pass `--keep-settings` to take over an existing service file without changing its settings or login startup state. With `--keep-work` after it, a service that starts at login is left as it is, and the command fails, while its daemon has turns or terminal processes running.
 - On a fresh machine with Tailscale installed, `install --kind <kind>` enables Tailscale pairing requests. A group member keeps the role assigned by the hub.
 - `restart` ends running turns and thread terminal processes.
 - On macOS, run `lithium service install` from your own terminal, not through an agent. launchd unloads the running daemon before loading the updated plist.
@@ -616,7 +651,7 @@ lithium service uninstall
 
 Connect only your own machines. A full member (Controller or Both) can open conversations, files, and terminals on other members and run agents with the accounts signed in there. Treat a full member as trusted with the entire group. Letting someone else use your account can break its provider's terms.
 
-Manage machines in **Settings > Machines** or with `lithium pair`:
+Manage machines in **Settings > Group > Members & roles** or with `lithium pair`:
 
 ```
 lithium pair --allow <name> [--as <kind>]
@@ -646,26 +681,26 @@ One full machine is the hub. It alone decides who is a member and what kind each
 
 **Adding a machine.** A one-use invitation grants Worker access by default. Choose another role on the inviting full machine if you trust the new device with the whole group. For example, `lithium pair --allow Laptop --as controller` allows a laptop to open work on other machines. Keep the link private. It lasts five minutes. Paste it in the app to keep the code out of your shell history. When joining by code, link or Tailscale, append `--kind <kind>` to require that role. A different approval stops the join. Pairing never changes an existing member’s role.
 
-**Tailscale requests.** Leave the request open for up to five minutes. In **Settings > Machines** on any connected Controller or machine set to Both in the group, match the request number and approve the device and role. If the other machine is standalone, approve there. Pairing finishes automatically. To withdraw a pending request, press Esc in the app or Ctrl+C in the terminal running the command.
+**Tailscale requests.** Leave the request open for up to five minutes. In **Settings > Group > Members & roles** on any connected Controller or machine set to Both in the group, match the request number and approve the device and role. If the other machine is standalone, approve there. Pairing finishes automatically. To withdraw a pending request, press Esc in the app or Ctrl+C in the terminal running the command.
 
 **A headless machine.** From any full member of the group, or on the standalone machine receiving an invitation, run `lithiumd pair --requests`, check the device and request number, and run `lithiumd pair --approve <id>`. A device asking to join gets Worker access unless you add `--as controller` or `--as both`. When a full machine invites this one into its group, the request names the role offered here, and approving it accepts that role. You can also issue a link with `lithiumd pair --allow <name> [--as <kind>]`. The first hub must be a full machine that listens for connections. To approve an existing Worker as a full member, run `lithiumd pair --kind both --of <name>` from a full machine. Use `controller` for a machine that only sends work.
 
 **Upgrading an existing group.** This version changes how machines recognize each other, so a machine that has it and one that does not exchange nothing. Pairings, kinds and local work carry over, and nothing waits for a review.
 
 1. Let delegated tasks finish and collect their results. An older parent can lose contact when its child upgrades. Finish any hub transfer.
-2. From the existing app, open **Settings > Updates**, check **All machines** for updates and choose **All machines** under **Install updates** while the machines still run compatible versions. It updates reachable members before the local machine. If you already upgraded, update any remaining older machines locally or over SSH. An upgraded daemon cannot manage an earlier one. Until a machine is updated, the others send it nothing. **Settings > Machines** and `lithiumd pair --hub` name it on the hub, or on each member when the hub is the one still to update.
-3. Check each machine's kind in **Settings > Machines**. Earlier versions let each machine choose its own kind and trusted every member alike. The hub now holds the kind each machine last gave, and changes one only when a full member asks. A hub that was a Worker becomes Both, because the machine that decides every kind is a full member. To keep that machine a Worker, transfer the hub to another full machine first.
+2. From the existing app, open **Settings > Updates**, check **All machines** for updates and choose **All machines** under **Install updates** while the machines still run compatible versions. It updates reachable members before the local machine. If you already upgraded, update any remaining older machines locally or over SSH. An upgraded daemon cannot manage an earlier one. Until a machine is updated, the others send it nothing. **Settings > Group > Members & roles** and `lithiumd pair --hub` name it on the hub, or on each member when the hub is the one still to update.
+3. Check each machine's kind in **Settings > Group > Members & roles**. Earlier versions let each machine choose its own kind and trusted every member alike. The hub now holds the kind each machine last gave, and changes one only when a full member asks. A hub that was a Worker becomes Both, because the machine that decides every kind is a full member. To keep that machine a Worker, transfer the hub to another full machine first.
 4. Earlier versions gave every member the Linear key. If the group has a Worker, revoke the key in Linear and connect a new one on a full member.
 
 **How a kind is enforced.** Each machine holds every other member to the kind the hub last gave it, whatever that member says of itself. A machine refuses a Worker every group request but the few a Worker needs, checks the kind of whoever opens each stream on a work connection, and takes its own kind from the hub. The hub introduces and passes on requests for full members only.
 
 **While the hub is offline.** Only the hub can change membership or kinds, and no machine takes over automatically. A machine acts on what the hub last told it. One that cannot reach the hub keeps serving a machine the hub has since demoted or removed on a connection already open between them, until it reaches the hub again. New connections need the hub.
 
-**After a demotion.** The hub ends its work connections with the demoted machine at once. Each other machine ends its own, and the demoted machine ends all of its own, as soon as the hub tells it. A full member that delegates to it afterwards opens a new one. A demotion cannot erase copies of data a full member already received. Where the group shares a Linear key, **Settings > Machines** asks you to replace it: revoke the old key in Linear and connect a new one in Lithium.
+**After a demotion.** The hub ends its work connections with the demoted machine at once. Each other machine ends its own, and the demoted machine ends all of its own, as soon as the hub tells it. A full member that delegates to it afterwards opens a new one. A demotion cannot erase copies of data a full member already received. Where the group shares a Linear key, **Settings > Group > Members & roles** asks you to replace it: revoke the old key in Linear and connect a new one in Lithium.
 
-**After restoring a backup.** A hub restored from a backup brings back the members and kinds of that backup, and the group follows it. A demotion or removal made since then is undone. When a full member reconnects with a newer copy of the group than the hub holds, the hub says so in **Settings > Machines** and `lithiumd pair --hub` until its daemon restarts. Check each machine's kind and remove any machine that no longer belongs.
+**After restoring a backup.** A hub restored from a backup brings back the members and kinds of that backup, and the group follows it. A demotion or removal made since then is undone. When a full member reconnects with a newer copy of the group than the hub holds, the hub says so in **Settings > Group > Members & roles** and `lithiumd pair --hub` until its daemon restarts. Check each machine's kind and remove any machine that no longer belongs.
 
-Remote updates, startup at login, machine kind, and **Skills & Instructions** go through the hub. You can manage a machine that connects out to the hub even if it has no listening address. Each machine along the way checks membership, its own switches, and that the request came from a full member. With the hub offline, you can still check for updates and change local settings on each machine.
+Remote updates, startup at login, machine roles and skill management go through the hub. You can manage a machine that connects out to the hub even if it has no listening address. Each machine along the way checks membership, its own switches, and that the request came from a full member. With the hub offline, you can still check for updates and change local settings on each machine.
 
 ### What a machine is for
 
@@ -677,7 +712,7 @@ A machine's kind governs where projects live and where work runs:
 | `controller` | No; opens remote projects | No | Yes |
 | `worker` | No; delegated tasks only | Yes | No |
 
-A full member can request a change in **Settings > Machines** or with `lithium pair --kind <kind> [--of <name>]`. Transfer the hub to another full machine before making it a Worker. Workers cannot promote themselves, change group settings, publish instructions or skills, or receive the Linear key. They receive their own work, assigned materials, and the list of the group's machines with their kinds and addresses. They do not receive other members' thread listings. Include any required issue context in the delegated task and make Linear updates from a full member.
+A full member can request a change in **Settings > Group > Members & roles** or with `lithium pair --kind <kind> [--of <name>]`. Transfer the hub to another full machine before making it a Worker. Workers cannot promote themselves, change group settings, publish instructions or skills, or receive the Linear key. They receive their own work, assigned materials, and the list of the group's machines with their kinds and addresses. They do not receive other members' thread listings. Include any required issue context in the delegated task and make Linear updates from a full member.
 
 ### How a machine can be reached
 
@@ -692,11 +727,11 @@ Listening addresses:
 - **Local network.** Off by default. Enable with `lithium pair --lan on` or when creating a LAN link in the app. Lithium never scans or broadcasts on the LAN.
 - **Explicit override.** Set `LITHIUM_LISTEN` to a space- or comma-separated list of `<ip>:<port>`, `tailscale[:<port>]`, or `lan[:<port>]`, defaulting to port `7300`. An empty `LITHIUM_LISTEN` also disables Tailscale discovery.
 
-If pairing fails, check four things: `lithiumd` is running on both machines, firewalls allow TCP port `7300` or the address under **Settings > Machines**, the hub is reachable, and both machines run compatible versions on the same channel under **Settings > Updates**.
+If pairing fails, check four things: `lithiumd` is running on both machines, firewalls allow TCP port `7300` or the address under **This machine > Connection & startup**, the hub is reachable, and both machines run compatible versions on the same channel under **Settings > Group > Group updates**.
 
 ### Moving or replacing the hub
 
-- **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Machines** or run `lithiumd pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
+- **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Group > Members & roles** or run `lithiumd pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
 - **Permanent loss.** On one surviving full member that accepts connections, run `lithium pair --recover-hub --confirm` to create a replacement group from its last confirmed state. For each other machine, including a returning former hub, run `lithium pair --allow <name>` on the new hub and `lithium pair --join-replacement <hub-name> <pairing-link>` on the returning machine. On a headless machine, use `lithiumd pair` with the same options for all three steps.
 
 ## Working on Lithium
@@ -738,7 +773,7 @@ bin/package lithium 0.30.0         # single package archive
 Supported targets are `linux-x64`, `linux-arm64`, `macos-arm64`, and a combined archive for `windows-x64`.
 
 - **Crate notices.** `bin/crate-notices` reads Cargo compiler-artifact JSON on stdin, collects third-party notices offline, and emits MPL source locations automatically from `Cargo.toml` and `.cargo_vcs_info.json`. When a crate omits its top-level license file, add it at `licenses/<crate>-<version>` with the upstream source URL on line 1.
-- **macOS signing and notarization.** `bin/package` wraps `lithiumd` inside `lib/Lithium.app` so macOS keeps folder permissions across upgrades and shows **Lithium** in Login Items. Set `LITHIUM_MAC_SIGN_IDENTITY` to sign with a Developer ID instead of ad hoc, and optionally set `LITHIUM_MAC_NOTARY_PROFILE` to an `xcrun notarytool` keychain profile.
+- **macOS signing and notarization.** `bin/package` wraps `lithiumd` inside `lib/Lithium.app` so macOS keeps folder permissions across upgrades and shows **Lithium** in Login Items. `bin/archive`, which every package ends with, signs each library, each program in a `bin` folder, and each app it finds in the package, an app inside another first. Set `LITHIUM_MAC_SIGN_IDENTITY` to sign with a Developer ID instead of ad hoc, and optionally set `LITHIUM_MAC_NOTARY_PROFILE` to an `xcrun notarytool` keychain profile. A notarized app at the top of its package has its ticket stapled to it. For the Mac's desktop download it also makes the disk image, signed and notarized in its own right and stapled.
 
 ### Checking
 
@@ -752,7 +787,7 @@ GitHub Actions runs `bin/check` on pull requests and pushes to `dev` and `main`,
 
 ### The desktop app
 
-`apps/gui` requires Rust `1.100` or newer, recorded as `rust-version` in `apps/gui/Cargo.toml`. On Linux, building GPUI requires development headers for `xkbcommon`, `xcb`, Wayland, `fontconfig`, and FreeType.
+`apps/gui` requires Rust `1.100` or newer, recorded as `rust-version` in `apps/gui/Cargo.toml`. On Linux, building GPUI requires development headers for `xkbcommon`, `xcb`, Wayland, `fontconfig`, and FreeType. On macOS, it requires Xcode with its Metal Toolchain component, which `xcodebuild -downloadComponent MetalToolchain` adds.
 
 Put that toolchain's `cargo` first on `PATH`:
 
@@ -762,7 +797,78 @@ bin/check-gui                              # format, clippy, build, tests, crate
 bin/package-gui 0.30.0                     # build target/dist/lithium-gui-<version>-<platform>.tar.gz
 ```
 
-On Linux, `bin/check-gui` drives the app in a headless Wayland session using `sway` or nested Hyprland, `wtype`, and isolated `dbus-daemon` and `dbus-monitor` processes, failing on disallowed file or bus access. CI runs it in `.github/workflows/check-gui.yml` when `apps/gui` or shared crates change.
+On Linux, `bin/check-gui` drives the app in a headless Wayland session using `sway` or nested Hyprland, `wtype`, and isolated `dbus-daemon` and `dbus-monitor` processes, failing on disallowed file or bus access. CI runs it in `.github/workflows/check-gui.yml` on Linux and on macOS when `apps/gui` or shared crates change.
+
+On macOS on Apple silicon, `bin/package-gui` builds the app as `Lithium.app`, identifier `null.lithium.desktop`, signed as `bin/package` signs. The package holds the app and a link to its program:
+
+```text
+lithium-gui-<version>-macos-arm64/
+  bin/lithium-gui -> ../Lithium.app/Contents/MacOS/lithium-gui
+  Lithium.app/Contents/
+    Info.plist
+    MacOS/lithium-gui
+    Frameworks/libopentui.dylib
+    Resources/Lithium.icns
+    Resources/LICENSE.md
+    Resources/licenses/          # Rust, Inter
+    Resources/opentui/           # OpenTUI's licenses and FFmpeg source notice
+```
+
+That app alone connects to a daemon already on the Mac. To replace OpenTUI's library, swap `Frameworks/libopentui.dylib` and sign the app again with `codesign --force --sign - --entitlements bin/package.entitlements Lithium.app`.
+
+`bin/mac-app` builds the whole of Lithium for a Mac as one `Lithium.app`, from the three packages unpacked, and signs it as `bin/package` signs. It writes the Mac's desktop download to `target/dist` twice, each with its `.sha256`: `lithium-desktop-macos-arm64.tar.gz` holds the app alone, and `lithium-desktop-macos-arm64.dmg` is a disk image named Lithium that holds the app beside a link to `/Applications`, and opens as a window with the app on the left, the Applications folder on the right and an arrow from one to the other.
+
+```sh
+bin/mac-app <lithium-gui package> <lithiumd package> <lithium package> [<components file>]
+```
+
+The app is the desktop app's own, with the other two packages in `Contents/Resources`, laid out as the install script lays out a version set:
+
+```text
+lithium-desktop-macos-arm64/
+  Lithium.app/Contents/
+    MacOS/lithium-gui
+    Frameworks/libopentui.dylib
+    Resources/
+      bin/lithium
+      bin/lithiumd -> ../lib/Lithium.app/Contents/MacOS/lithiumd
+      bin/lithium-gui -> ../../MacOS/lithium-gui
+      lib/Lithium.app/           # the daemon's app, null.lithium
+      lib/opentui/               # the terminal interface's library and its notices
+      licenses/lithiumd/
+      licenses/lithium/
+      install.sh
+      components                 # the packages the app carries
+      in-use
+```
+
+An installation in such an app belongs to the app, as others belong to the install script or to mise. Each time it opens, the app sets itself up with no question asked, by running `install.sh app` from `Contents/Resources`:
+
+- It links `lithium` into `~/.local/bin`, or `LITHIUM_INSTALL_BIN_DIR`, pointing into the app. A link that leads nowhere is replaced. Anything else named `lithium` there stays. It changes no shell startup file: `lithium doctor` gives the line to add where that directory is not on `PATH`.
+- Where there is no login service, it installs one that starts the daemon inside the app, as `lithium service install` does, so the first open starts the daemon now and at login.
+- Where the service's program is gone, as after the app is moved, it takes the service over with `lithium service install --keep-settings --keep-work`. A daemon with running work keeps the service as it is until an open that finds it idle.
+- A service whose program is still there stays as it is, on or off at login.
+- Where the install script's folders or mise hold Lithium, it moves the installation into the app first, as the install script moves one between those two. The copy that holds it says what its removal would end, then removes itself with `lithium uninstall --keep-service`, which stops its daemon, and the service it leaves is taken over with its settings, on or off at login and listening where it was. Lithium's home, with its threads and settings and the machine's place in its group, is not touched. macOS privacy permissions granted to the older daemon do not carry over to the app's.
+
+Nobody is asked where the move ends no work: no daemon is running, or it has no running turn and no thread terminal process. Where it would end some, `install.sh app` changes nothing, prints what would end and exits with status 3, and the app asks in its window, naming what ends. **Move** runs it again with `--migrate`. **Not now** leaves everything as it is, the app works with the daemon that is running, and it asks again when it is next opened. The app links to no daemon until this is settled, so two daemons never serve one home.
+
+The app goes on working with what is installed, and says in its window what to do, where it cannot take the installation over: the older combined package, which cannot hand itself over, so run the install command once and open the app again; a daemon newer than the app's, as a move takes no program back, so replace the app with a newer one; a copy from before `--keep-service`, so update it first; and mise's installation where the app cannot find `mise` on its `PATH`, in `~/.local/bin` or in `/opt/homebrew/bin`. Each is checked before anything is stopped. A move that stops part way is finished by opening the app again. Until then the app's daemon serves when the app opens, since a login service whose program is gone starts nothing.
+
+An open that finds all of this in place changes nothing. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings [update the app whole](#upgrading), by `install.sh app plan` and `install.sh app upgrade` from the same folder, and only an app whose `components` is a release's can be updated, so a build without one stays as it is. Moving the app to the Trash [removes it](#uninstalling), and `lithium uninstall` removes what it set up. Given a release's `components` file for `macos-arm64`, `bin/mac-app` checks that its rows describe the three packages and makes it the app's record. Without one, `components` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
+
+Opened from its disk image, or from where macOS runs a download that Finder has not moved, the app only says that it must be moved to the Applications folder. It tells either by the volume being read-only.
+
+The app's Mac icon is `apps/gui/macos/Lithium.icns`, built from the master drawing `Lithium.svg` beside it: the logo's tile as an 824-point rounded square on a 1024-point canvas, which is Apple's icon grid. After changing the master, rebuild the icon on a Mac and commit both:
+
+```sh
+bin/mac-icon
+```
+
+The disk image's window is `apps/gui/macos/DiskImage.DS_Store`, the file in which Finder keeps a folder's layout, and `DiskImage.tiff`, the picture behind the icons. `bin/archive` copies them into the image as `.DS_Store` and `.background/background.tiff`, which Finder hides. Both are built from the drawing `DiskImage.svg` beside them, whose size is the window's, and from the icon size and the two icons' places at the top of `bin/mac-disk-image`. The picture is a middle grey, over which the icons' names read whether Finder writes them dark or light. After changing either, rebuild on a Mac and commit all three:
+
+```sh
+bin/mac-disk-image
+```
 
 `lithium-gui launcher install` writes `applications/lithium-gui.desktop` and the app icons under `icons/hicolor/` in `$XDG_DATA_HOME` (default `~/.local/share`). The entry points to the path the command was run through. `lithium-gui launcher uninstall` removes the entry and its icons when it still points to this binary.
 
@@ -772,7 +878,7 @@ The app's look lives in two files. [`apps/gui/src/look.rs`](../apps/gui/src/look
 
 A dialog floats as a confirmation does. The shell stands it on the floating surface, with its keys as that surface's foot, and keeps it clear of the window's edges, so in a small window its list shrinks and scrolls between a bar and a foot that stay put. [`apps/gui/src/dialog.rs`](../apps/gui/src/dialog.rs) holds what dialogs share inside that surface: the bar that titles one, the field that finds among its rows, and its headings, the rule between its groups, rows, and notes. A picture shown large covers the window instead.
 
-The app carries its typeface, Inter, as static files in `apps/gui/fonts/inter`, beside its license and a `SOURCES.md` naming the release they came from. The files are compiled into the program, so no font is fetched or installed, and `bin/package-gui` ships the license as `lib/lithium-gui/licenses/Inter`. Monospace text uses the system's monospace font. Icons are Lucide's. The build takes the files that `apps/gui/src/parts/icons.rs` names from the `gpui-kit-assets` crate, so only those are in the program, and Lucide's license ships with the other crate notices.
+The app carries its typeface, Inter, as static files in `apps/gui/fonts/inter`, beside its license and a `SOURCES.md` naming the release they came from. The files are compiled into the program, so no font is fetched or installed, and `bin/package-gui` ships the license as `licenses/Inter`, under `lib/lithium-gui` on Linux and the app's `Contents/Resources` on macOS. Monospace text uses the system's monospace font. Icons are Lucide's. The build takes the files that `apps/gui/src/parts/icons.rs` names from the `gpui-kit-assets` crate, so only those are in the program, and Lucide's license ships with the other crate notices.
 
 ### Measuring
 
@@ -807,7 +913,20 @@ Each release publishes a complete collection tagged `dev-YYYY-MM-DD.N` or `stabl
 
 - **Versioning.** Source builds report `0.0.0`. For each package, compare its minor line in `workspace.metadata.release-lines` in [Cargo.toml](../Cargo.toml) with the latest Stable release. Keep the Stable line for fixes alone. Advance it once for the first feature or breaking change since Stable. Keep that line for all further Dev builds until the next Stable release. `bin/next-version` calculates each package's next Stable patch or Dev `-build.<number>` version.
 - **Dev schedule.** [Release](../.github/workflows/release.yml) runs from `main` at 6 AM and 6 PM Pacific on the latest passing `dev` push, or on demand from **Actions > Release > Run workflow**.
-- **Stable.** Merging `dev` into `main` triggers Release after Check passes whenever `AUTOMATIC_RELEASES` is `true`.
+- **Stable.** Merging `dev` into `main` triggers Release after Check passes whenever `AUTOMATIC_RELEASES` is `true`. Promote a commit that a Dev release already holds. The Dev channel takes only Dev releases, and none is planned while `dev` holds nothing that Stable lacks, so promoting a commit ahead of the last Dev release leaves that channel behind Stable until `dev` next changes.
+- **Mac desktop app.** `const publishMacDesktop = true;` in [bin/next-version](../bin/next-version) puts `lithium-gui` for `macos-arm64` in every release's plan, and with it the package, its inventory row, both downloads and their line in the notes. Changing that one line to `false` keeps them out, from the first release planned after the change reaches `main`, whose tooling plans every release. A check plans the Mac app whatever the switch says, so a pull request's dry run and `bin/next-version check HEAD` build and check its files.
+
+With the switch on, a release holds these for the Mac:
+
+| File | What it is |
+| --- | --- |
+| `lithium-gui-<version>-macos-arm64.tar.gz` | The desktop app's package, with a `lithium-gui` row for `macos-arm64` in `components` |
+| `lithium-desktop-macos-arm64.tar.gz` | `lithium-desktop-macos-arm64/Lithium.app`, the whole app, signed, notarized and stapled, which an installed app updates itself from |
+| `lithium-desktop-macos-arm64.dmg` | The disk image for a person, signed, notarized and stapled, holding the same app |
+
+Each has a `.sha256` beside it. Both downloads are made anew for every release, because the app's `Contents/Resources/components` is that release's record: the header of the release's `components` and its three `macos-arm64` rows, byte for byte. The first release with the switch on builds `lithium-gui` for every platform under a new version, as the release before it has no Mac archive to carry forward.
+
+The `package` job on macOS builds the app with `bin/mac-app` from the three tested packages and checks it in `bin/release-files check`: the app's signature, its three programs, its record, and that opening it, as `install.sh app`, links the command and registers the daemon under a service name of the check's own, which it then removes. The `sign` job runs no program from the app. It writes the record again with `bin/release-files record files macos-arm64`, as signing changes the digests of the changed packages' archives, and `bin/archive` then signs, notarizes and staples the app and its disk image.
 
 #### Setting up automatic releases
 
@@ -828,8 +947,8 @@ Turn off `AUTOMATIC_RELEASES` before merging into `main`, then wait for Check to
 1. Start from a clean checkout of the checked merge commit and run `git fetch origin --tags`. Set `stable=$(gh release view --json tagName --jq .tagName)` and download its inventory with `gh release download "$stable" --pattern components --dir "$stable"`.
 2. With Rust `1.100+` on `PATH`, run `export PLAN=$(bin/next-version stable HEAD "$stable")`. Export that same `PLAN` on every build machine, set `tag=$(jq -r .tag <<< "$PLAN")`, and create `files/$tag` on each.
 3. Build from the same commit on `linux-x64`, `linux-arm64`, and `macos-arm64`, using Ubuntu 24.04 for Linux because a newer system's builds can need a newer glibc than the 2.35 step 4 allows. For each package in `.packages` matching that platform, copy the unchanged archive and `.sha256` from the previous release if `rows` is present; otherwise run `bin/package <name> <version>` or `bin/package-gui <version>`. Put all outputs in `files/$tag`.
-4. Verify on each machine with `bin/release-files check files <platform>`, which on Linux also builds and tests `lithium-desktop-<platform>.tar.gz`. Collect the three `files/$tag` folders into one checkout as `files/linux-x64`, `files/linux-arm64`, and `files/macos-arm64`.
-5. On macOS, unpack each newly built archive into an empty staging directory so it yields `<package>-<version>-macos-arm64/`. Set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE`, then run `bin/archive <unpacked-package-folder> files/signed` for each inner package folder. Verify signatures with `codesign --verify` and copy `files/signed` beside the three platform folders.
+4. Verify on each machine with `bin/release-files check files <platform>`, which also builds and tests `lithium-desktop-<platform>.tar.gz` on Linux, and on macOS once the plan holds the Mac desktop app. Collect the three `files/$tag` folders into one checkout as `files/linux-x64`, `files/linux-arm64`, and `files/macos-arm64`.
+5. On macOS, unpack each newly built archive into an empty staging directory so it yields `<package>-<version>-macos-arm64/`. Set `LITHIUM_MAC_SIGN_IDENTITY` and `LITHIUM_MAC_NOTARY_PROFILE`, then run `bin/archive <unpacked-package-folder> files/signed` for each inner package folder. Verify signatures with `codesign --verify` and copy `files/signed` beside the three platform folders. Where the plan holds the Mac desktop app, then unpack `files/macos-arm64/lithium-desktop-macos-arm64.tar.gz` the same way, run `bin/release-files record files macos-arm64 > <unpacked-folder>/Lithium.app/Contents/Resources/components`, and run `bin/archive <unpacked-folder> files/signed`, which also makes the disk image. Check both with `spctl -a -vv <unpacked-folder>/Lithium.app` and `spctl -a -vv -t open --context context:primary-signature files/signed/lithium-desktop-macos-arm64.dmg`.
 6. Run `bin/release-files assemble files > files/notes`, inspect `files/notes` and `files/$tag`, and confirm `$stable` is still the latest Stable release.
 7. Publish via a verified draft:
 

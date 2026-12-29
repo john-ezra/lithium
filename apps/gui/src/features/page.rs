@@ -5,7 +5,7 @@
 use crate::conversation::{self, Conversation};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Place, View, Word};
-use crate::home::Home;
+use crate::home::{self, Home};
 use crate::keys::{Command, Hint, KeyContext, Owner, PageLayer, entry_of};
 use crate::look::{self, UNIT};
 use crate::parts::Icon;
@@ -35,6 +35,7 @@ pub struct Page {
     updates_found: usize,
     /// How wide its bar is, as last laid out, for what the bar fits in it.
     wide: Pixels,
+    room_for_prompt: bool,
 }
 
 impl Page {
@@ -50,7 +51,8 @@ impl Page {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        let mut page = Self { focus, side_chat, home, conversation: None, updates_found: 0, wide: px(0.) };
+        let mut page =
+            Self { focus, side_chat, home, conversation: None, updates_found: 0, wide: px(0.), room_for_prompt: true };
         page.follow(window, cx);
         page
     }
@@ -188,8 +190,11 @@ impl Render for Page {
         let measure = canvas(
             move |bounds, window, cx| {
                 _ = measured.update(cx, |page, cx| {
-                    if page.wide != bounds.size.width {
+                    // A tray of attachments or a notice can leave too little room for the greeting.
+                    let fits = page.conversation.is_some() || bounds.size.height >= home::prompt_height();
+                    if page.wide != bounds.size.width || page.room_for_prompt != fits {
                         page.wide = bounds.size.width;
+                        page.room_for_prompt = fits;
                         // GPUI does not hear a notice to draw again while it draws, so it is sent once it is done.
                         cx.defer_in(window, |_, _, cx| cx.notify());
                     }
@@ -200,7 +205,7 @@ impl Render for Page {
         .absolute()
         .size_full();
         let side_chat = self.side_chat.is_some();
-        let head = div().relative().flex_none().child(measure).child(bar::bar(shown, side_chat, self.wide, window, cx));
+        let head = bar::bar(shown, side_chat, self.wide, window, cx);
         // What tells of something gone wrong is led by an icon in that tone, so that the tone alone never tells it.
         let about = about::about(self.side_chat, self.updates_found, cx).into_iter().map(|(said, tone)| match tone {
             Tone::Error => conversation::note(said, Some((Icon::Blocked, look::tone(tone, cx))), cx),
@@ -213,7 +218,8 @@ impl Render for Page {
             .then(|| look::in_lane(div().flex().flex_col().gap(UNIT).children(notes), cx).flex_none().pt(UNIT * 3.));
         let conversation = match (&self.conversation, &self.home) {
             (Some((conversation, _)), _) => Some(gpui::AnyView::from(conversation.clone())),
-            (None, home) => home.as_ref().map(|(home, _)| gpui::AnyView::from(home.clone())),
+            (None, Some((home, _))) if self.room_for_prompt => Some(gpui::AnyView::from(home.clone())),
+            _ => None,
         };
         let conversation = conversation.map(|conversation| conversation.cached(StyleRefinement::default().size_full()));
         div()
@@ -231,6 +237,6 @@ impl Render for Page {
             )
             .child(head)
             .children(notes)
-            .child(div().flex_1().min_h_0().pt(UNIT * 3.).children(conversation))
+            .child(div().relative().flex_1().min_h_0().pt(UNIT * 3.).child(measure).children(conversation))
     }
 }

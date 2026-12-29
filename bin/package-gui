@@ -1,11 +1,15 @@
 #!/bin/sh
 # Builds target/dist/lithium-gui-<version>-<platform>.tar.gz, the desktop app for this machine, with its SHA-256 beside
 # it in a file of the same name and .sha256, and publishes nothing. It needs the cargo first on PATH to be as new as the
-# app's rust-version.
+# app's rust-version. On macOS the package holds Lithium.app, signed as bin/package says.
 # bin/package-gui 0.29.0
 set -eu
 cd "$(dirname "$0")/.."
 
+# The folders the package keeps the program, OpenTUI's library and the notices in. The program finds the library's
+# from its own.
+program=bin library=lib/lithium-gui/opentui notices=lib/lithium-gui
+from_program=../$library opentui=libopentui.so
 lld=
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) platform=linux-x64 ;;
@@ -14,8 +18,15 @@ case "$(uname -s)-$(uname -m)" in
         # As in bin/package, so that the app does not need glibc 2.39.
         lld="-Clink-arg=-fuse-ld=lld -Clink-arg=-B$(rustc --print target-libdir)/../bin/gcc-ld"
         ;;
+    Darwin-arm64)
+        platform=macos-arm64
+        contents=Lithium.app/Contents
+        # Code signing takes whatever lies in Frameworks for code, so the library's notices are kept apart from it.
+        program=$contents/MacOS library=$contents/Frameworks notices=$contents/Resources
+        from_program=../Frameworks opentui=libopentui.dylib
+        ;;
     *)
-        echo "package-gui: the desktop app is packaged for Linux only, and this is $(uname -s) $(uname -m)" >&2
+        echo "package-gui: the desktop app is packaged for Linux and for macOS on Apple silicon, and this is $(uname -s) $(uname -m)" >&2
         exit 1
         ;;
 esac
@@ -33,20 +44,58 @@ trap 'rm -rf "$work"' EXIT
 # The paths of the sources, which a panic's message and a C assertion name, are given from Cargo's home, which is in
 # the user's own, and from the repository, as the crates the app shares lie outside its workspace.
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
-(cd apps/gui && LITHIUM_OPENTUI_LIBRARY_DIR=../lib/lithium-gui/opentui \
+(cd apps/gui && LITHIUM_OPENTUI_LIBRARY_DIR=$from_program \
     RUSTFLAGS="--remap-path-prefix=$cargo_home=cargo --remap-path-prefix=$root/= $lld" \
     CFLAGS="-ffile-prefix-map=$cargo_home=cargo" \
     cargo build --profile dist --locked --message-format=json-render-diagnostics) > "$work/artifacts.jsonl"
 
-app="$work/$name"
-mkdir -p "$app/bin" "$app/lib/lithium-gui/opentui" "$app/lib/lithium-gui/licenses"
-cp "$target/dist/lithium-gui" "$app/bin/"
+package="$work/$name"
+mkdir -p "$package/bin" "$package/$program" "$package/$library" "$package/$notices/opentui" "$package/$notices/licenses"
+cp "$target/dist/lithium-gui" "$package/$program/"
 native=.native/opentui
-cp "$native/libopentui.so" "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" \
-    "$app/lib/lithium-gui/opentui/"
-test "$("$app/bin/lithium-gui" --version)" = "lithium-gui $version"
-cp LICENSE.md "$app/lib/lithium-gui/"
-bin/crate-notices < "$work/artifacts.jsonl" > "$app/lib/lithium-gui/licenses/Rust"
+cp "$native/$opentui" "$package/$library/"
+cp "$native"/LICENSE* "$native"/AUTHORS* "$native"/PATENTS* "$native/FFMPEG-SOURCE.md" "$package/$notices/opentui/"
+if [ "$platform" = macos-arm64 ]; then
+    # Rust 1.100.1's own stripper cannot start on macOS, and Cargo then leaves the symbols in with only a warning.
+    # Xcode's takes the same ones out and does nothing to a program already stripped.
+    strip "$package/$program/lithium-gui"
+    # Whatever reads a package starts its program from bin, as it does the daemon's, which is in an app as well.
+    ln -s "../$program/lithium-gui" "$package/bin/lithium-gui"
+    cp apps/gui/macos/Lithium.icns "$package/$notices/"
+    cat > "$package/$contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>null.lithium.desktop</string>
+    <key>CFBundleName</key>
+    <string>Lithium</string>
+    <key>CFBundleDisplayName</key>
+    <string>Lithium</string>
+    <key>CFBundleExecutable</key>
+    <string>lithium-gui</string>
+    <key>CFBundleIconFile</key>
+    <string>Lithium</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${version%%-*}</string>
+    <key>CFBundleVersion</key>
+    <string>${version%%-*}</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.developer-tools</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+PLIST
+fi
+test "$("$package/bin/lithium-gui" --version)" = "lithium-gui $version"
+cp LICENSE.md "$package/$notices/"
+bin/crate-notices < "$work/artifacts.jsonl" > "$package/$notices/licenses/Rust"
 # The face is in the program, and its license asks that its notice go wherever the face does.
-cp apps/gui/fonts/inter/LICENSE "$app/lib/lithium-gui/licenses/Inter"
-bin/archive "$app" "$root/target/dist"
+cp apps/gui/fonts/inter/LICENSE "$package/$notices/licenses/Inter"
+bin/archive "$package" "$root/target/dist"

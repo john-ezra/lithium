@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(super) const INSTRUCTIONS: &str = "instructions";
 pub(super) const SKILL: &str = "skills/";
@@ -273,7 +274,7 @@ impl Machines {
 
     // A roster exchange can change membership. Recheck it before every round
     // and hold it through the local read or install, never across network I/O.
-    fn library_round(&self, peer: PublicKey, remote: Option<Packet>) -> io::Result<(Packet, bool)> {
+    fn library_round(&self, peer: PublicKey, opened: Instant, remote: Option<Packet>) -> io::Result<(Packet, bool)> {
         let _writing = lock(&self.writing);
         let roster = self.roster().map_err(io::Error::other)?;
         if !self.hub_contact(&roster, peer) {
@@ -343,7 +344,7 @@ impl Machines {
         };
         packet.publication = Some(publication);
         if let Some(listing) = listing {
-            changed |= reports.record(&roster, peer, listing, hub, initial, &mut packet);
+            changed |= reports.record(&roster, peer, opened, listing, initial, &mut packet);
         }
         if worker {
             // What the other members hold and choose is theirs to know.
@@ -352,13 +353,15 @@ impl Machines {
         Ok((packet, changed))
     }
 
+    /// `opened` is when the connection that carries the packets was.
     pub(super) async fn library_packet(
         self: &Arc<Self>,
         peer: PublicKey,
+        opened: Instant,
         remote: Option<Packet>,
     ) -> Result<Packet, String> {
         let machines = self.clone();
-        let (packet, changed) = tokio::task::spawn_blocking(move || machines.library_round(peer, remote))
+        let (packet, changed) = tokio::task::spawn_blocking(move || machines.library_round(peer, opened, remote))
             .await
             .map_err(|_| "Checking the library was interrupted")?
             .map_err(|e| e.to_string())?;

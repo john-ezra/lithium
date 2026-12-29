@@ -13,11 +13,10 @@
 //! that came with the daemon knows how the tools are declared there, and is asked which channel they are declared
 //! on, to declare them on another, and to take them back.
 
-use crate::{Components, Interface, PROGRAMS, SCRIPT, components};
+use crate::{Components, Interface, PROGRAMS, SCRIPT, components, program_in};
 use lithium_protocol::canonical;
 use lithium_protocol::machines::{Channel, PackageVersion};
 use serde::Deserialize;
-use std::env::consts::EXE_SUFFIX;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -66,10 +65,6 @@ fn channel_name(channel: Channel) -> &'static str {
         Channel::Stable => "stable",
         Channel::Dev => "dev",
     }
-}
-
-fn program_in(folder: &Path, name: &str) -> PathBuf {
-    folder.join("bin").join(format!("{name}{EXE_SUFFIX}"))
 }
 
 /// The version of `tool` that mise's link leads to, where that is directly inside the tool's folder.

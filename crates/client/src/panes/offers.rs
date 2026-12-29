@@ -4,7 +4,7 @@ use super::{Companion, FileId, Panes, PullRequestId};
 use crate::agents::task_name;
 use crate::conversation::links;
 use crate::data::{Task, TerminalNumber, Thread};
-use crate::keys::{Key, Press};
+use crate::keys::{Hint, Key, Press};
 use crate::machine::ThreadAt;
 use std::collections::HashSet;
 
@@ -28,9 +28,30 @@ pub enum Aside {
 impl Aside {
     pub fn said(self) -> &'static str {
         match self {
-            Aside::Letter(said) | Aside::Kind(said) => said,
+            Aside::Letter(_) => "",
+            Aside::Kind(kind) => kind,
         }
     }
+}
+
+/// The keys specific to this pane, including just the choices that are available here.
+pub fn hints(offers: &[Offer]) -> Vec<Hint> {
+    let mut hints = vec![Hint::own("esc", "close")];
+    if !offers.is_empty() {
+        hints.extend([Hint::own("↑↓", "move"), Hint::own("enter", "choose")]);
+    }
+    for offer in offers {
+        if let Aside::Letter(key) = offer.aside {
+            let action = match offer.companion {
+                Companion::Changes => "changes",
+                Companion::Terminal(_) => "new terminal",
+                Companion::PullRequest(_) => "pull request",
+                _ => continue,
+            };
+            hints.push(Hint::own(key, action));
+        }
+    }
+    hints
 }
 
 /// What the offers are made from, as the app stands.

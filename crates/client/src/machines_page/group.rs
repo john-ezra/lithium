@@ -331,7 +331,7 @@ impl<T: Copy + Eq> MachinesPage<T> {
         }
         if !preview.can_pair {
             self.cursor = Some(Row::ByCode);
-            self.said = Some(("Use a Controller or Both. On that machine, open Settings > Machines and enable Tailscale pairing requests, or create a new pairing link.".into(), true));
+            self.said = Some(("Use a Controller or Both. On that machine, open Settings > Group > Members & roles and enable Tailscale pairing requests, or create a new pairing link.".into(), true));
             return;
         }
         if matches!(self.flow.stage, Stage::Tailscale) && !preview.over_tailscale {
@@ -411,19 +411,19 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
     pub(super) fn flow_hints(&self) -> Vec<Hint> {
         if self.flow.pending.is_some() {
-            return vec![Hint::own("esc", "cancel request")];
+            return vec![Hint::control("esc", "cancel request")];
         }
         let mut keys = Vec::new();
         if !self.busy() {
             keys.push(Hint::own("enter", if self.cursor == Some(Row::Review) { "confirm" } else { "choose" }));
             if self.flow.accepts_link() {
-                keys.push(Hint::own("p", "paste link"));
+                keys.push(Hint::control("p", "paste link"));
             }
             if matches!(self.flow.stage, Stage::Tailscale) {
-                keys.push(Hint::own("r", "check again"));
+                keys.push(Hint::control("r", "check again"));
             }
             if self.flow.offers_updates() {
-                keys.push(Hint::own("u", "updates"));
+                keys.push(Hint::control("u", "updates"));
             }
         }
         keys.extend(MOVE_KEYS.iter().cloned());
@@ -679,9 +679,9 @@ impl<T: Copy + Eq> MachinesPage<T> {
 
 fn approval_instructions(goal: PairingGoal) -> &'static str {
     if goal == PairingGoal::Join {
-        "Approve the matching request in Settings > Machines on any Controller or Both in the group."
+        "Approve the matching request in Settings > Group > Members & roles on any Controller or Both in the group."
     } else {
-        "Approve the matching request in Settings > Machines on the other machine."
+        "Approve the matching request in Settings > Group > Members & roles on the other machine."
     }
 }
 

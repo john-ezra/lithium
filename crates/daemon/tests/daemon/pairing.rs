@@ -610,15 +610,13 @@ fn only_full_members_can_review_and_approve_a_join_through_another_member() {
     let viewer = Daemon::start(&viewer, "");
     let worker = Daemon::start(&worker, "");
     let laptop = Daemon::start_asking(&joining, "", Some(&peers));
-    for (machine, name, kind) in [
-        (&entry, "entry", MachineKind::Both),
-        (&viewer, "viewer", MachineKind::Controller),
-        (&worker, "worker", MachineKind::Worker),
-    ] {
+    let add = |machine: &Daemon, name, kind| {
         let (code, address) = invite(&hub, name, kind);
         let pair = MachinesRequest::Pair { kind: Some(kind), name: "hub".into(), address, alternates: vec![], code };
         assert_eq!(machine.ask(&pair), MachinesAnswer::Done);
-    }
+    };
+    add(&entry, "entry", MachineKind::Both);
+    add(&viewer, "viewer", MachineKind::Controller);
     let kind = MachineKind::Controller;
     let mut join = laptop.answers(&MachinesRequest::PairTailnet {
         kind: Some(kind),
@@ -630,6 +628,9 @@ fn only_full_members_can_review_and_approve_a_join_through_another_member() {
     until("the controller saw the same request", || {
         viewer.requests().iter().any(|r| r.id == id && r.name == "laptop" && r.requested == Some(kind))
     });
+    // The group can gain a member while the request waits.
+    add(&worker, "worker", MachineKind::Worker);
+    until("the entry learned of the worker", || entry.members().iter().any(|m| m.name == "worker"));
     assert!(worker.requests().is_empty());
     let allow = MachinesRequest::Approve { id, kind };
     assert!(matches!(worker.ask(&allow), MachinesAnswer::Refused { .. }));
@@ -639,7 +640,8 @@ fn only_full_members_can_review_and_approve_a_join_through_another_member() {
     ));
     assert!(laptop.members().is_empty());
     assert_eq!(viewer.ask(&allow), MachinesAnswer::Done);
-    assert!(matches!(join(), MachinesAnswer::Paired { .. }));
+    let joined = join();
+    assert!(matches!(joined, MachinesAnswer::Paired { .. }), "{joined:?}");
     assert_eq!(hub.member("laptop").kind, kind);
     assert!(matches!(hub.ask(&allow), MachinesAnswer::Refused { .. }));
     until("the request disappeared", || viewer.requests().is_empty());
@@ -1191,10 +1193,16 @@ async fn shared_provider_defaults_keep_existing_native_choices_until_reset() {
         serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["model"].clone()
     };
     let work = second.home().join(".claude-work/settings.json");
-    until("the new account follows the group", || model(&work) == "opus");
-    assert_eq!(model(&native), "sonnet");
-    let primary = member.workspace().await.accounts.into_iter().find(|a| a.id == "claude").unwrap();
-    let before = primary.preferences.into_iter().find(|p| p.key == ProviderSetting::Model).unwrap();
+    // The files are written before the change is listed, and an edit made from an earlier listing is refused.
+    let before = crate::client::until("listed the group's model", async || {
+        let primary = member.workspace().await.accounts.into_iter().find(|a| a.id == "claude")?;
+        primary
+            .preferences
+            .into_iter()
+            .find(|p| p.key == ProviderSetting::Model && p.default.as_deref() == Some("opus"))
+    })
+    .await;
+    assert_eq!((model(&work), model(&native)), ("opus".into(), "sonnet".into()));
     member.call(edit(before, PreferenceEdit::Inherit)).await.unwrap();
     assert_eq!(model(&native), "opus");
     let attribution = |path: &Path| {

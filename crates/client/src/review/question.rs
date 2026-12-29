@@ -294,8 +294,8 @@ pub fn typed_char(key: &Press) -> Option<char> {
 /// For what is shown and marked, as opencode's form names them.
 pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
     let single = single(questions);
-    let tab = (!single).then(|| Hint::own("⇆", "tab"));
-    let enter = |does| Some(Hint::own("enter", does));
+    let tab = (!single).then(|| Hint::control("tab", "next"));
+    let enter = |does| Some(Hint::control("enter", does));
     let hints = match call.question(questions) {
         None => [tab, enter("submit"), Some(BACK), None],
         Some(question) if call.writing() => {
@@ -307,39 +307,35 @@ pub fn hints(call: &Call, questions: &[Question]) -> Vec<Hint> {
             [tab, enter(does), Some(BACK), None]
         }
         Some(question) => {
-            let does = match call.mark().and_then(|at| rows(question).get(at).copied()) {
-                None => "choose",
-                Some(Row::Own) => "write",
-                Some(Row::Choice(_)) if question.several => "toggle",
-                Some(Row::Choice(_)) if single => "submit",
-                Some(Row::Choice(_)) => "confirm",
+            let choose = match call.mark().and_then(|at| rows(question).get(at).copied()) {
+                None => Some(Hint::own("enter", "choose")),
+                Some(Row::Own) => enter("write"),
+                Some(Row::Choice(_)) if question.several => enter("toggle"),
+                Some(Row::Choice(_)) if single => enter("submit"),
+                Some(Row::Choice(_)) => enter("confirm"),
             };
-            [tab, Some(Hint::own("↑↓", "select")), enter(does), Some(BACK)]
+            [tab, Some(Hint::own("↑↓", "select")), choose, Some(BACK)]
         }
     };
-    hints.into_iter().flatten().chain((!call.writing()).then_some(STOP_TURN)).collect()
-}
-
-const BACK: Hint = Hint::own("esc", "back");
-const STOP_TURN: Hint = Hint::own(crate::keys::DISCARD, "stop turn");
-
-/// Every set [`hints`] can give for these questions, so that room can be kept for the widest.
-pub fn hint_sets(questions: &[Question]) -> Vec<Vec<Hint>> {
-    let single = single(questions);
-    let tab = (!single).then(|| Hint::own("⇆", "tab"));
-    let set = |hints: [Option<Hint>; 4]| hints.into_iter().flatten().collect::<Vec<_>>();
-    let choosing =
-        |does| set([tab.clone(), Some(Hint::own("↑↓", "select")), Some(Hint::own("enter", does)), Some(BACK)]);
-    let mut sets: Vec<Vec<Hint>> = ["write", "toggle", "submit", "confirm"].into_iter().map(choosing).collect();
-    for does in ["submit", "done", "confirm"] {
-        sets.push(set([tab.clone(), Some(Hint::own("enter", does)), Some(BACK), None]));
-    }
-    sets.push(set([tab.clone(), Some(Hint::own("enter", "submit")), Some(BACK), None]));
-    for hints in &mut sets {
+    let mut hints: Vec<_> = hints.into_iter().flatten().collect();
+    if !call.writing() {
+        if let Some(question) = call.question(questions)
+            && call.mark() != Some(question.choices.len())
+        {
+            let count = (question.choices.len() + 1).min(9);
+            let mut number = Hint::own("1", "move to answer");
+            if count > 1 {
+                number.key = format!("1-{count}").into();
+            }
+            hints.push(number);
+        }
         hints.push(STOP_TURN);
     }
-    sets
+    hints
 }
+
+const BACK: Hint = Hint::control("esc", "back");
+const STOP_TURN: Hint = Hint::control(crate::keys::DISCARD, "stop turn");
 
 /// The words of a reply: the labels of the choices picked, or what the user wrote, each made one line by `one_line`.
 pub fn reply_words(question: &Question, reply: &Reply, one_line: impl Fn(&str) -> String) -> String {

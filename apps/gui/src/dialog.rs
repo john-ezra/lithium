@@ -1,8 +1,5 @@
-//! What a dialog is drawn with, whichever it is. The shell floats a dialog over the window on the look's floating
-//! surface, with its keys named in that surface's foot ([`parts::float`]), as it floats a confirmation; what is here
-//! is drawn on that surface: the bar with the dialog's title and what is said at its right; the field at its head
-//! that finds among its rows; the box its rows scroll in; the heading of a group of rows; a row, lit where the keys
-//! are on it, with its name and what is said at its right; and what is said in place of rows or among them.
+//! The shell draws a dialog on a floating surface ([`parts::float`]). This module provides a title bar, a search
+//! field, a scrolling list with headings and selectable rows, and a body for other content.
 //!
 //! The surface is rounded and clips nothing, so what is drawn on it stands clear of its edge: a row a little in from
 //! it, and everything else at the dialog's margin.
@@ -29,7 +26,7 @@ const INSET: Pixels = px(8.);
 
 /// What a dialog shows, under its bar: the title, small and quiet, and what is said at the right of it. As wide as
 /// a dialog of rows, and as tall as what it holds; where the window has less room than that, what it holds in a
-/// [`list`] gives way and scrolls, under the bar and over the foot.
+/// [`list`] scrolls under the bar.
 pub fn frame(title: impl IntoElement, status: Option<impl IntoElement>, cx: &App) -> Div {
     let look = Look::global(cx);
     // Cut short where it is words too long for the bar, and left unclipped, since a title of boxes may hang one into
@@ -75,8 +72,7 @@ pub fn field(icon: Icon, input: &Entity<InputState>, cx: &App) -> Div {
         .child(div().flex_1().min_w_0().child(typed))
 }
 
-/// What a dialog holds under its bar where that is not a list of rows: clear of the bar over it and of the foot under
-/// it, and laid top down. Where the window has no room for all of it, it is cut off at the foot.
+/// A column under the bar for content that fits without scrolling.
 pub fn body() -> Div {
     div().min_h_0().overflow_hidden().pt(UNIT).pb(UNIT * 3.).flex().flex_col()
 }
@@ -118,8 +114,7 @@ fn line_field(edge: Edge, cx: &App) -> Div {
     line(edge, cx).flex_none().mx(MARGIN)
 }
 
-/// The box a dialog's rows scroll in, between its head and its foot, which stay where they are: as tall as its rows
-/// up to [`TALL`], and less where the window has less room for the dialog.
+/// The dialog's rows scroll under the fixed header. The list grows up to [`TALL`] or the space available.
 pub fn list(id: impl Into<ElementId>, scroll: &ScrollHandle) -> Stateful<Div> {
     div()
         .id(id)

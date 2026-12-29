@@ -1,4 +1,4 @@
-//! Lithium's colors, worked out once from what a terminal or a theme gives, so that every app shows the same palette.
+//! Lithium's light and dark palettes and the colors derived from an Omarchy theme.
 //! Nothing here draws: an app turns a [`Palette`] into its toolkit's colors.
 
 /// WCAG 2's contrast bar for large text and for marks that tell a state, which is what these colors draw.
@@ -16,14 +16,6 @@ const BORDER: f32 = 0.24;
 
 const CHOSEN: f32 = 0.22;
 const SELECTED: f32 = 0.38;
-
-const RED: usize = 1;
-const GREEN: usize = 2;
-const YELLOW: usize = 3;
-const BLUE: usize = 4;
-const MAGENTA: usize = 5;
-const CYAN: usize = 6;
-const MUTED: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgb {
@@ -93,24 +85,20 @@ pub enum Mode {
     Light,
 }
 
-impl Mode {
-    /// By the brightness the eye sees, as terminals tell a light background from a dark one.
-    pub fn of_background(color: Rgb) -> Self {
-        let brightness = u32::from(color.r) * 299 + u32::from(color.g) * 587 + u32::from(color.b) * 114;
-        if brightness > 128_000 { Self::Light } else { Self::Dark }
-    }
-}
-
-/// What a terminal reports of its colors, or what a theme gives. Each it leaves out is `None`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Given {
-    /// The ANSI colors from index 0, as many as are known.
-    pub ansi: Vec<Option<Rgb>>,
+/// The colors supplied by a theme. Missing colors are derived from the ones it gives.
+#[derive(Default)]
+pub(crate) struct Given {
+    pub mode: Mode,
     pub foreground: Option<Rgb>,
     pub background: Option<Rgb>,
-    /// Where a theme says whether it is light or dark, rather than leaving its background to tell.
-    pub mode: Option<Mode>,
     pub accent: Option<Rgb>,
+    pub muted: Option<Rgb>,
+    pub red: Option<Rgb>,
+    pub green: Option<Rgb>,
+    pub yellow: Option<Rgb>,
+    pub blue: Option<Rgb>,
+    pub magenta: Option<Rgb>,
+    pub cyan: Option<Rgb>,
 }
 
 /// The colors every app draws in, each named by its job.
@@ -158,7 +146,7 @@ pub struct Hues {
     pub cyan: Rgb,
 }
 
-/// Lithium's own colors for what neither the terminal nor the theme gives.
+/// Lithium's own colors for each mode.
 struct Own {
     background: Rgb,
     foreground: Rgb,
@@ -192,46 +180,44 @@ const fn own(mode: Mode) -> Own {
 impl Palette {
     /// Lithium's own palette in that mode, as an app shows it where nothing gives colors of its own.
     pub fn own(mode: Mode) -> Self {
-        Self::of(&Given { mode: Some(mode), ..Given::default() })
+        Self::of(&Given { mode, ..Given::default() })
     }
 
     /// Every color is stepped from what is given toward its job, and made legible against what it is drawn on.
-    pub fn of(given: &Given) -> Self {
-        let slot = |index: usize| given.ansi.get(index).copied().flatten();
-        let background = given.background.or_else(|| slot(0));
-        let mode = given.mode.or_else(|| background.map(Mode::of_background)).unwrap_or_default();
+    pub(crate) fn of(given: &Given) -> Self {
+        let mode = given.mode;
         let fixed = own(mode);
-        let base = background.unwrap_or(fixed.background);
-        let foreground = given.foreground.or_else(|| slot(7).filter(|color| color.contrast(base) >= LEGIBLE));
-        let text = foreground.unwrap_or(fixed.foreground);
+        let base = given.background.unwrap_or(fixed.background);
+        let text = given.foreground.unwrap_or(fixed.foreground);
         let raised = base.mixed(text, RAISED);
         let track = base.mixed(text, TRACK);
         let thumb = base.mixed(text, THUMB).legible(text, track);
 
-        // Some terminals report their foreground and background but no ANSI colors.
-        let ansi = |index| slot(index).or_else(|| slot(index + 8));
-        let has_colors = given.accent.is_some() || (RED..=CYAN).any(|index| ansi(index).is_some());
+        let has_colors = [given.accent, given.red, given.green, given.yellow, given.blue, given.magenta, given.cyan]
+            .iter()
+            .any(Option::is_some);
         let fallback = |default| if has_colors { text } else { default };
-        let hue = |index, otherwise: Rgb| ansi(index).unwrap_or(otherwise).legible(text, base);
+        let hue = |color: Option<Rgb>, otherwise| color.unwrap_or(otherwise).legible(text, base);
         // On a light page Lithium's accent is too pale to read, and a darker one would be a second accent. So there it is
         // only an area with text on it, and what would be drawn in it takes the text's color.
         let drawn = if ACCENT.contrast(base) >= LEGIBLE { ACCENT } else { text };
-        let blue = hue(BLUE, given.accent.unwrap_or_else(|| fallback(drawn)));
+        let blue = hue(given.blue, given.accent.unwrap_or_else(|| fallback(drawn)));
         let accent = given.accent.unwrap_or(blue).legible(text, base);
         let fill = if has_colors { accent } else { ACCENT };
         let on_fill = if fill.contrast(base) >= LEGIBLE { base } else { text };
         let highlight = raised.mixed(fill, CHOSEN);
         // Derive a missing muted color from the supplied palette so it shares that palette's tint.
-        let secondary = if has_colors || foreground.is_some() || background.is_some() { thumb } else { fixed.muted };
-        let muted = slot(MUTED).unwrap_or(secondary).legible(text, highlight);
+        let secondary =
+            if has_colors || given.foreground.is_some() || given.background.is_some() { thumb } else { fixed.muted };
+        let muted = given.muted.unwrap_or(secondary).legible(text, highlight);
         let hues = Hues {
             muted,
-            red: hue(RED, fallback(fixed.error)),
-            green: hue(GREEN, fallback(fixed.success)),
-            yellow: hue(YELLOW, fallback(fixed.warning)),
+            red: hue(given.red, fallback(fixed.error)),
+            green: hue(given.green, fallback(fixed.success)),
+            yellow: hue(given.yellow, fallback(fixed.warning)),
             blue,
-            magenta: hue(MAGENTA, accent),
-            cyan: hue(CYAN, accent),
+            magenta: hue(given.magenta, accent),
+            cyan: hue(given.cyan, accent),
         };
         Palette {
             mode,

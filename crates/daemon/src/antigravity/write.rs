@@ -40,7 +40,7 @@ fn light_model(models: &[lithium_protocol::Model]) -> Result<&str, String> {
         .or_else(|| offered.clone().find(|id| id.contains("-flash")))
         .or_else(|| offered.find(|id| *id == "gemini-4-hydrogen"))
         .ok_or_else(|| {
-            "Antigravity offers no lightweight model. Choose a text generation model in Settings > Providers."
+            "Antigravity offers no lightweight model. Choose a text generation model under Providers in the machine’s settings."
                 .to_owned()
         })
 }

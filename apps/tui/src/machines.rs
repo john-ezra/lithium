@@ -250,7 +250,7 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
     let mut answer = answered(command.clone().ask(&mut link, kind).await)?;
     if let MachinesResponse::PairingPending { id } = answer {
         eprintln!(
-            "Waiting for approval of request {id}. In Settings > Machines on the other machine or any Controller or Both in its group, approve within five minutes. Press Ctrl+C to cancel."
+            "Waiting for approval of request {id}. In Settings > Group > Members & roles on the other machine or any Controller or Both in its group, approve within five minutes. Press Ctrl+C to cancel."
         );
         answer = answered(link.finish_pairing().await)?;
     }

@@ -9,6 +9,10 @@ const [mode, candidate, stable, lastDev] = process.argv.slice(2);
 const names = ["lithiumd", "lithium", "lithium-gui"];
 const platforms = ["linux-x64", "linux-arm64", "macos-arm64"];
 const check = mode === "check";
+// The Mac desktop app, Lithium.app, is in every release while this says true, and in none planned after it says
+// false. A check plans it regardless, so that its files are proven whatever this says.
+const publishMacDesktop = true;
+const macDesktop = check || publishMacDesktop;
 const channel = check ? "dev" : mode;
 const previous = lastDev || stable;
 const read = (cmd, args, opts) => execFileSync(cmd, args, { encoding: "utf8", maxBuffer: 16 << 20, ...opts }).trim();
@@ -36,13 +40,18 @@ function published(tag) {
     item.rows[platform] = row;
   }
   for (const name of names) {
-    if (!supports(name).every(p => result[name]?.rows[p])) throw Error(`Missing ${name} at ${tag}`);
+    if (!supports(name).every(p => result[name]?.rows[p] || added(name, p))) throw Error(`Missing ${name} at ${tag}`);
   }
   return result;
 }
 
 function supports(name) {
-  return platforms.filter(p => name !== "lithium-gui" || p.startsWith("linux-"));
+  return platforms.filter(p => !added(name, p) || macDesktop);
+}
+
+// The desktop app came to the Mac after releases that hold it for Linux alone.
+function added(name, platform) {
+  return name === "lithium-gui" && platform === "macos-arm64";
 }
 
 // Ask Cargo for each program's actual build graph, omitting dev dependencies. The interfaces use
@@ -62,12 +71,14 @@ function inputs(rev) {
       const gui = name === "lithium-gui";
       const graph = cargo("tree", "--manifest-path", gui ? "apps/gui/Cargo.toml" : "Cargo.toml", "-p", name,
         "--edges", "normal,build", "--format", "{p} {f}", "--target", "x86_64-unknown-linux-gnu",
-        "--target", "aarch64-unknown-linux-gnu", ...(gui ? [] : ["--target", "aarch64-apple-darwin"]))
+        "--target", "aarch64-unknown-linux-gnu", ...(gui && !macDesktop ? [] : ["--target", "aarch64-apple-darwin"]))
         .replaceAll(dir + "/", "");
       const crates = new Set([...graph.matchAll(/\(((?:apps|crates)\/[^)]+)\)/g)].map(m => m[1]));
       if (!crates.size) throw Error(`No local crates for ${name}`);
       const files = git("ls-tree", "-r", rev, "--", ".cargo", "licenses", "LICENSE.md", "bin/crate-notices", "bin/archive",
         ...(gui ? ["bin/package-gui"] : ["bin/package", "bin/package.entitlements"]),
+        // What the Mac's app alone is built from: its icon, its signing, and how the whole app is put together.
+        ...(gui && macDesktop ? ["apps/gui/macos", "bin/mac-app", "bin/package.entitlements"] : []),
         name === "lithiumd" ? "install.sh" : "bin/fetch-opentui",
         ...[...crates].flatMap(c => [`${c}/Cargo.toml`, `${c}/src`, `${c}/build.rs`]));
       result[name] = { line: lines[name], files, graph, workspace: gui ? "" : workspace };
@@ -115,7 +126,9 @@ function plan() {
     if (!/^0\.\d+$/.test(now[name].line)) throw Error(`Missing release line for ${name}`);
     if (check) return { ...item, version: `0.0.${index + 1}-build.${revision}` };
     const version = next(name, now[name].line, baseline[name]?.version ?? stable.slice(1));
-    if (before && JSON.stringify(before[name]) === JSON.stringify(now[name])) return { ...item, ...prior[name] };
+    // A package that the last release lacks for a platform has no archive there to carry, so it is built anew.
+    const whole = item.platforms.every(p => prior[name]?.rows[p]);
+    if (before && whole && JSON.stringify(before[name]) === JSON.stringify(now[name])) return { ...item, ...prior[name] };
     return { ...item, version: dev ? `${version}-build.${revision}` : version };
   });
   return { tag, channel, commit, previous, stable, packages };

@@ -17,7 +17,7 @@ use crate::theme::{self, Themed, toned};
 use crate::window::Window;
 use lithium_client::daemons::Ticket;
 use lithium_client::data::{Diff, PullRequestAct, PullRequestActOutcome, PullRequestDetail, PullRequestLink};
-use lithium_client::keys::{Command, Hint, Reach};
+use lithium_client::keys::{Hint, Reach};
 use lithium_client::link::{DROPPED, UNREACHED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::panes::PullRequestId;
@@ -383,7 +383,7 @@ impl PullRequestPane {
     }
 
     pub fn draw(&mut self, app: &App, around: PullRequestSurroundings) {
-        let PullRequestSurroundings { title, status, lit, others: [threads, next], now, watch, lines } = around;
+        let PullRequestSurroundings { title, status, lit, now, watch, lines } = around;
         let theme = app.theme();
         let (fill, words) = if lit { (theme.highlight_bg, theme.highlight_fg) } else { (theme.surface, theme.muted) };
         let (width, _) = self.room.size();
@@ -415,16 +415,12 @@ impl PullRequestPane {
                 usize::from(self.room.height()).saturating_sub(3),
             ),
             (Face::Summary, None, _) => {
-                let mut hints = self.state.hints(watch, self.scrolls());
-                hints.extend([threads, next].into_iter().flatten());
-                self.named.row(app, hints, usize::from(width))
+                self.named.row(app, self.state.hints(watch, self.scrolls()), usize::from(width))
             }
             (_, Some(_), _) => self.named.row(app, self.state.hints(watch, false), usize::from(width)),
-            (Face::Changes, None, _) => self.changes.keys_line(app, &self.state.diff, |wide, scrolls| {
-                let mut hints = self.state.changes_hints(wide, scrolls);
-                hints.extend([threads.clone(), next.clone()].into_iter().flatten());
-                hints
-            }),
+            (Face::Changes, None, _) => {
+                self.changes.keys_line(app, &self.state.diff, |wide, scrolls| self.state.changes_hints(wide, scrolls))
+            }
         };
         self.keys.fg(theme.muted).set_text(keys);
         self.keys.height(u16::try_from(self.named.rows()).unwrap_or(u16::MAX));
@@ -433,7 +429,7 @@ impl PullRequestPane {
         }
     }
 
-    /// The review threads it builds, and the mark left on one still there, are what the keys line then offers.
+    /// The review threads it builds, and the mark left on one still there, are what sets the available actions.
     fn draw_body(&mut self, app: &App, theme: Theme, width: u16, now: u64, lines: Option<(u64, u64)>) {
         theme::scrollbars(&self.scroll, &theme);
         // Draw the same totals as thread details while the rest of a new reading is still on its way.
@@ -516,8 +512,6 @@ pub struct PullRequestSurroundings<'a> {
     pub title: &'a str,
     pub status: &'a str,
     pub lit: bool,
-    /// The screen's keys for the projects and the next pane.
-    pub others: [Option<Hint>; 2],
     /// In seconds since the Unix epoch.
     pub now: u64,
     /// As [`PullRequestPane::key`] takes it.
@@ -689,8 +683,8 @@ impl CompanionPane for PullRequestPane {
         &self.room
     }
 
-    fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in the pull request", self.named.all())
+    fn keys(&self) -> Vec<Hint> {
+        self.named.all()
     }
 
     fn kind(&self) -> Reach {
@@ -736,9 +730,8 @@ impl CompanionPane for PullRequestPane {
     }
 
     /// Its bar names it as the details do, and says how it stands as last read.
-    fn draw(&mut self, app: &App, model: &Model, drawing: &PaneDrawFacts) {
+    fn draw(&mut self, app: &App, model: &Model, _drawing: &PaneDrawFacts) {
         let lit = model.has_keys();
-        let others = [drawing.key(Command::Threads), drawing.key(Command::NextPane)];
         // Until it is read, what the daemon last synced of it stands in.
         let thread = model.thread_shown();
         let id = self.state.id();
@@ -755,7 +748,7 @@ impl CompanionPane for PullRequestPane {
         PullRequestPane::draw(
             self,
             app,
-            PullRequestSurroundings { title: &title, status: &status, lit, others, now, watch, lines },
+            PullRequestSurroundings { title: &title, status: &status, lit, now, watch, lines },
         );
     }
 

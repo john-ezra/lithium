@@ -8,8 +8,8 @@
 
 use super::{Threads, WORDS_FROM, current_draft};
 use crate::daemons::Daemons;
-use crate::feature::Ask;
-use crate::keys::{self, Command, entry_of};
+use crate::feature::{Ask, Remark};
+use crate::keys::{Command, entry_of};
 use crate::listing::Listed;
 use crate::look::{self, EMPHASIS, Look, ROW, SMALL, SMALL_LINE, UNIT, one_line};
 use crate::parts::{self, Icon, Lit};
@@ -23,7 +23,7 @@ use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
 use lithium_client::models::provider_name;
 use lithium_client::palette::Tone;
-use lithium_client::standing::{ThreadStanding, pull_requests_word, running_badge};
+use lithium_client::standing::{ThreadStanding, running_badge};
 use lithium_client::thread_list::branch_named;
 use lithium_client::unsent::DraftOf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -108,8 +108,7 @@ impl Threads {
     /// there: a new thread started from the page starts in the page's project, as its key starts it.
     fn button(&self, drawn: Icon, command: Command, cx: &mut Context<Self>) -> Stateful<Div> {
         let entry = entry_of(command);
-        let key = keys::bindings(cx).key_of(command, |other| other == command);
-        parts::icon_button(entry.hint, drawn, entry.hint, key, cx)
+        parts::icon_button(entry.name, drawn, entry.title, cx)
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -120,15 +119,17 @@ impl Threads {
     /// The status line, where it says something, while the list has the keys, as the terminal interface shows it.
     pub(super) fn foot(&self, keyed: bool, cx: &App) -> Option<impl IntoElement> {
         // While it asks, the question says it.
-        let said = self.said.as_ref().filter(|_| keyed && !self.questioning())?;
-        Some(div().flex_none().px(UNIT * 2.).py(UNIT * 2.).child(self.said_line(&said.text, said.refusing, cx)))
+        let said = self.said.as_ref().filter(|_| keyed && !self.typing())?;
+        Some(div().flex_none().px(UNIT * 2.).py(UNIT * 2.).child(self.said_line(said, cx)))
     }
 
     /// What the list says of what it did, or would not do: small, and a refusal in the color of one.
-    pub(super) fn said_line(&self, text: &str, refusing: bool, cx: &App) -> Div {
-        let look = Look::global(cx);
-        let ink = if refusing { look.colors.error } else { look.colors.muted };
-        div().text_size(SMALL).line_height(SMALL_LINE).text_color(ink).child(text.to_owned())
+    pub(super) fn said_line(&self, remark: &Remark, cx: &App) -> Div {
+        div()
+            .text_size(SMALL)
+            .line_height(SMALL_LINE)
+            .text_color(look::tone(remark.tone, cx))
+            .child(remark.said.clone())
     }
 
     pub(super) fn rows(&mut self, keyed: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -156,7 +157,7 @@ impl Threads {
         let open = listing::row_shown(read.list(), read.family(), page.thread())
             .map(Spot::Thread)
             .or_else(|| self.drafted(&read, cx).map(|_| Spot::Draft(current_draft(&read))));
-        let chosen = self.cursor.filter(|_| keyed && !self.adding());
+        let chosen = self.cursor.filter(|_| keyed);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         // One element for each row, so that the row chosen is found among them by its place: what parts a group of
         // rows from the one before it is that group's first row's own margin.
@@ -283,7 +284,7 @@ impl Threads {
                 };
                 let terminal = (stands == ThreadStanding::TerminalOpen).then(|| {
                     let open = div().id(("terminal", nth)).flex_none().child(parts::small_icon(Icon::Terminal, quiet));
-                    open.tooltip(parts::tip(TERMINAL_OPEN, None::<String>))
+                    open.tooltip(parts::tip(TERMINAL_OPEN))
                 });
                 // How it stands in a word too, where there is room for words, and always of a thread that asks.
                 let asks = stands == ThreadStanding::In(ThreadState::Asking);
@@ -299,10 +300,9 @@ impl Threads {
                 let counts = (!counts.is_empty()).then(|| {
                     let words = running_badge(activity.tasks, activity.commands, false);
                     let run = div().id(("running", nth)).flex_none().flex().items_center().gap(UNIT * 1.5);
-                    run.children(counts).tooltip(parts::tip(words, None::<String>))
+                    run.children(counts).tooltip(parts::tip(words))
                 });
                 let kept = listing::kept(&thread.place, now);
-                let pulls = thread.pull_request.map(pull_requests_word);
                 let branch = one_line(&branch_named(thread.head.as_ref(), thread.worktree));
                 let named = one_line(&thread.title);
                 let named = match named.is_empty() {
@@ -314,7 +314,6 @@ impl Threads {
                 let named = cell(named.when(is_open, |named| named.font_weight(EMPHASIS))).flex_1().min_w(TITLE_LEAST);
                 let project = project.map(|project| name(one_line(project), quiet, cx).max_w(NAME_MOST));
                 let kept = (!kept.is_empty()).then(|| word(kept, quiet, cx));
-                let pulls = pulls.map(|(said, tone)| word(said, look::tone(tone, cx), cx));
                 let branch = (!narrow && !branch.is_empty()).then(|| name(branch, quiet, cx).max_w(NAME_MOST));
                 let agent = (!narrow).then(|| word(one_line(provider_name(&thread.agent)), quiet, cx));
                 let quietly = [
@@ -322,7 +321,6 @@ impl Threads {
                     terminal.map(cell),
                     counts.map(cell),
                     kept.map(cell),
-                    pulls.map(cell),
                     branch.map(cell),
                     agent.map(cell),
                 ];

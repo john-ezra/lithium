@@ -212,7 +212,6 @@ impl Installer {
             .items_center()
             .gap(UNIT * 2.5)
             .child(look::heading("Start the background server at login").flex_1().min_w_0())
-            .child(parts::keys("space", cx))
             .child(parts::switch(self.startup, cx));
         div()
             .id("startup")

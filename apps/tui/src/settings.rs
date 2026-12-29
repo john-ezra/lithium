@@ -7,11 +7,12 @@ mod logins;
 use logins::SigningIn;
 pub(crate) use logins::hosts;
 mod navigation;
+mod scope;
+pub(crate) use scope::MachinePicker;
 mod updates;
 use adding::Add;
 use configuration::AgentSettings;
 use environment::{Edit, Environment};
-pub use lists::Detail;
 use lithium_client::settings::configuration::Action as ConfigAction;
 
 use crate::click::{Clicks, PointerAction, RowClick};
@@ -40,7 +41,7 @@ use lithium_client::response::agent::AgentResponse;
 use lithium_client::response::project::ProjectResponse;
 pub use lithium_client::settings::projects::ProjectHeld;
 use lithium_client::settings::projects::{self, ProjectRow};
-use lithium_client::settings::{self, ChartRow, Choice, Fit, General, Scope, Stop};
+use lithium_client::settings::{self, ChartRow, Choice, Fit, General, Scope, Stop, UpdateTarget};
 pub use lithium_client::settings::{Apart, Host, Section, in_force};
 use opentui::input::{KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
@@ -53,7 +54,7 @@ use updates::{Manage, Updates};
 pub enum Act {
     /// A row of a page every app draws alike.
     Chose(Choice),
-    Open(Detail),
+    Open(ProjectAt),
     Notify(notify::Mode),
     /// Which machines are checked for updates as the interface opens, none where it checks nothing.
     StartupCheck(Option<Scope>),
@@ -163,7 +164,6 @@ pub struct SettingsValues {
     /// The machine whose daemon holds what is not a project's.
     pub on: Machine,
     pub models: Catalog,
-    pub machine: Option<String>,
     pub local: Option<String>,
     pub theme: theme::ThemeChoice,
     pub themes: Vec<theme::ThemeChoice>,
@@ -196,9 +196,9 @@ struct Asking {
 pub struct Settings {
     pub view: View,
     title: Text,
-    scope: Text,
+    scope: MachinePicker,
     pub navigation: navigation::Navigation,
-    detail: Option<Detail>,
+    detail: Option<ProjectAt>,
     positions: Vec<(Act, usize)>,
     rows: View,
     notice: Text,
@@ -219,6 +219,10 @@ pub struct Settings {
     said: Option<String>,
     /// Each row that takes a key, as last drawn.
     stops: Vec<Stop<Act>>,
+    /// The page beside the sidebar can also be opened by clicking one of its controls.
+    preview_stops: Vec<Stop<Act>>,
+    /// A link clicked beside a search result can point to another topic on that same machine.
+    preview_link: Option<Mark>,
     /// Each row that cannot be chosen now, with why, as last drawn.
     refused: Vec<(Act, String)>,
     window: Window<Mark>,
@@ -231,7 +235,16 @@ pub struct Settings {
     sign_ins: settings::SignIns<Ticket>,
     logins: settings::logins::Logins<Ticket>,
     pending_project: Option<(PendingProject, Machine)>,
-    group_defaults: bool,
+    /// The name is retained if the machine leaves the group while its page is open.
+    remote: Option<(Machine, String)>,
+    /// A search result returns directly to the query that found it.
+    searched: Option<Section>,
+    /// A sign-in opened from the group's account overview returns to the same machine there.
+    from_accounts: Option<Machine>,
+    open: Option<Mark>,
+    before_switch: Option<Act>,
+    /// A separate editor temporarily covered by the machine selector.
+    switching: Option<(Choice, Option<Section>)>,
     preference_request: Option<Ticket>,
     refreshed: HashMap<Machine, Result<(), String>>,
     preferences: Preferences,
@@ -240,13 +253,13 @@ pub struct Settings {
 impl Settings {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
-        let scope = Text::new(app, "").wrap(WrapMode::None);
+        let scope = MachinePicker::new(app, clicks);
         let navigation = navigation::Navigation::new(app, clicks, &named);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
         let body = View::new(app).column().grow(1.0).child(&rows.grow(1.0)).child(&notice);
-        let view = dialog::content(app, &title, Some(&scope), &body, &keys);
+        let view = dialog::content(app, &title, Some(&scope.label), &body, &keys);
         named.clicked_in(&keys);
         let window = Window::over(clicks, &view);
         Self {
@@ -271,6 +284,8 @@ impl Settings {
             asking: None,
             said: None,
             stops: Vec::new(),
+            preview_stops: Vec::new(),
+            preview_link: None,
             refused: Vec::new(),
             window,
             room: room.clone(),
@@ -280,7 +295,12 @@ impl Settings {
             sign_ins: Default::default(),
             logins: Default::default(),
             pending_project: None,
-            group_defaults: false,
+            remote: None,
+            searched: None,
+            from_accounts: None,
+            open: None,
+            before_switch: None,
+            switching: None,
             preference_request: None,
             refreshed: Default::default(),
             preferences: Preferences::default(),
@@ -300,7 +320,10 @@ impl Settings {
         self.pending_project = None;
         self.configuration = AgentSettings::default();
         self.environment = None;
-        self.at = Some(Mark::Section(at));
+        self.remote = None;
+        self.from_accounts = None;
+        self.searched = None;
+        self.at = Some(Mark::Section(at.root(None)));
         self.asking = None;
         self.said = None;
         self.navigation.input.set_value("");
@@ -330,7 +353,10 @@ impl Settings {
         self.homing = None;
         self.cursor = None;
         self.positions.clear();
-        self.group_defaults = false;
+        self.open = None;
+        self.before_switch = None;
+        self.preview_link = None;
+        self.switching = None;
         self.window.to_first();
     }
 
@@ -349,38 +375,6 @@ impl Settings {
         } else {
             self.window.to_first();
         }
-    }
-
-    pub fn enter(&mut self, section: Section) -> Option<SettingsChoice> {
-        self.reset_page();
-        self.at = Some(Mark::Section(section));
-        if let Some(apart) = section.apart() {
-            return Some(SettingsChoice::Show(apart));
-        }
-        self.page = Some(section);
-        if section == Section::Configuration {
-            return Some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
-        }
-        if section == Section::Updates {
-            self.cursor = self.updates.review().map(Act::Manage);
-            return Some(SettingsChoice::Act(Act::Manage(Manage::Enter)));
-        }
-        None
-    }
-
-    pub fn navigate(&mut self, target: Option<Mark>) -> DialogOutcome {
-        self.said = None;
-        self.pending_project = None;
-        let Some(mark @ (Mark::Section(section) | Mark::Setting(section, _))) = target else {
-            self.reset_page();
-            return DialogOutcome::Took;
-        };
-        if self.page.is_some() {
-            self.navigation.input.set_value("");
-        }
-        let choice = self.enter(section);
-        self.at = Some(mark);
-        self.chose(choice)
     }
 
     pub fn choose(&mut self, act: Act) {
@@ -405,14 +399,14 @@ impl Settings {
 
     /// Whether the updates are on screen, with nothing half done in them.
     pub fn shows_updates(&self) -> bool {
-        self.page == Some(Section::Updates) && self.asking.is_none()
+        self.page.is_some_and(Section::is_updates) && self.asking.is_none()
     }
 
     pub fn tell(&mut self, said: &str) {
         self.said = Some(said.to_owned());
     }
 
-    pub fn key(&mut self, _: &App, key: &KeyEvent, back: bool) -> Option<SettingsChoice> {
+    fn key(&mut self, key: &KeyEvent, back: bool, model: &Model) -> Option<SettingsChoice> {
         if key.kind == KeyEventKind::Release
             || key.kind == KeyEventKind::Repeat
                 && (self.asking.is_some()
@@ -423,6 +417,19 @@ impl Settings {
         }
         self.said = None;
         self.pending_project = None;
+        if let Some(open) = self.open {
+            if back || key.matches("escape") {
+                self.open = None;
+                self.put(open);
+                if let Some(previous) = self.before_switch.take() {
+                    self.cursor = Some(previous);
+                }
+                return self.resume_editor();
+            }
+            if key.matches("enter") {
+                self.open = None;
+            }
+        }
         if let Some(editor) = &mut self.environment {
             if let Some(edit) = environment::key(editor, key, back, self.cursor) {
                 return Some(SettingsChoice::Act(Act::Environment(edit)));
@@ -445,7 +452,7 @@ impl Settings {
         if self.configuration.input.is_some() {
             return configuration::typed(&mut self.configuration.input, key, back);
         }
-        if self.page == Some(Section::Configuration)
+        if self.page.is_some_and(Section::is_configuration)
             && self.asking.is_none()
             && (back || key.matches("escape"))
             && let Some(went) = self.configuration.back()
@@ -453,14 +460,14 @@ impl Settings {
             self.return_to(Act::Configure(went.mark));
             return went.reopen.then_some(SettingsChoice::Act(Act::Configure(ConfigAction::Open)));
         }
-        if self.page == Some(Section::Configuration)
+        if self.page.is_some_and(Section::is_configuration)
             && self.configuration.reading()
             && (key.matches("up") || key.matches("down"))
         {
             self.window.scroll(if key.matches("up") { -1 } else { 1 });
             return None;
         }
-        if self.page == Some(Section::Configuration) && self.configuration.reading_only() {
+        if self.page.is_some_and(Section::is_configuration) && self.configuration.reading_only() {
             return None;
         }
         if let Some(asking) = &mut self.asking {
@@ -475,15 +482,9 @@ impl Settings {
             let asking = self.asking.take()?;
             return (answer == 1).then_some(SettingsChoice::Act(asking.act));
         }
-        let (down, along) = match () {
+        let down = match () {
             () if back => return Some(SettingsChoice::Close),
             () if key.matches("escape") => {
-                if self.page == Some(Section::Updates)
-                    && let Some(action) = self.updates.back()
-                {
-                    self.return_to(Act::Manage(action));
-                    return None;
-                }
                 if let Some(project) = self.homing.take() {
                     self.return_to(Act::Home(project));
                     return None;
@@ -493,10 +494,10 @@ impl Settings {
                     self.return_to(Act::Open(detail));
                     return None;
                 }
-                return match self.page.take() {
+                return match self.page {
                     // What the page alone chooses ends with it, so that a search reads each page as it opens.
                     Some(_) => {
-                        self.reset_page();
+                        self.back();
                         None
                     }
                     // Escape first clears what is typed.
@@ -512,13 +513,26 @@ impl Settings {
                 if self.stops.is_empty() {
                     return None;
                 }
-                return match self.mark()? {
-                    Mark::Section(section) => self.enter(section),
-                    found @ Mark::Setting(section, _) => {
-                        let chosen = self.enter(section);
-                        self.at = Some(found);
-                        chosen
+                if let Some(link) = self.preview_link.take() {
+                    return self.activate(link, model);
+                }
+                let mark = self.mark()?;
+                if let Some(current) = settings::dropdown(&self.stops, mark) {
+                    self.open = Some(current);
+                    self.put(current);
+                    return None;
+                }
+                return match mark {
+                    Mark::Section(_) | Mark::Setting(..) => self.activate(mark, model),
+                    Mark::Act(Act::Chose(Choice::Open(page))) => self.visit(page),
+                    Mark::Act(Act::Chose(Choice::On(machine, page))) => {
+                        if self.page == Some(Section::AllAccounts) {
+                            self.from_accounts = Some(machine);
+                        }
+                        self.select(machine, model);
+                        self.visit(page)
                     }
+                    Mark::Act(Act::Chose(Choice::Remote(machine))) => self.change_machine(machine, model),
                     Mark::Act(act @ Act::Open(item)) => {
                         self.forward(act);
                         self.detail = Some(item);
@@ -552,7 +566,7 @@ impl Settings {
                             self.forward(act);
                         }
                         if matches!(act, Act::Chose(choice) if choice.leaves())
-                            && let Some(stays) = settings::landing(&self.stops, Mark::Act(act))
+                            && let Some(stays) = settings::stepped(&self.stops, Some(Mark::Act(act)), -1)
                         {
                             self.put(stays);
                         }
@@ -560,15 +574,26 @@ impl Settings {
                     }
                 };
             }
-            () if key.matches("up") => (-1, 0),
-            () if key.matches("down") => (1, 0),
+            () if key.matches("up") => -1,
+            () if key.matches("down") => 1,
             () if self.page.is_none() => return Some(SettingsChoice::Typed),
-            () if key.matches("left") => (0, -1),
-            () if key.matches("right") => (0, 1),
+            () if key.matches("m") && self.open.is_none() && self.switchable() => {
+                self.before_switch = self.cursor;
+                self.open_switcher(self.remote()?);
+                return None;
+            }
             () => return None,
         };
-        self.put(settings::stepped(&self.stops, self.mark(), down, along)?);
+        self.put(settings::stepped(&self.stops, self.mark(), down)?);
         None
+    }
+
+    fn switchable(&self) -> bool {
+        self.remote.is_some()
+            && self.page.is_some()
+            && self.asking.is_none()
+            && !self.has_input()
+            && self.positions.is_empty()
     }
 
     /// Whether a key can reach the mark among what was last drawn.
@@ -594,39 +619,45 @@ impl Settings {
         let mut lines = Vec::new();
         let fit = TerminalFit { app, inside };
         match page {
-            Section::General => {
+            Section::Local | Section::Remote | Section::Group => {
+                lines = settings::overview(page, self.displayed_remote(), &held.providers, &fit);
+            }
+            Section::General | Section::Defaults => {
                 let modes = notify::Mode::ALL;
-                let notifications = vec![
-                    Line::setting("Thread notifications"),
-                    Line::values(
-                        "",
-                        modes.map(|mode| (Mark::Act(Act::Notify(mode)), mode.label().to_owned())).into(),
-                        modes.iter().position(|mode| *mode == held.notify),
-                    ),
-                ];
+                let notifications = vec![Line::values(
+                    "Thread notifications",
+                    modes.map(|mode| (Mark::Act(Act::Notify(mode)), mode.label().to_owned())).into(),
+                    modes.iter().position(|mode| *mode == held.notify),
+                )];
                 let page = General {
                     theme: held.theme,
                     themes: &held.themes,
-                    own_colors: "Terminal",
                     notifications,
                     profile: held.preferences.as_deref(),
                     presets: &held.presets,
-                    group_defaults: self.group_defaults,
+                    group_defaults: page == Section::Defaults,
                     in_force: held.in_force,
                 };
                 lines = settings::general(page, &fit);
             }
-            Section::Configuration => {
+            Section::Configuration | Section::Library => {
                 lines = self.configuration.lines(&fit, &held.providers);
                 if let Some(input) = &self.configuration.input {
                     lines.extend(wrapped(app, &format!("{}▏", input.path), inside).into_iter().map(Line::Said));
                 }
             }
-            Section::Updates => {
+            Section::Updates | Section::GroupUpdates => {
                 lines = self.updates.lines(&fit, (held.startup_check, Act::StartupCheck));
             }
+            Section::Accounts | Section::Threads
+                if !self.logins.showing()
+                    && let Some(unavailable) = settings::unavailable(held.on, &held.providers) =>
+            {
+                lines = unavailable
+            }
             Section::Accounts => lines = self.logins.lines(&held.providers, &self.sign_ins, &fit),
-            Section::Providers => lines = self.providers(held, &fit, indexing),
+            Section::AllAccounts => lines = self.logins.overview(&held.providers, &fit),
+            Section::Providers => lines = self.providers(held, &fit),
             Section::Threads => lines = settings::threads(held.mode, held.agents_start_fast),
             Section::Projects if let Some(homing) = self.homing => {
                 if let Some(project) = projects::homing(&held.projects, homing) {
@@ -636,6 +667,12 @@ impl Settings {
             Section::Projects => lines = self.projects(held, &fit, indexing),
             // Sections shown in a view apart never open here.
             _ => {}
+        }
+        if page != Section::Remote
+            && self.switchable()
+            && let Some(machine) = self.remote()
+        {
+            lines.insert(0, settings::switcher(machine, &held.providers, &fit));
         }
         lines
     }
@@ -686,7 +723,11 @@ impl Dialog for Settings {
     }
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
-        ("Here, in Settings", self.named.all())
+        let mut hints = self.named.all();
+        if self.asking.as_ref().is_some_and(|asking| matches!(asking.act, Act::Manage(Manage::Install(_)))) {
+            hints.push(Hint::own("pgup pgdn", "scroll"));
+        }
+        ("Here, in Settings", hints)
     }
 
     fn opened_by(&self) -> Option<Command> {
@@ -719,7 +760,7 @@ impl Dialog for Settings {
             }
             return DialogOutcome::Took;
         }
-        let choice = Settings::key(self, app, key, back);
+        let choice = Settings::key(self, key, back, &around.model());
         if let Some(Act::Remove(project)) = self.asking.as_ref().map(|asking| asking.act)
             && !around.list().has_listed(project.machine)
             && let Some(asking) = self.asking.take()
@@ -731,7 +772,7 @@ impl Dialog for Settings {
         }
         if let Some(SettingsChoice::Act(act)) = &choice
             && let Some(group) = around.daemons().machines_listed().filter(|group| group.preferences.is_some())
-            && let Some(action) = act.preference(self.group_defaults, &group.presets)
+            && let Some(action) = act.preference(self.page == Some(Section::Defaults), &group.presets)
         {
             if self.preference_request.is_none() {
                 let ticket = around.daemons().preferences(None, action);
@@ -743,7 +784,7 @@ impl Dialog for Settings {
         match choice {
             Some(SettingsChoice::Act(Act::Chose(Choice::Login(action)))) => {
                 self.sign_ins.hide();
-                let providers = around.held(app).providers;
+                let providers = around.held(app, self.target()).providers;
                 self.logins.act(action, &providers, &mut SigningIn(around));
                 if self.logins.showing() {
                     self.window.to_first();
@@ -756,10 +797,6 @@ impl Dialog for Settings {
             }
             Some(SettingsChoice::Act(Act::Adding(add))) => {
                 self.add(app, add, around);
-                DialogOutcome::Took
-            }
-            Some(SettingsChoice::Act(Act::Chose(Choice::EditGroup(group)))) => {
-                self.group_defaults = group;
                 DialogOutcome::Took
             }
             Some(SettingsChoice::Act(
@@ -806,12 +843,27 @@ impl Dialog for Settings {
             return None;
         }
         let mark = self.window.pointed(row)?;
+        if self.open.is_some() && !self.stops(mark) {
+            return crate::keys::key_named("escape").map(PointerAction::Press);
+        }
         if mark == Mark::Act(Act::Chose(Choice::Login(settings::logins::Action::Browser))) {
             return crate::keys::key_named("ctrl+o").map(PointerAction::Press);
         }
         if self.page.is_none() {
-            let Some(Mark::Section(section)) = self.at else { return None };
+            let Some(Mark::Section(section) | Mark::Setting(section, _)) = self.at else { return None };
+            if !self.navigation.input.value().is_empty()
+                && let Mark::Act(Act::Chose(choice @ (Choice::Open(_) | Choice::Proxies(_) | Choice::Remote(_)))) = mark
+            {
+                let link = match (self.displayed_remote(), choice) {
+                    (Some(machine), Choice::Open(topic)) => Choice::On(machine, topic),
+                    _ => choice,
+                };
+                self.preview_link = Some(Mark::Setting(section, Act::Chose(link)));
+                return Some(PointerAction::enter());
+            }
             // A press on a row of the preview acts on that row of its page.
+            self.stops = std::mem::take(&mut self.preview_stops);
+            self.searched = (!self.navigation.input.value().is_empty()).then_some(section);
             self.page = Some(section);
         }
         self.put(mark);
@@ -819,7 +871,10 @@ impl Dialog for Settings {
     }
 
     fn draw(&mut self, app: &App, around: &dyn DialogSurroundings) {
-        let mut held = around.held(app);
+        if self.page.is_none() {
+            self.remote = None;
+        }
+        let mut held = around.held(app, self.target());
         self.adding.follow(&mut held.projects);
         Settings::draw(self, app, &held, around.list());
     }
@@ -891,6 +946,14 @@ impl Settings {
     }
 }
 
+pub(crate) fn updates_section(model: &Model) -> Section {
+    if model.machines_listed().is_some_and(|group| !lithium_client::home::joining(group)) {
+        Section::GroupUpdates
+    } else {
+        Section::Updates
+    }
+}
+
 /// Settings opens over the page, and over the projects list where that has the keys, which it gives back on closing.
 impl Feature for Settings {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
@@ -902,12 +965,6 @@ impl Feature for Settings {
         }
     }
 
-    /// The archive's keys name only what acts on what it shows.
-    fn hint(&self, app: &App, command: Command, model: &Model) -> Option<&'static str> {
-        let named = model.listed() != Some(Listed::Archive) && self.available(app, command, model);
-        named.then(|| lithium_client::keys::entry_of(command).hint)
-    }
-
     /// Asks for the models of what it names while it shows, as only those are named, and a provider may start its
     /// program to list them: the writer's agent on the page's machine, and each project's default agent. It draws
     /// from more than any one part, so the screen draws it again whenever anything moved.
@@ -915,18 +972,18 @@ impl Feature for Settings {
         if self.environment_lost(cx) {
             self.tell("Connection lost. Reopen this checkout after reconnecting.");
         }
-        let showing_updates = cx.model().has_keys() && self.page == Some(Section::Updates);
+        let showing_updates = cx.model().has_keys() && self.page.is_some_and(Section::is_updates);
         self.updates.follow_group(&mut Releasing(cx), showing_updates);
         if !cx.model().has_keys() {
             return false;
         }
-        let on = cx.model().on();
+        let on = self.target();
         let hosts = hosts(app, cx.daemons(), on);
         self.sign_ins.follow(&hosts, |machine, asked| reveal_asked(cx, machine, asked));
-        if self.page == Some(Section::Accounts) {
+        if self.page.is_some_and(Section::is_accounts) {
             self.logins.follow(&hosts, &mut SigningIn(cx));
         }
-        if self.page == Some(Section::Configuration) {
+        if self.page.is_some_and(Section::is_configuration) {
             self.configuration.follow_group(&mut Configuring { app, cx });
         }
         if let Some((pending, machine)) = self.pending_project.take() {
@@ -946,14 +1003,13 @@ impl Feature for Settings {
                 }
             }
         }
-        if self.detail == Some(Detail::Host(cx.model().on())) {
-            let on = cx.model().on();
+        if self.page == Some(Section::Providers) {
             if let Some(offer) = cx.model().offered(on).and_then(|offered| offered.writer)
                 && let Some(agent) = offer.agent()
             {
                 cx.daemons().ask_models(on, agent.to_owned());
             }
-        } else if let Some(Detail::Project(target)) = self.detail
+        } else if let Some(target) = self.detail
             && self.environment.is_none()
         {
             let list = cx.daemons().thread_list().read();
@@ -988,6 +1044,7 @@ impl Feature for Settings {
                     return;
                 };
                 self.open(Section::Accounts, false);
+                self.select(on, &cx.model());
                 self.enter(Section::Accounts);
                 if let Err(reason) = self.logins.sign_in(&host, &agent, &mut SigningIn(cx)) {
                     self.tell(reason);
@@ -995,13 +1052,14 @@ impl Feature for Settings {
                 cx.cover(DialogKind::Settings);
             }
             (Command::Settings, _) => {
-                self.open(Section::General, listed.is_some());
+                self.open(Section::Local, listed.is_some());
                 cx.cover(DialogKind::Settings);
             }
             (Command::Updates, _) => {
                 let reviewing = self.updates.unseen() > 0;
-                self.open(Section::Updates, listed.is_some());
-                self.enter(Section::Updates);
+                let page = updates_section(&cx.model());
+                self.open(page, listed.is_some());
+                self.enter(page);
                 cx.cover(DialogKind::Settings);
                 if reviewing {
                     self.updates.run(Manage::Enter, &mut Releasing(cx));
@@ -1117,21 +1175,27 @@ mod tests {
     };
 
     #[test]
-    fn the_mode_for_new_threads_reaches_the_daemon() {
-        let (app, sent) = listing(100, 30, threads());
-        in_settings(&app, &["Threads"]);
+    fn switching_machine_in_thread_defaults_sends_only_to_the_selected_machine() {
+        let (app, machines, sent) =
+            among(120, 30, thread_page(earlier()), &["Laptop", "Studio"], |machines| machines.named("Laptop").unwrap());
+        let studio = machines.named("Studio").unwrap();
+        app.proxy().send(FromMachine { machine: studio, said: WholeList::default() }).unwrap();
+        settled(&app);
+        in_settings(&app, &["Remote machines", "Laptop", "Thread defaults"]);
+        app.press("m");
+        mark(&app, "Studio");
+        app.press("enter");
         choose_value(&app, "Permissions", "Supervised");
 
-        let modes_sent: Vec<_> = sent
+        let modes: Vec<_> = sent
             .borrow()
             .iter()
-            .filter(|sent| matches!(sent, ClientMessage::SetDefaultMode(request::SetDefaultMode { .. })))
-            .cloned()
+            .filter_map(|(machine, message)| match message {
+                ClientMessage::SetDefaultMode(request::SetDefaultMode { mode }) => Some((*machine, *mode)),
+                _ => None,
+            })
             .collect();
-        assert_eq!(
-            modes_sent,
-            [ClientMessage::SetDefaultMode(request::SetDefaultMode { mode: RuntimeMode::ApprovalRequired })]
-        );
+        assert_eq!(modes, [(studio, RuntimeMode::ApprovalRequired)]);
     }
 
     /// Opened at another setting's values, the keys would change that one instead.
@@ -1143,7 +1207,6 @@ mod tests {
         settled(&app);
         app.press("enter");
         settled(&app);
-        app.press("right");
         app.press("enter");
         settled(&app);
 

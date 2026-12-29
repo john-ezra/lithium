@@ -1,10 +1,10 @@
-//! A new thread's project picker: the projects a new thread could start in, the one it is in first, filtered by what is
-//! typed, and, while nothing is typed, a row that adds a project. What it lists, where its cursor goes and what a
-//! choice takes are written here once, and every app draws it.
+//! The project picker lists the current project first. Choosing a project moves an unstarted draft there or
+//! resumes work there from an existing conversation.
 
+use crate::chooser::Facts;
 use crate::group::{GroupKey, PickableProject};
 use crate::keys::Hint;
-use crate::machine::ProjectAt;
+use crate::machine::{Machine, ProjectAt};
 
 pub const ASKS: &str = "Search projects...";
 pub const TITLE: &str = "Project";
@@ -12,9 +12,8 @@ pub const NONE_FOUND: &str = "No matching projects.";
 pub const ADD: &str = "Add project";
 pub const KEYS: &[Hint] = &[Hint::own("enter", "choose"), Hint::own("esc", "back"), Hint::own("↑↓", "move")];
 
-/// Whether the picker can open: on a new thread's page, while it is not starting.
-pub fn available(shows_thread: bool, starting: bool) -> bool {
-    !shows_thread && !starting
+pub fn available(page: &impl Facts) -> bool {
+    !page.starting()
 }
 
 fn choosable(project: &PickableProject) -> bool {
@@ -39,8 +38,14 @@ pub enum Key {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Chosen {
     Back,
-    /// The new thread moves to the project.
-    Project(ProjectAt),
+    Resume {
+        key: GroupKey,
+        at: ProjectAt,
+    },
+    MoveNew {
+        machine: Machine,
+        folder: String,
+    },
     /// A project is added, as the projects column adds one.
     Add,
 }
@@ -82,9 +87,10 @@ impl ProjectPicker {
         on.or((!rows.is_empty()).then_some(0))
     }
 
-    /// The key, on `rows`; nothing where it only moved the cursor.
-    pub fn key(&mut self, key: Key, rows: &[Row]) -> Option<Chosen> {
-        let at = self.at(rows);
+    /// Resolve the choice against the projects still offered when the user confirms it.
+    pub fn key(&mut self, key: Key, typed: &str, offered: &[PickableProject], page: &impl Facts) -> Option<Chosen> {
+        let rows = rows(typed, offered);
+        let at = self.at(&rows);
         match key {
             Key::Escape => return Some(Chosen::Back),
             Key::Up => self.cursor = at.map_or(rows.first(), |at| rows.get(at.saturating_sub(1))).copied(),
@@ -92,9 +98,11 @@ impl ProjectPicker {
                 self.cursor = rows.get(at.map_or(0, |at| (at + 1).min(rows.len().saturating_sub(1)))).copied();
             }
             Key::Enter => {
-                return at.map(|at| match rows[at] {
-                    Row::Project(project) => Chosen::Project(project),
-                    Row::Add => Chosen::Add,
+                let Row::Project(at) = rows[at?] else { return Some(Chosen::Add) };
+                let project = offered.iter().find(|project| project.at == at)?;
+                return Some(match page.shown() {
+                    Some(_) => Chosen::Resume { key: project.key, at },
+                    None => Chosen::MoveNew { machine: at.machine, folder: project.folder.clone() },
                 });
             }
         }
