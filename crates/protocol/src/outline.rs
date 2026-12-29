@@ -27,6 +27,7 @@ pub struct ThreadOutline {
     pub mutation: Mutation,
 }
 
+/// Each stands in place of the one before, and the thread's changes that show nothing in it are passed over.
 impl Sourced for ThreadOutline {
     fn whole(&self) -> bool {
         true
