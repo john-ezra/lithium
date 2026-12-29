@@ -96,6 +96,14 @@ impl Route {
         }
     }
 
+    /// What a link to the daemon itself says first.
+    fn hello(&self) -> Hello {
+        match &self.0 {
+            Through::Local(..) => Hello::current(),
+            Through::Paired(_) => Hello::over_network(),
+        }
+    }
+
     /// Who answers there, as an error names it.
     fn answerer(&self) -> String {
         match &self.0 {
@@ -609,7 +617,7 @@ impl Link {
     }
 
     pub fn supports_thread(&self, name: &str) -> bool {
-        self.threads.capabilities.iter().any(|s| s == name)
+        self.threads.offers(name)
     }
 
     async fn for_request(route: &Route, request: &MachinesRequest) -> io::Result<Self> {
@@ -641,7 +649,7 @@ impl Link {
             _ => return Err(ConnectFailure::refused(io::Error::other("the daemon answered with what was not asked"))),
         }
         let exchange = async {
-            link.writer.write_all(&encode(&Hello::current())).await?;
+            link.writer.write_all(&encode(&Hello::over_network())).await?;
             next_line(&mut link.lines).await
         };
         let line = tokio::time::timeout(HELLO_WITHIN, exchange)
@@ -715,7 +723,7 @@ impl Link {
     }
 
     async fn connect_within(route: &Route, hello_within: Duration) -> Result<Self, ConnectFailure> {
-        let link = Self::meet(route, hello_within, &encode(&Hello::current())).await?;
+        let link = Self::meet(route, hello_within, &encode(&route.hello())).await?;
         if !link.threads.is_compatible() {
             return Err(unmatched(route.paired_with(), None, link.threads.protocol, PROTOCOL_VERSION));
         }

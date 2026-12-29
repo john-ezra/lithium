@@ -102,14 +102,13 @@ impl Speaker {
 
 impl<W> Turns<W> {
     pub(super) fn new(half: W, client: &Hello) -> Self {
-        let in_parts = client.capabilities.iter().any(|name| name == PARTS);
         let (replies, speaker) = Speaker::new(soonest_done);
         Self {
             half,
             replies,
             speakers: VecDeque::from([speaker]),
             said: 0,
-            most: if in_parts { PART } else { usize::MAX },
+            most: if client.offers(PARTS) { PART } else { usize::MAX },
             writing: Vec::new(),
             written: 0,
         }

@@ -52,7 +52,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, cal
     match decode::<ConnectionHello>(&line).map_err(|error| unreadable(1, error))? {
         ConnectionHello::Threads(hello) if hello.is_compatible() => {
             let turns = Turns::new(writer.half, &hello);
-            threads(lines, turns, daemon, caller).await
+            threads(lines, hello, turns, daemon, caller).await
         }
         ConnectionHello::Threads(_) => Ok(()),
         // A link is made only for a client of this machine's own.
@@ -66,11 +66,12 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, cal
 
 async fn threads(
     mut lines: Lines<impl AsyncRead + Unpin>,
+    hello: Hello,
     turns: Turns<impl AsyncWrite + Unpin>,
     daemon: &Arc<Daemon>,
     caller: Caller,
 ) -> io::Result<()> {
-    let mut connection = Connection::new(daemon, caller, turns);
+    let mut connection = Connection::new(daemon, caller, hello, turns);
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -97,6 +98,8 @@ async fn threads(
 struct Connection<'d, W> {
     daemon: &'d Arc<Daemon>,
     caller: Caller,
+    /// The client's.
+    hello: Hello,
     turns: Turns<W>,
     /// Each start carried out on its own comes back here to open its thread's stream.
     starts: mpsc::UnboundedSender<Started>,
@@ -153,11 +156,12 @@ impl Replying {
 }
 
 impl<'d, W> Connection<'d, W> {
-    fn new(daemon: &'d Arc<Daemon>, caller: Caller, turns: Turns<W>) -> Self {
+    fn new(daemon: &'d Arc<Daemon>, caller: Caller, hello: Hello, turns: Turns<W>) -> Self {
         let (starts, started) = mpsc::unbounded_channel();
         Self {
             daemon,
             caller,
+            hello,
             turns,
             starts,
             started,
