@@ -4,11 +4,13 @@
 //! Nothing here starts a program or looks for a daemon on the phone.
 
 use crate::link::{ConnectFailure, Outage};
+use crate::search::capitalized;
 use lithium_protocol::machines::{name_fault, read_phone_link};
 use lithium_remote::dial::Fault;
 use lithium_remote::noise::{PrivateKey, PublicKey, hex, parse_hex};
 use lithium_remote::phone::{self, Connected, Paired, Tried, Unpaired};
 use lithium_remote::streams::{Streams, carry};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -17,9 +19,70 @@ use tokio::io::DuplexStream;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
+/// What the phone's app says, so that every app on a phone says it alike.
+pub mod said {
+    pub const PAIR: &str = "Pair this phone";
+    pub const PAIR_HOW: &str = "On the machine to work through, run this command. Scan the code it prints with the \
+                                Camera, or copy the link it prints and paste it here.";
+    pub const PAIR_COMMAND: &str = "lithium pair --phone";
+    pub const PAIRING: &str = "Pairing…";
+    /// Where the phone paired, and could not keep the pairing.
+    pub const NOT_KEPT: &str = "This phone could not keep the pairing. Make another link and try again.";
+    /// Where the phone has been removed, or its pairing cannot be used.
+    pub const PAIR_AGAIN: &str = "Pair again";
+    /// The menu on the list of projects, as a screen reader names it.
+    pub const MENU: &str = "More";
+    pub const FORGET: &str = "Forget this machine";
+    pub const FORGET_CONFIRM: &str = "Forget";
+    pub const CANCEL: &str = "Cancel";
+    /// Closes what was said, where there is nothing to choose.
+    pub const OK: &str = "OK";
+    /// The button that pairs with the machine a link opened while paired came from.
+    pub const REPLACE_CONFIRM: &str = "Pair";
+
+    pub fn version(version: &str) -> String {
+        format!("Version {version}")
+    }
+
+    /// Asked before the phone forgets the machine it is paired with, which still has it.
+    pub fn forget_asked(name: &str) -> String {
+        format!("Forget {name}?")
+    }
+
+    pub fn forget_says(name: &str) -> String {
+        format!("This phone stops working through {name} until it is paired again, and {name} is asked to remove it.")
+    }
+
+    /// Said once where the phone forgot a machine that could not be told to remove it.
+    pub fn untold(name: &str) -> String {
+        format!(
+            "{name} could not be told to remove this phone. To remove it there, find its name with lithium pair \
+             --phones and run lithium pair --forget-phone with it."
+        )
+    }
+
+    /// Asked where a pairing link is opened while the phone is paired with a machine that still has it.
+    pub const REPLACE_ASKED: &str = "Pair with another machine?";
+
+    pub fn replace_says(name: &str) -> String {
+        format!("This phone works through one machine at a time. Once the new pairing works, it forgets {name}.")
+    }
+}
+
+/// A reason as the phone's app shows it: a sentence of its own.
+pub fn sentence(reason: &str) -> String {
+    let reason = capitalized(reason.trim());
+    match reason.ends_with(['.', '?', '!', '…']) {
+        true => reason,
+        false => format!("{reason}."),
+    }
+}
+
+const DAMAGED: &str = "What this phone kept of its pairing cannot be read. Pair it again.";
+
 /// What the phone keeps of a pairing, in its keychain, and gives [`crate::client::Client::start_paired`] each time it
 /// starts. Its `Debug` shows neither key.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedDaemon {
     /// The machine's name, as it gave it.
     pub name: String,
@@ -30,6 +93,18 @@ pub struct PairedDaemon {
     pub private_key: String,
 }
 
+impl PairedDaemon {
+    /// As the phone keeps it: whole, with both keys, so that it is kept as a secret is.
+    pub fn kept(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// What [`Self::kept`] wrote, or why it cannot be read, in words for the user.
+    pub fn from_kept(kept: &str) -> Result<Self, String> {
+        serde_json::from_str(kept).map_err(|_| DAMAGED.to_owned())
+    }
+}
+
 impl fmt::Debug for PairedDaemon {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { name, addresses, .. } = self;
@@ -38,10 +113,13 @@ impl fmt::Debug for PairedDaemon {
 }
 
 /// Pairs with the machine that made `link`, with `lithium pair --phone`, telling it the phone's own `name`, which the
-/// machine keeps it under where its user gave it no other. Waits for
-/// the machine, so an app calls it away from the thread it draws on. The error is in words for the user, and never
-/// holds the link.
+/// machine keeps it under where its user gave it no other. Waits for the machine, so an app calls it away from the
+/// thread it draws on. The error is a sentence for the user, and never holds the link.
 pub fn pair(link: &str, name: &str) -> Result<PairedDaemon, String> {
+    paired(link, name).map_err(|reason| sentence(&reason))
+}
+
+fn paired(link: &str, name: &str) -> Result<PairedDaemon, String> {
     let link = read_phone_link(link)?;
     let name = name.trim();
     if let Some(fault) = name_fault(name) {
@@ -97,7 +175,7 @@ pub(crate) struct Remote {
 struct Connection {
     live: Option<(Streams, AbortHandle)>,
     last: Option<SocketAddr>,
-    /// When the last attempt failed, and why.
+    /// When the last attempt failed, and why. Where the daemon removed the phone, that answer stands for good.
     failed: Option<(Instant, Outage, String)>,
 }
 
@@ -115,7 +193,7 @@ impl TryFrom<PairedDaemon> for Remote {
     type Error = String;
 
     fn try_from(kept: PairedDaemon) -> Result<Self, String> {
-        let damaged = || "What this phone kept of its pairing cannot be read. Pair it again.".to_owned();
+        let damaged = || DAMAGED.to_owned();
         let PairedDaemon { name, addresses, daemon_key, private_key } = kept;
         let addresses: Result<Vec<_>, _> = addresses.iter().map(|address| address.parse()).collect();
         Ok(Self {
@@ -130,7 +208,7 @@ impl TryFrom<PairedDaemon> for Remote {
 
 impl Remote {
     /// Whoever asks while another is dialing waits for that attempt and shares what comes of it, so that a daemon out of
-    /// reach is dialed once and not once for each link.
+    /// reach is dialed once and not once for each link. A phone the daemon removed is never dialed again.
     pub(crate) async fn open(&self) -> Result<(DuplexStream, Carrying), ConnectFailure> {
         let asked = Instant::now();
         let mut connection = self.connection.lock().await;
@@ -141,7 +219,7 @@ impl Remote {
         }
         connection.live = None;
         if let Some((at, outage, reason)) = &connection.failed
-            && *at >= asked
+            && (*at >= asked || *outage == Outage::Removed)
         {
             return Err(ConnectFailure { outage: *outage, error: io::Error::other(reason.clone()) });
         }
@@ -166,6 +244,14 @@ impl Remote {
         drop(connection);
         let stream = streams.open().await.map_err(ConnectFailure::unanswered)?;
         Ok((stream, Carrying(task)))
+    }
+
+    /// A stream on the connection that is up, where one is: none is made, and none being made is waited for.
+    pub(crate) async fn live(&self) -> Option<(DuplexStream, Carrying)> {
+        let connection = self.connection.try_lock().ok()?;
+        let (streams, task) = connection.live.as_ref()?;
+        let stream = streams.open().await.ok()?;
+        Some((stream, Carrying(task.clone())))
     }
 
     fn not_connected(&self, tried: &Tried) -> String {

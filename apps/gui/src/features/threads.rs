@@ -26,6 +26,7 @@ use gpui_component::input::InputState;
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::daemons::Page;
 use lithium_client::data::ThreadPlace;
+use lithium_client::down;
 use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot};
 use lithium_client::machine::{ProjectAt, ThreadAt};
 use lithium_client::unsent::{DraftOf, has_draft};
@@ -424,7 +425,7 @@ impl Render for Threads {
         // answers there is nothing to list, and the page says why.
         let body = match daemons.link() {
             _ if daemons.client().is_some() => self.rows(&read, keyed, window, cx).into_any_element(),
-            Link::Starting => look::note("Linking to the daemon", cx).px(UNIT * 2.).into_any_element(),
+            Link::Starting => look::note(down::linking(None), cx).px(UNIT * 2.).into_any_element(),
             Link::Down(_) | Link::Linked => div().into_any_element(),
         };
         let measured = cx.entity().downgrade();

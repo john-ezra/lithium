@@ -302,7 +302,7 @@ impl Search {
             room -= 2 + columns(app, &context);
         }
         let title: Span<'static> = match one_line(app, &summary.title) {
-            title if title.is_empty() => cut_end(app, "new thread", room).fg(theme.muted),
+            title if title.is_empty() => cut_end(app, lithium_client::listing::UNTITLED, room).fg(theme.muted),
             title => cut_end(app, &title, room).into(),
         };
         first.add(&Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None));

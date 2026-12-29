@@ -18,7 +18,16 @@ pub fn word(machine: Machine, outage: Outage, updating: bool, reopens: bool) -> 
         Outage::Newer if reopens && machine == Machine::HERE => ("reopening", Tone::Muted),
         Outage::Older | Outage::Newer => ("needs update", Tone::Warning),
         Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Error),
-        Outage::Refused | Outage::Removed => ("disconnected", Tone::Error),
+        Outage::Refused => ("disconnected", Tone::Error),
+        Outage::Removed => ("removed", Tone::Error),
+    }
+}
+
+/// What a view says while it waits for the daemon's first answer: of the machine a phone is paired with, by `name`.
+pub fn linking(name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("Linking to {name}"),
+        None => "Linking to the daemon".to_owned(),
     }
 }
 

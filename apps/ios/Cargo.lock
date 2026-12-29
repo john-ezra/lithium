@@ -591,6 +591,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lithium-ios-fixture"
+version = "0.0.0"
+dependencies = [
+ "lithium-client",
+ "tokio",
+]
+
+[[package]]
 name = "lithium-local"
 version = "0.0.0"
 dependencies = [

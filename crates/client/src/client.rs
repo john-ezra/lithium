@@ -274,6 +274,13 @@ impl Client {
         self.post(move |owner| owner.shown = shown);
     }
 
+    /// The app is back in front after the system held it still, as a phone does an app in the background: what it
+    /// shows is brought up to date within moments, where a broken connection would otherwise go unnoticed until the
+    /// daemon had been silent for over a minute.
+    pub fn woke(&self) {
+        self.change(|daemons| daemons.woke());
+    }
+
     /// Nothing more comes under the ticket, as the app no longer waits on it.
     pub fn stop_hearing(&self, ticket: Ticket) {
         self.post(move |owner| owner.stop_hearing(ticket));

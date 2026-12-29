@@ -14,8 +14,7 @@ use gpui::{
     AnyElement, App, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Stateful,
     Styled, Window, div, prelude::*, px,
 };
-use lithium_client::data::ThreadState;
-use lithium_client::listing::{self, NO_THREADS, Row, Spot};
+use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, PROJECTS, REMOVING, Row, SETTLED, Spot, UNTITLED};
 use lithium_client::machine::ThreadAt;
 use lithium_client::palette::Tone;
 use lithium_client::standing::ThreadStanding;
@@ -66,7 +65,7 @@ impl Threads {
         });
         let down: Vec<Div> = down.collect();
         let asking = listing::asking_besides(read.list(), read.family(), None);
-        let asking = (asking > 0).then(|| parts::tag(Tone::Warning, cx).child(format!("{asking} asking")));
+        let asking = listing::asking_said(asking).map(|said| parts::tag(Tone::Warning, cx).child(said));
         let buttons = [(Icon::Search, Command::Palette), (Icon::New, Command::NewThread)]
             .map(|(drawn, command)| self.button(drawn, command, cx));
         let line = div()
@@ -76,7 +75,7 @@ impl Threads {
             .flex()
             .items_center()
             .gap(UNIT * 2.)
-            .child(look::heading("Projects").flex_none())
+            .child(look::heading(PROJECTS).flex_none())
             .child(div().flex_1().min_w_0().flex().children(asking))
             .child(div().flex_none().flex().gap(UNIT / 2.).children(buttons));
         div().flex_none().mb(UNIT).child(line).when(!down.is_empty(), |head| {
@@ -245,10 +244,10 @@ impl Threads {
                     Some(parked) => one_line(&parked.input.text),
                     None => one_line(&read.snapshot().draft(DraftOf::New).text),
                 };
-                let named = if typed.is_empty() { "New thread".to_owned() } else { typed };
+                let named = if typed.is_empty() { NEW_THREAD.to_owned() } else { typed };
                 line.child(parts::icon(Icon::Draft, quiet))
                     .child(title(named).when(is_open, |named| named.font_weight(EMPHASIS)))
-                    .when(!narrow, |line| line.child(parts::tag(Tone::Muted, cx).child("draft")))
+                    .when(!narrow, |line| line.child(parts::tag(Tone::Muted, cx).child(DRAFT)))
             }
             Row::Project(group) => {
                 let removing = group.members().any(|(at, _)| read.snapshot().removing(at));
@@ -257,13 +256,13 @@ impl Threads {
                 line.child(parts::icon(Icon::Folder, quiet))
                     .child(label(one_line(group.title())))
                     .when(!on.is_empty(), |line| line.child(name(one_line(&on), quiet, cx)))
-                    .when(removing, |line| line.child(parts::tag(Tone::Muted, cx).child("removing")))
+                    .when(removing, |line| line.child(parts::tag(Tone::Muted, cx).child(REMOVING)))
             }
             Row::Settled { count, open } => {
                 let fold = if *open { Icon::Unfolded } else { Icon::Folded };
                 let count =
                     parts::aside(count.to_string(), cx).flex_none().text_color(quiet).font_features(look::tabular());
-                line.child(parts::icon(fold, quiet)).child(label("Settled".to_owned())).child(count)
+                line.child(parts::icon(fold, quiet)).child(label(SETTLED.to_owned())).child(count)
             }
             Row::Thread { machine, thread, project } => {
                 let at = ThreadAt::new(*machine, thread.id);
@@ -274,19 +273,11 @@ impl Threads {
                     read.list().activity_current(at.machine),
                     self.deleting.contains(&at),
                 );
-                // An unread reply takes the mark until it is read, then the ongoing activity shows again.
-                let mark = if thread.unseen && (stands.turns() || stands == ThreadStanding::TerminalOpen) {
-                    ThreadStanding::Done
-                } else {
-                    stands
-                };
-                // How it stands in a word too, where there is room for words, and always of a thread that asks.
-                let asks = stands == ThreadStanding::In(ThreadState::Asking);
-                let tells = stands != ThreadStanding::In(ThreadState::Idle);
-                let stood = (asks || (!narrow && tells)).then(|| parts::tag(stands.tone(), cx).child(stands.word()));
+                let mark = stands.marked(thread.unseen);
+                let stood = stands.said(!narrow).then(|| parts::tag(stands.tone(), cx).child(stands.word()));
                 let named = one_line(&thread.title);
                 let named = match named.is_empty() {
-                    true => title("new thread".to_owned()).text_color(quiet),
+                    true => title(UNTITLED.to_owned()).text_color(quiet),
                     false => title(named),
                 };
                 // A reply not yet read is drawn in the full ink, as the page's own row is.

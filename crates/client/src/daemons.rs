@@ -777,6 +777,12 @@ impl Daemons {
         }
     }
 
+    /// The app is in front again after the system held it still, which can break a link without a word of it: each
+    /// link checks now, rather than at its next keepalive, and one waiting to try again tries at once.
+    pub fn woke(&self) {
+        self.transport.borrow_mut().woke();
+    }
+
     /// Whether the message was handed to the link, which it is not while the link is down.
     pub(crate) fn send(&self, machine: Machine, message: impl Into<ClientMessage>) -> bool {
         self.sent(machine, message.into()).is_some()

@@ -1,0 +1,185 @@
+//! Sets up a scratch daemon, which only the check or the person checking started, for the iPhone app to be seen against:
+//! threads with the daemon's test agent in a few projects, in the standings that agent can leave them in, and one more
+//! thread started as from another interface. It talks to the daemon at the socket it is given, as every app does, and
+//! never to any other.
+//!
+//! lithium-ios-fixture <socket> seed <folder>     threads in projects made in new folders under <folder>
+//! lithium-ios-fixture <socket> start <folder> <first message>
+//! lithium-ios-fixture <socket> link              a link that pairs a phone, as `lithium pair --phone` prints
+//! lithium-ios-fixture <socket> phones            the names of the phones paired now, a line each
+//! lithium-ios-fixture <socket> forget <name>     removes the phone, as `lithium pair --forget-phone` does
+
+use lithium_client::client::{Client, Notice, Observer, Snapshot};
+use lithium_client::daemons::{Page, Shown};
+use lithium_client::data::OrganizeAction;
+use lithium_client::link::Link;
+use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::new_thread::NewThread;
+use lithium_client::reopen::Typed;
+use lithium_client::response::Response;
+use lithium_client::response::machines::MachinesResponse;
+use lithium_client::unsent::DraftOf;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+/// Longer than the test agent takes to answer, by far.
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Told(Mutex<Sender<Notice>>);
+
+impl Observer for Told {
+    fn notice(&self, notice: Notice) {
+        _ = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(notice);
+    }
+}
+
+struct Fixture {
+    client: Client,
+    told: Receiver<Notice>,
+}
+
+/// How a seeded thread is left.
+enum Left {
+    Read,
+    Unread,
+    Pinned,
+    Settled,
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let fixture = |socket: &str| Fixture::start(socket).unwrap_or_else(|reason| fail(&reason));
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [socket, "seed", folder] => {
+            let fixture = fixture(socket);
+            let seeded = [
+                ("atlas", "Draw the first page", Left::Read),
+                ("atlas", "Write the release notes", Left::Unread),
+                ("beacon", "Check the build", Left::Pinned),
+                ("beacon", "Tidy the old branch", Left::Settled),
+                ("comet", "Plan the next slice", Left::Unread),
+            ];
+            for (project, first, left) in seeded {
+                let folder = Path::new(folder).join(project);
+                std::fs::create_dir_all(&folder).unwrap_or_else(|error| fail(&error.to_string()));
+                let at = fixture.begin(&folder.to_string_lossy(), first);
+                fixture.leave(at, left);
+            }
+        }
+        [socket, "start", folder, first] => {
+            fixture(socket).begin(folder, first);
+        }
+        [socket, "link"] => match on_the_machine(socket, async |link| link.make_phone_code(None).await) {
+            MachinesResponse::Code { code, listening, .. } => println!("{}", code.phone_link(&listening)),
+            other => fail(&format!("the daemon made no code: {other:?}")),
+        },
+        [socket, "phones"] => match on_the_machine(socket, async |link| link.list_phones().await) {
+            MachinesResponse::Phones(phones) => phones.iter().for_each(|phone| println!("{}", phone.name)),
+            other => fail(&format!("the daemon listed no phones: {other:?}")),
+        },
+        [socket, "forget", name] => {
+            let name = name.to_owned();
+            match on_the_machine(socket, async |link| link.forget_phone(name).await) {
+                MachinesResponse::Done => {}
+                other => fail(&format!("the daemon did not forget the phone: {other:?}")),
+            }
+        }
+        _ => fail(
+            "lithium-ios-fixture <socket> seed <folder> | start <folder> <message> | link | phones | forget <name>",
+        ),
+    }
+}
+
+/// What the machine itself answers, as `lithium pair` asks it.
+fn on_the_machine(socket: &str, ask: impl AsyncFnOnce(&mut Link) -> Response) -> MachinesResponse {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+    let runtime = runtime.unwrap_or_else(|error| fail(&error.to_string()));
+    let response = runtime.block_on(async {
+        let mut link = Link::connect_for_machines(socket).await.unwrap_or_else(|error| fail(&error.to_string()));
+        ask(&mut link).await
+    });
+    match response {
+        Response::Machines(response) => response,
+        other => fail(&format!("the daemon answered otherwise: {other:?}")),
+    }
+}
+
+fn fail(reason: &str) -> ! {
+    eprintln!("lithium-ios-fixture: {reason}");
+    std::process::exit(1);
+}
+
+impl Fixture {
+    fn start(socket: &str) -> Result<Self, String> {
+        let (sender, told) = channel();
+        let observer = Box::new(Told(Mutex::new(sender)));
+        let client =
+            Client::start(socket.to_owned(), None, observer, Typed::default()).map_err(|failed| failed.reason)?;
+        Ok(Self { client, told })
+    }
+
+    fn until<T>(&self, found: impl Fn(&Notice, &Snapshot) -> Option<T>) -> T {
+        loop {
+            let notice = self.told.recv_timeout(WAIT).unwrap_or_else(|_| fail("the daemon went quiet"));
+            if let Some(found) = found(&notice, &self.client.snapshot()) {
+                return found;
+            }
+        }
+    }
+
+    /// A thread with the test agent in `folder`, which is made a project where it is none, begun with `first`, which
+    /// the daemon has taken: until it has, ending this program would leave the thread without it.
+    fn begin(&self, folder: &str, first: &str) -> ThreadAt {
+        self.client.open_new_thread(NewThread::named(Some("test".to_owned()), folder.to_owned()));
+        self.client.type_into(DraftOf::New, first.to_owned());
+        self.client.start_new(Machine::HERE, false);
+        let at = self.until(|notice, _| match notice {
+            Notice::Started(at) => Some(*at),
+            Notice::NotStarted { reason } => fail(reason),
+            _ => None,
+        });
+        let taken = |snapshot: &Snapshot| snapshot.thread(at).filter(|thread| !thread.unsettled()).map(|_| ());
+        if taken(&self.client.snapshot()).is_none() {
+            self.until(|_, snapshot| taken(snapshot));
+        }
+        at
+    }
+
+    /// Waits for the agent's reply, and leaves the thread as `left` says.
+    fn leave(&self, at: ThreadAt, left: Left) {
+        self.client.show(Shown { page: Page::Thread(at), ..Shown::default() });
+        let ended = self.until(|_, snapshot| {
+            let thread = snapshot.thread(at)?.thread();
+            thread.running_turn.is_none().then_some(thread.ended).flatten()
+        });
+        match left {
+            Left::Unread => {}
+            Left::Read => _ = self.client.mark_seen(at, ended),
+            Left::Pinned => {
+                self.client.mark_seen(at, ended);
+                self.client.organize_thread(at, OrganizeAction::Pin);
+            }
+            Left::Settled => {
+                self.client.mark_seen(at, ended);
+                self.client.organize_thread(at, OrganizeAction::Settle);
+            }
+        }
+        let placed = |snapshot: &Snapshot| {
+            let listed = snapshot.list();
+            let thread = listed.threads.get(&at)?;
+            let done = match left {
+                Left::Unread => thread.unseen,
+                Left::Read => !thread.unseen,
+                Left::Pinned => !thread.unseen && thread.place.pinned.is_some(),
+                Left::Settled => thread.place.settled.is_some(),
+            };
+            done.then_some(())
+        };
+        if placed(&self.client.snapshot()).is_none() {
+            self.until(|_, snapshot| placed(snapshot));
+        }
+        self.client.show(Shown::default());
+    }
+}

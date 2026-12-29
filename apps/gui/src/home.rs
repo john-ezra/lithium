@@ -18,7 +18,6 @@ use gpui::{
 use lithium_client::client::MachineState;
 use lithium_client::client::{Notice, Part, Snapshot};
 use lithium_client::daemons::{MachinesListed, Page};
-use lithium_client::group::{self, Group, GroupKey};
 use lithium_client::home::{Aside, BUILD_IN, Finding, Headline, NewPage, controller_setup};
 use lithium_client::machine::{Machine, ProjectAt};
 use lithium_client::search::capitalized;
@@ -76,7 +75,7 @@ impl Home {
         if !gone && matches!(preferences::setup(cx), Some(Setup::Workspace(_) | Setup::Permissions(_))) {
             return;
         }
-        let (groups, roster, avoided) = (groups(snapshot, &list), snapshot.roster(), snapshot.avoided());
+        let (groups, roster, avoided) = (snapshot.groups(&list), snapshot.roster(), snapshot.avoided());
         let scratch = |machine| snapshot.offer(machine).and_then(|offer| offer.scratch);
         let last = preferences::last_project(cx);
         let finding = Finding {
@@ -127,11 +126,6 @@ fn unlisted(snapshot: &Snapshot) -> bool {
     snapshot.machines().iter().any(waits)
 }
 
-/// Every group of projects, in the list's order, as the library groups them.
-fn groups<'a>(snapshot: &Snapshot, list: &'a lithium_client::thread_list::ThreadList) -> Vec<Group<'a>> {
-    group::groups(&list.projects, |at, _| snapshot.group_of(at).unwrap_or(GroupKey::Own(at)))
-}
-
 /// The name of the project the new thread is in, as the list names its group.
 fn project_name(cx: &App) -> Option<String> {
     let Page::New(machine) = Showing::global(cx).page() else { return None };
@@ -139,8 +133,8 @@ fn project_name(cx: &App) -> Option<String> {
     let list = snapshot.list();
     let folder = snapshot.new_thread().choices.folder;
     let at = ProjectAt::new(machine, list.project_in(machine, &folder)?.id);
-    let key = snapshot.group_of(at).unwrap_or(GroupKey::Own(at));
-    let groups = groups(snapshot, &list);
+    let key = snapshot.key_of(at);
+    let groups = snapshot.groups(&list);
     groups.iter().find(|group| group.key == key).map(|group| group.title().to_owned())
 }
 

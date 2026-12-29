@@ -11,16 +11,7 @@ use super::icons::{Icon, icon};
 use crate::look::{self, ICON, Look, SMALL_ICON};
 use gpui::{App, Div, Easing, ParentElement, Pixels, Styled, TimedTransformation, Transformation, div};
 use lithium_client::data::ThreadState;
-use lithium_client::standing::{SPIN_EVERY, ThreadStanding};
-use std::time::Duration;
-
-/// A turn of the working mark, in ten of the steps the library turns its own by, and the slower fade of the waiting
-/// one, in sixteen.
-const TURN: Duration = SPIN_EVERY.saturating_mul(10);
-const FADE: Duration = SPIN_EVERY.saturating_mul(16);
-
-/// How far the waiting mark fades.
-const FAINT: f32 = 0.3;
+use lithium_client::standing::{FADE, FAINT, SPIN_EVERY, TURN, ThreadStanding};
 
 /// A mark moves no more often than the library steps its own, which is as often as the window was drawn for one before.
 fn paced(moving: TimedTransformation) -> TimedTransformation {

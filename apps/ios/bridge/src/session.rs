@@ -1,0 +1,380 @@
+//! The phone's one session with the machine it is paired with: started from what the phone kept of the pairing, tried
+//! again while the machine cannot be reached, as the desktop app tries its own daemon, and read by Swift as one page,
+//! ready to draw, each time it is told something changed.
+
+use crate::{Ink, ink};
+use lithium_client::client::{Client, Notice, Observer, Snapshot, StartFailed};
+use lithium_client::data::ThreadState;
+use lithium_client::down;
+use lithium_client::family::Family;
+use lithium_client::link::{Disconnected, Outage};
+use lithium_client::listing::{
+    self, Beside, Listing, NEW_THREAD, NO_THREADS, PROJECTS, REMOVING, Row, SETTLED, UNTITLED,
+};
+use lithium_client::machine::{Machine, Roster, ThreadAt};
+use lithium_client::palette::Tone;
+use lithium_client::phone::{PairedDaemon, said, sentence};
+use lithium_client::reopen::Typed;
+use lithium_client::standing::ThreadStanding;
+use lithium_client::thread_list::ThreadList;
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+/// Between one try to start and the next, while the machine cannot be reached, as the desktop app waits for its daemon.
+const AGAIN: Duration = Duration::from_secs(2);
+
+/// Told whenever what [`Session::page`] gives has changed, on a thread of the library's own.
+#[uniffi::export(with_foreign)]
+pub trait Listener: Send + Sync {
+    fn changed(&self);
+}
+
+#[derive(uniffi::Object)]
+pub struct Session {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    /// The machine's name, as it gave it when the phone paired.
+    name: String,
+    state: Mutex<State>,
+    /// Ends a wait between tries, where the app woke or let the session go.
+    tried: Condvar,
+    listener: Arc<dyn Listener>,
+}
+
+struct State {
+    client: Option<Arc<Client>>,
+    /// Why the last try to start did not, until one does.
+    failed: Option<Disconnected>,
+    /// Whether the Settled shelf is open.
+    settled: bool,
+    /// The app let the session go, so nothing more is tried.
+    ended: bool,
+    /// The app came back to the front since the last try.
+    woke: bool,
+}
+
+#[uniffi::export]
+impl Session {
+    /// Starts on a thread of its own, telling `listener` as it goes. `kept` is what [`crate::pair`] gave.
+    #[uniffi::constructor]
+    pub fn new(kept: String, listener: Arc<dyn Listener>) -> Arc<Self> {
+        let paired = PairedDaemon::from_kept(&kept);
+        let name = paired.as_ref().map_or_else(|_| String::new(), |paired| paired.name.clone());
+        let state = State { client: None, failed: None, settled: false, ended: false, woke: false };
+        let shared = Arc::new(Shared { name, state: Mutex::new(state), tried: Condvar::new(), listener });
+        match paired {
+            Ok(paired) => {
+                let starting = Arc::downgrade(&shared);
+                std::thread::Builder::new()
+                    .name("lithium-session".to_owned())
+                    .spawn(move || start(&starting, &paired))
+                    .ok();
+            }
+            Err(reason) => shared.state().failed = Some(Disconnected { reason, outage: Outage::Refused }),
+        }
+        Arc::new(Self { shared })
+    }
+
+    /// The app is back in front after the system held it still: what the page shows is brought up to date within
+    /// moments, and a machine that could not be reached is tried at once.
+    pub fn woke(&self) {
+        let mut state = self.shared.state();
+        state.woke = true;
+        if let Some(client) = &state.client {
+            client.woke();
+        }
+        self.shared.tried.notify_all();
+    }
+
+    /// Opens or shuts the Settled shelf.
+    pub fn show_settled(&self, open: bool) {
+        self.shared.state().settled = open;
+        self.shared.listener.changed();
+    }
+
+    pub fn page(&self) -> Page {
+        let state = self.shared.state();
+        let name = &self.shared.name;
+        let mut page = Page {
+            machine: name.clone(),
+            connection: Connection::Linking { said: down::linking(Some(name)) },
+            heading: PROJECTS.to_owned(),
+            asking: None,
+            down: Vec::new(),
+            rows: Vec::new(),
+            empty: Vec::new(),
+            forget_asked: said::forget_asked(name),
+            forget_says: said::forget_says(name),
+            replace_says: said::replace_says(name),
+        };
+        let Some(client) = state.client.clone() else {
+            if let Some(failed) = &state.failed {
+                page.connection = Connection::down(failed, false);
+            }
+            return page;
+        };
+        let settled = state.settled;
+        drop(state);
+        let snapshot = client.snapshot();
+        let machines = snapshot.machines();
+        let roster = snapshot.roster();
+        let mut removed = false;
+        for state in &machines {
+            let Some(down) = &state.down else { continue };
+            if state.machine == Machine::HERE {
+                removed = down.outage == Outage::Removed;
+                page.connection = Connection::down(down, state.updating);
+            } else if roster.permits_link(state.machine) {
+                let (word, tone) = down::word(state.machine, down.outage, state.updating, false);
+                page.down.push(Said { text: format!("{} {word}", state.name), ink: ink(tone) });
+            }
+        }
+        if matches!(page.connection, Connection::Linking { .. }) {
+            page.connection = Connection::Up;
+        }
+        // The machine took the phone's access away, as its user does with a phone that was lost: nothing it said stays on
+        // the phone's screen.
+        if removed {
+            page.down.clear();
+            return page;
+        }
+        let (list, family) = (snapshot.list(), snapshot.family());
+        let asking = listing::asking_said(listing::asking_besides(&list, &family, None));
+        page.asking = asking.map(|text| Said { text, ink: ink(Tone::Warning) });
+        let listed = Listing::Projects { here: None, open: settled };
+        let rows = listing::ordered(&list, &family, snapshot.groups(&list), listed, Beside::default());
+        page.empty = match () {
+            () if list.projects.is_empty() => listing::empty_projects(snapshot.machines_listed().as_ref())
+                .iter()
+                .map(|&said| said.to_owned())
+                .collect(),
+            () if rows.is_empty() => vec![NO_THREADS.to_owned()],
+            () => Vec::new(),
+        };
+        page.rows = rows.iter().map(|row| ListRow::of(row, &snapshot, &list, &family, &roster)).collect();
+        page
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shared.state().ended = true;
+        self.shared.tried.notify_all();
+    }
+}
+
+impl Shared {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Tries to start until it does, or until nothing but pairing again can bring the machine back, or the app lets the
+/// session go.
+fn start(shared: &Weak<Shared>, paired: &PairedDaemon) {
+    loop {
+        let Some(listener) = shared.upgrade().map(|shared| shared.listener.clone()) else { return };
+        let told = Box::new(Told(listener.clone()));
+        let started = Client::start_paired(paired.clone(), None, told, Typed::default());
+        let Some(shared) = shared.upgrade() else { return };
+        let mut state = shared.state();
+        match started {
+            Ok(client) => {
+                state.client = Some(Arc::new(client));
+                state.failed = None;
+                drop(state);
+                listener.changed();
+                return;
+            }
+            Err(StartFailed { reason, outage }) => {
+                state.failed = Some(Disconnected { reason, outage });
+                drop(state);
+                listener.changed();
+                if matches!(outage, Outage::Newer | Outage::Refused | Outage::Removed) {
+                    return;
+                }
+                let state = shared.state();
+                let (mut state, _) = shared
+                    .tried
+                    .wait_timeout_while(state, AGAIN, |state| !state.woke && !state.ended)
+                    .unwrap_or_else(PoisonError::into_inner);
+                if state.ended {
+                    return;
+                }
+                state.woke = false;
+            }
+        }
+    }
+}
+
+/// Tells the app of anything that changes what the page shows.
+struct Told(Arc<dyn Listener>);
+
+impl Observer for Told {
+    fn notice(&self, notice: Notice) {
+        if !matches!(notice, Notice::Thread(_) | Notice::Answered { .. }) {
+            self.0.changed();
+        }
+    }
+}
+
+/// What the phone shows of the machine it is paired with.
+#[derive(uniffi::Record)]
+pub struct Page {
+    /// The machine's name.
+    pub machine: String,
+    pub connection: Connection,
+    pub heading: String,
+    /// How many threads ask, where any do.
+    pub asking: Option<Said>,
+    /// Each other machine of its group whose link is down, and how.
+    pub down: Vec<Said>,
+    pub rows: Vec<ListRow>,
+    /// What the list says in place of its rows where it has none: a line, and any under it.
+    pub empty: Vec<String>,
+    /// Asked before the phone forgets the machine, while the machine still has it.
+    pub forget_asked: String,
+    pub forget_says: String,
+    /// Said where a pairing link is opened while the machine still has the phone.
+    pub replace_says: String,
+}
+
+/// How the phone's link to the machine stands.
+#[derive(uniffi::Enum)]
+pub enum Connection {
+    /// Before the machine has first answered.
+    Linking {
+        said: String,
+    },
+    Up,
+    /// In a word, and in a sentence that says why and what brings it back, with the way out the page offers.
+    Down {
+        word: Said,
+        said: String,
+        /// Nothing but pairing again brings it back, so the phone forgets the pairing without asking first.
+        over: bool,
+        /// What the way out says: pairing again where the pairing is over, and forgetting the machine where not.
+        leave: String,
+    },
+}
+
+impl Connection {
+    fn down(down: &Disconnected, updating: bool) -> Self {
+        let (word, tone) = down::word(Machine::HERE, down.outage, updating, false);
+        let over = !down.outage.ends();
+        Self::Down {
+            word: Said { text: word.to_owned(), ink: ink(tone) },
+            said: sentence(&down.reason),
+            over,
+            leave: if over { said::PAIR_AGAIN } else { said::FORGET }.to_owned(),
+        }
+    }
+}
+
+/// Words, and the ink they are drawn in.
+#[derive(uniffi::Record)]
+pub struct Said {
+    pub text: String,
+    pub ink: Ink,
+}
+
+/// A row of the list, in the order the desktop app's projects column lists them. `id` tells the row from every other
+/// for as long as it stays.
+#[derive(uniffi::Enum)]
+pub enum ListRow {
+    /// A project, or a group of projects that are one, with the machines it is on where that is not only this one.
+    Project { id: String, title: String, on: Option<String>, removing: Option<String> },
+    /// `titled` false where it has no title yet and `title` says so; `project` where it is listed apart from its
+    /// project, pinned or settled; `word` where the list says how it stands in a word too.
+    Thread {
+        id: String,
+        title: String,
+        titled: bool,
+        unseen: bool,
+        project: Option<String>,
+        mark: Mark,
+        mark_ink: Ink,
+        word: Option<Said>,
+    },
+    /// The shelf of settled threads, which a tap opens or shuts.
+    Settled { id: String, title: String, count: u32, open: bool },
+}
+
+impl ListRow {
+    fn of(row: &Row, snapshot: &Snapshot, list: &ThreadList, family: &Family, roster: &Roster) -> Self {
+        let id = format!("{:?}", row.spot());
+        match row {
+            Row::Draft(_) => Self::Project { id, title: NEW_THREAD.to_owned(), on: None, removing: None },
+            Row::Project(group) => {
+                let removing = group.members().any(|(at, _)| snapshot.removing(at));
+                Self::Project {
+                    id,
+                    title: group.title().to_owned(),
+                    on: Some(group.placed(roster)).filter(|on| !on.is_empty()),
+                    removing: removing.then(|| REMOVING.to_owned()),
+                }
+            }
+            Row::Settled { count, open } => Self::Settled {
+                id,
+                title: SETTLED.to_owned(),
+                count: u32::try_from(*count).unwrap_or(u32::MAX),
+                open: *open,
+            },
+            Row::Thread { machine, thread, project } => {
+                let activity = family.activity(list, ThreadAt::new(*machine, thread.id));
+                let stands = ThreadStanding::listed(thread, &activity, list.activity_current(*machine), false);
+                let mark = stands.marked(thread.unseen);
+                let titled = !thread.title.trim().is_empty();
+                let word = stands.said(true).then(|| Said { text: stands.word().to_owned(), ink: ink(stands.tone()) });
+                Self::Thread {
+                    id,
+                    title: if titled { thread.title.clone() } else { UNTITLED.to_owned() },
+                    titled,
+                    unseen: thread.unseen,
+                    project: project.map(str::to_owned),
+                    mark: Mark::of(mark),
+                    mark_ink: ink(mark.tone()),
+                    word,
+                }
+            }
+        }
+    }
+}
+
+/// The mark of how a thread stands, each drawn as the desktop app draws it.
+#[derive(uniffi::Enum)]
+pub enum Mark {
+    /// Nothing to tell: the mark's room is left empty.
+    Idle,
+    /// A ring with an arc that turns on it.
+    Working,
+    /// An ellipsis that fades and comes back.
+    Waiting,
+    /// A dot.
+    Unread,
+    Asking,
+    Failed,
+    Unknown,
+    Blocked,
+    Terminal,
+    Deleting,
+}
+
+impl Mark {
+    fn of(stands: ThreadStanding) -> Self {
+        match stands {
+            ThreadStanding::In(ThreadState::Idle) => Self::Idle,
+            ThreadStanding::In(ThreadState::Working) => Self::Working,
+            ThreadStanding::Running | ThreadStanding::In(ThreadState::Waiting) => Self::Waiting,
+            ThreadStanding::Done => Self::Unread,
+            ThreadStanding::In(ThreadState::Asking) => Self::Asking,
+            ThreadStanding::In(ThreadState::Failed) => Self::Failed,
+            ThreadStanding::Unconfirmed => Self::Unknown,
+            ThreadStanding::TerminalBlocked => Self::Blocked,
+            ThreadStanding::TerminalOpen => Self::Terminal,
+            ThreadStanding::Deleting => Self::Deleting,
+        }
+    }
+}

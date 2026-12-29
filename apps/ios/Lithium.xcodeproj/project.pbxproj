@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		A10000000000000000000009 /* LithiumBridge.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000008 /* LithiumBridge.xcframework */; };
 		A1000000000000000000000B /* Notices in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000000A /* Notices */; };
+		A10000000000000000000016 /* Icons.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000015 /* Icons.xcassets */; };
 		A10000000000000000000020 /* Inter-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000010 /* Inter-Regular.ttf */; };
 		A10000000000000000000021 /* Inter-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000011 /* Inter-Medium.ttf */; };
 		A10000000000000000000022 /* Inter-SemiBold.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* Inter-SemiBold.ttf */; };
@@ -16,10 +17,22 @@
 		A10000000000000000000024 /* Inter-SemiBoldItalic.ttf in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* Inter-SemiBoldItalic.ttf */; };
 /* End PBXBuildFile section */
 
+/* Begin PBXContainerItemProxy section */
+		A10000000000000000000057 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000000000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A10000000000000000000005;
+			remoteInfo = Lithium;
+		};
+/* End PBXContainerItemProxy section */
+
 /* Begin PBXFileReference section */
+		A10000000000000000000050 /* LithiumChecks.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = LithiumChecks.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000004 /* Lithium.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Lithium.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000008 /* LithiumBridge.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = LithiumBridge.xcframework; sourceTree = "<group>"; };
 		A1000000000000000000000A /* Notices */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Notices; sourceTree = "<group>"; };
+		A10000000000000000000015 /* Icons.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Icons.xcassets; sourceTree = "<group>"; };
 		A1000000000000000000000D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A10000000000000000000010 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
 		A10000000000000000000011 /* Inter-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Medium.ttf"; sourceTree = "<group>"; };
@@ -31,6 +44,7 @@
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		A10000000000000000000006 /* Lithium */ = {isa = PBXFileSystemSynchronizedRootGroup; path = Lithium; sourceTree = "<group>"; };
 		A10000000000000000000007 /* Swift */ = {isa = PBXFileSystemSynchronizedRootGroup; path = Swift; sourceTree = "<group>"; };
+		A10000000000000000000051 /* Checks */ = {isa = PBXFileSystemSynchronizedRootGroup; path = Checks; sourceTree = "<group>"; };
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -42,6 +56,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000000000000000000054 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -49,6 +70,7 @@
 			isa = PBXGroup;
 			children = (
 				A10000000000000000000006 /* Lithium */,
+				A10000000000000000000051 /* Checks */,
 				A1000000000000000000000E /* Bridge */,
 				A1000000000000000000000C /* Inter */,
 				A1000000000000000000000D /* Info.plist */,
@@ -60,6 +82,7 @@
 			isa = PBXGroup;
 			children = (
 				A10000000000000000000004 /* Lithium.app */,
+				A10000000000000000000050 /* LithiumChecks.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -82,6 +105,7 @@
 			children = (
 				A10000000000000000000008 /* LithiumBridge.xcframework */,
 				A10000000000000000000007 /* Swift */,
+				A10000000000000000000015 /* Icons.xcassets */,
 				A1000000000000000000000A /* Notices */,
 			);
 			name = Bridge;
@@ -112,6 +136,27 @@
 			productReference = A10000000000000000000004 /* Lithium.app */;
 			productType = "com.apple.product-type.application";
 		};
+		A10000000000000000000052 /* LithiumChecks */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000058 /* Build configuration list for PBXNativeTarget "LithiumChecks" */;
+			buildPhases = (
+				A10000000000000000000053 /* Sources */,
+				A10000000000000000000054 /* Frameworks */,
+				A10000000000000000000055 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A10000000000000000000056 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				A10000000000000000000051 /* Checks */,
+			);
+			name = LithiumChecks;
+			productName = LithiumChecks;
+			productReference = A10000000000000000000050 /* LithiumChecks.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -137,6 +182,7 @@
 			projectRoot = "";
 			targets = (
 				A10000000000000000000005 /* Lithium */,
+				A10000000000000000000052 /* LithiumChecks */,
 			);
 		};
 /* End PBXProject section */
@@ -151,7 +197,15 @@
 				A10000000000000000000022 /* Inter-SemiBold.ttf in Resources */,
 				A10000000000000000000023 /* Inter-Italic.ttf in Resources */,
 				A10000000000000000000024 /* Inter-SemiBoldItalic.ttf in Resources */,
+				A10000000000000000000016 /* Icons.xcassets in Resources */,
 				A1000000000000000000000B /* Notices in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000055 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -165,7 +219,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000000000000000000053 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		A10000000000000000000056 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A10000000000000000000005 /* Lithium */;
+			targetProxy = A10000000000000000000057 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		A10000000000000000000042 /* Debug */ = {
@@ -264,6 +333,32 @@
 			};
 			name = Release;
 		};
+		A10000000000000000000059 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = null.lithium.ios.checks;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Lithium;
+			};
+			name = Debug;
+		};
+		A1000000000000000000005A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = null.lithium.ios.checks;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_TARGET_NAME = Lithium;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -281,6 +376,15 @@
 			buildConfigurations = (
 				A10000000000000000000044 /* Debug */,
 				A10000000000000000000045 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000058 /* Build configuration list for PBXNativeTarget "LithiumChecks" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000059 /* Debug */,
+				A1000000000000000000005A /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

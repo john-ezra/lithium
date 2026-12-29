@@ -762,6 +762,8 @@ If pairing fails, check four things: `lithiumd` is running on both machines, fir
 
 `lithium pair --phone` prints a link for a phone to open, and in a terminal the same link as a QR code. It works once, for five minutes, and `lithium pair --revoke <number>` takes it back sooner. The phone is listed under its own name for itself, with a number where another paired phone has that name, as in `iPhone 2`. To choose the name, add it, as in `lithium pair --phone Pocket`. A name you choose must be one no paired phone has. Creating it lets the machine accept connections, as an invitation for a machine does, and the phone must be able to reach one of the machine's [listening addresses](#how-a-machine-can-be-reached). A machine's link cannot pair a phone, and a phone's cannot pair a machine. On a headless machine, use `lithiumd pair` with the same options.
 
+On an iPhone, scan the QR code with the Camera, which opens the Lithium app with the link, or copy the link and tap **Paste** on the app's first page. The app then lists the machine's projects and threads as the desktop app's projects column does, and says how its link to the machine stands. It works through one machine at a time: a pairing link opened while it is paired asks before pairing with that machine instead, and only once the new pairing works forgets the old one and tells the old machine to remove the phone. **Forget this machine**, in the list's menu and wherever the app cannot reach the machine, deletes the pairing on the phone, goes back to the first page at once, and tells the machine to remove the phone. Where the machine cannot be told within a few seconds, the first page says so, with the command to run there. A phone the machine removed shows nothing more of it, and offers to pair again.
+
 A phone runs no daemon and is not a member of the group. It connects to the one machine it paired with, and reaches the others through it. There it can work with threads, projects, files and terminals as an app on that machine can. It cannot pair anything, remove anything but itself, change machine roles or settings, manage accounts, skills or updates, or stop the daemon. The machine it is paired with enforces this, for itself and for the machines behind it.
 
 `lithium pair --phones` lists the phones paired with this machine. `lithium pair --forget-phone <name>` removes one, ends its connection at once and has the phone say so when it next connects. Forgetting the machine in the phone’s app removes the phone here too, if the machine can be reached at that moment. If it cannot, the phone stays listed until you remove it with `--forget-phone`, though the app no longer has the key to connect. A phone can remove only itself. Work the phone started keeps running. Pair only your own phone: one that can run agents and terminals can do anything you can from a shell on those machines. If a phone is lost, also check `lithium pair --list` for machines and unused codes you did not add.
@@ -931,18 +933,20 @@ rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 | Path | What it is |
 | --- | --- |
 | `apps/ios/Lithium.xcodeproj` | The Xcode project, written by hand and kept small: it builds every file in `apps/ios/Lithium` and in the generated Swift folder without listing them. Bundle identifier `null.lithium.ios`, iPhone only, iOS 26.0 or newer. |
-| `apps/ios/Lithium` | The app's Swift and its asset catalog. The mark is the desktop app's `lithium.svg`, linked into the catalog. |
+| `apps/ios/Lithium` | The app's Swift and its asset catalog. The mark is the desktop app's `lithium.svg`, linked into the catalog. The pairing is kept in the Keychain as `lithium-client` writes it, under the service `null.lithium.ios`. |
+| `apps/ios/Checks` | `LithiumChecks`, the one run of the app that `bin/check-ios` makes against a daemon of its own: pairing from a link, the threads listed, one started from elsewhere appearing, forgetting the machine, which then lists the phone no more, and pairing again from a link pasted. |
+| `apps/ios/fixture` | `lithium-ios-fixture`, which seeds a scratch daemon with threads of the test agent, starts one, makes a phone's pairing link, lists the phones paired, and removes one, for that run and for seeing the app by hand. |
 | `apps/ios/bridge` | `lithium-bridge`, what the app reaches of `lithium-client`. Swift draws and takes input, and everything else is the library's. |
 | `apps/ios/bindgen` | UniFFI's generator, which writes the Swift side of the bridge from the built library. |
-| `apps/ios/target/bridge` | What `bin/ios-bridge` builds and the project takes in: `LithiumBridge.xcframework`, the generated Swift, and `Notices`. |
+| `apps/ios/target/bridge` | What `bin/ios-bridge` builds and the project takes in: `LithiumBridge.xcframework`, the generated Swift, `Icons.xcassets` and `Notices`. The icons are Lucide's, from the `gpui-kit-assets` crate at the version and checksum `apps/gui/Cargo.lock` pins, downloaded from crates.io and read without being built, since that crate builds only with GPUI. The thread marks Lithium draws itself are the desktop app's files in `apps/gui/src/parts/own`. |
 
 ```sh
 bin/ios-bridge                     # build the bridge for iPhone and the simulator, write its Swift, gather notices
-bin/check-ios                      # format, lint, build and test the bridge and the app, then run it on a simulator
+bin/check-ios                      # format, lint, build and test the bridge and the app, then run it against a daemon
 bin/ios-simulator                  # print the id of Lithium's own simulated iPhone, made on first use
 ```
 
-Run `bin/ios-bridge` before building the app in Xcode or with `xcodebuild`, and again after changing the bridge or the crates it is built from. It builds for the iOS version the project names in `IPHONEOS_DEPLOYMENT_TARGET`. CI runs `bin/check-ios` in `.github/workflows/check-ios.yml` when the app or what it is built from changes.
+Run `bin/ios-bridge` before building the app in Xcode or with `xcodebuild`, and again after changing the bridge or the crates it is built from. The last step of `bin/check-ios` builds `lithiumd` from the checkout, starts it with a home, socket and port of its own and an empty environment, seeds it with `lithium-ios-fixture`, clears the simulator's Keychain, and runs `LithiumChecks` on Lithium's own simulated iPhone, ending the daemon by its process id. It builds for the iOS version the project names in `IPHONEOS_DEPLOYMENT_TARGET`. CI runs `bin/check-ios` in `.github/workflows/check-ios.yml` when the app or what it is built from changes.
 
 To run the app without Simulator's window, on Lithium's own simulated iPhone, after `bin/check-ios` or a build to the same folder:
 
