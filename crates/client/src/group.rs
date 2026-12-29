@@ -40,8 +40,14 @@ struct Record {
     /// Only grows, so that a number names one repository for as long as the app runs.
     named: HashMap<String, Repository>,
     /// The request last asked of each machine, since an answer to an earlier one may come after it.
-    asked: HashMap<Machine, Ticket>,
+    asked: HashMap<Machine, Asked>,
     revision: Revision,
+}
+
+struct Asked {
+    ticket: Ticket,
+    /// Its projects changed since, so that what it answers may already be out of date.
+    again: bool,
 }
 
 impl Grouping {
@@ -63,19 +69,26 @@ impl Grouping {
     pub(crate) fn asking(&self, machine: Machine, ticket: Option<Ticket>) {
         let mut record = self.record.borrow_mut();
         match ticket {
-            Some(ticket) => record.asked.insert(machine, ticket),
+            Some(ticket) => record.asked.insert(machine, Asked { ticket, again: false }),
             None => record.asked.remove(&machine),
         };
     }
 
-    /// Taken only if they answer the request last asked of it.
-    pub(crate) fn answered(&self, machine: Machine, ticket: Ticket, projects: &[ProjectRepository]) {
-        let record = self.record.borrow();
-        if record.asked.get(&machine) != Some(&ticket) {
-            return;
-        }
-        drop(record);
+    /// Whether the machine still owes an answer, by `awaits`, and is then to be asked again once it comes.
+    pub(crate) fn ask_after(&self, machine: Machine, awaits: impl FnOnce(Ticket) -> bool) -> bool {
+        let mut record = self.record.borrow_mut();
+        let Some(asked) = record.asked.get_mut(&machine).filter(|asked| awaits(asked.ticket)) else { return false };
+        asked.again = true;
+        true
+    }
+
+    /// Taken only if they answer the request last asked of it. Returns whether to ask it again.
+    pub(crate) fn answered(&self, machine: Machine, ticket: Ticket, projects: &[ProjectRepository]) -> bool {
+        let last =
+            self.record.borrow().asked.get(&machine).filter(|asked| asked.ticket == ticket).map(|asked| asked.again);
+        let Some(again) = last else { return false };
         self.remember(machine, projects);
+        again
     }
 
     pub(crate) fn remember(&self, machine: Machine, projects: &[ProjectRepository]) {

@@ -2110,9 +2110,16 @@ impl Daemons {
     }
 
     /// Asks the machine's daemon which repository each of its projects is of, which [`Self::grouping`] then follows.
+    /// The daemon reads every project's folder to answer, so while it has yet to, it is asked only once more, after it
+    /// does.
     fn ask_repositories(&self, machine: Machine) {
+        if self.grouping.ask_after(machine, |asked| self.awaits(asked)) {
+            return;
+        }
         let listed = move |daemons: &mut Daemons, ticket, listed: Result<Vec<ProjectRepository>, Failure>| {
-            daemons.grouping.answered(machine, ticket, &listed.unwrap_or_default());
+            if daemons.grouping.answered(machine, ticket, &listed.unwrap_or_default()) {
+                daemons.ask_repositories(machine);
+            }
         };
         self.grouping.asking(machine, self.call_quietly(machine, request::Repositories {}, listed).ok());
     }
