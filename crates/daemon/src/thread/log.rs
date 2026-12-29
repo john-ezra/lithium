@@ -5,6 +5,7 @@
 use super::{ListChange, ListSender, Proxied};
 use crate::store::{Activity, Journal, RecordFailure, Store, StoredThread, WholeLines};
 use crate::usage::{Count, Reporting, Usage, Used};
+use lithium_protocol::runs::{ListedItems, ListedThread};
 use lithium_protocol::{
     At, BackgroundCommand, ContextUsage, Head, Item, ItemId, Limits, ModelUsage, PoolRecovery, SendId, Source,
     TerminalActivity, TerminalNumber, Thread as Snapshot, ThreadEvent, ThreadId, ThreadSummary,
@@ -18,8 +19,8 @@ const EVENT_BACKLOG: usize = 1024;
 
 pub(super) struct Log {
     thread: Snapshot,
-    /// The thread's items are set aside, as [`Snapshot::rest`] says, and its file holds them all.
-    resting: bool,
+    /// Of a thread whose items are set aside, as [`Snapshot::rest`] says, and whose file holds them all.
+    rested: Option<ListedItems>,
     /// How many times they have been set aside, so that a conversation read back outside the lock is known to be the
     /// one still set aside.
     rests: u64,
@@ -127,7 +128,7 @@ impl Log {
         let (rests, count) = (0, 0);
         Self {
             thread,
-            resting: rested,
+            rested,
             rests,
             next_item,
             journal,
@@ -151,6 +152,14 @@ impl Log {
     /// The thread, unless it has been deleted.
     pub(super) fn live(&self) -> Option<&Snapshot> {
         self.followers.as_ref().map(|_| &self.thread)
+    }
+
+    /// Reads nothing back from the file.
+    pub(super) fn listed(&self) -> ListedThread {
+        match &self.rested {
+            Some(items) => self.thread.listed_with(items),
+            None => self.thread.listed(),
+        }
     }
 
     pub(super) fn summary(&self) -> &ThreadSummary {
@@ -378,25 +387,26 @@ impl Log {
     /// only whole copy. From then on the file has every item, since each change to one is made with the conversation
     /// read back.
     pub(super) fn rest(&mut self) {
-        if !self.resting && self.journal.caught_up() && self.thread.rest() {
-            (self.resting, self.rests) = (true, self.rests + 1);
+        if self.rested.is_none() && self.journal.caught_up() {
+            self.rested = self.thread.rest(Snapshot::listed_items);
+            self.rests += u64::from(self.rested.is_some());
         }
     }
 
     /// `None` unless the conversation is set aside and the thread not deleted, whose file is gone.
     pub(super) fn aside(&self) -> Option<SetAside> {
-        let aside = self.resting && self.followers.is_some();
+        let aside = self.rested.is_some() && self.followers.is_some();
         aside.then(|| SetAside { id: self.thread.id, rests: self.rests, lines: self.journal.whole_lines() })
     }
 
     /// Puts back what `aside` read, unless the conversation was read back meanwhile, perhaps to change and be set aside
     /// again since. The error is the read's, where it still counts.
     pub(super) fn bring_back(&mut self, aside: &SetAside, read: Result<Vec<Item>, String>) -> Result<(), String> {
-        if !self.resting || self.followers.is_none() || self.rests != aside.rests {
+        if self.rested.is_none() || self.followers.is_none() || self.rests != aside.rests {
             return Ok(());
         }
         self.thread.items = read?;
-        self.resting = false;
+        self.rested = None;
         Ok(())
     }
 

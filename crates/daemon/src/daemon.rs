@@ -1272,8 +1272,7 @@ impl Daemon {
         }
         let mut threads = self.threads();
         threads.retain(|thread| project.is_none_or(|project| thread.project() == project));
-        let listed = |thread: &lithium_protocol::Thread| thread.place.archived.is_none().then(|| thread.listed());
-        Some(threads.iter().rev().filter_map(|thread| thread.read(listed)?).collect())
+        Some(threads.iter().rev().filter_map(|thread| thread.listed()).collect())
     }
 
     pub(crate) fn project(&self, id: ProjectId) -> Option<Project> {
