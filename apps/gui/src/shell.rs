@@ -770,7 +770,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// The shell adds the margin and buttons around Projects. Details keeps its own margin.
+    /// The shell adds the margin, logo and buttons around Projects. Details keeps its own margin.
     fn column(&self, column: Column, wide: Pixels, cx: &mut Context<Self>) -> Div {
         let place = match column {
             Column::Threads => Place::Threads,
@@ -779,6 +779,18 @@ impl Shell {
         let view =
             self.features.at(place).map(|feature| feature.view.clone().cached(StyleRefinement::default().size_full()));
         let threads = column == Column::Threads;
+        let wordmark = threads.then(|| {
+            let mark = parts::icon(Icon::Lithium, Look::global(cx).colors.foreground).size(px(26.));
+            div()
+                .flex_none()
+                .h(look::HEAD)
+                .pl(UNIT * 2.)
+                .flex()
+                .items_center()
+                .gap(UNIT * 2.5)
+                .child(mark)
+                .child(look::heading("Lithium").text_size(look::HEADLINE).line_height(look::HEADLINE_LINE))
+        });
         let buttons = threads.then(|| self.column_buttons(cx));
         div()
             .w(wide)
@@ -787,6 +799,7 @@ impl Shell {
             .when(threads, |column| column.p(px(EDGE)))
             .flex()
             .flex_col()
+            .children(wordmark)
             .child(div().flex_1().min_h_0().children(view))
             .children(buttons)
     }
