@@ -22,3 +22,5 @@ The look sets text at three weights, 400, 500 and 600, and prose in a reply is s
 The release also carries Inter as one variable font for each of upright and italic. GPUI's text system on Linux loads a variable font at its regular weight alone, so every weight asked of it is drawn the same, which is why the app carries the static files instead.
 
 The license asks that its notice travel with the font. `bin/package-gui` puts `LICENSE` in the app's package as `lib/lithium-gui/licenses/Inter`.
+
+The iPhone app carries the same files, which its Xcode project takes in from here, and `bin/ios-bridge` puts `LICENSE` in its bundle as `Notices/licenses/Inter`.
