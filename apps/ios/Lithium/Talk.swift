@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 /// A thread's conversation: who and where it is at its head, what has been said, which follows the thread live, and at
 /// its foot what the agent is doing, and what it asks where it asks something.
@@ -32,7 +31,6 @@ struct Talk: View {
         // What is read stands on a pane's ground, as on the desktop, and wells are sunk in it.
         .background(Color(look.tones.pane))
         .toolbarVisibility(.hidden, for: .navigationBar)
-        .background { SwipesBack() }
     }
 
     private var head: some View {
@@ -74,6 +72,9 @@ struct Talk: View {
     private var conversation: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
+                // The room over the first row and under the last stands among the rows. As padding about them, iOS 26 scrolls
+                // past it in a conversation shorter than the page.
+                Color.clear.frame(height: Size.unit * 4)
                 ForEach(showing.lines) { line in
                     Drawn(row: line.row, first: line.id == showing.lines.first?.id, showing: showing)
                         .padding(.horizontal, Size.reading)
@@ -84,9 +85,9 @@ struct Talk: View {
                         }
                         .onDisappear { showing.gone(line.id) }
                 }
+                Color.clear.frame(height: Size.unit * 4)
             }
             .scrollTargetLayout()
-            .padding(.vertical, Size.unit * 4)
         }
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)
@@ -212,24 +213,5 @@ private struct AwayStanding: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(InBlock(ground: look.tones.field))
         .padding(.horizontal, Size.reading)
-    }
-}
-
-/// Lets a swipe from the left edge go back, as it does under the system's own title bar, which the page hides for a
-/// head of its own and which takes the swipe away with it.
-private struct SwipesBack: UIViewControllerRepresentable {
-    func makeUIViewController(context: Context) -> Within { Within() }
-    func updateUIViewController(_ within: Within, context: Context) {}
-
-    final class Within: UIViewController, UIGestureRecognizerDelegate {
-        override func viewWillAppear(_ animated: Bool) {
-            super.viewWillAppear(animated)
-            navigationController?.interactivePopGestureRecognizer?.delegate = self
-            navigationController?.interactivePopGestureRecognizer?.isEnabled = true
-        }
-
-        func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
-            (navigationController?.viewControllers.count ?? 0) > 1
-        }
     }
 }

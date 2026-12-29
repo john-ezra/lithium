@@ -207,7 +207,8 @@ impl Shared {
         state.show();
     }
 
-    /// `held` shows no more, and its thread is let go of unless another conversation open is of it too.
+    /// `held` shows no more, and its thread is let go of unless another conversation open is of it too. What it showed
+    /// over is seen again.
     pub(crate) fn closed(&self, held: &Arc<Held>) {
         let mut state = self.state();
         state.open.retain(|open| !Arc::ptr_eq(open, held));
@@ -217,6 +218,8 @@ impl Shared {
         {
             client.release(held.at);
         }
+        drop(state);
+        self.visit();
     }
 
     /// The user sees the conversation that shows, where the app is in front.

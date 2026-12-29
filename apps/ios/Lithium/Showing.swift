@@ -33,8 +33,6 @@ final class Showing: Identifiable {
     @ObservationIgnored private var places: [RowId: CGRect] = [:]
     /// How high what shows of the conversation is.
     @ObservationIgnored var height: CGFloat = 0
-    /// The row its reader opened or shut last, until what that changed is drawn.
-    @ObservationIgnored private var tapped: RowId?
     /// The conversation changed since it was last asked for.
     @ObservationIgnored private var stale = false
     @ObservationIgnored private var asking = false
@@ -48,7 +46,6 @@ final class Showing: Identifiable {
 
     /// Its reader taps a row that opens to more, or shuts it.
     func toggle(_ row: RowId) {
-        tapped = row
         conversation?.toggle(row: row)
     }
 
@@ -121,7 +118,7 @@ final class Showing: Identifiable {
             }
         }
         guard let moved else { return }
-        hold(from: moved, among: now)
+        hold(update.toggled, from: moved, among: now)
         lines = now
         if atEnd, !follows {
             // What its reader shut may have left them at the end.
@@ -132,12 +129,12 @@ final class Showing: Identifiable {
         }
     }
 
-    /// Keeps the reader's place as rows come and go: the row they tapped stays under their finger, and away from the end
-    /// the first row they see stays where it is, whatever changes above it. At the end, the end is followed.
-    private func hold(from moved: Int, among now: [Line]) {
+    /// Keeps the reader's place as rows come and go: the row they opened or shut stays under their finger, and away from
+    /// the end the first row they see stays where it is, whatever changes above it. At the end, the end is followed.
+    private func hold(_ toggled: RowId?, from moved: Int, among now: [Line]) {
         let held: RowId?
-        if let tapped {
-            held = tapped
+        if let toggled {
+            held = toggled
         } else if !follows, lines.prefix(moved).allSatisfy({ (places[$0.id]?.maxY ?? 0) <= 0 }) {
             let stays = Set(now.map(\.id))
             held =
@@ -145,7 +142,6 @@ final class Showing: Identifiable {
         } else {
             held = nil
         }
-        tapped = nil
         guard let held, let place = places[held], height != place.height else { return }
         follows = false
         // The point of the row, and of what shows, that stand at one place where the row is now.

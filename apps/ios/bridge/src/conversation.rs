@@ -5,24 +5,22 @@
 
 use crate::session::{Listener, Said, Shared};
 use crate::{Ink, ink};
-use lithium_client::agents::{listed_title, thread_title};
-use lithium_client::client::{Client, Notice, OfThread, Outcome, Part, Snapshot, Ticket};
-use lithium_client::conversation::activity::{self, Seen};
+use lithium_client::client::{Client, Notice, Outcome, Part, Snapshot, Ticket};
+use lithium_client::conversation::activity::{self, Activity};
 use lithium_client::conversation::rows::{Edit, RowId, Rows};
-use lithium_client::conversation::steps;
-use lithium_client::conversation::words::{elapsed, one_line};
+use lithium_client::conversation::words::{self, one_line};
 use lithium_client::daemons::NotReopened;
-use lithium_client::data::{Thread, ThreadState, ToolCalls};
+use lithium_client::data::{Thread, ToolCalls};
 use lithium_client::down;
 use lithium_client::history::Visited;
 use lithium_client::link::Outage;
-use lithium_client::listing::{NEW_THREAD, UNTITLED};
-use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
+use lithium_client::machine::{Machine, ThreadAt};
+use lithium_client::page_bar::{self, NEW_THREAD};
 use lithium_client::phone::{said, sentence};
 use lithium_client::response::Response;
-use lithium_client::review::{self, Answers, PRIVATE_REQUEST, Review};
+use lithium_client::review::{Answers, Review};
 use lithium_client::settings::{self, Kept, StoredToolCalls};
-use lithium_client::standing::{Mark, ThreadStanding};
+use lithium_client::standing::Mark;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,6 +39,8 @@ pub(crate) struct Held {
 
 struct State {
     rows: Rows,
+    /// The row its reader opened or shut since the last update, which the next one carries.
+    toggled: Option<RowId>,
     /// Of the asking that opens the thread, until it is answered.
     opening: Option<Ticket>,
     /// Why the thread shows no more, once its machine no longer has it or would not open it.
@@ -70,8 +70,9 @@ impl Conversation {
             return Update::of(state.rows.clear(), around, None);
         }
         let Some(of) = snapshot.thread(at) else {
-            around.said = around.away.is_none().then(|| said::OPENING.to_owned());
-            around.opening = around.said.is_some();
+            // Out of reach, the page says that alone, and the thread opens as the link comes back.
+            around.opening = snapshot.up(Machine::HERE) && snapshot.up(at.machine);
+            around.said = around.opening.then(|| said::OPENING.to_owned());
             return Update::of(state.rows.clear(), around, None);
         };
         let visibility = tool_calls(&snapshot);
@@ -82,24 +83,34 @@ impl Conversation {
             around.said = Some(said::NOTHING_SAID.to_owned());
         }
         around.asks = asks(&snapshot, at, &thread);
-        let counts = around.act(&of, visibility, now) || thread.tasks.iter().any(|task| task.ended.is_none());
+        let doing = of.activity(visibility);
+        let since = doing.as_ref().and_then(|doing| doing.since);
+        around.activity = doing.map(|doing| Doing::of(doing, now));
         // What counts seconds says the next one as it comes.
-        let since = thread.running_turn.and_then(|turn| thread.items.iter().rfind(|item| item.id == turn)?.started);
-        let into = since.map_or(0, |since| now.saturating_sub(since) % 1000);
-        Update::of(edits, around, counts.then(|| u32::try_from(1000 - into).unwrap_or(1000)))
+        let counts = since.is_some() || words::counts(&thread.tasks);
+        let again = counts.then(|| u32::try_from(activity::until_next_second(since, now)).unwrap_or(1000));
+        Update { edits, toggled: state.toggled.take(), around, again }
     }
 
-    /// The reader opens or shuts what a row opens.
+    /// The reader opens or shuts what a row opens. The update that shows it says so, whichever that is.
     pub fn toggle(&self, row: RowId) {
-        self.held.state().rows.toggle(row);
+        let mut state = self.held.state();
+        state.rows.toggle(row);
+        state.toggled = Some(row);
+        drop(state);
         self.held.listener.changed();
     }
 }
 
 impl Conversation {
     pub(crate) fn open(shared: Arc<Shared>, at: ThreadAt, listener: Arc<dyn Listener>) -> Arc<Self> {
-        let state =
-            State { rows: Rows::new(ToolCalls::default()), opening: None, closed: None, visited: Visited::default() };
+        let state = State {
+            rows: Rows::new(ToolCalls::default()),
+            toggled: None,
+            opening: None,
+            closed: None,
+            visited: Visited::default(),
+        };
         let held = Arc::new(Held { at, listener, state: Mutex::new(state) });
         if let Some(client) = shared.client() {
             held.ask(&client);
@@ -187,6 +198,8 @@ impl Held {
 pub struct Update {
     /// Taken in order.
     pub edits: Vec<Edit>,
+    /// The row whose opening or shutting these edits show, which stays under its reader's finger.
+    pub toggled: Option<RowId>,
     pub around: Around,
     /// In how many milliseconds what it says changes with nothing told, as a time that counts does.
     pub again: Option<u32>,
@@ -194,7 +207,7 @@ pub struct Update {
 
 impl Update {
     fn of(edits: Vec<Edit>, around: Around, again: Option<u32>) -> Self {
-        Self { edits, around, again }
+        Self { edits, toggled: None, around, again }
     }
 }
 
@@ -232,7 +245,7 @@ pub struct Away {
     pub said: String,
 }
 
-/// What the agent is doing.
+/// What the agent is doing, as the library's activity line says it.
 #[derive(uniffi::Record)]
 pub struct Doing {
     pub mark: Mark,
@@ -252,39 +265,20 @@ pub struct Asks {
 }
 
 impl Around {
+    /// The head is what the desktop app's says of the thread, and under it the project and the machine, which a phone has
+    /// a line for.
     fn of(snapshot: &Snapshot, at: ThreadAt, paired: &str) -> Self {
-        let list = snapshot.list();
-        let listed = list.threads.get(&at);
-        let held = snapshot.thread(at).map(|of| of.thread());
-        let title = match &held {
-            Some(thread) => thread_title(thread),
-            None => listed.map(|thread| listed_title(thread).to_owned()).unwrap_or_default(),
-        };
-        let (title, titled) = match one_line(&title) {
-            title if title.is_empty() && held.as_ref().is_some_and(|thread| thread.items.is_empty()) => {
-                (NEW_THREAD.to_owned(), false)
-            }
-            title if title.is_empty() => (UNTITLED.to_owned(), false),
-            title => (title, true),
-        };
-        let project = held.map(|thread| thread.project).or(listed.map(|thread| thread.project));
-        let project = project.filter(|_| !snapshot.without_project(at)).and_then(|project| {
-            let key = snapshot.key_of(ProjectAt::new(at.machine, project));
-            let group = snapshot.groups(&list).into_iter().find(|group| group.key == key)?;
-            Some(group.title().to_owned())
-        });
+        let head = snapshot.page_head(at);
         let machine = match at.machine {
             Machine::HERE => paired.to_owned(),
             machine => snapshot.roster().name(machine),
         };
-        let on = [project, Some(machine)].into_iter().flatten().filter(|on| !on.is_empty());
-        let stands = listed.map(|thread| {
-            let activity = snapshot.family().activity(&list, at);
-            ThreadStanding::listed(thread, &activity, list.activity_current(at.machine), false)
-        });
-        let stands = stands.filter(|stands| *stands != ThreadStanding::In(ThreadState::Idle));
+        let current = snapshot.up(Machine::HERE) && snapshot.up(at.machine) && !head.catching_up;
+        let stands = page_bar::marked(&head.activity, head.stands, current);
+        let titled = !head.title.is_empty();
+        let on = [head.project, machine].into_iter().filter(|on| !on.is_empty());
         Self {
-            title,
+            title: if titled { head.title } else { NEW_THREAD.to_owned() },
             titled,
             on: on.collect::<Vec<_>>().join(" · "),
             stands: stands.map(|stands| Standing {
@@ -296,26 +290,17 @@ impl Around {
             ..Self::default()
         }
     }
+}
 
-    /// Says what the agent is doing, as the desktop app's line does, and whether that counts the time.
-    fn act(&mut self, of: &OfThread, visibility: ToolCalls, now: u64) -> bool {
-        let thread = of.thread();
-        let left_out = steps::left_out_by(&thread, visibility);
-        let seen = Seen {
-            reachable: of.follows(),
-            submitting_compaction: of.submitting_compaction(),
-            visibility,
-            left_out: &left_out,
-        };
-        let Some(doing) = activity::now(&thread, &seen) else { return false };
-        self.activity = Some(Doing {
+impl Doing {
+    fn of(doing: Activity, now: u64) -> Self {
+        Self {
             mark: doing.stands.icon(),
             ink: ink(doing.stands.tone()),
             said: doing.said.unwrap_or_default(),
-            time: doing.since.map(|since| elapsed(now.saturating_sub(since))).unwrap_or_default(),
+            time: doing.since.map(|since| activity::time(since, now)).unwrap_or_default(),
             preview: doing.preview.map(|preview| one_line(&preview)).unwrap_or_default(),
-        });
-        doing.since.is_some()
+        }
     }
 }
 
@@ -328,21 +313,14 @@ fn away(snapshot: &Snapshot, machine: Machine) -> Option<Away> {
     Some(Away { word: Said { text: format!("{} {word}", state.name), ink: ink(tone) }, said: sentence(&said) })
 }
 
-/// What asks in the thread, or in a task under it, as the desktop app's line over the message box says it.
+/// What asks in the thread, or in a task under it, as the line that says so in the other apps does, and where it is
+/// answered.
 fn asks(snapshot: &Snapshot, at: ThreadAt, thread: &Thread) -> Option<Asks> {
-    let children = snapshot.delegated(at).into_iter().filter_map(|id| {
-        let child = snapshot.thread(ThreadAt::new(at.machine, id))?;
-        child.follows().then(|| child.thread())
-    });
-    let (delegated, private) = review::delegated(children);
     let mut review = Review::new(at.machine, Answers::default());
+    let (delegated, private) = snapshot.asks_under(at);
     review.set_delegated(delegated, private);
     review.follow(thread, "");
-    let said = match (review.asking(), review.private(thread)) {
-        (Some(asking), _) => review.summary(asking, one_line),
-        (None, Some((_, _, title))) => format!("{PRIVATE_REQUEST} · {}", one_line(title)),
-        (None, None) => return None,
-    };
+    let said = review.waits(review.asking(), thread, one_line)?;
     Some(Asks { said, how: said::ANSWER_ELSEWHERE.to_owned() })
 }
 

@@ -321,6 +321,7 @@ pub struct StepLine {
     pub opened: bool,
     pub at_work: bool,
     pub failed: bool,
+    pub counts_failed: bool,
 }
 
 #[uniffi::remote(Enum)]

@@ -16,11 +16,6 @@ struct Drawn: View {
             .padding(.bottom, spares && row.stands == .apart ? -Size.unit * 2 : 0)
     }
 
-    /// Whether the line's own words count what failed, as a group of tasks' do.
-    private var counts: Bool {
-        if case .group = row.id { true } else { false }
-    }
-
     /// A line that stands alone is as high as a finger needs, which leaves room of its own about its words until those
     /// are large enough to fill it.
     private var spares: Bool {
@@ -36,8 +31,17 @@ struct Drawn: View {
                 .padding(.leading, quiet ? Step.words : 0)
         case .carried(let said):
             Quiet(said: said)
-        case .line(let line, let under, _):
-            Step(line: line, under: under, stands: row.stands, counts: counts) { showing.toggle(row.id) }
+        case .line(let line, let under, let opens):
+            if opens {
+                Button {
+                    showing.toggle(row.id)
+                } label: {
+                    Step(line: line, under: under, stands: row.stands)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Step(line: line, under: under, stands: row.stands)
+            }
         case .whole(let given, let gave, let failed):
             Whole(given: given, gave: gave, failed: failed).padding(.leading, Step.words)
         case .tasks(let tasks):
@@ -107,7 +111,7 @@ private struct Quiet: View {
     }
 }
 
-/// A line among the agent's steps, which a tap opens to more: its icon, what it says, what it acted on in monospace, and
+/// A line among the agent's steps: its icon, what it says, what it acted on in monospace, and
 /// after them how it stands where it is not simply done.
 private struct Step: View {
     @Environment(\.look) private var look
@@ -116,52 +120,47 @@ private struct Step: View {
     let line: StepLine
     let under: String?
     let stands: Stands
-    let counts: Bool
-    let toggle: () -> Void
 
     /// How far in the words of a line start, past its icon, under which what it opens to stands.
     static let words = Size.icon + Size.unit * 2.5
 
     var body: some View {
-        Button(action: toggle) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: Size.unit * 2.5) {
-                    Icon(name: drawn, color: words)
-                        .overlay(alignment: .top) { rail }
-                    says
-                    if line.opened {
-                        Icon(name: "Unfolded", color: aside, side: Size.small)
-                    }
-                    if line.atWork {
-                        ThreadMark(mark: .working, ink: ink(tone: .foreground)).scaleEffect(0.8)
-                    }
-                    if line.failed {
-                        HStack(spacing: Size.unit) {
-                            Icon(name: "Failed", color: Color(look.palette.error), side: Size.small)
-                            if !counts {
-                                Text(said.failed).font(.sans(Size.small, relativeTo: .footnote)).fixedSize()
-                            }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Size.unit * 2.5) {
+                Icon(name: drawn, color: words)
+                    .overlay(alignment: .top) { rail }
+                says
+                if line.opened {
+                    Icon(name: "Unfolded", color: aside, side: Size.small)
+                }
+                if line.atWork {
+                    ThreadMark(mark: .working, ink: ink(tone: .foreground)).scaleEffect(0.8)
+                }
+                if line.failed {
+                    HStack(spacing: Size.unit) {
+                        Icon(name: "Failed", color: Color(look.palette.error), side: Size.small)
+                        if !line.countsFailed {
+                            Text(said.failed).font(.sans(Size.small, relativeTo: .footnote)).fixedSize()
                         }
-                        .foregroundStyle(Color(look.palette.error))
                     }
-                    Spacer(minLength: 0)
+                    .foregroundStyle(Color(look.palette.error))
                 }
-                .frame(minHeight: least)
-                if let under, !under.isEmpty {
-                    Text(verbatim: under)
-                        .foregroundStyle(Color(look.palette.muted))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                        .padding(.leading, icon + Size.unit * 2.5)
-                }
+                Spacer(minLength: 0)
             }
-            .font(.sans(Size.step, relativeTo: .subheadline))
-            .foregroundStyle(words)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(.rect)
-            .accessibilityElement(children: .combine)
+            .frame(minHeight: least)
+            if let under, !under.isEmpty {
+                Text(verbatim: under)
+                    .foregroundStyle(Color(look.palette.muted))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .padding(.leading, icon + Size.unit * 2.5)
+            }
         }
-        .buttonStyle(.plain)
+        .font(.sans(Size.step, relativeTo: .subheadline))
+        .foregroundStyle(words)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(.rect)
+        .accessibilityElement(children: .combine)
     }
 
     /// Side by side, and one over the other at the sizes at which a line has no room for both.
