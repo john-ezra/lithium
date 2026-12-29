@@ -150,16 +150,22 @@ impl Fixture {
         }
     }
 
-    /// A thread with the test agent in `folder`, which is made a project where it is none, begun with `first`.
+    /// A thread with the test agent in `folder`, which is made a project where it is none, begun with `first`, which
+    /// the daemon has taken: until it has, ending this program would leave the thread without it.
     fn begin(&self, folder: &str, first: &str) -> ThreadAt {
         self.client.open_new_thread(NewThread::named(Some("test".to_owned()), folder.to_owned()));
         self.client.type_into(DraftOf::New, first.to_owned());
         self.client.start_new(Machine::HERE, false);
-        self.until(|notice, _| match notice {
+        let at = self.until(|notice, _| match notice {
             Notice::Started(at) => Some(*at),
             Notice::NotStarted { reason } => fail(reason),
             _ => None,
-        })
+        });
+        let taken = |snapshot: &Snapshot| snapshot.thread(at).filter(|thread| !thread.unsettled()).map(|_| ());
+        if taken(&self.client.snapshot()).is_none() {
+            self.until(|_, snapshot| taken(snapshot));
+        }
+        at
     }
 
     /// Waits for the agent's reply, and leaves the thread as `left` says.
