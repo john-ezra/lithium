@@ -549,8 +549,8 @@ impl Palette {
         })
     }
 
-    /// What the command chosen acts on, for the dialog's bar. `chosen` is the row [`Self::selected`] finds, which whoever
-    /// draws the rows already has.
+    /// What the command chosen acts on, for the dialog's bar. `chosen` is the row [`Self::selected`] finds, which
+    /// whoever draws the rows already has.
     pub fn target_of(&self, chosen: Option<&Choice>) -> Option<&str> {
         match chosen? {
             Choice::Command(at) => self.offered()[*at].target.as_deref(),
