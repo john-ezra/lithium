@@ -845,9 +845,15 @@ impl Screen {
             _ => return None,
         }
         let (button, pressed, at) = self.pressed.take()?;
-        if event.kind != MouseEventKind::Up(button) || pressed != on {
+        if event.kind != MouseEventKind::Up(button) {
             return None;
         }
+        let on = match pressed {
+            // The rows may move while the button is down. The click is still on the row it was made on.
+            Some(Click::Row(_)) if at == (event.x, event.y) => pressed,
+            _ if pressed == on => on,
+            _ => return None,
+        };
         if button == MouseButton::Right && !matches!(on, Some(Click::Text(_))) {
             self.right_click(app, event, on);
             return None;

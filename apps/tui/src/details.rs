@@ -15,6 +15,7 @@ use crate::list::{StandingWord, ThreadStanding, standing_word};
 use crate::pull_request::line_counts;
 use crate::theme::toned;
 use crate::todos;
+use crate::window::Drawn;
 use lithium_client::data::Todo;
 use lithium_client::details::{self, Choice, Cost, Fact, Facts, Issue, Listed, PullRequest, Running};
 use lithium_client::details::{PaneRow, Section as Said, Skill, Terminal};
@@ -62,7 +63,10 @@ pub struct Details {
     room: Room,
     among: u64,
     /// What a click on each row drawn does.
-    presses: Rc<RefCell<Vec<Option<DetailsAction>>>>,
+    presses: RefCell<Vec<Option<DetailsAction>>>,
+    drawn: RefCell<Drawn<DetailsAction>>,
+    /// The number in `drawn` of what each row does.
+    numbers: Rc<RefCell<Vec<Option<usize>>>>,
     /// What the row the mark is on does. `None` unless the column has the keys.
     marked: RefCell<Option<DetailsAction>>,
     spins: Cell<bool>,
@@ -107,13 +111,16 @@ impl Details {
         let text = Text::new(app, "").wrap(WrapMode::None);
         let view = View::new(app).shrink(0.0).padding_y(1);
         let view = view.overflow(Overflow::Hidden).child(&text).visible(false);
-        let (among, presses) = (clicks.rows(), Rc::new(RefCell::new(Vec::new())));
-        let drawn = presses.clone();
+        let (among, numbers) = (clicks.rows(), Rc::<RefCell<Vec<_>>>::default());
+        let numbered = numbers.clone();
         clicks.within(&text, move |rect, _, y| {
             let at = usize::try_from(i64::from(y) - rect.screen_y as i64).ok()?;
-            matches!(drawn.borrow().get(at), Some(Some(_))).then_some(Click::Row(RowClick { among, at }))
+            let at = numbered.borrow().get(at).copied().flatten()?;
+            Some(Click::Row(RowClick { among, at }))
         });
-        Self { view, text, room: room.clone(), among, presses, marked: RefCell::new(None), spins: Cell::new(false) }
+        let (presses, drawn) = (RefCell::default(), RefCell::new(Drawn::new()));
+        let (marked, spins) = (RefCell::new(None), Cell::new(false));
+        Self { view, text, room: room.clone(), among, presses, drawn, numbers, marked, spins }
     }
 
     /// Whether a row drawn does something, for the mark to go on.
@@ -148,7 +155,7 @@ impl Details {
 
     /// What a click on the row does.
     pub fn pointed(&self, row: RowClick) -> Option<DetailsAction> {
-        (row.among == self.among).then(|| self.presses.borrow().get(row.at).cloned().flatten()).flatten()
+        self.drawn.borrow().get(row.at).filter(|_| row.among == self.among).cloned()
     }
 
     /// Whether what was drawn lists an agent whose mark turns.
@@ -182,12 +189,17 @@ impl Details {
             lines.extend(foot);
         }
         let (lines, presses): (Vec<Line>, Vec<Option<DetailsAction>>) = lines.into_iter().unzip();
+        let mut drawn = self.drawn.borrow_mut();
+        drawn.afresh();
+        *self.numbers.borrow_mut() = presses.iter().map(|press| Some(drawn.row(press.clone()?))).collect();
         *self.presses.borrow_mut() = presses;
-        // A mark whose row is gone goes on the first row that does something.
+        // A mark whose row is gone goes on the row that hides its agent, and else on the first that does something.
         let presses = self.presses.borrow();
         let mut marked = self.marked.borrow_mut();
         if marked.is_some() && !presses.contains(&marked) {
-            *marked = presses.iter().flatten().next().cloned();
+            let hiding = marked.as_ref().map(|gone| hiding(gone, &said.agents)).unwrap_or_default();
+            let hiding = hiding.into_iter().map(Some).find(|row| presses.contains(row)).flatten();
+            *marked = hiding.or_else(|| presses.iter().flatten().next().cloned());
         }
         let on = |press: &Option<DetailsAction>| marked.is_some() && *press == *marked;
         let first = presses.iter().position(on);
@@ -197,6 +209,19 @@ impl Details {
         let parted: Span<'static> = "\n".into();
         self.text.set_text(lines.join(&parted));
         in_session
+    }
+}
+
+/// The rows that may hide an agent whose own row is gone, the nearest first.
+fn hiding(gone: &DetailsAction, agents: &Lineage) -> Vec<DetailsAction> {
+    let DetailsAction::Child(thread) = gone else { return Vec::new() };
+    let among = |group: &[Agent]| group.iter().any(|agent| agent.thread == Some(*thread));
+    match () {
+        () if among(&agents.previous) => {
+            vec![DetailsAction::MoreAgents(agents::AgentGroup::Previous), DetailsAction::PreviousAgents]
+        }
+        () if among(&agents.active) => vec![DetailsAction::MoreAgents(agents::AgentGroup::Active)],
+        () => Vec::new(),
     }
 }
 

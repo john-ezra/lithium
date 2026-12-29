@@ -306,7 +306,7 @@ impl Review {
     }
 
     fn point(&mut self, app: &App, requests: &Requests, row: RowClick) -> Option<Did> {
-        let at = self.panel.rows.pointed(row)?;
+        let (_, _, at) = self.panel.rows.pointed(row)?;
         if !self.holds_keys(requests.reachable) {
             return Some(Did::Taken);
         }

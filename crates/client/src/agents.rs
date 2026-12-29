@@ -351,9 +351,9 @@ pub enum AgentRow {
     More(AgentGroup),
 }
 
-/// Keeps the mark on its row as the rows change.
+/// What a row stands for, by which the mark and a click stay with it as the rows change.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum MarkedRow {
+pub enum RowStands {
     Agent(Option<ThreadAt>, Option<u32>),
     Previous,
     More(AgentGroup),
@@ -382,9 +382,10 @@ impl AgentsList {
         self.follow(agents);
     }
 
-    /// The agents as they now stand, the mark kept on the row it was on.
+    /// The agents as they now stand, the mark kept on the row it was on, or, where its agent no longer shows, on the row
+    /// that hides it.
     pub fn follow(&mut self, agents: Lineage) {
-        let chosen = self.rows.get(self.cursor).map(|row| self.marked(*row));
+        let chosen = self.rows.get(self.cursor).map(|row| self.stands_for(*row));
         self.shown = agents;
         // A subagent is no longer being stopped, nor said not to have stopped, once it no longer runs.
         let runs =
@@ -392,7 +393,7 @@ impl AgentsList {
         self.stopping = self.stopping.filter(|task| runs(*task));
         self.not_stopped = self.not_stopped.take().filter(|(task, _)| runs(*task));
         self.rows = self.laid_out();
-        let found = chosen.and_then(|chosen| self.rows.iter().position(|row| self.marked(*row) == chosen));
+        let found = chosen.and_then(|chosen| self.found(&chosen).or_else(|| self.hiding(&chosen)));
         self.cursor = found.unwrap_or(self.cursor).min(self.rows.len().saturating_sub(1));
     }
 
@@ -524,15 +525,28 @@ impl AgentsList {
         self.agent(*self.rows.get(self.cursor)?)
     }
 
-    fn marked(&self, row: AgentRow) -> MarkedRow {
+    /// Where the row that stands for this shows.
+    pub fn found(&self, stands: &RowStands) -> Option<usize> {
+        self.rows.iter().position(|row| self.stands_for(*row) == *stands)
+    }
+
+    /// The row that opens the previous agents or counts a group's rest, where the agent is behind it.
+    fn hiding(&self, agent: &RowStands) -> Option<usize> {
+        let group = GROUPS.into_iter().find(|group| {
+            (0..self.shown.of(*group).len()).any(|at| self.stands_for(AgentRow::Agent(*group, at)) == *agent)
+        })?;
+        self.found(&RowStands::More(group)).or_else(|| self.found(&RowStands::Previous))
+    }
+
+    pub fn stands_for(&self, row: AgentRow) -> RowStands {
         match row {
             AgentRow::Agent(group, at) => {
                 let agent = &self.shown.of(group)[at];
                 // A child reached by its thread stays one row as it runs again.
-                MarkedRow::Agent(agent.thread, agent.thread.is_none().then_some(agent.task).flatten())
+                RowStands::Agent(agent.thread, agent.thread.is_none().then_some(agent.task).flatten())
             }
-            AgentRow::Previous => MarkedRow::Previous,
-            AgentRow::More(group) => MarkedRow::More(group),
+            AgentRow::Previous => RowStands::Previous,
+            AgentRow::More(group) => RowStands::More(group),
         }
     }
 
