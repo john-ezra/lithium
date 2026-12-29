@@ -5,12 +5,12 @@
 
 use crate::environment::CheckoutId;
 use crate::{
-    AccountChange, Bytes, ContentHash, Defaults, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
+    AccountChange, Bytes, ContentHash, Defaults, Held, ItemId, LinearAsk, NewWorktree, OrganizeAction, ProjectAction,
     ProjectId, RequestId, RuntimeMode, ScheduleAct, Selection, SendId, TerminalId, TerminalNumber, TerminalSize,
     ThreadId, Upload, Writer,
 };
 #[cfg(doc)]
-use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, WorkspaceUpdate};
+use crate::{ClientMessage, ItemKind, Retitled, Thread, ThreadEvent, ThreadNotLoaded, ThreadUpdate, WorkspaceUpdate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -46,6 +46,10 @@ pub struct StartTask(pub Start);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Open {
     pub thread: ThreadId,
+    /// Of the copy the client holds from before, which the stream then opens without, as [`ThreadUpdate::Resumed`]
+    /// says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
 }
 
 /// Starts a thread on the same agent, in the same folder, that carries on `thread`'s conversation through the end of
@@ -96,8 +100,13 @@ pub struct Workspace {
 
 /// Opens the group's stream: the machines of this machine's group, then how the daemon may be reached, then each change
 /// to either. Refused over a link from another machine, whose clients have no say in this machine's group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Group {}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    /// Whether what the other machines list comes as [`crate::GroupUpdate::Listings`], which only a client that keeps
+    /// a copy can read. A daemon from before that sends [`crate::GroupUpdate::Catalogue`] whatever is asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes: bool,
+}
 
 /// Answered once the thread's file holds the message. A `send_id` the thread already holds changes nothing, whatever
 /// the text, and is answered as taken. A message the daemon cannot keep in the thread's file is not taken, and fails.

@@ -223,7 +223,8 @@ struct Route {
 
 impl Route {
     fn start(id: u64, outgoing: &mpsc::Sender<(u64, Frame)>, tasks: &mut JoinSet<u64>) -> (Self, DuplexStream) {
-        let (local, stream) = tokio::io::duplex(BETWEEN);
+        // Nothing can overtake what waits here, so it holds only one block.
+        let (local, stream) = tokio::io::duplex(BLOCK);
         let (blocks, receive) = mpsc::channel(WINDOW);
         let (credits, replenish) = mpsc::channel(WINDOW);
         let outgoing = outgoing.clone();

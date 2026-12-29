@@ -26,8 +26,7 @@ struct Tag: View {
     var body: some View {
         let color = look.color(said.ink)
         Text(said.text)
-            .font(.sans(Size.tag, relativeTo: .caption))
-            .fontWeight(.emphasis)
+            .font(.sans(Size.tag, relativeTo: .caption, face: .emphasis))
             .foregroundStyle(color)
             .lineLimit(1)
             .fixedSize()
@@ -59,8 +58,7 @@ struct Head<Ends: View>: View {
             .accessibilityLabel(said.back)
             VStack(alignment: .leading, spacing: Size.unit / 2) {
                 Text(title)
-                    .font(.sans(Size.text, relativeTo: .headline))
-                    .fontWeight(.emphasis)
+                    .font(.sans(Size.text, relativeTo: .headline, face: .title))
                     .foregroundStyle(Color(titled ? look.palette.foreground : look.palette.muted))
                 Text(on)
                     .font(.sans(Size.small, relativeTo: .footnote))

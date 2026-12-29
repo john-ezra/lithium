@@ -8,7 +8,7 @@ use super::confirming::Asker;
 use crate::daemons::Daemons;
 use crate::feature::{Confirmation, Place};
 use crate::keys::{self, Command, CommandPlace, KeyResolution, PaneDirection, entry_of};
-use crate::look::{self, EMPHASIS, HEAD, ROW, UNIT};
+use crate::look::{self, HEAD, ROW, TITLE_WEIGHT, UNIT};
 use crate::panes;
 use crate::parts::{self, Lit};
 use crate::shown::{PaneOf, Showing};
@@ -219,7 +219,7 @@ impl Shell {
             Controls::List(menu) => {
                 let found = menu.found();
                 let marked = menu.marked();
-                let heading = parts::aside(menu.heading(), cx).font_weight(EMPHASIS);
+                let heading = parts::aside(menu.heading(), cx).font_weight(TITLE_WEIGHT);
                 let mut lines = vec![said().child(heading).into_any_element()];
                 if found.is_empty() {
                     lines.push(said().child(menu::NO_MATCHES).into_any_element());

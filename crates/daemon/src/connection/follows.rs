@@ -5,9 +5,10 @@ use crate::machines::Standing;
 use crate::terminal::{Feed, TerminalFollower, TerminalOpening};
 use crate::thread::{ListChange, ListChanges};
 use lithium_protocol::{
-    Ended, Failure, GroupUpdate, RequestId, ScheduleList, Streamed, Subscription, TerminalEvent, TerminalNumber,
-    ThreadId, Workspace, WorkspaceUpdate,
+    CachedListing, Ended, Failure, GroupUpdate, RequestId, ScheduleList, Streamed, Subscription, TerminalEvent,
+    TerminalNumber, ThreadId, Workspace, WorkspaceUpdate,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -33,7 +34,7 @@ impl<W> Connection<'_, W> {
             Some(TerminalOpening::Failed(reason)) => Err(Failure::failed(reason)),
             None => Err(Failure::not_found(no_such_thread(at.0))),
         };
-        Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+        self.open_stream(asked.replier(request), asked.streamer(request), source)
     }
 
     pub(super) fn followed_terminal(&self, at: (ThreadId, TerminalNumber)) -> Result<&TerminalFollower, Failure> {
@@ -159,22 +160,40 @@ fn update(daemon: &Daemon, change: ListChange, addresses: bool) -> WorkspaceUpda
 }
 
 /// What the group's stream says: the machines, unless they cannot be read, and how the daemon may be reached, then each
-/// time either changes.
+/// time either changes, and what the other machines list as that does.
 pub(super) struct GroupFeed {
     daemon: Arc<Daemon>,
+    /// The other machines' listings as the client's copy has them, where it asked for their changes.
+    told: Option<BTreeMap<String, CachedListing>>,
     machines: watch::Receiver<()>,
     catalogue: watch::Receiver<()>,
     reachability: watch::Receiver<Standing>,
 }
 
 impl GroupFeed {
-    pub(super) fn of(daemon: Arc<Daemon>) -> Self {
+    pub(super) fn of(daemon: Arc<Daemon>, changes: bool) -> Self {
         let mut machines = daemon.machines.follow();
         let mut reachability = daemon.machines.follow_reachability();
         machines.mark_changed();
         reachability.mark_changed();
         let catalogue = daemon.machines.follow_catalogue();
-        Self { daemon, machines, catalogue, reachability }
+        Self { daemon, told: changes.then(BTreeMap::new), machines, catalogue, reachability }
+    }
+
+    /// `None` where the client has nothing to be told of them.
+    fn listings(&mut self) -> Option<GroupUpdate> {
+        let listings = self.daemon.machines.cached_listings().ok()?;
+        let Some(told) = &mut self.told else {
+            return (!listings.is_empty()).then_some(GroupUpdate::Catalogue { listings });
+        };
+        let mut before = std::mem::take(told);
+        let mut changed = Vec::new();
+        for listing in listings {
+            changed.extend(listing.since(before.remove(&listing.machine).as_ref()));
+            told.insert(listing.machine.clone(), listing);
+        }
+        let gone: Vec<_> = before.into_keys().collect();
+        (!changed.is_empty() || !gone.is_empty()).then_some(GroupUpdate::Listings { changed, gone })
     }
 }
 
@@ -187,11 +206,10 @@ impl Source<GroupUpdate, ()> for GroupFeed {
                 changed = self.reachability.changed() => changed.map(|()| false),
                 changed = self.catalogue.changed() => {
                     if changed.is_err() { return Streamed::End(Ended::Failed(stopping())) }
-                    if let Ok(listings) = self.daemon.machines.cached_listings()
-                        && !listings.is_empty() {
-                        return Streamed::Item(GroupUpdate::Catalogue { listings });
+                    match self.listings() {
+                        Some(update) => return Streamed::Item(update),
+                        None => continue,
                     }
-                    continue;
                 }
             };
             match machines {

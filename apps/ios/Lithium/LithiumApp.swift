@@ -109,7 +109,7 @@ private struct Closing: View {
         VStack(spacing: Size.unit * 2) {
             Text(words).foregroundStyle(Color(ink))
             Button(said.ok, action: close)
-                .fontWeight(.emphasis)
+                .font(.sans(Size.small, relativeTo: .footnote, face: .emphasis))
                 .tint(Color(look.palette.accent))
         }
         .font(.sans(Size.small, relativeTo: .footnote))

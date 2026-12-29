@@ -15,13 +15,5 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Lithium connects to the machine you pair this phone with, which may be on your local network.</string>
-	<key>UIAppFonts</key>
-	<array>
-		<string>Inter-Regular.ttf</string>
-		<string>Inter-Medium.ttf</string>
-		<string>Inter-SemiBold.ttf</string>
-		<string>Inter-Italic.ttf</string>
-		<string>Inter-SemiBoldItalic.ttf</string>
-	</array>
 </dict>
 </plist>

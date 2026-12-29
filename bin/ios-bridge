@@ -1,9 +1,9 @@
 #!/bin/sh
 # Builds what the iPhone app's Xcode project takes from the client library, into apps/ios/target/bridge: the bridge
 # crate for iPhone and for the simulator, packaged as LithiumBridge.xcframework; the Swift side of it, which UniFFI
-# writes from the library itself, in Swift; the app's icons, in Icons.xcassets; and the notices the app carries, in
-# Notices. Run it before building the app, and again after a change to the bridge or the crates it is built from. It
-# needs Xcode and rustup's iPhone targets.
+# writes from the library itself, in Swift; the app's icons and fonts, the Info.plist that registers the fonts, and
+# the notices the app carries. Run it before building the app, and again after a change to its fonts, Info.plist, the
+# bridge or the crates it is built from. It needs Xcode and rustup's iPhone targets.
 # bin/ios-bridge
 set -eu
 cd "$(dirname "$0")/.."
@@ -24,6 +24,44 @@ export IPHONEOS_DEPLOYMENT_TARGET
 out=target/bridge
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# An iOS custom font is named by its PostScript name. Both families' files are named for those, so one list supplies
+# Swift with the exact face to use for each weight and slant, and iOS with the files to register.
+fonts=../gui/fonts
+family=inter
+if [ -d "$fonts/the-future" ]; then
+    family=the-future
+fi
+mkdir "$work/Fonts"
+cp Info.plist "$work/Info.plist"
+plutil -insert UIAppFonts -array "$work/Info.plist"
+echo 'enum SansFace: String {' > "$work/SansFace.swift"
+while IFS= read -r file; do
+    name=${file%.*}
+    case ${name#*-} in
+        Regular) face=regular ;;
+        Medium) face=emphasis ;;
+        Bold | SemiBold) face=heading ;;
+        Black) face=strong ;;
+        Italic) face=italic ;;
+        BoldItalic | SemiBoldItalic) face=headingItalic ;;
+        BlackItalic) face=strongItalic ;;
+        *) echo "ios-bridge: unknown font face $file" >&2; exit 1 ;;
+    esac
+    if [ ! -s "$fonts/$family/$file" ]; then
+        echo "ios-bridge: missing or empty $fonts/$family/$file" >&2
+        exit 1
+    fi
+    cp "$fonts/$family/$file" "$work/Fonts/"
+    plutil -insert UIAppFonts -string "Fonts/$file" -append "$work/Info.plist"
+    echo "    case $face = \"$name\"" >> "$work/SansFace.swift"
+done < "$fonts/$family.txt"
+if [ "$family" = inter ]; then
+    # Inter's semibold does both jobs.
+    echo '    static let strong = SansFace.heading' >> "$work/SansFace.swift"
+    echo '    static let strongItalic = SansFace.headingItalic' >> "$work/SansFace.swift"
+fi
+echo '}' >> "$work/SansFace.swift"
 
 # The paths of the sources, which a panic's message names, are given from Cargo's home and the repository, so that the
 # app carries nothing of the home it was built in.
@@ -48,7 +86,9 @@ mkdir -p "$out/Notices/licenses"
 xcodebuild -create-xcframework -output "$out/LithiumBridge.xcframework" \
     -library target/aarch64-apple-ios/release/liblithium_bridge.a -headers "$work/headers" \
     -library target/aarch64-apple-ios-sim/release/liblithium_bridge.a -headers "$work/headers" > /dev/null
+mv "$work/SansFace.swift" "$work/swift/"
 mv "$work/swift" "$out/Swift"
+mv "$work/Fonts" "$work/Info.plist" "$out/"
 
 # The icons are Lucide's, taken from the files of the crate the desktop app takes its own from, at the version and
 # checksum the desktop app's lockfile pins, so that the two draw alike. That crate builds only with GPUI, so it is read
@@ -101,5 +141,6 @@ cp "$lucide/LICENSE-LUCIDE" "$out/Notices/licenses/Lucide"
 # The notices of what is in the library, the same crates for both, as bin/package-gui gathers the desktop app's.
 cp "$root/LICENSE.md" "$out/Notices/"
 (cd "$root" && bin/crate-notices) < "$work/aarch64-apple-ios.jsonl" > "$out/Notices/licenses/Rust"
-# The app carries the desktop app's face, and its license asks that its notice go wherever the face does.
-cp ../gui/fonts/inter/LICENSE "$out/Notices/licenses/Inter"
+if [ "$family" = inter ]; then
+    cp "$fonts/inter/LICENSE" "$out/Notices/licenses/Inter"
+fi

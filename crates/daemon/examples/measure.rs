@@ -177,7 +177,8 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     let mut next = async || -> std::io::Result<String> {
         lines.next_line().await?.ok_or(std::io::ErrorKind::UnexpectedEof.into())
     };
-    writer.write_all(&encode(&Hello::current())).await?;
+    // Offering nothing, so that every line comes whole.
+    writer.write_all(&encode(&Hello { capabilities: Vec::new(), ..Hello::current() })).await?;
     let _: Hello = decode(&next().await?)?;
     let folder = folder.to_str().ok_or(std::io::Error::other("the home's path is not UTF-8"))?;
     let mut asked = 0;
@@ -200,7 +201,7 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     started.read::<()>().map_err(|failure| std::io::Error::other(failure.message))?;
     let mut thread = match updated(&next().await?)? {
         ThreadUpdate::Snapshot { thread } => *thread,
-        ThreadUpdate::Event { .. } => return Err(std::io::Error::other("the thread's stream began with an event")),
+        _ => return Err(std::io::Error::other("the thread's stream did not begin with the thread")),
     };
     let mut words = Words::new(7);
     for _ in 0..turns {
@@ -222,14 +223,11 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
                 sent.read::<()>().map_err(|failure| std::io::Error::other(failure.message))?;
                 continue;
             }
-            match updated(&line)? {
-                ThreadUpdate::Event { event } => {
-                    thread.apply(&event);
-                    if matches!(event, ThreadEvent::TurnCompleted { .. }) {
-                        break;
-                    }
-                }
-                ThreadUpdate::Snapshot { thread: snapshot } => thread = *snapshot,
+            let update = updated(&line)?;
+            let ended = matches!(update, ThreadUpdate::Event { event: ThreadEvent::TurnCompleted { .. } });
+            thread.take(update).map_err(|failure| std::io::Error::other(failure.message))?;
+            if ended {
+                break;
             }
         }
     }
