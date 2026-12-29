@@ -133,8 +133,8 @@ impl UpdateTarget {
 pub struct Updates<T> {
     target: UpdateTarget,
     listing: Option<T>,
-    group_check: bool,
-    startup: Startup,
+    /// What to ask of members still being listed.
+    group_check: Option<Check>,
     /// The telling of the group the rows follow, and the machines then [`apart`].
     listed: (Revision, Vec<String>),
     rows: Vec<Row<T>>,
@@ -143,12 +143,10 @@ pub struct Updates<T> {
     waiting: Vec<usize>,
 }
 
-#[derive(Default, PartialEq)]
-enum Startup {
-    #[default]
-    Waiting,
-    Checking,
-    Done,
+#[derive(Clone, Copy, PartialEq)]
+enum Check {
+    Notify,
+    Quiet,
 }
 
 #[derive(PartialEq)]
@@ -178,6 +176,7 @@ struct Row<T> {
     pending: Option<(T, ReleaseAction)>,
     /// Asks whether what the row shows is still so. The row goes on showing it until the answer.
     rereading: Option<T>,
+    asked: Option<Check>,
     check_after: Option<CheckAfter>,
     selected: bool,
     /// Why an update left it as it was, until it is updated or found to have nothing newer.
@@ -193,6 +192,7 @@ impl<T: Copy + Eq> Row<T> {
             machine: member.map(|m| m.name.clone()),
             pending: None,
             rereading: None,
+            asked: None,
             check_after: None,
             selected: false,
             behind: None,
@@ -239,9 +239,12 @@ impl<T: Copy + Eq> Row<T> {
         }
     }
 
-    /// A check the user asks for reads first the versions that could not be read, once: the answer goes on to
-    /// [`Row::check`], which leaves a machine that still cannot be read as it is.
-    fn check_asked(&mut self, cx: &mut dyn Releases<Ticket = T>) {
+    fn check_asked(&mut self, check: Check, cx: &mut dyn Releases<Ticket = T>) {
+        // An early manual check covers just this machine. Leave its result or pending request alone.
+        if check == Check::Notify && self.asked.is_some() {
+            return;
+        }
+        self.asked = Some(check);
         let unread = self.status.is_none() && self.pending.is_none();
         if unread && matches!(self.availability, Ok(Availability::Online | Availability::Unknown)) {
             self.check_after = Some(CheckAfter::Status);
@@ -262,6 +265,10 @@ impl<T: Copy + Eq> Row<T> {
 
     fn ready(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.update.is_some())
+    }
+
+    fn unseen(&self) -> bool {
+        self.asked == Some(Check::Notify) && self.ready()
     }
 
     fn name(&self) -> &str {
@@ -408,8 +415,7 @@ impl<T> Default for Updates<T> {
         Self {
             target: UpdateTarget::Local,
             listing: None,
-            group_check: false,
-            startup: Startup::default(),
+            group_check: None,
             listed: Default::default(),
             rows: Vec::new(),
             error: None,
@@ -436,29 +442,31 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     pub fn check_on_startup(&mut self, scope: Scope, cx: &mut dyn Releases<Ticket = T>) {
-        if self.startup != Startup::Waiting {
+        if self.group_check.is_some() {
             return;
         }
-        self.startup = Startup::Checking;
         match scope {
             Scope::Group => {
                 self.enter(&UpdateTarget::Group, cx);
-                self.check_group(cx);
+                self.check_group(Check::Notify, cx);
             }
             Scope::Machine => {
                 self.ensure_local();
-                self.rows[0].check_asked(cx);
+                self.rows[0].check_asked(Check::Notify, cx);
             }
         }
     }
 
     pub fn unseen(&self) -> usize {
-        if self.startup == Startup::Checking { self.rows.iter().filter(|row| row.ready()).count() } else { 0 }
+        self.rows.iter().filter(|row| row.unseen()).count()
     }
 
     /// Late replies still belong in Settings, but the notice stays hidden for the rest of this launch.
     pub fn dismiss_notice(&mut self) {
-        self.startup = Startup::Done;
+        self.group_check = self.group_check.map(|_| Check::Quiet);
+        for row in &mut self.rows {
+            row.asked = row.asked.map(|_| Check::Quiet);
+        }
     }
 
     /// The install to mark when opening the page to review an update found at startup.
@@ -470,10 +478,7 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     fn startup_offer(&self) -> Option<Manage> {
-        if self.startup != Startup::Checking {
-            return None;
-        }
-        let i = self.rows.iter().position(|row| self.target.includes(row.machine.as_deref()) && row.ready())?;
+        let i = self.rows.iter().position(|row| self.target.includes(row.machine.as_deref()) && row.unseen())?;
         Some(Manage::Install((self.target != UpdateTarget::Group).then_some(i)))
     }
 
@@ -501,27 +506,26 @@ impl<T: Copy + Eq> Updates<T> {
     }
 
     pub fn look(&mut self, cx: &mut dyn Releases<Ticket = T>) {
-        self.startup = Startup::Done;
         self.enter(&self.target.clone(), cx);
         if self.installing() {
             return;
         }
         if self.target == UpdateTarget::Group {
-            self.check_group(cx);
+            self.check_group(Check::Quiet, cx);
         } else if let Some(row) = self.rows.iter_mut().find(|row| self.target.includes(row.machine.as_deref())) {
-            row.check_asked(cx);
+            row.check_asked(Check::Quiet, cx);
         }
     }
 
-    fn check_group(&mut self, cx: &mut dyn Releases<Ticket = T>) {
-        self.group_check = true;
+    fn check_group(&mut self, check: Check, cx: &mut dyn Releases<Ticket = T>) {
+        self.group_check = Some(check);
         for row in &mut self.rows {
-            row.check_asked(cx);
+            row.check_asked(check, cx);
         }
     }
 
     fn refresh(&mut self, cx: &mut dyn Releases<Ticket = T>) {
-        self.group_check = false;
+        self.group_check = None;
         self.listed = (cx.group_told(), cx.apart());
         self.error = None;
         for row in &mut self.rows {
@@ -543,7 +547,7 @@ impl<T: Copy + Eq> Updates<T> {
         if showing && self.startup_offer().is_some() {
             self.dismiss_notice();
         }
-        if showing || self.startup == Startup::Checking {
+        if showing || self.group_check == Some(Check::Notify) {
             let visible = showing.then(|| self.target.clone());
             self.sync_group(cx, visible.as_ref(), false);
         }
@@ -632,10 +636,6 @@ impl<T: Copy + Eq> Updates<T> {
         if !self.in_scope(action) || self.installing() && action != Manage::Enter {
             return;
         }
-        // Reading versions leaves a scheduled check alone. A manual action takes over.
-        if !matches!(action, Manage::Enter | Manage::Refresh) {
-            self.startup = Startup::Done;
-        }
         match action {
             Manage::Retry(i) => {
                 if let Some(row) = self.rows.get_mut(i)
@@ -643,7 +643,7 @@ impl<T: Copy + Eq> Updates<T> {
                     && row.availability.is_ok()
                     && row.pending.is_none()
                 {
-                    row.check_after = self.group_check.then_some(CheckAfter::Status);
+                    row.check_after = self.group_check.map(|_| CheckAfter::Status);
                     row.send(ReleaseAction::Status, cx);
                 }
             }
@@ -665,10 +665,10 @@ impl<T: Copy + Eq> Updates<T> {
             Manage::Reopen => cx.reopen(),
             Manage::Check(Some(i)) => {
                 if let Some(row) = self.rows.get_mut(i) {
-                    row.check_asked(cx);
+                    row.check_asked(Check::Quiet, cx);
                 }
             }
-            Manage::Check(None) => self.check_group(cx),
+            Manage::Check(None) => self.check_group(Check::Quiet, cx),
             Manage::Install(only) => {
                 if only.is_none() {
                     for row in self.rows.iter_mut().filter(|row| !row.selected) {
@@ -706,8 +706,8 @@ impl<T: Copy + Eq> Updates<T> {
                 for member in members {
                     let mut row = Row::new(Some(member), &cx.apart());
                     row.reread(cx);
-                    if self.group_check {
-                        row.check(cx);
+                    if let Some(check) = self.group_check {
+                        row.check_asked(check, cx);
                     }
                     self.rows.push(row);
                 }

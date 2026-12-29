@@ -207,7 +207,6 @@ impl Render for Page {
         .size_full();
         let side_chat = self.side_chat.is_some();
         let head = bar::bar(shown, side_chat, self.wide, window, cx);
-        // What tells of something gone wrong is led by an icon in that tone, so that the tone alone never tells it.
         let updates = (!side_chat && self.updates_found > 0).then(|| {
             let buttons = parts::buttons(
                 UPDATE_ACTIONS.map(|(name, _)| name),
@@ -224,6 +223,7 @@ impl Render for Page {
                 .text_color(look::tone(Tone::Accent, cx))
                 .child(buttons)
         });
+        // What tells of something gone wrong is led by an icon in that tone, so that the tone alone never tells it.
         let about = about::about(self.side_chat, cx).into_iter().map(|(said, tone)| match tone {
             Tone::Error => conversation::note(said, Some((Icon::Blocked, look::tone(tone, cx))), cx),
             tone => conversation::note(said, None, cx).text_color(look::tone(tone, cx)),
