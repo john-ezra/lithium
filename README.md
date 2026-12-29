@@ -10,7 +10,7 @@ Agents can delegate work across providers, even on a single machine. Tell Codex,
 
 Switch computers in the middle of a task. Open the same conversation on another connected machine and pick up where you left off. The agent keeps working, with the same files and terminals, right where it started.
 
-The Linux desktop app is experimental. A macOS desktop app and a mobile app are planned.
+The Linux and macOS desktop apps are experimental. A mobile app is planned.
 
 [Install Lithium](#installing) · [Getting started](docs/GETTING-STARTED.md) · [Connect your machines](#connect-your-machines) · [Manual](docs/TECHNICAL.md) · [Report a bug](https://github.com/john-ezra/lithium/issues/new?template=bug_report.yml) · [Request a feature](https://github.com/john-ezra/lithium/issues/new?template=feature_request.yml) · [Privacy policy](PRIVACY.md)
 
@@ -58,6 +58,10 @@ Install Lithium first and [add agents later](docs/TECHNICAL.md#what-each-machine
 | GitHub pull requests and checks | `gh` signed in where the thread runs |
 
 Both installers share one background server, `lithiumd`, so you can add the other interface later without interrupting running work or changing settings.
+
+### Mac desktop app (experimental)
+
+Download [Lithium for Mac](https://github.com/john-ezra/lithium/releases/latest/download/lithium-desktop-macos-arm64.dmg) on Apple silicon, open it, and drag **Lithium** onto **Applications**. Open it from there. It needs no setup, and carries the terminal interface and the background server, so skip the terminal install below. See [the desktop download](docs/TECHNICAL.md#the-desktop-download) for Dev builds and existing installs.
 
 ### Linux desktop app (experimental)
 
