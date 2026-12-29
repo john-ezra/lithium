@@ -12,6 +12,47 @@ cd "$(dirname "$0")/.."
 root=$PWD
 cd apps/ios
 
+scratch=$(mktemp -d)
+socket=$scratch/lithium.sock
+daemon= checks= boots= booted=
+# However the check ends, once: what it started is ended and waited for, the daemon's log is shown where a step
+# failed, and what it made is removed. The shell runs it on a hangup, a TERM or an interrupt too, so no other trap is
+# set: one would wait for the step under way to end first.
+end() {
+    code=$?
+    trap - EXIT
+    for started in $checks $daemon $boots; do
+        kill "$started" 2> /dev/null || true
+        wait "$started" 2> /dev/null || true
+    done
+    case $code in
+    0 | 129 | 130 | 143) ;;
+    *)
+        if [ -n "$daemon" ]; then
+            echo "bin/check-ios: failed, as said above. The check's own daemon said:" >&2
+            cat "$scratch/daemon.log" >&2 || true
+        fi
+        ;;
+    esac
+    rm -rf "$scratch"
+    if [ -n "$booted" ]; then
+        xcrun simctl shutdown "$device"
+    fi
+    exit "$code"
+}
+trap end EXIT
+
+# The simulator starts before the builds, which give it the minutes it needs: one made just now goes on setting iOS up
+# long after it says it has started, and takes the machine from whatever runs then. What is left to wait for is waited
+# for before the run.
+device=$("$root/bin/ios-simulator")
+if xcrun simctl list devices | grep -q "($device) (Shutdown)"; then
+    xcrun simctl boot "$device"
+    booted=yes
+fi
+xcrun simctl bootstatus "$device" > "$scratch/boot" &
+boots=$!
+
 cargo fmt --check
 cargo clippy --locked --all-targets -- --deny warnings
 cargo test --locked
@@ -25,40 +66,12 @@ build() {
 }
 # Signing is left to whoever installs the app on a phone; the build proves the library links for one.
 build -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
-device=$("$root/bin/ios-simulator")
 build -destination "id=$device" build-for-testing
 
 # The daemon the app pairs with, built from this checkout, with a home, a socket and a port of its own, and nothing of
 # the environment the check runs in. It runs for as long as the check, and is ended by the process id it started with.
 (cd "$root" && cargo build --locked --quiet --bin lithiumd)
 cargo build --locked --quiet -p lithium-ios-fixture
-scratch=$(mktemp -d)
-socket=$scratch/lithium.sock
-daemon= checks= booted=
-# However the check ends, once: what it started is ended and waited for, the daemon's log is shown where a step
-# failed, and what it made is removed. The shell runs it on a hangup, a TERM or an interrupt too, so no other trap is
-# set: one would wait for the step under way to end first.
-end() {
-    code=$?
-    trap - EXIT
-    for started in $checks $daemon; do
-        kill "$started" 2> /dev/null || true
-        wait "$started" 2> /dev/null || true
-    done
-    case $code in
-    0 | 129 | 130 | 143) ;;
-    *)
-        echo "bin/check-ios: failed, as said above. The check's own daemon said:" >&2
-        cat "$scratch/daemon.log" >&2 || true
-        ;;
-    esac
-    rm -rf "$scratch"
-    if [ -n "$booted" ]; then
-        xcrun simctl shutdown "$device"
-    fi
-    exit "$code"
-}
-trap end EXIT
 env -i HOME="$HOME" PATH=/usr/bin:/bin LITHIUM_HOME="$scratch/home" LITHIUM_SOCKET="$socket" \
     LITHIUM_LISTEN=127.0.0.1:0 LITHIUM_SERVICE=lithiumd-check-ios "$root/target/debug/lithiumd" serve \
     > "$scratch/daemon.log" 2>&1 &
@@ -72,11 +85,10 @@ for _ in $(seq 50); do
 done
 fixture seed "$scratch/work"
 
-if xcrun simctl list devices | grep -q "($device) (Shutdown)"; then
-    xcrun simctl boot "$device"
-    booted=yes
-fi
-xcrun simctl bootstatus "$device" > /dev/null
+wait "$boots"
+boots=
+took=$(sed -n 's/.*Elapsed=\([0-9:]*\).*/\1/p' "$scratch/boot" | tail -n 1)
+echo "bin/check-ios: the simulated iPhone ${took:+took $took to start, and }is up"
 # The simulator is Lithium's own, so what it keeps of an earlier pairing is the check's to clear.
 xcrun simctl keychain "$device" reset
 # Waits for the test run to end, and ends the check as the run did where it failed.
@@ -94,39 +106,45 @@ until_so() {
     while ! "$@"; do
         if ! kill -0 "$checks" 2> /dev/null; then
             finish
-            echo "bin/check-ios: the test run passed, and the daemon never had it so: $*" >&2
+            echo "bin/check-ios: the test run passed, and it was never so: $*" >&2
+            exit 1
+        fi
+        if ! kill -0 "$daemon" 2> /dev/null; then
+            echo "bin/check-ios: the check's own daemon is gone, and it was not so yet: $*" >&2
             exit 1
         fi
         sleep 0.25
     done
 }
-# What the daemon says is so. One it cannot be asked ends the check, as a fixture that fails does elsewhere.
+# What the daemon says is so. Where it could not be asked, which the fixture says, it is not so yet: on a machine kept
+# busy the daemon can be too slow to answer once.
 paired() {
-    phones=$(fixture phones) || exit 1
-    [ -n "$phones" ]
+    phones=$(fixture phones) && [ -n "$phones" ]
 }
 forgotten() {
-    phones=$(fixture phones) || exit 1
-    [ -z "$phones" ]
+    phones=$(fixture phones) && [ -z "$phones" ]
 }
 read_through() {
-    unread=$(fixture unread) || exit 1
-    ! printf '%s\n' "$unread" | grep -Fqx "$1"
+    unread=$(fixture unread) && ! printf '%s\n' "$unread" | grep -Fqx "$1"
 }
 started="Started from elsewhere"
 read="Pretend to work on the greeting"
 sent="Said from elsewhere"
 link=$(fixture link)
 # Not quiet, so that a run that fails leaves an account of what it did and when.
-TEST_RUNNER_LITHIUM_LINK=$link TEST_RUNNER_LITHIUM_STARTED=$started \
+TEST_RUNNER_LITHIUM_UNFOLDED=$scratch/unfolded \
+    TEST_RUNNER_LITHIUM_LINK=$link TEST_RUNNER_LITHIUM_STARTED=$started \
     TEST_RUNNER_LITHIUM_READ=$read TEST_RUNNER_LITHIUM_SENT=$sent TEST_RUNNER_LITHIUM_ANEW=$scratch/anew \
     xcodebuild -project Lithium.xcodeproj -scheme Lithium -derivedDataPath target/xcode \
     -destination "id=$device" test-without-building &
 checks=$!
 until_so paired
 fixture start "$scratch/work/atlas" "$started"
-# The run opens a thread with an unread reply, which is read from then on, and is there to see what comes next.
+# The run opens a thread with an unread reply, which is read from then on, and is there to see what comes next, once it
+# has unfolded the work above the reply: sooner, what comes would take the conversation to its end, and that work out of
+# the run's reach.
 until_so read_through "$read"
+until_so [ -e "$scratch/unfolded" ]
 fixture send "$read" "$sent"
 # Forgetting tells the machine, so that it lists the phone no more, and a new link pairs the phone again, taken from a
 # paste as the app's first page offers. The run reads the link from a file, there whole or not at all, and copies it
