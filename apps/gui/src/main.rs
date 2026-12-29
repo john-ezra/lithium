@@ -138,8 +138,11 @@ fn main() -> ExitCode {
     let places = Places { home: home(), state: Home::of_this_user().ok().map(|home| home.userdata()) };
     let set_up = set_up_installation(false);
     maintain_installation();
-    gpui_platform::application().with_assets(parts::Icons).run(move |cx: &mut App| {
+    let platform = gpui_platform::current_platform(false);
+    let text = platform.text_system();
+    gpui::Application::with_platform(platform).with_assets(parts::Icons).run(move |cx: &mut App| {
         gpui_component::init(cx);
+        parts::start_key_labels(text, cx);
         #[cfg(target_os = "macos")]
         menu::start(cx);
         end_with_app(cx);
