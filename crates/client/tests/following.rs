@@ -3,6 +3,7 @@
 mod mock;
 
 use lithium_client::daemons::{Daemons, Notice, Shown, Ticket};
+use lithium_client::group::GroupKey;
 use lithium_client::link::{Disconnected, Heard, Listener, Opened, Outage};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
@@ -12,8 +13,8 @@ use lithium_client::unsent::DraftOf;
 use lithium_protocol::machines::{MachineKind, Member};
 use lithium_protocol::{
     At, CachedListing, ClientMessage, DaemonLine, Favorites, GroupUpdate, ItemId, ItemKind, MachinesListed,
-    OrganizeAction, Project, ProjectId, RequestId, Source, Thread, ThreadEvent, ThreadId, ThreadUpdate, Workspace,
-    WorkspaceUpdate,
+    OrganizeAction, Project, ProjectId, ProjectRepository, RequestId, Source, Thread, ThreadEvent, ThreadId,
+    ThreadUpdate, Workspace, WorkspaceUpdate,
 };
 use mock::Client;
 
@@ -166,6 +167,29 @@ fn holding(project: ProjectId) -> Workspace {
         scratch: None,
         not_loaded: Vec::new(),
     }
+}
+
+/// The quiet fault is a project left out of its repository's group, as the answer awaited while it changed was read
+/// before it did.
+#[test]
+fn a_project_that_changes_while_its_repository_is_asked_for_is_asked_about_again() {
+    let mut client = Client::new();
+    let id = ProjectId(1);
+    let stream = client.request_id(|message| matches!(message, ClientMessage::Workspace(_)));
+    let snapshot = WorkspaceUpdate::Snapshot { workspace: Box::new(holding(id)) };
+    client.hear_line(lithium_testing::whole(stream, 0, &snapshot));
+    let asked = |client: &Client| client.request_id(|message| matches!(message, ClientMessage::Repositories(_)));
+    let repository =
+        |named: Option<&str>| vec![ProjectRepository { project: id, repository: named.map(str::to_owned) }];
+
+    let first = asked(&client);
+    let project = holding(id).projects.remove(0);
+    client.hear_line(lithium_testing::item(stream, 1, &WorkspaceUpdate::ProjectListed { project }));
+    client.hear_line(lithium_testing::reply(first, Ok(repository(None))));
+    client.hear_line(lithium_testing::reply(asked(&client), Ok(repository(Some("github.com/someone/project")))));
+
+    let key = client.daemons.grouping().key_of(ProjectAt::new(Machine::HERE, id), "/work/project");
+    assert!(matches!(key, GroupKey::Repository(_)), "{key:?}");
 }
 
 fn group(kind: MachineKind) -> MachinesListed {

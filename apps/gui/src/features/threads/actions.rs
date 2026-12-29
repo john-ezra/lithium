@@ -66,7 +66,7 @@ impl Threads {
     /// The row, as the commands act on it.
     fn chosen<'a>(&self, spot: Option<Spot>, read: &'a Listed) -> Chosen<'a> {
         let thread = match spot {
-            Some(Spot::Thread(at)) => read.list().threads.get(&at).map(|thread| (at, thread)),
+            Some(Spot::Thread(at)) => read.list().threads.get(&at).map(|thread| (at, &**thread)),
             _ => None,
         };
         let alone = thread.is_some_and(|(at, thread)| {
