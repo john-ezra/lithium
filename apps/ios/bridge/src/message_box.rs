@@ -24,9 +24,9 @@ pub struct MessageBox {
     pub placeholder: String,
     /// What the next message runs on: the model, its options and the mode, in a line.
     pub runs_on: String,
-    /// What the button that sends says, and whether it does anything as things stand.
+    /// What its main button does as things stand, and what it says.
+    pub does: Does,
     pub send: String,
-    pub sends: bool,
     /// What the button beside it says while what is typed would join the turn that runs, and could wait for a turn of
     /// its own instead.
     pub queue: Option<String>,
@@ -34,6 +34,32 @@ pub struct MessageBox {
     pub stop: Option<String>,
     /// Why the last message was not sent or not taken, until the next is or its user closes it.
     pub untaken: Option<String>,
+}
+
+/// What the box's main button does, which the app draws it by, as the desktop app draws its own by the library's
+/// [`Primary`]. What stops the thread is a button of its own here.
+#[derive(uniffi::Enum)]
+pub enum Does {
+    Save,
+    Resume,
+    Queue,
+    Steer,
+    Send,
+    /// Sending, which cannot go yet.
+    Nothing,
+}
+
+impl From<Primary> for Does {
+    fn from(primary: Primary) -> Self {
+        match primary {
+            Primary::Save => Self::Save,
+            Primary::Resume => Self::Resume,
+            Primary::Queue => Self::Queue,
+            Primary::Steer => Self::Steer,
+            Primary::Send => Self::Send,
+            Primary::Idle | Primary::Halt(_) => Self::Nothing,
+        }
+    }
 }
 
 #[uniffi::export]
@@ -53,8 +79,8 @@ impl Conversation {
             text,
             placeholder: PLACEHOLDER.to_owned(),
             runs_on: parts.collect::<Vec<_>>().join(" · "),
+            does: primary.into(),
             send: primary.word(),
-            sends: primary != Primary::Idle,
             queue: (primary == Primary::Steer).then(|| Primary::Queue.word()),
             stop: snapshot.stopping(page, &stands).map(|_| Primary::Halt(Command::Stop).word()),
             untaken: self.shared.untaken(self.held.at),

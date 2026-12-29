@@ -47,6 +47,14 @@ struct Writing: View {
         .tint(Color(look.palette.accent))
     }
 
+    private func icon(_ does: Does) -> String {
+        switch does {
+        case .resume: "Resume"
+        case .save: "Check"
+        case .send, .steer, .queue, .nothing: "Send"
+        }
+    }
+
     /// At the largest text sizes the buttons stand under the words, which need the width, and the words give their room
     /// to what is typed while the keyboard is up.
     private func line(_ box: MessageBox) -> some View {
@@ -59,8 +67,10 @@ struct Writing: View {
             if let queue = box.queue {
                 Press(word: queue, look: .outlined) { showing.send(queued: true) }
             }
-            Press(word: box.send, icon: "Send", look: box.sends ? .filled : .off) { showing.send(queued: false) }
-                .keyboardShortcut(.return, modifiers: .command)
+            Press(word: box.send, icon: icon(box.does), look: box.does == .nothing ? .off : .filled) {
+                showing.send(queued: false)
+            }
+            .keyboardShortcut(.return, modifiers: .command)
         }
         return Group {
             if typeSize.isAccessibilitySize {
