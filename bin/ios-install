@@ -1,0 +1,120 @@
+#!/bin/sh
+# Installs the iPhone app on an iPhone plugged in to this Mac: checks that the phone can take it, builds the bridge and
+# the app for it, signed for development under the Apple team LITHIUM_IOS_TEAM names, and installs it. It opens no
+# window. Xcode has to be signed in to an Apple Account of that team, under Settings > Accounts. Signing acts on that
+# account: it registers the phone with Apple and makes the certificate and the profile a development install needs.
+# Where more than one iPhone is plugged in, name the one to install on, by its name or its identifier.
+# LITHIUM_IOS_TEAM=ABCDE12345 bin/ios-install [<iPhone>]
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD
+cd apps/ios
+
+stop() {
+    echo "bin/ios-install: $*" >&2
+    exit 1
+}
+
+wanted=${1:-}
+team=${LITHIUM_IOS_TEAM:-}
+where="It is under Membership details at developer.apple.com/account"
+[ -n "$team" ] || stop "set LITHIUM_IOS_TEAM to your Apple team's identifier, ten letters and digits. $where."
+case $team in
+*[!A-Z0-9]*) valid= ;;
+*) valid=${#team} ;;
+esac
+[ "$valid" = 10 ] || stop "LITHIUM_IOS_TEAM is '$team', and a team's identifier is ten capital letters and digits. $where."
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# What devicectl says of the device at $1, by the name its newest JSON gives a thing, and else by the one it is dropping.
+told() {
+    plutil -extract "result.devices.$1.properties.$2" raw "$work/devices" 2> /dev/null ||
+        plutil -extract "result.devices.$1.$3" raw "$work/devices" 2> /dev/null || true
+}
+# iOS names a phone with a curly apostrophe, which nobody types.
+typed() {
+    printf '%s\n' "$1" | sed "s/’/'/g"
+}
+# Finds the iPhones plugged in, among every one this Mac knows, which devicectl lists with its simulators.
+look() {
+    plugged=0 known='' phone='' id='' names='' at=0
+    xcrun devicectl list devices --json-output "$work/devices" > "$work/listing" 2>&1 || {
+        cat "$work/listing" >&2
+        stop "Xcode's devicectl could not list the devices, as it says above."
+    }
+    count=$(plutil -extract result.devices raw "$work/devices")
+    while [ "$at" -lt "$count" ]; do
+        this=$at at=$((at + 1))
+        [ "$(told $this hardware.deviceType hardwareProperties.deviceType)" = iPhone ] || continue
+        [ "$(told $this hardware.fidelity hardwareProperties.reality)" = physical ] || continue
+        name=$(told $this state.name deviceProperties.name)
+        udid=$(told $this hardware.udid hardwareProperties.udid)
+        case $wanted in '' | "$udid") ;; *) [ "$(typed "$wanted")" = "$(typed "$name")" ] || continue ;; esac
+        known=$name
+        [ "$(told $this connection.transportType connectionProperties.transportType)" = wired ] || continue
+        plugged=$((plugged + 1)) phone=$name id=$udid
+        paired=$(told $this connection.pairingState connectionProperties.pairingState)
+        developer=$(told $this state.developerModeStatus deviceProperties.developerModeStatus)
+        names="$names
+  $name  $udid"
+    done
+}
+look
+again="Plug it in to this Mac with a cable, unlock it, and run this again."
+case $plugged in
+0)
+    [ -z "$known" ] || stop "$known is not plugged in. $again"
+    [ -z "$wanted" ] || stop "no iPhone called '$wanted' is plugged in. $again"
+    stop "no iPhone is plugged in. $again"
+    ;;
+1) ;;
+*) stop "more than one iPhone is plugged in. Run this again with the name or the identifier of one:$names" ;;
+esac
+
+# iOS lists Developer Mode in its Settings only once a Mac has asked to pair with the phone, as this does.
+if [ "$paired" != paired ]; then
+    echo "bin/ios-install: pairing with $phone. Unlock it, tap Trust, and enter its passcode."
+    xcrun devicectl manage pair --device "$id" --timeout 120 > "$work/pairing" 2>&1 || {
+        cat "$work/pairing" >&2
+        stop "$phone did not pair with this Mac, as said above. Unlock it, tap Trust when it asks, and run this again."
+    }
+    wanted=$id
+    look
+fi
+[ "$developer" = enabled ] || stop "Developer Mode is off on $phone. On the phone, turn it on in Settings >" \
+    "Privacy & Security > Developer Mode, let it restart, unlock it, tap Enable, and run this again."
+unlocked() {
+    xcrun devicectl device info lockState --device "$id" --json-output "$work/lock" > /dev/null 2>&1 || return 0
+    [ "$(plutil -extract result.passcodeRequired raw "$work/lock" 2> /dev/null)" != true ]
+}
+locked="$phone is locked. Unlock it, keep it unlocked until this is done, and run this again."
+unlocked || stop "$locked"
+
+echo "bin/ios-install: building Lithium for $phone, which takes a few minutes the first time"
+"$root/bin/ios-bridge"
+echo "bin/ios-install: signing for team $team. On its Apple Account, this registers $phone with Apple and makes the" \
+    "development certificate and profile it needs, where there are none"
+xcodebuild -quiet -project Lithium.xcodeproj -scheme Lithium -configuration Release -derivedDataPath target/xcode \
+    -destination "id=$id" -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
+    DEVELOPMENT_TEAM="$team" build > "$work/build" 2>&1 || {
+    if grep -Eq 'error: No Accounts?( for Team|:)' "$work/build"; then
+        stop "Xcode on this Mac is signed in to no Apple Account of team $team. Open Xcode, choose Xcode > Settings," \
+            "click Accounts, add your Apple Account, and run this again."
+    fi
+    unlocked || stop "$locked"
+    grep 'error:' "$work/build" >&2 || cat "$work/build" >&2
+    stop "Xcode could not build or sign the app, as it says above."
+}
+app=target/xcode/Build/Products/Release-iphoneos/Lithium.app
+xcrun devicectl device install app --device "$id" "$app" > "$work/install" 2>&1 || {
+    unlocked || stop "$locked"
+    cat "$work/install" >&2
+    stop "$phone did not take the app, as said above."
+}
+version=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
+# A development profile runs out, a week from now on a free account and a year on a paid one, and the app with it.
+until=$(security cms -D -i "$app/embedded.mobileprovision" 2> /dev/null | plutil -extract ExpirationDate raw - \
+    2> /dev/null) || until=
+echo "bin/ios-install: Lithium $version is on $phone.${until:+ It opens until ${until%T*}. Running this again renews it.}"
