@@ -228,7 +228,14 @@ impl Finding {
         let (raw, length) = (&file.text[bytes.clone()], self.sought.len());
         let starts: Vec<usize> = file.folded()[bytes.clone()].match_indices(&self.sought).map(|(at, _)| at).collect();
         let active = self.at.and_then(|(byte, _)| starts.iter().position(|start| bytes.start + start == byte));
-        let ranges = starts.into_iter().map(|start| shown_at(raw, start)..shown_at(raw, start + length)).collect();
+        // Each place is measured on from the one before: from the line's start each time, a long line takes seconds.
+        let (mut read, mut shown) = (0, 0);
+        let mut to = |at: usize| {
+            shown += shown_at(&raw[read..], at - read);
+            read = at;
+            shown
+        };
+        let ranges = starts.into_iter().map(|start| to(start)..to(start + length)).collect();
         (ranges, active)
     }
 
