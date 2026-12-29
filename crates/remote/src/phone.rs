@@ -18,7 +18,18 @@ pub struct Introduction {
     pub name: String,
 }
 
-/// What the daemon answers once it keeps the phone's key.
+/// What the daemon answers.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Introduced {
+    Welcome(Welcome),
+    /// Keeping nothing of the phone, though the code is used. The reason is for the phone to show.
+    Refused {
+        reason: String,
+    },
+}
+
+/// Sent once the daemon keeps the phone's key.
 #[derive(Serialize, Deserialize)]
 pub struct Welcome {
     /// The machine's name, for the phone to show.
@@ -43,10 +54,17 @@ pub enum Connected {
 /// Every address that was tried, and what came of it.
 pub type Tried = Vec<(SocketAddr, Fault)>;
 
+pub enum Unpaired {
+    Unreached(Tried),
+    /// By the daemon, with its reason.
+    Refused(String),
+}
+
 /// [`Fault::NotAllowed`] is a code that was used, or taken back, or ran out.
-pub async fn pair(link: &PairingLink, name: String) -> Result<Paired, Tried> {
+pub async fn pair(link: &PairingLink, name: String) -> Result<Paired, Unpaired> {
     let addresses: Vec<_> = std::iter::once(link.address).chain(link.alternates.iter().copied()).collect();
-    let own = PrivateKey::generate().map_err(|error| vec![(link.address, Fault::Failed(error))])?;
+    let own =
+        PrivateKey::generate().map_err(|error| Unpaired::Unreached(vec![(link.address, Fault::Failed(error))]))?;
     let introduction = Introduction { name };
     let psk = pre_shared_key(&link.code);
     let introduce = async |mut stream: TcpStream| {
@@ -59,16 +77,18 @@ pub async fn pair(link: &PairingLink, name: String) -> Result<Paired, Tried> {
         write_handshake(&mut stream, &mut handshake).await?;
         let mut transport = handshake.into_transport_mode().map_err(noise::failed)?;
         send(&mut stream, &mut transport, &introduction).await?;
-        let welcome = receive::<Welcome>(&mut stream, &mut transport).await?;
-        let welcome = welcome.ok_or_else(|| io::Error::other("its answer could not be read"))?;
-        Ok(Some((daemon, welcome)))
+        let answer = receive::<Introduced>(&mut stream, &mut transport).await?;
+        Ok(Some((daemon, answer.ok_or_else(|| io::Error::other("its answer could not be read"))?)))
     };
     let introduce = |stream| async {
         let met: io::Result<_> = introduce(stream).await;
         met.map_err(Fault::Failed)?.ok_or(Fault::NotAllowed)
     };
-    let (_, (daemon, welcome)) = dial_any(&addresses, None, introduce).await?;
-    Ok(Paired { own, daemon, welcome })
+    let (_, (daemon, answer)) = dial_any(&addresses, None, introduce).await.map_err(Unpaired::Unreached)?;
+    match answer {
+        Introduced::Welcome(welcome) => Ok(Paired { own, daemon, welcome }),
+        Introduced::Refused { reason } => Err(Unpaired::Refused(reason)),
+    }
 }
 
 /// Tries `last` before the other `addresses`, and gives the one that answered.

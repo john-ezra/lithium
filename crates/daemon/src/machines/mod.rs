@@ -170,22 +170,26 @@ struct Code {
     id: u64,
     psk: [u8; 32],
     admits: Admits,
-    name: String,
     expires: SystemTime,
 }
 
 /// A code is taken only by the kind of pairing it was made for.
-#[derive(Clone, Copy)]
 enum Admits {
-    Machine(approval::Invitation),
-    Phone,
+    Machine {
+        name: String,
+        invitation: approval::Invitation,
+    },
+    /// Without a name, the phone is kept under its own for itself.
+    Phone {
+        name: Option<String>,
+    },
 }
 
 impl Code {
-    fn invitation(&self) -> Option<approval::Invitation> {
-        match self.admits {
-            Admits::Machine(invitation) => Some(invitation),
-            Admits::Phone => None,
+    fn invitation(&self) -> Option<(&str, approval::Invitation)> {
+        match &self.admits {
+            Admits::Machine { name, invitation } => Some((name, *invitation)),
+            Admits::Phone { .. } => None,
         }
     }
 }
@@ -385,17 +389,17 @@ impl Machines {
             return Err(TAKEN.to_owned());
         }
         let invitation = approval::Invitation { group: self.inviting_group(kind)?, kind };
-        self.make_code(name, Admits::Machine(invitation)).await
+        self.make_code(Admits::Machine { name, invitation }).await
     }
 
-    async fn make_code(&self, name: String, admits: Admits) -> Result<MachinesAnswer, String> {
+    async fn make_code(&self, admits: Admits) -> Result<MachinesAnswer, String> {
         if self.standing().needs_kind {
             self.setup_pairing().await?;
         }
         let code = noise::new_code().map_err(said)?;
         let expires = SystemTime::now() + self.lifetime;
         let id = self.coded.fetch_add(1, Ordering::Relaxed) + 1;
-        lock(&self.codes).push(Code { id, psk: pre_shared_key(&code), admits, name, expires });
+        lock(&self.codes).push(Code { id, psk: pre_shared_key(&code), admits, expires });
         self.changed.send_replace(());
         let listening = self.published();
         Ok(MachinesAnswer::Code { id, code, seconds: self.lifetime.as_secs(), listening })
@@ -406,9 +410,9 @@ impl Machines {
         let now = SystemTime::now();
         codes.retain(|code| code.expires > now);
         let unused = |code: &Code| {
-            let invitation = code.invitation().filter(|invitation| invitation.group == group)?;
+            let (name, invitation) = code.invitation().filter(|(_, invitation)| invitation.group == group)?;
             let expires = since_epoch(code.expires);
-            Some(UnusedCode { id: code.id, name: code.name.clone(), kind: invitation.kind, expires })
+            Some(UnusedCode { id: code.id, name: name.to_owned(), kind: invitation.kind, expires })
         };
         codes.iter().filter_map(unused).collect()
     }
@@ -775,7 +779,8 @@ impl Machines {
         let Some((name, invitation)) = lock(&self.codes)
             .iter()
             .find(|code| code.psk == psk && code.expires > SystemTime::now())
-            .and_then(|code| Some((code.name.clone(), code.invitation()?)))
+            .and_then(Code::invitation)
+            .map(|(name, invitation)| (name.to_owned(), invitation))
         else {
             return Ok(());
         };

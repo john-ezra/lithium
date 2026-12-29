@@ -242,8 +242,9 @@ impl Link {
         self.ask_group(MachinesRequest::Revoke { code }).await
     }
 
-    /// Makes a code for a phone, as [`Self::make_pairing_code`] makes one for a machine.
-    pub async fn make_phone_code(&mut self, name: String) -> Response {
+    /// Makes a code for a phone, as [`Self::make_pairing_code`] makes one for a machine. Without a
+    /// `name`, the phone is kept under its own for itself.
+    pub async fn make_phone_code(&mut self, name: Option<String>) -> Response {
         self.ask_group(MachinesRequest::AllowPhone { name }).await
     }
 

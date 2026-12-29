@@ -7,7 +7,7 @@ use crate::link::{ConnectFailure, Outage};
 use lithium_protocol::machines::{name_fault, read_phone_link};
 use lithium_remote::dial::Fault;
 use lithium_remote::noise::{PrivateKey, PublicKey, hex, parse_hex};
-use lithium_remote::phone::{self, Connected, Paired, Tried};
+use lithium_remote::phone::{self, Connected, Paired, Tried, Unpaired};
 use lithium_remote::streams::{Streams, carry};
 use std::fmt;
 use std::io;
@@ -37,7 +37,8 @@ impl fmt::Debug for PairedDaemon {
     }
 }
 
-/// Pairs with the machine that made `link`, with `lithium pair --phone`, telling it the phone's own `name`. Waits for
+/// Pairs with the machine that made `link`, with `lithium pair --phone`, telling it the phone's own `name`, which the
+/// machine keeps it under where its user gave it no other. Waits for
 /// the machine, so an app calls it away from the thread it draws on. The error is in words for the user, and never
 /// holds the link.
 pub fn pair(link: &str, name: &str) -> Result<PairedDaemon, String> {
@@ -49,13 +50,14 @@ pub fn pair(link: &str, name: &str) -> Result<PairedDaemon, String> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
     let runtime = runtime.map_err(|error| error.to_string())?;
     let Paired { own, daemon, welcome } =
-        runtime.block_on(phone::pair(&link, name.to_owned())).map_err(|tried| match tried.first() {
-            Some((_, Fault::NotAllowed)) => {
+        runtime.block_on(phone::pair(&link, name.to_owned())).map_err(|unpaired| match unpaired {
+            Unpaired::Refused(reason) => reason,
+            Unpaired::Unreached(tried) if matches!(tried.first(), Some((_, Fault::NotAllowed))) => {
                 "The machine did not take this link. Each works once, for five minutes. Make another with lithium pair \
                  --phone."
                     .to_owned()
             }
-            _ => unreached("the machine", &tried),
+            Unpaired::Unreached(tried) => unreached("the machine", &tried),
         })?;
     // The addresses in the link, one of which worked, where the machine names none.
     let linked = || std::iter::once(link.address).chain(link.alternates.iter().copied()).collect();

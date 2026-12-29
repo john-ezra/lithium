@@ -699,7 +699,7 @@ lithium pair --lan (on | off)
 lithium pair --revoke <number>
 lithium pair (--switch-off | --switch-on) <name>
 lithium pair --forget <name>
-lithium pair --phone <name>
+lithium pair --phone [<name>]
 lithium pair --phones
 lithium pair --forget-phone <name>
 ```
@@ -760,7 +760,7 @@ If pairing fails, check four things: `lithiumd` is running on both machines, fir
 
 ### Pairing a phone
 
-`lithium pair --phone <name>` prints a link for a phone to open, and in a terminal the same link as a QR code. It works once, for five minutes, and `lithium pair --revoke <number>` takes it back sooner. Creating it lets the machine accept connections, as an invitation for a machine does, and the phone must be able to reach one of the machine's [listening addresses](#how-a-machine-can-be-reached). A machine's link cannot pair a phone, and a phone's cannot pair a machine. On a headless machine, use `lithiumd pair` with the same options.
+`lithium pair --phone` prints a link for a phone to open, and in a terminal the same link as a QR code. It works once, for five minutes, and `lithium pair --revoke <number>` takes it back sooner. The phone is listed under its own name for itself. If another paired phone already has that name, pairing is refused: add a name of your choosing, as in `lithium pair --phone Pocket`. Creating it lets the machine accept connections, as an invitation for a machine does, and the phone must be able to reach one of the machine's [listening addresses](#how-a-machine-can-be-reached). A machine's link cannot pair a phone, and a phone's cannot pair a machine. On a headless machine, use `lithiumd pair` with the same options.
 
 A phone runs no daemon and is not a member of the group. It connects to the one machine it paired with, and reaches the others through it. There it can work with threads, projects, files and terminals as an app on that machine can. It cannot pair or remove anything, change machine roles or settings, manage accounts, skills or updates, or stop the daemon. The machine it is paired with enforces this, for itself and for the machines behind it.
 

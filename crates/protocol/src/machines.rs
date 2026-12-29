@@ -33,7 +33,8 @@
 //!   `{"type":"unknown"}`, so that an earlier daemon refuses a later request with nothing changed.
 //! - [`PHONE_PAIRING`]: made as [`PAIRING`] is, keyed by a code made for a phone, which no other kind takes, as this
 //!   one takes no machine's code. The phone then sends its own name, as `{"name":..}`, and the target answers with
-//!   the machine's name and addresses, as `{"name":..,"addresses":[..]}`, once it keeps the phone's key.
+//!   the machine's name and addresses, as `{"type":"welcome","name":..,"addresses":[..]}`, once it keeps the phone's
+//!   key, or `{"type":"refused","reason":..}`, as where another phone has the name this one would be kept under.
 //! - [`PHONE`]: made as a link is, by a phone whose key the target holds. The target's first message is one byte:
 //!   [`GRANTED`], or [`REFUSED`] to a phone its user has removed, after which it closes. Once granted, the phone alone
 //!   opens streams, which are framed and kept alive as a link's are. Each is a client's connection as the local socket
@@ -395,9 +396,11 @@ pub enum MachinesRequest {
         code: u64,
     },
     /// A code for a phone, good once and for five minutes, in place of any unused one for a phone of that name.
-    /// Answered with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`] where a paired phone has the name.
+    /// With no name, in place of any other unused one with none, and the phone is kept under its own for itself. Answered
+    /// with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`] where a paired phone has the name.
     AllowPhone {
-        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     /// Answered with [`MachinesAnswer::Phones`].
     Phones,
@@ -623,7 +626,7 @@ pub struct UnusedCode {
 /// A phone that works through this machine's daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedPhone {
-    /// As the user named it here. No other paired phone has it.
+    /// As the user named it here, or its own name for itself where the user gave none. No other paired phone has it.
     pub name: String,
     /// The phone's own name for itself, as it said when it paired.
     pub device: String,

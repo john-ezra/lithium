@@ -53,10 +53,11 @@ Manage machines:
   --forget <name>              Remove a machine from the whole group
 
 Manage phones:
-  --phone <name>               Show a one-use, five-minute link and its QR code
+  --phone [<name>]             Show a one-use, five-minute link and its QR code
   --phones                     List paired phones
   --forget-phone <name>        Remove a phone and end its connection
 
+Without a name, a phone is listed under its own.
 A phone reads and starts threads as you do here. It changes no settings.
 
 Kinds: controller (send), worker (receive), both
@@ -80,7 +81,8 @@ pub enum PairCommand {
         on: bool,
     },
     Revoke(u64),
-    Phone(String),
+    /// Without a name, the phone is kept under its own for itself.
+    Phone(Option<String>),
     Phones,
     ForgetPhone(String),
     Tailnet,
@@ -189,7 +191,8 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             let code = number.parse().map_err(|_| "lithium pair --revoke takes a code's number, as --list shows it")?;
             Ok(PairCommand::Revoke(code))
         }
-        ["--phone", name] => Ok(PairCommand::Phone(name.to_owned())),
+        ["--phone"] => Ok(PairCommand::Phone(None)),
+        ["--phone", name] => Ok(PairCommand::Phone(Some(name.to_owned()))),
         ["--phones"] => Ok(PairCommand::Phones),
         ["--forget-phone", name] => Ok(PairCommand::ForgetPhone(name.to_owned())),
         ["--tailscale"] => Ok(PairCommand::Tailnet),
@@ -204,7 +207,7 @@ fn parse(args: &[&str]) -> Result<PairCommand, String> {
             Ok(PairCommand::Pair { name: reached.to_owned(), link: read_pairing_link(link)? })
         }
         [] => Err("choose a pairing action".to_owned()),
-        [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on" | "--phone" | "--forget-phone")] => {
+        [action @ ("--allow" | "--forget" | "--switch-off" | "--switch-on" | "--forget-phone")] => {
             Err(format!("{action} requires a name. Try 'lithium pair {action} <name>'."))
         }
         ["--revoke"] => Err("--revoke requires a code number from 'lithium pair --list'".to_owned()),
@@ -300,7 +303,8 @@ pub async fn run((command, kind): (PairCommand, Option<MachineKind>), path: &Pat
             Ok(said)
         }
         (PairCommand::Phone(name), MachinesResponse::Code { id, code, seconds, listening }) => {
-            let made = format!("Code {id} for {}, good once and for {} minutes", printable_line(&name), seconds / 60);
+            let phone = name.map_or_else(|| "a phone".to_owned(), |name| printable_line(&name));
+            let made = format!("Code {id} for {phone}, good once and for {} minutes", seconds / 60);
             let invited = if listening.is_empty() {
                 NO_ADDRESS.to_owned()
             } else {
@@ -383,7 +387,7 @@ async fn with_notices(mut set: String, link: &mut Link) -> String {
 
 fn phones_listed(phones: &[PairedPhone]) -> String {
     if phones.is_empty() {
-        return "No phone is paired with this machine. Pair one with lithium pair --phone <name>.".to_owned();
+        return "No phone is paired with this machine. Pair one with lithium pair --phone.".to_owned();
     }
     let names: Vec<String> = phones.iter().map(|phone| printable_line(&phone.name)).collect();
     let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0);

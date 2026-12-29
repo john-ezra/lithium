@@ -40,8 +40,10 @@ pub(crate) fn interface() -> &'static str {
     }
 }
 
+/// Whether another version of this app is installed. Never on a phone, whose app is no package of the machine it is
+/// paired with.
 pub(crate) fn changed(installed: &[PackageVersion]) -> bool {
-    installed.iter().any(|p| p.name == program() && p.version != crate::VERSION)
+    !cfg!(target_os = "ios") && installed.iter().any(|p| p.name == program() && p.version != crate::VERSION)
 }
 
 /// Read by a newer Lithium than the one that wrote it, so a field added to it needs a default.

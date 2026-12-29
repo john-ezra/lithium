@@ -62,7 +62,7 @@ fn on_the_machine(places: &Places, ask: impl AsyncFnOnce(&mut Link) -> Response)
 }
 
 fn paired(places: &Places) -> PairedDaemon {
-    let made = on_the_machine(places, async |link| link.make_phone_code("Pocket".to_owned()).await);
+    let made = on_the_machine(places, async |link| link.make_phone_code(Some("Pocket".to_owned())).await);
     let MachinesResponse::Code { code, listening, .. } = made else { panic!("{made:?}") };
     pair(&code.phone_link(&listening), "Ada's phone").unwrap()
 }

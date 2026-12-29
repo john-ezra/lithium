@@ -24,7 +24,7 @@ Usage: lithiumd pair <action>
   --join-replacement <name> <link>
                                  Leave the old group and join its replacement
   --forget <name>                Remove a machine from the group
-  --phone <name>                 Show a phone a one-use link, also as a QR code
+  --phone [<name>]               Show a phone a one-use link, also as a QR code
   --phones                       List paired phones
   --forget-phone <name>          Remove a phone and end its connection
 
@@ -89,7 +89,8 @@ async fn run(args: &[&str]) -> Result<String, String> {
             MachinesRequest::Approve { id, kind }
         }
         ["--allow", name] => MachinesRequest::Allow { name: (*name).into(), kind },
-        ["--phone", name] => MachinesRequest::AllowPhone { name: (*name).into() },
+        ["--phone"] => MachinesRequest::AllowPhone { name: None },
+        ["--phone", name] => MachinesRequest::AllowPhone { name: Some((*name).into()) },
         ["--phones"] => MachinesRequest::Phones,
         ["--forget-phone", name] => MachinesRequest::ForgetPhone { name: (*name).into() },
         ["--revoke", id] => MachinesRequest::Revoke { code: id.parse().map_err(|_| "Expected a code number.")? },

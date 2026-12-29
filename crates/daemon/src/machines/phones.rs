@@ -4,9 +4,9 @@
 use super::link::Channel;
 use super::noise::{PublicKey, receive, send, write_transport};
 use super::streams::{Streams, carry};
-use super::{Admits, Machines, files, lock, named, said, since_epoch};
+use super::{Admits, Code, Machines, files, lock, named, said, since_epoch};
 use lithium_protocol::machines::{GRANTED, MachinesAnswer, PHONE, PHONE_PAIRING, PairedPhone, REFUSED, name_fault};
-use lithium_remote::phone::{Introduction, Welcome};
+use lithium_remote::phone::{Introduced, Introduction, Welcome};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io;
@@ -60,13 +60,15 @@ impl Phones {
 }
 
 impl Machines {
-    pub(super) async fn allow_phone(&self, name: String) -> Result<MachinesAnswer, String> {
-        named(&name)?;
-        if self.phones.0.borrow().named(&name).is_some() {
-            return Err(TAKEN.to_owned());
+    pub(super) async fn allow_phone(&self, name: Option<String>) -> Result<MachinesAnswer, String> {
+        if let Some(name) = &name {
+            named(name)?;
+            if self.phones.0.borrow().named(name).is_some() {
+                return Err(TAKEN.to_owned());
+            }
         }
-        lock(&self.codes).retain(|code| !(matches!(code.admits, Admits::Phone) && code.name == name));
-        self.make_code(name, Admits::Phone).await
+        lock(&self.codes).retain(|code| !matches!(&code.admits, Admits::Phone { name: other } if *other == name));
+        self.make_code(Admits::Phone { name }).await
     }
 
     pub(super) fn listed_phones(&self) -> MachinesAnswer {
@@ -101,20 +103,31 @@ impl Machines {
         if name_fault(&device).is_some() {
             return Ok(());
         }
-        let Some(code) = self.consume_code(&psk) else { return Ok(()) };
+        let Some(Code { admits: Admits::Phone { name }, .. }) = self.consume_code(&psk) else { return Ok(()) };
+        let name = name.unwrap_or_else(|| device.clone());
+        let answer = match self.keep_phone(name, device, key) {
+            Ok(()) => Introduced::Welcome(Welcome { name: self.name_for_phones(), addresses: self.published() }),
+            Err(reason) => Introduced::Refused { reason },
+        };
+        send(&mut stream, &mut transport, &answer).await?;
+        stream.shutdown().await
+    }
+
+    /// The error is for the phone to show.
+    fn keep_phone(&self, name: String, device: String, key: PublicKey) -> Result<(), String> {
         let paired = since_epoch(SystemTime::now());
-        let phone = Phone { shown: PairedPhone { name: code.name, device, paired }, key };
-        let keep = |kept: &mut Kept| match kept.named(&phone.shown.name) {
-            Some(_) => Err(TAKEN.to_owned()),
+        let phone = Phone { shown: PairedPhone { name, device, paired }, key };
+        self.change_phones(|kept| match kept.named(&phone.shown.name) {
+            Some(_) => Err(format!(
+                "{} already has a phone called {}. Run lithium pair --phone <name> there to give this one a name of its own.",
+                self.name_for_phones(),
+                phone.shown.name
+            )),
             None => {
                 kept.phones.push(phone);
                 Ok(())
             }
-        };
-        self.change_phones(keep).map_err(io::Error::other)?;
-        let welcome = Welcome { name: self.name_for_phones(), addresses: self.published() };
-        send(&mut stream, &mut transport, &welcome).await?;
-        stream.shutdown().await
+        })
     }
 
     /// What the group calls this machine, or in no group what the system does.
