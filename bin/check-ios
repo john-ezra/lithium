@@ -78,23 +78,43 @@ fi
 xcrun simctl bootstatus "$device" > /dev/null
 # The simulator is Lithium's own, so what it keeps of an earlier pairing is the check's to clear.
 xcrun simctl keychain "$device" reset
+# Waits for the test run to end, and ends the check as the run did where it failed.
+finish() {
+    ran=0
+    wait "$checks" || ran=$?
+    checks=
+    if [ "$ran" -ne 0 ]; then
+        exit "$ran"
+    fi
+}
+# Waits until the daemon lists a phone, or with "none" lists none, for as long as the test run lasts, whose own limits
+# are the only ones: how long a machine takes to start a run is not the check's to guess.
+until_paired() {
+    while :; do
+        phones=$(fixture phones)
+        case $1:$phones in
+        some:?* | none:) return ;;
+        esac
+        if ! kill -0 "$checks" 2> /dev/null; then
+            finish
+            echo "bin/check-ios: the test run passed, and the daemon never listed $1 paired" >&2
+            exit 1
+        fi
+        sleep 0.25
+    done
+}
 started="Started from elsewhere"
 link=$(fixture link)
+# Not quiet, so that a run that fails leaves an account of what it did and when.
 TEST_RUNNER_LITHIUM_LINK=$link TEST_RUNNER_LITHIUM_STARTED=$started \
-    xcodebuild -quiet -project Lithium.xcodeproj -scheme Lithium -derivedDataPath target/xcode \
+    xcodebuild -project Lithium.xcodeproj -scheme Lithium -derivedDataPath target/xcode \
     -destination "id=$device" test-without-building &
 checks=$!
-fixture paired > /dev/null
+until_paired some
 fixture start "$scratch/work/atlas" "$started"
 # Forgetting tells the machine, so that it lists the phone no more, and a new link pairs the phone again, taken from a
-# paste as the app's first page offers.
-fixture unpaired
+# paste as the app's first page offers. The run itself sees that it does.
+until_paired none
 printf %s "$(fixture link)" | xcrun simctl pbcopy "$device"
-fixture paired > /dev/null
-ran=0
-wait "$checks" || ran=$?
-checks=
-if [ "$ran" -ne 0 ]; then
-    exit "$ran"
-fi
+finish
 echo "bin/check-ios: passed, and the app paired, listed, forgot and paired again on Lithium's simulated iPhone, $device"
