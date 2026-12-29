@@ -3,7 +3,7 @@
 //! can share one.
 
 use crate::components::run;
-use crate::{CURRENT, Installer, mise};
+use crate::{CURRENT, Installer, RESOURCES, mise, program_in};
 use lithium_protocol::canonical;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,29 +40,38 @@ impl Interface {
 }
 
 impl Installer {
-    /// `Err` names the tool that removes the programs, where that is not Lithium's to do: the install script set up
-    /// its own folders and mise's separate packages, the combined package was given to mise by hand, and the Mac app
-    /// is the person's own to move to the Trash.
-    pub fn removes(&self) -> Result<(), String> {
-        match self {
-            Self::App { app } => Err(format!(
-                "This copy of Lithium is the app {}, so this command removes nothing. To remove Lithium, move the \
-                 app to the Trash.",
+    /// Whether uninstalling is Lithium's to do: all of it, or `interface` alone. `Err` names what removes the
+    /// programs where it is not: the install script set up its own folders and mise's separate packages, and the
+    /// combined package was given to mise by hand. The Mac app is uninstalled as the install script's folders are,
+    /// but for the app itself, which [`Installer::stays`], and carries its programs as one.
+    pub fn removes(&self, interface: Option<Interface>) -> Result<(), String> {
+        match (self, interface) {
+            (Self::App { app }, Some(_)) => Err(format!(
+                "This copy of Lithium is the app {}, which carries its programs as one, so no interface is removed \
+                 alone.",
                 app.display()
             )),
-            Self::Mise { tool, .. } => Err(format!(
+            (Self::Mise { tool, .. }, _) => Err(format!(
                 "mise installed this copy of Lithium, as {tool}, and removes its programs: use mise unuse or mise \
                  uninstall. lithium service uninstall removes the login service."
             )),
-            Self::MisePackages { .. } | Self::Script { .. } => Ok(()),
+            (Self::App { .. } | Self::MisePackages { .. } | Self::Script { .. }, _) => Ok(()),
         }
     }
 
+    /// What an uninstall leaves for the person to remove, in words for them: the Mac app, which is theirs to move to
+    /// the Trash, as they put it where it is.
+    pub fn stays(&self) -> Option<String> {
+        let Self::App { app } = self else { return None };
+        Some(format!("The app itself stays in {}. To remove it, move it to the Trash.", app.display()))
+    }
+
     /// Whether `path` leads into this installation: it lies among its versions or in the app, itself or through
-    /// links, or it is the install script's link to a program of the version in use.
+    /// links, or it is the install script's link to a program of the version in use. Once the app has gone from its
+    /// place, what is named inside that place is still the app's.
     pub fn holds(&self, path: &Path) -> bool {
         match self {
-            Self::App { app } => canonical(path).is_ok_and(|path| path.starts_with(app)),
+            Self::App { app } => canonical(path).unwrap_or_else(|_| path.to_owned()).starts_with(app),
             Self::Mise { .. } => false,
             Self::MisePackages { installs, .. } => mise::holds(installs, path),
             Self::Script { versions, .. } => {
@@ -77,15 +86,23 @@ impl Installer {
         versions.parent()
     }
 
-    /// The install script's links to this installation's programs, for each of `programs` in each of `folders`. mise
-    /// puts its tools on `PATH` itself, with what goes when the tools do.
+    /// The links to this installation's programs, for each of `programs` in each of `folders`: the install script's
+    /// to the version in use, and the Mac app's into the app, each told from the link's own words, so the app's is
+    /// told once the app has gone. mise puts its tools on `PATH` itself, with what goes when the tools do.
     pub fn links(&self, folders: impl IntoIterator<Item = PathBuf>, programs: &[&str]) -> Vec<PathBuf> {
-        let Self::Script { versions, .. } = self else { return Vec::new() };
+        let own = |link: &Path, program: &str| match self {
+            Self::App { app } => {
+                std::fs::read_link(link).is_ok_and(|named| named == program_in(&app.join(RESOURCES), program))
+            }
+            Self::Script { versions, .. } => selects(link, versions),
+            Self::Mise { .. } | Self::MisePackages { .. } => false,
+        };
         let mut links = Vec::new();
         // One folder can be named in more than one way.
         for folder in folders.into_iter().filter_map(|folder| canonical(folder).ok()) {
-            for link in programs.iter().map(|program| folder.join(program)) {
-                if selects(&link, versions) && !links.contains(&link) {
+            for program in programs {
+                let link = folder.join(program);
+                if own(&link, program) && !links.contains(&link) {
                     links.push(link);
                 }
             }
@@ -96,7 +113,7 @@ impl Installer {
     /// The folders that hold the installed programs, each with what it is in words for the user. The install script's
     /// are every version, and what an install that was cut short left beside them, and everything else in the home is
     /// the user's. mise's are its tools that hold a package of Lithium's. None are Lithium's to remove where
-    /// [`Installer::removes`] says so.
+    /// [`Installer::removes`] says so, and the Mac app has none, as the app [`Installer::stays`].
     pub fn folders(&self) -> Result<Vec<(String, PathBuf)>, String> {
         let versions = match self {
             Self::Mise { .. } | Self::App { .. } => return Ok(Vec::new()),
@@ -131,7 +148,7 @@ impl Installer {
     /// running from theirs. mise removes the interface's tool, which leaves the daemon's as it is.
     pub fn remove_interface(&self, interface: Interface) -> Result<(), String> {
         match self {
-            Self::Mise { .. } | Self::App { .. } => return self.removes(),
+            Self::Mise { .. } | Self::App { .. } => return self.removes(Some(interface)),
             Self::MisePackages { installs, .. } => mise::remove(installs, Some(interface))?,
             Self::Script { versions, script } => {
                 let mut remove = Command::new("sh");

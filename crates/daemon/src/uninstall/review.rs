@@ -62,28 +62,39 @@ pub(super) fn uninstall(
 ) -> Result<bool, String> {
     let mut lines =
         vec!["Uninstall Lithium".into(), String::new(), "The following will be removed".into(), String::new()];
-    lines.push(if listed.service.is_some() {
-        "  Background server and login service".into()
-    } else {
-        "  Background server".into()
-    });
-    let packages = installer.components().ok().flatten();
-    for interface in [Interface::Tui, Interface::Desktop] {
-        let package = interface.package();
-        if packages.as_ref().is_some_and(|set| set.version(package).is_some())
-            || listed.links.iter().any(|link| link.ends_with(package))
-            || (interface == Interface::Desktop && listed.entry.is_some())
-        {
-            lines.push(
-                match interface {
-                    Interface::Tui => "  Terminal interface",
-                    Interface::Desktop => "  Desktop app",
-                }
-                .into(),
-            );
+    let stays = installer.stays();
+    if stays.is_some() {
+        // The app's programs stay with it, so what goes is what it set up.
+        if listed.service.is_some() {
+            lines.push("  Login service".into());
         }
+        if !listed.links.is_empty() {
+            lines.push("  The lithium command".into());
+        }
+    } else {
+        lines.push(if listed.service.is_some() {
+            "  Background server and login service".into()
+        } else {
+            "  Background server".into()
+        });
+        let packages = installer.components().ok().flatten();
+        for interface in [Interface::Tui, Interface::Desktop] {
+            let package = interface.package();
+            if packages.as_ref().is_some_and(|set| set.version(package).is_some())
+                || listed.links.iter().any(|link| link.ends_with(package))
+                || (interface == Interface::Desktop && listed.entry.is_some())
+            {
+                lines.push(
+                    match interface {
+                        Interface::Tui => "  Terminal interface",
+                        Interface::Desktop => "  Desktop app",
+                    }
+                    .into(),
+                );
+            }
+        }
+        lines.push("  All installed versions and launchers".into());
     }
-    lines.push("  All installed versions and launchers".into());
     if leaves_group {
         lines.push("  This machine from its group".into());
     }
@@ -91,6 +102,7 @@ pub(super) fn uninstall(
         lines.extend([String::new(), "Warning".into()]);
         lines.extend(warnings);
     }
+    lines.extend(stays.into_iter().flat_map(|stays| [String::new(), stays]));
     lines.extend([String::new(), "Your local data will be preserved. You can review it next.".into()]);
     if leaves_group {
         lines.push("To rejoin the group after reinstalling, pair this machine again.".into());

@@ -6,7 +6,7 @@ pub use lithium_protocol::{
     Home, LoginService, RESTART_PENDING, canonical, edit_interface, home, log_panics_by_place_only, private_folder,
     program_named, refuse_unread_settings, share_or_device, started_as,
 };
-pub use lithium_update::{LauncherEntry, hold_set};
+pub use lithium_update::{Installer, LauncherEntry, hold_set};
 
 /// Finish an upgrade as an installed app opens. Removing unused versions can take a moment, so the window need
 /// not wait for it. An app cannot know that no older daemon runs.

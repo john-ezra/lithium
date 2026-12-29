@@ -395,6 +395,13 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     // An upgrade can remove the folder of this interface before it is replaced.
     let running = std::env::current_exe().and_then(canonical).map_err(|error| error.to_string());
     app.on_message(move |cx, _: &Wanted| reopen::find(running.clone(), cx.app().proxy()));
+    // The Mac app is removed by moving it to the Trash, which is to end what runs from it, nobody asked.
+    struct Removed;
+    let proxy = app.proxy();
+    lithium_update::Installer::when_removed(move |_| {
+        let _ = proxy.send(Removed);
+    });
+    app.on_message(|cx, _: &Removed| cx.app().quit());
     let replaced = Rc::new(RefCell::new(None));
     app.on_message({
         let replaced = replaced.clone();

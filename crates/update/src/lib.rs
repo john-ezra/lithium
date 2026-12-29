@@ -2,6 +2,7 @@ mod components;
 mod launcher;
 mod mise;
 mod removal;
+mod removed;
 
 pub use components::{Components, channel};
 pub use launcher::LauncherEntry;

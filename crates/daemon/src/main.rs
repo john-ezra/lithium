@@ -123,6 +123,8 @@ fn main() -> ExitCode {
 
 fn run(login: bool, on_open: bool) -> ExitCode {
     #[cfg(unix)]
+    unblock_signals();
+    #[cfg(unix)]
     if on_open {
         // Leave the opening terminal's session before any agents inherit it. On restart we already lead ours.
         // SAFETY: these calls read or change only this process's session, with no pointers.
@@ -232,6 +234,7 @@ async fn daemon(restart: &mut bool) -> ExitCode {
         eprintln!("lithiumd: cannot watch for signals");
         return ExitCode::FAILURE;
     };
+    lithium_update::Installer::when_removed(lithiumd::end_with_app);
     let agents = Agents::new();
     // The bridge is this program, and runs in a thread's folder, so the socket is named from the root.
     let bridge =
@@ -274,6 +277,20 @@ async fn daemon(restart: &mut bool) -> ExitCode {
         ShutdownOutcome::Failed => ExitCode::FAILURE,
         // Returning would wait for the runtime's tasks, which are what has not ended.
         ShutdownOutcome::Now => std::process::exit(1),
+    }
+}
+
+/// A program starts with the signals blocked that were blocked on the thread that started it, and the desktop app
+/// starts the daemon from a thread of a macOS work queue, which blocks them all. Left so, no signal would ever stop
+/// the daemon, and everything it starts would inherit the same. Called before the daemon starts any thread.
+#[cfg(unix)]
+fn unblock_signals() {
+    // SAFETY: sigemptyset fills the set it is given, and pthread_sigmask reads that set and changes only which
+    // signals this thread blocks.
+    unsafe {
+        let mut none = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
     }
 }
 
