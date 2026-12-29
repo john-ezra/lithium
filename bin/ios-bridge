@@ -133,7 +133,9 @@ done
 cp "$lucide/LICENSE-LUCIDE" "$out/Notices/licenses/Lucide"
 
 # What iOS draws from the tap on the app's icon until the app itself draws: the mark on the window's ground, in the
-# library's own colors and at the size the app draws the mark. Info.plist names the two.
+# library's own colors and at the size the app draws the mark. Info.plist names the two. The alpha is written 1.000,
+# since a plain 1 compiles to 1 in 255, which iOS draws as black. iOS keeps the picture it draws from these until the
+# phone or simulator restarts, even where the app is deleted, so see a change on a simulator that has not had the app.
 mkdir "$catalog/LaunchGround.colorset" "$catalog/LaunchMark.imageset"
 cargo run --locked --quiet -p lithium-bridge --example launch > "$work/launch"
 grounds= marks=

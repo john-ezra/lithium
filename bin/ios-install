@@ -47,7 +47,7 @@ look() {
     count=$(plutil -extract result.devices raw "$work/devices")
     while [ "$at" -lt "$count" ]; do
         this=$at at=$((at + 1))
-        [ "$(told $this hardware.deviceType hardwareProperties.deviceType)" = iPhone ] || continue
+        [ "$(told $this hardware.productFamily hardwareProperties.deviceType)" = iPhone ] || continue
         [ "$(told $this hardware.fidelity hardwareProperties.reality)" = physical ] || continue
         name=$(told $this state.name deviceProperties.name)
         udid=$(told $this hardware.udid hardwareProperties.udid)
@@ -86,14 +86,20 @@ fi
 [ "$developer" = enabled ] || stop "Developer Mode is off on $phone. On the phone, turn it on in Settings >" \
     "Privacy & Security > Developer Mode, let it restart, unlock it, tap Enable, and run this again."
 unlocked() {
-    xcrun devicectl device info lockState --device "$id" --json-output "$work/lock" > /dev/null 2>&1 || return 0
+    xcrun devicectl device info lockState --device "$id" --timeout 20 --json-output "$work/lock" > /dev/null 2>&1 || return 0
     [ "$(plutil -extract result.passcodeRequired raw "$work/lock" 2> /dev/null)" != true ]
 }
 locked="$phone is locked. Unlock it, keep it unlocked until this is done, and run this again."
 unlocked || stop "$locked"
+# A phone left alone locks itself long before the app is built.
+await_unlocked() {
+    unlocked || echo "bin/ios-install: $phone has locked itself. Unlock it, and this goes on."
+    until unlocked; do sleep 2; done
+}
 
 echo "bin/ios-install: building Lithium for $phone, which takes a few minutes the first time"
 "$root/bin/ios-bridge"
+await_unlocked
 echo "bin/ios-install: signing for team $team. On its Apple Account, this registers $phone with Apple and makes the" \
     "development certificate and profile it needs, where there are none"
 xcodebuild -quiet -project Lithium.xcodeproj -scheme Lithium -configuration Release -derivedDataPath target/xcode \
@@ -108,6 +114,7 @@ xcodebuild -quiet -project Lithium.xcodeproj -scheme Lithium -configuration Rele
     stop "Xcode could not build or sign the app, as it says above."
 }
 app=target/xcode/Build/Products/Release-iphoneos/Lithium.app
+await_unlocked
 xcrun devicectl device install app --device "$id" "$app" > "$work/install" 2>&1 || {
     unlocked || stop "$locked"
     cat "$work/install" >&2
@@ -117,4 +124,4 @@ version=$(plutil -extract CFBundleShortVersionString raw "$app/Info.plist")
 # A development profile runs out, a week from now on a free account and a year on a paid one, and the app with it.
 until=$(security cms -D -i "$app/embedded.mobileprovision" 2> /dev/null | plutil -extract ExpirationDate raw - \
     2> /dev/null) || until=
-echo "bin/ios-install: Lithium $version is on $phone.${until:+ It opens until ${until%T*}. Running this again renews it.}"
+echo "bin/ios-install: Lithium $version is on $phone.${until:+ It opens until ${until%T*}. Run this again then to renew it.}"
