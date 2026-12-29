@@ -23,6 +23,9 @@ pub(super) struct Folding {
     visibility: Visibility,
     /// What the mode in force leaves out.
     left_out: HashSet<ItemId>,
+    /// The replies and thoughts still being written that had something to show. The layout asks no more of their text
+    /// than that, so more of it moves nothing.
+    flowing: HashSet<ItemId>,
     /// Whether Zen is in force in the last layout, accounting for Find.
     zen: bool,
     /// By the message each shows under.
@@ -54,6 +57,7 @@ impl Folding {
         self.folded_cards.clear();
         self.delegations.clear();
         self.left_out.clear();
+        self.flowing.clear();
     }
 
     pub(super) fn reserve(&mut self, app: &App, column: &View, item: &Item) {
@@ -62,6 +66,10 @@ impl Folding {
             column.add(&under);
             self.under.insert(item.id, under);
         }
+    }
+
+    pub(super) fn flows(&self, item: &Item) -> bool {
+        item.state == ItemState::Open && self.flowing.contains(&item.id)
     }
 
     pub(super) fn left_out(&self) -> &HashSet<ItemId> {
@@ -190,8 +198,15 @@ impl Conversation {
     /// the items whose place changed.
     pub(super) fn lay_out(&mut self, app: &App) {
         let visibility = self.in_force();
+        let thread = self.thread.read();
         let steps::Layout { folds, runs, delegations, left_out } =
-            steps::layout(&self.thread.read(), &self.folding.opened_folds, visibility);
+            steps::layout(&thread, &self.folding.opened_folds, visibility);
+        let flowing = thread.items.iter().filter(|item| {
+            item.state == ItemState::Open
+                && matches!(item.kind, ItemKind::AssistantText | ItemKind::Thinking)
+                && steps::shows(item)
+        });
+        self.folding.flowing = flowing.map(|item| item.id).collect();
         let held = self.place_held(&folds);
         let came_or_went: Vec<ItemId> = (self.folding.delegations.keys())
             .filter(|id| !delegations.contains_key(id))
@@ -384,8 +399,10 @@ impl Conversation {
             }
         }
         self.folding.runs = runs;
+        let thread = self.thread.read();
+        let requests = OpenRequests::of(&thread);
         for id in redrawn {
-            self.draw_item(app, id);
+            self.draw_item(app, id, &requests);
         }
         for step in regathered {
             self.hang_pictures(app, step);

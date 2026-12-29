@@ -326,7 +326,7 @@ impl Conversation {
         }
         for found in dedup(finding.matches.iter().map(|found| found.item).collect()) {
             if let (Some(Message::Plain(text)), Some(item)) =
-                (self.items.message(found), item(&self.thread.read(), found))
+                (self.items.message(found), self.items.item(&self.thread.read(), found))
             {
                 text.set_text(shown_text(item).into_owned());
             }
@@ -352,7 +352,7 @@ impl Conversation {
 
     fn mark_found(&self, id: ItemId) {
         let thread = self.thread.read();
-        let (Some(finding), Some(item)) = (&self.replies.finding, item(&thread, id)) else { return };
+        let (Some(finding), Some(item)) = (&self.replies.finding, self.items.item(&thread, id)) else { return };
         match self.items.message(id) {
             Some(Message::Plain(text)) => {
                 let marking = finding.marking.borrow();
@@ -392,7 +392,7 @@ impl Conversation {
             return Some(self.folding.fold_line(under)?.rect().screen_y - top);
         }
         let thread = self.thread.read();
-        let item = item(&thread, found.item)?;
+        let item = self.items.item(&thread, found.item)?;
         match self.items.message(found.item)? {
             Message::Plain(text) => {
                 let rect = text.rect();

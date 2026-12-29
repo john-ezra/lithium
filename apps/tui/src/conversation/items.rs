@@ -128,23 +128,25 @@ impl Items {
 
 impl Conversation {
     pub(super) fn add_items(&mut self, app: &App, thread: &Thread) {
+        let requests = OpenRequests::of(thread);
+        let mut coming = self.coming_cards(thread);
         // A task started before the first turn has no preceding item, even on replay.
-        self.add_cards(app);
+        self.add_cards(app, coming.remove(&None));
         while let Some(item) = thread.items.get(self.items.displays.len()) {
             let (id, shown) = (item.id, self.way_to_show(app, thread, item));
             self.folding.reserve(app, &self.column, item);
             self.items.at.insert(id, self.items.displays.len());
             self.items.displays.push(shown);
-            self.draw(app, id);
-            self.add_cards(app);
+            self.draw_with(app, id, &requests);
+            self.add_cards(app, coming.remove(&Some(id)));
         }
     }
 
     fn way_to_show(&self, app: &App, thread: &Thread, item: &Item) -> ItemDisplay {
         let theme = self.theme(app);
         if let Some(call) = item.request.as_ref().and_then(|request| request.call)
-            && let Some(ItemDisplay::Own { body: Body::Step(step), .. }) = self.items.display(call)
-            && step.thought.is_none()
+            && let Some(ItemDisplay::Own { body: Body::Step(_), .. }) = self.items.display(call)
+            && self.items.item(thread, call).is_some_and(|call| call.kind != ItemKind::Thinking)
         {
             return ItemDisplay::Through(call);
         }
@@ -158,18 +160,24 @@ impl Conversation {
         ItemDisplay::Own { column, body, attached: 0, gallery: None }
     }
 
-    pub(super) fn draw_item(&mut self, app: &App, id: ItemId) {
+    pub(super) fn draw_item(&mut self, app: &App, id: ItemId, requests: &OpenRequests) {
         let theme = self.theme(app);
-        let (thread, theme, room) = (&self.thread.read(), &theme, self.step_room(id));
+        let (theme, room) = (&theme, self.step_room(id));
         let picture_room = self.picture_room();
-        let Some(item) = item(thread, id) else { return };
+        let Some(item) = self.items.item(requests.thread, id) else { return };
         if let Some(skills) = self.skills.get_mut() {
             skills.observe(item);
         }
         let Some(at) = self.items.position(id) else { return };
         let display = &mut self.items.displays[at];
-        let drawing =
-            Drawing { room, thread, marked: self.marked, opened: &self.items.opened, contents: &self.contents, theme };
+        let drawing = Drawing {
+            room,
+            requests,
+            marked: self.marked,
+            opened: &self.items.opened,
+            contents: &self.contents,
+            theme,
+        };
         let hung = display.update(app, item, &drawing, &mut self.pictures, picture_room, &self.steps);
         for (hangs, hung) in hung {
             self.choosable(app, hangs, hung);
@@ -188,19 +196,12 @@ impl Conversation {
         let thread = &self.thread.read();
         let mut drawing = Drawing {
             room: 0,
-            thread,
+            requests: &OpenRequests::of(thread),
             marked: self.marked,
             opened: &self.items.opened,
             contents: &self.contents,
             theme: &theme,
         };
-        let asking = asking(thread).map(|request| request.id);
-        let mut open: HashMap<ItemId, &Item> = HashMap::new();
-        for item in thread.items.iter().filter(|item| item.state == ItemState::Open) {
-            if let Some(call) = item.request.as_ref().and_then(|request| request.call) {
-                open.entry(call).or_insert(item);
-            }
-        }
         for item in &thread.items {
             if let Some(ItemDisplay::Own {
                 body: body @ (Body::Step(_) | Body::Request { .. } | Body::Question { .. }),
@@ -208,7 +209,7 @@ impl Conversation {
             }) = self.items.display(item.id)
             {
                 drawing.room = self.step_room(item.id);
-                draw_rows(body, app, item, open.get(&item.id).copied(), asking, &drawing);
+                draw_rows(body, app, item, &drawing);
             }
         }
     }
@@ -333,7 +334,7 @@ impl Conversation {
         self.items.opened.insert(call);
         let thread = self.thread.clone();
         let thread = thread.read();
-        let held = item(&thread, call);
+        let held = self.items.item(&thread, call);
         let given = held.and_then(|held| held.input.as_ref()).and_then(Input::attachment);
         let attachments = held.map(|held| held.attachments.as_slice()).unwrap_or_default();
         for attachment in given.into_iter().chain(attachments) {
@@ -367,7 +368,7 @@ impl Conversation {
             .opened
             .iter()
             .copied()
-            .filter(|call| item(&self.thread.read(), *call).is_some_and(holds))
+            .filter(|call| self.items.item(&self.thread.read(), *call).is_some_and(holds))
             .collect();
         // What a call opened was waiting for comes after the frame that held its line, so its line is held again,
         // unless the user has since gone where it is out of sight.
@@ -385,7 +386,7 @@ impl Conversation {
 struct Step {
     view: View,
     lines: Lines,
-    /// None for a call.
+    /// What a thought holds whole, once it has been opened: a thread may hold thousands, of which few ever are.
     thought: Option<Thought>,
 }
 
@@ -394,6 +395,24 @@ struct Thought {
     whole: View,
     markdown: Markdown,
     held: usize,
+}
+
+impl Thought {
+    fn new(app: &App, theme: &Theme) -> Self {
+        let muted = theme.muted;
+        let markdown = Markdown::new(app).syntax_theme(theme::syntax());
+        markdown.colors(MarkdownColors { text: muted, heading: muted, emphasis: muted, ..said_colors(theme) });
+        let whole = View::new(app).padding_edge(Edge::Left, GLANCE_INDENT).child(&markdown);
+        Self { whole, markdown, held: 0 }
+    }
+
+    fn read(&mut self, item: &Item) {
+        if let Some(new) = item.text.get(self.held..).filter(|new| !new.is_empty()) {
+            self.markdown.append(new);
+            self.held = item.text.len();
+        }
+        self.markdown.streaming(item.state == ItemState::Open);
+    }
 }
 
 enum ItemDisplay {
@@ -422,7 +441,7 @@ impl Body {
     fn shows(&self, item: &Item) -> bool {
         match self {
             Body::Markdown(..) => !item.text.trim().is_empty() || !item.attachments.is_empty(),
-            Body::Step(Step { thought: Some(_), .. }) => !item.text.trim().is_empty(),
+            Body::Step(_) if item.kind == ItemKind::Thinking => !item.text.trim().is_empty(),
             Body::Step(_) if item.kind == ItemKind::Todos => !item.todos.is_empty(),
             Body::Plain(_) => !shown_text(item).is_empty() || !item.attachments.is_empty(),
             Body::Note(_)
@@ -492,21 +511,8 @@ impl Body {
             ItemKind::ToolCall | ItemKind::Thinking | ItemKind::Todos | ItemKind::Setup => {
                 let view = View::new(app).column();
                 let lines = Lines::new(app, &view);
-                let thought = (item.kind == ItemKind::Thinking).then(|| {
-                    let markdown = Markdown::new(app).syntax_theme(theme::syntax());
-                    let muted = theme.muted;
-                    markdown.colors(MarkdownColors {
-                        text: muted,
-                        heading: muted,
-                        emphasis: muted,
-                        ..said_colors(theme)
-                    });
-                    let whole = View::new(app).padding_edge(Edge::Left, GLANCE_INDENT).child(&markdown).visible(false);
-                    view.add(&whole);
-                    Thought { whole, markdown, held: 0 }
-                });
                 column.add(&view);
-                Body::Step(Step { view, lines, thought })
+                Body::Step(Step { view, lines, thought: None })
             }
             ItemKind::PermissionRequest => {
                 let inside = View::new(app).column();
@@ -553,7 +559,7 @@ impl ItemDisplay {
         steps: &Window<Mark>,
     ) -> Vec<(Hangs, Range<usize>)> {
         let Self::Own { column, body, attached, gallery } = self else { return Vec::new() };
-        let Drawing { thread, theme, room, .. } = *drawing;
+        let Drawing { requests: OpenRequests { thread, .. }, theme, room, .. } = *drawing;
         let id = item.id;
         let mut hung = Vec::new();
         match body {
@@ -603,15 +609,18 @@ impl ItemDisplay {
                 }
             }
             Body::Step(_) | Body::Request { .. } | Body::Question { .. } => {
-                if let Body::Step(Step { thought: Some(Thought { markdown, held, .. }), .. }) = body {
-                    if let Some(new) = item.text.get(*held..).filter(|new| !new.is_empty()) {
-                        markdown.append(new);
-                    }
-                    *held = item.text.len();
-                    markdown.streaming(item.state == ItemState::Open);
+                if let Body::Step(Step { view, thought, .. }) = body
+                    && item.kind == ItemKind::Thinking
+                    && drawing.opened.contains(&id)
+                {
+                    let thought = thought.get_or_insert_with(|| {
+                        let thought = Thought::new(app, theme);
+                        view.add(&thought.whole);
+                        thought
+                    });
+                    thought.read(item);
                 }
-                let asking = asking(thread).map(|request| request.id);
-                draw_rows(body, app, item, open_request_about(thread, id), asking, drawing);
+                draw_rows(body, app, item, drawing);
             }
         }
         if let Body::Plain(_) | Body::Markdown(..) = body {
@@ -641,27 +650,61 @@ impl ItemDisplay {
     }
 }
 
-struct Drawing<'a> {
+struct Drawing<'a, 't> {
     room: usize,
-    thread: &'a Thread,
+    requests: &'a OpenRequests<'t>,
     marked: Option<Mark>,
     opened: &'a HashSet<ItemId>,
     contents: &'a HashMap<ContentHash, FetchState>,
     theme: &'a Theme,
 }
 
-/// `open` is the oldest request still open about it.
-fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, asking: Option<ItemId>, drawing: &Drawing) {
-    let Drawing { room, theme, .. } = *drawing;
+/// The requests still open in a thread, looked for once however many items are drawn, and only if one drawn may show
+/// one.
+pub(super) struct OpenRequests<'a> {
+    thread: &'a Thread,
+    open: OnceCell<HashMap<ItemId, &'a Item>>,
+    asking: OnceCell<Option<ItemId>>,
+}
+
+impl<'a> OpenRequests<'a> {
+    pub(super) fn of(thread: &'a Thread) -> Self {
+        Self { thread, open: OnceCell::new(), asking: OnceCell::new() }
+    }
+
+    /// The oldest still open about the call.
+    fn about(&self, call: ItemId) -> Option<&'a Item> {
+        let open = self.open.get_or_init(|| {
+            let mut open = HashMap::new();
+            for item in self.thread.items.iter().filter(|item| item.state == ItemState::Open) {
+                if let Some(call) = item.request.as_ref().and_then(|request| request.call) {
+                    open.entry(call).or_insert(item);
+                }
+            }
+            open
+        });
+        open.get(&call).copied()
+    }
+
+    /// Whether this is the request the thread asks now.
+    fn asks(&self, request: ItemId) -> bool {
+        *self.asking.get_or_init(|| asking(self.thread).map(|request| request.id)) == Some(request)
+    }
+}
+
+fn draw_rows(body: &Body, app: &App, item: &Item, drawing: &Drawing) {
+    let Drawing { room, requests, theme, .. } = *drawing;
     match body {
         Body::Step(Step { lines, thought, .. }) => {
             let chosen = drawing.marked == Some(Mark::Step(item.id));
             lines.row.bg(if chosen { theme.highlight_bg } else { Color::TRANSPARENT });
             let room = lines.choose(room, chosen);
             let opened = drawing.opened.contains(&item.id);
-            if let Some(thought) = thought {
+            if item.kind == ItemKind::Thinking {
                 lines.show(app, room, THOUGHT.fg(theme.muted), &steps::opening(&item.text), "", true);
-                thought.whole.visible(opened);
+                if let Some(thought) = thought {
+                    thought.whole.visible(opened);
+                }
                 return;
             }
             if item.kind == ItemKind::Todos {
@@ -672,7 +715,7 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, asking: O
                 draw_setup(lines, app, room, item, opened, drawing);
                 return;
             }
-            let Some(request) = open else {
+            let Some(request) = requests.about(item.id) else {
                 let output = if item.state == ItemState::Failed { theme.error } else { theme.muted };
                 if opened {
                     lines.show_whole(app, room, call_mark(item.state, theme), &item.text);
@@ -684,15 +727,15 @@ fn draw_rows(body: &Body, app: &App, item: &Item, open: Option<&Item>, asking: O
                 }
                 return;
             };
-            lines.show_request(app, room, request, asking == Some(request.id), theme);
+            lines.show_request(app, room, request, requests.asks(request.id), theme);
         }
         Body::Request { line, lines } => {
-            let asks = asking == Some(item.id);
+            let asks = requests.asks(item.id);
             line.border_color(if asks { theme.warning } else { theme.muted });
             lines.show_request(app, room.saturating_sub(QUOTED), item, asks, theme);
         }
         Body::Question { line, rows } => {
-            let asks = asking == Some(item.id);
+            let asks = requests.asks(item.id);
             line.border_color(if asks { theme.warning } else { theme.muted });
             rows.set_text(questions_shown(app, room.saturating_sub(QUOTED), item, asks, theme));
         }
@@ -721,7 +764,7 @@ fn draw_setup(lines: &Lines, app: &App, room: usize, item: &Item, opened: bool, 
     let (under, color): (Vec<String>, Color) = match item.state {
         ItemState::Open => {
             lines.show(app, room, mark, &line, "running", false);
-            let printed = drawing.thread.setup_printed.iter().map(|printed| printable(printed));
+            let printed = drawing.requests.thread.setup_printed.iter().map(|printed| printable(printed));
             (printed.filter(|printed| !printed.trim().is_empty()).collect(), theme.muted)
         }
         // The end of what a failed setup printed. Where that was kept apart, the daemon gives its end with why it
@@ -786,7 +829,7 @@ impl Lines {
         let given = item
             .input
             .as_ref()
-            .map(|given| input::lines(given, &drawing.thread.folder, |held_in| held("input", held_in)));
+            .map(|given| input::lines(given, &drawing.requests.thread.folder, |held_in| held("input", held_in)));
         for input::Line { muted, rest } in given.into_iter().flatten() {
             let (muted, rest) = (printable(&muted), printable(&rest));
             for (row, broken) in broken(app, &format!("{muted}{rest}"), room).into_iter().enumerate() {
@@ -915,13 +958,6 @@ fn glance(attachment: &Attachment) -> Vec<String> {
         None => {}
     }
     glance
-}
-
-fn open_request_about(thread: &Thread, call: ItemId) -> Option<&Item> {
-    let after = thread.items.iter().rposition(|item| item.id == call)?;
-    thread.items[after + 1..].iter().find(|item| {
-        item.state == ItemState::Open && item.request.as_ref().is_some_and(|request| request.call == Some(call))
-    })
 }
 
 impl Said {
