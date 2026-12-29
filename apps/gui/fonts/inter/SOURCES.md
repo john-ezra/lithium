@@ -17,7 +17,7 @@ The desktop and iPhone apps normally carry the five Inter files listed in [inter
 
 ## Why these files
 
-Inter uses weights 400, 500 and 600. Regular and semibold also have italic faces, so a reply can set strong text in italics. The Future uses Regular (400) for text, Medium (500) for labels and selected rows, Bold (700) for headings and Black (900) for strong emphasis. The Regular, Bold and Black weights have matching italics.
+Inter uses weights 400, 500 and 600. Regular and semibold also have italic faces, so a reply can set strong text in italics. The Future uses Regular (400) for text, Medium (500) for the interface and Bold (700) for headlines and strong emphasis. Regular and Bold have matching italics.
 
 The release also carries Inter as one variable font for each of upright and italic. GPUI's text system on Linux loads a variable font at its regular weight alone, so every weight asked of it is drawn the same, which is why the app carries the static files instead.
 

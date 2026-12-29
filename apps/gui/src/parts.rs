@@ -146,7 +146,8 @@ pub fn aside(text: impl Into<SharedString>, cx: &App) -> Div {
 
 /// How wide [`aside`] draws those words on one line.
 pub fn aside_wide(text: &str, window: &Window, cx: &App) -> Pixels {
-    let run = TextRun { len: text.len(), font: font(Look::global(cx).sans.clone()), ..TextRun::default() };
+    let font = gpui::Font { weight: look::INTERFACE, ..font(Look::global(cx).sans.clone()) };
+    let run = TextRun { len: text.len(), font, ..TextRun::default() };
     window.text_system().shape_line(text.to_owned().into(), SMALL, &[run], None).width
 }
 
@@ -207,8 +208,11 @@ pub fn button(lit: impl Into<Lit>, cx: &App) -> Div {
         .text_size(SMALL)
         .whitespace_nowrap();
     let ink = colors.foreground;
-    let button = match lit.into() {
-        Lit::Marked => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill).font_weight(STRONG),
+    let lit = lit.into();
+    let weight = if !cfg!(the_future) && lit == Lit::Marked { STRONG } else { look::INTERFACE };
+    let button = button.font_weight(weight);
+    let button = match lit {
+        Lit::Marked => button.border_color(colors.fill).bg(colors.fill).text_color(colors.on_fill),
         // Its edge is left clear, since a second coat of a thinned fill would show as a line about it.
         Lit::Chosen => button.border_color(gpui::transparent_black()).bg(colors.fill.opacity(IN_FORCE)).text_color(ink),
         Lit::No => button.border_color(tones.edge).text_color(ink).hover(|button| button.bg(tones.hover)),

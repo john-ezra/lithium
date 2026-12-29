@@ -5,7 +5,7 @@ use super::Request;
 use crate::feature::Ask;
 use crate::features::message_box::inset;
 use crate::keys::Command;
-use crate::look::{EMPHASIS, HAIRLINE, LINE, Look, MARGIN, ROW, SMALL, TEXT, TITLE_WEIGHT, UNIT, one_line, round};
+use crate::look::{EMPHASIS, HAIRLINE, LINE, Look, MARGIN, ROW, SMALL, TEXT, UNIT, one_line, round};
 use crate::parts::{self, Edge, Icon, Lit};
 use crate::preferences;
 use gpui::{
@@ -104,7 +104,7 @@ fn approval_drawn(
             parts::buttons(labels, approval.selected, clicked, cx).into_any_element()
         }
     };
-    let title = div().line_height(LINE).font_weight(TITLE_WEIGHT).child(title);
+    let title = div().line_height(LINE).font_weight(EMPHASIS).child(title);
     div().flex().flex_col().gap(UNIT * 3.).child(title).children(details).child(answers)
 }
 
@@ -124,7 +124,7 @@ fn question_drawn(
     let asker = review.asker(asking).map(|asker| one_line(&asker)).filter(|asker| !asker.is_empty());
     let heading = heading(call, questions, asker, cx);
     let shown = call.question(questions);
-    let title = shown.map(|question| div().line_height(LINE).font_weight(TITLE_WEIGHT).child(question.text.clone()));
+    let title = shown.map(|question| div().line_height(LINE).font_weight(EMPHASIS).child(question.text.clone()));
     let rows: Vec<AnyElement> = match shown {
         Some(question) => choices(request, call, question, cx),
         None => answered(call, questions, cx),

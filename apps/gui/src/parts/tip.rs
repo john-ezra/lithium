@@ -2,7 +2,7 @@
 //! keeps the word here, so that nothing is told by a drawing alone.
 
 use super::float;
-use crate::look::{LINE, Look, SMALL, UNIT, round};
+use crate::look::{INTERFACE, LINE, Look, SMALL, UNIT, round};
 use gpui::{AnyView, App, AppContext, Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div};
 
 struct Tip {
@@ -18,6 +18,7 @@ impl Render for Tip {
             .px(UNIT * 2.)
             .py(UNIT)
             .font_family(sans)
+            .font_weight(INTERFACE)
             .text_size(SMALL)
             .line_height(LINE)
             .text_color(ink)
