@@ -46,7 +46,7 @@ impl Client {
         let link = runtime.block_on(Link::connect(&places.socket())).unwrap();
         let (wake, woken) = channel();
         let inbox = Inbox::new(Arc::new(Woken(Mutex::new(wake))));
-        let mut links = Links::new(runtime, places.socket(), Arc::new(inbox.clone()));
+        let mut links = Links::new(runtime, (&places.socket()).into(), Arc::new(inbox.clone()));
         links.carry(Machine::HERE, link);
         let daemons = Daemons::new(Box::new(links), inbox, Machines::here_only());
         Self { daemons, woken, socket: places.socket() }

@@ -31,7 +31,13 @@ pub(crate) fn program() -> &'static str {
 }
 
 pub(crate) fn interface() -> &'static str {
-    if program() == "lithium-gui" { "desktop app" } else { "terminal interface" }
+    if cfg!(target_os = "ios") {
+        "app"
+    } else if program() == "lithium-gui" {
+        "desktop app"
+    } else {
+        "terminal interface"
+    }
 }
 
 pub(crate) fn changed(installed: &[PackageVersion]) -> bool {

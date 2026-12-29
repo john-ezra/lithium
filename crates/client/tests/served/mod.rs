@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use lithium_testing::TestFolder;
-use lithiumd::{Agents, Git, LocalSocket, Store, Terminals, TestAgent, serve};
+use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, TestAgent, serve};
 use std::convert::Infallible;
 use std::io;
 use std::path::PathBuf;
@@ -37,6 +37,10 @@ impl Places {
     }
 }
 
+pub fn test_agent() -> Agents {
+    Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::from_millis(1))))
+}
+
 /// In a runtime of its own, so that stopping it ends its connections as the end of its process would.
 pub struct Daemon {
     runtime: Runtime,
@@ -48,11 +52,14 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(places: &Places) -> Self {
-        let agents = Agents::new().register("test", |_, _| Box::new(TestAgent::new(Duration::from_millis(1))));
-        Self::with_agents(places, agents)
+        Self::with_agents(places, test_agent())
     }
 
     pub fn with_agents(places: &Places, agents: Agents) -> Self {
+        Self::listening(places, agents, Vec::new())
+    }
+
+    pub fn listening(places: &Places, agents: Agents, listen: Vec<ListenAddress>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let store = Store::open(&places.folder.path().join("lithium")).unwrap();
         let socket = runtime.block_on(async { LocalSocket::bind(&places.socket()) }).unwrap();
@@ -60,7 +67,7 @@ impl Daemon {
         let home = places.folder.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let terminals = Terminals::with_shell(lithium_testing::shell(&home, ""));
-        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), Vec::new()));
+        let serving = runtime.spawn(serve(socket, store.clone(), agents, git.clone(), terminals.clone(), listen));
         Self { runtime, store, git, terminals, serving }
     }
 

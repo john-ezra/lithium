@@ -18,7 +18,7 @@ pub fn word(machine: Machine, outage: Outage, updating: bool, reopens: bool) -> 
         Outage::Newer if reopens && machine == Machine::HERE => ("reopening", Tone::Muted),
         Outage::Older | Outage::Newer => ("needs update", Tone::Warning),
         Outage::Untried | Outage::Retrying => ("reconnecting", Tone::Error),
-        Outage::Refused => ("disconnected", Tone::Error),
+        Outage::Refused | Outage::Removed => ("disconnected", Tone::Error),
     }
 }
 
@@ -27,7 +27,7 @@ pub fn apart(name: &str, outage: Outage) -> Option<String> {
     match outage {
         Outage::Older => Some(format!("Update the daemon on {name} to continue")),
         Outage::Newer => Some(format!("Update the {} here to connect to {name}", crate::reopen::interface())),
-        Outage::Untried | Outage::Retrying | Outage::Refused => None,
+        Outage::Untried | Outage::Retrying | Outage::Refused | Outage::Removed => None,
     }
 }
 
@@ -65,6 +65,7 @@ impl Down<'_> {
                 "No link to the daemon: {reason}. Reconnecting; until then nothing is sent, and what you type stays in \
                  the box."
             ),
+            Outage::Removed => format!("{reason}. What you type stays in the box."),
             Outage::Newer | Outage::Refused => format!(
                 "No link to the daemon, and lithium will not reconnect: {reason}. Nothing is sent, and what you type \
                  stays in the box."

@@ -1,7 +1,7 @@
 //! Both transports send a description over an authenticated connection. A preview ends
 //! there. Confirmation opens a fresh connection and checks the description before admission.
 use super::approval::Invitation;
-use super::exchange::{receive, send};
+use super::noise::{receive, send};
 use super::pairing::{Agreement, Consent, Contact};
 use super::reachable::PreparedPairing;
 use super::roster::MemberName;
@@ -145,7 +145,7 @@ impl Machines {
         let source = stream.peer_addr()?.ip().to_canonical();
         peer.at = port.map(|port| SocketAddr::new(source, port));
         if let Some((psk, _)) = code
-            && !self.consume_code(&psk)
+            && self.consume_code(&psk).is_none()
         {
             return Ok(());
         }

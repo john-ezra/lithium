@@ -725,6 +725,7 @@ dependencies = [
  "jiff 1.0.3",
  "lithium-local",
  "lithium-protocol",
+ "lithium-remote",
  "lithium-testing",
  "lithium-update",
  "lithiumd",
@@ -772,6 +773,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lithium-remote"
+version = "0.0.0"
+dependencies = [
+ "lithium-protocol",
+ "qrcode",
+ "serde",
+ "sha2",
+ "snow",
+ "tokio",
+]
+
+[[package]]
 name = "lithium-testing"
 version = "0.0.0"
 dependencies = [
@@ -804,6 +817,7 @@ dependencies = [
  "libc",
  "lithium-local",
  "lithium-protocol",
+ "lithium-remote",
  "lithium-testing",
  "lithium-update",
  "ring",
@@ -952,6 +966,12 @@ dependencies = [
  "memchr",
  "unicase",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quote"

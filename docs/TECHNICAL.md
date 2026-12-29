@@ -697,6 +697,9 @@ lithium pair --lan (on | off)
 lithium pair --revoke <number>
 lithium pair (--switch-off | --switch-on) <name>
 lithium pair --forget <name>
+lithium pair --phone <name>
+lithium pair --phones
+lithium pair --forget-phone <name>
 ```
 
 One full machine is the hub. It alone decides who is a member and what kind each machine is, and publishes shared preferences, project metadata, and thread summaries. Full conversations, attachments, worktrees, terminals, and provider sessions stay on the owning machine. The hub arranges a direct connection when one machine first needs another. Threads, terminals, delegated tasks and private file transfers share that connection. A full member uses it to delegate, follow, and stop tasks on a Worker. The hub arranges no connection for a Worker. A Worker reaches the hub alone, and on a connection a full member opened to it, it can only fetch the private files a full member chose for its checkout. If the hub goes offline, existing connections remain available, including for follow-ups after a task ends. New connections and reconnections need the hub. When upgrading from a version that opens a separate connection for each task, update all machines in the group. Earlier versions cannot use shared work connections. No machine takes over automatically.
@@ -753,6 +756,14 @@ Listening addresses:
 
 If pairing fails, check four things: `lithiumd` is running on both machines, firewalls allow TCP port `7300` or the address under **This machine > Connection & startup**, the hub is reachable, and both machines run compatible versions on the same channel under **Settings > Group > Group updates**.
 
+### Pairing a phone
+
+`lithium pair --phone <name>` prints a link for a phone to open, and in a terminal the same link as a QR code. It works once, for five minutes, and `lithium pair --revoke <number>` takes it back sooner. Creating it lets the machine accept connections, as an invitation for a machine does, and the phone must be able to reach one of the machine's [listening addresses](#how-a-machine-can-be-reached). A machine's link cannot pair a phone, and a phone's cannot pair a machine. On a headless machine, use `lithiumd pair` with the same options.
+
+A phone runs no daemon and is not a member of the group. It connects to the one machine it paired with, and reaches the others through it. There it can work with threads, projects, files and terminals as an app on that machine can. It cannot pair or remove anything, change machine roles or settings, manage accounts, skills or updates, or stop the daemon. The machine it is paired with enforces this, for itself and for the machines behind it.
+
+`lithium pair --phones` lists the phones paired with this machine. `lithium pair --forget-phone <name>` removes one, ends its connection at once and has the phone say so when it next connects. Work the phone started keeps running. Pair only your own phone: one that can run agents and terminals can do anything you can from a shell on those machines. If a phone is lost, also check `lithium pair --list` for machines and unused codes you did not add.
+
 ### Moving or replacing the hub
 
 - **Planned move.** On the current hub, choose **Transfer hub** in **Settings > Group > Members & roles** or run `lithiumd pair --move-hub <name>`. Keep both hubs online with members switched on, and repeat the command if interrupted.
@@ -762,13 +773,14 @@ If pairing fails, check four things: `lithiumd` is running on both machines, fir
 
 ### Layout
 
-The main Cargo workspace contains eight crates. `apps/gui` is a separate workspace so its newer Rust requirement stays isolated from the rest.
+The main Cargo workspace contains nine crates. `apps/gui` is a separate workspace so its newer Rust requirement stays isolated from the rest.
 
 | Path | Package | Role |
 | --- | --- | --- |
 | `crates/daemon` | `lithiumd` | Daemon binary: providers (`claude`, `codex`, `antigravity`), MCP tools, storage, terminals, Git, Linear, pairing, and service management. |
 | `crates/protocol` | `lithium-protocol` | Line-delimited JSON protocol types shared by daemon and clients, with no I/O. |
 | `crates/local` | `lithium-local` | Local socket path resolution, connection setup, and OS peer credential checks. |
+| `crates/remote` | `lithium-remote` | The encrypted connection between machines, and between a phone and its machine: handshakes, streams, dialing and pairing a phone. Shared by the daemon and the client library, with no local sockets and no programs started. |
 | `crates/client` | `lithium-client` | Shared client logic for connections, state snapshots, commands, key routing, pane layout, search, settings, and reopening. |
 | `crates/update` | `lithium-update` | Detects install script vs mise ownership, plans and applies updates, and removes unused versions. |
 | `crates/reach` | `lithium-reach` | Runtime filesystem and network watcher used by `bin/check` and `bin/check-gui`; rules live in `crates/reach/src/allowed.rs`. |

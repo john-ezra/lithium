@@ -7,7 +7,7 @@ use super::thread::{OfThread, Standing};
 use super::{Notice, Observer, Outcome, StartFailed, Ticket};
 use crate::daemons::{self, Daemons, ThreadCopy};
 use crate::inbox::{Inbox, Waker};
-use crate::link::{Link, Links, Outage};
+use crate::link::{Link, Links, Outage, Route};
 use crate::machine::{Machine, Machines, ThreadAt};
 use crate::reopen::Typed;
 use crate::response::Response;
@@ -17,7 +17,6 @@ use crate::revision::Revision;
 use crate::unsent::Draft;
 use lithium_protocol::SendId;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -145,7 +144,7 @@ impl Waker for Woken {
 
 /// Of the start: the links made, the group listed, and the first snapshot published, or why not.
 pub(super) fn start(
-    socket: PathBuf,
+    route: Route,
     on: Option<String>,
     observer: Box<dyn Observer>,
     typed: Typed,
@@ -155,19 +154,19 @@ pub(super) fn start(
     let failed = |error: &dyn std::fmt::Display| StartFailed { reason: error.to_string(), outage: Outage::Retrying };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build();
     let runtime = runtime.map_err(|error| failed(&error))?;
-    let link = crate::startup::connect(&runtime, &socket, on.as_deref())?;
-    let machines = runtime.block_on(Machines::of_group(&socket)).map_err(|error| failed(&error))?;
+    let link = crate::startup::connect(&runtime, &route, on.as_deref())?;
+    let machines = runtime.block_on(Machines::of_group(&route)).map_err(|error| failed(&error))?;
     let named = match &on {
         Some(name) => machines.member(name).map_err(|error| failed(&error))?,
         None => Machine::HERE,
     };
     let mut made = Vec::new();
     if named != Machine::HERE {
-        made.push((Machine::HERE, runtime.block_on(Link::connect(&socket)).map_err(|error| failed(&error))?));
+        made.push((Machine::HERE, runtime.block_on(Link::connect(route.clone())).map_err(|error| failed(&error))?));
     }
     made.push((named, link));
     let inbox = Inbox::new(Arc::new(Woken(posts)));
-    let mut links = Links::new(runtime, socket, Arc::new(inbox.clone()));
+    let mut links = Links::new(runtime, route, Arc::new(inbox.clone()));
     for (machine, link) in made {
         links.carry(machine, link);
     }

@@ -90,6 +90,7 @@ pub use tools::{Bridge, MODE as TOOLS_MODE, Tools, bridge};
 pub use uninstall::{COMMAND as UNINSTALL_COMMAND, command as uninstall};
 pub use writer::{WriteFn, WriteFuture, WriteInput, claude as claude_writer, codex as codex_writer};
 
+use connection::Caller;
 use daemon::Daemon;
 use std::convert::Infallible;
 use std::io;
@@ -138,7 +139,7 @@ pub async fn serve(
             accepted = socket.accept() => match accepted {
                 Ok(stream) => {
                     let daemon = daemon.clone();
-                    client(async move { connection::serve(stream, &daemon).await });
+                    client(async move { connection::serve(stream, &daemon, Caller::Local).await });
                 }
                 Err(error) => {
                     eprintln!("lithiumd: accepting a client failed: {error}");

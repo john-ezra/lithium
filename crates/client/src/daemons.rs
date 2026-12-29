@@ -1123,8 +1123,10 @@ impl Daemons {
 
     fn went(&mut self, machine: Machine, name: &str) -> Gone {
         self.transport.get_mut().unlink(machine);
-        let disconnected =
-            Disconnected { reason: format!("this machine no longer reaches {name}"), outage: Outage::Refused };
+        let disconnected = Disconnected {
+            reason: format!("{} no longer reaches {name}", self.machines.name(Machine::HERE)),
+            outage: Outage::Refused,
+        };
         let dropped = self.disconnected(machine, disconnected.clone());
         self.list.change(|list| list.forget(machine));
         Gone { machine, disconnected, dropped }
@@ -2060,7 +2062,10 @@ impl Daemons {
     pub fn down(&self, machine: Machine) -> Option<Disconnected> {
         if !self.machines.permits(machine) {
             return Some(Disconnected {
-                reason: "This machine cannot open work on other members.".into(),
+                reason: format!(
+                    "{} cannot open work on other members.",
+                    crate::search::capitalized(&self.machines.name(Machine::HERE))
+                ),
                 outage: Outage::Refused,
             });
         }

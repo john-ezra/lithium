@@ -3,12 +3,14 @@
 //! Either end opens streams on it, so what a machine may do is decided for each
 //! stream, by the kind the hub last gave its opener, and never by who made the connection.
 
+use super::dial::{self, Fault, LINKED_WITHIN};
 use super::kind::DENIED;
-use super::link::{self, Channel, Fault, LINKED_WITHIN, NoLink, StandingLink, Why};
+use super::link::{Channel, NoLink, StandingLink, Why};
 use super::management::{Managed, Management};
 use super::noise::{self, PrivateKey, PublicKey};
-use super::streams::Streams;
+use super::streams::{self, Streams};
 use super::{Machines, lock};
+use crate::connection::Caller;
 use lithium_protocol::machines::{HANDSHAKE_FRAME, LINK};
 use std::collections::HashMap;
 use std::io;
@@ -24,12 +26,11 @@ pub(super) const PROJECT: u8 = 2;
 
 pub(super) const READY: u8 = 1;
 const CROSSING: u8 = 2;
-const BETWEEN: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(super) struct Work {
     peers: Mutex<HashMap<PublicKey, Arc<Peer>>>,
-    incoming: OnceLock<mpsc::UnboundedSender<Channel>>,
+    pub(super) incoming: OnceLock<mpsc::UnboundedSender<Channel>>,
 }
 
 #[derive(Default)]
@@ -101,7 +102,7 @@ impl Machines {
         let roster = self.roster().map_err(|why| NoLink(Why::Unmade(why)))?;
         let key = roster.member(name).ok_or_else(unknown)?.0.key;
         match self.work_stream(key, THREADS).await {
-            Ok(stream) => Ok(Channel { stream, key }),
+            Ok(stream) => Ok(Channel { stream, key, phone: false }),
             // The dial, or a sync beside it, can be what tells this machine that it has left the group, and how the
             // dial then failed depends on which came first.
             Err(_) if !self.roster().is_ok_and(|roster| roster.is_member(&key)) => Err(unknown()),
@@ -270,13 +271,13 @@ impl Machines {
         standing.confirm();
         tokio::spawn(async move {
             let _standing = standing;
-            let (network, local) = tokio::io::duplex(BETWEEN);
-            let serve = |stream| incoming.send(Channel { stream, key }).map_err(|_| io::ErrorKind::BrokenPipe.into());
+            let serve = |stream| {
+                incoming.send(Channel { stream, key, phone: false }).map_err(|_| io::ErrorKind::BrokenPipe.into())
+            };
             tokio::select! {
                 _ = replaced.changed() => {}
                 _ = incoming.closed() => {}
-                _ = driver.run(local, serve) => {}
-                _ = link::transport(wire.socket, wire.transport, network) => {}
+                _ = streams::carry(driver, (wire.socket, wire.transport), serve) => {}
             }
         });
         Some(streams)
@@ -289,7 +290,7 @@ async fn handshake(
     key: &PublicKey,
     invitation: Option<[u8; 16]>,
 ) -> Result<Option<Wire>, Fault> {
-    let (mut socket, mut transport) = link::handshake(LINK, socket, own, key).await?;
+    let (mut socket, mut transport) = dial::handshake(LINK, socket, own, key).await?;
     let id = invitation.as_ref().map_or(&[][..], |i| &i[..]);
     noise::write_transport(&mut socket, &mut transport, id).await.map_err(Fault::Failed)?;
     match noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.map_err(Fault::Failed)?.as_slice() {
@@ -311,9 +312,12 @@ impl Channel {
     }
 
     pub(crate) async fn serve(mut self, daemon: &Arc<crate::daemon::Daemon>) -> io::Result<()> {
+        if self.phone {
+            return crate::connection::serve(self.stream, daemon, Caller::Phone).await;
+        }
         let machines = &daemon.machines;
         match self.admitted(machines).await? {
-            Some(THREADS) => crate::connection::serve_linked(self.stream, daemon).await,
+            Some(THREADS) => crate::connection::serve(self.stream, daemon, Caller::Linked).await,
             Some(PROJECT) => machines.serve_project(self.key, self.stream).await,
             _ => Ok(()),
         }

@@ -2,9 +2,10 @@
 //! local daemon owns the pending requests, codes and group identity.
 use crate::local_daemon::LocalDaemon;
 use lithium_protocol::machines::{
-    HubAction, MachineKind, MachinesAnswer, MachinesRequest, PairingRequest, ReachableBy,
+    HubAction, MachineKind, MachinesAnswer, MachinesRequest, PHONES, PairedPhone, PairingRequest, ReachableBy,
 };
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 const HELP: &str = "\
@@ -23,6 +24,9 @@ Usage: lithiumd pair <action>
   --join-replacement <name> <link>
                                  Leave the old group and join its replacement
   --forget <name>                Remove a machine from the group
+  --phone <name>                 Show a phone a one-use link, also as a QR code
+  --phones                       List paired phones
+  --forget-phone <name>          Remove a phone and end its connection
 
 New members default to worker. Only grant controller or both to machines
 you trust with the group's conversations, files and terminals.";
@@ -85,12 +89,18 @@ async fn run(args: &[&str]) -> Result<String, String> {
             MachinesRequest::Approve { id, kind }
         }
         ["--allow", name] => MachinesRequest::Allow { name: (*name).into(), kind },
+        ["--phone", name] => MachinesRequest::AllowPhone { name: (*name).into() },
+        ["--phones"] => MachinesRequest::Phones,
+        ["--forget-phone", name] => MachinesRequest::ForgetPhone { name: (*name).into() },
         ["--revoke", id] => MachinesRequest::Revoke { code: id.parse().map_err(|_| "Expected a code number.")? },
         ["--lan", enabled @ ("on" | "off")] => MachinesRequest::SetLan { enabled: *enabled == "on" },
         ["--reachable-by", "tailscale"] => MachinesRequest::SetReachability { by: ReachableBy::Tailscale },
         ["--reachable-by", "code"] => MachinesRequest::SetReachability { by: ReachableBy::Code },
         _ => return Err("Unexpected arguments. Run lithiumd pair --help.".into()),
     };
+    if request.concerns_phones() && !hello.supports(PHONES) {
+        return Err("Update and restart the local daemon first.".into());
+    }
     match daemon.ask(request).await? {
         MachinesAnswer::Refused { reason } | MachinesAnswer::Unreachable { reason } => Err(reason),
         MachinesAnswer::Hub { summary } => Ok(summary),
@@ -103,10 +113,18 @@ async fn run(args: &[&str]) -> Result<String, String> {
             Ok(with_status(&mut daemon, "Removed the machine from the group.".to_owned()).await)
         }
         MachinesAnswer::Done if args[0] == "--revoke" => Ok("Link revoked.".into()),
+        MachinesAnswer::Done if args[0] == "--forget-phone" => Ok("Phone removed.".into()),
+        MachinesAnswer::Phones { phones } => Ok(phones_listed(&phones)),
         MachinesAnswer::Done if let Some(request) = approving => Ok(request.approved_as(kind)),
         MachinesAnswer::Code { id, code, listening, .. } => {
             if listening.is_empty() {
                 return Err("No listening address. Run lithiumd pair --reachable-by tailscale or lithiumd pair --lan on, then create a new link.".into());
+            }
+            if args[0] == "--phone" {
+                let link = code.phone_link(&listening);
+                let drawn = std::io::stdout().is_terminal().then(|| lithium_remote::qr::drawn(&link)).flatten();
+                let drawn = drawn.map_or(String::new(), |drawn| format!("{drawn}\n"));
+                return Ok(format!("One-use link {id} for a phone, valid for five minutes\n\n{drawn}{link}"));
             }
             Ok(format!("One-use link {id} for {kind:?}, valid for five minutes\n{}", code.link(&listening)))
         }
@@ -117,6 +135,14 @@ async fn run(args: &[&str]) -> Result<String, String> {
         }),
         _ => Err("Unexpected reply from the local daemon.".into()),
     }
+}
+
+fn phones_listed(phones: &[PairedPhone]) -> String {
+    if phones.is_empty() {
+        return "No paired phones.".into();
+    }
+    let line = |phone: &PairedPhone| format!("{} ({})", phone.name, phone.device).replace(char::is_control, " ");
+    phones.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// The request `id` names, as the daemon lists it now.

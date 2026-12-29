@@ -350,7 +350,7 @@ fn run(on: Option<String>, request: Request) -> Result<(), Box<dyn std::error::E
     let path = local_socket_path();
     let state = Home::of_this_user().ok().map(|home| home.userdata());
     let mut link = startup::connect(&runtime, &path, on.as_deref())?;
-    let machines = runtime.block_on(Machines::of_group(&path))?;
+    let machines = runtime.block_on(Machines::of_group(&(&path).into()))?;
     let named = match &on {
         Some(name) => machines.member(name)?,
         None => Machine::HERE,
@@ -502,7 +502,7 @@ fn show(
     UserPlaces { home, state, interface, left }: UserPlaces,
 ) {
     let inbox = Inbox::new(Arc::new(AppWaker(app.proxy())));
-    let mut links = Links::new(runtime, path, Arc::new(inbox.clone()));
+    let mut links = Links::new(runtime, (&path).into(), Arc::new(inbox.clone()));
     for (machine, link) in made {
         links.carry(machine, link);
     }

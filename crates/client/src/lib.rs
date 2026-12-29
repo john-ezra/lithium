@@ -71,6 +71,7 @@ pub mod page_bar;
 pub mod pairing;
 pub mod palette;
 pub mod panes;
+pub mod phone;
 pub mod pictures;
 pub mod placement;
 mod pool;
