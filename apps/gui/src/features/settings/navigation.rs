@@ -2,7 +2,7 @@
 
 use super::{
     Act, Ask, Choice, ConfigAction, Daemons, DialogKind, Line, Machine, Mark, Menus, Opening, Section, Settings,
-    SigningIn, Word, settings,
+    SigningIn, settings,
 };
 use gpui::{App, Context, Focusable, Window};
 use lithium_client::settings::{Apart, UpdateTarget};
@@ -39,6 +39,26 @@ impl Settings {
         kept.or_else(found).or_else(chosen).or_else(|| settings::first(&stops))
     }
 
+    pub(super) fn mark_archive(&mut self, lines: &[Line], cx: &App) -> Option<Mark> {
+        let stops = Line::stops(lines);
+        let before = self.cursor.map(Mark::Act);
+        let kept = before.and_then(|mark| settings::landing(&stops, mark));
+        let nearby = || settings::neighbor(&self.archive_stops, &stops, before?);
+        let marked = kept.or_else(nearby).or_else(|| settings::first(&stops));
+        self.archive_stops = stops;
+        if marked != before {
+            self.menu = None;
+            self.cursor = match marked {
+                Some(Mark::Act(act)) => {
+                    self.reveal(lines, Mark::Act(act), true, cx);
+                    Some(act)
+                }
+                _ => None,
+            };
+        }
+        marked
+    }
+
     /// The wide dialog previews the highlighted section until its rows have the keys.
     pub(super) fn section(&self) -> Section {
         self.page.unwrap_or(match self.at {
@@ -56,9 +76,8 @@ impl Settings {
         scroll.scroll_to_item(row);
     }
 
-    pub(super) fn step(&mut self, down: isize, cx: &App) {
-        let lines = self.lines(cx);
-        let Some(mark) = settings::stepped(&Line::stops(&lines), self.marked(&lines), down) else { return };
+    pub(super) fn step(&mut self, lines: &[Line], down: isize, cx: &App) {
+        let Some(mark) = settings::stepped(&Line::stops(lines), self.marked(lines), down) else { return };
         match mark {
             Mark::Section(_) | Mark::Setting(..) => {
                 self.at = Some(mark);
@@ -68,7 +87,7 @@ impl Settings {
             }
             Mark::Act(act) => self.cursor = Some(act),
         }
-        self.reveal(&lines, mark, down < 0, cx);
+        self.reveal(lines, mark, down < 0, cx);
     }
 
     pub(super) fn leave_page(&mut self, cx: &App) {
@@ -78,6 +97,7 @@ impl Settings {
         self.configuration.put_away();
         self.page = None;
         self.cursor = None;
+        self.archive_stops.clear();
         self.menu = None;
         self.within = None;
         self.said = None;
@@ -139,11 +159,6 @@ impl Settings {
                 Apart::Linear => Opening::LinearKey,
                 Apart::Machines if section == Section::Connection => Opening::Connection(machine),
                 Apart::Machines => Opening::Plain(DialogKind::Machines),
-                Apart::Archived => {
-                    cx.emit(Ask::Close);
-                    cx.emit(Ask::Say(Word::Archive));
-                    return;
-                }
             };
             cx.emit(Ask::PutUp(opening));
         }
@@ -242,7 +257,7 @@ impl Settings {
                 let mark = Mark::Act(act);
                 self.cursor = Some(act);
                 let lines = self.lines(cx);
-                if menu.is_some() {
+                if menu.is_some() || matches!(act, Act::Chose(Choice::Archived(..))) {
                     self.reveal(&lines, mark, false, cx);
                 }
                 let stops = Line::stops(&lines);

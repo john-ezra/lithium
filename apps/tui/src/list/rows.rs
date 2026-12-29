@@ -30,7 +30,6 @@ pub(super) struct Rows {
     /// Otherwise a folder shows only when it has active threads or a new thread is being started in it.
     every_project: bool,
     cursor: Option<Spot>,
-    archive: bool,
     settled_open: bool,
     here: Option<ThreadAt>,
     drafting: Option<ProjectAt>,
@@ -82,7 +81,7 @@ impl Rows {
     }
 
     fn listing(&self, list: &ThreadList, family: &Family) -> Listing {
-        if self.archive { Listing::Archive } else { self.jumps(list, family, self.here) }
+        self.jumps(list, family, self.here)
     }
 
     fn remember(&mut self, list: &ThreadList, rows: &[Row]) {
@@ -188,11 +187,6 @@ impl List {
         self.ordered(list, &family, self.rows.listing(list, &family))
     }
 
-    pub(super) fn left_list(&mut self) {
-        self.rows.archive = false;
-        self.window.follow();
-    }
-
     pub(super) fn current_draft(&self) -> DraftId {
         self.rows.aside.current
     }
@@ -290,10 +284,6 @@ impl List {
         Some(self.group(&self.copy.read(), key)?.acts_on(machine).0)
     }
 
-    pub fn shows_archive(&self) -> bool {
-        self.rows.archive
-    }
-
     pub fn choose(&mut self, here: &PageContext) {
         self.take_here(here);
         self.choose_for(here.thread);
@@ -307,12 +297,6 @@ impl List {
         self.rows.show_draft = here.draft;
         self.rows.drafting = drafting.map(|project| ProjectAt::new(here.machine, project.id));
         self.page = Page { machine: here.machine, project: here.project, folder: here.folder.to_owned() };
-    }
-
-    pub fn show_archived(&mut self) {
-        self.rows.archive = true;
-        self.rows.cursor = None;
-        self.window.to_first();
     }
 
     /// The grouping changed, so a project chosen alone may have joined its repository's group.
@@ -378,8 +362,7 @@ impl List {
     pub fn has_row(&self, thread: ThreadAt) -> bool {
         let list = self.copy.read();
         let Some(summary) = list.threads.get(&thread) else { return false };
-        !self.rows.archive
-            && list.projects.contains_key(&ProjectAt::new(thread.machine, summary.project))
+        list.projects.contains_key(&ProjectAt::new(thread.machine, summary.project))
             && self.family().lists(thread, summary)
     }
 

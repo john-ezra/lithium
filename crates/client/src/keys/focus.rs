@@ -55,6 +55,7 @@ impl<P> Layer<P> {
     fn lets_through(&self) -> Vec<Ahead> {
         match self {
             Layer::Column(Column::Details) => Vec::new(),
+            Layer::Dialog(kind) => vec![Ahead::Anywhere, Ahead::Dialog(*kind)],
             Layer::Page(PageLayer::Find | PageLayer::MessageBox) => vec![Ahead::Anywhere, Ahead::First],
             Layer::Page(PageLayer::Choosing(ending)) => vec![Ahead::Anywhere, Ahead::First, Ahead::Ending(*ending)],
             // The box it stands in for never hears the key, so the page's commands run before it, as stop does.
@@ -70,6 +71,8 @@ impl<P> Layer<P> {
 pub(super) enum Ahead {
     /// Everywhere but the terminal.
     Anywhere,
+    /// Commands a dialog can run on its own selection.
+    Dialog(DialogKind),
     /// The page's, before find and the message box.
     First,
     /// The page's, once the box's own keys have had the key and before the conversation hears it.
@@ -82,6 +85,7 @@ impl Ahead {
     pub(super) fn holds(self, entry: &CommandEntry) -> bool {
         match self {
             Ahead::Anywhere => entry.place == CommandPlace::Anywhere,
+            Ahead::Dialog(kind) => kind.handles(entry.command),
             Ahead::First => entry.page_order == Some(PageOrder::First),
             Ahead::AfterFind => entry.page_order == Some(PageOrder::AfterFind),
             Ahead::Ending(ending) => entry.command == ending,
@@ -91,6 +95,13 @@ impl Ahead {
     /// Whether a key bound to one that does nothing now still goes no further, so that it never reaches the box.
     pub(super) fn stops_idle(self) -> bool {
         self == Ahead::First
+    }
+}
+
+impl DialogKind {
+    /// The archive is in Settings. Only its selected thread can receive these commands while the dialog is up.
+    pub fn handles(self, command: Command) -> bool {
+        self == Self::Settings && matches!(command, Command::Archive | Command::Delete)
     }
 }
 
@@ -214,7 +225,10 @@ impl<P: Copy + PartialEq> Stack<P> {
     /// The feature that does the command where the keys are: the projects list, to the row marked there, for a
     /// command of a thread's while the list has the keys, and else the one the table names.
     pub fn owner(self, command: Command) -> Owner {
-        entry_of(command).owner_in(self.place())
+        match self.dialog {
+            Some(kind) if kind.handles(command) => Owner::Dialog(kind),
+            _ => entry_of(command).owner_in(self.place()),
+        }
     }
 
     /// Whether a command of the page gives the page the keys back before it runs from the list.

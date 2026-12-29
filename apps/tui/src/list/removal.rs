@@ -4,6 +4,7 @@ use crate::confirm::Confirm;
 use crate::feature::{Answer, Ask, Context};
 use crate::fit::{columns, cut_end, cut_start, folder_as_shown, one_line, shown_reason, wrapped};
 use lithium_client::data::{RemovableWorktree, SendId};
+use lithium_client::keys::Command;
 use lithium_client::listing::{self, REMOVE_DROPPED};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::response::Response;
@@ -168,7 +169,17 @@ impl List {
         self.ask_delete(app, Target::Draft(self.current_draft()), cx);
     }
 
+    // Only Settings can ask to delete a thread without giving the list the keys. Its owner may
+    // have restored it while we were waiting for a connection or showing the question.
+    fn left_archive(&self, target: Target) -> bool {
+        let Target::Thread(id) = target else { return false };
+        !self.keyboard && !lithium_client::settings::archive_allows(&self.copy.read(), id, Command::Delete)
+    }
+
     pub(super) fn ask_delete(&mut self, app: &App, target: Target, cx: &mut dyn Context) {
+        if self.left_archive(target) {
+            return self.tell("That thread is no longer archived.".to_owned());
+        }
         let list = self.copy.read();
         // The catalogue can be behind the owner's thread count and worktree status. Ask for
         // confirmation only once the owner has told us what would actually be deleted.
@@ -227,6 +238,9 @@ impl List {
         if answer == 0 {
             return;
         }
+        if self.left_archive(target) {
+            return self.tell("That thread is no longer archived.".to_owned());
+        }
         match target {
             Target::Draft(id) if id == self.current_draft() => cx.queue(Ask::DiscardDraft),
             Target::Draft(id) => {
@@ -250,25 +264,35 @@ impl List {
                     .unwrap_or_else(|| wrapped(app, asked.unnamed, inside));
                 Some(Warning { question, says: colored(app, asked.says, inside, app.theme().muted) })
             }
-            Target::Thread(thread) => self.deletion(app, thread, &confirming.offer),
+            Target::Thread(thread) => self.deletion(app, thread, confirming),
             Target::Project(project) => self.removal(app, project, self.asked_inside()),
         }
     }
 
-    fn deletion(&self, app: &App, thread: ThreadAt, offer: &Offer) -> Option<Warning> {
+    fn deletion(&self, app: &App, thread: ThreadAt, confirming: &Confirmation) -> Option<Warning> {
         let theme = app.theme();
         let (inside, muted) = (self.asked_inside(), theme.muted);
-        let question = question(app, "Delete “", &self.copy.read().threads.get(&thread)?.title, "”?", inside)
-            .unwrap_or_else(|| wrapped(app, "Delete this new thread?", inside));
-        let said = listing::deletion_says(&self.copy.read(), &self.family(), thread);
+        let list = self.copy.read();
+        let title = one_line(app, &list.threads.get(&thread)?.title);
+        let said = listing::deletion_says(&list, &self.family(), thread);
         let mut says: Vec<_> = said.iter().flat_map(|line| colored(app, line, inside, muted)).collect();
-        if let Offer::Worktree(removable) = offer {
+        if let Offer::Worktree(removable) = &confirming.offer {
             let (offer, losing) = listing::worktree_offer(removable);
             says.extend(colored(app, &one_line(app, &offer), inside, muted));
             if let Some(losing) = losing {
                 says.extend(colored(app, &losing, inside, theme.warning));
             }
         }
+        // Long titles can differ only at the end. Keep the worktree warning and choices in view first.
+        let room = self.popup.room();
+        let controls = confirming.choices().rows(app, usize::from(room.width()))?;
+        let rows = usize::from(room.height()).saturating_sub(says.len() + controls);
+        let question = if title.is_empty() {
+            wrapped(app, "Delete this new thread?", inside)
+        } else {
+            let full = wrapped(app, &format!("Delete “{title}”?"), inside);
+            if full.len() <= rows { full } else { question(app, "Delete “", &title, "”?", inside)? }
+        };
         Some(Warning { question, says })
     }
 
@@ -327,6 +351,9 @@ impl List {
             }
             Some(Confirmation { target: Target::Thread(thread), .. }) if !list.threads.contains_key(thread) => {
                 Some("That thread has been deleted.".to_owned())
+            }
+            Some(confirming) if self.left_archive(confirming.target) => {
+                Some("That thread is no longer archived.".to_owned())
             }
             Some(Confirmation { target: Target::Project(project), .. }) if !list.projects.contains_key(project) => {
                 Some("That project has been removed.".to_owned())

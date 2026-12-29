@@ -260,6 +260,9 @@ impl Screen {
             About::App => None,
             About::Project => self.action_row(app, Command::RenameProject).and_then(|spot| self.list.title_of(spot)),
             About::Pane => Some(self.panes.keys().name()),
+            About::Thread if self.stack().dialog() == Some(DialogKind::Settings) => {
+                self.dialogs.borrow().settings.archived_thread().and_then(|id| self.list.title_of(Spot::Thread(id)))
+            }
             About::Thread if self.stack().place() == CommandPlace::List => self
                 .list
                 .chosen(app)

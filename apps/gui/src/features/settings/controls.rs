@@ -203,12 +203,10 @@ pub(in crate::features) trait Menus: View {
     }
 
     fn value(&self, line: &Line, header: bool, window: &Window, cx: &mut Context<Self>) -> Div {
-        let Line::Select { options, in_force, .. } = line else { return div() };
-        let value =
-            in_force.and_then(|at| options.get(at)).map_or_else(|| "Mixed".to_owned(), |(_, label)| label.clone());
+        let Some(value) = line.selected() else { return div() };
         let open = self.menu().is_some_and(|menu| line.holds(menu.row));
         let popup = self.popup(line, header, window, cx);
-        select(value, open, cx).children(popup)
+        select(value.to_owned(), open, cx).children(popup)
     }
 }
 
@@ -265,16 +263,34 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let on = dialog::lit(marked.is_some_and(|mark| line.holds(mark)));
+        let mark = settings::first(&Line::stops(std::slice::from_ref(line)));
+        let archived = matches!(mark, Some(Mark::Act(Act::Chose(Choice::Archived(..)))));
         let (label, source, control) = match line {
+            Line::Select { name, source, placeholder, .. } if archived => {
+                let actions = div()
+                    .relative()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(ROW)
+                    .gap(UNIT)
+                    .child(dialog::beside(*placeholder, on, cx))
+                    .child(parts::small_icon(Icon::Unfolded, on.note(cx)))
+                    .children(self.popup(line, false, window, cx));
+                (name, source, actions)
+            }
             Line::Select { name, source, .. } => {
                 (name, source, self.value(line, false, window, cx).max_w(relative(0.55)))
             }
             Line::Switch { name, source, on, .. } => (name, source, parts::switch(*on, cx)),
             _ => unreachable!(),
         };
-        let mark = settings::first(&Line::stops(std::slice::from_ref(line)));
         let field = matches!(mark, Some(Mark::Act(Act::Proxy(_))));
-        let title = name(label, source.as_deref(), on, cx).when(field, |title| title.pl(ICON + UNIT * 6.));
+        let title = if archived {
+            div().flex_1().min_w_0().whitespace_normal().line_height(LINE).child(label.clone())
+        } else {
+            name(label, source.as_deref(), on, cx).when(field, |title| title.pl(ICON + UNIT * 6.))
+        };
         parts::row(on, cx)
             .id(("setting", at))
             .flex_none()
@@ -285,9 +301,14 @@ impl Settings {
             .child(title)
             .child(control)
             .when_some(mark, |row, mark| {
-                row.cursor_pointer().on_click(cx.listener(move |settings, _, window, cx| {
-                    settings.choose(mark, window, cx);
-                }))
+                row.cursor_pointer()
+                    .when(archived, |row| {
+                        row.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |settings, _, window, cx| settings.choose(mark, window, cx)),
+                        )
+                    })
+                    .on_click(cx.listener(move |settings, _, window, cx| settings.choose(mark, window, cx)))
             })
             .into_any_element()
     }

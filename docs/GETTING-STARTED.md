@@ -73,6 +73,8 @@ When an agent pauses for approval or asks a question, your draft stays put. Pres
 
 In the message box, `/` opens commands such as `/model`, `/compact`, `/handoff`, `/side`, and `/usage`, `$` inserts a skill, and `@` attaches a file. Start a side chat with `Leader c n` or `/side` beside a running thread, then press `Leader c a` from it to attach that side chat to the main thread. Under `Leader t`, `Leader m`, and `Leader a`, you can fork from a reply, rewind and edit an earlier message, compact an idle thread, or request a handoff briefing for a fresh thread. Use `Leader t` to pin threads, settle finished ones into the **Settled** shelf, or archive them.
 
+Open **Settings > Archive** to browse archived threads by project. Scroll or use the arrow keys, then open **Actions** on a thread and choose **Unarchive thread** to restore it. Press `Esc` from Archive to return to the Settings sidebar or your search results.
+
 ## Panes, changes, terminals, and pull requests
 
 - **Changes and comments.** Press `Leader g c` for one turn's diff or the whole thread, unified or side by side. Mark lines in the diff to attach a comment to your next message.

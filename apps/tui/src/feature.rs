@@ -101,11 +101,7 @@ pub struct Standing {
 
 /// What the projects list shows, where it has the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Listed {
-    /// The projects and their threads, with the project whose row is chosen, if a project's is.
-    Projects(Option<ProjectAt>),
-    Archive,
-}
+pub struct Listed(pub Option<ProjectAt>);
 
 impl<'a> Model<'a> {
     /// `on` is the machine of the thread the feature acts on: the page's, or that of the pane it shows in.
@@ -273,8 +269,7 @@ impl<'a> Model<'a> {
 
     /// The project of the page's thread, or of its new thread, where another machine could be given it.
     pub fn project_to_add(&self) -> Option<ProjectAt> {
-        if let Some(listed) = self.listed() {
-            let Listed::Projects(project) = listed else { return None };
+        if let Some(Listed(project)) = self.listed() {
             return project.filter(|id| self.daemons.can_add(*id));
         }
         let Some(id) = self.shown else { return self.addable() };
@@ -452,6 +447,8 @@ pub enum Ask {
     /// The projects list asks the thread's daemon for the change and tells of the answer as it does of its own rows': for
     /// the thread whose conversation has the keys, on the page or in a side chat's pane.
     Organize(ThreadAt, OrganizeAction),
+    /// The thread marked in Settings, independent of the row in the projects column.
+    Archived(ThreadAt, Command),
     /// What is kept for a thread deleted, named by the message that started it, goes: its saved panes.
     Forget(SendId),
     /// The page goes to a project just added: a new thread with something typed in it moves there, and else the

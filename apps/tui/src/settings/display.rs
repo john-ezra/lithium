@@ -16,6 +16,7 @@ impl Settings {
     fn focus_row(&mut self, lines: &mut Vec<Line>, held: &SettingsValues) {
         let waiting =
             self.stops.len() == 1 && self.open.is_none() && matches!(self.cursor, Some(Act::Chose(Choice::Remote(_))));
+        let before = std::mem::take(&mut self.stops);
         self.stops = match self.open.and_then(|mark| settings::expand(lines, mark)) {
             Some(menu) => menu,
             None => {
@@ -28,6 +29,14 @@ impl Settings {
             && let Some(current) = self.mark().and_then(|mark| settings::landing(&self.stops, mark))
         {
             self.put(current);
+            return;
+        }
+        if self.in_archive() {
+            let nearby = self.mark().and_then(|mark| settings::neighbor(&before, &self.stops, mark));
+            self.cursor = None;
+            if let Some(mark) = nearby.or_else(|| settings::first(&self.stops)) {
+                self.put(mark);
+            }
             return;
         }
         // A preferred checkout change keeps focus on that project.
@@ -242,6 +251,7 @@ impl Settings {
             {
                 wrapped(app, section.holds(), inside).into_iter().map(Line::Said).collect()
             }
+            Some(Section::Archive) => list.archive(&TerminalFit { app, inside }),
             Some(section) => self.page_lines(app, held, inside, section, false),
             None => Vec::new(),
         };
@@ -279,7 +289,8 @@ impl Settings {
         };
         self.notice.fg(color).set_text(notice.join("\n")).visible(!notice.is_empty());
         self.footer(app, width, height.saturating_sub(1 + notice.len()));
-        let room = height.saturating_sub(1 + self.named.rows() + notice.len() + usize::from(!notice.is_empty()));
+        // An empty footer still occupies one terminal row.
+        let room = height.saturating_sub(1 + self.named.rows().max(1) + notice.len() + usize::from(!notice.is_empty()));
         let marked = match self.mark() {
             Some(Mark::Setting(_, Act::Chose(Choice::On(_, section)))) if preview => {
                 Some(Mark::Act(Act::Chose(Choice::Open(section))))
@@ -315,6 +326,27 @@ impl Settings {
                     }
                     start = drawn.len();
                 }
+                Line::Status { name, .. } | Line::Select { name, .. } if self.in_archive() => {
+                    let mark = line.stop().and_then(|stop| settings::first(&[stop]));
+                    let room = layout.inside.saturating_sub(2);
+                    let label = match line {
+                        Line::Status { said, .. } => Some(said.as_str()),
+                        _ => line.selected(),
+                    };
+                    let label = label.filter(|label| columns(app, label) + 18 <= room);
+                    let width = room.saturating_sub(label.map_or(0, |label| columns(app, label) + 4));
+                    let titles =
+                        if columns(app, name) <= width { vec![name.clone()] } else { pre_wrapped(app, name, width) };
+                    for (i, title) in titles.into_iter().enumerate() {
+                        drawn.push(Row::Thread { mark, title, first: i == 0, label });
+                    }
+                    if let Some(mark) = mark {
+                        if Some(mark) == marked {
+                            selected = Some((mark, start..drawn.len()));
+                        }
+                        start = drawn.len();
+                    }
+                }
                 Line::Status { name, said } => {
                     let item = Item { mark: None, name, chosen: false, source: None };
                     layout.push(app, &mut drawn, item, said);
@@ -322,8 +354,8 @@ impl Settings {
                 Line::Select { name, source, .. } | Line::Switch { name, source, .. } => {
                     let mark = line.stop().and_then(|stop| settings::first(&[stop]));
                     let value = match line {
-                        Line::Select { options, in_force, .. } => {
-                            let label = in_force.and_then(|at| options.get(at)).map_or("Mixed", |(_, value)| value);
+                        Line::Select { .. } => {
+                            let label = line.selected().unwrap_or_default();
                             format!("{} ▾", cut_end(app, label, layout.value.saturating_sub(2)))
                         }
                         Line::Switch { on, .. } => {
@@ -381,6 +413,22 @@ impl Settings {
                         row.add(&Text::new(app, cut_end(app, said, left)).fg(theme.muted).wrap(WrapMode::None));
                     }
                 }
+                Row::Thread { mark, title, first, label } => {
+                    let on = mark.is_some() && *mark == marked && focused;
+                    if on {
+                        row.bg(theme.highlight_bg);
+                    }
+                    let arrow = if on && *first { "› " } else { "  " };
+                    row.add(&Text::new(app, arrow).fg(theme.accent).shrink(0.0));
+                    row.add(&Text::new(app, title.clone()).grow(1.0).wrap(WrapMode::None));
+                    if *first && let Some(label) = label {
+                        let arrow = if mark.is_none() { "▴" } else { "▾" };
+                        row.add(&Text::new(app, format!("{label} {arrow}")).fg(theme.muted).wrap(WrapMode::None));
+                    }
+                    if let Some(mark) = mark {
+                        self.window.row(&row, *mark);
+                    }
+                }
                 Row::Value(item, value) => {
                     let on = item.mark.is_some() && item.mark == marked;
                     if on && focused {
@@ -407,6 +455,12 @@ enum Row<'a> {
         cells: String,
         said: String,
         head: bool,
+    },
+    Thread {
+        mark: Option<Mark>,
+        title: String,
+        first: bool,
+        label: Option<&'a str>,
     },
     Value(Item<'a>, String),
 }
@@ -436,15 +490,8 @@ impl Columns {
             _ => None,
         });
         let indent = if lines.iter().any(|line| matches!(line, Line::Choice { chosen: true, .. })) { 4 } else { 2 };
-        let widest_control = lines
-            .iter()
-            .filter_map(|line| {
-                let Line::Select { options, in_force, .. } = line else { return None };
-                let label = in_force.and_then(|at| options.get(at)).map_or("Mixed", |(_, value)| value);
-                Some(columns(app, label) + 2)
-            })
-            .max()
-            .unwrap_or_default();
+        let widest_control =
+            lines.iter().filter_map(|line| Some(columns(app, line.selected()?) + 2)).max().unwrap_or_default();
         let room = inside.saturating_sub(indent + 3);
         let available = room.saturating_sub(widest_control).clamp(room / 2, room * 3 / 5);
         let name = labels.max().unwrap_or(0).min(available);

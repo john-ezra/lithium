@@ -217,7 +217,11 @@ impl Screen {
             Layer::Page(PageLayer::Review) => Layer::Page(PageLayer::MessageBox),
             focus => focus,
         };
-        let row = (focus == Layer::Column(Column::Threads)).then(|| self.list.chosen(app)).flatten();
+        let row = match focus {
+            Layer::Column(Column::Threads) => self.list.chosen(app),
+            Layer::Dialog(DialogKind::Settings) => self.dialogs.borrow().settings.archived_thread().map(Spot::Thread),
+            _ => None,
+        };
         let child = match self.stack().keyed_companion() {
             Some(Companion::Child(id)) => Some(id),
             _ => None,
@@ -278,7 +282,8 @@ impl Screen {
         };
         let standing = Standing {
             place: self.stack().place(),
-            covered: self.stack().dialog().is_some() || self.list.asks_the_user(),
+            covered: self.stack().dialog().is_some_and(|kind| !kind.handles(command) || !works)
+                || self.list.asks_the_user(),
             side_chat_lacks,
             kept: owner != Owner::Pane && self.answers(owner, command).is_none(),
             composer: self.context().composer,
@@ -321,6 +326,9 @@ impl Screen {
                     self.list.title_of(spot)
                 }
                 _ if unavailable.is_some() => None,
+                _ if self.stack().dialog().is_some_and(|kind| kind.handles(command)) => {
+                    search.origin.row.and_then(|spot| self.list.title_of(spot))
+                }
                 _ if command == Command::ArchiveSettled => Some("All projects".to_owned()),
                 _ if owner == Owner::List || matches!(command, Command::ProjectSettings | Command::AddToMachine) => {
                     self.action_row(app, command).and_then(|spot| self.list.title_of(spot))

@@ -547,7 +547,7 @@ The table gives the commands in the order of the leader's lists, and ends with w
 | Pin or unpin thread | `thread.pin` | `Leader t p` | None | Active or highlighted thread |
 | Mark thread read or unread | `thread.toggleRead` | `Leader t u` | None | Open conversation, or the highlighted thread, which it marks unread |
 | Settle or un-settle thread | `thread.settle` | `Leader t s` | None | Open thread, side chat or highlighted thread |
-| Archive or unarchive thread | `thread.archive` | `Leader t a` | None | Active or highlighted thread, which it unarchives in the archive |
+| Archive or unarchive thread | `thread.archive` | `Leader t a` | None | Active or highlighted thread. In Settings > Archive, restores the highlighted thread |
 | Archive settled threads | `thread.archiveSettled` | `Leader t e` | None | All projects |
 | Delete thread or draft | `thread.delete` | `Leader t d` | None | Active thread, draft or highlighted thread |
 | Fork from a reply | `thread.fork` | `Leader t f` | None | Page, side chat, and list |

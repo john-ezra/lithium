@@ -345,8 +345,7 @@ pub fn resumed(threads: &[(ThreadAt, Option<SendId>)], remembered: &[SendId]) ->
 }
 
 /// The row chosen as the list takes the keys: a thread asking that the page does not show, else the page's, else the
-/// row chosen before, else the first, each only where its row shows: the archive may list neither the page's thread
-/// nor the row chosen in the list.
+/// row chosen before, else the first, each only where its row shows.
 pub fn chosen_on_showing(
     rows: &[Row],
     list: &ThreadList,
@@ -446,7 +445,6 @@ pub struct Chosen<'a> {
     pub thread: Option<&'a ThreadSummary>,
     /// Whether the thread's project is the one of threads without a project.
     pub alone: bool,
-    pub archive: bool,
     /// Whether the page's new thread has a folder to start in, which a new thread with no row chosen starts in.
     pub page_folder: bool,
     /// Whether the Settled shelf counts any thread.
@@ -456,25 +454,22 @@ pub struct Chosen<'a> {
 /// Whether one of the list's own commands acts on the row chosen. Starting without a project is not one: it acts on
 /// the page's machine.
 pub fn offers(command: Command, chosen: &Chosen) -> bool {
-    let (thread, shown) = (chosen.thread, !chosen.archive);
+    let thread = chosen.thread;
     let project = matches!(chosen.spot, Some(Spot::Project(_)));
     let draft = matches!(chosen.spot, Some(Spot::Draft(_)));
     let allows = |action: Action| thread.is_some_and(|thread| thread.allows(action));
     match command {
-        Command::NewThread => {
-            shown && (thread.is_some() || project || draft || (chosen.spot.is_none() && chosen.page_folder))
-        }
-        Command::Rename => shown && thread.is_some(),
-        Command::ProjectSettings | Command::RenameProject | Command::RemoveProject => shown && project,
-        Command::Retitle => shown && thread.is_some(),
-        Command::Pin => shown && allows(Action::Pin),
-        Command::Settle => shown && thread.is_some_and(|thread| thread.allows(settling(&thread.place))),
+        Command::NewThread => thread.is_some() || project || draft || (chosen.spot.is_none() && chosen.page_folder),
+        Command::Rename | Command::Retitle => thread.is_some(),
+        Command::ProjectSettings | Command::RenameProject | Command::RemoveProject => project,
+        Command::Pin => allows(Action::Pin),
+        Command::Settle => thread.is_some_and(|thread| thread.allows(settling(&thread.place))),
         Command::Archive => thread.is_some_and(|thread| thread.allows(archiving(&thread.place))),
-        Command::ArchiveSettled => shown && chosen.shelf,
-        Command::ToggleRead => shown && allows(Action::MarkUnread),
-        Command::TurnIntoProject => shown && chosen.alone && allows(Action::ChangeProject),
-        Command::Delete => thread.is_some() || (shown && draft),
-        Command::AddProject => shown,
+        Command::ArchiveSettled => chosen.shelf,
+        Command::ToggleRead => allows(Action::MarkUnread),
+        Command::TurnIntoProject => chosen.alone && allows(Action::ChangeProject),
+        Command::Delete => thread.is_some() || draft,
+        Command::AddProject => true,
         _ => false,
     }
 }
@@ -496,8 +491,10 @@ pub fn why_not(command: Command, chosen: &Chosen) -> Option<&'static str> {
 
 /// Whether the row chosen has a menu of a thread's actions: a thread's, or a new thread's put aside.
 pub fn has_actions(chosen: &Chosen) -> bool {
-    chosen.thread.is_some() || (!chosen.archive && matches!(chosen.spot, Some(Spot::Draft(_))))
+    chosen.thread.is_some() || matches!(chosen.spot, Some(Spot::Draft(_)))
 }
+
+pub const UNARCHIVE: &str = "Unarchive thread";
 
 /// What the palette calls one of the list's commands, of the row chosen.
 pub fn title(command: Command, chosen: &Chosen) -> &'static str {
@@ -505,7 +502,7 @@ pub fn title(command: Command, chosen: &Chosen) -> &'static str {
     match command {
         Command::Pin if place.is_some_and(|place| place.pinned.is_some()) => "Unpin thread",
         Command::Settle if place.is_some_and(|place| place.settled.is_some()) => "Un-settle thread",
-        Command::Archive if place.is_some_and(|place| place.archived.is_some()) => "Unarchive thread",
+        Command::Archive if place.is_some_and(|place| place.archived.is_some()) => UNARCHIVE,
         Command::ToggleRead => "Mark thread unread",
         Command::Delete if matches!(chosen.spot, Some(Spot::Draft(_))) => "Delete draft",
         command => entry_of(command).title,

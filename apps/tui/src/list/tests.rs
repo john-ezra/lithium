@@ -138,6 +138,26 @@ fn pinned_and_settled_threads_keep_their_project_even_when_it_has_no_active_thre
     assert!(back.contains("Write the notes") && !back.contains("Archived work"), "{back}");
 }
 
+#[test]
+fn deleting_from_settings_targets_the_marked_archived_thread_when_the_list_changes() {
+    let archived = |id, title| ThreadSummary {
+        place: ThreadPlace { archived: Some(id), ..ThreadPlace::default() },
+        allowed: vec![lithium_protocol::Action::Unarchive],
+        ..summary(id, PROJECT, title, ThreadState::Idle)
+    };
+    let mut threads = threads();
+    threads.extend([archived(5, "Map labels"), archived(6, "Station names")]);
+    let (app, sent) = listing(80, 24, threads);
+    in_settings(&app, &["Archive"]);
+    app.press("down");
+    app.proxy().send(listed(archived(7, "Departure times"))).unwrap();
+    settled(&app);
+    crate::testing::shortcut(&app, "t d");
+    app.press("right");
+    app.press("enter");
+    assert_eq!(deletes(&sent), [5]);
+}
+
 fn confirming(width: u16, height: u16) -> (TestApp, Rc<RefCell<Vec<ClientMessage>>>) {
     let (app, sent) = listing(width, height, threads());
     crate::testing::shortcut(&app, "v l");
