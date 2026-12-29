@@ -40,8 +40,7 @@ struct Projects: View {
         VStack(alignment: .leading, spacing: Size.unit) {
             HStack(spacing: Size.unit * 2) {
                 Text(page.heading)
-                    .font(.sans(Size.headline, relativeTo: .title2))
-                    .fontWeight(.emphasis)
+                    .font(.sans(Size.headline, relativeTo: .title2, face: .emphasis))
                     .foregroundStyle(Color(look.palette.foreground))
                 if let asking = page.asking {
                     Tag(said: asking)
@@ -125,8 +124,7 @@ struct LinkStanding: View {
                             .frame(minHeight: Size.row, alignment: .leading)
                             .contentShape(.rect)
                     }
-                    .font(.sans(Size.small, relativeTo: .footnote))
-                    .fontWeight(.emphasis)
+                    .font(.sans(Size.small, relativeTo: .footnote, face: .emphasis))
                     .tint(Color(look.palette.accent))
                     .padding(.vertical, -Size.unit * 3)
                 }
@@ -252,8 +250,7 @@ private struct Listed: View {
     /// The head of a group of rows: its name smaller and in the medium weight, as a label is.
     private func label(_ name: String) -> some View {
         Text(name)
-            .font(.sans(Size.small, relativeTo: .subheadline))
-            .fontWeight(.emphasis)
+            .font(.sans(Size.small, relativeTo: .subheadline, face: .emphasis))
             .foregroundStyle(Color(look.palette.muted))
             .lineLimit(1)
             .layoutPriority(1)
