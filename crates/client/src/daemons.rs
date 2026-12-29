@@ -92,7 +92,7 @@ pub struct Daemons {
     shown: Shown,
     /// What was shown, and the revision, as the library last followed it.
     followed: Option<(Shown, Revision)>,
-    /// Rises with everything heard.
+    /// Rises with everything heard but a terminal's output.
     revision: Revision,
 }
 
@@ -792,8 +792,8 @@ impl Daemons {
         self.transport.borrow_mut().send(machine, ClientLine { id, message }).then_some(id)
     }
 
-    /// Of everything the library holds, which rises with anything heard: a view that draws from more than a part with a
-    /// revision of its own draws again where this moved.
+    /// Of everything the library holds, which rises with anything heard but a terminal's output, of which the library
+    /// holds nothing: a view that draws from more than a part with a revision of its own draws again where this moved.
     pub fn revision(&self) -> Revision {
         self.revision
     }
@@ -808,7 +808,8 @@ impl Daemons {
             self.shown = shown.clone();
         }
         let notice = self.take();
-        if notice.is_some() {
+        let output = matches!(&notice, Some(Notice::Response { response, .. }) if response.is_output());
+        if notice.is_some() && !output {
             self.revision.bump();
         }
         notice
@@ -826,7 +827,6 @@ impl Daemons {
                 return Some(notice);
             }
             let (machine, heard) = self.inbox.take()?;
-            self.revision.bump();
             // Heard of a link that ended as its machine was forgotten.
             if !self.machines.has(machine) || !self.machines.permits(machine) {
                 continue;
@@ -834,7 +834,10 @@ impl Daemons {
             return Some(match heard {
                 Heard::Said(line) => match self.said(machine, *line) {
                     Some(notice) => notice,
-                    None => continue,
+                    None => {
+                        self.revision.bump();
+                        continue;
+                    }
                 },
                 Heard::Dropped(disconnected) => {
                     let dropped = self.disconnected(machine, disconnected.clone());

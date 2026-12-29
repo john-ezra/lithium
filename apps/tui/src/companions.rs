@@ -405,6 +405,11 @@ impl Companions {
         &self.terminals
     }
 
+    /// How many terminals have lines to scroll back through.
+    pub fn scrolled_terminals(&self) -> usize {
+        self.terminals.values().filter(|page| page.has_history()).count()
+    }
+
     /// Each terminal of `id` follows again, asking through the context lent it.
     pub fn follow_again(&mut self, id: ThreadAt, around: &mut PaneSurroundings) {
         self.each_terminal(around, |page, around| page.follow_again(id.id, id.machine, around));

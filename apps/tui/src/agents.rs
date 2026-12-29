@@ -7,7 +7,7 @@ use crate::frame::Room;
 use crate::keys_line::KeysLine;
 use crate::window::Window;
 pub use lithium_client::agents::{Agent, AgentGroup, FIRST_SHOWN, Lineage, PREVIOUS, not_stopped};
-use lithium_client::agents::{AgentRow, AgentsChoice, AgentsList, HERE, KEYS, NONE, UNREACHED, state_tone};
+use lithium_client::agents::{AgentRow, AgentsChoice, AgentsList, HERE, KEYS, NONE, RowStands, UNREACHED, state_tone};
 use lithium_client::keys::{Command, DialogKind, Hint};
 use lithium_client::machine::ThreadAt;
 use lithium_client::panes::Companion;
@@ -23,7 +23,7 @@ pub struct Agents {
     keys: Text,
     pub named: KeysLine,
     list: AgentsList,
-    window: Window<usize>,
+    window: Window<RowStands>,
     room: Room,
 }
 
@@ -84,14 +84,18 @@ impl Agents {
         self.rows.clear();
         let drawn = self.list.rows().to_vec();
         let room = usize::from(height).saturating_sub(1 + self.named.rows() + usize::from(note.is_some()));
-        let shown = self.window.show_with(drawn.len(), room, self.list.cursor());
+        let shown = {
+            let at = self.list.cursor();
+            let mark = drawn.get(at).map(|row| (self.list.stands_for(*row), at..at + 1));
+            self.window.show(drawn.len(), room, mark)
+        };
         if drawn.is_empty() {
             let none = Text::new(app, cut_end(app, &format!("  {NONE}"), inside)).fg(theme.muted).padding_x(1);
             self.rows.add(&none);
         }
         for (at, row) in drawn.iter().enumerate().skip(shown.start).take(shown.len()) {
             let view = View::new(app).row().padding_x(1).overflow(Overflow::Hidden);
-            self.window.row(&view, at);
+            self.window.row(&view, self.list.stands_for(*row));
             let chosen = at == self.list.cursor();
             if chosen {
                 view.bg(theme.highlight_bg);
@@ -212,7 +216,7 @@ impl Dialog for Agents {
     }
 
     fn point(&mut self, _: &App, row: RowClick) -> Option<PointerAction> {
-        self.list.choose(self.window.pointed(row)?);
+        self.list.choose(self.list.found(&self.window.pointed(row)?)?);
         Some(PointerAction::enter())
     }
 

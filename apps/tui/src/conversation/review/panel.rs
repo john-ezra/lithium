@@ -18,7 +18,8 @@ pub(super) struct Panel {
     own_label: View,
     /// Where the user's own answer is written. Kept as other rows are drawn afresh, so that it keeps the keyboard.
     pub(super) own_line: Field,
-    pub(super) rows: Window<usize>,
+    /// Each choice with the request it answers, so that a click made on one request never answers the next.
+    pub(super) rows: Window<(ThreadId, ItemId, usize)>,
     keys: Text,
     named: NamedKeys,
 }
@@ -201,19 +202,19 @@ impl Review {
                 for (at, choice) in shown.into_iter().filter(|_| answers) {
                     let choice = Text::new(app, choice).wrap(WrapMode::None);
                     if question.is_some() {
-                        panel.rows.row(&choice, at);
+                        panel.rows.row(&choice, (asking.thread, asking.item, at));
                     }
                     panel.choices.add(&choice);
                 }
                 match question {
-                    Some(question) => self.draw_own(app, room, question, call, mark, answers),
+                    Some(question) => self.draw_own(app, room, question, asking, call, answers),
                     None => _ = panel.own.visible(false),
                 }
                 let padding = if answers { QUESTION_PADDING } else { 0 };
                 (line, Vec::new(), question::hints(call, questions), padding)
             }
         };
-        let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click(at)));
+        let buttons = buttons.into_iter().map(|row| row.line(|at| panel.rows.click((asking.thread, asking.item, at))));
         let controls = keys_line::controls(app, &hints, room, 0);
         let (spans, lines) = buttons.chain(controls.rows).unzip();
         let keys = keys_line::stacked(spans);
@@ -232,11 +233,11 @@ impl Review {
 
     /// The row of the user's own answer: the line it is written in while it is, and else what was written, or what the
     /// row is for.
-    fn draw_own(&self, app: &App, room: usize, question: &Question, call: &Call, mark: Option<usize>, shows: bool) {
+    fn draw_own(&self, app: &App, room: usize, question: &Question, asking: &Open, call: &Call, shows: bool) {
         let (panel, theme) = (&self.panel, theme::in_room(app.theme(), &self.room));
         panel.own.visible(shows);
         let at = question.choices.len();
-        let marked = mark == Some(at);
+        let marked = call.mark() == Some(at);
         let (written, wrote) = call.words();
         let tick = match (question.several, wrote) {
             (false, _) => "",
@@ -264,10 +265,10 @@ impl Review {
             };
             let chosen = if chose { PICKED } else { "" }.fg(theme.foreground);
             let words = Text::new(app, vec![words, chosen]).wrap(WrapMode::None);
-            panel.rows.row(&words, at);
+            panel.rows.row(&words, (asking.thread, asking.item, at));
             panel.own_label.add(&words);
         }
-        panel.rows.row(&number, at);
+        panel.rows.row(&number, (asking.thread, asking.item, at));
     }
 }
 
