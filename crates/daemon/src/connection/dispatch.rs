@@ -16,10 +16,9 @@ use lithium_protocol::{
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 
-impl<W: AsyncWrite + Unpin> Connection<'_, W> {
+impl<W> Connection<'_, W> {
     fn start_thread(&self, request: RequestId, asked: request::Start, delegated: bool) -> Replying {
         let reply = asked.replier(request);
         if !delegated && let Err(why) = self.daemon.machines.standing().require_host() {
@@ -31,7 +30,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     }
 
     /// Says, for each message a client sends, how it is carried out, and so when its reply comes. Every request gets a
-    /// [`Replying`] that holds its one reply, which [`Connection::take`] sends.
+    /// [`Replying`] that holds its one reply, which [`Connection::reply`] sends.
     pub(super) async fn dispatch(&mut self, request: RequestId, message: ClientMessage) -> io::Result<Replying> {
         let daemon = self.daemon;
         Ok(match message {
@@ -82,7 +81,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                         reply.reply(Err(Failure::refused("Add a Worker checkout through your local daemon."))),
                     ));
                 }
-                Replying::Now(self.open_stream(reply, streamer, Ok(crate::adding::begin(daemon, asked))))
+                self.open_stream(reply, streamer, Ok(crate::adding::begin(daemon, asked)))
             }
             ClientMessage::StopCheckout(asked) => {
                 daemon.adding.stop(&asked.folder);
@@ -127,32 +126,34 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                 let thread = daemon.thread(id).ok_or_else(|| Failure::not_found(no_such_thread(id)));
                 let source = thread.and_then(|thread| self.thread_feed(thread, held));
                 daemon.opened(id);
-                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
             ClientMessage::Outline(asked) => {
                 let source = self.thread(asked.thread).and_then(|thread| OutlineFeed::of(thread, self.linked()));
-                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
             ClientMessage::FollowTask(asked) => {
                 let thread = self.thread(asked.thread);
                 let source = thread.and_then(|thread| TaskFeed::of(thread, asked.message, self.linked()));
-                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
             ClientMessage::Workspace(asked) => {
                 let source = Ok(WorkspaceFeed::of(daemon.clone(), self.caller.is_linked(), asked.proxy_addresses));
-                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
             // Another machine's client has no say in this machine's group.
             ClientMessage::Group(asked) => {
                 let source = match self.caller.is_linked() {
                     true => Err(Failure::refused("a client of another machine does not follow this machine's group")),
-                    false => Ok(GroupFeed::of(daemon.clone())),
+                    false => Ok(GroupFeed::of(daemon.clone(), asked.changes)),
                 };
-                Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+                // Which opens on everything the other machines list.
+                let streamer = asked.streamer(request).packing_for(&self.hello);
+                self.open_stream(asked.replier(request), streamer, source)
             }
             ClientMessage::Schedules(asked) => {
                 let source = Ok(ScheduleFeed::of(daemon.clone()));
-                Replying::Now(self.open_numbered(asked.replier(request), asked.streamer(request), source))
+                self.open_numbered(asked.replier(request), asked.streamer(request), source)
             }
             ClientMessage::OpenTerminal(asked) => {
                 let request::OpenTerminal { thread: id, number, size } = asked;
@@ -549,7 +550,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     });
                     told
                 });
-                Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+                self.open_stream(asked.replier(request), asked.streamer(request), source)
             }
             ClientMessage::GitStatus(asked) => {
                 let thread =
@@ -562,7 +563,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
                     });
                     told
                 });
-                Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+                self.open_stream(asked.replier(request), asked.streamer(request), source)
             }
             // A checkout cut off part way would leave the folder half moved.
             ClientMessage::Switch(asked) => {

@@ -40,7 +40,7 @@ struct Projects: View {
         VStack(alignment: .leading, spacing: Size.unit) {
             HStack(spacing: Size.unit * 2) {
                 Text(page.heading)
-                    .font(.sans(Size.headline, relativeTo: .title2, face: .emphasis))
+                    .font(.sans(Size.headline, relativeTo: .title2, face: .title))
                     .foregroundStyle(Color(look.palette.foreground))
                 if let asking = page.asking {
                     Tag(said: asking)

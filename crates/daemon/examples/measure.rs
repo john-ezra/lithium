@@ -177,7 +177,8 @@ async fn converse(socket: &Path, agent: &str, folder: &Path, turns: usize) -> st
     let mut next = async || -> std::io::Result<String> {
         lines.next_line().await?.ok_or(std::io::ErrorKind::UnexpectedEof.into())
     };
-    writer.write_all(&encode(&Hello::current())).await?;
+    // Offering nothing, so that every line comes whole.
+    writer.write_all(&encode(&Hello { capabilities: Vec::new(), ..Hello::current() })).await?;
     let _: Hello = decode(&next().await?)?;
     let folder = folder.to_str().ok_or(std::io::Error::other("the home's path is not UTF-8"))?;
     let mut asked = 0;

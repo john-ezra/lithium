@@ -1,5 +1,7 @@
 TheFuture-Regular.otf
 TheFuture-Medium.otf
 TheFuture-Bold.otf
+TheFuture-Black.otf
 TheFuture-Italic.otf
 TheFuture-BoldItalic.otf
+TheFuture-BlackItalic.otf

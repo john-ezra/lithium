@@ -11,8 +11,9 @@ use lithium_protocol::machines::{
 };
 use lithium_protocol::{
     ADD_CHECKOUT, ASSIGN_CHECKOUT, Call, ClientLine, ClientMessage, DaemonLine, DecodeError, Ended, Failure, Hello,
-    PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId, StreamNumbers,
-    Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
+    Incoming, PROTOCOL_VERSION, PROVIDER_SIGN_IN, Project, ProjectId, Replied, Replies, RequestId, SendId,
+    StreamNumbers, Streamed, Thread, ThreadId, ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode,
+    request,
 };
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -172,8 +173,25 @@ async fn open_local(path: &Path, user: &LocalUser) -> Result<(Reader, Writer), C
     Ok((Box::new(reader), Box::new(writer)))
 }
 
+/// The daemon's lines, each whole, whatever parts it came in.
+struct Lines {
+    read: tokio::io::Lines<BufReader<Reader>>,
+    parts: Incoming,
+}
+
+impl Lines {
+    async fn next_line(&mut self) -> io::Result<Option<String>> {
+        while let Some(line) = self.read.next_line().await? {
+            if let Some(line) = self.parts.take(line) {
+                return Ok(Some(line));
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub struct Link {
-    lines: Lines<BufReader<Reader>>,
+    lines: Lines,
     /// Includes its hello.
     received: u64,
     writer: Writer,
@@ -741,7 +759,7 @@ impl Link {
             .map_err(|_| no_daemon("its first line is not UTF-8, where a hello was due".to_owned()))?;
         let hello: Hello =
             decode(&line).map_err(|error| no_daemon(format!("its first line is {error}, where a hello was due")))?;
-        let lines = reader.lines();
+        let lines = Lines { read: reader.lines(), parts: Incoming::default() };
         let (held, sending, numbering) = (Vec::new(), HashMap::new(), StreamNumbers::default());
         Ok(Self { lines, received: 1, writer, on: None, threads: hello, machines: None, held, sending, numbering })
     }
@@ -1076,7 +1094,7 @@ impl Told {
     }
 }
 
-async fn next_line(lines: &mut Lines<BufReader<Reader>>) -> io::Result<String> {
+async fn next_line(lines: &mut Lines) -> io::Result<String> {
     lines
         .next_line()
         .await?
@@ -1096,12 +1114,7 @@ fn unreadable(number: u64, error: DecodeError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("the daemon's line {number} is {error}"))
 }
 
-async fn receive(
-    lines: &mut Lines<BufReader<Reader>>,
-    mut received: u64,
-    mut numbering: StreamNumbers,
-    told: &Told,
-) -> Option<String> {
+async fn receive(lines: &mut Lines, mut received: u64, mut numbering: StreamNumbers, told: &Told) -> Option<String> {
     loop {
         let said = match lines.next_line().await {
             Ok(Some(line)) => {

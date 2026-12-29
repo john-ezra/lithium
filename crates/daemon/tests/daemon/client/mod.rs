@@ -3,10 +3,10 @@
 use lithium_local::{Reader, Writer, connect, split};
 use lithium_protocol::machines::{MachineKind, MachinesAnswer, MachinesHello, MachinesRequest, PairingCode};
 use lithium_protocol::{
-    Attachment, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, ItemId,
-    ItemKind, ItemState, Project, ProjectId, Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask, Selection,
-    SendId, Streamed, Subscription, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadSummary, ThreadUpdate,
-    Workspace, WorkspaceUpdate, decode, encode, request,
+    Attachment, Call, ClientLine, ClientMessage, DaemonLine, Ended, Failure, GroupUpdate, Hello, Home, Incoming,
+    ItemId, ItemKind, ItemState, Project, ProjectId, Replied, RequestId, RuntimeMode, ScheduleList, ScheduledTask,
+    Selection, SendId, Streamed, Subscription, Task, TaskStatus, Thread, ThreadEvent, ThreadId, ThreadSummary,
+    ThreadUpdate, Workspace, WorkspaceUpdate, decode, encode, request,
 };
 use lithium_testing::TestFolder;
 use lithiumd::{Agents, Git, ListenAddress, LocalSocket, Store, Terminals, serve};
@@ -249,6 +249,7 @@ pub fn temp_folder() -> String {
 /// for and the messages it follows apart, whichever of them comes first.
 pub struct Client {
     lines: Lines<BufReader<Reader>>,
+    parts: Incoming,
     writer: Writer,
     asked: u64,
     replies: HashMap<RequestId, Replied>,
@@ -289,7 +290,8 @@ impl Client {
         let (reader, writer) = split(connect(path).await.expect("connect"));
         let lines = BufReader::new(reader).lines();
         let (replies, held, numbered, threads) = (HashMap::new(), VecDeque::new(), HashMap::new(), HashMap::new());
-        Self { lines, writer, asked: 0, replies, held, numbered, threads, follows: HashMap::new() }
+        let (parts, follows) = (Incoming::default(), HashMap::new());
+        Self { lines, parts, writer, asked: 0, replies, held, numbered, threads, follows }
     }
 
     pub async fn join(path: &Path) -> Self {
@@ -401,7 +403,7 @@ impl Client {
     /// and of how its machine can be reached. What else comes meanwhile is passed over.
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
         let workspace = self.workspace().await;
-        let group = self.subscribe(request::Group {}).await.expect("the group's stream opens");
+        let group = self.subscribe(request::Group::default()).await.expect("the group's stream opens");
         let machines = self.streamed::<request::Group>(group).await;
         let reachability = self.streamed::<request::Group>(group).await;
         match (machines, reachability) {
@@ -608,7 +610,12 @@ impl Client {
     /// The next line read, as sent and decoded, every stream's numbers checked as the client library checks them, so
     /// that no test passes over a lost item.
     pub async fn line_as_sent(&mut self) -> Option<(String, DaemonLine)> {
-        let sent = self.line().await?;
+        let sent = loop {
+            let line = self.line().await?;
+            if let Some(line) = self.parts.take(line) {
+                break line;
+            }
+        };
         let line: DaemonLine = decode(&sent).expect("decode");
         if let DaemonLine::Stream { stream, line } = &line {
             let last = self.numbered.get(stream).copied().unwrap_or(0);

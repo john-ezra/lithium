@@ -129,7 +129,8 @@ async fn talk(socket: &Path, session: Session<'_>) -> Result<(), String> {
     let mut lines = BufReader::new(reader).lines();
     let hello = lines.next_line().await.map_err(failed)?.ok_or("the daemon closed")?;
     decode::<Hello>(&hello).map_err(|error| error.to_string())?;
-    writer.write_all(&encode(&Hello::current())).await.map_err(failed)?;
+    // Offering nothing, so that every line comes whole.
+    writer.write_all(&encode(&Hello { capabilities: Vec::new(), ..Hello::current() })).await.map_err(failed)?;
     let mut asked = 0;
     let mut asking = |message: ClientMessage| {
         asked += 1;

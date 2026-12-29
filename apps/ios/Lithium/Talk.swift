@@ -73,7 +73,7 @@ struct Talk: View {
             .accessibilityLabel(said.back)
             VStack(alignment: .leading, spacing: Size.unit / 2) {
                 Text(around?.title ?? "")
-                    .font(.sans(Size.text, relativeTo: .headline, face: .emphasis))
+                    .font(.sans(Size.text, relativeTo: .headline, face: .title))
                     .foregroundStyle(Color(around?.titled == false ? look.palette.muted : look.palette.foreground))
                 Text(around?.on ?? "")
                     .font(.sans(Size.small, relativeTo: .footnote))
