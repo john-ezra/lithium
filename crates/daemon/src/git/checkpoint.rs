@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 const CHECKPOINT_LIMIT: Duration = Duration::from_secs(30);
 
 /// Nothing that would tie this index to the user's, or hide a file's change from `git add -A`.
-const INDEX_SETTINGS: [&str; 10] = [
+pub(super) const INDEX_SETTINGS: [&str; 8] = [
     "-c",
     "sparse.expectFilesOutsideOfPatterns=false",
     "-c",
@@ -23,8 +23,6 @@ const INDEX_SETTINGS: [&str; 10] = [
     "splitIndex.sharedIndexExpire=never",
     "-c",
     "core.ignorestat=false",
-    "-c",
-    "core.safecrlf=false",
 ];
 
 const DURABLE: [&str; 4] = ["-c", "core.fsync=objects,reference", "-c", "core.fsyncMethod=fsync"];
@@ -48,32 +46,17 @@ impl Git {
             let each = Deadline::after(CHECKPOINT_LIMIT);
             Purpose::Checkpoint(deadline.map_or(each, |deadline| deadline.within(CHECKPOINT_LIMIT)))
         };
-        let index = ["rev-parse", "--path-format=absolute", "--git-path", "index"];
-        let index = self.run(folder, at(deadline), PRINTED, index).await?;
-        let index = index.succeeded("Git finds no repository for the thread's folder")?.value().to_owned();
-        let head = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
-        let head = self.run(folder, at(deadline), PRINTED, head).await?;
-        let head = (head.code == Some(0)).then(|| head.value().to_owned());
         let scratch =
             Scratch::new().map_err(|error| format!("the daemon cannot make a folder to stage in: {error}"))?;
         let own = scratch.0.join("index");
+        let head = self.read_head(folder, || at(deadline), &own).await?;
         let given = [("GIT_INDEX_FILE", own.as_os_str())];
         let run = async |args: Vec<&str>, context: &str| -> Result<CommandOutput, String> {
             let args: Vec<&str> = INDEX_SETTINGS.into_iter().chain(args).collect();
             let written = self.output_given(folder, at(deadline), PRINTED, args, &given).await?;
             super::actions::ran(written).succeeded(context)
         };
-        if head.is_some() {
-            let reused = match reusable(Path::new(&index), &own) {
-                Some(stamp) => run(vec!["read-tree", "--reset", "HEAD"], "").await.is_ok() && stamped(&own, stamp),
-                None => false,
-            };
-            if !reused {
-                let _ = std::fs::remove_file(&own);
-                run(vec!["read-tree", "HEAD"], "Git cannot read the commit the folder is at").await?;
-            }
-        }
-        let adding = DURABLE.into_iter().chain(["add", "-A", "--", "."]).collect();
+        let adding = DURABLE.into_iter().chain(["-c", "core.safecrlf=false", "add", "-A", "--", "."]).collect();
         run(adding, "Git cannot stage what the folder holds").await?;
         let tree =
             run(DURABLE.into_iter().chain(["write-tree"]).collect(), "Git cannot write the checkpoint's tree").await?;
@@ -90,6 +73,40 @@ impl Git {
         let updating = DURABLE.into_iter().chain(["update-ref", reference, committed.value()]);
         self.run(folder, at(deadline), PRINTED, updating).await?.succeeded("Git cannot keep the checkpoint")?;
         Ok(())
+    }
+
+    /// Fills `own`, an index of the daemon's, with the commit the folder is at, and returns that commit. It starts from a
+    /// copy of the repository's index, which knows the files unchanged since Git last read them, so that staging reads
+    /// only the others. `None` where there is no commit yet, which leaves `own` unmade and so empty.
+    pub(super) async fn read_head(
+        &self,
+        folder: &Path,
+        at: impl Fn() -> Purpose,
+        own: &Path,
+    ) -> Result<Option<String>, String> {
+        let index = ["rev-parse", "--path-format=absolute", "--git-path", "index"];
+        let index = self.run(folder, at(), PRINTED, index).await?;
+        let index = index.succeeded("Git finds no repository for the thread's folder")?.value().to_owned();
+        let head = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
+        let head = self.run(folder, at(), PRINTED, head).await?;
+        if head.code != Some(0) {
+            return Ok(None);
+        }
+        let given = [("GIT_INDEX_FILE", own.as_os_str())];
+        let read = async |how: &[&str]| -> Result<CommandOutput, String> {
+            let args = INDEX_SETTINGS.iter().chain(&["read-tree"]).chain(how).chain(&["HEAD"]);
+            let written = self.output_given(folder, at(), PRINTED, args, &given).await?;
+            super::actions::ran(written).succeeded("Git cannot read the commit the folder is at")
+        };
+        let reused = match reusable(Path::new(&index), own) {
+            Some(stamp) => read(&["--reset"]).await.is_ok() && stamped(own, stamp),
+            None => false,
+        };
+        if !reused {
+            let _ = std::fs::remove_file(own);
+            read(&[]).await?;
+        }
+        Ok(Some(head.value().to_owned()))
     }
 
     pub(crate) async fn has_checkpoint(&self, folder: &Path, reference: &str) -> bool {
