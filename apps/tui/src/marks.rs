@@ -1,5 +1,5 @@
-//! The screen marks each part of it an event changed, and draws what is marked once, as the event ends, however many
-//! changes the event made.
+//! The screen marks each part of it an event changed, and draws what is marked once, however many changes were made: as
+//! the event ends, or with the next frame for what can come many times a frame.
 
 use lithium_client::panes::Companion;
 use opentui::prelude::*;
@@ -76,6 +76,12 @@ impl Marks {
         self.due(app);
     }
 
+    /// As [`Marks::refresh`], but with the next frame, for what the daemons say, which comes many times a frame while
+    /// an agent writes.
+    pub fn refresh_by_frame(&mut self, app: &App) {
+        self.by_frame(app);
+    }
+
     pub fn all(&mut self, app: &App) {
         self.mark_all();
         self.due(app);
@@ -85,13 +91,12 @@ impl Marks {
     /// frame, as turns of the wheel do.
     pub fn all_by_frame(&mut self, app: &App) {
         self.mark_all();
-        if !mem::replace(&mut self.due_by_frame, true) {
-            let flush = self.flush.clone();
-            app.animate(move |cx, _| {
-                flush(cx.app());
-                false
-            });
-        }
+        self.by_frame(app);
+    }
+
+    /// Whether a flush is still to come. One that ran early leaves nothing for the others asked for before it.
+    pub fn pending(&self) -> bool {
+        self.due || self.due_by_frame
     }
 
     /// What is marked, now to be drawn. Anything marked while it draws is drawn by another flush after it.
@@ -102,6 +107,16 @@ impl Marks {
 
     fn mark_all(&mut self) {
         self.marked = Marked { list: true, panes: Panes::All, over: true, page: true };
+    }
+
+    fn by_frame(&mut self, app: &App) {
+        if !self.due && !mem::replace(&mut self.due_by_frame, true) {
+            let flush = self.flush.clone();
+            app.animate(move |cx, _| {
+                flush(cx.app());
+                false
+            });
+        }
     }
 
     fn due(&mut self, app: &App) {

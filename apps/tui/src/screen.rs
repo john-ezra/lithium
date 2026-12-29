@@ -192,7 +192,7 @@ pub fn build(
         let flushed = this.clone();
         let marks = Marks::new(move |app| {
             if let Some(screen) = flushed.upgrade() {
-                screen.borrow_mut().flush(app);
+                screen.borrow_mut().flush_pending(app);
             }
         });
         RefCell::new(Screen {
@@ -431,6 +431,7 @@ pub fn build(
         let screen = screen.clone();
         move |cx, text| {
             let mut screen = screen.borrow_mut();
+            screen.flush_pending(cx.app());
             if screen.guide.visible() {
                 screen.guide.dismiss(cx.app());
                 let paste = Event::Paste(text.to_owned());
@@ -605,7 +606,7 @@ impl Screen {
                 told => self.told(app, told),
             }
         }
-        self.marks.refresh(app);
+        self.marks.refresh_by_frame(app);
     }
 
     /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread,
@@ -700,6 +701,7 @@ impl Screen {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        self.flush_pending(app);
         let press = crate::keys::press(key);
         if keys::held_enter(&press, &self.seen(app)) {
             return true;
@@ -774,6 +776,9 @@ impl Screen {
     /// text to copy it is not taken for a click. The right button, which selects nothing, clicks a thread's row, and
     /// text, which is the left button's to select. What it gives back is the key a click stands for.
     fn mouse(&mut self, app: &App, event: &MouseEvent) -> Option<KeyEvent> {
+        if event.kind != MouseEventKind::Moved {
+            self.flush_pending(app);
+        }
         self.touch(app);
         if self.guide.pending() && !self.guide.visible() && matches!(event.kind, MouseEventKind::Down(_)) {
             self.guide.dismiss(app);
@@ -2501,6 +2506,13 @@ impl Screen {
         self.confirming.draw(app);
         self.guide.draw(app);
         self.marks.all(app);
+    }
+
+    /// What waits to be drawn, drawn now, so that a key, a paste or a click acts on what the daemons last said.
+    fn flush_pending(&mut self, app: &App) {
+        if self.marks.pending() {
+            self.flush(app);
+        }
     }
 
     /// The one place the screen draws: each part marked since the last flush, once.
