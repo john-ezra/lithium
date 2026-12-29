@@ -8,7 +8,7 @@ use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
 use crate::limits::Columns;
 use crate::look::{
-    self, DETAIL, EMPHASIS, HAIRLINE, HEADLINE, HEADLINE_LINE, LINE, Look, MARGIN, SMALL, SMALL_LINE, STROKE, TEXT,
+    self, DETAIL, HAIRLINE, HEADLINE, HEADLINE_LINE, LINE, Look, MARGIN, SMALL, SMALL_LINE, STROKE, TEXT, TITLE_WEIGHT,
     UNIT, tabular,
 };
 use crate::parts;
@@ -153,7 +153,7 @@ impl Usage {
                         div()
                             .text_size(HEADLINE)
                             .line_height(HEADLINE_LINE)
-                            .font_weight(EMPHASIS)
+                            .font_weight(TITLE_WEIGHT)
                             .child(spent.total.first.clone()),
                     )
                     .child(div().text_color(tones.note).child(spent.total.beside)),
@@ -234,7 +234,7 @@ impl gpui::EventEmitter<Ask> for Usage {}
 
 /// A heading over a part of what the dialog shows: a quiet label.
 fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
-    parts::aside(text, cx).font_weight(EMPHASIS)
+    parts::aside(text, cx).font_weight(TITLE_WEIGHT)
 }
 
 /// Said of what is shown, or in place of it: a note, at the size of what is around it.

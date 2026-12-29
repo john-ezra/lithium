@@ -15,9 +15,10 @@ use crate::preferences;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, Div, FontFeatures, FontWeight, Global, Hsla, ParentElement, Pixels, SharedString, Styled, WindowAppearance,
-    div, px,
+    App, Div, FontFeatures, FontWeight, Global, Hsla, ParentElement, Pixels, SharedString, StyleRefinement, Styled,
+    WindowAppearance, div, px,
 };
+use gpui_base::{TextViewDefaults, TextViewStyle};
 use lithium_client::palette::{Mode, Palette, Rgb, Tone, code_style};
 use lithium_client::panel::{self, Rgba};
 use lithium_client::theme::{self, ThemeChoice};
@@ -52,11 +53,12 @@ pub const HEADLINE: Pixels = px(if cfg!(the_future) { 19.25 } else { 18. });
 pub const HEADLINE_LINE: Pixels = px(26.);
 /// A key in its chip.
 pub const KEY: Pixels = px(11.);
-/// The weight that sets text apart from what is around it: a title, a heading, the chosen row. The face has no
-/// heavier weight than [`STRONG`], so nothing is set bolder than that.
+/// Labels and the selected row.
 pub const EMPHASIS: FontWeight = FontWeight::MEDIUM;
-/// The weight of words on a fill, which have to carry against it: a button's label.
-pub const STRONG: FontWeight = if cfg!(the_future) { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
+/// Titles and headings in the interface.
+pub const TITLE_WEIGHT: FontWeight = if cfg!(the_future) { FontWeight::BOLD } else { EMPHASIS };
+/// Strong text in a reply, matched words and the label on a filled button.
+pub const STRONG: FontWeight = if cfg!(the_future) { FontWeight::BLACK } else { FontWeight::SEMIBOLD };
 /// The unit every space is counted in.
 pub const UNIT: Pixels = px(4.);
 /// A column's margin, and the page's.
@@ -268,6 +270,25 @@ fn kit(colors: &Colors, scrim: Hsla, palette: &Palette, sans: SharedString, mono
             theme.highlight_theme = code;
         }
     });
+    if cfg!(the_future) {
+        // Previews and pull requests take their Markdown from the kit's defaults. Keep its syntax highlighter.
+        let style = markdown(cx).with_heading(|_| StyleRefinement::default().font_weight(TITLE_WEIGHT));
+        TextViewDefaults::global(cx).with_style(style).install(cx);
+    }
+}
+
+/// Base distinguishes strong spans from headings. Its component wrapper only lets us change the size of a heading.
+pub fn markdown(cx: &App) -> TextViewStyle {
+    let theme = gpui_component::Theme::global(cx);
+    let style = TextViewStyle::from_theme(cx.global())
+        .with_link(theme.link)
+        .with_link_hover(theme.link_hover)
+        .with_code_background(theme.muted)
+        .with_code_block(StyleRefinement::default().rounded(theme.radius))
+        .with_table(StyleRefinement::default().rounded(theme.radius))
+        .with_table_head(StyleRefinement::default().bg(theme.table_head).text_color(theme.table_head_foreground))
+        .with_table_row_hover(theme.table_hover);
+    if cfg!(the_future) { style.with_strong(STRONG.into()) } else { style }
 }
 
 /// Code in a reply colored as the terminal interface colors it: each name the kit's highlight theme sets, as the client
@@ -343,18 +364,20 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, scrim: Hsla, sans
 
 /// A heading in what is read, by its level: the first three each a step over [`READING`], and any deeper at its
 /// size, set apart by weight alone.
-pub fn reading_heading(level: u8) -> Pixels {
-    match level {
+pub fn reading_heading(level: u8) -> StyleRefinement {
+    let size = match level {
         1 => HEADLINE,
         2 => READING + px(2.),
         3 => READING + px(1.),
         _ => READING,
-    }
+    };
+    let heading = StyleRefinement::default().text_size(size);
+    if cfg!(the_future) { heading.font_weight(TITLE_WEIGHT) } else { heading }
 }
 
 /// A heading in a column or a dialog: the size of what is under it, set apart by weight alone.
 pub fn heading(text: impl Into<SharedString>) -> Div {
-    div().font_weight(EMPHASIS).line_height(LINE).child(text.into())
+    div().font_weight(TITLE_WEIGHT).line_height(LINE).child(text.into())
 }
 
 /// Figures in columns line up, digit under digit.
