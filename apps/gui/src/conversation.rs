@@ -463,10 +463,16 @@ impl Render for Conversation {
             div().w_full().flex().justify_center().px(MARGIN * 2.).child(div().w_full().max_w(lane).child(line))
         });
         // What is read is set a step larger than the window's own text, its lines further apart.
-        div().size_full().flex().flex_col().text_size(READING).line_height(READING_LINE).children(find).child(
-            div().flex_1().min_h_0().child(
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_weight(gpui::FontWeight::NORMAL)
+            .text_size(READING)
+            .line_height(READING_LINE)
+            .children(find)
+            .child(div().flex_1().min_h_0().child(
                 list(self.list.clone(), move |at, window, cx| row(at, window, cx).into_any_element()).size_full(),
-            ),
-        )
+            ))
     }
 }

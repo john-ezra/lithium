@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 /// What a stream's items come from, until it says how the stream ends. A stream numbered by what it follows has each
 /// item said with its number, as `(number, item)`.
-pub(super) trait Source<I, O>: Send + 'static {
+pub(crate) trait Source<I, O>: Send + 'static {
     fn next(&mut self) -> impl Future<Output = Streamed<I, O>> + Send;
 }
 

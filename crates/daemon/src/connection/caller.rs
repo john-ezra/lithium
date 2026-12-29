@@ -40,6 +40,7 @@ fn for_phones(message: &ClientMessage) -> bool {
         // Threads.
         Asked::Start(_)
         | Asked::Open(_)
+        | Asked::Outline(_)
         | Asked::Fork(_)
         | Asked::Handoff(_)
         | Asked::SideChat(_)

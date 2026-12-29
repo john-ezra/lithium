@@ -15,7 +15,7 @@ use panel::Panel;
 
 /// The threads with an answer kept for a request they still ask unchanged.
 pub(crate) fn answer_owners(answers: &Answers, daemons: &Daemons) -> Vec<ThreadAt> {
-    answers.owners(|at| daemons.thread(at))
+    answers.owners(|at, item| daemons.asked(at, item))
 }
 
 impl Did {

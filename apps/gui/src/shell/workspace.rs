@@ -13,7 +13,7 @@ use crate::daemons::Daemons;
 use crate::feature::{BarPart, Heard, PaneBar, Place, Registered, Remark, SaidIn, Word};
 use crate::frame::{self, EDGE};
 use crate::keys::{Column, Command, CommandPlace, PaneDirection};
-use crate::look::{self, HAIRLINE, HEAD, LINE, Look, MARGIN, TEXT, TITLE_WEIGHT, UNIT};
+use crate::look::{self, EMPHASIS, HAIRLINE, HEAD, LINE, Look, MARGIN, TEXT, UNIT};
 use crate::panes;
 use crate::parts::{self, Edge};
 use crate::shown::{PaneOf, Showing};
@@ -552,7 +552,7 @@ impl Shell {
         };
         let title = said.title.clone().unwrap_or_else(|| Pane::Companion(pane).name());
         let titled = {
-            let face = Font { weight: TITLE_WEIGHT, ..font(sans) };
+            let face = Font { weight: EMPHASIS, ..font(sans) };
             let run = TextRun { len: title.len(), font: face, ..TextRun::default() };
             window.text_system().shape_line(title.clone().into(), TEXT, &[run], None).width
         };
@@ -610,7 +610,7 @@ impl Shell {
         let by_path = Pane::Companion(pane).named_by_path();
         let title = div()
             .min_w_0()
-            .font_weight(TITLE_WEIGHT)
+            .font_weight(EMPHASIS)
             .text_color(ink)
             .map(|title| if by_path { title.text_ellipsis_start() } else { title.text_ellipsis() })
             .when(detail.is_some(), |title| title.flex_none())

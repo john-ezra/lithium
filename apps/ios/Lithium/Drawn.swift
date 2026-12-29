@@ -91,7 +91,7 @@ private struct Message: View {
                 Text(word).font(.sans(Size.small, relativeTo: .footnote)).foregroundStyle(Color(look.tones.note))
             }
         }
-        .font(.sans(Size.text, relativeTo: .body))
+        .font(.sans(Size.text, relativeTo: .body, face: .regular))
         .foregroundStyle(Color(waits ? look.palette.muted : look.palette.foreground))
         .padding(.horizontal, Size.unit * 3.5)
         .padding(.vertical, Size.unit * 2.5)
@@ -340,7 +340,7 @@ private struct Delegated: View {
                 HStack(spacing: Size.unit * 2) {
                     ThreadMark(mark: card.mark, ink: ink(tone: card.markTone))
                     Text(verbatim: card.name)
-                        .font(.sans(Size.step, relativeTo: .subheadline, face: .title))
+                        .font(.sans(Size.step, relativeTo: .subheadline, face: .emphasis))
                         .foregroundStyle(Color(look.palette.foreground))
                         .lineLimit(1)
                     Spacer(minLength: 0)
@@ -417,7 +417,7 @@ private struct Reads: View {
         case .text(let spans):
             text(spans, at: quiet ? Size.step : Size.text).lineSpacing(Size.unit)
         case .heading(let level, let spans):
-            text(spans, at: quiet ? Size.step : Size.heading(level), face: .heading)
+            text(spans, at: quiet ? Size.step : Size.heading(level), face: .strong)
                 .padding(.top, Size.unit)
                 .accessibilityAddTraits(.isHeader)
         case .code(let language, let code):
@@ -440,7 +440,7 @@ private struct Reads: View {
         let weight: SansFace = span.strong ? .strong : face
         if span.code {
             var font = Font.mono(size - 2, relativeTo: .body)
-            if weight == .heading || weight == .strong { font = font.bold() }
+            if weight == .strong { font = font.bold() }
             said.font = span.slanted ? font.italic() : font
             said.backgroundColor = Color(look.tones.chosen)
         } else {

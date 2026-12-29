@@ -10,7 +10,7 @@ use super::machines::{Group, MachineState};
 use super::new_thread::NewThreadState;
 use super::project::Listed;
 use super::schedule::Schedules;
-use super::thread::OfThread;
+use super::thread::{OfThread, Outlined};
 use crate::daemons::{Daemons, Shown};
 use crate::machine::ThreadAt;
 use std::collections::HashMap;
@@ -25,6 +25,8 @@ pub struct Snapshot {
     pub(super) models: Arc<Models>,
     pub(super) commands: Arc<Commands>,
     pub(super) threads: Arc<HashMap<ThreadAt, Arc<OfThread>>>,
+    /// Of each thread at work under one shown.
+    pub(super) outlines: Arc<HashMap<ThreadAt, Outlined>>,
     pub(super) drafts: Arc<Drafts>,
     pub(super) new_thread: Arc<NewThreadState>,
     pub(super) git: Arc<Git>,

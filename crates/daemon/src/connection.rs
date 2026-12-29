@@ -13,7 +13,7 @@ mod turns;
 
 use crate::daemon::Daemon;
 use crate::delegation::remote;
-use crate::machines::{Channel, MachinesReply, carry};
+use crate::machines::{Channel, Machines, MachinesReply, carry};
 use crate::terminal::{PrivateInput, TerminalFollower};
 use crate::thread::Thread;
 pub use caller::Caller;
@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+pub(crate) use streams::Source;
 use threads::{Starting, ThreadFeed};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -222,8 +223,13 @@ impl<'d, W> Connection<'d, W> {
         }
     }
 
+    /// What names the machines of a thread's tasks as the group does, for a caller on another machine.
+    fn linked(&self) -> Option<Arc<Machines>> {
+        self.caller.is_linked().then(|| self.daemon.machines.clone())
+    }
+
     fn thread_feed(&self, thread: Arc<Thread>, held: Option<Held>) -> Result<ThreadFeed, Failure> {
-        ThreadFeed::of(thread, self.caller.is_linked().then(|| self.daemon.machines.clone()), held)
+        ThreadFeed::of(thread, self.linked(), held)
     }
 
     /// A thread deleted between its start and its stream's opening is started afresh, as a start sent again is.

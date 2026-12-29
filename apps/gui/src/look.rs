@@ -53,12 +53,14 @@ pub const HEADLINE: Pixels = px(if cfg!(the_future) { 19.25 } else { 18. });
 pub const HEADLINE_LINE: Pixels = px(26.);
 /// A key in its chip.
 pub const KEY: Pixels = px(11.);
-/// Labels and the selected row.
+/// The default for the interface, outside the text that is read and written.
+pub const INTERFACE: FontWeight = if cfg!(the_future) { FontWeight::MEDIUM } else { FontWeight::NORMAL };
+/// Pane titles, labels and the selected row.
 pub const EMPHASIS: FontWeight = FontWeight::MEDIUM;
-/// Titles and headings in the interface.
-pub const TITLE_WEIGHT: FontWeight = if cfg!(the_future) { FontWeight::BOLD } else { EMPHASIS };
-/// Strong text in a reply, matched words and the label on a filled button.
-pub const STRONG: FontWeight = if cfg!(the_future) { FontWeight::BLACK } else { FontWeight::SEMIBOLD };
+/// Strong text in a reply and matched words.
+pub const STRONG: FontWeight = if cfg!(the_future) { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
+/// The headline of a page.
+pub const TITLE_WEIGHT: FontWeight = if cfg!(the_future) { STRONG } else { EMPHASIS };
 /// The unit every space is counted in.
 pub const UNIT: Pixels = px(4.);
 /// A column's margin, and the page's.
@@ -375,9 +377,9 @@ pub fn reading_heading(level: u8) -> StyleRefinement {
     if cfg!(the_future) { heading.font_weight(TITLE_WEIGHT) } else { heading }
 }
 
-/// A heading in a column or a dialog: the size of what is under it, set apart by weight alone.
+/// A column or dialog heading uses the same size as the rows below it.
 pub fn heading(text: impl Into<SharedString>) -> Div {
-    div().font_weight(TITLE_WEIGHT).line_height(LINE).child(text.into())
+    div().font_weight(EMPHASIS).line_height(LINE).child(text.into())
 }
 
 /// Figures in columns line up, digit under digit.

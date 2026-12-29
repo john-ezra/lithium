@@ -201,7 +201,7 @@ private struct Title: View {
 
     var body: some View {
         Text(verbatim: text)
-            .font(.sans(Size.text, relativeTo: .body, face: .title))
+            .font(.sans(Size.text, relativeTo: .body, face: .emphasis))
             .foregroundStyle(Color(look.palette.foreground))
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityAddTraits(.isHeader)
@@ -261,7 +261,7 @@ private struct Tabs: View {
                         }
                         Text(tab.name).foregroundStyle(ink)
                     }
-                    .font(.sans(Size.small, relativeTo: .footnote, face: current ? .emphasis : .regular))
+                    .font(.sans(Size.small, relativeTo: .footnote, face: current ? .emphasis : .interface))
                     .frame(minHeight: Size.row)
                     .contentShape(.rect)
                 }
@@ -318,7 +318,7 @@ private struct Line: View {
         )
         .focused($keyed)
         .lineLimit(1...4)
-        .font(.sans(Size.text, relativeTo: .body))
+        .font(.sans(Size.text, relativeTo: .body, face: .regular))
         .foregroundStyle(Color(look.palette.foreground))
         .tint(Color(look.palette.accent))
         .padding(.horizontal, Size.unit * 3)

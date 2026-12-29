@@ -82,6 +82,7 @@ impl Preview {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .font_weight(gpui::FontWeight::NORMAL)
             .text_size(READING)
             .line_height(READING_LINE)
             .child(div().w_full().flex().justify_center().px(MARGIN * 2.).child(column))

@@ -11,10 +11,13 @@ pub mod details;
 pub mod question;
 pub mod secret;
 
-use crate::agents::thread_title;
+use crate::agents::agent_name;
 use crate::client::{self, Client, Notice, Ticket};
 use crate::confirm::{self, bare};
-use crate::data::{Answer, Item, ItemId, ItemState, Question, Reply, SendId, Thread, ThreadId};
+use crate::daemons::Under;
+use crate::data::{
+    Answer, Item, ItemId, ItemState, PrivateRequest, Question, Reply, SendId, Thread, ThreadId, ThreadOutline,
+};
 use crate::keys::{Hint, KeyCode, Press};
 use crate::machine::{Machine, ThreadAt};
 pub use question::{Act, Call, Outcome, Row};
@@ -23,7 +26,19 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The oldest request still open in the thread; the others wait their turn.
 pub fn asking(thread: &Thread) -> Option<&Item> {
-    thread.items.iter().find(|item| item.kind.asks_the_user() && item.state == ItemState::Open)
+    thread.asks().next()
+}
+
+/// The request or question as it still stands open, by whichever is held of its thread.
+pub(crate) fn asked(copy: Option<&Thread>, outline: Option<&ThreadOutline>, id: ItemId) -> Option<Item> {
+    let open = copy.into_iter().flat_map(Thread::asks).chain(outline.into_iter().flat_map(|outline| &outline.asks));
+    open.into_iter().find(|item| item.id == id).cloned()
+}
+
+/// What the thread asks privately, by whichever is held of it.
+pub(crate) fn asked_privately(copy: Option<&Thread>, outline: Option<&ThreadOutline>) -> Option<Box<PrivateRequest>> {
+    let own = copy.and_then(|thread| thread.private_request.as_ref());
+    own.or_else(|| outline?.private_request.as_ref()).cloned()
 }
 
 /// The questions without a reply, with where the first of them is among the call's.
@@ -53,21 +68,23 @@ pub struct DelegatedPrivate {
     pub title: String,
 }
 
-/// What asks in the unended tasks under a thread, which it asks on its page: of `children`, the threads delegated from
-/// it at any depth that the library follows, the first request of each, and the first private request of one that has
-/// no other.
-pub fn delegated(children: impl IntoIterator<Item = Arc<Thread>>) -> (Vec<DelegatedRequest>, Option<DelegatedPrivate>) {
+/// What asks in the unended tasks under a thread, which it asks on its page: of `under`, the threads delegated from it
+/// at any depth that the library follows, the first request of each, and the first private request of one that has no
+/// other.
+pub(crate) fn delegated(under: impl IntoIterator<Item = Under>) -> (Vec<DelegatedRequest>, Option<DelegatedPrivate>) {
     let mut delegated = Vec::new();
     let mut private = None;
-    for child in children {
-        if let Some(item) = asking(&child) {
-            let title = thread_title(&child);
-            delegated.push(DelegatedRequest { thread: child.id, title, item: item.clone(), turn: child.running_turn });
+    for (thread, outline) in under {
+        let Some(outline) = outline else { continue };
+        let title = agent_name(&outline.title);
+        if let Some(item) = outline.asks.first() {
+            let (title, item) = (title.to_owned(), item.clone());
+            delegated.push(DelegatedRequest { thread, title, item, turn: outline.running_turn });
         } else if private.is_none()
-            && let Some(request) = &child.private_request
+            && let Some(request) = &outline.private_request
         {
-            let title = format!("{} · {}", thread_title(&child), request.prompt.title);
-            private = Some(DelegatedPrivate { thread: child.id, id: request.id, title });
+            let title = format!("{title} · {}", request.prompt.title);
+            private = Some(DelegatedPrivate { thread, id: request.id, title });
         }
     }
     (delegated, private)
@@ -306,15 +323,12 @@ impl Answers {
     }
 
     /// The threads with an answer kept for a request they still ask unchanged; the rest are let go.
-    pub fn owners(&self, thread: impl Fn(ThreadAt) -> Option<Arc<Thread>>) -> Vec<ThreadAt> {
+    /// `asked` gives a request as its thread still asks it.
+    pub fn owners(&self, asked: impl Fn(ThreadAt, ItemId) -> Option<Item>) -> Vec<ThreadAt> {
         let mut saved = self.held();
-        saved.retain(|(at, id), draft| thread(*at).is_some_and(|thread| item(&thread, *id) == Some(&draft.request)));
+        saved.retain(|(at, id), draft| asked(*at, *id).as_ref() == Some(&draft.request));
         saved.keys().map(|(at, _)| *at).collect()
     }
-}
-
-fn item(thread: &Thread, id: ItemId) -> Option<&Item> {
-    thread.items.iter().find(|item| item.id == id)
 }
 
 /// What a key or a click did to the review, for the app to carry out.
@@ -440,7 +454,7 @@ impl Review {
     pub fn current<'a>(&'a self, thread: &'a Thread) -> Option<(&'a Open, &'a Item)> {
         let asking = self.asking.as_ref()?;
         let request = if asking.thread == thread.id {
-            item(thread, asking.item)?
+            thread.items.iter().find(|item| item.id == asking.item)?
         } else {
             &self.delegated.iter().find(|d| d.thread == asking.thread && d.item.id == asking.item)?.item
         };

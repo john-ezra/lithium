@@ -78,17 +78,17 @@ enum Round {
 
 extension SansFace {
     static let future = regular.rawValue == "TheFuture-Regular"
-    static let title: SansFace = future ? .heading : .emphasis
+    static let interface: SansFace = future ? .emphasis : .regular
+    static let title: SansFace = future ? .strong : .emphasis
 
     var slanted: SansFace {
-        if self == .strong { return .strongItalic }
-        return self == .heading ? .headingItalic : .italic
+        self == .strong ? .strongItalic : .italic
     }
 }
 
 extension Font {
     /// Name each static face directly so that iOS never has to synthesize a weight or slant.
-    static func sans(_ size: CGFloat, relativeTo style: TextStyle, face: SansFace = .regular) -> Font {
+    static func sans(_ size: CGFloat, relativeTo style: TextStyle, face: SansFace = .interface) -> Font {
         .custom(face.rawValue, size: size, relativeTo: style)
     }
 

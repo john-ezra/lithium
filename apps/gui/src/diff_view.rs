@@ -305,6 +305,7 @@ impl DiffView {
             .flex()
             .flex_col()
             .font_family(mono)
+            .font_weight(gpui::FontWeight::NORMAL)
             .text_size(CODE)
             .line_height(LINE)
             .child(measure)

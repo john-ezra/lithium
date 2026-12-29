@@ -1,13 +1,11 @@
 //! What the app shows, which the library follows and nothing more. The app says which thread its page shows and which
-//! its panes do; the library follows those, the unended tasks under the page's thread and each side chat's, and a
-//! thread something sent or typed for holds open, and asks for the models they name.
+//! its panes do; the library follows those whole, with a thread something sent or typed for holds open, and the outline
+//! of each thread at work under the page's and each side chat's, and asks for the models they name.
 
 use super::Daemons;
 use crate::machine::{ChildLocator, Machine, ThreadAt};
-use crate::review::{self, DelegatedPrivate, DelegatedRequest};
-use lithium_protocol::{Task, Thread, ThreadId};
-use std::collections::VecDeque;
-use std::sync::Arc;
+use lithium_protocol::Task;
+use std::collections::HashSet;
 
 /// What the app shows of the threads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,24 +48,6 @@ impl Page {
     }
 }
 
-/// As [`Daemons::delegated`], of the copies `held` reads.
-pub(crate) fn delegated(id: ThreadAt, held: impl Fn(ThreadAt) -> Option<Arc<Thread>>) -> Vec<ThreadId> {
-    let unended = |thread: &Thread| -> Vec<ThreadId> {
-        let here = |task: &&Task| task.ended.is_none() && task.machine.is_none();
-        thread.tasks.iter().filter(here).map(|task| task.child).collect()
-    };
-    let Some(thread) = held(id) else { return Vec::new() };
-    let mut under: VecDeque<ThreadId> = unended(&thread).into();
-    let mut delegated = Vec::new();
-    while let Some(child) = under.pop_front() {
-        if let Some(child) = held(ThreadAt::new(id.machine, child)) {
-            under.extend(unended(&child));
-        }
-        delegated.push(child);
-    }
-    delegated
-}
-
 impl Daemons {
     /// Follows what `shown` draws from, and leaves what nothing does. Told before every frame, it follows again only
     /// where what is shown, or anything the library holds, moved since it last did. The models named on screen are
@@ -86,18 +66,6 @@ impl Daemons {
         &self.shown
     }
 
-    /// The threads of the unended tasks under the thread, on its machine, as far down as a copy is held of each. A
-    /// child on another machine asks on that machine's page.
-    pub fn delegated(&self, id: ThreadAt) -> Vec<ThreadId> {
-        delegated(id, |id| self.thread(id))
-    }
-
-    /// What asks in the threads under the thread, of those the current connection follows, as [`review::delegated`] says.
-    pub fn asks_under(&self, id: ThreadAt) -> (Vec<DelegatedRequest>, Option<DelegatedPrivate>) {
-        let under = self.delegated(id).into_iter().map(|child| ThreadAt::new(id.machine, child));
-        review::delegated(under.filter(|child| self.follows(*child)).filter_map(|child| self.thread(child)))
-    }
-
     /// The threads shown that take messages: the page's, and each side chat's beside it.
     fn chats_shown(&self) -> Vec<ThreadAt> {
         let side_chat = |id: &ThreadAt| self.thread(*id).is_some_and(|thread| thread.side_chat_of().is_some());
@@ -113,15 +81,10 @@ impl Daemons {
             self.connect(machine);
         }
         let page = self.shown.page.thread();
-        let children = |chat: ThreadAt| {
-            self.delegated(chat).into_iter().map(move |child| ThreadAt::new(chat.machine, child)).collect::<Vec<_>>()
-        };
-        let under: Vec<ThreadAt> = self.chats_shown().into_iter().flat_map(children).collect();
         let wanted = |id: &ThreadAt| {
             page == Some(*id)
                 || self.shown.panes.contains(id)
                 || self.shown.answering.contains(id)
-                || under.contains(id)
                 || self.unsettled(*id)
                 || self.rewinding(*id)
                 || self.unsent.holds(*id)
@@ -130,10 +93,16 @@ impl Daemons {
         for id in unwanted {
             self.leave(id);
         }
-        for child in under {
-            if self.thread(child).is_none() && !self.asked_for(child) {
-                self.ask_open(child, false);
-            }
+        let children = |chat: ThreadAt| {
+            self.delegated(chat).into_iter().map(move |child| ThreadAt::new(chat.machine, child)).collect::<Vec<_>>()
+        };
+        let under: HashSet<ThreadAt> = self.chats_shown().into_iter().flat_map(children).collect();
+        self.follow_outlines(&under);
+        // One opened before it was made was refused.
+        let unopened = |id: &ThreadAt| self.thread(*id).is_none() && !self.asked_for(*id) && self.made(*id);
+        let panes = self.shown.panes.iter().copied().filter(|id| under.contains(id));
+        for child in panes.filter(unopened).collect::<Vec<_>>() {
+            self.ask_open(child, false);
         }
     }
 
