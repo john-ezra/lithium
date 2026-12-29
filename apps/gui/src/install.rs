@@ -1,7 +1,7 @@
 //! The copy of the desktop app in the Linux download runs setup before any preferences are read or a daemon starts.
 //! The same script as the terminal install owns package selection, compatibility and startup at login.
 
-use crate::look::{self, EMPHASIS, HEADLINE, HEADLINE_LINE, LINE, Look, MARGIN, TEXT, UNIT};
+use crate::look::{self, HEADLINE, HEADLINE_LINE, LINE, Look, MARGIN, TEXT, TITLE_WEIGHT, UNIT};
 use crate::{Places, parts};
 use gpui::prelude::*;
 use gpui::{
@@ -286,7 +286,9 @@ impl Render for Installer {
             .flex()
             .flex_col()
             .items_center()
-            .child(div().text_size(HEADLINE).line_height(HEADLINE_LINE).font_weight(EMPHASIS).child("Install Lithium"))
+            .child(
+                div().text_size(HEADLINE).line_height(HEADLINE_LINE).font_weight(TITLE_WEIGHT).child("Install Lithium"),
+            )
             .child(parts::aside(detail, cx));
         let panel = div()
             .w(WIDE)

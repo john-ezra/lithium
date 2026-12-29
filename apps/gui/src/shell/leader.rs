@@ -10,7 +10,7 @@ use super::{OVER_FROM, Shell};
 use crate::daemons::Daemons;
 use crate::feature::{Heard, Place, Word};
 use crate::keys::{self, Command, CommandPlace, DialogKind, Key, Press, Shown as _, guide};
-use crate::look::{EMPHASIS, MARGIN, ROW, UNIT, one_line};
+use crate::look::{MARGIN, ROW, TITLE_WEIGHT, UNIT, one_line};
 use crate::parts::{self, Lit};
 use crate::shown::{PaneOf, Showing};
 use gpui::{
@@ -258,7 +258,7 @@ impl Shell {
             .items_center()
             .gap(UNIT * 2.5)
             .children(pressed)
-            .child(div().min_w_0().truncate().font_weight(EMPHASIS).child(self.led_named(&led.after, cx)));
+            .child(div().min_w_0().truncate().font_weight(TITLE_WEIGHT).child(self.led_named(&led.after, cx)));
 
         let mut at = 0_usize;
         let mut drawn = |row: &Row, key_wide: Pixels| {

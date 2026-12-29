@@ -22,8 +22,7 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, Pixels, Rems, SharedString, StatefulInteractiveElement,
     StyleRefinement, Styled, StyledText, div, px, rems,
 };
-use gpui_base::{SelectableText, text::CodeBlock};
-use gpui_component::text::{TextView, TextViewState, TextViewStyle};
+use gpui_base::{SelectableText, TextView, TextViewState, text::CodeBlock};
 use lithium_client::comments;
 use lithium_client::conversation::folding::Folding;
 use lithium_client::conversation::lines::{self, Leads, held, open_request_about, shows};
@@ -300,14 +299,14 @@ fn read(view: TextView, lit: Lit, cx: &App) -> TextView {
     let look = Look::global(cx);
     let (colors, tones) = (look.colors, look.tones);
     let chip = HighlightStyle { background_color: Some(tones.chosen), ..HighlightStyle::default() };
-    let style = TextViewStyle::default()
-        .paragraph_gap(PARAGRAPHS)
-        .heading_font_size(|level, _| look::reading_heading(level))
-        .code_block(code::block(cx))
-        .inline_code(chip)
-        .table(StyleRefinement::default().rounded(round::BLOCK).border_color(tones.line))
-        .table_head(StyleRefinement::default().bg(tones.hover).text_color(colors.muted).font_weight(EMPHASIS))
-        .table_cell(StyleRefinement::default().px(UNIT * 3.).py(UNIT * 1.5));
+    let style = look::markdown(cx)
+        .with_paragraph_gap(PARAGRAPHS)
+        .with_heading(look::reading_heading)
+        .with_code_block(code::block(cx))
+        .with_inline_code(chip)
+        .with_table(StyleRefinement::default().rounded(round::BLOCK).border_color(tones.line))
+        .with_table_head(StyleRefinement::default().bg(tones.hover).text_color(colors.muted).font_weight(EMPHASIS))
+        .with_table_cell(StyleRefinement::default().px(UNIT * 3.).py(UNIT * 1.5));
     let code = StyleRefinement::default().px(UNIT * 1.25).rounded(round::CHIP).text_size(READING_CODE);
     view.style(style)
         .inline_code_style(code)
