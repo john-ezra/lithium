@@ -906,6 +906,18 @@ fn job_of(url: Option<&str>) -> Option<String> {
     None
 }
 
+/// The run a job's address names, where the job is one of `target`'s repository: a check can link to any other.
+fn run_of(url: Option<&str>, target: &Target) -> Option<u64> {
+    let mut parts = url?.strip_prefix("https://")?.split('/');
+    let mut next_is = |part: &str| parts.next().is_some_and(|next| next.eq_ignore_ascii_case(part));
+    let ours = next_is(&target.host) && next_is(&target.owner) && next_is(&target.name);
+    if !(ours && next_is("actions") && next_is("runs")) {
+        return None;
+    }
+    let run = parts.next()?.parse().ok()?;
+    matches!(parts.next(), Some("job" | "jobs")).then_some(run)
+}
+
 #[derive(Serialize)]
 pub(crate) struct Log {
     pub(crate) name: String,
@@ -1011,9 +1023,10 @@ pub(crate) async fn rerun(git: &Git, folder: &Path, target: &Target, checks: Vec
     let mut located: Vec<(Check, Option<String>, Result<u64, String>)> = Vec::new();
     for check in checks {
         let job = job_of(check.url.as_deref());
-        let run = match &job {
-            None => Err("This check is not a GitHub Actions job, so GitHub cannot re-run it.".to_owned()),
-            Some(job) => read(format!("{root}/jobs/{job}")).await.and_then(|job| {
+        let run = match (&job, run_of(check.url.as_deref(), target)) {
+            (None, _) => Err("This check is not a GitHub Actions job, so GitHub cannot re-run it.".to_owned()),
+            (Some(_), Some(run)) => Ok(run),
+            (Some(job), None) => read(format!("{root}/jobs/{job}")).await.and_then(|job| {
                 job["run_id"]
                     .as_u64()
                     .ok_or_else(|| "This check is not a GitHub Actions job, so GitHub cannot re-run it.".to_owned())
