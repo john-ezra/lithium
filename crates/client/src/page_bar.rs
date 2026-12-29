@@ -9,7 +9,7 @@ use crate::family::{ActivityKind, Family};
 use crate::machine::{Machine, Roster, ThreadAt};
 use crate::measure::Measure;
 use crate::palette::Tone;
-use crate::standing::{ThreadStanding, awaited_agents, running_badge, watch_holds_for};
+use crate::standing::{ThreadStanding, awaited_agents, watch_holds_for};
 use crate::terminal_pane::label as terminal_label;
 use crate::thread_list::ThreadList;
 
@@ -186,7 +186,11 @@ impl Status<'_> {
                 format!("{name}{suffix}")
             }
         };
-        let running = running_badge(0, self.commands, false);
+        let running = match self.commands {
+            0 => String::new(),
+            1 => "1 command running".to_owned(),
+            count => format!("{count} commands running"),
+        };
         let said = [state, running].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
         measure.cut(&format!("{place}{said}"), room)
     }

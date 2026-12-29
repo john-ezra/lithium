@@ -80,8 +80,6 @@ impl Family {
 /// What the client can confirm for a grouped row. A thread's own state still describes its agent alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Activity {
-    pub tasks: u32,
-    pub commands: u32,
     pub source: Option<(ThreadAt, ActivityKind)>,
 }
 
@@ -115,10 +113,6 @@ impl Activity {
             _ if thread.activity.terminals.iter().any(|t| t.unknown()) => Some(TerminalOpen),
             _ => None,
         };
-        if current {
-            self.tasks += thread.tasks_running;
-            self.commands += thread.commands_running;
-        }
         let Some(kind) = kind.map(|kind| if current { kind } else { Unconfirmed }) else { return };
         // Stable even when two machines report work of the same urgency in a different order.
         let rank = |at: ThreadAt, kind| (kind, at.machine, at.id.0);
@@ -221,7 +215,6 @@ mod tests {
         assert_eq!(activity(&list).kind(), Some(ActivityKind::Asking));
         list.dropped(far);
         assert_eq!(activity(&list).kind(), Some(ActivityKind::Unconfirmed));
-        assert_eq!(activity(&list).commands, 0);
         list.replace(far, &[], &[Thread::new(id, "test", "/").summary()]);
         assert_eq!(activity(&list), Activity::default());
     }

@@ -134,10 +134,7 @@ pub fn build(
     #[cfg(test)]
     let heard_in_tests = inbox.clone();
     let mut daemons = Daemons::new(transport, inbox, machines.clone());
-    let mut list = List::new(app, &threads, home.clone(), &daemons, keys.clone(), &clicks, {
-        let now = now.clone();
-        move || now()
-    });
+    let mut list = List::new(app, &threads, home.clone(), &daemons, keys.clone(), &clicks);
     list.list_every_project(interface.lists_every_project());
     let named = || KeysLine::new(&clicks);
     let mut companions = Companions::new(app, height, &clicks, home.clone());

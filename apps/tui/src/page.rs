@@ -12,7 +12,6 @@ use crate::frame::{Lane, Room};
 use crate::keys::key_named;
 use crate::keys_line::{self, KeysLine};
 use crate::limits;
-use crate::list::branch_shown;
 use crate::menu::{self, Then};
 use crate::message_box::{self, MessageBox, SendMode};
 use crate::shown::{LeavePermit, PageContents, Shown};
@@ -36,6 +35,7 @@ use lithium_client::new_thread::NewThread;
 use lithium_client::page_bar;
 use lithium_client::placement;
 use lithium_client::settings::{UPDATE_ACTIONS, keeps_lane, update_notice};
+use lithium_client::thread_list::branch_named;
 use lithium_client::unsent::{Draft, DraftOf, EditEnd, Unsent};
 use opentui::input::KeyEvent;
 use opentui::native::WrapMode;
@@ -610,7 +610,7 @@ impl Page {
                 let conversation = conversation.borrow();
                 let thread = conversation.thread();
                 let (project, agent) = (facts.project.clone(), thread.agent.clone());
-                let (title, branch) = (facts.title.clone(), branch_shown(app, thread.head.as_ref(), thread.worktree));
+                let (title, branch) = (facts.title.clone(), branch_named(thread.head.as_ref(), thread.worktree));
                 let branch = one_line(app, &page_bar::branch(branch, &thread.issues));
                 let scrolled = (conversation.scrolls(), conversation.away_from_end());
                 (title, project, branch, agent, scrolled, conversation.editing().is_some())

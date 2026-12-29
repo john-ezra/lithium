@@ -3,7 +3,7 @@
 //! the word and the color each standing shows, the mark turning for work under way, and the word for its pull requests.
 
 use crate::agents::task_name;
-use crate::data::{PullRequestBadge, PullRequestStanding, Task, Thread, ThreadState, ThreadSummary};
+use crate::data::{PullRequestStanding, Task, Thread, ThreadState, ThreadSummary};
 use crate::family::{Activity, ActivityKind};
 use crate::palette::Tone;
 use std::time::Duration;
@@ -116,33 +116,6 @@ impl ThreadStanding {
     }
 }
 
-/// What a thread has running beside its own turn: its subagents and the commands left running, as `2 subagents, 1
-/// command running`, or, `narrow`, as `↳2 $1`. Empty where nothing runs.
-pub fn running_badge(tasks: u32, commands: u32, narrow: bool) -> String {
-    let counted = |count: u32, mark: &str, one: &str, many: &str| match (count, narrow) {
-        (0, _) => None,
-        (count, true) => Some(format!("{mark}{count}")),
-        (1, false) => Some(format!("1 {one}")),
-        (count, false) => Some(format!("{count} {many}")),
-    };
-    let parts: Vec<String> = [
-        counted(tasks, RUNNING_MARK, "subagent", "subagents"),
-        counted(commands, COMMANDS_MARK, "command", "commands"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    match (parts.is_empty(), narrow) {
-        (true, _) => String::new(),
-        (false, true) => parts.join(" "),
-        (false, false) => format!("{} running", parts.join(", ")),
-    }
-}
-
-const RUNNING_MARK: &str = "↳";
-
-const COMMANDS_MARK: &str = "$";
-
 /// The working mark turns, so that it reads as work under way and not as something asking to be looked at.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -190,17 +163,5 @@ pub fn pull_request_word(standing: PullRequestStanding) -> (&'static str, Tone) 
         PullRequestStanding::Draft => ("draft", Tone::Muted),
         PullRequestStanding::Merged => ("merged", Tone::Accent),
         PullRequestStanding::Closed => ("closed", Tone::Error),
-    }
-}
-
-/// The pull requests of a thread as a list of threads names them, as `#12 open` or `3 PRs merged`.
-pub fn pull_requests_word(badge: PullRequestBadge) -> (String, Tone) {
-    let (named, standing) = match badge {
-        PullRequestBadge::One { number, standing } => (format!("#{number}"), standing),
-        PullRequestBadge::Several { count, standing } => (format!("{count} PRs"), Some(standing)),
-    };
-    match standing.map(pull_request_word) {
-        Some((word, tone)) => (format!("{named} {word}"), tone),
-        None => (named, Tone::Muted),
     }
 }

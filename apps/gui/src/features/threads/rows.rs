@@ -1,10 +1,5 @@
 //! How the list draws, from the look's parts: its head, its rows as [`lithium_client::listing::ordered`] gives them
 //! with what each says, and the status line at its foot. A click on a row chooses it and does what enter does.
-//!
-//! A row is a mark, its words, and at its right what else it says, quiet and small, with how a thread stands last
-//! of all. The words give way where room runs out, so that what is at the right still shows: a row's title is cut
-//! first, down to its least. Past that a project's row cuts the name beside it, and a thread's row, which says more,
-//! leaves out from its right end what it says quietly, each whole or not there, and says whole how the thread stands.
 
 use super::prompts::Asking;
 use super::{Threads, WORDS_FROM, current_draft};
@@ -22,24 +17,18 @@ use gpui::{
 use lithium_client::data::ThreadState;
 use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
-use lithium_client::models::provider_name;
 use lithium_client::palette::Tone;
-use lithium_client::standing::{ThreadStanding, running_badge};
-use lithium_client::thread_list::branch_named;
+use lithium_client::standing::ThreadStanding;
 use lithium_client::unsent::DraftOf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The least of a row's title that shows, however much stands at its right: about eight letters.
-const TITLE_LEAST: gpui::Pixels = gpui::px(56.);
+const TITLE_LEAST: Pixels = px(56.);
 
-/// The most a name beside a thread's title takes, so that a long one does not crowd out the short ones beside it.
-const NAME_MOST: gpui::Pixels = gpui::px(96.);
+/// Limit the project name alongside a pinned or settled thread so its title has room.
+const PROJECT_MOST: Pixels = px(96.);
 
 /// Between one group of rows and the next.
-const APART: gpui::Pixels = gpui::px(14.);
-
-/// What the icon of a thread whose terminal is open stands for.
-const TERMINAL_OPEN: &str = "terminal open";
+const APART: Pixels = px(14.);
 
 /// Whether a row, the `nth`, starts a group that stands apart from the rows before it.
 fn parted(row: &Row, nth: usize) -> bool {
@@ -60,31 +49,9 @@ fn title(text: String) -> Div {
     div().flex_1().min_w(TITLE_LEAST).truncate().child(text)
 }
 
-/// A word of the list's own at a row's right, which never gives way to the title or to a name.
-fn word(text: String, ink: gpui::Hsla, cx: &App) -> Div {
-    parts::aside(text, cx).flex_none().text_color(ink)
-}
-
 /// A name at a row's right, which its user chose the length of, so it is cut where it has less room than it asks.
 fn name(text: String, ink: gpui::Hsla, cx: &App) -> Div {
     parts::aside(text, cx).min_w_0().truncate().text_color(ink)
-}
-
-/// One of the things a thread's row says, in a cell as high as the row, so that those that wrap under the row are
-/// out of sight whole.
-fn cell(said: impl IntoElement) -> Div {
-    div().h(ROW).min_w_0().flex().items_center().child(said)
-}
-
-/// A figure at a row's right, its digits as wide as each other.
-fn figure(count: impl ToString, ink: gpui::Hsla, cx: &App) -> Div {
-    word(count.to_string(), ink, cx).font_features(look::tabular())
-}
-
-/// How many of something a thread has running: its icon, small, and the figure.
-fn running(drawn: Icon, count: u32, ink: gpui::Hsla, cx: &App) -> Div {
-    let drawn = parts::small_icon(drawn, ink);
-    div().flex_none().flex().items_center().gap(UNIT * 0.75).child(drawn).child(figure(count, ink, cx))
 }
 
 impl Threads {
@@ -173,7 +140,6 @@ impl Threads {
             .map(Spot::Thread)
             .or_else(|| self.drafted(read, cx).map(|_| Spot::Draft(current_draft(read))));
         let chosen = self.cursor.filter(|_| keyed);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         // Where each row starts, counting what parts it from the one before, in the whole device pixels it is laid in.
         let (high, apart) = (window.pixel_snap(ROW), window.pixel_snap(APART));
         let mut all = px(0.);
@@ -219,7 +185,7 @@ impl Threads {
                 () if Some(spot) == open => Lit::Chosen,
                 () => Lit::No,
             };
-            let said = self.row(read, row, at, lit, Some(spot) == open, narrow, now, cx);
+            let said = self.row(read, row, lit, Some(spot) == open, narrow, cx);
             let line = parts::row(lit, cx)
                 .id(("row", at))
                 .flex_none()
@@ -264,19 +230,7 @@ impl Threads {
             .into_any_element()
     }
 
-    /// What a row says, laid in the row's line: it is the `nth` of the rows, and `lit` says how it stands among them.
-    #[expect(clippy::too_many_arguments, reason = "what a row says follows from each of these, and from nothing else")]
-    fn row(
-        &self,
-        read: &Listed,
-        row: &Row,
-        nth: usize,
-        lit: Lit,
-        is_open: bool,
-        narrow: bool,
-        now: u64,
-        cx: &App,
-    ) -> Div {
+    fn row(&self, read: &Listed, row: &Row, lit: Lit, is_open: bool, narrow: bool, cx: &App) -> Div {
         let look = Look::global(cx);
         let (colors, quiet) = (look.colors, lit.note(cx));
         // In the row's own line, an icon's gap apart, cut where the row ends.
@@ -309,7 +263,9 @@ impl Threads {
             }
             Row::Settled { count, open } => {
                 let fold = if *open { Icon::Unfolded } else { Icon::Folded };
-                line.child(parts::icon(fold, quiet)).child(label("Settled".to_owned())).child(figure(count, quiet, cx))
+                let count =
+                    parts::aside(count.to_string(), cx).flex_none().text_color(quiet).font_features(look::tabular());
+                line.child(parts::icon(fold, quiet)).child(label("Settled".to_owned())).child(count)
             }
             Row::Thread { machine, thread, project } => {
                 let at = ThreadAt::new(*machine, thread.id);
@@ -320,42 +276,16 @@ impl Threads {
                     read.list().activity_current(at.machine),
                     self.deleting.contains(&at),
                 );
-                // The one mark a row has is how it stands. What only still runs beside the thread is told at the right
-                // too, its commands and the agents it waits on, so a reply not yet read comes before it, and a
-                // terminal left open, which is no news of the thread, leaves the mark's place empty.
-                let beside = matches!(
-                    stands,
-                    ThreadStanding::Running
-                        | ThreadStanding::TerminalOpen
-                        | ThreadStanding::In(ThreadState::Working | ThreadState::Waiting)
-                );
-                let mark = match stands {
-                    _ if beside && thread.unseen => ThreadStanding::Done,
-                    ThreadStanding::TerminalOpen => ThreadStanding::In(ThreadState::Idle),
-                    stands => stands,
+                // An unread reply takes the mark until it is read, then the ongoing activity shows again.
+                let mark = if thread.unseen && (stands.turns() || stands == ThreadStanding::TerminalOpen) {
+                    ThreadStanding::Done
+                } else {
+                    stands
                 };
-                let terminal = (stands == ThreadStanding::TerminalOpen).then(|| {
-                    let open = div().id(("terminal", nth)).flex_none().child(parts::small_icon(Icon::Terminal, quiet));
-                    open.tooltip(parts::tip(TERMINAL_OPEN))
-                });
                 // How it stands in a word too, where there is room for words, and always of a thread that asks.
                 let asks = stands == ThreadStanding::In(ThreadState::Asking);
                 let tells = stands != ThreadStanding::In(ThreadState::Idle);
                 let stood = (asks || (!narrow && tells)).then(|| parts::tag(stands.tone(), cx).child(stands.word()));
-                let counts = [(Icon::Agents, activity.tasks), (Icon::Command, activity.commands)];
-                let counts: Vec<Div> = counts
-                    .into_iter()
-                    .filter(|(_, count)| *count > 0)
-                    .map(|(drawn, count)| running(drawn, count, quiet, cx))
-                    .collect();
-                // With the words the icons stand in for.
-                let counts = (!counts.is_empty()).then(|| {
-                    let words = running_badge(activity.tasks, activity.commands, false);
-                    let run = div().id(("running", nth)).flex_none().flex().items_center().gap(UNIT * 1.5);
-                    run.children(counts).tooltip(parts::tip(words))
-                });
-                let kept = listing::kept(&thread.place, now);
-                let branch = one_line(&branch_named(thread.head.as_ref(), thread.worktree));
                 let named = one_line(&thread.title);
                 let named = match named.is_empty() {
                     true => title("new thread".to_owned()).text_color(quiet),
@@ -363,24 +293,9 @@ impl Threads {
                 };
                 // A reply not yet read is drawn in the full ink, as the page's own row is.
                 let named = named.when(thread.unseen && lit == Lit::No, |named| named.text_color(colors.foreground));
-                let named = cell(named.when(is_open, |named| named.font_weight(EMPHASIS))).flex_1().min_w(TITLE_LEAST);
-                let project = project.map(|project| name(one_line(project), quiet, cx).max_w(NAME_MOST));
-                let kept = (!kept.is_empty()).then(|| word(kept, quiet, cx));
-                let branch = (!narrow && !branch.is_empty()).then(|| name(branch, quiet, cx).max_w(NAME_MOST));
-                let agent = (!narrow).then(|| word(one_line(provider_name(&thread.agent)), quiet, cx));
-                let quietly = [
-                    project.map(cell),
-                    terminal.map(cell),
-                    counts.map(cell),
-                    kept.map(cell),
-                    branch.map(cell),
-                    agent.map(cell),
-                ];
-                // The title and what is said quietly after it are one line that wraps: what does not fit beside the
-                // title at its least goes under the row, from the last, and the title has the room that leaves.
-                let said = div().flex_1().min_w_0().h(ROW).overflow_hidden().flex().flex_wrap().gap_x(UNIT * 2.);
-                let said = said.child(named).children(quietly.into_iter().flatten());
-                line.child(parts::mark(mark, cx)).child(said).children(stood)
+                let named = named.when(is_open, |named| named.font_weight(EMPHASIS));
+                let project = project.map(|project| name(one_line(project), quiet, cx).max_w(PROJECT_MOST));
+                line.child(parts::mark(mark, cx)).child(named).children(project).children(stood)
             }
         }
     }

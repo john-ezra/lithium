@@ -60,8 +60,6 @@ macro_rules! icons {
 icons! {
     /// The section of Settings that signs in to providers.
     Accounts = lucide!("circle-user"),
-    /// What a thread has running under it: its subagents.
-    Agents = lucide!("corner-down-right"),
     /// The arc that turns while a thread works: a quarter of [`Icon::Ring`].
     Arc = own!(r#"<path d="M8 2.75A5.25 5.25 0 0 1 13.25 8"/>"#),
     /// The section of Settings that shows the archived threads.
