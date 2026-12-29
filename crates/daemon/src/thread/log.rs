@@ -102,15 +102,15 @@ struct Followers {
     watchers: Vec<Watcher>,
 }
 
-type Watcher = Box<dyn Fn(&ThreadEvent) + Send>;
+type Watcher = Box<dyn Fn(&Snapshot, &ThreadEvent) + Send>;
 
 /// Made as the first follows and dropped as the last goes: a channel allocates its whole backlog at once, some quarter
 /// of a megabyte, which a thread nobody follows would hold for nothing.
 type Channel = Option<broadcast::Sender<ThreadEvent>>;
 
 impl Followers {
-    fn tell(&self, event: ThreadEvent) {
-        self.watchers.iter().for_each(|watcher| watcher(&event));
+    fn tell(&self, thread: &Snapshot, event: ThreadEvent) {
+        self.watchers.iter().for_each(|watcher| watcher(thread, &event));
         if let Some(channel) = &self.channel {
             // No followers is not a failure: the log still holds the change.
             let _ = channel.send(event);
@@ -259,7 +259,7 @@ impl Log {
             self.listed = self.list.send(ListChange::Listed(self.summary.clone()));
         }
         if let Some(followers) = &self.followers {
-            followers.tell(event);
+            followers.tell(&self.thread, event);
         }
     }
 
@@ -368,7 +368,7 @@ impl Log {
     }
 
     /// Nothing once the thread is deleted.
-    pub(super) fn watch(&mut self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
+    pub(super) fn watch(&mut self, watcher: impl Fn(&Snapshot, &ThreadEvent) + Send + 'static) {
         if let Some(followers) = &mut self.followers {
             followers.watchers.push(Box::new(watcher));
         }
