@@ -665,6 +665,18 @@ impl TurnRecord {
         self.0.lock().log.publish(event)
     }
 
+    /// Followers are told of the text as [`Log::append`] says.
+    pub(crate) fn append(&self, item: ItemId, text: &str) {
+        let Some(due) = self.0.lock().log.append(item, text) else { return };
+        let record = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(due).await;
+            if let Some(record) = record.upgrade() {
+                record.peek().log.tell_text();
+            }
+        });
+    }
+
     pub(crate) fn end(&self, item: ItemId, event: ThreadEvent) {
         let mut state = self.0.lock();
         if state.log.thread().items.iter().rev().any(|open| open.id == item && open.state == ItemState::Open) {
