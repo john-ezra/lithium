@@ -20,7 +20,7 @@ use tokio::sync::{OwnedMutexGuard, watch};
 impl<W> Connection<'_, W> {
     pub(super) fn login(&mut self, request: RequestId, asked: request::ProviderLogin) -> Replying {
         let source = self.open_login(request, &asked.agent);
-        Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
+        self.open_stream(asked.replier(request), asked.streamer(request), source)
     }
 
     fn open_login(&mut self, request: RequestId, agent: &str) -> Result<Login, Failure> {
