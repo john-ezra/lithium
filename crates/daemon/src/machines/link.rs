@@ -239,6 +239,13 @@ impl Machines {
     }
 }
 
+/// The smallest message goes out as it is written. Otherwise the system holds one back until the other machine has
+/// acknowledged the message before it, which it puts off for up to 40 ms.
+pub(super) fn send_at_once(stream: &TcpStream) {
+    // Fails only on a connection already broken, which the next read or write says.
+    let _ = stream.set_nodelay(true);
+}
+
 /// A machine that closes the handshake has not taken this one, as one of whose group this is not a member does, and as
 /// one of an earlier Lithium that knows no such connection does.
 pub(super) async fn dial(
@@ -248,6 +255,7 @@ pub(super) async fn dial(
     target: &PublicKey,
 ) -> Result<(TcpStream, snow::TransportState), Fault> {
     let mut stream = TcpStream::connect(address).await.map_err(Fault::Unreached)?;
+    send_at_once(&stream);
     let mut handshake = noise::known_handshake(first, own, Some(target)).map_err(Fault::Failed)?;
     let second = noise::first_reply(&mut stream, first, &mut handshake)
         .await

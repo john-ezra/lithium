@@ -665,6 +665,7 @@ impl Machines {
                 incoming = listener.accept() => match incoming {
                     Ok((_, from)) if matches!(place, ListenAddress::Lan { .. }) && !nearby(from.ip()) => {}
                     Ok((stream, from)) => {
+                        link::send_at_once(&stream);
                         let (machines, handshaking) = (self.clone(), handshaking.clone());
                         accepted.spawn(async move {
                             let Some(held) = handshaking.hold(from.ip()) else { return };
