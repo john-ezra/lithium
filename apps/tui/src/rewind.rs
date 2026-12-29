@@ -236,25 +236,28 @@ mod tests {
     use crate::testing::*;
     use lithium_client::link::Reconnected;
     use lithium_protocol::request;
-    use lithium_protocol::{ClientMessage, Item, ItemKind, ItemState, ThreadEvent};
+    use lithium_protocol::{ClientMessage, ItemData, ItemKind, ItemState, ThreadEvent};
 
     fn two_turns() -> Thread {
         let mut thread = earlier();
-        let item = |id: u64, kind: ItemKind, text: &str| Item {
-            switch: None,
-            id: ItemId(id),
-            kind,
-            text: text.to_owned(),
-            attachments: Vec::new(),
-            state: ItemState::Complete,
-            request: None,
-            questions: None,
-            todos: Vec::new(),
-            send_id: None,
-            scheduled_task: None,
-            started: None,
-            ended: None,
-            input: None,
+        let item = |id: u64, kind: ItemKind, text: &str| {
+            ItemData {
+                switch: None,
+                id: ItemId(id),
+                kind,
+                text: text.to_owned(),
+                attachments: Vec::new(),
+                state: ItemState::Complete,
+                request: None,
+                questions: None,
+                todos: Vec::new(),
+                send_id: None,
+                scheduled_task: None,
+                started: None,
+                ended: None,
+                input: None,
+            }
+            .into()
         };
         thread.items.extend([
             item(2, ItemKind::UserMessage, "Second question"),

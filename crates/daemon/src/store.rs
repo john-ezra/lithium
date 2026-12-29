@@ -920,7 +920,7 @@ fn thread_ids(threads: &Path) -> io::Result<Vec<ThreadId>> {
 pub(crate) mod tests {
     pub(crate) use super::journal::tests::{Fault, Faults, failing_thread};
     use super::*;
-    use lithium_protocol::{Item, ItemId, ItemKind, ItemState, TurnEnd};
+    use lithium_protocol::{ItemData, ItemId, ItemKind, ItemState, TurnEnd};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -1007,7 +1007,7 @@ pub(crate) mod tests {
             watch_wakes: Vec::new(),
             question_wakes: Vec::new(),
             items: vec![
-                Item {
+                ItemData {
                     switch: None,
                     id: ItemId(0),
                     kind: ItemKind::UserMessage,
@@ -1022,8 +1022,9 @@ pub(crate) mod tests {
                     scheduled_task: None,
                     started: Some(1764547200000),
                     ended: Some(1764547200000),
-                },
-                Item {
+                }
+                .into(),
+                ItemData {
                     switch: None,
                     id: ItemId(1),
                     kind: ItemKind::AssistantText,
@@ -1038,7 +1039,8 @@ pub(crate) mod tests {
                     scheduled_task: None,
                     started: Some(1764547201500),
                     ended: Some(1764547204000),
-                },
+                }
+                .into(),
             ],
             waiting: Vec::new(),
             running_turn: None,

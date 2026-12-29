@@ -108,7 +108,8 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 /// A distribution build compiles one program at a time, including the libraries it identifies itself through.
 pub const PACKAGE_VERSION: &str = match option_env!("LITHIUM_PACKAGE_VERSION") {
@@ -1515,7 +1516,7 @@ pub struct Thread {
     /// The [`ItemKind::Switched`] that joins the conversation as the next turn starts, where the last one ran on another
     /// agent: a thread back on that agent by then marks nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub switching: Option<Box<Item>>,
+    pub switching: Option<Item>,
     /// At first the project of the folder it was started in, or for a delegated thread its parent's, until
     /// [`ThreadEvent::ProjectChanged`] moves it.
     pub project: ProjectId,
@@ -2238,8 +2239,48 @@ impl WaitingMessage {
     }
 }
 
+/// One entry of a thread's conversation. Clones share it until one of them is changed, so that cloning a thread, as a
+/// change to one still being read does, copies none of the conversation but the item the change is to.
+#[derive(Clone, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Item(Arc<ItemData>);
+
+impl From<ItemData> for Item {
+    fn from(data: ItemData) -> Self {
+        Self(Arc::new(data))
+    }
+}
+
+impl Deref for Item {
+    type Target = ItemData;
+
+    fn deref(&self) -> &ItemData {
+        &self.0
+    }
+}
+
+/// Copies the item first where another clone shares it.
+impl DerefMut for Item {
+    fn deref_mut(&mut self) -> &mut ItemData {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+/// Two that share one item are equal without reading it.
+impl PartialEq for Item {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl std::fmt::Debug for Item {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Item {
+pub struct ItemData {
     pub id: ItemId,
     pub kind: ItemKind,
     /// Complete or as far as it has streamed, in the form its [`ItemKind`] gives.
@@ -2276,7 +2317,7 @@ pub struct Item {
     pub ended: Option<u64>,
 }
 
-impl Item {
+impl ItemData {
     pub fn requests_compaction(&self) -> bool {
         self.kind == ItemKind::UserMessage && is_compact_command(&self.text, &self.attachments)
     }
@@ -2644,7 +2685,8 @@ impl Thread {
             }
             ThreadEvent::PullRequestFound { found } => self.branch_pull_request = found.as_deref().cloned(),
             ThreadEvent::Cleared { item, at } => {
-                self.items.push(Item::new(*item, ItemKind::Cleared, String::new(), ItemState::Complete, *at));
+                self.items
+                    .push(ItemData::new(*item, ItemKind::Cleared, String::new(), ItemState::Complete, *at).into());
                 self.context = None;
                 self.goal = None;
             }
@@ -2657,7 +2699,7 @@ impl Thread {
                 self.mark_switch();
                 self.running_turn = Some(*item);
                 self.turns.push(*item);
-                self.items.push(Item::new(*item, ItemKind::Wake, text.clone(), ItemState::Complete, *at));
+                self.items.push(ItemData::new(*item, ItemKind::Wake, text.clone(), ItemState::Complete, *at).into());
             }
             ThreadEvent::PrivateRequest { request } => self.private_request.clone_from(request),
             ThreadEvent::TurnCompleted { at } => {
@@ -2681,7 +2723,7 @@ impl Thread {
                     self.items.truncate(at);
                 }
                 if let Some(switched) = self.items.pop_if(|last| last.kind == ItemKind::Switched) {
-                    self.switching = Some(Box::new(switched));
+                    self.switching = Some(switched);
                 }
                 // The user, who rewound, has seen where the thread now ends.
                 if self.ended.is_some_and(|ended| !self.turns.contains(&ended)) {
@@ -2770,14 +2812,14 @@ impl Thread {
                 }
             }
             ThreadEvent::ItemStarted { item, kind, text, at } => {
-                self.items.push(Item::new(*item, *kind, text.clone(), ItemState::Open, *at));
+                self.items.push(ItemData::new(*item, *kind, text.clone(), ItemState::Open, *at).into());
             }
             ThreadEvent::Asked { item, text, call, input, takes, at } => {
-                self.items.push(Item {
+                self.items.push(Item::from(ItemData {
                     attachments: input.iter().cloned().collect(),
                     request: Some(Request { call: *call, answer: None, takes: *takes }),
-                    ..Item::new(*item, ItemKind::PermissionRequest, text.clone(), ItemState::Open, *at)
-                });
+                    ..ItemData::new(*item, ItemKind::PermissionRequest, text.clone(), ItemState::Open, *at)
+                }));
             }
             ThreadEvent::TextAppended { item, text } => {
                 if let Some(item) = self.item_mut(*item) {
@@ -2825,10 +2867,10 @@ impl Thread {
                 }
             }
             ThreadEvent::Questioned { item, questions, at } => {
-                self.items.push(Item {
+                self.items.push(Item::from(ItemData {
                     questions: Some(Questions { asked: questions.clone(), replies: Vec::new() }),
-                    ..Item::new(*item, ItemKind::Question, String::new(), ItemState::Open, *at)
-                });
+                    ..ItemData::new(*item, ItemKind::Question, String::new(), ItemState::Open, *at)
+                }));
             }
             ThreadEvent::Replied { item, reply, at } => {
                 if let Some(item) = self.item_mut(*item)
@@ -2845,21 +2887,22 @@ impl Thread {
 
     fn switch(&mut self, item: ItemId, agent: &str, at: Option<u64>) {
         let left = std::mem::replace(&mut self.agent, agent.to_owned());
-        let from = self.switching.take().and_then(|switching| switching.switch).map_or(left, |switch| switch.from);
+        let from =
+            self.switching.take().and_then(|switching| switching.switch.clone()).map_or(left, |switch| switch.from);
         self.switching = (from != agent).then(|| {
             let switch = Some(Switch { from, to: agent.to_owned() });
-            let switched = Item::new(item, ItemKind::Switched, String::new(), ItemState::Complete, at);
-            Box::new(Item { switch, ..switched })
+            let switched = ItemData::new(item, ItemKind::Switched, String::new(), ItemState::Complete, at);
+            ItemData { switch, ..switched }.into()
         });
     }
 
     fn mark_switch(&mut self) {
-        self.items.extend(self.switching.take().map(|switched| *switched));
+        self.items.extend(self.switching.take());
     }
 
     /// The thread's own items, each with the agent its turn ran on.
     pub fn items_by_agent(&self) -> impl Iterator<Item = (&Item, &str)> {
-        let switched = self.items.iter().chain(self.switching.as_deref()).find_map(|item| item.switch.as_ref());
+        let switched = self.items.iter().chain(&self.switching).find_map(|item| item.switch.as_ref());
         let first = switched.map_or(self.agent.as_str(), |switch| switch.from.as_str());
         self.items.iter().scan(first, |agent, item| {
             if let Some(switch) = &item.switch {
@@ -2872,8 +2915,8 @@ impl Thread {
     fn join(&mut self, message: ItemId, at: Option<u64>) {
         let Some(position) = self.waiting.iter().position(|waiting| waiting.id == message) else { return };
         let WaitingMessage { id, text, send_id, attachments, scheduled_task, .. } = self.waiting.remove(position);
-        let joined = Item::new(id, ItemKind::UserMessage, text, ItemState::Complete, at);
-        self.items.push(Item { attachments, send_id, scheduled_task, ..joined });
+        let joined = ItemData::new(id, ItemKind::UserMessage, text, ItemState::Complete, at);
+        self.items.push(ItemData { attachments, send_id, scheduled_task, ..joined }.into());
     }
 
     fn hold(&mut self, items: &[ItemId], held: bool) {
@@ -3060,7 +3103,7 @@ impl Thread {
         if !idle || self.items.iter().any(|item| item.state == ItemState::Open) {
             return false;
         }
-        let bare = |item: &Item, text: String| Item::new(item.id, item.kind, text, item.state, item.started);
+        let bare = |item: &Item, text: String| ItemData::new(item.id, item.kind, text, item.state, item.started).into();
         let first = self.items.iter().position(|item| item.kind == ItemKind::UserMessage);
         let first = first.map(|at| (at, bare(&self.items[at], opening_line(&self.items[at].text).into_owned())));
         let last = self.items.last().map(|last| bare(last, String::new()));

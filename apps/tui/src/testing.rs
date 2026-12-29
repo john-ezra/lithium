@@ -14,9 +14,9 @@ use lithium_protocol::machines::MachinesRequest;
 use lithium_protocol::request;
 use lithium_protocol::{
     AcceptedAnswers, Account, Action, Attachment, Choice, ClientLine, ClientMessage, DaemonLine, Ended, Failure,
-    GroupUpdate, Item, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, RememberedChoice, Replied,
-    RequestId, ScheduleList, SendId, Sourced, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary, ThreadUpdate,
-    Workspace, WorkspaceUpdate, decode,
+    GroupUpdate, ItemData, ItemId, ItemKind, ItemState, ModelList, Project, ProjectId, Question, RememberedChoice,
+    Replied, RequestId, ScheduleList, SendId, Sourced, Thread, ThreadEvent, ThreadId, ThreadState, ThreadSummary,
+    ThreadUpdate, Workspace, WorkspaceUpdate, decode,
 };
 use lithium_testing::TestFolder;
 use opentui::prelude::App;
@@ -185,7 +185,7 @@ pub(crate) fn earlier() -> Thread {
         watch_wakes: Vec::new(),
         question_wakes: Vec::new(),
         items: vec![
-            Item {
+            ItemData {
                 switch: None,
                 id: ItemId(0),
                 kind: ItemKind::UserMessage,
@@ -200,8 +200,9 @@ pub(crate) fn earlier() -> Thread {
                 scheduled_task: None,
                 started: None,
                 ended: None,
-            },
-            Item {
+            }
+            .into(),
+            ItemData {
                 switch: None,
                 id: ItemId(1),
                 kind: ItemKind::AssistantText,
@@ -216,7 +217,8 @@ pub(crate) fn earlier() -> Thread {
                 scheduled_task: None,
                 started: None,
                 ended: None,
-            },
+            }
+            .into(),
         ],
         waiting: Vec::new(),
         running_turn: None,

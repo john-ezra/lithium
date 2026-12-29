@@ -1942,7 +1942,7 @@ mod tests {
         turn_ends(&mut events).await;
 
         assert_eq!(*given.lock().unwrap(), ["First", "Second, edited"]);
-        let texts: Vec<_> = thread.subscribe().unwrap().0.items.into_iter().map(|item| item.text).collect();
+        let texts: Vec<_> = thread.subscribe().unwrap().0.items.into_iter().map(|item| item.text.clone()).collect();
         assert!(
             texts.contains(&"First".to_owned()) && !texts.iter().any(|text| text.starts_with("Third")),
             "{texts:?}"
@@ -2480,7 +2480,7 @@ mod tests {
     }
 
     fn shown(thread: &Thread) -> Vec<(ItemKind, String)> {
-        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text)).collect()
+        thread.subscribe().unwrap().0.items.into_iter().map(|item| (item.kind, item.text.clone())).collect()
     }
 
     #[tokio::test]
