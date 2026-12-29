@@ -103,6 +103,14 @@ impl Route {
         }
     }
 
+    /// A stream on a phone's connection while it is up, without making one.
+    async fn live(&self) -> Option<(Reader, Writer, Carrying)> {
+        let Through::Paired(remote) = &self.0 else { return None };
+        let (stream, carrying) = remote.live().await?;
+        let (reader, writer) = tokio::io::split(stream);
+        Some((Box::new(reader), Box::new(writer), carrying))
+    }
+
     /// With what ends the connection the stream is on, where others share it.
     async fn open(&self) -> Result<(Reader, Writer, Option<Carrying>), ConnectFailure> {
         match &self.0 {
@@ -378,17 +386,37 @@ impl Transport for Links {
         }
     }
 
-    /// Each link waiting to try again tries at once. A phone's links share one connection, which could otherwise look
-    /// healthy until the daemon has been silent for [`lithium_protocol::machines::SILENT_FOR`], so a stream is opened
-    /// on it: one unanswered in [`WAKE_WITHIN`] ends it, and the links make another.
+    /// Each link waiting to try again tries at once, and a phone's connection that is up is checked.
     fn woke(&mut self) {
+        let route = self.route.clone();
+        self.runtime.spawn(async move { still_answers(&route).await });
         for link in self.carried.values() {
             link.refresh.send_replace(());
         }
-        if self.route.paired_with().is_some() {
-            let route = self.route.clone();
-            self.runtime.spawn(async move { drop(Link::connect_within(&route, WAKE_WITHIN).await) });
-        }
+    }
+}
+
+/// A phone's links share one connection, which can look up after the system held the app still until the daemon has
+/// been silent for [`lithium_protocol::machines::SILENT_FOR`]. A hello unanswered on it within [`WAKE_WITHIN`] ends it,
+/// and the links make another. Where no connection is up, nothing is dialed: the links are already making one.
+async fn still_answers(route: &Route) {
+    let Some((reader, mut writer, carrying)) = route.live().await else { return };
+    let mut reader = BufReader::new(reader);
+    let said = tokio::time::timeout(WAKE_WITHIN, greet(&mut reader, &mut writer, &encode(&Hello::current()))).await;
+    if !matches!(said, Ok(Ok(_))) {
+        carrying.end();
+    }
+}
+
+/// Says `opening` and reads the first line said back.
+async fn greet(reader: &mut BufReader<Reader>, writer: &mut Writer, opening: &[u8]) -> io::Result<Vec<u8>> {
+    writer.write_all(opening).await?;
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line).await?;
+    match line.pop() {
+        Some(b'\n') => Ok(line),
+        // As it does when a daemon stops partway, so it is worth trying again.
+        _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon closed the connection")),
     }
 }
 
@@ -680,17 +708,7 @@ impl Link {
         let (reader, mut writer, shared) = route.open().await?;
         let mut reader = BufReader::new(reader);
 
-        let exchange = async {
-            writer.write_all(opening).await?;
-            let mut line = Vec::new();
-            reader.read_until(b'\n', &mut line).await?;
-            match line.pop() {
-                Some(b'\n') => Ok(line),
-                // As it does when a daemon stops partway, so it is worth trying again.
-                _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the daemon closed the connection")),
-            }
-        };
-        let line = tokio::time::timeout(hello_within, exchange)
+        let line = tokio::time::timeout(hello_within, greet(&mut reader, &mut writer, opening))
             .await
             .map_err(|_| {
                 // As when the phone slept or changed networks, which breaks a connection without a word of it.

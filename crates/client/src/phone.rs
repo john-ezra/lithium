@@ -156,7 +156,7 @@ pub(crate) struct Remote {
 struct Connection {
     live: Option<(Streams, AbortHandle)>,
     last: Option<SocketAddr>,
-    /// When the last attempt failed, and why.
+    /// When the last attempt failed, and why. Where the daemon removed the phone, that answer stands for good.
     failed: Option<(Instant, Outage, String)>,
 }
 
@@ -189,7 +189,7 @@ impl TryFrom<PairedDaemon> for Remote {
 
 impl Remote {
     /// Whoever asks while another is dialing waits for that attempt and shares what comes of it, so that a daemon out of
-    /// reach is dialed once and not once for each link.
+    /// reach is dialed once and not once for each link. A phone the daemon removed is never dialed again.
     pub(crate) async fn open(&self) -> Result<(DuplexStream, Carrying), ConnectFailure> {
         let asked = Instant::now();
         let mut connection = self.connection.lock().await;
@@ -200,7 +200,7 @@ impl Remote {
         }
         connection.live = None;
         if let Some((at, outage, reason)) = &connection.failed
-            && *at >= asked
+            && (*at >= asked || *outage == Outage::Removed)
         {
             return Err(ConnectFailure { outage: *outage, error: io::Error::other(reason.clone()) });
         }
@@ -225,6 +225,14 @@ impl Remote {
         drop(connection);
         let stream = streams.open().await.map_err(ConnectFailure::unanswered)?;
         Ok((stream, Carrying(task)))
+    }
+
+    /// A stream on the connection that is up, where one is: none is made, and none being made is waited for.
+    pub(crate) async fn live(&self) -> Option<(DuplexStream, Carrying)> {
+        let connection = self.connection.try_lock().ok()?;
+        let (streams, task) = connection.live.as_ref()?;
+        let stream = streams.open().await.ok()?;
+        Some((stream, Carrying(task.clone())))
     }
 
     fn not_connected(&self, tried: &Tried) -> String {
