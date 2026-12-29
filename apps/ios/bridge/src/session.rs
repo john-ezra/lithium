@@ -120,24 +120,25 @@ impl Session {
         let snapshot = client.snapshot();
         let machines = snapshot.machines();
         let roster = snapshot.roster();
+        let mut removed = false;
         for state in &machines {
             let Some(down) = &state.down else { continue };
             if state.machine == Machine::HERE {
+                removed = down.outage == Outage::Removed;
                 page.connection = Connection::down(down, state.updating);
             } else if roster.permits_link(state.machine) {
                 let (word, tone) = down::word(state.machine, down.outage, state.updating, false);
                 page.down.push(Said { text: format!("{} {word}", state.name), ink: ink(tone) });
             }
         }
-        match page.connection {
-            Connection::Linking { .. } => page.connection = Connection::Up,
-            // The machine took the phone's access away, as its user does with a phone that was lost: nothing it said
-            // stays on the phone's screen.
-            Connection::Down { outage: Outage::Removed, .. } => {
-                page.down.clear();
-                return page;
-            }
-            Connection::Up | Connection::Down { .. } => {}
+        if matches!(page.connection, Connection::Linking { .. }) {
+            page.connection = Connection::Up;
+        }
+        // The machine took the phone's access away, as its user does with a phone that was lost: nothing it said stays on
+        // the phone's screen.
+        if removed {
+            page.down.clear();
+            return page;
         }
         let (list, family) = (snapshot.list(), snapshot.family());
         let asking = listing::asking_said(listing::asking_besides(&list, &family, None));
@@ -248,33 +249,28 @@ pub enum Connection {
         said: String,
     },
     Up,
-    /// In a word, and in a sentence that says why and what brings it back.
+    /// In a word, and in a sentence that says why and what brings it back, with the way out the page offers.
     Down {
         word: Said,
         said: String,
-        outage: Outage,
+        /// Nothing but pairing again brings it back, so the phone forgets the pairing without asking first.
+        over: bool,
+        /// What the way out says: pairing again where the pairing is over, and forgetting the machine where not.
+        leave: String,
     },
 }
 
 impl Connection {
     fn down(down: &Disconnected, updating: bool) -> Self {
         let (word, tone) = down::word(Machine::HERE, down.outage, updating, false);
+        let over = !down.outage.ends();
         Self::Down {
             word: Said { text: word.to_owned(), ink: ink(tone) },
             said: sentence(&down.reason),
-            outage: down.outage,
+            over,
+            leave: if over { said::PAIR_AGAIN } else { said::FORGET }.to_owned(),
         }
     }
-}
-
-#[uniffi::remote(Enum)]
-pub enum Outage {
-    Untried,
-    Retrying,
-    Older,
-    Newer,
-    Refused,
-    Removed,
 }
 
 /// Words, and the ink they are drawn in.

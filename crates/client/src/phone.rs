@@ -50,9 +50,14 @@ pub mod said {
     }
 
     pub fn forget_says(name: &str) -> String {
+        format!("This phone stops working through {name} until it is paired again, and {name} is asked to remove it.")
+    }
+
+    /// Said once where the phone forgot a machine that could not be told to remove it.
+    pub fn untold(name: &str) -> String {
         format!(
-            "This phone stops working through {name} until it is paired again. To remove it on {name} too, run \
-             lithium pair --forget-phone there."
+            "{name} could not be told to remove this phone. To remove it there, find its name with lithium pair \
+             --phones and run lithium pair --forget-phone with it."
         )
     }
 

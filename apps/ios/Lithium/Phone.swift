@@ -19,10 +19,15 @@ final class Phone {
 
     private(set) var page: Page?
     private(set) var pairing = Pairing.waiting
+    /// Said once where a machine the phone let go of could not be told to remove it, as the library says it.
+    private(set) var untold: String?
     /// A pairing link opened while the machine this phone is paired with still has it, waiting for its user to say
     /// whether to pair with the machine that made it instead.
     var replacing: String?
     private var session: Session?
+    /// Counts what the user did last of pairing and forgetting, so that a pairing still under way when they did
+    /// something else is dropped when it ends: the latest act wins.
+    private var acted = 0
     /// The page is being asked for again, so that a burst of changes asks once.
     private var asking = false
 
@@ -44,18 +49,31 @@ final class Phone {
     }
 
     /// Pairs with the machine that made `link`, away from the main thread, as the phone of the name iOS gives the app,
-    /// and works through that machine from then on in place of any other.
+    /// and works through that machine from then on in place of any other, which is told to remove the phone.
     func pairWith(_ link: String) {
         replacing = nil
         pairing = .working
+        untold = nil
+        acted += 1
+        let this = acted
         let name = UIDevice.current.name
         Task {
             let paired = await Task.detached { Result { try pair(link: link, name: name) } }.value
+            guard this == acted else {
+                if case .success(let kept) = paired {
+                    Task.detached { _ = tellForgotten(kept: kept) }
+                }
+                return
+            }
+            let left = leaving()
             switch paired {
             case .success(let kept) where Keychain.write(kept):
                 end()
                 begin(kept)
                 pairing = .waiting
+                if let left {
+                    tell(left)
+                }
             case .success:
                 pairing = .refused(said.notKept)
             case .failure(let refused as Refused):
@@ -71,12 +89,23 @@ final class Phone {
         pairing = .waiting
     }
 
-    /// The phone forgets the machine, and goes back to pairing.
+    /// The phone forgets the machine and goes back to pairing at once, telling the machine to remove it as it goes.
     func forget() {
+        acted += 1
+        let left = leaving()
         Keychain.forget()
         end()
         replacing = nil
         pairing = .waiting
+        untold = nil
+        if let left {
+            tell(left)
+        }
+    }
+
+    /// Its user has read that the machine could not be told.
+    func closeUntold() {
+        untold = nil
     }
 
     /// The app is in front again: what it shows is brought up to date at once.
@@ -92,10 +121,27 @@ final class Phone {
     /// Whether the machine the phone is paired with still has it, as far as the phone knows.
     private func paired() -> Bool {
         guard let page else { return false }
-        if case .down(_, _, let outage) = page.connection, outage == .removed || outage == .refused {
+        if case .down(_, _, let over, _) = page.connection, over {
             return false
         }
         return true
+    }
+
+    /// The pairing the phone is letting go of, where the machine is still to be told to remove the phone.
+    private func leaving() -> String? {
+        paired() ? Keychain.read() : nil
+    }
+
+    /// Tells the machine of `kept` to remove the phone, away from the main thread, once the session through it has
+    /// ended, and says so where it could not be told, unless the user has done something else since.
+    private func tell(_ kept: String) {
+        let this = acted
+        Task {
+            let said = await Task.detached { tellForgotten(kept: kept) }.value
+            if this == acted {
+                untold = said
+            }
+        }
     }
 
     private func begin(_ kept: String) {

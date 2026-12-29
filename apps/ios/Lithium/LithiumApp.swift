@@ -26,7 +26,7 @@ private struct Root: View {
         Group {
             if let page = phone.page {
                 Projects(page: page)
-                    .overlay(alignment: .bottom) { Replacing(pairing: phone.pairing) }
+                    .overlay(alignment: .bottom) { Replacing(pairing: phone.pairing, untold: phone.untold) }
             } else {
                 Pairing()
             }
@@ -53,16 +53,20 @@ private struct Root: View {
 }
 
 /// How pairing with another machine goes, while the phone still works through the one it is paired with: a word while
-/// the machine is asked, and why it did not pair, until its user closes it.
+/// the machine is asked, and why it did not pair, or that the machine it left could not be told, until its user closes
+/// it.
 private struct Replacing: View {
     @Environment(\.look) private var look
     @Environment(Phone.self) private var phone
     let pairing: Phone.Pairing
+    let untold: String?
 
     var body: some View {
         switch pairing {
         case .waiting:
-            EmptyView()
+            if let untold {
+                Closing(words: untold, ink: look.palette.muted) { phone.closeUntold() }
+            }
         case .working:
             HStack(spacing: Size.unit * 2) {
                 ProgressView().tint(Color(look.palette.muted))
@@ -73,23 +77,34 @@ private struct Replacing: View {
             .background(Color(look.tones.float), in: .rect(cornerRadius: Round.float))
             .padding(.bottom, Size.unit * 4)
         case .refused(let reason):
-            VStack(spacing: Size.unit * 2) {
-                Text(reason).foregroundStyle(Color(look.palette.error))
-                Button(said.ok) { phone.closeRefusal() }
-                    .fontWeight(.emphasis)
-                    .tint(Color(look.palette.accent))
-            }
-            .font(.sans(Size.small, relativeTo: .footnote))
-            .multilineTextAlignment(.center)
-            .padding(Size.unit * 4)
-            .background(Color(look.tones.float), in: .rect(cornerRadius: Round.float))
-            .overlay {
-                RoundedRectangle(cornerRadius: Round.float).strokeBorder(
-                    Color(look.tones.line), lineWidth: Size.hairline)
-            }
-            .padding(.horizontal, Size.margin)
-            .padding(.bottom, Size.unit * 4)
+            Closing(words: reason, ink: look.palette.error) { phone.closeRefusal() }
         }
+    }
+}
+
+/// Something said over the list until its user closes it.
+private struct Closing: View {
+    @Environment(\.look) private var look
+    let words: String
+    let ink: Rgb
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: Size.unit * 2) {
+            Text(words).foregroundStyle(Color(ink))
+            Button(said.ok, action: close)
+                .fontWeight(.emphasis)
+                .tint(Color(look.palette.accent))
+        }
+        .font(.sans(Size.small, relativeTo: .footnote))
+        .multilineTextAlignment(.center)
+        .padding(Size.unit * 4)
+        .background(Color(look.tones.float), in: .rect(cornerRadius: Round.float))
+        .overlay {
+            RoundedRectangle(cornerRadius: Round.float).strokeBorder(Color(look.tones.line), lineWidth: Size.hairline)
+        }
+        .padding(.horizontal, Size.margin)
+        .padding(.bottom, Size.unit * 4)
     }
 }
 

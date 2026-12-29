@@ -20,6 +20,15 @@ pub fn pair(link: String, name: String) -> Result<String, Refused> {
     phone::pair(&link, &name).map(|paired| paired.kept()).map_err(|reason| Refused::Refused { reason })
 }
 
+/// Has the machine of the pairing the phone kept, as [`pair`] gave it, remove this phone, once the app has let go of the
+/// session through it: what to say, once, where the machine could not be told. Waits a few seconds for the machine at
+/// most, so the app calls it away from the thread it draws on.
+#[uniffi::export]
+pub fn tell_forgotten(kept: String) -> Option<String> {
+    let paired = phone::PairedDaemon::from_kept(&kept).ok()?;
+    (!phone::tell_forgotten(&paired)).then(|| said::untold(&paired.name))
+}
+
 /// Why the machine did not pair, in a sentence for the user.
 #[derive(Debug, uniffi::Error)]
 pub enum Refused {
@@ -44,7 +53,6 @@ pub fn words() -> Words {
         pair_command: said::PAIR_COMMAND.to_owned(),
         pairing: said::PAIRING.to_owned(),
         not_kept: said::NOT_KEPT.to_owned(),
-        pair_again: said::PAIR_AGAIN.to_owned(),
         menu: said::MENU.to_owned(),
         forget: said::FORGET.to_owned(),
         forget_confirm: said::FORGET_CONFIRM.to_owned(),
@@ -63,7 +71,6 @@ pub struct Words {
     pub pair_command: String,
     pub pairing: String,
     pub not_kept: String,
-    pub pair_again: String,
     pub menu: String,
     pub forget: String,
     pub forget_confirm: String,

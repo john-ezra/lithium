@@ -85,7 +85,7 @@ struct Projects: View {
     /// Where the pairing still works, its user is asked first; where it does not, the phone forgets at once and goes
     /// back to pairing.
     private func forget() {
-        if case .down(_, _, let outage) = page.connection, outage == .removed || outage == .refused {
+        if case .down(_, _, let over, _) = page.connection, over {
             phone.forget()
         } else {
             forgetting = true
@@ -110,7 +110,7 @@ private struct Standing: View {
     let forget: () -> Void
 
     var body: some View {
-        if case .down(let word, let why, let outage) = connection {
+        if case .down(let word, let why, _, let leave) = connection {
             VStack(alignment: .leading, spacing: Size.unit * 2) {
                 Tag(said: word)
                 Text(why)
@@ -119,7 +119,7 @@ private struct Standing: View {
                     .lineSpacing(Size.unit / 2)
                     .fixedSize(horizontal: false, vertical: true)
                 Button(action: forget) {
-                    Text(outage == .removed || outage == .refused ? said.pairAgain : said.forget)
+                    Text(leave)
                         .frame(minHeight: Size.row, alignment: .leading)
                         .contentShape(.rect)
                 }

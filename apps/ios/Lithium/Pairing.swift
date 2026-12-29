@@ -61,7 +61,7 @@ struct Pairing: View {
             .tint(Color(look.palette.fill))
             .disabled(phone.pairing == .working)
             .padding(.top, Size.unit * 6)
-            Going(pairing: phone.pairing)
+            Going(pairing: phone.pairing, untold: phone.untold)
                 .padding(.top, Size.unit * 5)
             Spacer()
             Text(said.version)
@@ -73,17 +73,19 @@ struct Pairing: View {
     }
 }
 
-/// How pairing goes: nothing while it waits for a link, a word while the machine is asked, and why it did not pair.
-/// The line keeps its room either way, so that the page does not move as it changes.
+/// How pairing goes: while it waits for a link, nothing, or that the machine forgotten last could not be told; a word
+/// while the machine is asked; and why it did not pair. The line keeps its room either way, so that the page does not
+/// move as it changes.
 private struct Going: View {
     @Environment(\.look) private var look
     let pairing: Phone.Pairing
+    let untold: String?
 
     var body: some View {
         Group {
             switch pairing {
             case .waiting:
-                Text(verbatim: " ")
+                Text(verbatim: untold ?? " ").foregroundStyle(Color(look.palette.muted))
             case .working:
                 HStack(spacing: Size.unit * 2) {
                     ProgressView().tint(Color(look.palette.muted))
