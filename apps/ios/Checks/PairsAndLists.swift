@@ -9,7 +9,8 @@ import XCTest
 /// `LITHIUM_READ` names a seeded thread with a reply not yet read, whose agent worked before it answered: it opens, its
 /// work unfolds, and once the daemon has it read, bin/check-ios sends it `LITHIUM_SENT` from another interface, which
 /// appears with its answer. Back on the list the thread is no longer marked.
-/// The new link is copied for the app only once the machine lists the phone no more, as forgetting tells it to.
+/// The new link is in the file `LITHIUM_ANEW` names, which bin/check-ios writes only once the machine lists the phone no
+/// more, as forgetting tells it to. The run copies it, as its user would from wherever the link reached the phone.
 final class PairsAndLists: XCTestCase {
     @MainActor
     func testPairsListsReadsAndForgets() throws {
@@ -18,6 +19,7 @@ final class PairsAndLists: XCTestCase {
         let started = try XCTUnwrap(asked["LITHIUM_STARTED"], "LITHIUM_STARTED names no thread")
         let read = try XCTUnwrap(asked["LITHIUM_READ"], "LITHIUM_READ names no thread")
         let sent = try XCTUnwrap(asked["LITHIUM_SENT"], "LITHIUM_SENT says nothing")
+        let anew = try XCTUnwrap(asked["LITHIUM_ANEW"], "LITHIUM_ANEW names no file")
         let app = XCUIApplication()
         app.launch()
         XCTAssert(app.staticTexts["Pair this phone"].waitForExistence(timeout: 10), "the app did not open on pairing")
@@ -48,18 +50,18 @@ final class PairsAndLists: XCTestCase {
         // A row reads as its title alone once nothing marks it.
         XCTAssert(app.buttons[read].waitForExistence(timeout: 30), "the thread read was still marked")
 
-        let copied = UIPasteboard.general.changeCount
         app.buttons["More"].tap()
         app.buttons["Forget this machine"].tap()
         app.buttons["Forget"].firstMatch.tap()
         XCTAssert(
             app.staticTexts["Pair this phone"].waitForExistence(timeout: 10), "forgetting did not return to pairing")
 
-        let anew = XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in MainActor.assumeIsolated { UIPasteboard.general.changeCount != copied } },
-            object: nil)
+        let written = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in FileManager.default.fileExists(atPath: anew) }, object: nil)
         XCTAssertEqual(
-            XCTWaiter.wait(for: [anew], timeout: 60), .completed, "the machine still listed the phone it forgot")
+            XCTWaiter.wait(for: [written], timeout: 60), .completed, "the machine still listed the phone it forgot")
+        UIPasteboard.general.string = try String(contentsOfFile: anew, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         app.buttons["Paste"].tap()
         XCTAssert(shown(app, "Draw the first page", within: 30), "pairing again from a pasted link did not list")
     }

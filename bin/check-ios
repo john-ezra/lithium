@@ -118,7 +118,7 @@ sent="Said from elsewhere"
 link=$(fixture link)
 # Not quiet, so that a run that fails leaves an account of what it did and when.
 TEST_RUNNER_LITHIUM_LINK=$link TEST_RUNNER_LITHIUM_STARTED=$started \
-    TEST_RUNNER_LITHIUM_READ=$read TEST_RUNNER_LITHIUM_SENT=$sent \
+    TEST_RUNNER_LITHIUM_READ=$read TEST_RUNNER_LITHIUM_SENT=$sent TEST_RUNNER_LITHIUM_ANEW=$scratch/anew \
     xcodebuild -project Lithium.xcodeproj -scheme Lithium -derivedDataPath target/xcode \
     -destination "id=$device" test-without-building &
 checks=$!
@@ -128,8 +128,11 @@ fixture start "$scratch/work/atlas" "$started"
 until_so read_through "$read"
 fixture send "$read" "$sent"
 # Forgetting tells the machine, so that it lists the phone no more, and a new link pairs the phone again, taken from a
-# paste as the app's first page offers. The run itself sees that it does.
+# paste as the app's first page offers. The run reads the link from a file, there whole or not at all, and copies it
+# itself, inside the simulator: the way there from the host's side, simctl pbcopy, can time out. The run itself sees that
+# the phone pairs.
 until_so forgotten
-printf %s "$(fixture link)" | xcrun simctl pbcopy "$device"
+fixture link > "$scratch/anew.part"
+mv "$scratch/anew.part" "$scratch/anew"
 finish
 echo "bin/check-ios: passed, and the app paired, listed, read, forgot and paired again on Lithium's simulated iPhone, $device"
