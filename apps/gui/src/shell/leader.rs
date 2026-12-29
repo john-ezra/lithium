@@ -241,21 +241,20 @@ impl Shell {
         let tall = shown.len().div_ceil(count).max(1);
         let cell = (room + BETWEEN) / count as f32 - BETWEEN;
 
-        let pressed = guide::pressed(led.leader, &led.after);
+        let pressed = guide::pressed(&led.after).map(|keys| parts::keys(&keys, cx));
         let controls = guide::controls(
             led.leader,
             &led.after,
             (pages > 1).then_some((page, pages)),
             self.to_shell(&led.after, cx),
         );
-        // In line with the words of the rows under it.
         let heading = div()
             .h(ROW)
             .px(UNIT * 2.)
             .flex()
             .items_center()
             .gap(UNIT * 2.5)
-            .child(parts::keys(&pressed, cx))
+            .children(pressed)
             .child(div().min_w_0().truncate().font_weight(EMPHASIS).child(self.led_named(&led.after, cx)));
 
         let mut at = 0_usize;

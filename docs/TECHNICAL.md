@@ -494,7 +494,7 @@ An input method that claims `Ctrl+Space` for itself, as fcitx5 does unless told 
 
 Pause after the leader to list the things, or after a thing's letter to list its actions under a heading that names the project, thread or pane they act on. An action that does nothing where you are is dimmed, and pressing it says why. `Esc` steps back one list and then cancels, and `Tab` pages a list too long for the screen. Click a single shortcut to run it, the page count to turn the page, or outside the menu to cancel. Shared actions use the same letter in each category, including `n` for new, `r` for rename, `d` for delete, `j` for next and `k` for previous. `Leader w r` starts resizing. The arrows move the pane's edge one step, or five with `Shift`. `Enter` keeps the size and `Esc` restores it.
 
-The desktop app shows each list as a panel over its window. The [first list](SHORTCUTS-DESKTOP.png) shows categories, the guide and direct keys for commands and search where they work. Choosing Thread opens the actions for that thread.
+The desktop app shows each list as a panel over its window. The [first list](SHORTCUTS-DESKTOP.png) shows the categories and Keyboard shortcuts. Choose Find for search and the command palette, or Thread for actions on that thread.
 
 ![The desktop app lists a thread's actions under the thread's name, each beside its letter](SHORTCUTS-DESKTOP-THREAD.png)
 

@@ -110,14 +110,16 @@ impl Guide {
         let labels: Vec<_> = controls.iter().map(|row| format!("{} {}", row.keys, row.title)).collect();
         let buttons = labels.join("   ");
         let button_width = columns(app, &buttons);
-        let pressed = guide::pressed(pending.leader, &pending.after);
+        let pressed = guide::pressed(&pending.after).map(|keys| format!("{keys}   ")).unwrap_or_default();
+        let prefix = columns(app, &pressed);
+        let reserved = prefix + 3 + button_width;
         let listed: usize = widths.iter().map(|(_, wide)| wide + BETWEEN).sum::<usize>().saturating_sub(BETWEEN);
-        let least = columns(app, &pressed) + 3 + columns(app, &pending.heading) + 3 + button_width;
+        let least = reserved + columns(app, &pending.heading);
         let inside = listed.max(least.min(room)).max(NARROWEST.min(room));
         self.popup.set_width(inside as u16 + 4);
         self.popup.fit(app, width, height, dialog::Placement::Center);
-        let named = cut_end(app, &pending.heading, inside.saturating_sub(columns(app, &pressed) + 6 + button_width));
-        let start = columns(app, &pressed) + 3 + columns(app, &named);
+        let named = cut_end(app, &pending.heading, inside.saturating_sub(reserved));
+        let start = prefix + columns(app, &named);
         let gap = inside.saturating_sub(start + button_width).max(1);
         let parts = labels
             .iter()
@@ -126,7 +128,7 @@ impl Guide {
         self.controls.show(vec![Line::of(app, start + gap, parts, inside)]);
         self.heading.set_text(vec![
             pressed.fg(theme.foreground).bold(),
-            format!("   {named}").fg(theme.foreground),
+            named.fg(theme.foreground),
             format!("{}{buttons}", " ".repeat(gap)).fg(theme.muted),
         ]);
 
