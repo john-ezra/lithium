@@ -10,10 +10,10 @@ use crate::daemon::Daemon;
 use crate::git::Git;
 use crate::github::Target;
 use crate::github::pulls::{self, Summary};
-use crate::thread::Thread;
+use crate::thread::{Thread, command_of};
 use crate::watch::{closes_any, now, target_of};
 use lithium_protocol::{
-    At, ItemId, ItemKind, PullRequestLink, PullRequestSnapshot, PullRequestState, ThreadEvent, ThreadId,
+    At, ItemKind, PullRequestLink, PullRequestSnapshot, PullRequestState, Thread as Snapshot, ThreadEvent, ThreadId,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -110,8 +110,8 @@ pub(crate) fn record(daemon: &Daemon, target: &Target, snapshot: &PullRequestSna
 /// Must be called inside a Tokio runtime.
 pub(crate) fn follow(thread: &Arc<Thread>, syncing: &Arc<SyncQueue>) {
     let (seeing, seen) = mpsc::unbounded_channel();
-    thread.watch(move |event| {
-        if let Some(seen) = ResyncCause::of(event) {
+    thread.watch(move |held, event| {
+        if let Some(seen) = ResyncCause::of(held, event) {
             // The follower ends only with the thread.
             let _ = seeing.send(seen);
         }
@@ -124,17 +124,22 @@ pub(crate) fn follow(thread: &Arc<Thread>, syncing: &Arc<SyncQueue>) {
 enum ResyncCause {
     /// A link yet to be read.
     Linked(Box<PullRequestLink>),
-    ItemEnded(ItemId),
+    /// A command that had `gh` merge or close a pull request ended.
+    Closing,
     TurnEnded,
     Settled,
     Resumed,
 }
 
 impl ResyncCause {
-    fn of(event: &ThreadEvent) -> Option<Self> {
+    fn of(thread: &Snapshot, event: &ThreadEvent) -> Option<Self> {
         Some(match event {
             ThreadEvent::PullRequestLinked { link } if link.snapshot.is_none() => Self::Linked(link.clone()),
-            ThreadEvent::ItemCompleted { item, .. } | ThreadEvent::ItemFailed { item, .. } => Self::ItemEnded(*item),
+            ThreadEvent::ItemCompleted { item, .. } | ThreadEvent::ItemFailed { item, .. } => {
+                let call = thread.items.iter().rev().find(|held| held.id == *item)?;
+                let closes = call.kind == ItemKind::ToolCall && command_of(call).is_some_and(closes_any);
+                closes.then_some(Self::Closing)?
+            }
             ThreadEvent::TurnCompleted { .. } => Self::TurnEnded,
             ThreadEvent::Settled { .. } => Self::Settled,
             ThreadEvent::Unsettled | ThreadEvent::Unarchived => Self::Resumed,
@@ -150,11 +155,9 @@ async fn followed(thread: Weak<Thread>, mut seen: mpsc::UnboundedReceiver<Resync
         let Some(thread) = thread.upgrade() else { return };
         match seen {
             ResyncCause::Linked(link) => syncing.request(&link.host, &link.repository, link.number),
-            ResyncCause::ItemEnded(item) => {
-                if thread.pull_requests().command(item).is_some_and(|command| closes_any(&command)) {
-                    closing = true;
-                    syncing.request_unmerged(&thread);
-                }
+            ResyncCause::Closing => {
+                closing = true;
+                syncing.request_unmerged(&thread);
             }
             ResyncCause::TurnEnded => {
                 if std::mem::take(&mut closing) {

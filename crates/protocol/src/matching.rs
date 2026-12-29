@@ -52,7 +52,7 @@ pub fn find(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
-    (from..=haystack.len() - needle.len()).find(|&at| haystack[at..].starts_with(needle))
+    (from..=haystack.len() - needle.len()).find(|&at| haystack[at] == needle[0] && haystack[at..].starts_with(needle))
 }
 
 pub fn places<'a>(haystack: &'a [char], needle: &'a [char]) -> impl Iterator<Item = usize> + 'a {

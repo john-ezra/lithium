@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 const FORMAT: &str = "lithium-thread";
@@ -33,6 +33,10 @@ pub(crate) const PROJECTS: &str = "projects.json";
 pub(crate) const SCHEDULES: &str = "schedules.json";
 pub(crate) const LAST_THREAD: &str = "last-thread";
 const LOCK: &str = "lock";
+
+/// The memory a loader frees is largely kept for it by the allocator, so each one past these costs more memory than the
+/// time it saves is worth.
+const MAX_LOADERS: usize = 8;
 
 /// Raise it for any change this daemon's readers would misread, including to how the protocol writes a `ThreadEvent`. A
 /// member a reader of the same version can do without raises nothing, since readers pass over what they do not know of
@@ -417,27 +421,44 @@ impl Store {
 
     /// Must be called before any thread is deleted, since it ends by removing content no thread file refers to. A file
     /// this daemon cannot load, as one of a later version, still keeps what it refers to, and one it cannot read keeps
-    /// all content. Each thread comes with its conversation set aside where nothing works in it, so that no more than
-    /// one is held whole at a time. Blocks on the disk.
+    /// all content. Each thread comes in the order of its id, with its conversation set aside where nothing works in
+    /// it, so that each worker holds no more than one whole at a time. Blocks on the disk.
     pub(crate) fn load_threads(&self, mut each: impl FnMut(Result<LoadedThread, LoadError>)) -> io::Result<()> {
-        for id in thread_ids(&self.0.threads)? {
+        let ids = thread_ids(&self.0.threads)?;
+        let load = |id| {
             let path = self.thread_path(id);
             let read = self.read(&path);
             // A crash during creation can leave the empty reservation and its unfinished replacement.
             if read.as_ref().is_ok_and(Vec::is_empty) && incoming(&path).is_file() {
                 let _ = std::fs::remove_file(incoming(&path));
                 let _ = std::fs::remove_file(&path);
-                continue;
+                return None;
             }
-            self.0.content.note(id, read.as_deref().ok().map(content::mentions));
+            let mentions = read.as_deref().ok().map(content::mentions);
             let loaded = match read {
                 Ok(bytes) => Self::loaded(id, path, bytes),
                 Err(error) => Err(LoadError { path, refusal: error.to_string().into() }),
             };
-            each(loaded.map(|mut loaded| {
+            let loaded = loaded.map(|mut loaded| {
                 loaded.rested = loaded.thread.rest(Rested::of);
                 loaded
-            }));
+            });
+            Some((id, mentions, loaded))
+        };
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let taken = std::iter::from_fn(|| ids.get(next.fetch_add(1, Ordering::Relaxed)));
+            taken.filter_map(|id| load(*id)).collect::<Vec<_>>()
+        };
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_LOADERS);
+        let mut threads = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            workers.into_iter().flat_map(|worker| worker.join().expect("a loader panicked")).collect::<Vec<_>>()
+        });
+        threads.sort_unstable_by_key(|(id, ..)| id.0);
+        for (id, mentions, loaded) in threads {
+            self.0.content.note(id, mentions);
+            each(loaded);
         }
         if let Err(error) = self.sweep() {
             eprintln!("lithiumd: cannot remove the stored content no thread refers to: {error}");

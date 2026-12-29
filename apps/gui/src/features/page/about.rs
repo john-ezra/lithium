@@ -1,8 +1,7 @@
 //! What the page says of its daemon under its bar, before what was said on it, in the client library's words: why
 //! the daemon cannot be used, as when it is not running or its Lithium speaks another protocol, or that the app is
-//! catching up with it; that a provider is to be chosen; which threads a daemon keeps and does not list; and the
-//! updates the check as the app opened found. A side chat's page says only what is of its own daemon, and leaves what
-//! is of the whole app to the window's.
+//! catching up with it, that a provider is to be chosen, or which threads a daemon keeps and does not list.
+//! A side chat's page says only what is of its own daemon.
 
 use super::super::chooser::Page as ChooserPage;
 use crate::daemons::Daemons;
@@ -14,11 +13,8 @@ use lithium_client::down::{self, CATCHING_UP, Down};
 use lithium_client::local::home;
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::palette::Tone;
-use lithium_client::settings;
 
-/// Each thing said, with how it is meant: on the page of `side_chat`, or else the window's, where `updates_found` is
-/// how many machines the check as the app opened found an update for.
-pub fn about(side_chat: Option<ThreadAt>, updates_found: usize, cx: &App) -> Vec<(String, Tone)> {
+pub fn about(side_chat: Option<ThreadAt>, cx: &App) -> Vec<(String, Tone)> {
     let daemons = Daemons::global(cx);
     let snapshot = daemons.snapshot();
     let page = side_chat.map_or_else(|| Showing::global(cx).page(), Page::Thread);
@@ -64,13 +60,5 @@ pub fn about(side_chat: Option<ThreadAt>, updates_found: usize, cx: &App) -> Vec
         let named = snapshot.roster().paired_name(*machine);
         down::not_loaded(&list.not_loaded[machine], home.as_deref(), named.as_deref())
     });
-    let updates = (updates_found > 0).then(|| {
-        let path = if super::super::settings::group_updates(cx) {
-            "Settings > Group > Group updates"
-        } else {
-            "Settings > This machine > Updates"
-        };
-        (settings::found(updates_found, path).0, Tone::Accent)
-    });
-    link.into_iter().chain(not_listed.map(|said| (said, Tone::Error))).chain(updates).collect()
+    link.into_iter().chain(not_listed.map(|said| (said, Tone::Error))).collect()
 }

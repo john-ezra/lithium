@@ -43,7 +43,7 @@ use branch::{Branch, BranchState};
 use commands::{Commands, CommandsState};
 pub(crate) use fork::{ForkAt, ForkPoint, Forks};
 use fork::{ForkSource, InheritedItems};
-pub(crate) use links::{Issues, PullRequests};
+pub(crate) use links::{Issues, PullRequests, command_of};
 use log::{Log, Shown};
 use seats::{Attendance, Heard, Seats};
 pub(crate) use seats::{Seated, Seating};
@@ -547,8 +547,9 @@ impl Thread {
     }
 
     /// `watcher` is told each change from now on, under the thread's lock, so it must be quick and ask the thread
-    /// nothing. It is dropped once the thread is deleted.
-    pub(crate) fn watch(&self, watcher: impl Fn(&ThreadEvent) + Send + 'static) {
+    /// nothing. The thread it is given is as the change left it, its conversation whole where the change is to an item
+    /// and perhaps set aside, as [`Snapshot::rest`] says, where it is not. It is dropped once the thread is deleted.
+    pub(crate) fn watch(&self, watcher: impl Fn(&Snapshot, &ThreadEvent) + Send + 'static) {
         self.record.peek().log.watch(watcher);
     }
 

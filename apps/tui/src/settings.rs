@@ -56,8 +56,8 @@ pub enum Act {
     Chose(Choice),
     Open(ProjectAt),
     Notify(notify::Mode),
-    /// Which machines are checked for updates as the interface opens, none where it checks nothing.
-    StartupCheck(Option<Scope>),
+    /// Which machines are checked for updates as the interface opens.
+    StartupCheck(Scope),
     Manage(Manage),
     Configure(ConfigAction),
     Project(ProjectAt),
@@ -172,7 +172,7 @@ pub struct SettingsValues {
     pub presets: Vec<String>,
     /// The value in force of each shared preference.
     pub in_force: Values,
-    pub startup_check: Option<Scope>,
+    pub startup_check: Scope,
     pub providers: Vec<Host>,
     pub writer: Option<WriterOffer>,
     pub mode: RuntimeMode,
@@ -958,6 +958,7 @@ pub(crate) fn updates_section(model: &Model) -> Section {
 impl Feature for Settings {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         match command {
+            Command::DismissUpdate => self.updates.unseen() > 0,
             Command::SignIn => model.reachable() && logins::agent(model).is_some(),
             Command::ProjectSettings => matches!(model.listed(), Some(Listed::Projects(Some(_)))),
             Command::AddToMachine => !model.starting() && model.project_to_add().is_some(),
@@ -1055,6 +1056,7 @@ impl Feature for Settings {
                 self.open(Section::Local, listed.is_some());
                 cx.cover(DialogKind::Settings);
             }
+            (Command::DismissUpdate, _) => self.updates.dismiss_notice(),
             (Command::Updates, _) => {
                 let reviewing = self.updates.unseen() > 0;
                 let page = updates_section(&cx.model());

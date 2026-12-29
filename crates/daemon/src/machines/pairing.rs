@@ -5,7 +5,7 @@ use super::exchange::{self, send};
 use super::hub::{Candidate, Change};
 use super::noise::PublicKey;
 use super::roster::{MemberName, Roster, Shared};
-use super::{Machines, PAIRED_WITHIN, named, review, said};
+use super::{Machines, PAIRED_WITHIN, link, named, review, said};
 use lithium_protocol::machines::{GroupPreview, MachineKind};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -16,7 +16,10 @@ const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
 
 pub(super) async fn connect(address: SocketAddr) -> Result<TcpStream, String> {
     let why = match tokio::time::timeout(ANSWERED_WITHIN, TcpStream::connect(address)).await {
-        Ok(Ok(stream)) => return Ok(stream),
+        Ok(Ok(stream)) => {
+            link::send_at_once(&stream);
+            return Ok(stream);
+        }
         Ok(Err(error)) => error.to_string(),
         Err(_) => "no answer after five seconds".into(),
     };

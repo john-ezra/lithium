@@ -173,9 +173,8 @@ impl Threads {
         matches!(self.asking, Some(Asking::Thread(_) | Asking::Project(_)))
     }
 
-    pub(super) fn question(&self, cx: &App) -> Option<AnyElement> {
+    pub(super) fn question(&self, read: &Listed, cx: &App) -> Option<AnyElement> {
         let asking = self.asking?;
-        let read = Listed::of(cx);
         let roster = read.snapshot().roster();
         let (heading, aside) = match asking {
             Asking::Thread(_) => ("Rename thread", None),

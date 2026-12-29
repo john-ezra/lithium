@@ -92,7 +92,7 @@ fn side(app: &App, labels: &[Label]) -> usize {
     labels.iter().enumerate().map(|(number, label)| lead((number, label)) + columns(app, &label.text)).sum()
 }
 
-fn width(app: &App, left: &[Label], right: &[Label]) -> usize {
+pub fn width(app: &App, left: &[Label], right: &[Label]) -> usize {
     let gap = if left.is_empty() || right.is_empty() { 0 } else { GAP };
     side(app, left) + gap + side(app, right)
 }
