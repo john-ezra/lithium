@@ -786,6 +786,7 @@ dependencies = [
 name = "lithium-update"
 version = "0.0.0"
 dependencies = [
+ "libc",
  "lithium-protocol",
  "lithium-testing",
  "rustix",

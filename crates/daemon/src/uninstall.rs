@@ -132,7 +132,7 @@ fn uninstall(options: &Options) -> Result<(), String> {
             program.display()
         )
     })?;
-    installer.removes()?;
+    installer.removes(options.interface)?;
     match options.interface {
         Some(interface) => remove_interface(&installer, interface, options),
         None => remove_all(&installer, options),
@@ -181,6 +181,9 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
         listed.list();
         for (what, folder) in installer.folders()? {
             println!("  {what} in {}", folder.display());
+        }
+        if let Some(stays) = installer.stays() {
+            println!("{stays}");
         }
         if let Some(Membership::Member(departure)) = &group {
             println!("  this machine, {}, from its group", departure.name);
@@ -242,13 +245,18 @@ fn remove_all(installer: &Installer, options: &Options) -> Result<(), String> {
         leave(departure);
     }
     println!("Lithium uninstalled successfully.");
+    let offered = cfg!(unix) && !options.keep_service && (!options.yes || options.purge);
     #[cfg(unix)]
-    if !options.keep_service && (!options.yes || options.purge) {
+    if offered {
         let log = listed.service.and(now.service).and_then(|service| service.log_file());
-        return cleanup::offer(&home, log, options);
+        cleanup::offer(&home, log, options)?;
     }
-    if !options.keep_service {
+    if !offered && !options.keep_service {
         println!("Local data kept in {}.", home.path().display());
+    }
+    // Said last, as it is what is left to do.
+    if let Some(stays) = installer.stays() {
+        println!("{stays}");
     }
     Ok(())
 }

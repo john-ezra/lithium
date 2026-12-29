@@ -271,6 +271,10 @@ A full uninstall stops the daemon for that installation, removes its login servi
 
 Interactive full uninstalls keep local data by default. A separate cleanup prompt lets you delete `userdata/`, export an agent library inside `~/.lithium` to `~/Lithium-Config/` with numeric suffixes if needed, and pick individual scratch folders or worktrees to remove.
 
+To remove the Mac app, move it to the Trash. Within a few seconds everything that runs from it ends, with nothing asked: the daemon it carries, with its running turns and thread terminal processes, the desktop app, and terminal interfaces started from it. Its login service and the `lithium` link go with it, where they are the app's own. Lithium's home stays, and so does the machine's place in its group, so a fresh copy of the app picks up where the old one left off. An update, a new copy put in the app's place, and a move to another folder on the same disk end nothing. A move to another disk copies the app and deletes the original, which ends what runs from it until the copy is opened. Where the install script's folders or mise hold Lithium, the app is only an interface, and removing it ends the app's own programs and leaves that installation as it is.
+
+`lithium uninstall` under the Mac app removes what the app set up, the login service and the `lithium` link, and the data it removes for any installation, with the same prompts. It leaves the app itself and ends by saying to move it to the Trash. Opening the app again sets Lithium up again. The app carries its programs as one, so `--tui` and `--desktop` remove nothing there.
+
 ## Running
 
 From a source checkout, run the daemon and interface in separate terminals:
@@ -840,7 +844,7 @@ An installation in such an app belongs to the app, as others belong to the insta
 - A service whose program is still there stays as it is, on or off at login.
 - Where the install script's folders or mise hold Lithium, it sets up nothing, and the app uses that installation's daemon.
 
-An open that finds all of this in place changes nothing. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings [update the app whole](#upgrading), by `install.sh app plan` and `install.sh app upgrade` from the same folder, and only an app whose `components` is a release's can be updated, so a build without one stays as it is. `lithium uninstall` removes nothing: move the app to the Trash. Given a release's `components` file for `macos-arm64`, `bin/mac-app` checks that its rows describe the three packages and makes it the app's record. Without one, `components` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
+An open that finds all of this in place changes nothing. `lithium doctor` names the app and checks its packages against `components`. `lithium update` and Settings [update the app whole](#upgrading), by `install.sh app plan` and `install.sh app upgrade` from the same folder, and only an app whose `components` is a release's can be updated, so a build without one stays as it is. Moving the app to the Trash [removes it](#uninstalling), and `lithium uninstall` removes what it set up. Given a release's `components` file for `macos-arm64`, `bin/mac-app` checks that its rows describe the three packages and makes it the app's record. Without one, `components` names no release, as `stable stable-local` or `dev dev-local`, and its rows carry `-` and `0` where a release's carry an archive's digest and a revision.
 
 Opened from its disk image, or from where macOS runs a download that Finder has not moved, the app only says that it must be moved to the Applications folder. It tells either by the volume being read-only.
 

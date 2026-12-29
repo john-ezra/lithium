@@ -59,6 +59,7 @@ const KEEP_SETTINGS: &str = "--keep-settings";
 const KEEP_WORK: &str = "--keep-work";
 
 /// As long as a command waits for a daemon to say what its ending would end.
+#[cfg(unix)]
 const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
 
 const SETTINGS: [&str; 4] = ["LITHIUM_LISTEN", "LITHIUM_HOME", "LITHIUM_SOCKET", "LITHIUM_SERVICE"];
@@ -155,6 +156,23 @@ pub(crate) async fn end() -> Result<(), String> {
         Ok(stopped) => Err(format!("The service {} did not stop ({stopped}).", service.name)),
         Err(error) => Err(format!("Cannot stop the service {}: {error}", service.name)),
     }
+}
+
+/// Run once the Mac app that carries this daemon is removed, with the app as it last was: see
+/// [`lithium_update::Installer::when_removed`]. The login service goes where it starts a program of that app, and
+/// the daemon ends with its work, nobody asked, as the person has said so by removing the app. Removing a service
+/// that runs this daemon is itself what ends it, and one that does not leaves it to end by itself.
+pub fn end_with_app(app: &lithium_update::Installer) {
+    // The service that started this daemon, where its program is gone, names the app as it was before a move.
+    let own = |program: &Path| app.holds(program) || (running_as_service() && !program.exists());
+    let removed = service().and_then(|service| match service.program() {
+        Some(program) if own(&program) => service.uninstall().map(drop),
+        _ => Ok(()),
+    });
+    if let Err(error) = removed {
+        eprintln!("lithiumd: {error}");
+    }
+    STOP.notify_one();
 }
 
 /// Use an enabled service's saved settings without replacing a daemon that is already starting. Windows tasks
