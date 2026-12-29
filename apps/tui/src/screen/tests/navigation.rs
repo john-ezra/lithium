@@ -100,7 +100,7 @@ fn a_thread_opened_shows_only_if_it_is_still_the_one_the_user_waits_for() {
     app.proxy().send(thread_given(deploying)).unwrap();
     let after_going_back = settled(&app);
 
-    let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id) });
+    let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id), held: None });
     assert_eq!(besides_leaving(&sent.borrow()), [open(4), open(2), open(3)]);
     assert!(lists(&first), "the thread chosen first showed:\n{first}");
     assert_eq!(rows(&second)[0], "Fix the flaky test · test working", "{second}");
@@ -157,7 +157,7 @@ fn a_thread_that_cannot_be_opened_says_why_in_the_list_and_one_opened_before_sti
     assert!(!moved.contains("Cannot open it"), "{moved}");
     assert_eq!(rows(&gone)[0], "Projects reconnecting", "{gone}");
     assert!(rows(&gone).contains(&"Cannot open it: the daemon cannot be reached".to_owned()), "{gone}");
-    assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open(request::Open { thread: ThreadId(4) })]);
+    assert_eq!(unnamed(&sent.borrow()), [ClientMessage::Open(request::Open { thread: ThreadId(4), held: None })]);
     assert!(rows(&shown)[0].starts_with("Earlier question · project · test reconnecting"), "{shown}");
 }
 
@@ -209,7 +209,7 @@ fn search_shows_what_the_daemon_found_for_the_last_query_and_opens_a_message_mat
     assert!(!shown.contains("Fix the flaky test"), "a late answer replaced the last:\n{shown}");
     assert_eq!(
         besides_leaving(&sent.borrow()).last(),
-        Some(&ClientMessage::Open(request::Open { thread: ThreadId(3) }))
+        Some(&ClientMessage::Open(request::Open { thread: ThreadId(3), held: None }))
     );
     assert!(rows(&opened).iter().any(|row| row == "Find notes 1/2"), "{opened}");
 }
@@ -246,7 +246,10 @@ fn search_does_not_open_a_different_thread_after_the_list_moves() {
     app.type_text(">next thread");
     app.press("enter");
     settled(&app);
-    assert_eq!(thread_requests(&sent.borrow()[before..]), [ClientMessage::Open(request::Open { thread: ThreadId(5) })]);
+    assert_eq!(
+        thread_requests(&sent.borrow()[before..]),
+        [ClientMessage::Open(request::Open { thread: ThreadId(5), held: None })]
+    );
 }
 
 #[test]

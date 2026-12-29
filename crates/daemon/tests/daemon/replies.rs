@@ -127,7 +127,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
             send_id: send_id(),
         })
         .into(),
-        request::Open { thread }.into(),
+        request::Open { thread, held: None }.into(),
         request::Fork { thread, reply: item, send_id: send_id() }.into(),
         request::SideChat { agent: None, selection: None, thread, send_id: send_id() }.into(),
         request::Handoff { selection: None, agent: None, thread, send_id: send_id() }.into(),

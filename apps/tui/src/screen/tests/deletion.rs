@@ -32,7 +32,7 @@ fn a_deleted_thread_is_opened_afresh_even_if_its_number_is_reused() {
     app.press("enter");
 
     assert!(gone.contains("Write the notes"), "the thread shown changed:\n{gone}");
-    let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id) });
+    let open = |id| ClientMessage::Open(request::Open { thread: ThreadId(id), held: None });
     assert_eq!(unnamed(&sent.borrow()), [open(4), open(1)]);
 }
 
@@ -52,7 +52,7 @@ fn a_deletion_confirmed_is_sent_and_answered_in_the_order_asked() {
 
     let (delete, open) = (
         ClientMessage::Delete(request::Delete { thread: ThreadId(4), remove_worktree: false }),
-        ClientMessage::Open(request::Open { thread: ThreadId(2) }),
+        ClientMessage::Open(request::Open { thread: ThreadId(2), held: None }),
     );
     assert_eq!(unnamed(&sent.borrow()), [delete, open]);
     assert!(refused.contains("Cannot open it: this daemon has no thread 2"), "{refused}");

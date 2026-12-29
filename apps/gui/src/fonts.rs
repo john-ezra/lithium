@@ -6,20 +6,9 @@
 use gpui::{App, SharedString};
 use std::borrow::Cow;
 
-/// The face prose and chrome are set in: the family its files name themselves, and those files. Another face is other
-/// files and this one name.
-///
-/// The files are one for each weight and slant, never a variable font: GPUI's text system on Linux loads a variable
-/// font at its regular weight alone, and draws every weight asked of it the same. Of these, a weight heavier than the
-/// heaviest is drawn in the heaviest, so what asks for bold is set semibold.
-const CARRIED: &str = "Inter";
-const FILES: [&[u8]; 5] = [
-    include_bytes!("../fonts/inter/Inter-Regular.ttf"),
-    include_bytes!("../fonts/inter/Inter-Medium.ttf"),
-    include_bytes!("../fonts/inter/Inter-SemiBold.ttf"),
-    include_bytes!("../fonts/inter/Inter-Italic.ttf"),
-    include_bytes!("../fonts/inter/Inter-SemiBoldItalic.ttf"),
-];
+// GPUI on Linux loads variable fonts only at their regular weight. Each weight and slant gets its own file.
+const CARRIED: &str = if cfg!(the_future) { "The Future" } else { "Inter" };
+const FILES: &[&[u8]] = include!(concat!(env!("OUT_DIR"), "/fonts.rs"));
 
 pub struct Faces {
     pub sans: SharedString,
@@ -29,7 +18,7 @@ pub struct Faces {
 /// Gives GPUI the face the app carries, and names it with the system's monospace one. Where GPUI could not take the
 /// files, it draws the name in whatever face the system has.
 pub fn start(cx: &App) -> Faces {
-    _ = cx.text_system().add_fonts(FILES.into_iter().map(Cow::Borrowed).collect());
+    _ = cx.text_system().add_fonts(FILES.iter().copied().map(Cow::Borrowed).collect());
     Faces { sans: CARRIED.into(), mono: monospace() }
 }
 

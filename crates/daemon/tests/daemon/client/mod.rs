@@ -342,7 +342,7 @@ impl Client {
     }
 
     pub async fn open(&mut self, thread: ThreadId) -> Thread {
-        let opened = self.opened(request::Open { thread }).await;
+        let opened = self.opened(request::Open { thread, held: None }).await;
         opened.unwrap_or_else(|failure| panic!("the daemon did not open the thread: {}", failure.message))
     }
 
@@ -569,6 +569,9 @@ impl Client {
                 match line.read::<ThreadUpdate, ()>().expect("a thread's stream carries its updates") {
                     Streamed::Item(ThreadUpdate::Event { event }) => Some(Heard::Event { thread, event }),
                     Streamed::Item(ThreadUpdate::Snapshot { thread }) => Some(Heard::Snapshot(thread)),
+                    Streamed::Item(ThreadUpdate::Resumed { .. }) => {
+                        panic!("it left out what was never said to be held")
+                    }
                     Streamed::End(Ended::Deleted) => Some(Heard::Gone(thread)),
                     Streamed::End(_) => None,
                 }

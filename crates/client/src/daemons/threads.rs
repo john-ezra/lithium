@@ -11,8 +11,10 @@ use crate::link::Opened;
 use crate::machine::{Machine, ThreadAt};
 use crate::response::{self, Response};
 use lithium_protocol::{
-    Ended, Failure, RequestId, SendId, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadUpdate, request,
+    Ended, Failure, Held, RequestId, SendId, Streamed, Subscription, Thread, ThreadEvent, ThreadId, ThreadUpdate,
+    request,
 };
+use std::sync::Arc;
 
 /// What opened a thread's stream, which says what its first snapshot, or its refusal, does.
 #[derive(Clone, Copy)]
@@ -29,17 +31,34 @@ pub(super) enum Opening {
     SideChat,
 }
 
-/// Reads a thread's stream: `unopened` until its first snapshot, then of `thread`.
+/// Reads a thread's stream: `unopened` until its first snapshot, then of `thread`. `held` is the copy the daemon was
+/// told of as it was asked, if any.
 fn thread_reader(
     mut unopened: Option<Opening>,
     mut thread: Option<ThreadId>,
+    mut held: Option<Arc<Thread>>,
 ) -> impl FnMut(&mut Daemons, Ticket, Streamed<ThreadUpdate, ()>) -> Option<Response> + 'static {
     move |daemons, ticket, streamed| {
         let (machine, stream) = (ticket.machine, RequestId(ticket.request));
-        match streamed {
-            Streamed::Item(ThreadUpdate::Snapshot { thread: snapshot }) => {
+        // Only the first item leaves anything out.
+        let held = held.take();
+        let snapshot = match streamed {
+            Streamed::Item(ThreadUpdate::Event { event }) => {
+                daemons.thread_event(machine, stream, thread?, &event);
+                return None;
+            }
+            Streamed::Item(ThreadUpdate::Snapshot { thread }) => Ok(thread),
+            Streamed::Item(ThreadUpdate::Resumed { thread, left_out }) => {
+                left_out.put_back(thread, held.as_deref()).map_err(Ended::Failed)
+            }
+            Streamed::End(end) => Err(end),
+        };
+        // Let go of before the thread is opened, which would copy it, while it is held here too, only to write over it.
+        drop(held);
+        match (snapshot, unopened.take()) {
+            (Ok(snapshot), opening) => {
                 thread = Some(snapshot.id);
-                match unopened.take() {
+                match opening {
                     Some(opening) => daemons.opened(machine, stream, opening, *snapshot),
                     None => {
                         daemons.replaced(machine, stream, &snapshot);
@@ -47,23 +66,17 @@ fn thread_reader(
                     }
                 }
             }
-            Streamed::Item(ThreadUpdate::Event { event }) => {
-                daemons.thread_event(machine, stream, thread?, &event);
+            (Err(end), Some(opening)) => {
+                let refused = match end {
+                    Ended::Failed(refused) => refused,
+                    _ => Failure::failed("the daemon ended the thread's stream before sending the thread"),
+                };
+                daemons.not_opened(machine, stream, opening, refused)
+            }
+            (Err(end), None) => {
+                daemons.thread_ended(machine, stream, thread?, &end);
                 None
             }
-            Streamed::End(end) => match unopened.take() {
-                Some(opening) => {
-                    let refused = match end {
-                        Ended::Failed(refused) => refused,
-                        _ => Failure::failed("the daemon ended the thread's stream before sending the thread"),
-                    };
-                    daemons.not_opened(machine, stream, opening, refused)
-                }
-                None => {
-                    daemons.thread_ended(machine, stream, thread?, &end);
-                    None
-                }
-            },
         }
     }
 }
@@ -77,7 +90,14 @@ impl Daemons {
         opening: Opening,
         told: bool,
     ) -> Result<Ticket, NotSent> {
-        self.subscribing(machine, asked, Reading { told, held: true }, thread_reader(Some(opening), None))
+        self.subscribing(machine, asked, Reading { told, held: true }, thread_reader(Some(opening), None, None))
+    }
+
+    /// Of a thread the daemon has. Where a copy is held of it, the daemon is told so, and sends only what that lacks.
+    fn follow_existing(&self, id: ThreadAt, opening: Opening, told: bool) -> Result<Ticket, NotSent> {
+        let held = self.thread(id);
+        let asked = request::Open { thread: id.id, held: held.as_deref().map(Held::of) };
+        self.subscribing(id.machine, asked, Reading { told, held: true }, thread_reader(Some(opening), None, held))
     }
 
     /// Of a fork, the ticket told it is held and followed, or why not.
@@ -152,8 +172,7 @@ impl Daemons {
 
     /// Asked of the daemon again, as no copy held of it is followed.
     fn reopen(&mut self, id: ThreadAt) {
-        let asked = request::Open { thread: id.id };
-        if let Ok(ticket) = self.follow_thread(id.machine, asked, Opening::Again(id.id), false) {
+        if let Ok(ticket) = self.follow_existing(id, Opening::Again(id.id), false) {
             let stream = ThreadStream { request: RequestId(ticket.request), opened: false };
             self.daemon(id.machine).threads.entry(id.id).or_default().stream = Some(stream);
         }
@@ -189,7 +208,7 @@ impl Daemons {
             return None;
         }
         self.daemon(id.machine);
-        let ticket = self.follow_thread(id.machine, request::Open { thread: id.id }, Opening::Open, told).ok()?;
+        let ticket = self.follow_existing(id, Opening::Open, told).ok()?;
         let stream = ThreadStream { request: RequestId(ticket.request), opened: false };
         let replaced = self.daemon(id.machine).threads.entry(id.id).or_default().stream.replace(stream);
         if let Some(replaced) = replaced {
@@ -204,7 +223,7 @@ impl Daemons {
         let followed =
             Followed { copy: Some(copy.clone()), stream: Some(ThreadStream { request: stream, opened: true }) };
         self.daemon(id.machine).threads.insert(id.id, followed);
-        let read = reader(thread_reader(None, Some(id.id)));
+        let read = reader(thread_reader(None, Some(id.id), None));
         self.read_stream(id.machine, stream, Some(number), Reading { told: false, held: true }, read);
         copy
     }
