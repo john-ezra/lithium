@@ -27,6 +27,7 @@ use crate::keys::press;
 use crate::keys_line::KeysLine;
 use crate::list::{List, REMOVE_DROPPED};
 use crate::notify;
+use crate::sidebar::{self, Sidebar};
 use crate::theme;
 use crate::window::Window;
 pub use configuration::Configuring;
@@ -197,7 +198,7 @@ pub struct Settings {
     pub view: View,
     title: Text,
     scope: MachinePicker,
-    pub navigation: navigation::Navigation,
+    pub navigation: Sidebar<Mark>,
     detail: Option<ProjectAt>,
     positions: Vec<(Act, usize)>,
     rows: View,
@@ -254,7 +255,7 @@ impl Settings {
     pub fn new(app: &App, room: &Room, named: KeysLine, clicks: &Clicks) -> Self {
         let title = Text::new(app, "").wrap(WrapMode::None);
         let scope = MachinePicker::new(app, clicks);
-        let navigation = navigation::Navigation::new(app, clicks, &named);
+        let navigation = Sidebar::new(app, clicks, &named, "Settings", settings::SEARCH_ASKS);
         let rows = View::new(app).column().overflow(Overflow::Hidden);
         let notice = Text::new(app, "").padding_x(1).wrap(WrapMode::None).visible(false);
         let keys = Text::new(app, "").wrap(WrapMode::None);
