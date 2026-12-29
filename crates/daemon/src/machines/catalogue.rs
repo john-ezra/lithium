@@ -318,15 +318,14 @@ impl Machines {
     pub(crate) fn cached_usage(&self, starts: &[u64]) -> Result<Vec<CachedUsage>, String> {
         let roster = self.roster()?;
         let Some(group) = roster.group_id() else { return Ok(Vec::new()) };
-        if !roster.full(self.key()?.public()) {
-            return Ok(Vec::new());
-        }
+        // A Worker is sent no other member's figures, so it names each as one it has none of.
+        let full = roster.full(self.key()?.public());
         let owners = lock(&self.catalogue.owners);
         Ok(roster
             .members()
             .filter(|(_, local)| !local.off)
             .map(|(entry, local)| {
-                let source = owners.get(&entry.key).filter(|record| record.group == group);
+                let source = owners.get(&entry.key).filter(|record| full && record.group == group);
                 let report =
                     source.map(|record| Reporting::from_hours(starts, &record.snapshot.hourly)).unwrap_or_default();
                 CachedUsage {
