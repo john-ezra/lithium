@@ -24,14 +24,13 @@ pub struct Listed {
     snapshot: Snapshot,
     list: Arc<ThreadList>,
     roster: Arc<Roster>,
-    family: Family,
+    family: Arc<Family>,
     machine: Machine,
 }
 
 impl Listed {
     pub fn new(snapshot: Snapshot, machine: Machine) -> Self {
-        let (list, roster) = (snapshot.list(), snapshot.roster());
-        let family = Family::of(&list.threads, &roster);
+        let (list, roster, family) = (snapshot.list(), snapshot.roster(), snapshot.family());
         Self { snapshot, list, roster, family, machine }
     }
 

@@ -259,8 +259,8 @@ impl List {
         listing::asking_besides(&self.copy.read(), family, besides)
     }
 
-    pub fn family(&self) -> Family {
-        Family::of(&self.copy.read().threads, &self.machines.read())
+    pub fn family(&self) -> Arc<Family> {
+        self.copy.family(&self.machines)
     }
 
     pub fn choose_project(&mut self, id: ProjectAt) {

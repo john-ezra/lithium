@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 /// A child is under its parent wherever the parent shows, but for one archived while its parent is not: the archive
 /// gives that one a row of its own, the only place it can be unarchived from.
+#[derive(Debug)]
 pub struct Family {
     parents: HashMap<ThreadAt, ThreadAt>,
     children: HashMap<ThreadAt, Vec<ThreadAt>>,

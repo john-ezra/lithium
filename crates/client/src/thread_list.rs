@@ -1,5 +1,6 @@
 //! The threads and projects each machine's daemon lists, as the library holds them from what the daemons say.
 
+use crate::family::Family;
 use crate::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use crate::revision::Revision;
 use lithium_protocol::{
@@ -196,6 +197,8 @@ struct Held {
     list: Arc<ThreadList>,
     revision: Revision,
     relisted: HashMap<Machine, Revision>,
+    /// Of the list and the machines at these revisions.
+    family: Option<(Revision, Revision, Arc<Family>)>,
 }
 
 impl ListCopy {
@@ -207,6 +210,20 @@ impl ListCopy {
 
     pub fn revision(&self) -> Revision {
         self.0.borrow().revision
+    }
+
+    /// Which of the listed threads are whose children, worked out once for each change of the list or the machines.
+    pub fn family(&self, machines: &Machines) -> Arc<Family> {
+        let mut held = self.0.borrow_mut();
+        let (list, roster) = (held.revision, machines.revision());
+        if let Some((of_list, of_roster, family)) = &held.family
+            && (*of_list, *of_roster) == (list, roster)
+        {
+            return family.clone();
+        }
+        let family = Arc::new(Family::of(&held.list.threads, &machines.read()));
+        held.family = Some((list, roster, family.clone()));
+        family
     }
 
     /// Of the times the machine's daemon listed its threads and projects anew, in place of all that was held of them.
