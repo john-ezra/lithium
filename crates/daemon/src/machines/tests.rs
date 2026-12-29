@@ -451,8 +451,9 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     let address = target.listen_for_links(serve).await;
     let code = target.allow("Laptop").await;
     assert_eq!(caller.pair("Desk", address, &code).await, MachinesAnswer::Done);
+    let socket = TcpStream::connect(address).await.unwrap();
     let (mut stream, _transport) =
-        link::dial(LINK, address, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
+        link::handshake(LINK, socket, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
             .await
             .map_err(|_| "handshake failed")
             .unwrap();
@@ -618,8 +619,11 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
     );
     // A Worker keeps a connection to the hub, to take work on. Open a stream on one by hand, so that nothing asks
     // the caller to enforce its new role.
-    let (mut socket, mut transport) =
-        link::dial(LINK, address, &caller.machines.key().unwrap(), &hub_key).await.map_err(|_| "handshake").unwrap();
+    let socket = TcpStream::connect(address).await.unwrap();
+    let (mut socket, mut transport) = link::handshake(LINK, socket, &caller.machines.key().unwrap(), &hub_key)
+        .await
+        .map_err(|_| "handshake")
+        .unwrap();
     noise::write_transport(&mut socket, &mut transport, &[]).await.unwrap();
     assert_eq!(noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.unwrap(), [READY]);
     let (streams, driver) = Streams::pair(true);

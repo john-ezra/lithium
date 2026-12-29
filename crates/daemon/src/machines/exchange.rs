@@ -4,7 +4,7 @@
 use super::catalogue;
 use super::hub::{Change, Operation};
 use super::library::Packet;
-use super::link::{Fault, LINKED_WITHIN, StandingLink, dial};
+use super::link::{self, Fault, LINKED_WITHIN, StandingLink};
 use super::management::{self, Managed, Management, Route};
 use super::noise::{self, PrivateKey, PublicKey, read_frame};
 use super::presence::Snapshot;
@@ -127,6 +127,12 @@ pub(super) enum ExchangeFailure {
     NotTaken,
     /// The connection failed once it was made.
     Failed(io::Error),
+}
+
+impl From<Vec<(SocketAddr, Fault)>> for ExchangeFailure {
+    fn from(tried: Vec<(SocketAddr, Fault)>) -> Self {
+        if matches!(tried[..], [(_, Fault::NotAllowed)]) { Self::NotTaken } else { Self::Unanswered }
+    }
 }
 
 struct Due {
@@ -551,11 +557,13 @@ impl Machines {
 
     async fn connect(&self, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Connection, ExchangeFailure> {
         let own = self.key().map_err(|error| ExchangeFailure::Failed(io::Error::other(error)))?;
-        let connection = Connection::open(&own, key, addresses).await.inspect_err(|error| {
-            if matches!(error, ExchangeFailure::NotTaken) {
-                self.seems_outdated(*key);
-            }
-        })?;
+        let open = |stream| Connection::open(stream, &own, key);
+        let connection =
+            self.dial_member(*key, &addresses, open).await.map_err(ExchangeFailure::from).inspect_err(|error| {
+                if matches!(error, ExchangeFailure::NotTaken) {
+                    self.seems_outdated(*key);
+                }
+            })?;
         self.speaks_current(*key);
         Ok(connection)
     }
@@ -821,23 +829,16 @@ pub(super) async fn ask_direct(
     addresses: Vec<SocketAddr>,
     request: &Request,
 ) -> Result<Answer, ExchangeFailure> {
-    let mut connection = Connection::open(own, key, addresses).await?;
+    let (_, mut connection) = link::dial_any(&addresses, None, |stream| Connection::open(stream, own, key)).await?;
     let answer = connection.ask(request).await;
     connection.close().await;
     answer
 }
 
 impl Connection {
-    async fn open(own: &PrivateKey, key: &PublicKey, addresses: Vec<SocketAddr>) -> Result<Self, ExchangeFailure> {
-        for address in addresses {
-            match tokio::time::timeout(LINKED_WITHIN, dial(GROUP, address, own, key)).await {
-                Ok(Ok((stream, transport))) => return Ok(Self { stream, transport }),
-                // The next address is the same machine.
-                Ok(Err(Fault::NotAllowed)) => return Err(ExchangeFailure::NotTaken),
-                Ok(Err(_)) | Err(_) => {}
-            }
-        }
-        Err(ExchangeFailure::Unanswered)
+    async fn open(stream: TcpStream, own: &PrivateKey, key: &PublicKey) -> Result<Self, Fault> {
+        let (stream, transport) = link::handshake(GROUP, stream, own, key).await?;
+        Ok(Self { stream, transport })
     }
 
     async fn ask(&mut self, request: &Request) -> Result<Answer, ExchangeFailure> {
