@@ -267,7 +267,7 @@ impl Call {
         self.writing = false;
         let draft = self.drafts.get_mut(self.tab)?;
         draft.words = line.to_owned();
-        draft.wrote = !line.trim().is_empty();
+        draft.wrote = super::written(line);
         if !draft.wrote {
             return None;
         }

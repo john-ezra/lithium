@@ -125,8 +125,11 @@ struct Answering: View {
                     }
                 }
             }
-        case .answers(let tabs, let tab, let given, _):
+        case .answers(let heading, let tabs, let tab, let given, _):
             VStack(alignment: .leading, spacing: Size.unit * 2) {
+                if !heading.isEmpty {
+                    Aside(text: heading)
+                }
                 Tabs(tabs: tabs, at: tab) { tap(.tab(tab: tab, to: $0)) }
                 ForEach(Array(given.enumerated()), id: \.offset) { _, given in
                     let beside = AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: Size.unit * 2))
@@ -148,11 +151,8 @@ struct Answering: View {
             VStack(alignment: .leading, spacing: Size.unit * 2) {
                 Line(asks: asks, placeholder: writes.placeholder)
                 Flowing(spacing: Size.unit * 2) {
-                    let empty = asks.line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    Choose(word: writes.give, look: empty ? .off : .filled) { tap(.give) }
-                    if case .approval = asked {
-                        Choose(word: Lithium.said.back, look: .outlined) { tap(.back) }
-                    }
+                    Choose(word: writes.give, look: writes.gives ? .filled : .off) { tap(.give) }
+                    Choose(word: writes.back, look: .outlined) { tap(.back) }
                 }
             }
         } else {
@@ -166,7 +166,7 @@ struct Answering: View {
                     if let next {
                         Choose(word: next, look: .outlined) { tap(.tab(tab: tab, to: tab + 1)) }
                     }
-                case .answers(_, _, _, let submit):
+                case .answers(_, _, _, _, let submit):
                     Choose(word: submit, look: .filled) { tap(.submit) }
                 }
             }

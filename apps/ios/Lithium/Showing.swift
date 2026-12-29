@@ -77,6 +77,7 @@ final class Showing: Identifiable {
     }
 
     func stop() {
+        guard asks?.settling != true else { return }
         conversation?.stop()
     }
 

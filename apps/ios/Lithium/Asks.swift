@@ -50,6 +50,7 @@ final class Asks {
         guard words != line else { return }
         line = words
         conversation.wrote(line: words)
+        follow()
     }
 
     func readDetails() {
@@ -67,14 +68,14 @@ final class Asks {
             detailed = version
             details = version == nil ? [] : conversation.details()
         }
-        // What asks, whether it is reviewed and which of its questions shows: where that changes, other buttons stand
-        // where some just were.
-        let stands =
+        // What asks, whether it is reviewed, which of its questions shows and whether its reader writes: where any of
+        // that changes, other buttons stand where some just were.
+        let tab: UInt32? =
             switch now?.asked {
-            case nil: now == nil ? "" : "waits"
-            case .approval: "\(now?.number ?? 0) \(now?.writes != nil)"
-            case .question(_, _, let tab, _, _, _, _), .answers(_, let tab, _, _): "\(now?.number ?? 0) at \(tab)"
+            case .question(_, _, let tab, _, _, _, _), .answers(_, _, let tab, _, _): tab
+            case .approval, nil: nil
             }
+        let stands = "\(String(describing: now?.number)) \(now?.asked != nil) \(tab ?? 0) \(now?.writes != nil)"
         if stands != stood {
             (stood, replaced) = (stands, .now)
         }

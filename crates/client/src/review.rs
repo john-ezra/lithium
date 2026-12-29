@@ -12,7 +12,7 @@ pub mod question;
 pub mod secret;
 
 use crate::agents::thread_title;
-use crate::client::Client;
+use crate::client::{self, Client, Notice, Ticket};
 use crate::confirm::{self, bare};
 use crate::data::{Answer, Item, ItemId, ItemState, Question, Reply, SendId, Thread, ThreadId};
 use crate::keys::{Hint, KeyCode, Press};
@@ -193,6 +193,11 @@ impl Approval {
 /// Where the user writes why an approval is denied.
 pub const WHY_DENY: &str = "Why deny this request?";
 
+/// Whether `line` holds anything to give, as feedback or as an answer of the user's own.
+pub fn written(line: &str) -> bool {
+    !line.trim().is_empty()
+}
+
 /// Where the user writes an answer of their own to a question.
 pub const OWN_ANSWER: &str = "Type your own answer";
 
@@ -350,16 +355,16 @@ impl Reviewed {
         matches!(self, Self::Answers { .. } | Self::Replies { .. } | Self::Interrupts { .. })
     }
 
-    /// What it sends goes to the thread it names, on `machine`.
-    pub fn send(self, client: &Client, machine: Machine) {
+    /// What it sends goes to the thread it names, on `machine`, and what comes of that under the ticket.
+    pub fn send(self, client: &Client, machine: Machine) -> Option<Ticket> {
         let at = |thread| ThreadAt::new(machine, thread);
         match self {
-            Self::Answers { thread, item, answer } => _ = client.answer_request(at(thread), item, answer),
+            Self::Answers { thread, item, answer } => Some(client.answer_request(at(thread), item, answer)),
             Self::Replies { thread, item, first, replies } => {
-                client.reply_to_questions(at(thread), item, first, replies);
+                Some(client.reply_to_questions(at(thread), item, first, replies))
             }
-            Self::Interrupts { thread, turn } => _ = client.interrupt_turn(at(thread), turn),
-            Self::Passed | Self::Taken | Self::Writes(_) | Self::Pages { .. } => {}
+            Self::Interrupts { thread, turn } => Some(client.interrupt_turn(at(thread), turn)),
+            Self::Passed | Self::Taken | Self::Writes(_) | Self::Pages { .. } => None,
         }
     }
 }
@@ -369,7 +374,8 @@ impl Reviewed {
 pub enum Tap {
     /// A response of an approval: sent, or feedback begins to be written.
     Decide(Decision),
-    /// From writing why an approval is denied, back to its responses.
+    /// From the words the user writes back to the responses or the choices, giving nothing: what is written stays with
+    /// the request, and an answer of the user's own that is empty is none.
     Back,
     /// The words written: the denial goes with them, or they are the user's own answer to the question shown.
     Give,
@@ -408,12 +414,22 @@ pub struct Review {
     answers: Answers,
     /// How many requests it has followed, by which each is numbered.
     followed: u64,
+    /// Of the answer last sent, whose sending can fail.
+    sending: Option<Ticket>,
 }
 
 impl Review {
     /// Of a thread on `machine`, keeping unsent answers in `answers`.
     pub fn new(machine: Machine, answers: Answers) -> Self {
-        Self { asking: None, delegated: Vec::new(), delegated_private: None, machine, answers, followed: 0 }
+        Self {
+            asking: None,
+            delegated: Vec::new(),
+            delegated_private: None,
+            machine,
+            answers,
+            followed: 0,
+            sending: None,
+        }
     }
 
     pub fn asking(&self) -> Option<&Open> {
@@ -680,7 +696,7 @@ impl Review {
             return Reviewed::Taken;
         };
         let answer = if approval.writing {
-            if line.trim().is_empty() {
+            if !written(line) {
                 return Reviewed::Taken;
             }
             Answer::DenyWith(line.to_owned())
@@ -731,6 +747,7 @@ impl Review {
                 approval.writing = false;
                 Reviewed::Taken
             }
+            (Answering::Question(call), Tap::Back) if call.writing() => self.question_act(Act::Leave, line),
             (Answering::Approval(approval), Tap::Give) if approval.writing => self.confirm_approval(line),
             (Answering::Question(call), Tap::Row { tab, row }) if call.tab() == tab => {
                 self.question_act(Act::Select(row), line)
@@ -751,11 +768,27 @@ impl Review {
         reviewed
     }
 
-    /// The link the answer was on its way over broke. The thread shows once the link is back whether it was taken, and
-    /// until then the request may still ask.
-    pub fn unsent(&mut self) {
-        if let Some(asking) = &mut self.asking {
-            asking.sent = false;
+    /// What a tap sent goes under `ticket`, as [`Reviewed::send`] gave it.
+    pub fn sending(&mut self, ticket: Option<Ticket>) {
+        self.sending = ticket;
+    }
+
+    /// Whether the answer on its way may not arrive, so that the request is offered again: it was not sent, or a link
+    /// broke, after which the thread shows whether it was taken.
+    pub fn heard(&mut self, notice: &Notice) -> bool {
+        let lost = match notice {
+            Notice::Dropped { .. } => true,
+            Notice::Answered { ticket, outcome: client::Outcome::NotSent(_) | client::Outcome::Dropped, .. } => {
+                self.sending == Some(*ticket)
+            }
+            _ => false,
+        };
+        match &mut self.asking {
+            Some(asking) if lost && asking.sent => {
+                asking.sent = false;
+                true
+            }
+            _ => false,
         }
     }
 

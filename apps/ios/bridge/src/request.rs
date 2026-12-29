@@ -15,7 +15,7 @@ use lithium_client::review::details::Details;
 use lithium_client::review::question::{self, Row};
 use lithium_client::review::{
     self, Answering, Answers, Decision, NOT_ANSWERED, OFFLINE, OWN_ANSWER, REVIEW, Review, Reviewed, SUBMIT, WHY_DENY,
-    unanswered,
+    unanswered, written,
 };
 use lithium_client::search::capitalized;
 use std::sync::Arc;
@@ -39,11 +39,14 @@ pub struct Request {
     pub writes: Option<Writes>,
 }
 
-/// The line the user writes in: what it says while it is empty, and the button that gives what it holds.
+/// The line the user writes in: what it says while it is empty, the button that gives what it holds and whether there is
+/// anything to give, and the button that leaves it.
 #[derive(uniffi::Record)]
 pub struct Writes {
     pub placeholder: String,
     pub give: String,
+    pub gives: bool,
+    pub back: String,
 }
 
 #[derive(uniffi::Enum)]
@@ -61,8 +64,8 @@ pub enum RequestAsks {
         rows: Vec<QuestionRow>,
         next: Option<String>,
     },
-    /// Every answer of a call, before they are sent together.
-    Answers { tabs: Vec<QuestionTab>, tab: u32, given: Vec<GivenAnswer>, submit: String },
+    /// Every answer of a call, before they are sent together, under the same `heading`.
+    Answers { heading: String, tabs: Vec<QuestionTab>, tab: u32, given: Vec<GivenAnswer>, submit: String },
 }
 
 /// A response an approval can take.
@@ -166,15 +169,16 @@ impl Reviewing {
         }
     }
 
-    /// Whether the notice changed anything of it. An answer on its way as a link broke may not have arrived, which the
-    /// thread shows once the link is back.
+    /// Whether the notice changed anything of it.
     pub(crate) fn heard(&mut self, notice: &Notice) -> bool {
-        if matches!(notice, Notice::Dropped { .. }) {
-            self.review.unsent();
-        }
         let read = self.details.heard(notice);
         self.shown += u64::from(read);
-        read
+        self.review.heard(notice) || read
+    }
+
+    fn writes(&self, placeholder: &str, give: String) -> Writes {
+        let (placeholder, back) = (placeholder.to_owned(), said::BACK.to_owned());
+        Writes { placeholder, give, gives: written(&self.line), back }
     }
 
     fn request(&self, thread: &Thread, reachable: bool) -> Option<Request> {
@@ -205,9 +209,7 @@ impl Reviewing {
                         retry: self.details.failed(&asking.shown).then(|| said::TRY_AGAIN.to_owned()),
                         offers: approval.choices.iter().map(offer).collect(),
                     });
-                    request.writes = approval
-                        .writing
-                        .then(|| Writes { placeholder: WHY_DENY.to_owned(), give: said::SEND_DENIAL.to_owned() });
+                    request.writes = approval.writing.then(|| self.writes(WHY_DENY, said::SEND_DENIAL.to_owned()));
                 }
                 Answering::Question(call) => {
                     let (_, questions) = unanswered(&asking.shown)?;
@@ -220,6 +222,7 @@ impl Reviewing {
                     let submit = QuestionTab { name: SUBMIT.to_owned(), answered: false };
                     let tabs = if single { Vec::new() } else { named.chain([submit]).collect() };
                     let tab = u32::try_from(call.tab()).unwrap_or_default();
+                    let task = asker.as_deref().map(one_line).unwrap_or_default();
                     let Some(shown) = call.question(questions) else {
                         let given = questions.iter().enumerate().map(|(at, question)| {
                             let reply = call.reply(at);
@@ -231,7 +234,8 @@ impl Reviewing {
                             }
                         });
                         let given = given.collect();
-                        request.asked = Some(RequestAsks::Answers { tabs, tab, given, submit: SUBMIT.to_owned() });
+                        let submit = SUBMIT.to_owned();
+                        request.asked = Some(RequestAsks::Answers { heading: task, tabs, tab, given, submit });
                         return Some(request);
                     };
                     let rows = question::rows(shown).into_iter().map(|row| match row {
@@ -254,9 +258,9 @@ impl Reviewing {
                         }
                     });
                     request.asked = Some(RequestAsks::Question {
-                        heading: match (single, &asker) {
-                            (true, _) => question::heading(asker.as_deref(), shown, one_line),
-                            (false, asker) => asker.as_deref().map(one_line).unwrap_or_default(),
+                        heading: match single {
+                            true => question::heading(asker.as_deref(), shown, one_line),
+                            false => task,
                         },
                         tabs,
                         tab,
@@ -265,10 +269,8 @@ impl Reviewing {
                         rows: rows.collect(),
                         next: (!single).then(|| said::NEXT.to_owned()),
                     });
-                    request.writes = call.writing().then(|| Writes {
-                        placeholder: OWN_ANSWER.to_owned(),
-                        give: capitalized(question::gives(shown, single)),
-                    });
+                    let gives = || capitalized(question::gives(shown, single));
+                    request.writes = call.writing().then(|| self.writes(OWN_ANSWER, gives()));
                 }
             },
         }
@@ -346,7 +348,8 @@ impl Conversation {
             Reviewed::Writes(words) => reviewing.line = words,
             reviewed if reviewed.sends() => {
                 reviewing.line.clear();
-                reviewed.send(&client, at.machine);
+                let ticket = reviewed.send(&client, at.machine);
+                reviewing.review.sending(ticket);
             }
             _ => {}
         }
