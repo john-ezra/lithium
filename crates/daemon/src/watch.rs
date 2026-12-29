@@ -3,9 +3,10 @@
 //! is read again and told as it then stands, so that the agent hears nothing its own turn overtook.
 
 use crate::daemon::Daemon;
-use crate::github::Target;
+use crate::git::Git;
 use crate::github::pulls::Check;
 use crate::github::watch::{PullRequestDetails, Remark, Validators, read};
+use crate::github::{Target, at_once};
 use crate::thread::Thread;
 use lithium_protocol::{ItemId, PullRequestLink, PullRequestSnapshot, PullRequestState, PullRequestWatch};
 use std::collections::HashMap;
@@ -578,83 +579,27 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
         }
     }
     memory.0.retain(|key, _| groups.iter().any(|(held, ..)| held == key));
+    let mut looks = Vec::new();
+    for (key, target, members) in groups {
+        if scope == Scope::Owed && memory.0.get(&key).is_some_and(|kept| kept.read_at.is_some()) {
+            continue;
+        }
+        let mut kept = memory.0.remove(&key).unwrap_or_default();
+        let git = daemon.git().clone();
+        looks.push(async move {
+            let reads = look_at(&git, &target, &members, &mut kept, now).await;
+            (key, kept, reads)
+        });
+    }
     // Each thread is woken once a pass, with the news of every pull request it watches.
     let mut found: Vec<(Arc<Thread>, Vec<WatchRead>)> = Vec::new();
-    let mut tell = |member: &ActiveWatch, watch: PullRequestWatch, snapshot: Option<PullRequestSnapshot>, news| {
-        let read = WatchRead {
-            host: member.link.host.clone(),
-            repository: member.link.repository.clone(),
-            number: member.link.number,
-            started: member.watch.started,
-            watch,
-            snapshot,
-            news,
-        };
-        match found.iter_mut().find(|(thread, _)| Arc::ptr_eq(thread, &member.thread)) {
-            Some((_, reads)) => reads.push(read),
-            None => found.push((member.thread.clone(), vec![read])),
-        }
-    };
-    for (key, target, members) in groups {
-        let kept = memory.0.entry(key).or_default();
-        if scope == Scope::Owed && kept.read_at.is_some() {
-            continue;
-        }
-        let git = daemon.git();
-        let folders: Vec<_> = members.iter().map(|member| PathBuf::from(member.thread.folder())).collect();
-        let folder = target.folder_for_link(git, folders).await;
-        let changed = match &folder {
-            Ok(folder) => kept.validators.changed(git, folder, &target).await.unwrap_or(true),
-            Err(_) => true,
-        };
-        let closing: Vec<Vec<ItemId>> = members.iter().map(closing_calls).collect();
-        // A command that merges or closes is followed by a read, which tells whether it did.
-        let due = kept.read_at.is_none_or(|at| now.saturating_sub(at) >= REREAD_MS)
-            || members.iter().zip(&closing).any(|(member, closing)| {
-                kept.watches.get(&member.watch.started).is_none_or(|answered| unanswered(closing, answered))
-                    || member.watch.checks_pending.is_none()
-                    || member.watch.checks_awaited_since.is_some_and(|since| now.saturating_sub(since) >= NO_CHECKS_MS)
-            });
-        if !changed && !due {
-            continue;
-        }
-        let answered: HashMap<u64, Vec<ItemId>> =
-            members.iter().map(|member| member.watch.started).zip(closing).collect();
-        let reading = match folder {
-            Ok(folder) => read(git, &folder, &target).await,
-            Err(why) => Err(why),
-        };
-        let read = match reading {
-            Ok(read) => read,
-            Err(why) => {
-                kept.watches = answered;
-                // The validators may already have taken the change this read was to see, so the next look reads.
-                kept.read_at = None;
-                kept.failures = if out_of_reach(&why) { 0 } else { kept.failures + 1 };
-                if kept.failures >= READ_FAILURE_LIMIT {
-                    kept.failures = 0;
-                    for member in &members {
-                        let watch = PullRequestWatch { ended: true, ..member.watch.clone() };
-                        tell(member, watch, None, Some(gave_up(member.link.number, &target.url)));
-                    }
-                }
-                continue;
+    for (key, kept, reads) in at_once(looks).await {
+        memory.0.insert(key, kept);
+        for (thread, read) in reads {
+            match found.iter_mut().find(|(held, _)| Arc::ptr_eq(held, &thread)) {
+                Some((_, reads)) => reads.push(read),
+                None => found.push((thread, vec![read])),
             }
-        };
-        let answered_before = std::mem::replace(&mut kept.watches, answered);
-        (kept.read_at, kept.failures) = (Some(now), 0);
-        let snapshot = &read.snapshot;
-        for member in &members {
-            if snapshot.state != PullRequestState::Open {
-                let watch = PullRequestWatch { ended: true, ..member.watch.clone() };
-                let answered = answered_before.get(&member.watch.started).map_or(&[][..], Vec::as_slice);
-                let by_agent = unanswered(&closing_calls(member), answered);
-                let news = (!by_agent).then(|| ended(member.link.number, &target.url, &read));
-                tell(member, watch, Some(snapshot.clone()), news);
-                continue;
-            }
-            let (watch, news) = weigh(&member.watch, &read, member.link.number, &target.url, now);
-            tell(member, watch, Some(snapshot.clone()), news);
         }
     }
     for (thread, reads) in found {
@@ -664,6 +609,83 @@ pub(crate) async fn look(daemon: &Daemon, memory: &mut Memory, scope: Scope, now
             }
         }
     }
+}
+
+/// What each thread watching the pull request is to be told of it, which is nothing where it need not be read.
+async fn look_at(
+    git: &Git,
+    target: &Target,
+    members: &[ActiveWatch],
+    kept: &mut WatchedPullRequest,
+    now: u64,
+) -> Vec<(Arc<Thread>, WatchRead)> {
+    let folders: Vec<_> = members.iter().map(|member| PathBuf::from(member.thread.folder())).collect();
+    let folder = target.folder_for_link(git, folders).await;
+    let changed = match &folder {
+        Ok(folder) => kept.validators.changed(git, folder, target).await.unwrap_or(true),
+        Err(_) => true,
+    };
+    let closing: Vec<Vec<ItemId>> = members.iter().map(closing_calls).collect();
+    // A command that merges or closes is followed by a read, which tells whether it did.
+    let due = kept.read_at.is_none_or(|at| now.saturating_sub(at) >= REREAD_MS)
+        || members.iter().zip(&closing).any(|(member, closing)| {
+            kept.watches.get(&member.watch.started).is_none_or(|answered| unanswered(closing, answered))
+                || member.watch.checks_pending.is_none()
+                || member.watch.checks_awaited_since.is_some_and(|since| now.saturating_sub(since) >= NO_CHECKS_MS)
+        });
+    if !changed && !due {
+        return Vec::new();
+    }
+    let answered: HashMap<u64, Vec<ItemId>> = members.iter().map(|member| member.watch.started).zip(closing).collect();
+    let reading = match folder {
+        Ok(folder) => read(git, &folder, target).await,
+        Err(why) => Err(why),
+    };
+    let tell = |member: &ActiveWatch, watch: PullRequestWatch, snapshot: Option<PullRequestSnapshot>, news| {
+        let read = WatchRead {
+            host: member.link.host.clone(),
+            repository: member.link.repository.clone(),
+            number: member.link.number,
+            started: member.watch.started,
+            watch,
+            snapshot,
+            news,
+        };
+        (member.thread.clone(), read)
+    };
+    let read = match reading {
+        Ok(read) => read,
+        Err(why) => {
+            kept.watches = answered;
+            // The validators may already have taken the change this read was to see, so the next look reads.
+            kept.read_at = None;
+            kept.failures = if out_of_reach(&why) { 0 } else { kept.failures + 1 };
+            if kept.failures < READ_FAILURE_LIMIT {
+                return Vec::new();
+            }
+            kept.failures = 0;
+            let given_up = members.iter().map(|member| {
+                let watch = PullRequestWatch { ended: true, ..member.watch.clone() };
+                tell(member, watch, None, Some(gave_up(member.link.number, &target.url)))
+            });
+            return given_up.collect();
+        }
+    };
+    let answered_before = std::mem::replace(&mut kept.watches, answered);
+    (kept.read_at, kept.failures) = (Some(now), 0);
+    let snapshot = &read.snapshot;
+    let told = members.iter().map(|member| {
+        if snapshot.state != PullRequestState::Open {
+            let watch = PullRequestWatch { ended: true, ..member.watch.clone() };
+            let answered = answered_before.get(&member.watch.started).map_or(&[][..], Vec::as_slice);
+            let by_agent = unanswered(&closing_calls(member), answered);
+            let news = (!by_agent).then(|| ended(member.link.number, &target.url, &read));
+            return tell(member, watch, Some(snapshot.clone()), news);
+        }
+        let (watch, news) = weigh(&member.watch, &read, member.link.number, &target.url, now);
+        tell(member, watch, Some(snapshot.clone()), news)
+    });
+    told.collect()
 }
 
 /// Out of reach or refusing for the moment: a watch waits these out rather than counting them as failures.

@@ -389,4 +389,23 @@ esac
             assert_eq!(summaries(&thread), ["#7: checks passed"]);
         });
     }
+
+    #[test]
+    fn news_of_several_watched_pull_requests_comes_in_one_wake() {
+        let directory = TestDirectory::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (daemon, thread, _, bin) = watching(&directory, quick()).await;
+            let caller = Caller { daemon: daemon.clone(), thread: thread.id() };
+            let second = json!({"url": "https://github.com/owner/repo/pull/8"});
+            (WATCH.call)(caller, second.as_object().unwrap().clone()).await.map_err(|failure| failure.message).unwrap();
+
+            let failed =
+                json!({"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"});
+            std::fs::write(bin.join("pull.json"), pull("OPEN", &[failed], json!([]))).unwrap();
+            watch::look(&daemon, &mut watch::Memory::default(), watch::Scope::All, watch::now()).await;
+
+            assert_eq!(summaries(&thread), ["#7: checks failed; #8: checks failed"]);
+        });
+    }
 }
