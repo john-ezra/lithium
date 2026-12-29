@@ -31,14 +31,12 @@ private struct Root: View {
                 Pairing()
             }
         }
-        .confirmationDialog(said.replaceAsked, isPresented: replacing, titleVisibility: .visible) {
-            Button(said.replaceConfirm) {
-                if let link = phone.replacing {
-                    phone.pairWith(link)
-                }
-            }
+        .confirmationDialog(
+            said.replaceAsked, isPresented: replacing, titleVisibility: .visible, presenting: phone.replacing
+        ) { link in
+            Button(said.replaceConfirm) { phone.pairWith(link) }
             Button(said.cancel, role: .cancel) {}
-        } message: {
+        } message: { _ in
             Text(phone.page?.replaceSays ?? "")
         }
         .onOpenURL { phone.opened($0) }
