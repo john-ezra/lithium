@@ -1594,19 +1594,22 @@ impl Daemons {
     }
 
     /// As [`Self::start`], in a project, of the new thread as an app last drew it, which may be behind what is held here.
-    /// Nothing starts while another does, as where its button is tapped twice. One drawn with no agent, which its daemon
-    /// would then choose with its permissions, or on a machine that has left the group, is refused.
+    /// Nothing starts while another does, as where its button is tapped twice. One drawn without what it would run on,
+    /// which its machine would then settle, permissions and all, is refused, and so is one on a machine whose link is
+    /// not tried again, as of one that left the group.
     pub fn start_drawn(&mut self, drawn: &NewThreadState) -> Result<(), NotSent> {
         if self.unsent.starting() {
             return Ok(());
         }
         let NewThreadState { machine, choices, agent, selection, base, .. } = drawn;
-        if agent.is_none() {
-            self.refuse_start("its machine has yet to say which agents it has");
+        if selection.is_none() {
+            self.refuse_start("its machine has yet to say what it would run on".to_owned());
             return Ok(());
         }
-        if !self.machines.all().contains(machine) {
-            self.refuse_start("its machine is no longer in the group");
+        if let Some(Disconnected { reason, outage: Outage::Newer | Outage::Refused | Outage::Removed }) =
+            self.down(*machine)
+        {
+            self.refuse_start(reason);
             return Ok(());
         }
         let choice = StartChoice {
@@ -1621,10 +1624,10 @@ impl Daemons {
     }
 
     /// Told as a start its daemon refused is, the box's words put back in it, as an app empties its field as it sends.
-    fn refuse_start(&mut self, reason: &str) {
+    fn refuse_start(&mut self, reason: String) {
         let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::New);
         self.unsent.put(DraftOf::New, vec![text], files, contexts);
-        self.start_refused = Some(reason.to_owned());
+        self.start_refused = Some(reason);
         self.told.push_back(Notice::NotStarted);
     }
 

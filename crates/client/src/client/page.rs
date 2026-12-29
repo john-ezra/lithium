@@ -21,10 +21,10 @@ pub struct PageFacts<'a> {
 }
 
 impl PageFacts<'_> {
-    /// Whether what the page's new thread would run on can be shown before it starts, as it cannot until its machine has
-    /// said which agents it has.
+    /// Whether what the page's new thread would run on can be shown before it starts, its permissions among it. It cannot
+    /// until its machine has said what its agents take, though an agent picked for it on another is already named.
     pub fn shows_what_starts(&self) -> bool {
-        self.agent().is_some() || chooser::needs_provider(self)
+        self.selection().is_some() || chooser::needs_provider(self)
     }
 
     /// As an app reads the page that starts threads only where projects already are, as a phone's does: with no
