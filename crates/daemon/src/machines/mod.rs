@@ -99,6 +99,8 @@ pub(crate) struct Machines {
     /// Held while the key is made, and while the roster is read and written again.
     writing: Mutex<()>,
     listening: Mutex<Vec<SocketAddr>>,
+    /// Where each member was last reached. Never kept across restarts.
+    last_good: Mutex<HashMap<PublicKey, SocketAddr>>,
     work: broker::Work,
     /// From before the tasks delegated to each are told to stop until it is off.
     going_off: Mutex<Vec<String>>,
@@ -193,6 +195,7 @@ impl Machines {
             coded: AtomicU64::default(),
             writing: Mutex::default(),
             listening: Mutex::default(),
+            last_good: Mutex::default(),
             work: broker::Work::default(),
             going_off: Mutex::default(),
             seen: Mutex::default(),
@@ -620,6 +623,7 @@ impl Machines {
             (Rewritten { value, roster, present, changed }, gone, revised)
         };
         for key in gone {
+            lock(&self.last_good).remove(&key);
             self.catalogue.forget(&self.directory, key);
             if let Err(e) = self.configuration.forget_peer(key) {
                 eprintln!("lithiumd: could not forget library choices: {e}");
@@ -703,7 +707,12 @@ impl Machines {
     }
 
     async fn hear(self: &Arc<Self>, mut stream: TcpStream) -> io::Result<Option<Incoming>> {
-        let first = stream.read_u8().await?;
+        let mut first = [0];
+        // A machine that reached another of this one's addresses sooner closes this connection unused.
+        if stream.read(&mut first).await? == 0 {
+            return Ok(None);
+        }
+        let [first] = first;
         if self.discovery_only() && first != tailnet::REVIEW {
             return Ok(None);
         }

@@ -190,37 +190,22 @@ impl Machines {
         own: &PrivateKey,
         introduction: Option<[u8; 16]>,
     ) -> Result<Option<Wire>, NoLink> {
-        let mut tried = Vec::new();
-        let mut wire = None;
-        for address in addresses {
-            let dial = || async {
-                tokio::time::timeout(LINKED_WITHIN, dial(address, own, &key, introduction))
-                    .await
-                    .unwrap_or(Err(Fault::Silent))
-            };
-            let mut result = dial().await;
-            if !joining && matches!(result, Err(Fault::NotAllowed)) {
-                // A daemon restarting can close a handshake just like a refusal.
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                result = dial().await;
-            }
-            match result {
-                Ok(result) => {
-                    wire = Some(result);
-                    break;
-                }
-                Err(Fault::NotAllowed) => {
-                    tried = vec![(address, if joining { Fault::Joining } else { Fault::NotAllowed })];
-                    break;
-                }
-                Err(fault) => tried.push((address, fault)),
-            }
+        let handshake = |socket| handshake(socket, own, &key, introduction);
+        let refused = |tried: &[(SocketAddr, Fault)]| matches!(tried, [(_, Fault::NotAllowed)]);
+        let mut dialed = self.dial_member(key, &addresses, handshake).await;
+        if !joining && dialed.as_ref().is_err_and(|tried| refused(tried)) {
+            // A daemon restarting can close a handshake just like a refusal.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            dialed = self.dial_member(key, &addresses, handshake).await;
         }
-        let Some(wire) = wire else {
+        let wire = dialed.map_err(|mut tried| {
+            if joining && refused(&tried) {
+                tried[0].1 = Fault::Joining;
+            }
             let failure = NoLink(Why::Tried { name: name.to_owned(), tried });
             self.dialed.failed(name, failure.says(true));
-            return Err(failure);
-        };
+            failure
+        })?;
         self.dialed.through(name, || format!("linked to {name} again"));
         Ok(wire)
     }
@@ -298,13 +283,13 @@ impl Machines {
     }
 }
 
-async fn dial(
-    address: SocketAddr,
+async fn handshake(
+    socket: TcpStream,
     own: &PrivateKey,
     key: &PublicKey,
     invitation: Option<[u8; 16]>,
 ) -> Result<Option<Wire>, Fault> {
-    let (mut socket, mut transport) = link::dial(LINK, address, own, key).await?;
+    let (mut socket, mut transport) = link::handshake(LINK, socket, own, key).await?;
     let id = invitation.as_ref().map_or(&[][..], |i| &i[..]);
     noise::write_transport(&mut socket, &mut transport, id).await.map_err(Fault::Failed)?;
     match noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.map_err(Fault::Failed)?.as_slice() {
