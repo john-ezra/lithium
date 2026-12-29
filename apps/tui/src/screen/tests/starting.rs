@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn the_check_as_the_interface_opens_reaches_only_the_machines_the_user_chose() {
+fn startup_checks_only_this_machine_unless_the_user_chose_the_group() {
     use lithium_client::link::MachinesReply;
     use lithium_client::settings::Scope;
     use lithium_protocol::machines::{Channel, MachinesAnswer, MachinesRequest, ReleaseAction, ReleaseStatus};
@@ -26,14 +26,13 @@ fn the_check_as_the_interface_opens_reaches_only_the_machines_the_user_chose() {
 
     keep(r#"{"update_channel":"dev"}"#);
     let unset = reached();
-    assert!(Interface::in_state(&state.0).set_startup_check(Some(Scope::Machine)));
-    let machine = reached();
-    assert!(Interface::in_state(&state.0).set_startup_check(None));
-    let off = reached();
-    // As an interface from before the choice had three values keeps it.
+    keep(r#"{"check_updates_on_startup":false}"#);
+    let previously_off = reached();
     keep(r#"{"check_updates_on_startup":true}"#);
-    let earlier = reached();
-    assert_eq!([unset, machine, off, earlier], [(false, false), (true, false), (false, false), (true, true)]);
+    let group = reached();
+    assert!(Interface::in_state(&state.0).set_startup_check(Scope::Machine));
+    let local = reached();
+    assert_eq!([unset, previously_off, group, local], [(true, false), (true, false), (true, true), (true, false)]);
 }
 
 /// Once the page has asked where the folder stands, as it does every so often.

@@ -25,8 +25,8 @@ pub use kept::{Kept, StoredToolCalls, in_force, keeps_lane};
 pub use pages::{Fit, General, Host, Providers, general, overview, providers, switcher, threads, unavailable};
 pub use sign_ins::{Reveal, Revealed, SignIns};
 pub use updates::{
-    Manage, Releases, STARTUP_CHECK_AFTER, Scope, UpdateReview, UpdateTarget, Updates, availability, found,
-    package_versions,
+    Manage, Releases, STARTUP_CHECK_AFTER, Scope, UPDATE_ACTIONS, UpdateReview, UpdateTarget, Updates, availability,
+    package_versions, update_notice,
 };
 
 use crate::data::{Preference, PreferenceAction, RuntimeMode, ToolCalls};

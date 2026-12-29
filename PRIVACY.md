@@ -1,6 +1,6 @@
 # Lithium Privacy Policy
 
-Pre-release draft · December 27, 2026
+Pre-release draft · December 28, 2026
 
 Lithium runs on your machines without a Lithium account. Your agents talk directly to their providers unless you route them through a proxy. Null.ltd, the developer of Lithium, runs no relay and receives no copy of your code or conversations through the app.
 
@@ -74,7 +74,7 @@ The masked secret field saves the value in a file Git ignores and keeps it out o
 
 Git uses your settings to fetch changes and push commits to your remotes. Lithium can fetch and check GitHub for pull requests and build results in the background. Reviews and pull requests go to GitHub through your `gh` account.
 
-Update checks can tell [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) your installed version. Startup checks are off by default. Downloads identify the release and platform.
+When you open the terminal or desktop app, Lithium automatically checks [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) for updates to this machine. If you choose **All machines**, each reachable machine in your group checks for its own updates. The apps skip this check when reopening after an update. Checks can reveal your installed version to GitHub. Lithium downloads updates only when you ask. Downloads identify the release and platform.
 
 Connecting Linear shares your API key with full members. Workers do not receive the key. A full member can include issue details in a task it sends to a Worker. Earlier versions shared the key with every member. Disconnecting clears the key on participating machines as they reconnect. When upgrading an older group, removing a member or changing a full member to Worker, revoke the old key in Linear and connect a new one. An offline or former member may still have a copy.
 

@@ -11,6 +11,7 @@ use super::pages::Fit;
 use super::{ChartRow, Line, Mark};
 use crate::daemons::MachinesListed;
 use crate::data::{Availability, Channel, Member, PackageVersion, ReleaseAction, ReleaseStatus, UpdateOffer};
+use crate::keys::Command;
 use crate::response::Response;
 use crate::response::machines::MachinesResponse;
 use crate::revision::Revision;
@@ -67,7 +68,7 @@ pub fn availability(member: &Member) -> Result<Availability, &'static str> {
     if member.off { Err("Switched off here") } else { Ok(member.availability()) }
 }
 
-/// Which machines this interface checks on startup, when enabled.
+/// Which machines this interface checks on startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Scope {
@@ -417,16 +418,16 @@ impl<T> Default for Updates<T> {
     }
 }
 
-/// How long after an interface opens it checks the group for updates, where the user chose that it does.
+/// How long after an interface opens it checks for updates.
 pub const STARTUP_CHECK_AFTER: Duration = Duration::from_secs(15);
 
-/// The result of the startup check and the path to Updates, in full and in short.
-pub fn found(machines: usize, path: &str) -> (String, String) {
-    let full = match machines {
-        1 => format!("Update available for 1 machine · {path}"),
-        n => format!("Updates available for {n} machines · {path}"),
-    };
-    (full, format!("Updates ({machines}) · {path}"))
+pub const UPDATE_ACTIONS: [(&str, Command); 2] = [("Review", Command::Updates), ("Dismiss", Command::DismissUpdate)];
+
+pub fn update_notice(machines: usize) -> String {
+    match machines {
+        1 => "Update available for 1 machine".to_owned(),
+        n => format!("Updates available for {n} machines"),
+    }
 }
 
 impl<T: Copy + Eq> Updates<T> {
@@ -455,10 +456,17 @@ impl<T: Copy + Eq> Updates<T> {
         if self.startup == Startup::Checking { self.rows.iter().filter(|row| row.ready()).count() } else { 0 }
     }
 
+    /// Late replies still belong in Settings, but the notice stays hidden for the rest of this launch.
+    pub fn dismiss_notice(&mut self) {
+        self.startup = Startup::Done;
+    }
+
     /// The install to mark when opening the page to review an update found at startup.
     pub fn review(&mut self, target: UpdateTarget) -> Option<Manage> {
         self.target = target;
-        self.startup_offer()
+        let offer = self.startup_offer()?;
+        self.dismiss_notice();
+        Some(offer)
     }
 
     fn startup_offer(&self) -> Option<Manage> {
@@ -533,7 +541,7 @@ impl<T: Copy + Eq> Updates<T> {
 
     pub fn follow_group(&mut self, cx: &mut dyn Releases<Ticket = T>, showing: bool) {
         if showing && self.startup_offer().is_some() {
-            self.startup = Startup::Done;
+            self.dismiss_notice();
         }
         if showing || self.startup == Startup::Checking {
             let visible = showing.then(|| self.target.clone());
@@ -762,13 +770,8 @@ impl<T: Copy + Eq> Updates<T> {
         true
     }
 
-    /// The check as an interface opens is the interface's own to keep: `startup` is what it is set to, none where it
-    /// is off, with what choosing each of its values does.
-    pub fn lines<A: From<Manage>>(
-        &self,
-        fit: &dyn Fit,
-        startup: (Option<Scope>, impl Fn(Option<Scope>) -> A),
-    ) -> Vec<Line<A>> {
+    /// The startup check belongs to the machine running the interface.
+    pub fn lines<A: From<Manage>>(&self, fit: &dyn Fit, startup: (Scope, impl Fn(Scope) -> A)) -> Vec<Line<A>> {
         match &self.target {
             UpdateTarget::Group => self.group_lines(fit),
             UpdateTarget::Local => {
@@ -778,9 +781,8 @@ impl<T: Copy + Eq> Updates<T> {
                     self.machine(0, fit)
                 };
                 let (startup, set_startup) = startup;
-                let scopes = [None, Some(Scope::Machine), Some(Scope::Group)];
-                let value =
-                    |scope: Option<Scope>| (Mark::Act(set_startup(scope)), scope.map_or("Off", Scope::name).to_owned());
+                let scopes = [Scope::Machine, Scope::Group];
+                let value = |scope: Scope| (Mark::Act(set_startup(scope)), scope.name().to_owned());
                 lines.push(Line::values(
                     "Check for updates on startup",
                     scopes.map(value).into(),
