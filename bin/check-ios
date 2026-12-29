@@ -4,7 +4,8 @@
 # lints; the bridge built for iPhone and the simulator with every crate's notice, through bin/ios-bridge; the app built
 # for both with warnings denied; and last, one whole run of the app on Lithium's own simulated iPhone, which
 # bin/ios-simulator names, against a daemon of the check's own: Checks/PairsAndLists.swift pairs it from a link, finds
-# the daemon's threads listed and one started from elsewhere appearing, and forgets the machine.
+# the daemon's threads listed and one started from elsewhere appearing, forgets the machine, which then lists the phone
+# no more, and pairs again from a new link pasted.
 set -eu
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -32,23 +33,35 @@ build -destination "id=$device" build-for-testing
 cargo build --locked --quiet -p lithium-ios-fixture
 scratch=$(mktemp -d)
 socket=$scratch/lithium.sock
-env -i HOME="$HOME" PATH=/usr/bin:/bin LITHIUM_HOME="$scratch/home" LITHIUM_SOCKET="$socket" \
-    LITHIUM_LISTEN=127.0.0.1:0 LITHIUM_SERVICE=lithiumd-check-ios "$root/target/debug/lithiumd" serve \
-    > "$scratch/daemon.log" 2>&1 &
-daemon=$!
-booted= checks=
+daemon= checks= booted=
+# However the check ends, once: what it started is ended and waited for, the daemon's log is shown where a step
+# failed, and what it made is removed. The shell runs it on a hangup, a TERM or an interrupt too, so no other trap is
+# set: one would wait for the step under way to end first.
 end() {
-    if [ -n "$checks" ]; then
-        kill "$checks" 2> /dev/null || true
-    fi
-    kill "$daemon" 2> /dev/null || true
-    wait "$daemon" 2> /dev/null || true
+    code=$?
+    trap - EXIT
+    for started in $checks $daemon; do
+        kill "$started" 2> /dev/null || true
+        wait "$started" 2> /dev/null || true
+    done
+    case $code in
+    0 | 129 | 130 | 143) ;;
+    *)
+        echo "bin/check-ios: failed, as said above. The check's own daemon said:" >&2
+        cat "$scratch/daemon.log" >&2 || true
+        ;;
+    esac
     rm -rf "$scratch"
     if [ -n "$booted" ]; then
         xcrun simctl shutdown "$device"
     fi
+    exit "$code"
 }
 trap end EXIT
+env -i HOME="$HOME" PATH=/usr/bin:/bin LITHIUM_HOME="$scratch/home" LITHIUM_SOCKET="$socket" \
+    LITHIUM_LISTEN=127.0.0.1:0 LITHIUM_SERVICE=lithiumd-check-ios "$root/target/debug/lithiumd" serve \
+    > "$scratch/daemon.log" 2>&1 &
+daemon=$!
 fixture() {
     target/debug/lithium-ios-fixture "$socket" "$@"
 }
@@ -73,11 +86,15 @@ TEST_RUNNER_LITHIUM_LINK=$link TEST_RUNNER_LITHIUM_STARTED=$started \
 checks=$!
 fixture paired > /dev/null
 fixture start "$scratch/work/atlas" "$started"
-if ! wait "$checks"; then
-    checks=
-    echo "bin/check-ios: the run against the check's own daemon failed, as xcodebuild says above. The daemon said:" >&2
-    cat "$scratch/daemon.log" >&2
-    exit 1
-fi
+# Forgetting tells the machine, so that it lists the phone no more, and a new link pairs the phone again, taken from a
+# paste as the app's first page offers.
+fixture unpaired
+printf %s "$(fixture link)" | xcrun simctl pbcopy "$device"
+fixture paired > /dev/null
+ran=0
+wait "$checks" || ran=$?
 checks=
-echo "bin/check-ios: passed, and the app paired, listed and forgot on Lithium's simulated iPhone, $device"
+if [ "$ran" -ne 0 ]; then
+    exit "$ran"
+fi
+echo "bin/check-ios: passed, and the app paired, listed, forgot and paired again on Lithium's simulated iPhone, $device"

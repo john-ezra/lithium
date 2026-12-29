@@ -1,9 +1,11 @@
+import UIKit
 import XCTest
 
 /// One whole run of the app against a scratch daemon that bin/check-ios started and seeded: pairing from a link the
 /// system opens the app with, the daemon's threads listed, a thread started from another interface appearing without
-/// a refresh, and forgetting the machine, which takes the app back to pairing. The link comes in `LITHIUM_LINK`, and
-/// `LITHIUM_STARTED` names the thread bin/check-ios starts once the phone has paired.
+/// a refresh, forgetting the machine, which takes the app back to pairing, and pairing again from a new link pasted. The
+/// link comes in `LITHIUM_LINK`, and `LITHIUM_STARTED` names the thread bin/check-ios starts once the phone has paired.
+/// The new link is copied for the app only once the machine lists the phone no more, as forgetting tells it to.
 final class PairsAndLists: XCTestCase {
     @MainActor
     func testPairsListsAndForgets() throws {
@@ -24,11 +26,20 @@ final class PairsAndLists: XCTestCase {
         XCTAssert(shown(app, "Plan the next slice", within: 1), "a seeded project was not listed")
         XCTAssert(shown(app, started, within: 60), "the thread started elsewhere did not appear")
 
+        let copied = UIPasteboard.general.changeCount
         app.buttons["More"].tap()
         app.buttons["Forget this machine"].tap()
         app.buttons["Forget"].firstMatch.tap()
         XCTAssert(
             app.staticTexts["Pair this phone"].waitForExistence(timeout: 10), "forgetting did not return to pairing")
+
+        let anew = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in MainActor.assumeIsolated { UIPasteboard.general.changeCount != copied } },
+            object: nil)
+        XCTAssertEqual(
+            XCTWaiter.wait(for: [anew], timeout: 60), .completed, "the machine still listed the phone it forgot")
+        app.buttons["Paste"].tap()
+        XCTAssert(shown(app, "Draw the first page", within: 30), "pairing again from a pasted link did not list")
     }
 
     /// Whether something the app shows says `words` within so many seconds, as a row whose parts read as one does.

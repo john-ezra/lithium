@@ -7,6 +7,7 @@
 //! lithium-ios-fixture <socket> start <folder> <first message>
 //! lithium-ios-fixture <socket> link              a link that pairs a phone, as `lithium pair --phone` prints
 //! lithium-ios-fixture <socket> paired            waits until a phone has paired, and prints its name
+//! lithium-ios-fixture <socket> unpaired          waits until no phone is paired
 //! lithium-ios-fixture <socket> forget <name>     removes the phone, as `lithium pair --forget-phone` does
 
 use lithium_client::client::{Client, Notice, Observer, Snapshot};
@@ -87,6 +88,17 @@ fn main() {
             }
             fail("no phone paired within a minute");
         }
+        [socket, "unpaired"] => {
+            for _ in 0..240 {
+                if let MachinesResponse::Phones(phones) = on_the_machine(socket, async |link| link.list_phones().await)
+                    && phones.is_empty()
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            fail("the phone was still paired a minute later");
+        }
         [socket, "forget", name] => {
             let name = name.to_owned();
             match on_the_machine(socket, async |link| link.forget_phone(name).await) {
@@ -95,7 +107,8 @@ fn main() {
             }
         }
         _ => fail(
-            "lithium-ios-fixture <socket> seed <folder> | start <folder> <message> | link | paired | forget <name>",
+            "lithium-ios-fixture <socket> seed <folder> | start <folder> <message> | link | paired | unpaired | forget \
+             <name>",
         ),
     }
 }
