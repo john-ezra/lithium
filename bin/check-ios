@@ -1,0 +1,42 @@
+#!/bin/sh
+# Checks the iPhone app in apps/ios on macOS with Xcode: the bridge's formatting, lints with warnings denied and tests,
+# which cover its own code, as the crates it shares with the rest are linted by bin/check; the Swift's formatting and
+# lints; the bridge built for iPhone and the simulator with every crate's notice, through bin/ios-bridge; the app built
+# for both with warnings denied; and last, the app started on Lithium's own simulated iPhone, which bin/ios-simulator
+# names, where it must draw its first page through the bridge and still be running a few seconds later.
+set -eu
+cd "$(dirname "$0")/.."
+root=$PWD
+cd apps/ios
+
+cargo fmt --check
+cargo clippy --locked --all-targets -- --deny warnings
+cargo test --locked
+xcrun swift-format lint --strict --recursive Lithium
+
+"$root/bin/ios-bridge"
+
+build() {
+    xcodebuild -quiet -project Lithium.xcodeproj -scheme Lithium -configuration Debug -derivedDataPath target/xcode \
+        "$@" build
+}
+# Signing is left to whoever installs the app on a phone; the build proves the library links for one.
+build -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
+device=$("$root/bin/ios-simulator")
+build -destination "id=$device"
+
+if xcrun simctl list devices | grep -q "($device) (Shutdown)"; then
+    xcrun simctl boot "$device"
+    trap 'xcrun simctl shutdown "$device"' EXIT
+fi
+xcrun simctl bootstatus "$device" > /dev/null
+xcrun simctl install "$device" target/xcode/Build/Products/Debug-iphonesimulator/Lithium.app
+app=null.lithium.ios
+pid=$(xcrun simctl launch --terminate-running-process "$device" "$app" | sed -n "s/^$app: \([0-9]*\)$/\1/p")
+sleep 5
+if ! xcrun simctl spawn "$device" launchctl list | grep -q "^$pid[[:space:]].*UIKitApplication:$app\["; then
+    echo "bin/check-ios: the app did not stay running on the simulator; see why with: xcrun simctl spawn $device log show --last 5m --process Lithium" >&2
+    exit 1
+fi
+xcrun simctl terminate "$device" "$app"
+echo "bin/check-ios: passed, and the app ran on Lithium's simulated iPhone, $device"

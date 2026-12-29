@@ -762,7 +762,7 @@ If pairing fails, check four things: `lithiumd` is running on both machines, fir
 
 ### Layout
 
-The main Cargo workspace contains eight crates. `apps/gui` is a separate workspace so its newer Rust requirement stays isolated from the rest.
+The main Cargo workspace contains eight crates. `apps/gui` is a separate workspace so its newer Rust requirement stays isolated from the rest, and `apps/ios` is one so that UniFFI stays out of every other build.
 
 | Path | Package | Role |
 | --- | --- | --- |
@@ -775,6 +775,7 @@ The main Cargo workspace contains eight crates. `apps/gui` is a separate workspa
 | `crates/testing` | `lithium-testing` | Test helpers, never linked into shipping binaries. |
 | `apps/tui` | `lithium` | Terminal interface built on OpenTUI. |
 | `apps/gui` | `lithium-gui` | Experimental desktop app built on GPUI in its own Cargo workspace. |
+| `apps/ios` | `lithium-bridge` | iPhone app in SwiftUI, with the bridge that carries `lithium-client` to Swift through UniFFI, in its own Cargo workspace. |
 
 ### Building
 
@@ -784,7 +785,7 @@ Fetch OpenTUI's prebuilt native library once. The script verifies its pinned SHA
 bin/fetch-opentui
 ```
 
-Both interfaces link OpenTUI's shared library rather than its static archive so recipients can replace the LGPL FFmpeg component. Running `bin/check`, `bin/check-gui`, `bin/package`, or `bin/package-gui` requires Node.js on `PATH`. CI uses Node 26, and npm is not required.
+Both interfaces link OpenTUI's shared library rather than its static archive so recipients can replace the LGPL FFmpeg component. Running `bin/check`, `bin/check-gui`, `bin/check-ios`, `bin/ios-bridge`, `bin/package`, or `bin/package-gui` requires Node.js on `PATH`. CI uses Node 26, and npm is not required.
 
 Build release archives and `.sha256` checksums into `target/dist/`:
 
@@ -882,10 +883,11 @@ An open that finds all of this in place changes nothing. `lithium doctor` names 
 
 Opened from its disk image, or from where macOS runs a download that Finder has not moved, the app only says that it must be moved to the Applications folder. It tells either by the volume being read-only.
 
-The app's Mac icon is `apps/gui/macos/Lithium.icns`, built from the master drawing `Lithium.svg` beside it: the logo's tile as an 824-point rounded square on a 1024-point canvas, which is Apple's icon grid. After changing the master, rebuild the icon on a Mac and commit both:
+The app's Mac icon is `apps/gui/macos/Lithium.icns`, built from the master drawing `Lithium.svg` beside it: the logo's tile as an 824-point rounded square on a 1024-point canvas, which is Apple's icon grid. After changing the master, rebuild the icon on a Mac and commit both, and rebuild the iPhone app's icon from it too:
 
 ```sh
 bin/mac-icon
+bin/ios-icon
 ```
 
 The disk image's window is `apps/gui/macos/DiskImage.DS_Store`, the file in which Finder keeps a folder's layout, and `DiskImage.tiff`, the picture behind the icons. `bin/archive` copies them into the image as `.DS_Store` and `.background/background.tiff`, which Finder hides. Both are built from the drawing `DiskImage.svg` beside them, whose size is the window's, and from the icon size and the two icons' places at the top of `bin/mac-disk-image`. The picture is a middle grey, over which the icons' names read whether Finder writes them dark or light. After changing either, rebuild on a Mac and commit all three:
@@ -898,11 +900,57 @@ bin/mac-disk-image
 
 Contributors working in `apps/gui` can read the shell, view contract, and pane registration rules in [`apps/gui/src/feature.rs`](../apps/gui/src/feature.rs) and [`apps/gui/src/panes.rs`](../apps/gui/src/panes.rs).
 
-The app's look lives in two files. [`apps/gui/src/look.rs`](../apps/gui/src/look.rs) holds its sizes, radii, and the tones it steps from the palette, so they follow light, dark, and an Omarchy theme. [`apps/gui/src/parts.rs`](../apps/gui/src/parts.rs) holds what is drawn the same way wherever it shows: icons, key chips, pills, tags, buttons, icon buttons and the tips that say in words what an icon stands for, a choice between values, a switch that is on or off, rows and the taller entries of a list, a change's counts, what a pane says in place of what it shows, a pane's panel and head, the surface of a text field, the sunk well that holds code and output, the bordered card and its head row, the floating surface, the meter, and the mark of how a thread stands. Draw a view from those parts and sizes instead of styling it by hand. GPUI clips to rectangles only, so a pane's panel covers its own corners and whatever floats keeps its contents inside its padding. The rule is written beside each part.
+The app's look lives in two files, over the tones of the Panel look, which [`crates/client/src/panel.rs`](../crates/client/src/panel.rs) steps from the palette for every app, so they follow light, dark, and an Omarchy theme. [`apps/gui/src/look.rs`](../apps/gui/src/look.rs) holds its sizes and radii and turns those tones into GPUI's colors. [`apps/gui/src/parts.rs`](../apps/gui/src/parts.rs) holds what is drawn the same way wherever it shows: icons, key chips, pills, tags, buttons, icon buttons and the tips that say in words what an icon stands for, a choice between values, a switch that is on or off, rows and the taller entries of a list, a change's counts, what a pane says in place of what it shows, a pane's panel and head, the surface of a text field, the sunk well that holds code and output, the bordered card and its head row, the floating surface, the meter, and the mark of how a thread stands. Draw a view from those parts and sizes instead of styling it by hand. GPUI clips to rectangles only, so a pane's panel covers its own corners and whatever floats keeps its contents inside its padding. The rule is written beside each part.
 
 A dialog floats as a confirmation does. The shell stands it on the floating surface, with its keys as that surface's foot, and keeps it clear of the window's edges, so in a small window its list shrinks and scrolls between a bar and a foot that stay put. [`apps/gui/src/dialog.rs`](../apps/gui/src/dialog.rs) holds what dialogs share inside that surface: the bar that titles one, the field that finds among its rows, and its headings, the rule between its groups, rows, and notes. A picture shown large covers the window instead.
 
 The app carries its typeface, Inter, as static files in `apps/gui/fonts/inter`, beside its license and a `SOURCES.md` naming the release they came from. The files are compiled into the program, so no font is fetched or installed, and `bin/package-gui` ships the license as `licenses/Inter`, under `lib/lithium-gui` on Linux and the app's `Contents/Resources` on macOS. Monospace text uses the system's monospace font. Icons are Lucide's. The build takes the files that `apps/gui/src/parts/icons.rs` names from the `gpui-kit-assets` crate, so only those are in the program, and Lucide's license ships with the other crate notices.
+
+### The iPhone app
+
+`apps/ios` holds the iPhone app, in Swift 6 with SwiftUI, and needs a Mac with Xcode and rustup's iPhone targets:
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+```
+
+| Path | What it is |
+| --- | --- |
+| `apps/ios/Lithium.xcodeproj` | The Xcode project, written by hand and kept small: it builds every file in `apps/ios/Lithium` and in the generated Swift folder without listing them. Bundle identifier `null.lithium.ios`, iPhone only, iOS 26.0 or newer. |
+| `apps/ios/Lithium` | The app's Swift and its asset catalog. The mark is the desktop app's `lithium.svg`, linked into the catalog. |
+| `apps/ios/bridge` | `lithium-bridge`, what the app reaches of `lithium-client`. Swift draws and takes input, and everything else is the library's. |
+| `apps/ios/bindgen` | UniFFI's generator, which writes the Swift side of the bridge from the built library. |
+| `apps/ios/target/bridge` | What `bin/ios-bridge` builds and the project takes in: `LithiumBridge.xcframework`, the generated Swift, and `Notices`. |
+
+```sh
+bin/ios-bridge                     # build the bridge for iPhone and the simulator, write its Swift, gather notices
+bin/check-ios                      # format, lint, build and test the bridge and the app, then run it on a simulator
+bin/ios-simulator                  # print the id of Lithium's own simulated iPhone, made on first use
+```
+
+Run `bin/ios-bridge` before building the app in Xcode or with `xcodebuild`, and again after changing the bridge or the crates it is built from. It builds for the iOS version the project names in `IPHONEOS_DEPLOYMENT_TARGET`. CI runs `bin/check-ios` in `.github/workflows/check-ios.yml` when the app or what it is built from changes.
+
+To run the app without Simulator's window, on Lithium's own simulated iPhone, after `bin/check-ios` or a build to the same folder:
+
+```sh
+device=$(bin/ios-simulator)
+xcrun simctl boot "$device"
+xcrun simctl install "$device" apps/ios/target/xcode/Build/Products/Debug-iphonesimulator/Lithium.app
+xcrun simctl ui "$device" appearance dark          # or light
+xcrun simctl launch "$device" null.lithium.ios
+xcrun simctl io "$device" screenshot lithium.png
+xcrun simctl shutdown "$device"
+```
+
+Give every `simctl` command a device id, never `booted`, which can name another project's simulator.
+
+The app draws in the Panel look's tones from the client library, through the bridge, and keeps its own sizes in `apps/ios/Lithium/Look.swift`. It carries Inter, from `apps/gui/fonts/inter`, which the project takes in from there. The app's bundle holds `Notices/LICENSE.md`, `Notices/licenses/Rust` from `bin/crate-notices`, which says where UniFFI's source is, and `Notices/licenses/Inter`. Device signing is not set up yet.
+
+The app's icon is `apps/ios/Lithium/Assets.xcassets/AppIcon.appiconset/Lithium.png`, built from the desktop app's master drawing, `apps/gui/macos/Lithium.svg`, with its tile filling the square. After changing the master, rebuild it on a Mac and commit it:
+
+```sh
+bin/ios-icon
+```
 
 ### Measuring
 

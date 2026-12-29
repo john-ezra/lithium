@@ -1,0 +1,16 @@
+# The iPhone app's Rust: the bridge that carries the client library to Swift, and the tool that writes the Swift side.
+# A workspace of its own, as the desktop app's is, so that UniFFI and what the phone needs never enter the main
+# workspace's build, and no dependency of the app can reach the daemon or another app. See bin/ios-bridge.
+[workspace]
+resolver = "3"
+members = ["bridge", "bindgen"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "FSL-1.1-MIT"
+
+[workspace.dependencies]
+uniffi = "=0.33.0"
+
