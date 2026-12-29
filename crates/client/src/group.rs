@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// What the group of threads without a project is called.
 pub const NO_PROJECT: &str = "No project";
@@ -195,12 +196,12 @@ impl<'a> Group<'a> {
 
 /// Every group of the projects, in the list's order, each project's key given by `key_of`.
 pub fn groups<'a>(
-    projects: &'a HashMap<ProjectAt, Project>,
+    projects: &'a HashMap<ProjectAt, Arc<Project>>,
     key_of: impl Fn(ProjectAt, &Project) -> GroupKey,
 ) -> Vec<Group<'a>> {
     let mut members: HashMap<GroupKey, Vec<(ProjectAt, &Project)>> = HashMap::new();
     for (at, project) in projects {
-        members.entry(key_of(*at, project)).or_default().push((*at, project));
+        members.entry(key_of(*at, project)).or_default().push((*at, &**project));
     }
     let mut groups: Vec<Group> = members.into_iter().map(|(key, members)| Group::of(key, members)).collect();
     groups.sort_unstable_by(Group::comes_before);
@@ -209,12 +210,12 @@ pub fn groups<'a>(
 
 /// The group of that key, gathered alone, as [`groups`] would hold it.
 pub fn group<'a>(
-    projects: &'a HashMap<ProjectAt, Project>,
+    projects: &'a HashMap<ProjectAt, Arc<Project>>,
     key_of: impl Fn(ProjectAt, &Project) -> GroupKey,
     key: GroupKey,
 ) -> Option<Group<'a>> {
     let of_it = projects.iter().filter(|(at, project)| key_of(**at, project) == key);
-    let members: Vec<_> = of_it.map(|(at, project)| (*at, project)).collect();
+    let members: Vec<_> = of_it.map(|(at, project)| (*at, &**project)).collect();
     (!members.is_empty()).then(|| Group::of(key, members))
 }
 

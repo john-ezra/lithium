@@ -2,17 +2,20 @@
 
 use crate::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use crate::revision::Revision;
-use lithium_protocol::{CachedListing, Head, Project, ProjectId, ThreadId, ThreadNotLoaded, ThreadSummary};
+use lithium_protocol::{
+    CachedListing, Head, Project, ProjectId, ProjectRepository, ThreadId, ThreadNotLoaded, ThreadSummary,
+};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Every machine's list, as its daemon last told it.
+/// Every machine's list, as its daemon last told it. Each entry is shared by the copies of the list, so that a change to
+/// a list still being read copies only what changed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThreadList {
-    pub threads: HashMap<ThreadAt, ThreadSummary>,
-    pub projects: HashMap<ProjectAt, Project>,
+    pub threads: HashMap<ThreadAt, Arc<ThreadSummary>>,
+    pub projects: HashMap<ProjectAt, Arc<Project>>,
     /// What each daemon has on disk and does not list, while it runs.
     pub not_loaded: HashMap<Machine, Vec<ThreadNotLoaded>>,
     /// The machines whose daemon has listed its threads on the current connection. A thread's number from an earlier
@@ -22,9 +25,33 @@ pub struct ThreadList {
     via_hub: HashSet<Machine>,
     /// A full listing received while the direct workspace still has priority. It can
     /// retire threads as well as add them. Later workspace edits apply to both.
-    pending: HashMap<Machine, CachedListing>,
+    pending: HashMap<Machine, Pending>,
     /// Last catalogue confirmation in milliseconds since the epoch, independent of a live listing.
     pub confirmed: HashMap<Machine, u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Pending {
+    projects: Vec<Arc<Project>>,
+    threads: Vec<Arc<ThreadSummary>>,
+    places: Arc<Places>,
+}
+
+/// What a catalogue says of a machine's projects besides listing them.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Places {
+    pub(crate) repositories: Vec<ProjectRepository>,
+    pub(crate) scratch: Option<String>,
+}
+
+impl Places {
+    fn of(listing: &CachedListing) -> Arc<Self> {
+        Arc::new(Self { repositories: listing.repositories.clone(), scratch: listing.scratch.clone() })
+    }
+}
+
+fn shared<T: Clone>(listed: &[T]) -> Vec<Arc<T>> {
+    listed.iter().cloned().map(Arc::new).collect()
 }
 
 impl ThreadList {
@@ -39,48 +66,49 @@ impl ThreadList {
     /// The project on `machine` whose folder is `folder`.
     pub fn project_in(&self, machine: Machine, folder: &str) -> Option<&Project> {
         let mut projects = self.projects.iter().filter(|(at, _)| at.machine == machine);
-        projects.find(|(_, project)| project.folder == folder).map(|(_, project)| project)
+        projects.find(|(_, project)| project.folder == folder).map(|(_, project)| &**project)
     }
 
     /// The projects on `machine`, in the order every list shows them: [`projects_in_order`].
     pub fn projects_on(&self, machine: Machine) -> Vec<Project> {
-        let own = self.projects.iter().filter(|(at, _)| at.machine == machine).map(|(_, project)| project);
+        let own = self.projects.iter().filter(|(at, _)| at.machine == machine).map(|(_, project)| &**project);
         projects_in_order(own).into_iter().cloned().collect()
     }
 
     /// The side chats beside `thread` that are not archived, newest first.
     pub fn side_chats(&self, thread: ThreadAt) -> Vec<(ThreadAt, &ThreadSummary)> {
-        let beside = |(at, summary): &(&ThreadAt, &ThreadSummary)| {
+        let beside = |(at, summary): &(&ThreadAt, &Arc<ThreadSummary>)| {
             at.machine == thread.machine
                 && summary.side_chat
                 && summary.parent == Some(thread.id)
                 && summary.place.archived.is_none()
         };
         let mut chats: Vec<(ThreadAt, &ThreadSummary)> =
-            self.threads.iter().filter(beside).map(|(at, summary)| (*at, summary)).collect();
+            self.threads.iter().filter(beside).map(|(at, summary)| (*at, &**summary)).collect();
         chats.sort_by_key(|(at, _)| std::cmp::Reverse(at.id.0));
         chats
     }
 
     pub(crate) fn replace(&mut self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
         self.pending.remove(&machine);
-        self.contents(machine, projects, threads);
+        self.contents(machine, shared(projects), shared(threads));
         self.listed.insert(machine);
     }
 
-    /// Returns whether the catalogue also replaces the repository and scratch folder information.
-    pub(crate) fn remember(&mut self, machine: Machine, listing: &CachedListing) -> bool {
+    /// Returns where its projects are, if the catalogue replaces that too.
+    pub(crate) fn remember(&mut self, machine: Machine, listing: &CachedListing) -> Option<Arc<Places>> {
         let fresh = self.confirmed.insert(machine, listing.confirmed) != Some(listing.confirmed)
             || (listing.current && !self.via_hub.contains(&machine));
         if self.listed.contains(&machine) {
             if fresh && listing.current {
-                self.pending.insert(machine, listing.clone());
+                let (projects, threads) = (shared(&listing.projects), shared(&listing.threads));
+                self.pending.insert(machine, Pending { projects, threads, places: Places::of(listing) });
             }
-            return false;
+            return None;
         }
         if fresh {
-            self.contents(machine, &listing.projects, &listing.threads);
-            return true;
+            self.contents(machine, shared(&listing.projects), shared(&listing.threads));
+            return Some(Places::of(listing));
         }
         // A hub settings edit can change the projection of the same listing. Do not bring back a thread
         // or checkout whose deletion we have since seen directly.
@@ -88,25 +116,26 @@ impl ThreadList {
             if let Some(held) = self.projects.get_mut(&ProjectAt::new(machine, project.id))
                 && held.folder == project.folder
             {
-                held.clone_from(project);
+                *held = Arc::new(project.clone());
             }
         }
-        false
+        None
     }
 
-    fn contents(&mut self, machine: Machine, projects: &[Project], threads: &[ThreadSummary]) {
+    fn contents(&mut self, machine: Machine, projects: Vec<Arc<Project>>, threads: Vec<Arc<ThreadSummary>>) {
         self.projects.retain(|at, _| at.machine != machine);
         self.threads.retain(|at, _| at.machine != machine);
-        self.projects.extend(projects.iter().map(|project| (ProjectAt::new(machine, project.id), project.clone())));
-        self.threads.extend(threads.iter().map(|thread| (ThreadAt::new(machine, thread.id), thread.clone())));
+        self.projects.extend(projects.into_iter().map(|project| (ProjectAt::new(machine, project.id), project)));
+        self.threads.extend(threads.into_iter().map(|thread| (ThreadAt::new(machine, thread.id), thread)));
     }
 
     pub(crate) fn list(&mut self, machine: Machine, thread: &ThreadSummary) {
+        let thread = Arc::new(thread.clone());
         if let Some(listing) = self.pending.get_mut(&machine) {
             listing.threads.retain(|t| t.id != thread.id);
             listing.threads.push(thread.clone());
         }
-        self.threads.insert(ThreadAt::new(machine, thread.id), thread.clone());
+        self.threads.insert(ThreadAt::new(machine, thread.id), thread);
     }
 
     pub(crate) fn unlist(&mut self, machine: Machine, thread: ThreadId) {
@@ -117,11 +146,12 @@ impl ThreadList {
     }
 
     pub(crate) fn list_project(&mut self, machine: Machine, project: &Project) {
+        let project = Arc::new(project.clone());
         if let Some(listing) = self.pending.get_mut(&machine) {
             listing.projects.retain(|p| p.id != project.id);
             listing.projects.push(project.clone());
         }
-        self.projects.insert(ProjectAt::new(machine, project.id), project.clone());
+        self.projects.insert(ProjectAt::new(machine, project.id), project);
     }
 
     pub(crate) fn unlist_project(&mut self, machine: Machine, project: ProjectId) {
@@ -135,17 +165,17 @@ impl ThreadList {
         self.not_loaded.insert(machine, threads.to_vec());
     }
 
-    /// Keep the last view unless the hub has already supplied a newer one.
-    pub(crate) fn dropped(&mut self, machine: Machine) -> Option<CachedListing> {
+    /// Keep the last view unless the hub has already supplied a newer one, whose places are then returned.
+    pub(crate) fn dropped(&mut self, machine: Machine) -> Option<Arc<Places>> {
         self.listed.remove(&machine);
         // The local daemon carries the catalogue independently of direct work connections.
         if machine == Machine::HERE {
             self.via_hub.clear();
         }
         self.not_loaded.remove(&machine);
-        let listing = self.pending.remove(&machine)?;
-        self.contents(machine, &listing.projects, &listing.threads);
-        Some(listing)
+        let Pending { projects, threads, places } = self.pending.remove(&machine)?;
+        self.contents(machine, projects, threads);
+        Some(places)
     }
 
     pub(crate) fn forget(&mut self, machine: Machine) {
@@ -170,7 +200,7 @@ struct Held {
 
 impl ListCopy {
     /// The list as it stands, which nothing heard later changes. A change folded in while a snapshot is still held
-    /// copies the whole list, so one is read and let go rather than kept.
+    /// copies the maps, though not what they list, so one is read and let go rather than kept.
     pub fn read(&self) -> Arc<ThreadList> {
         self.0.borrow().list.clone()
     }

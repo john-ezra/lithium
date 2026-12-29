@@ -115,12 +115,12 @@ impl Listing for Listed {
     }
 
     fn summary(&self, at: ThreadAt) -> Option<&ThreadSummary> {
-        self.list.threads.get(&at)
+        self.list.threads.get(&at).map(Arc::as_ref)
     }
 
     fn listed(&self) -> Vec<(ThreadAt, &ThreadSummary)> {
         let threads = self.list.threads.iter().filter(|(at, thread)| self.family.lists(**at, thread));
-        threads.map(|(at, thread)| (*at, thread)).collect()
+        threads.map(|(at, thread)| (*at, &**thread)).collect()
     }
 
     fn project_title(&self, at: ProjectAt) -> Option<String> {

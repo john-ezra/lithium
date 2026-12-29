@@ -365,7 +365,7 @@ impl List {
         list: &'a ThreadList,
     ) -> impl Iterator<Item = (ThreadAt, &'a ThreadSummary)> + use<'a> {
         let family = self.family();
-        list.threads.iter().filter_map(move |(&at, thread)| family.lists(at, thread).then_some((at, thread)))
+        list.threads.iter().filter_map(move |(&at, thread)| family.lists(at, thread).then_some((at, &**thread)))
     }
 
     /// Marks a thread or draft for its actions menu.
