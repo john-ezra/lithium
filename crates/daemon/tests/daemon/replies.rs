@@ -250,7 +250,7 @@ fn each_request(folder: &str) -> Vec<ClientMessage> {
         request::OpenTerminal { thread, number, size }.into(),
         request::FollowTerminal { thread, number, terminal: TerminalId(4242), size }.into(),
         request::Workspace::default().into(),
-        request::Group {}.into(),
+        request::Group::default().into(),
     ]
 }
 
