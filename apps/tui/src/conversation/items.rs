@@ -440,8 +440,10 @@ impl Body {
 struct Said {
     /// Once the reply has ended, each code block's position among its top-level blocks.
     codes: Option<Vec<usize>>,
-    /// How many bytes of the item's text it was read from.
+    /// How many bytes of the item's text it was read from, which only ever grows.
     held: usize,
+    /// Whether those may hold an image. While they hold none, the Markdown is given the text as it is, piece by piece.
+    pictured: bool,
     /// One for each block of the reply that holds images, in the order they come.
     galleries: Vec<Gallery>,
     /// The galleries' views, which the reply's Markdown draws where [`blocks::read`] gave each a block.
@@ -470,7 +472,8 @@ impl Body {
                 Body::Plain(typed)
             }
             ItemKind::AssistantText => {
-                let markdown = Markdown::new(app).syntax_theme(theme::syntax());
+                let markdown =
+                    Markdown::new(app).syntax_theme(theme::syntax()).streaming(item.state == ItemState::Open);
                 markdown.colors(said_colors(theme));
                 replies.hook_links(&markdown, item.id);
                 let said = Said::default();
@@ -570,11 +573,18 @@ impl ItemDisplay {
                 text.set_text(printable(&words::failure(thread, item)));
             }
             Body::Markdown(markdown, reply) => {
-                let read = (item.text.len() != reply.held).then(|| blocks::read(&item.text));
-                if let Some(read) = &read {
-                    let said = reply.hang(app, pictures, id, &read.galleries, room);
-                    hung.extend(said.into_iter().enumerate().map(|(at, hung)| (Hangs::Said(id, at), hung)));
-                    markdown.set_markdown(&*read.drawn);
+                let mut read = None;
+                if let Some(new) = item.text.get(reply.held..).filter(|new| !new.is_empty()) {
+                    // From the byte before, as what opens an image may come in two pieces.
+                    reply.pictured |= blocks::may_open_image(&item.text.as_bytes()[reply.held.saturating_sub(1)..]);
+                    if reply.pictured {
+                        let read = read.insert(blocks::read(&item.text));
+                        let said = reply.hang(app, pictures, id, &read.galleries, room);
+                        hung.extend(said.into_iter().enumerate().map(|(at, hung)| (Hangs::Said(id, at), hung)));
+                        markdown.set_markdown(&*read.drawn);
+                    } else {
+                        markdown.append(new);
+                    }
                     reply.held = item.text.len();
                 }
                 markdown.streaming(item.state == ItemState::Open);

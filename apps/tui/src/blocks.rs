@@ -62,6 +62,11 @@ pub fn starts(markdown: &str) -> impl Iterator<Item = usize> + '_ {
 
 use lithium_client::conversation::words;
 
+/// Whether an image may start in `markdown`, which may be any bytes of a reply: none starts any other way.
+pub fn may_open_image(markdown: &[u8]) -> bool {
+    markdown.windows(2).any(|pair| pair == b"![")
+}
+
 /// A reply still being written reads as what it holds so far, as [`pictures::said`] says.
 pub fn read(markdown: &str) -> Reply<'_> {
     let said = pictures::said(markdown);
