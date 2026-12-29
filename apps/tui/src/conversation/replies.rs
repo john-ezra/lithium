@@ -35,13 +35,14 @@ impl Replies {
 
     fn count_links(&self, markdown: &Markdown, item: &Item) -> Vec<FoundLink> {
         self.linking.borrow_mut().count(item.id, &item.text);
-        markdown.rerun_inline_hook(|_| true);
+        self.draw_paragraphs(markdown, item.id, |_| true);
         self.linking.borrow_mut().counted()
     }
 
     fn mark_matches(&self, finding: &mut Finding, markdown: &Markdown, item: &Item) {
         let (marking, id) = (Rc::downgrade(&finding.marking), item.id);
-        finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
+        finding.marking.borrow_mut().counting =
+            Some(Counting { item: id, from: 0, alike: HashMap::new(), found: Vec::new() });
         let (text, linking) = (item.text.clone(), Rc::downgrade(&self.linking));
         markdown.inline_hook(move |spans, context| {
             let spans = links::linked(&linking, id, spans, context.source);
@@ -49,8 +50,20 @@ impl Replies {
         });
         finding.hooked.push(id);
         let counted = finding.marking.borrow_mut().counting.take();
-        let found = counted.map(|counted| counted.found).unwrap_or_default();
-        finding.matches.extend(found.into_iter().map(|offset| Match { item: id, offset }));
+        finding.matches.extend(counted.map(|counted| counted.found).unwrap_or_default());
+    }
+
+    /// Draws again the reply's paragraphs whose source `select` accepts. Of paragraphs that read the same, the hook
+    /// tells the one holding the match stepped to by counting them, so those are always drawn together.
+    fn draw_paragraphs(&self, markdown: &Markdown, id: ItemId, select: impl Fn(&str) -> bool) {
+        let active = self.finding.as_ref().and_then(|finding| {
+            let mut marking = finding.marking.borrow_mut();
+            marking.passed = 0;
+            marking.active.as_ref().filter(|active| active.item == id)?.paragraph.clone()
+        });
+        markdown.rerun_inline_hook(|source| {
+            select(source) || active.as_ref().is_some_and(|paragraph| *paragraph.source == *source)
+        });
     }
 }
 
@@ -173,12 +186,12 @@ impl Conversation {
 
     fn draw_link(&self, place: &links::LinkPlace) {
         if let Some(Message::Reply(markdown)) = self.items.message(place.item) {
-            markdown.rerun_inline_hook(|source| LinkContext::holds(place, source));
+            self.replies.draw_paragraphs(markdown, place.item, |source| LinkContext::holds(place, source));
         }
     }
 
     fn link_row(&self, app: &App, link: &FoundLink) -> Option<f64> {
-        self.row_of(app, &Match { item: link.place.item, offset: link.offset })
+        self.row_of(app, link.place.item, link.offset)
     }
 
     /// Scrolled no further than brings its row into sight.
@@ -253,7 +266,7 @@ impl Conversation {
             return None;
         }
         let look = FindStyles::new(&theme);
-        let marking = Rc::new(RefCell::new(Marking { sought, active: None, look, counting: None }));
+        let marking = Rc::new(RefCell::new(Marking { sought, active: None, passed: 0, look, counting: None }));
         let mut finding = Finding { matches: Vec::new(), at: None, marking, hooked: Vec::new() };
         for item in &self.thread.read().items {
             // Text holding no match holds none as it reads.
@@ -263,7 +276,12 @@ impl Conversation {
             }
             match self.items.message(item.id) {
                 Some(Message::Plain(_)) => {
-                    finding.matches.extend(ranges.iter().map(|range| Match { item: item.id, offset: range.start }));
+                    finding.matches.extend(ranges.iter().enumerate().map(|(nth, range)| Match {
+                        item: item.id,
+                        offset: range.start,
+                        paragraph: None,
+                        nth,
+                    }));
                 }
                 Some(Message::Reply(markdown))
                     if item.kind == ItemKind::AssistantText && item.state != ItemState::Open =>
@@ -280,7 +298,10 @@ impl Conversation {
             }
             None => {
                 let top = self.scroll.scroll_position().1;
-                finding.matches.iter().position(|found| self.row_of(app, found).is_some_and(|row| row >= top))
+                finding
+                    .matches
+                    .iter()
+                    .position(|found| self.row_of(app, found.item, found.offset).is_some_and(|row| row >= top))
             }
         };
         let total = finding.matches.len();
@@ -289,7 +310,7 @@ impl Conversation {
         self.replies.finding = Some(finding);
         self.lay_out_for_find(app);
         for id in dedup(plain) {
-            self.mark_found(id);
+            self.mark_found(id, None);
         }
         if total == 0 {
             return Some((0, 0));
@@ -340,24 +361,26 @@ impl Conversation {
             self.open_fold(app, under, true);
         }
         let Some(finding) = self.replies.finding.as_mut() else { return };
-        let was = finding.at.replace(at).map(|was| finding.matches[was].item);
-        let nth = finding.matches[..at].iter().rev().take_while(|found| found.item == now).count();
-        finding.marking.borrow_mut().active = Some((now, nth));
-        if let Some(was) = was.filter(|was| *was != now) {
-            self.mark_found(was);
+        finding.at = Some(at);
+        let was = finding.marking.borrow_mut().active.replace(finding.matches[at].clone());
+        if let Some(was) = &was {
+            self.mark_found(was.item, was.paragraph.as_ref());
         }
-        self.mark_found(now);
+        if was.is_none_or(|was| was.item != now) {
+            self.mark_found(now, None);
+        }
         self.once_laid_out(app, Self::scroll_to_found);
     }
 
-    fn mark_found(&self, id: ItemId) {
+    /// Marks the match stepped to where the message holds it, and no longer in `left`, the paragraph stepped away from.
+    fn mark_found(&self, id: ItemId, left: Option<&Paragraph>) {
         let thread = self.thread.read();
         let (Some(finding), Some(item)) = (&self.replies.finding, self.items.item(&thread, id)) else { return };
         match self.items.message(id) {
             Some(Message::Plain(text)) => {
                 let marking = finding.marking.borrow();
                 let ranges = find::occurrences(&shown_text(item), &marking.sought);
-                let active = marking.active.filter(|(at, _)| *at == id).map(|(_, nth)| nth);
+                let active = marking.active.as_ref().filter(|active| active.item == id).map(|active| active.nth);
                 let pieces = find::marked(
                     vec![Span::raw(shown_text(item).into_owned())],
                     |piece| piece,
@@ -368,10 +391,8 @@ impl Conversation {
                 text.set_text(pieces);
             }
             Some(Message::Reply(markdown)) if finding.hooked.contains(&id) => {
-                // The hook numbers the matches only as it runs over the whole reply.
-                finding.marking.borrow_mut().counting = Some(Counting { item: id, from: 0, found: Vec::new() });
-                markdown.rerun_inline_hook(|_| true);
-                finding.marking.borrow_mut().counting = None;
+                let left = |source: &str| left.is_some_and(|left| *left.source == *source);
+                self.replies.draw_paragraphs(markdown, id, left);
             }
             _ => {}
         }
@@ -379,31 +400,33 @@ impl Conversation {
 
     fn scroll_to_found(&self, app: &App) {
         let Some(finding) = &self.replies.finding else { return };
-        let Some(row) = finding.at.and_then(|at| self.row_of(app, &finding.matches[at])) else { return };
+        let Some(found) = finding.at.map(|at| &finding.matches[at]) else { return };
+        let Some(row) = self.row_of(app, found.item, found.offset) else { return };
         let rows = f64::from(self.scroll.rect().height);
         self.scroll.scroll_to(0.0, (row - (rows - 1.0) / 2.0).max(0.0).floor());
     }
 
-    /// As the last frame laid it out. In a reply, which Markdown lays out, it is as far down its rows as the paragraph
-    /// holding it is down its lines; in what a closed fold hides, it is the fold's line.
-    fn row_of(&self, app: &App, found: &Match) -> Option<f64> {
+    /// The row of the match, or the link, with this [`Match::offset`] in the item, as the last frame laid it out. In a
+    /// reply, which Markdown lays out, it is as far down its rows as the paragraph holding it is down its lines; in
+    /// what a closed fold hides, it is the fold's line.
+    fn row_of(&self, app: &App, id: ItemId, offset: usize) -> Option<f64> {
         let top = self.scroll.content_view().rect().screen_y;
-        if let Some(under) = self.folding.hiding_fold(found.item) {
+        if let Some(under) = self.folding.hiding_fold(id) {
             return Some(self.folding.fold_line(under)?.rect().screen_y - top);
         }
         let thread = self.thread.read();
-        let item = self.items.item(&thread, found.item)?;
-        match self.items.message(found.item)? {
+        let item = self.items.item(&thread, id)?;
+        match self.items.message(id)? {
             Message::Plain(text) => {
                 let rect = text.rect();
                 let room = rect.width.max(0.0) as usize;
-                let above = wrapped(app, &item.text[..found.offset], room).len().saturating_sub(1);
+                let above = wrapped(app, &item.text[..offset], room).len().saturating_sub(1);
                 Some(rect.screen_y - top + above as f64)
             }
             Message::Reply(markdown) => {
                 let rect = markdown.rect();
                 let lines = item.text.lines().count().max(1);
-                let above = item.text[..found.offset].matches('\n').count();
+                let above = item.text[..offset].matches('\n').count();
                 Some(rect.screen_y - top + f64::from(rect.height) * above as f64 / lines as f64)
             }
         }
@@ -417,15 +440,30 @@ struct Finding {
     hooked: Vec<ItemId>,
 }
 
-/// `offset` is in bytes into the item's text, or, in a reply, into the paragraph holding the match.
+#[derive(Clone)]
 struct Match {
     item: ItemId,
+    /// In bytes into the item's text, of the match, or, in a reply, of the paragraph holding it.
     offset: usize,
+    /// None but in a reply.
+    paragraph: Option<Paragraph>,
+    /// Among the matches of its paragraph, or of the whole message where it is in none.
+    nth: usize,
+}
+
+/// A paragraph, heading or table cell of a reply, as its hook is told of it: by its source, and where it comes among
+/// those that read the same.
+#[derive(Clone)]
+struct Paragraph {
+    source: Rc<str>,
+    nth: usize,
 }
 
 struct Marking {
     sought: Vec<char>,
-    active: Option<(ItemId, usize)>,
+    active: Option<Match>,
+    /// How many paragraphs that read as the active match's does the hook has passed since it began to draw some again.
+    passed: usize,
     look: FindStyles,
     counting: Option<Counting>,
 }
@@ -435,7 +473,9 @@ struct Marking {
 struct Counting {
     item: ItemId,
     from: usize,
-    found: Vec<usize>,
+    /// How many paragraphs with a match have each source.
+    alike: HashMap<Rc<str>, usize>,
+    found: Vec<Match>,
 }
 
 fn mark_reply(
@@ -452,23 +492,23 @@ fn mark_reply(
     if ranges.is_empty() {
         return pieces;
     }
-    let first = match &mut marking.counting {
-        Some(counting) if counting.item == item => {
-            let at = text
-                .get(counting.from..)
-                .and_then(|rest| rest.find(source))
-                .map_or(counting.from, |at| counting.from + at);
-            counting.from = at;
-            let first = counting.found.len();
-            counting.found.extend(std::iter::repeat_n(at, ranges.len()));
-            Some(first)
-        }
-        _ => None,
-    };
-    let active = match (first, marking.active) {
-        (Some(first), Some((at, nth))) if at == item => nth.checked_sub(first).filter(|nth| *nth < ranges.len()),
-        _ => None,
-    };
+    let marking = &mut *marking;
+    if let Some(counting) = marking.counting.as_mut().filter(|counting| counting.item == item) {
+        let at =
+            text.get(counting.from..).and_then(|rest| rest.find(source)).map_or(counting.from, |at| counting.from + at);
+        counting.from = at;
+        let source: Rc<str> = source.into();
+        let alike = counting.alike.entry(source.clone()).or_default();
+        let paragraph = Some(Paragraph { source, nth: *alike });
+        *alike += 1;
+        let found = (0..ranges.len()).map(|nth| Match { item, offset: at, paragraph: paragraph.clone(), nth });
+        counting.found.extend(found);
+    }
+    let active = marking.active.as_ref().filter(|active| active.item == item).and_then(|active| {
+        let paragraph = active.paragraph.as_ref().filter(|paragraph| *paragraph.source == *source)?;
+        marking.passed += 1;
+        (paragraph.nth == marking.passed - 1).then_some(active.nth)
+    });
     find::marked(pieces, |piece| &mut piece.span, &ranges, active, &marking.look)
 }
 
