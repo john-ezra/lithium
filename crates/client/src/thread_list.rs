@@ -85,9 +85,8 @@ impl ThreadList {
         self.listed.contains(&machine) || self.via_hub.contains(&machine)
     }
 
-    pub(crate) fn reporting(&mut self, listings: &Listings, machines: &Machines) {
-        let current = listings.iter().filter(|(_, listing)| listing.current);
-        self.via_hub = current.filter_map(|(name, _)| machines.named(name)).collect();
+    pub(crate) fn reporting(&mut self, listings: &[(Machine, &Listing)]) {
+        self.via_hub = listings.iter().filter(|(_, listing)| listing.current).map(|(machine, _)| *machine).collect();
     }
 
     /// The project on `machine` whose folder is `folder`.

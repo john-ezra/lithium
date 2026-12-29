@@ -7,8 +7,8 @@ use super::{Daemons, Gone, Notice, Outage, Reachability, WriterOffer};
 use crate::machine::{self, FolderAt, Machine, MachinesChange};
 use crate::thread_list::Listings;
 use lithium_protocol::{
-    Account, Favorites, GroupUpdate, Limits, ProxyConnection, ProxyRouting, RequestId, Streamed, Workspace,
-    WorkspaceUpdate, request,
+    Account, Favorites, GroupUpdate, Limits, MachinesListed, ProxyConnection, ProxyRouting, RequestId, Streamed,
+    Workspace, WorkspaceUpdate, request,
 };
 
 /// Folds into a copy the library holds, told under no ticket.
@@ -203,16 +203,24 @@ impl Daemons {
         // After every update, since a machine that came back, or that this one may reach again, was forgotten here and
         // may have nothing new to say.
         if self.machines.read().remote_work() {
+            let listings: Vec<_> =
+                listings.iter().filter_map(|(name, held)| Some((self.linked(name)?, held))).collect();
             self.list.change(|list| {
-                for (name, listing) in listings.iter() {
-                    let Some(machine) = self.machines.named(name) else { continue };
+                for &(machine, listing) in &listings {
                     if let Some(places) = list.remember(machine, listing) {
                         self.remember_projects(machine, &places);
                     }
                 }
-                list.reporting(listings, &self.machines);
+                list.reporting(&listings);
             });
         }
+    }
+
+    /// The machine this one links to by that name. One that went is still named until the app has cleaned up after it,
+    /// and may still be among the listings held.
+    fn linked(&self, name: &str) -> Option<Machine> {
+        let linked = |list: &MachinesListed| list.members.iter().any(|member| member.name == name && !member.off);
+        self.machines_listed.as_ref().is_none_or(linked).then(|| self.machines.named(name))?
     }
 
     fn update_links(&mut self, access_changed: bool) {

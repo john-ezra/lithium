@@ -268,9 +268,10 @@ fn lost_access_clears_remote_work_but_keeps_the_draft_for_when_it_returns() {
     assert_eq!(client.daemons.unsent().draft(draft).text, "unsent");
 }
 
-/// Its daemon has nothing new to say of what it lists, so its threads would stay missing.
+/// Threads left behind would show twice once it is back, and the daemon, with nothing new to say of them, would leave
+/// them missing.
 #[test]
-fn a_machine_that_comes_back_lists_again_what_its_changes_had_come_to() {
+fn a_machine_that_goes_takes_what_it_lists_with_it_and_lists_it_again_on_coming_back() {
     let mut client = Client::new();
     let stream = client.request_id(|message| matches!(message, ClientMessage::Group(_)));
     let thread = |id, title: &str| ThreadSummary {
@@ -290,21 +291,27 @@ fn a_machine_that_comes_back_lists_again_what_its_changes_had_come_to() {
     let second = listing(2, vec![thread(1, "renamed"), thread(3, "added")]);
     let changed = |change| GroupUpdate::Listings { changed: Vec::from_iter(change), gone: vec![] };
     let machines = |listed| GroupUpdate::Machines(Box::new(listed));
-    let updates = [
-        machines(group(MachineKind::Both)),
-        changed(first.since(None)),
-        changed(second.since(Some(&first))),
-        machines(MachinesListed::default()),
-        machines(group(MachineKind::Both)),
-    ];
-    for (number, update) in (1..).zip(&updates) {
-        client.hear_line(lithium_testing::item(stream, number, update));
-    }
+    let mut hear = |number, update: GroupUpdate| {
+        let Client { daemons, inbox, .. } = &mut client;
+        _ = inbox.hear(Machine::HERE, Heard::Said(Box::new(lithium_testing::item(stream, number, &update))));
+        while let Some(notice) = daemons.notice(&daemons.shows().clone()) {
+            // As an app does once it has cleaned up after the machine.
+            if let Notice::Went(machine) = notice {
+                daemons.forget(machine);
+            }
+        }
+        let list = daemons.thread_list().read();
+        let mut titles: Vec<String> = list.threads.values().map(|thread| thread.title.clone()).collect();
+        titles.sort_unstable();
+        titles
+    };
 
-    let list = client.daemons.thread_list().read();
-    let mut titles: Vec<&str> = list.threads.values().map(|thread| thread.title.as_str()).collect();
-    titles.sort_unstable();
-    assert_eq!(titles, ["added", "renamed"]);
+    hear(1, machines(group(MachineKind::Both)));
+    hear(2, changed(first.since(None)));
+    assert_eq!(hear(3, changed(second.since(Some(&first)))), ["added", "renamed"]);
+    // It is back before the daemon has said its listing went.
+    assert_eq!(hear(4, machines(MachinesListed::default())), [""; 0]);
+    assert_eq!(hear(5, machines(group(MachineKind::Both))), ["added", "renamed"]);
 }
 
 #[test]

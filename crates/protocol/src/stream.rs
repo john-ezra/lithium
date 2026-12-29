@@ -59,7 +59,7 @@ impl<I: Serialize, O: Serialize> Streamer<I, O> {
         self.number += 1;
         let (number, value) = (self.number, raw(item));
         let line = match self.packed(&value) {
-            Some(value) => StreamLine::Packed { number, value },
+            Some(value) => StreamLine::Packed { number, change: true, value },
             None => StreamLine::Item { number, value },
         };
         DaemonLine::Stream { stream: self.stream, line }
@@ -74,7 +74,7 @@ impl<I: Serialize, O: Serialize> Streamer<I, O> {
         let line = if item.whole() {
             debug_assert!(number >= self.number, "a stream went back from {} to {number}", self.number);
             match self.packed(&value) {
-                Some(value) => StreamLine::Packed { number, value },
+                Some(value) => StreamLine::Packed { number, change: false, value },
                 None => StreamLine::Whole { number, value },
             }
         } else {
@@ -123,9 +123,11 @@ pub enum StreamLine {
         number: u64,
         value: Box<RawValue>,
     },
-    /// As `Whole`, or as `Item` in a stream that counts its own, only to a reader that offered [`PACKED_WHOLES`].
+    /// As `Whole`, or as `Item` where it is a `change`, only to a reader that offered [`PACKED_WHOLES`].
     Packed {
         number: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        change: bool,
         value: Packed,
     },
     End(End),
@@ -187,7 +189,7 @@ impl StreamLine {
     /// Whether it may come after the item numbered `last`, where `0` is none; one that may not says a line was lost.
     pub fn follows(&self, last: u64) -> Result<(), String> {
         match *self {
-            Self::Item { number, .. } if number != last + 1 => {
+            Self::Item { number, .. } | Self::Packed { number, change: true, .. } if number != last + 1 => {
                 Err(format!("the daemon skipped part of a stream: its item {number} came after {last}"))
             }
             Self::Whole { number, .. } | Self::Packed { number, .. } if number < last => {
