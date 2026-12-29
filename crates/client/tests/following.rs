@@ -14,7 +14,7 @@ use lithium_protocol::machines::{MachineKind, Member};
 use lithium_protocol::{
     At, CachedListing, ClientMessage, DaemonLine, Favorites, GroupUpdate, ItemId, ItemKind, MachinesListed,
     OrganizeAction, Project, ProjectId, ProjectRepository, RequestId, Source, Thread, ThreadEvent, ThreadId,
-    ThreadUpdate, Workspace, WorkspaceUpdate,
+    ThreadSummary, ThreadUpdate, Workspace, WorkspaceUpdate,
 };
 use mock::Client;
 
@@ -266,6 +266,45 @@ fn lost_access_clears_remote_work_but_keeps_the_draft_for_when_it_returns() {
             .any(|line| matches!(&line.message, ClientMessage::Open(ask) if ask.thread == id.id))
     );
     assert_eq!(client.daemons.unsent().draft(draft).text, "unsent");
+}
+
+/// Its daemon has nothing new to say of what it lists, so its threads would stay missing.
+#[test]
+fn a_machine_that_comes_back_lists_again_what_its_changes_had_come_to() {
+    let mut client = Client::new();
+    let stream = client.request_id(|message| matches!(message, ClientMessage::Group(_)));
+    let thread = |id, title: &str| ThreadSummary {
+        title: title.to_owned(),
+        ..Thread::new(ThreadId(id), "test", "/work/project").summary()
+    };
+    let listing = |confirmed, threads| CachedListing {
+        machine: "studio".into(),
+        confirmed,
+        current: true,
+        projects: vec![],
+        repositories: vec![],
+        scratch: None,
+        threads,
+    };
+    let first = listing(1, vec![thread(1, "kept"), thread(2, "deleted")]);
+    let second = listing(2, vec![thread(1, "renamed"), thread(3, "added")]);
+    let changed = |change| GroupUpdate::Listings { changed: Vec::from_iter(change), gone: vec![] };
+    let machines = |listed| GroupUpdate::Machines(Box::new(listed));
+    let updates = [
+        machines(group(MachineKind::Both)),
+        changed(first.since(None)),
+        changed(second.since(Some(&first))),
+        machines(MachinesListed::default()),
+        machines(group(MachineKind::Both)),
+    ];
+    for (number, update) in (1..).zip(&updates) {
+        client.hear_line(lithium_testing::item(stream, number, update));
+    }
+
+    let list = client.daemons.thread_list().read();
+    let mut titles: Vec<&str> = list.threads.values().map(|thread| thread.title.as_str()).collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["added", "renamed"]);
 }
 
 #[test]

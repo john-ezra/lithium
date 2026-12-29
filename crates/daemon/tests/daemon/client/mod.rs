@@ -401,7 +401,7 @@ impl Client {
     /// and of how its machine can be reached. What else comes meanwhile is passed over.
     pub async fn list(&mut self) -> Vec<ThreadSummary> {
         let workspace = self.workspace().await;
-        let group = self.subscribe(request::Group {}).await.expect("the group's stream opens");
+        let group = self.subscribe(request::Group::default()).await.expect("the group's stream opens");
         let machines = self.streamed::<request::Group>(group).await;
         let reachability = self.streamed::<request::Group>(group).await;
         match (machines, reachability) {

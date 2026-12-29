@@ -136,7 +136,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
             ClientMessage::Group(asked) => {
                 let source = match self.caller.is_linked() {
                     true => Err(Failure::refused("a client of another machine does not follow this machine's group")),
-                    false => Ok(GroupFeed::of(daemon.clone())),
+                    false => Ok(GroupFeed::of(daemon.clone(), asked.changes)),
                 };
                 Replying::Now(self.open_stream(asked.replier(request), asked.streamer(request), source))
             }

@@ -130,13 +130,19 @@ fn a_rejoining_viewer_cannot_report_an_approval_answered_while_it_was_away() {
     });
     let first_current = async || {
         let mut viewer = Client::join(&viewer.0).await;
-        let group = viewer.subscribe(request::Group {}).await.unwrap();
+        let group = viewer.subscribe(request::Group { changes: true }).await.unwrap();
+        let mut threads: Vec<ThreadSummary> = Vec::new();
         loop {
-            if let Streamed::Item(GroupUpdate::Catalogue { listings }) = viewer.streamed::<request::Group>(group).await
-                && let Some(listing) = listings.iter().find(|l| l.machine == "Owner" && l.current)
-                && let Some(job) = listing.threads.first()
+            if let Streamed::Item(GroupUpdate::Listings { changed, .. }) =
+                viewer.streamed::<request::Group>(group).await
+                && let Some(listing) = changed.into_iter().find(|listing| listing.machine == "Owner")
             {
-                break (job.state, job.activity.input_item);
+                listing.threads.make(&mut threads);
+                if listing.current
+                    && let Some(job) = threads.first()
+                {
+                    break (job.state, job.activity.input_item);
+                }
             }
         }
     };

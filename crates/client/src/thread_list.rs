@@ -4,10 +4,10 @@ use crate::family::Family;
 use crate::machine::{Machine, Machines, ProjectAt, ThreadAt};
 use crate::revision::Revision;
 use lithium_protocol::{
-    CachedListing, Head, Project, ProjectId, ProjectRepository, ThreadId, ThreadNotLoaded, ThreadSummary,
+    Head, ListingChange, Project, ProjectId, ProjectRepository, ThreadId, ThreadNotLoaded, ThreadSummary,
 };
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -26,28 +26,53 @@ pub struct ThreadList {
     via_hub: HashSet<Machine>,
     /// A full listing received while the direct workspace still has priority. It can
     /// retire threads as well as add them. Later workspace edits apply to both.
-    pending: HashMap<Machine, Pending>,
+    pending: HashMap<Machine, Contents>,
     /// Last catalogue confirmation in milliseconds since the epoch, independent of a live listing.
     pub confirmed: HashMap<Machine, u64>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct Pending {
+/// What the group's stream has said the other machines list, each by its name, kept so that the stream need say only
+/// what changed. What each lists is shared with the lists made of it.
+#[derive(Default)]
+pub(crate) struct Listings(BTreeMap<String, Listing>);
+
+#[derive(Default)]
+pub(crate) struct Listing {
+    confirmed: u64,
+    current: bool,
+    contents: Contents,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Contents {
     projects: Vec<Arc<Project>>,
     threads: Vec<Arc<ThreadSummary>>,
     places: Arc<Places>,
 }
 
 /// What a catalogue says of a machine's projects besides listing them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Places {
     pub(crate) repositories: Vec<ProjectRepository>,
     pub(crate) scratch: Option<String>,
 }
 
-impl Places {
-    fn of(listing: &CachedListing) -> Arc<Self> {
-        Arc::new(Self { repositories: listing.repositories.clone(), scratch: listing.scratch.clone() })
+impl Listings {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Listing)> {
+        self.0.iter()
+    }
+
+    pub(crate) fn change(&mut self, changed: impl IntoIterator<Item = ListingChange>, gone: &[String]) {
+        for ListingChange { machine, confirmed, current, scratch, projects, repositories, threads } in changed {
+            let listing = self.0.entry(machine).or_default();
+            (listing.confirmed, listing.current) = (confirmed, current);
+            projects.make(&mut listing.contents.projects);
+            threads.make(&mut listing.contents.threads);
+            let places = Arc::make_mut(&mut listing.contents.places);
+            places.scratch = scratch;
+            repositories.make(&mut places.repositories);
+        }
+        self.0.retain(|machine, _| !gone.contains(machine));
     }
 }
 
@@ -60,8 +85,9 @@ impl ThreadList {
         self.listed.contains(&machine) || self.via_hub.contains(&machine)
     }
 
-    pub(crate) fn reporting(&mut self, listings: &[CachedListing], machines: &Machines) {
-        self.via_hub = listings.iter().filter(|l| l.current).filter_map(|l| machines.named(&l.machine)).collect();
+    pub(crate) fn reporting(&mut self, listings: &Listings, machines: &Machines) {
+        let current = listings.iter().filter(|(_, listing)| listing.current);
+        self.via_hub = current.filter_map(|(name, _)| machines.named(name)).collect();
     }
 
     /// The project on `machine` whose folder is `folder`.
@@ -97,27 +123,27 @@ impl ThreadList {
     }
 
     /// Returns where its projects are, if the catalogue replaces that too.
-    pub(crate) fn remember(&mut self, machine: Machine, listing: &CachedListing) -> Option<Arc<Places>> {
+    pub(crate) fn remember(&mut self, machine: Machine, listing: &Listing) -> Option<Arc<Places>> {
         let fresh = self.confirmed.insert(machine, listing.confirmed) != Some(listing.confirmed)
             || (listing.current && !self.via_hub.contains(&machine));
         if self.listed.contains(&machine) {
             if fresh && listing.current {
-                let (projects, threads) = (shared(&listing.projects), shared(&listing.threads));
-                self.pending.insert(machine, Pending { projects, threads, places: Places::of(listing) });
+                self.pending.insert(machine, listing.contents.clone());
             }
             return None;
         }
         if fresh {
-            self.contents(machine, shared(&listing.projects), shared(&listing.threads));
-            return Some(Places::of(listing));
+            let Contents { projects, threads, places } = listing.contents.clone();
+            self.contents(machine, projects, threads);
+            return Some(places);
         }
         // A hub settings edit can change the projection of the same listing. Do not bring back a thread
         // or checkout whose deletion we have since seen directly.
-        for project in &listing.projects {
+        for project in &listing.contents.projects {
             if let Some(held) = self.projects.get_mut(&ProjectAt::new(machine, project.id))
                 && held.folder == project.folder
             {
-                *held = Arc::new(project.clone());
+                *held = project.clone();
             }
         }
         None
@@ -174,7 +200,7 @@ impl ThreadList {
             self.via_hub.clear();
         }
         self.not_loaded.remove(&machine);
-        let Pending { projects, threads, places } = self.pending.remove(&machine)?;
+        let Contents { projects, threads, places } = self.pending.remove(&machine)?;
         self.contents(machine, projects, threads);
         Some(places)
     }

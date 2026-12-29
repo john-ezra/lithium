@@ -697,7 +697,7 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         round_trip(&line);
     }
     round_trip(&ClientMessage::Workspace(request::Workspace { proxy_addresses: true }));
-    round_trip(&ClientMessage::Group(request::Group {}));
+    round_trip(&ClientMessage::Group(request::Group { changes: true }));
     round_trip(&ClientMessage::Schedules(request::Schedules {}));
     let states =
         [ThreadState::Idle, ThreadState::Working, ThreadState::Asking, ThreadState::Failed, ThreadState::Waiting];
