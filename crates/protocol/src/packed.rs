@@ -1,6 +1,6 @@
-//! The whole of what a stream follows, compressed. Each is compressed alone, with nothing carried from one to the next,
-//! so that how small one comes out tells nothing of what else the connection carries: another conversation, or a private
-//! login, whose terminal is never sent whole and so never compressed.
+//! The whole of what a stream follows, or what the group's stream says, compressed. Each is compressed alone, with
+//! nothing carried from one to the next, so that how small one comes out tells nothing of what else the connection
+//! carries: another conversation, or a private login, whose terminal is never compressed.
 
 use crate::{Bytes, Failure};
 use serde::{Deserialize, Serialize};

@@ -143,7 +143,8 @@ pub const ARCHIVE_SUBAGENTS: &str = "archive_subagents";
 pub const PROXIES: &str = "proxies";
 pub const PROXY_ROUTING: &str = "proxy_routing";
 
-/// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed.
+/// Offered by a reader, not a daemon: the whole of what a stream follows may come compressed, as may any item of the
+/// group's stream.
 pub const PACKED_WHOLES: &str = "packed_wholes";
 
 /// The version field never changes shape. An older peer offers no optional features.
