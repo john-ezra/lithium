@@ -7,9 +7,9 @@
 //! A stream is numbered one of two ways. One that counts its own items numbers the first 1 and each after one more.
 //! One that follows something the daemon counts the changes of, such as a thread or the workspace, numbers each item as
 //! that count stands, the same on every connection, so that a number names a point in what it follows: it opens on the
-//! whole of it as it stands, at the count it was read at, and each change after is one more. Only an item that restates
-//! the whole may skip ahead, as one sent in place of changes a connection fell too far behind for does, so a change
-//! that goes missing is always noticed.
+//! whole of it as it stands, or on all but what its client said it holds, at the count it was read at, and each change
+//! after is one more. Only an item that restates the whole may skip ahead, as one sent in place of changes a connection
+//! fell too far behind for does, so a change that goes missing is always noticed.
 
 use crate::packed::Packed;
 use crate::{Call, DaemonLine, Failure, Hello, PACKED_WHOLES, RequestId, ThreadId};
@@ -34,7 +34,8 @@ pub trait Subscription: Call<Reply = (), Kind = crate::Reads> {
 
 /// An item of a stream numbered by what it follows.
 pub trait Sourced {
-    /// Whether it restates the whole of what the stream follows, in place of everything before it.
+    /// Whether it restates the whole of what the stream follows, in place of everything before it, but for what the
+    /// client said it holds.
     fn whole(&self) -> bool;
 }
 
@@ -118,7 +119,8 @@ pub enum StreamLine {
         number: u64,
         value: Box<RawValue>,
     },
-    /// The whole of what the stream follows, as it stands at `number`, which is never short of the item before it.
+    /// What the stream follows, as it stands at `number`, which is never short of the item before it. It is whole but
+    /// for what the reader said it holds.
     Whole {
         number: u64,
         value: Box<RawValue>,

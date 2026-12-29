@@ -749,7 +749,7 @@ impl Link {
     /// Only for a link never carried: the thread as it stands, and the stream that goes on with it, which the app reads
     /// once the link is carried, or [`Self::follow`] reads. Every other line before the thread is held for the app.
     pub async fn open(&mut self, thread: ThreadId) -> io::Result<Opened> {
-        let asked = asking(request::Open { thread });
+        let asked = asking(request::Open { thread, held: None });
         self.writer.write_all(&encode(&asked)).await?;
         loop {
             match self.read().await? {
@@ -823,10 +823,9 @@ impl Link {
                 DaemonLine::Stream { stream: of, line } if of == *stream => match line.read::<ThreadUpdate, ()>() {
                     Ok(Streamed::Item(item)) => {
                         *number = line.number().unwrap_or(*number);
-                        match item {
-                            ThreadUpdate::Event { event } => thread.apply(&event),
-                            ThreadUpdate::Snapshot { thread: now } => *thread = *now,
-                        }
+                        thread
+                            .take(item)
+                            .map_err(|failure| io::Error::new(io::ErrorKind::InvalidData, failure.message))?;
                         return Ok(Followed::Changed);
                     }
                     Ok(Streamed::End(Ended::Deleted)) => return Ok(Followed::Gone),

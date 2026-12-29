@@ -30,6 +30,7 @@ mod diff;
 pub mod environment;
 mod frame;
 mod git;
+mod held;
 mod hex;
 mod input;
 mod linear;
@@ -66,6 +67,7 @@ pub use choice::{Favorites, ModelOption, OptionValue, Options, RememberedChoice,
 pub use diff::{Change, Contents, Cut, Diff, FileDiff, Lines, Since};
 pub use frame::{DecodeError, decode, encode};
 pub use git::{Branch, BranchList, ChangedFile, GitAct, GitAction, GitDone, GitStatus};
+pub use held::{Held, LeftOut};
 pub use input::Input;
 pub use linear::{
     Binding, IssueLink, IssueLinkSource, IssueListState, IssueRow, LinearAnswer, LinearAsk, LinearStatus, Team,
@@ -950,6 +952,12 @@ pub enum ThreadUpdate {
     Snapshot {
         thread: Box<Thread>,
     },
+    /// The first item in place of [`Self::Snapshot`] where the client said what it held as it asked, and the daemon has
+    /// some of that still: the same thread but for what was left out, which the client puts back from its copy.
+    Resumed {
+        thread: Box<Thread>,
+        left_out: LeftOut,
+    },
     Event {
         event: ThreadEvent,
     },
@@ -957,7 +965,7 @@ pub enum ThreadUpdate {
 
 impl Sourced for ThreadUpdate {
     fn whole(&self) -> bool {
-        matches!(self, Self::Snapshot { .. })
+        !matches!(self, Self::Event { .. })
     }
 }
 
@@ -2607,6 +2615,17 @@ impl Thread {
             question_wakes: Vec::new(),
             rewinds: false,
         }
+    }
+
+    /// Folds in what the thread's stream says next. Fails, and leaves the thread as it was, only where an update left
+    /// out more than the thread holds, which none does that was asked for with this copy.
+    pub fn take(&mut self, update: ThreadUpdate) -> Result<(), Failure> {
+        match update {
+            ThreadUpdate::Event { event } => self.apply(&event),
+            ThreadUpdate::Snapshot { thread } => *self = *thread,
+            ThreadUpdate::Resumed { thread, left_out } => *self = *left_out.put_back(thread, Some(self))?,
+        }
+        Ok(())
     }
 
     /// An event naming an item the thread lacks changes nothing, except a turn that starts for a message that is not

@@ -23,17 +23,20 @@ use lithium_client::panel::{self, Rgba};
 use lithium_client::theme::{self, ThemeChoice};
 use std::sync::Arc;
 
+// The Future needs one more pixel to keep its lowercase letters as legible as Inter's.
+const TEXT_SIZE: f32 = if cfg!(the_future) { 14. } else { 13. };
+
 /// The size the chrome is set in: lists, bars, headings and dialogs.
-pub const TEXT: Pixels = px(13.);
+pub const TEXT: Pixels = px(TEXT_SIZE);
 /// Lines of the chrome's text stand this far apart.
 pub const LINE: Pixels = px(20.);
 /// The size a conversation is read at and a message is written at, a step over [`TEXT`], and how far apart its lines
 /// stand.
-pub const READING: Pixels = px(14.);
+pub const READING: Pixels = px(TEXT_SIZE + 1.);
 pub const READING_LINE: Pixels = px(22.);
 /// Notes and labels: what is said beside a title, the words in a pill. One step under [`TEXT`], and
 /// how far apart its lines stand.
-pub const SMALL: Pixels = px(12.);
+pub const SMALL: Pixels = px(TEXT_SIZE - 1.);
 pub const SMALL_LINE: Pixels = px(18.);
 /// Monospace text: a diff, a terminal's screen. Under [`TEXT`], since monospace reads the larger at one size.
 pub const CODE: Pixels = px(12.);
@@ -45,7 +48,7 @@ pub const SMALL_CODE: Pixels = px(11.5);
 pub const FINDING: Pixels = px(15.);
 /// The one large line of a page that has nothing said on it yet, which asks what to say, and how far apart its lines
 /// stand.
-pub const HEADLINE: Pixels = px(18.);
+pub const HEADLINE: Pixels = px(if cfg!(the_future) { 19.25 } else { 18. });
 pub const HEADLINE_LINE: Pixels = px(26.);
 /// A key in its chip.
 pub const KEY: Pixels = px(11.);
@@ -53,7 +56,7 @@ pub const KEY: Pixels = px(11.);
 /// heavier weight than [`STRONG`], so nothing is set bolder than that.
 pub const EMPHASIS: FontWeight = FontWeight::MEDIUM;
 /// The weight of words on a fill, which have to carry against it: a button's label.
-pub const STRONG: FontWeight = FontWeight::SEMIBOLD;
+pub const STRONG: FontWeight = if cfg!(the_future) { FontWeight::BOLD } else { FontWeight::SEMIBOLD };
 /// The unit every space is counted in.
 pub const UNIT: Pixels = px(4.);
 /// A column's margin, and the page's.
@@ -300,9 +303,8 @@ fn code(palette: &Palette) -> Option<std::sync::Arc<gpui_component::highlighter:
 
 fn painted(theme: &mut gpui_component::Theme, colors: &Colors, scrim: Hsla, sans: SharedString, mono: SharedString) {
     theme.font_family = sans;
-    // The kit's root sets the window's rem to this, and sets its fields at 0.875 rem, which at GPUI's own rem of 16
-    // pixels is the size a message is written at, [`READING`].
-    theme.font_size = px(16.);
+    // The kit sizes its fields in 0.875 rem. The message box should match the conversation it writes into.
+    theme.font_size = READING / 0.875;
     theme.mono_font_family = mono;
     theme.mono_font_size = READING_CODE;
     theme.radius = px(0.);
@@ -343,9 +345,9 @@ fn painted(theme: &mut gpui_component::Theme, colors: &Colors, scrim: Hsla, sans
 /// size, set apart by weight alone.
 pub fn reading_heading(level: u8) -> Pixels {
     match level {
-        1 => px(18.),
-        2 => px(16.),
-        3 => px(15.),
+        1 => HEADLINE,
+        2 => READING + px(2.),
+        3 => READING + px(1.),
         _ => READING,
     }
 }

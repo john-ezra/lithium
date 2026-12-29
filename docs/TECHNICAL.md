@@ -672,7 +672,7 @@ bin/mac-disk-image                         # rebuild DMG layout after editing ap
 ```
 
 - **UI structure.** Shell, view, and pane contracts live in [`apps/gui/src/feature.rs`](../apps/gui/src/feature.rs) and [`apps/gui/src/panes.rs`](../apps/gui/src/panes.rs). Shared styling and widgets live in [`crates/client/src/panel.rs`](../crates/client/src/panel.rs), [`apps/gui/src/look.rs`](../apps/gui/src/look.rs), [`apps/gui/src/parts.rs`](../apps/gui/src/parts.rs), and [`apps/gui/src/dialog.rs`](../apps/gui/src/dialog.rs).
-- **Bundled assets.** Inter font files live in `apps/gui/fonts/inter` and compile into the binary; monospace uses the system font. Selected Lucide icons come from `gpui-kit-assets` via `apps/gui/src/parts/icons.rs`.
+- **Bundled assets.** The desktop binary and iPhone bundle carry the same five static fonts. By default both use [Inter](../apps/gui/fonts/inter/SOURCES.md). To build with The Future, supply the files in [the-future.txt](../apps/gui/fonts/the-future.txt) in the ignored directory `apps/gui/fonts/the-future/` before building. A partial set fails the build. Monospace uses the system font. Selected Lucide icons come from `gpui-kit-assets` via `apps/gui/src/parts/icons.rs`.
 - **Replacing OpenTUI on macOS.** Swap `Lithium.app/Contents/Frameworks/libopentui.dylib` and re-sign with `codesign --force --sign - --entitlements bin/package.entitlements Lithium.app`.
 - **Linux launcher.** `lithium-gui launcher install` writes `applications/lithium-gui.desktop` and icons under `$XDG_DATA_HOME`, defaulting to `~/.local/share`. `uninstall` removes them.
 
@@ -683,10 +683,10 @@ bin/mac-disk-image                         # rebuild DMG layout after editing ap
 | Path | Role |
 | --- | --- |
 | `apps/ios/Lithium.xcodeproj` | Xcode project for `null.lithium.ios`, iPhone only, iOS 26.0+ |
-| `apps/ios/Lithium/` | SwiftUI app, `Look.swift`, Inter font link, Keychain pairing under `null.lithium.ios` |
+| `apps/ios/Lithium/` | SwiftUI app, `Look.swift`, Keychain pairing under `null.lithium.ios` |
 | `apps/ios/Checks/` and `apps/ios/fixture/` | End-to-end UI check `LithiumChecks` and `lithium-ios-fixture` daemon seeder |
 | `apps/ios/bridge/` and `apps/ios/bindgen/` | `lithium-bridge` crate and UniFFI Swift generator |
-| `apps/ios/target/bridge/` | Generated `LithiumBridge.xcframework`, Swift bindings, icons, and `Notices/` |
+| `apps/ios/target/bridge/` | Generated `LithiumBridge.xcframework`, Swift bindings, icons, fonts, `Info.plist`, and `Notices/` |
 
 ```sh
 bin/ios-bridge                     # build bridge, generate Swift bindings, collect icons and notices
@@ -694,7 +694,7 @@ bin/check-ios                      # format, lint, build, test, and run end-to-e
 bin/ios-simulator                  # print UDID of Lithium's dedicated simulator
 ```
 
-Run `bin/ios-bridge` before building in Xcode or after changing Rust crates. With the built-in `test` agent, messages starting with `Pretend to work` emit sample steps and Markdown, and `Pretend to keep working` holds a running command until steered or stopped.
+Run `bin/ios-bridge` before building in Xcode and after changing Rust crates, the font set or `apps/ios/Info.plist`. With the built-in `test` agent, messages starting with `Pretend to work` emit sample steps and Markdown, and `Pretend to keep working` holds a running command until steered or stopped.
 
 Run headlessly on Lithium's simulator. Always pass the device ID, never `booted`:
 
