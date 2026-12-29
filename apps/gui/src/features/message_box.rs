@@ -1092,7 +1092,7 @@ impl Render for MessageBox {
             .flex()
             .flex_col()
             .children(self.tray(cx))
-            .child(div().px(UNIT).pt(UNIT).child(text))
+            .child(div().px(UNIT).pt(UNIT).font_weight(gpui::FontWeight::NORMAL).child(text))
             .child(self.line(&stands, cx))
             .when(self.menu.is_open(), |field| field.child(self.menu_view(cx)))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_dropped(paths, cx)));

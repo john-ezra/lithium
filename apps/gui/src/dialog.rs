@@ -7,7 +7,7 @@
 pub mod sections;
 
 use crate::look::{
-    self, CHOICE, FINDING, GIVES_WAY, HAIRLINE, ICON, LINE, Look, MARGIN, ROW, SMALL, SMALL_LINE, TITLE_WEIGHT, UNIT,
+    self, CHOICE, EMPHASIS, FINDING, GIVES_WAY, HAIRLINE, ICON, LINE, Look, MARGIN, ROW, SMALL, SMALL_LINE, UNIT,
 };
 use crate::parts::{self, Edge, Icon, Lit};
 use gpui::{
@@ -38,7 +38,7 @@ pub fn frame(title: impl IntoElement, status: Option<impl IntoElement>, cx: &App
         .min_w_0()
         .whitespace_nowrap()
         .text_ellipsis()
-        .font_weight(TITLE_WEIGHT)
+        .font_weight(EMPHASIS)
         .text_color(look.colors.muted)
         .child(title);
     let status = status
@@ -150,7 +150,7 @@ pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
         .truncate()
         .text_size(SMALL)
         .line_height(SMALL_LINE)
-        .font_weight(TITLE_WEIGHT)
+        .font_weight(EMPHASIS)
         .text_color(Look::global(cx).tones.note)
         .child(text.into())
 }

@@ -58,7 +58,7 @@ struct Head<Ends: View>: View {
             .accessibilityLabel(said.back)
             VStack(alignment: .leading, spacing: Size.unit / 2) {
                 Text(title)
-                    .font(.sans(Size.text, relativeTo: .headline, face: .title))
+                    .font(.sans(Size.text, relativeTo: .headline, face: .emphasis))
                     .foregroundStyle(Color(titled ? look.palette.foreground : look.palette.muted))
                 Text(on)
                     .font(.sans(Size.small, relativeTo: .footnote))

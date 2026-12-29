@@ -2,10 +2,10 @@
 //! own. And how much of anything is used, as a figure that says it is nearly spent or spent with a mark, which its
 //! color alone would not tell.
 
-use crate::look::{DETAIL, Look, SMALL_ICON, UNIT, tabular};
+use crate::look::{self, DETAIL, Look, SMALL_ICON, UNIT, tabular};
 use crate::measure::Shaped;
 use crate::parts::{self, Icon};
-use gpui::{App, Div, FontWeight, Hsla, ParentElement, Pixels, SharedString, Styled, Window, div, px};
+use gpui::{App, Div, Hsla, ParentElement, Pixels, SharedString, Styled, Window, div, px};
 use lithium_client::limits::Gauge;
 use lithium_client::measure::Measure;
 use lithium_client::palette::Tone;
@@ -69,7 +69,7 @@ pub struct Columns {
 
 impl Columns {
     pub fn new<'a>(rows: impl IntoIterator<Item = &'a Gauge>, window: &Window, cx: &App) -> Self {
-        let measure = Shaped::new(FontWeight::NORMAL, window, cx);
+        let measure = Shaped::new(look::INTERFACE, window, cx);
         let (mut named, mut reset, mut marked) = (0, px(0.), false);
         for gauge in rows {
             named = named.max(measure.width(&gauge.name));

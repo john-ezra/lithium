@@ -1,7 +1,7 @@
 //! Settings and Help share a sidebar beside a page. A narrow window shows just the side taking the keys.
 
 use super::line;
-use crate::look::{HAIRLINE, HEAD, Look, MARGIN, READING, TEXT, TITLE_WEIGHT, UNIT};
+use crate::look::{EMPHASIS, HAIRLINE, HEAD, Look, MARGIN, READING, TEXT, UNIT};
 use crate::parts::{self, Edge, Icon};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -27,7 +27,7 @@ pub fn panel(window: &Window, focus: &FocusHandle) -> (Div, bool) {
 }
 
 pub fn title(text: impl IntoElement) -> Div {
-    div().min_w_0().truncate().font_weight(TITLE_WEIGHT).text_size(READING).child(text)
+    div().min_w_0().truncate().font_weight(EMPHASIS).text_size(READING).child(text)
 }
 
 pub fn bar() -> Div {

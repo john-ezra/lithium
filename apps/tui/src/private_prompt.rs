@@ -10,7 +10,7 @@ use crate::fit::{cut_end, one_line, pre_wrapped, printable};
 use crate::frame::Room;
 use crate::keys::press;
 use crate::keys_line::KeysLine;
-use lithium_client::data::{SendId, Thread};
+use lithium_client::data::{PrivateRequest, SendId};
 use lithium_client::keys::Hint;
 use lithium_client::machine::ThreadAt;
 pub(crate) use lithium_client::review::secret::SecretInput;
@@ -18,7 +18,6 @@ use lithium_client::review::{PASTE_SECRET, PRIVATE_CHOICES, PRIVATE_ENDED, PRIVA
 use opentui::input::{KeyCode, KeyEvent, KeyEventKind};
 use opentui::native::WrapMode;
 use opentui::prelude::*;
-use std::sync::Arc;
 
 pub(crate) struct PrivateDialog {
     view: View,
@@ -77,11 +76,10 @@ impl PrivateDialog {
         DialogOutcome::Took
     }
 
-    fn current(&self, around: &dyn DialogSurroundings) -> Option<Arc<Thread>> {
+    /// The request under the dialog, while its daemon can be reached and it still asks.
+    fn current(&self, around: &dyn DialogSurroundings) -> Option<Box<PrivateRequest>> {
         let (at, id) = self.target?;
-        let model = around.model();
-        let thread = model.thread(at)?;
-        (model.up(at.machine) && model.follows(at) && thread.private_request.as_ref()?.id == id).then_some(thread)
+        around.model().private_request(at).filter(|request| request.id == id)
     }
 }
 
@@ -133,9 +131,8 @@ impl Dialog for PrivateDialog {
 
     fn key(&mut self, _: &App, key: &KeyEvent, _: bool, around: &mut dyn DialogSurroundings) -> DialogOutcome {
         let Some((at, id)) = self.target else { return DialogOutcome::Close };
-        let current = self.current(around);
         let decline = key.kind == KeyEventKind::Press && key.matches("escape");
-        let Some(request) = current.as_ref().and_then(|t| t.private_request.as_ref()) else {
+        let Some(request) = self.current(around) else {
             return if decline { DialogOutcome::Close } else { DialogOutcome::Took };
         };
         let secret = request.prompt.secret;
@@ -170,8 +167,7 @@ impl Dialog for PrivateDialog {
         let (width, height) = self.room.size();
         let (width, height) = (usize::from(width), usize::from(height));
         let inside = width.saturating_sub(2);
-        let current = self.current(around);
-        let Some(request) = current.as_ref().and_then(|t| t.private_request.as_ref()) else {
+        let Some(request) = self.current(around) else {
             // Stay modal while the user may still be typing, even if another client has answered.
             self.input.clear();
             self.choice.reset();

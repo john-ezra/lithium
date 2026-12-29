@@ -195,7 +195,13 @@ fn section(name: &str, right: Option<String>, cx: &App) -> Div {
 
 /// Prose at the size a reply is read at.
 fn prose(parsed: Option<&gpui::Entity<gpui_component::text::TextViewState>>) -> Option<Div> {
-    parsed.map(|parsed| div().text_size(READING).line_height(READING_LINE).child(TextView::new(parsed)))
+    parsed.map(|parsed| {
+        div()
+            .font_weight(gpui::FontWeight::NORMAL)
+            .text_size(READING)
+            .line_height(READING_LINE)
+            .child(TextView::new(parsed))
+    })
 }
 
 /// Each check by its mark and name, with its word at the right, in its tone.

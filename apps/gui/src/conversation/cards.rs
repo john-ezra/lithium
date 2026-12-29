@@ -7,7 +7,7 @@ use super::choosing::Mark;
 use super::rows::{Drawing, Line, leads, steps_side};
 use crate::daemons::Daemons;
 use crate::feature::Ask;
-use crate::look::{LINE, Look, SMALL, SMALL_LINE, TEXT, TITLE_WEIGHT, UNIT, one_line};
+use crate::look::{EMPHASIS, LINE, Look, SMALL, SMALL_LINE, TEXT, UNIT, one_line};
 use crate::parts::{self, Icon, Lit};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -72,7 +72,7 @@ fn card(task: &Task, drawing: &Drawing, cx: &mut Context<Conversation>) -> AnyEl
                 .min_w(NAME_LEAST)
                 .truncate()
                 .text_size(TEXT)
-                .font_weight(TITLE_WEIGHT)
+                .font_weight(EMPHASIS)
                 .text_color(name)
                 .child(one_line(task_name(task))),
         )

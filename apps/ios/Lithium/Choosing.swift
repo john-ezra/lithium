@@ -73,7 +73,7 @@ struct Chooser: View {
     private func head(_ title: String) -> some View {
         HStack(spacing: Size.unit * 2) {
             Text(title)
-                .font(.sans(Size.small, relativeTo: .headline, face: .title))
+                .font(.sans(Size.small, relativeTo: .headline, face: .emphasis))
                 .foregroundStyle(Color(look.palette.muted))
                 .lineLimit(1)
                 .accessibilityAddTraits(.isHeader)
@@ -160,7 +160,7 @@ struct Chooser: View {
 
     private func label(_ said: String, _ color: Color) -> some View {
         Text(said)
-            .font(.sans(Size.small, relativeTo: .subheadline, face: .title))
+            .font(.sans(Size.small, relativeTo: .subheadline, face: .emphasis))
             .foregroundStyle(color)
             .padding(.top, Size.unit * 3)
             .padding(.bottom, Size.unit)

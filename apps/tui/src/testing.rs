@@ -520,6 +520,16 @@ fn thread_line(machine: Machine, said: &ThreadSaid, streams: &ThreadStreams) -> 
     })
 }
 
+/// The outline of the thread as the stand-in daemon says it, on the stream the app last asked for it on.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OutlineSaid(pub Thread);
+
+fn outline_lines(machine: Machine, OutlineSaid(thread): &OutlineSaid) -> Vec<DaemonLine> {
+    let asks = |asked: &ClientMessage| matches!(asked, ClientMessage::Outline(asked) if asked.thread == thread.id);
+    let replied = oldest(machine, asks).map(|request| lithium_testing::reply(request, Ok(())));
+    replied.into_iter().chain([on_stream(machine, asks, &thread.outline())]).collect()
+}
+
 /// Of the requests still unanswered on the machine, the oldest that `is` says is the one, which is then answered.
 fn oldest(machine: Machine, is: impl Fn(&ClientMessage) -> bool) -> Option<RequestId> {
     UNANSWERED.with_borrow_mut(|unanswered| {
@@ -581,6 +591,12 @@ pub(crate) fn heard_through(app: &App, inbox: &Inbox, take: impl Fn(&App) + Clon
     let (said, of) = (say(), streams.clone());
     on_machine(app, move |app, machine, of_thread: &ThreadSaid| {
         if let Some(line) = thread_line(machine, of_thread, &of) {
+            said(app, machine, line);
+        }
+    });
+    let said = say();
+    on_machine(app, move |app, machine, outline: &OutlineSaid| {
+        for line in outline_lines(machine, outline) {
             said(app, machine, line);
         }
     });
