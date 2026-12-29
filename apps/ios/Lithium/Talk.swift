@@ -162,45 +162,22 @@ struct Talk: View {
     /// The line of what the agent is doing keeps its room where it has nothing to say, so that nothing moves as it does.
     private var foot: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let asks = showing.around?.asks {
-                InRoom { Asking(asks: asks) }.padding(.top, Size.unit * 2)
-            }
             Activity(doing: showing.around?.activity, stops: showing.box?.stop, stop: showing.stop)
                 .layoutPriority(1)
             if showing.around?.writes == true {
-                Writing(showing: showing).layoutPriority(1)
+                if let asks = showing.asks, let request = asks.request, let asked = request.asked {
+                    Answering(asks: asks, request: request, asked: asked).id(request.number)
+                } else {
+                    if let asks = showing.asks, let request = asks.request {
+                        InRoom { Waits(request: request) { asks.review() } }.padding(.bottom, Size.unit * 2)
+                    }
+                    Writing(showing: showing).layoutPriority(1)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, Size.reading)
         .overlay(alignment: .top) { Color(look.tones.line).frame(height: Size.hairline) }
-    }
-}
-
-/// What waits for an answer, and where it is answered.
-private struct Asking: View {
-    @Environment(\.look) private var look
-    let asks: Asks
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Size.unit * 2) {
-            Icon(name: "Asking", color: Color(look.palette.warning)).alignmentGuide(.firstTextBaseline) {
-                $0.height * 0.8
-            }
-            VStack(alignment: .leading, spacing: Size.unit / 2) {
-                Text(asks.said)
-                    .font(.sans(Size.step, relativeTo: .subheadline))
-                    .foregroundStyle(Color(look.palette.foreground))
-                    .lineLimit(3)
-                Text(asks.how)
-                    .font(.sans(Size.small, relativeTo: .footnote))
-                    .foregroundStyle(Color(look.palette.muted))
-            }
-        }
-        .padding(Size.unit * 3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .modifier(InBlock(ground: look.tones.field, edge: Color(look.palette.warning)))
-        .accessibilityElement(children: .combine)
     }
 }
 

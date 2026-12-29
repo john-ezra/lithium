@@ -9,8 +9,8 @@ import XCTest
 /// `LITHIUM_READ` names a seeded thread with a reply not yet read, whose agent worked before it answered: it opens, its
 /// work unfolds, and once the daemon has it read, bin/check-ios sends it `LITHIUM_SENT` from another interface, which
 /// appears with its answer. Back on the list the thread is no longer marked. The run then writes there itself: it sends a
-/// message and sees the reply, joins a turn that goes on until it is told something, stops another, and finds the words it
-/// left in the box when it comes back to them.
+/// message and sees the reply, joins a turn that goes on until it is told something, stops another, allows what the agent
+/// asks leave for, denies it, answers its question, and finds the words it left in the box when it comes back to them.
 /// The new link is in the file `LITHIUM_ANEW` names, which bin/check-ios writes only once the machine lists the phone no
 /// more, as forgetting tells it to. The run copies it, as its user would from wherever the link reached the phone.
 final class PairsAndLists: XCTestCase {
@@ -68,6 +68,10 @@ final class PairsAndLists: XCTestCase {
         XCTAssert(app.buttons["Stop"].waitForExistence(timeout: 30), "the turn to stop did not begin")
         app.buttons["Stop"].tap()
         XCTAssert(shown(app, "You interrupted this turn", within: 30), "the turn was not stopped")
+        answer(app, "Pretend to ask leave", with: "Allow once", hearing: "You allowed it once.")
+        answer(app, "Pretend to ask leave", with: "Deny", hearing: "You denied it.")
+        answer(app, "Pretend to ask a question", with: "Good morning", hearing: "You answered: Good morning.")
+        box(app).tap()
         box(app).typeText("Words left behind")
         app.buttons["Back"].tap()
         button(app, read).tap()
@@ -110,6 +114,23 @@ final class PairsAndLists: XCTestCase {
         }
         let comes = XCTNSPredicateExpectation(predicate: under, object: nil)
         return XCTWaiter.wait(for: [comes], timeout: 30) == .completed
+    }
+
+    /// Has the agent ask with `words`, reviews what it asks, taps the answer that says `answer`, and sees the agent go on
+    /// with what it then says.
+    @MainActor
+    private func answer(
+        _ app: XCUIApplication, _ words: String, with answer: String, hearing said: String
+    ) {
+        send(app, words, with: "Send")
+        // A tap right after buttons have changed place is taken as meant for what stood there.
+        XCTAssert(button(app, "waiting ·").waitForExistence(timeout: 30), "nothing asked after \(words)")
+        sleep(1)
+        button(app, "waiting ·").tap()
+        XCTAssert(button(app, answer).waitForExistence(timeout: 10), "\(answer) was not offered")
+        sleep(1)
+        button(app, answer).tap()
+        XCTAssert(shown(app, said, within: 30), "the agent did not go on after \(answer)")
     }
 
     /// Types `words` in the message box and taps the button that says `button`.

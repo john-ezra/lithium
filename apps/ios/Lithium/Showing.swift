@@ -22,6 +22,8 @@ final class Showing: Identifiable {
 
     private(set) var lines: [Line] = []
     private(set) var around: Around?
+    /// What asks in it.
+    private(set) var asks: Asks?
     /// Where the conversation is scrolled to.
     var position = ScrollPosition(idType: RowId.self, edge: .bottom)
     /// Whether what is added at its end is followed, as it is while its reader is there.
@@ -46,8 +48,10 @@ final class Showing: Identifiable {
     @ObservationIgnored private var counting: Task<Void, Never>?
 
     init(_ thread: ThreadAt, in session: Session) {
-        conversation = session.open(
+        let conversation = session.open(
             thread: thread, listener: Relay { [weak self] in Task { @MainActor in self?.changed() } })
+        self.conversation = conversation
+        asks = Asks(conversation)
         changed()
     }
 
@@ -66,7 +70,7 @@ final class Showing: Identifiable {
 
     /// Sends what the box holds, and shows it on its way at the end of the conversation.
     func send(queued: Bool) {
-        guard conversation?.send(text: text, queued: queued) == true else { return }
+        guard asks?.settling != true, conversation?.send(text: text, queued: queued) == true else { return }
         text = ""
         followBox()
         followEnd()
@@ -133,6 +137,7 @@ final class Showing: Identifiable {
     private func changed() {
         followBox()
         stale = true
+        asks?.follow()
         guard !asking, let conversation else { return }
         asking = true
         counting?.cancel()

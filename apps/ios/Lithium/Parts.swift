@@ -54,16 +54,34 @@ struct InBlock: ViewModifier {
     }
 }
 
-/// Something said over the message box, which scrolls where it is taller than the room it has, as at the largest text
-/// sizes with the keyboard up, so that the box stays in sight.
+/// Something over the message box or in its place, no higher than it takes, which scrolls where it is taller than the room
+/// it has or than `atMost`, as at the largest text sizes with the keyboard up, so that what stands under it stays in sight.
+///
+/// It is one view either way. Offered as two to choose from, SwiftUI made the one that scrolls only as it was first
+/// needed, on a thread of its own while something moved, and what the app draws there ends it.
 struct InRoom<Content: View>: View {
+    var atMost = CGFloat.infinity
     @ViewBuilder let content: Content
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            content
-            ScrollView { content }
+        AtMost(height: atMost) {
+            ScrollView { content }.scrollBounceBehavior(.basedOnSize)
         }
+    }
+}
+
+/// Its one part, as high as what it holds and no higher than `height` or the room there is.
+private struct AtMost: Layout {
+    let height: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let part = subviews.first else { return .zero }
+        let whole = part.sizeThatFits(.init(width: proposal.width, height: nil))
+        return CGSize(width: whole.width, height: min(whole.height, height, proposal.height ?? .infinity))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: .init(bounds.size))
     }
 }
 
