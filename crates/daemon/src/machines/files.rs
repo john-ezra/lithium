@@ -2,18 +2,20 @@
 //! left as it is. Keys are X25519's, in lowercase hexadecimal. `group.json` keeps the roster in the order this daemon
 //! came to know each machine.
 
-use super::noise::{PrivateKey, PublicKey};
+use super::noise::{PrivateKey, hex, parse_hex};
+use super::phones::Kept;
 use super::roster::Roster;
 use lithium_protocol::machines::{MachineKind, ReachableBy};
 use lithium_protocol::{decode, encode};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
 
 pub(super) const KEY: &str = "key";
 pub(super) const GROUP: &str = "group.json";
 pub(super) const REACHABLE: &str = "reachable.json";
+const PHONES: &str = "phones.json";
 
 const VERSION: u32 = 1;
 // Earlier daemons cannot preserve hub membership.
@@ -108,6 +110,24 @@ pub(super) fn write_group(directory: &Path, roster: &Roster) -> io::Result<()> {
     crate::store::replace(&directory.join(GROUP), &encode(&file))
 }
 
+/// Apart from the group's file, since a phone belongs to this machine alone.
+#[derive(Serialize, Deserialize)]
+struct PhonesFile {
+    format: String,
+    version: u32,
+    #[serde(flatten)]
+    kept: Kept,
+}
+
+pub(super) fn read_phones(directory: &Path) -> io::Result<Kept> {
+    Ok(read::<PhonesFile>(directory, PHONES, "lithium-phones")?.map(|file| file.kept).unwrap_or_default())
+}
+
+pub(super) fn write_phones(directory: &Path, kept: &Kept) -> io::Result<()> {
+    let file = PhonesFile { format: "lithium-phones".to_owned(), version: VERSION, kept: kept.clone() };
+    crate::store::replace(&directory.join(PHONES), &encode(&file))
+}
+
 /// What a machine keeps of itself: its kind, and how a machine proves itself when it pairs with this one, which is
 /// `None` until it is set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -172,32 +192,4 @@ pub(super) fn write_reachable(directory: &Path, own: Own) -> io::Result<()> {
     let format = "lithium-reachable".to_owned();
     let file = ReachableFile { format, version: REACHABLE_VERSION, kind: own.kind, by: own.by, lan: own.lan };
     crate::store::replace(&directory.join(REACHABLE), &encode(&file))
-}
-
-pub(super) fn hex(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn parse_hex(text: &str) -> Option<[u8; 32]> {
-    if text.len() != 64 || !text.bytes().all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    let mut bytes = [0; 32];
-    for (byte, at) in bytes.iter_mut().zip((0..64).step_by(2)) {
-        *byte = u8::from_str_radix(&text[at..at + 2], 16).ok()?;
-    }
-    Some(bytes)
-}
-
-impl Serialize for PublicKey {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex(&self.0))
-    }
-}
-
-impl<'de> Deserialize<'de> for PublicKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        parse_hex(&text).map(Self).ok_or_else(|| serde::de::Error::custom("not a key"))
-    }
 }

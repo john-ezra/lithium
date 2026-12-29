@@ -3,7 +3,7 @@
 
 use super::hub::Authority;
 use super::noise::PublicKey;
-use super::{Machines, files, lock, since_epoch};
+use super::{Machines, lock, since_epoch};
 use lithium_protocol::activity::ThreadActivity;
 use lithium_protocol::machines::{GroupPreview, MachineKind, RECOVERED_REMOVAL, latest_group_time};
 use lithium_protocol::{Favorites, MemberId, Task, ThreadSummary};
@@ -184,14 +184,6 @@ pub(super) struct Shared {
     notice: BTreeSet<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Favorites::is_empty")]
     pub favorites: Favorites,
-}
-
-/// A local alias is private and may point to a different member on the receiver.
-impl PublicKey {
-    pub(super) fn member_id(self) -> MemberId {
-        let hash = Sha256::new().chain_update(b"lithium child owner").chain_update(self.0).finalize();
-        MemberId(files::hex(&hash.into()))
-    }
 }
 
 pub(super) struct ChildOwners(BTreeMap<String, (MemberId, String)>);

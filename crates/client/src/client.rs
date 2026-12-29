@@ -34,14 +34,14 @@ mod thread;
 mod usage;
 
 use crate::daemons::{Daemons, NotChanged, NotReopened, NotSent, Shown};
-use crate::link::{Disconnected, Outage};
+use crate::link::{Disconnected, Outage, Route};
 use crate::machine::{Machine, ThreadAt};
+use crate::phone::{PairedDaemon, Remote};
 use crate::reopen::Typed;
 use crate::response::Response;
 use crate::unsent::Draft;
 use lithium_protocol::{ItemId, SendId, Thread, ThreadId};
 use owner::{Owner, Post, Published, Sent};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
@@ -221,12 +221,34 @@ impl Client {
         observer: Box<dyn Observer>,
         typed: Typed,
     ) -> Result<Self, StartFailed> {
+        Self::through(Route::from(&socket), on, observer, typed)
+    }
+
+    /// As [`Client::start`], on a phone: links to the daemon it is `paired` with, which stands in everywhere for this
+    /// machine's own, over one connection. Fails with [`Outage::Removed`] where that machine's user removed the phone.
+    pub fn start_paired(
+        paired: PairedDaemon,
+        on: Option<String>,
+        observer: Box<dyn Observer>,
+        typed: Typed,
+    ) -> Result<Self, StartFailed> {
+        let refused = |reason| StartFailed { reason, outage: Outage::Refused };
+        let remote = Remote::try_from(paired).map_err(refused)?;
+        Self::through(Route::from(remote), on, observer, typed)
+    }
+
+    fn through(
+        route: Route,
+        on: Option<String>,
+        observer: Box<dyn Observer>,
+        typed: Typed,
+    ) -> Result<Self, StartFailed> {
         let (posts, taken) = mpsc::channel();
         let published = Arc::new(Mutex::default());
         let (started, starting) = mpsc::sync_channel(1);
         let owner = std::thread::Builder::new().name("lithium-client".to_owned()).spawn({
             let (posts, published) = (posts.clone(), published.clone());
-            move || match owner::start(PathBuf::from(socket), on, observer, typed, posts, published) {
+            move || match owner::start(route, on, observer, typed, posts, published) {
                 Ok(owner) => {
                     _ = started.send(Ok(()));
                     owner.run(&taken);

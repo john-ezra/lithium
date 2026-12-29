@@ -1,11 +1,10 @@
 //! After both machines have proved their identities, exactly one side asks its hub
 //! to admit the other. The invitation is sent over that same authenticated channel.
 use super::approval::Invitation;
-use super::exchange::{self, send};
 use super::hub::{Candidate, Change};
-use super::noise::PublicKey;
+use super::noise::{self, PublicKey, send};
 use super::roster::{MemberName, Roster, Shared};
-use super::{Machines, PAIRED_WITHIN, link, named, review, said};
+use super::{Machines, PAIRED_WITHIN, dial, named, review, said};
 use lithium_protocol::machines::{GroupPreview, MachineKind};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -17,7 +16,7 @@ const ANSWERED_WITHIN: Duration = Duration::from_secs(5);
 pub(super) async fn connect(address: SocketAddr) -> Result<TcpStream, String> {
     let why = match tokio::time::timeout(ANSWERED_WITHIN, TcpStream::connect(address)).await {
         Ok(Ok(stream)) => {
-            link::send_at_once(&stream);
+            dial::send_at_once(&stream);
             return Ok(stream);
         }
         Ok(Err(error)) => error.to_string(),
@@ -61,7 +60,7 @@ async fn receive<T: for<'de> Deserialize<'de>>(
     stream: &mut TcpStream,
     transport: &mut snow::TransportState,
 ) -> std::io::Result<Option<T>> {
-    tokio::time::timeout(PAIRED_WITHIN, exchange::receive(stream, transport)).await?
+    tokio::time::timeout(PAIRED_WITHIN, noise::receive(stream, transport)).await?
 }
 
 async fn approved_role(
@@ -82,7 +81,7 @@ async fn approved_role(
             tokio::select! {
                 biased;
                 _ = cancelled => return Err("Pairing cancelled.".into()),
-                decision = exchange::receive::<Result<MachineKind, String>>(stream, transport) => {
+                decision = noise::receive::<Result<MachineKind, String>>(stream, transport) => {
                     decision.map_err(said)?.ok_or("Pairing interrupted.")??
                 }
             }

@@ -2,7 +2,7 @@
 //! whether a daemon is running, use Link directly.
 
 use crate::client::StartFailed;
-use crate::link::{Disconnected, Link, Outage};
+use crate::link::{Disconnected, Link, Outage, Route};
 use crate::local::{Home, home, local_socket_path, started_as};
 use lithium_protocol::{ON_OPEN, lock_userdata};
 use lithium_update::command_name;
@@ -21,12 +21,13 @@ pub(crate) fn absent(error: &io::Error) -> bool {
 
 /// Both apps wait for their first link away from the drawing thread. The socket is local even when opening a
 /// linked machine: it is this machine's daemon that makes the link to the other one.
-pub fn connect(runtime: &Runtime, socket: &Path, on: Option<&str>) -> Result<Link, StartFailed> {
-    let reach = || runtime.block_on(Link::reach_told(socket, on));
+/// A phone starts none, since the daemon it is paired with is not on it.
+pub fn connect(runtime: &Runtime, route: &Route, on: Option<&str>) -> Result<Link, StartFailed> {
+    let reach = || runtime.block_on(Link::reach_told(route, on));
     let refused = |(Disconnected { reason, outage }, _)| StartFailed { reason, outage };
     let failed = |reason: String| StartFailed { reason, outage: Outage::Refused };
     match reach() {
-        Err((_, true)) if socket == local_socket_path() => {}
+        Err((_, true)) if route.socket() == Some(&local_socket_path()) => {}
         result => return result.map_err(refused),
     }
     // Serialize opens until one daemon answers. Its own lock on the store still protects against a manual start.

@@ -2,17 +2,17 @@
 //! of work links.
 
 use super::catalogue;
+use super::dial::{self, Fault, LINKED_WITHIN};
 use super::hub::{Change, Operation};
 use super::library::Packet;
-use super::link::{self, Fault, LINKED_WITHIN, StandingLink};
+use super::link::StandingLink;
 use super::management::{self, Managed, Management, Route};
-use super::noise::{self, PrivateKey, PublicKey, read_frame};
+use super::noise::{PrivateKey, PublicKey, receive, send};
 use super::presence::Snapshot;
 use super::roster::{Roster, Shared};
 use super::{Machines, NOT_A_MEMBER, lock};
 use crate::linear;
 use lithium_protocol::machines::{ANSWERED_WITHIN, GROUP, MachineKind, PairingRequest, ReleaseAction, ReleaseStatus};
-use lithium_protocol::{decode, encode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -829,7 +829,7 @@ pub(super) async fn ask_direct(
     addresses: Vec<SocketAddr>,
     request: &Request,
 ) -> Result<Answer, ExchangeFailure> {
-    let (_, mut connection) = link::dial_any(&addresses, None, |stream| Connection::open(stream, own, key)).await?;
+    let (_, mut connection) = dial::dial_any(&addresses, None, |stream| Connection::open(stream, own, key)).await?;
     let answer = connection.ask(request).await;
     connection.close().await;
     answer
@@ -837,7 +837,7 @@ pub(super) async fn ask_direct(
 
 impl Connection {
     async fn open(stream: TcpStream, own: &PrivateKey, key: &PublicKey) -> Result<Self, Fault> {
-        let (stream, transport) = link::handshake(GROUP, stream, own, key).await?;
+        let (stream, transport) = dial::handshake(GROUP, stream, own, key).await?;
         Ok(Self { stream, transport })
     }
 
@@ -874,45 +874,4 @@ pub(super) struct GroupConnection {
     stream: TcpStream,
     transport: snow::TransportState,
     caller: PublicKey,
-}
-
-pub(super) async fn send(
-    stream: &mut TcpStream,
-    transport: &mut snow::TransportState,
-    message: &impl Serialize,
-) -> io::Result<()> {
-    let bytes = encode(message);
-    // JSON contains no raw zero. Prefix only nonfinal chunks so short messages keep their wire format.
-    let mut rest = bytes.as_slice();
-    while rest.len() > 65519 {
-        let (chunk, tail) = rest.split_at(60000);
-        let mut frame = Vec::with_capacity(chunk.len() + 1);
-        frame.push(0);
-        frame.extend_from_slice(chunk);
-        noise::write_transport(stream, transport, &frame).await?;
-        rest = tail;
-    }
-    noise::write_transport(stream, transport, rest).await
-}
-
-/// `None` where it is not a `T`, as a request of a later Lithium.
-pub(super) async fn receive<T: for<'de> Deserialize<'de>>(
-    stream: &mut TcpStream,
-    transport: &mut snow::TransportState,
-) -> io::Result<Option<T>> {
-    let mut plain = Vec::new();
-    loop {
-        let next = noise::open(transport, &read_frame(stream, usize::from(u16::MAX)).await?)?;
-        if plain.len() + next.len() > 32 * 1024 * 1024 {
-            return Err(io::Error::other("Group message too large."));
-        }
-        if let Some(part) = next.strip_prefix(&[0]) {
-            plain.extend_from_slice(part);
-        } else {
-            plain.extend(next);
-            break;
-        }
-    }
-    let text = std::str::from_utf8(&plain).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8 text"))?;
-    Ok(decode(text).ok())
 }

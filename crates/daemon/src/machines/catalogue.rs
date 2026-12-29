@@ -126,7 +126,7 @@ fn metadata(thread: &ThreadSummary) -> ThreadSummary {
 }
 
 fn filename(owner: PublicKey) -> String {
-    format!("catalogue-{}.json", files::hex(&owner.0))
+    format!("catalogue-{}.json", super::noise::hex(&owner.0))
 }
 
 impl Catalogue {

@@ -2,6 +2,7 @@
 //! so replies come as each is ready; `dispatch` says, for each kind of request, how it is carried out and replied to.
 //! A request that opens a stream is replied to like any other, and its stream's lines follow under the same id.
 
+mod caller;
 mod dispatch;
 mod follows;
 mod login;
@@ -10,15 +11,16 @@ mod threads;
 
 use crate::daemon::Daemon;
 use crate::delegation::remote;
-use crate::machines::{MachinesReply, carry};
+use crate::machines::{Channel, MachinesReply, carry};
 use crate::terminal::{PrivateInput, TerminalFollower};
 use crate::thread::Thread;
+pub use caller::Caller;
 use lithium_protocol::machines::{ConnectionHello, MachinesAnswer, MachinesHello, PAIRING_WAIT};
 use lithium_protocol::{
     ClientLine, ClientMessage, DaemonLine, DecodeError, Failure, Hello, Replied, Replies, RequestId, SendId,
     TerminalNumber, ThreadId, decode, encode,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
@@ -31,22 +33,14 @@ use tokio::task::JoinSet;
 /// Beyond this a slow client falls behind in what each of its streams follows, and is later sent it whole.
 const MESSAGES_IN_FLIGHT: usize = 16;
 
-pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
-    served(stream, daemon, false).await
-}
-
-pub async fn serve_linked(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>) -> io::Result<()> {
-    served(stream, daemon, true).await
-}
-
-async fn served(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, linked: bool) -> io::Result<()> {
-    match exchange(stream, daemon, linked).await {
+pub async fn serve(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, caller: Caller) -> io::Result<()> {
+    match exchange(stream, daemon, caller).await {
         Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => Ok(()),
         result => result,
     }
 }
 
-async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, linked: bool) -> io::Result<()> {
+async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, caller: Caller) -> io::Result<()> {
     let (reader, writer) = tokio::io::split(stream);
     let mut lines = Lines::new(reader);
     let mut writer = Writer { half: writer };
@@ -59,12 +53,14 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
         ConnectionHello::Threads(hello) if hello.is_compatible() => {}
         ConnectionHello::Threads(_) => return Ok(()),
         // A link is made only for a client of this machine's own.
-        ConnectionHello::Machines(_) if linked => return Ok(()),
-        ConnectionHello::Machines(hello) => return machines(lines, writer, hello, daemon).await,
+        ConnectionHello::Machines(_) if caller.is_linked() => return Ok(()),
+        ConnectionHello::Machines(hello) => return machines(lines, writer, hello, daemon, caller).await,
+        // An agent's own.
+        ConnectionHello::Tools(_) if caller == Caller::Phone => return Ok(()),
         ConnectionHello::Tools(hello) => return crate::tools::serve(hello, lines, writer, daemon).await,
     }
 
-    let mut connection = Connection::new(daemon, linked, writer);
+    let mut connection = Connection::new(daemon, caller, writer);
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -90,7 +86,7 @@ async fn exchange(stream: impl AsyncRead + AsyncWrite, daemon: &Arc<Daemon>, lin
 /// lines. Dropped with the client, it stops following and stops reading, and cuts short nothing that runs on its own.
 struct Connection<'d, W> {
     daemon: &'d Arc<Daemon>,
-    linked: bool,
+    caller: Caller,
     writer: Writer<W>,
     /// What the connection's tasks have to write, in the order they have it.
     outbox: mpsc::Sender<DaemonLine>,
@@ -145,12 +141,12 @@ impl Replying {
 }
 
 impl<'d, W> Connection<'d, W> {
-    fn new(daemon: &'d Arc<Daemon>, linked: bool, writer: Writer<W>) -> Self {
+    fn new(daemon: &'d Arc<Daemon>, caller: Caller, writer: Writer<W>) -> Self {
         let (outbox, queue) = mpsc::channel(MESSAGES_IN_FLIGHT);
         let (starts, started) = mpsc::unbounded_channel();
         Self {
             daemon,
-            linked,
+            caller,
             writer,
             outbox,
             queue,
@@ -186,6 +182,9 @@ impl<'d, W> Connection<'d, W> {
 impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     /// The one place a request's reply is sent from, or handed to what sends it once it is ready.
     async fn take(&mut self, request: RequestId, message: ClientMessage) -> io::Result<()> {
+        if let Err(refused) = self.caller.may_send(&message) {
+            return self.writer.send(&DaemonLine::Reply(Replied::refused(request, refused))).await;
+        }
         match self.dispatch(request, message).await? {
             Replying::Now(replied) => self.writer.send(&DaemonLine::Reply(replied)).await?,
             Replying::Read(reading) => {
@@ -206,7 +205,7 @@ impl<W: AsyncWrite + Unpin> Connection<'_, W> {
     }
 
     fn thread_feed(&self, thread: Arc<Thread>) -> Result<ThreadFeed, Failure> {
-        ThreadFeed::of(thread, self.linked.then(|| self.daemon.machines.clone()))
+        ThreadFeed::of(thread, self.caller.is_linked().then(|| self.daemon.machines.clone()))
     }
 
     /// A thread deleted between its start and its stream's opening is started afresh, as a start sent again is.
@@ -247,6 +246,7 @@ async fn machines(
     mut writer: Writer<impl AsyncWrite + Unpin>,
     hello: MachinesHello,
     daemon: &Daemon,
+    caller: Caller,
 ) -> io::Result<()> {
     writer.send(&MachinesHello::current()).await?;
     if !hello.is_compatible() && !hello.can_recover() {
@@ -256,6 +256,10 @@ async fn machines(
         let request = decode(&line).map_err(|error| unreadable(lines.number, error))?;
         if !hello.accepts(&request) {
             return Ok(());
+        }
+        if let Err(reason) = caller.may_ask(&request) {
+            writer.send(&MachinesAnswer::Refused { reason }).await?;
+            continue;
         }
         let telling = async |machine: &str| remote::tell_to_stop(daemon, machine).await;
         let reply = if request.waits_for_approval() {
@@ -291,11 +295,66 @@ async fn machines(
             MachinesReply::Said(answer) => writer.send(&answer).await?,
             MachinesReply::Linked(channel) => {
                 writer.send(&MachinesAnswer::Done).await?;
+                if caller == Caller::Phone {
+                    return carry_phone(channel, lines, writer).await;
+                }
                 return carry(channel, lines.reader, writer.half).await;
             }
         }
     }
     Ok(())
+}
+
+/// As [`carry`], for a phone. The other machine takes what comes over the link as this machine's own, so what a phone
+/// may not ask of it is refused here, and never reaches it.
+async fn carry_phone(
+    channel: Channel,
+    mut lines: Lines<impl AsyncRead + Unpin>,
+    mut writer: Writer<impl AsyncWrite + Unpin>,
+) -> io::Result<()> {
+    let (from, mut to) = tokio::io::split(channel.stream);
+    let (refuse, mut refused) = mpsc::channel(MESSAGES_IN_FLIGHT);
+    let sending = async {
+        let Some(hello) = lines.next_line().await? else { return to.shutdown().await };
+        // A request of another protocol could not be told apart.
+        match decode::<ConnectionHello>(&hello).map_err(|error| unreadable(lines.number, error))? {
+            ConnectionHello::Threads(hello) if hello.is_compatible() => {}
+            _ => return to.shutdown().await,
+        }
+        to.write_all(format!("{hello}\n").as_bytes()).await?;
+        while let Some(line) = lines.next_line().await? {
+            let RequestLine { id } = decode(&line).map_err(|error| unreadable(lines.number, error))?;
+            // One this daemon does not know is refused as well, since it cannot tell what it asks.
+            let may = decode::<ClientLine>(&line)
+                .map_err(|_| Failure::refused("Update Lithium on the machine this phone is paired with to do this."))
+                .and_then(|line| Caller::Phone.may_send(&line.message));
+            match may {
+                Ok(()) => to.write_all(format!("{line}\n").as_bytes()).await?,
+                // Fails only once the phone has gone.
+                Err(failure) => drop(refuse.send(Replied::refused(id, failure)).await),
+            }
+        }
+        to.shutdown().await
+    };
+    let receiving = async {
+        let mut lines = Lines::new(from);
+        loop {
+            tokio::select! {
+                line = lines.next_line() => match line? {
+                    Some(line) => writer.half.write_all(format!("{line}\n").as_bytes()).await?,
+                    None => return writer.half.shutdown().await,
+                },
+                Some(replied) = refused.recv() => writer.send(&DaemonLine::Reply(replied)).await?,
+            }
+        }
+    };
+    tokio::try_join!(sending, receiving).map(|_| ())
+}
+
+/// All that must be read of a request to answer it.
+#[derive(Deserialize)]
+struct RequestLine {
+    id: RequestId,
 }
 
 /// Each line is a request only once its newline has come.
@@ -371,7 +430,7 @@ mod tests {
         let (reader, mut writer) = tokio::io::split(client);
         let mut lines = BufReader::new(reader).lines();
         // Polled only here, so that nothing of the connection runs but where the test says.
-        let mut serving = std::pin::pin!(serve(served, &daemon));
+        let mut serving = std::pin::pin!(serve(served, &daemon, Caller::Local));
         writer.write_all(&encode(&Hello::current())).await.unwrap();
         assert!(next(serving.as_mut(), &mut lines).await.is_err(), "the daemon's hello is not a message");
         // As another client starts it.
@@ -474,7 +533,7 @@ mod tests {
                 }
                 answers
             };
-            let (served, answers) = tokio::join!(serve(served, &daemon), client);
+            let (served, answers) = tokio::join!(serve(served, &daemon, Caller::Local), client);
 
             assert_eq!((daemon.list().0.len(), answers), (usize::from(ended), usize::from(ended)), "ended: {ended}");
             let cut = served.map_err(|error| error.to_string());
@@ -502,7 +561,8 @@ mod tests {
             writer.write_all(hello.as_bytes()).await.unwrap();
             drop(writer);
             let mut discarded = tokio::io::sink();
-            let (failed, _) = tokio::join!(serve(served, &daemon), tokio::io::copy(&mut reader, &mut discarded));
+            let (failed, _) =
+                tokio::join!(serve(served, &daemon, Caller::Local), tokio::io::copy(&mut reader, &mut discarded));
 
             let error = failed.expect_err("the line was taken");
 

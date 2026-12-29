@@ -453,7 +453,7 @@ async fn an_unconfirmed_link_does_not_record_a_visit() {
     assert_eq!(caller.pair("Desk", address, &code).await, MachinesAnswer::Done);
     let socket = TcpStream::connect(address).await.unwrap();
     let (mut stream, _transport) =
-        link::handshake(LINK, socket, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
+        dial::handshake(LINK, socket, &caller.machines.key().unwrap(), &target.machines.key().unwrap().public())
             .await
             .map_err(|_| "handshake failed")
             .unwrap();
@@ -620,20 +620,14 @@ async fn a_demoted_machine_loses_its_existing_work_link_and_cannot_open_another(
     // A Worker keeps a connection to the hub, to take work on. Open a stream on one by hand, so that nothing asks
     // the caller to enforce its new role.
     let socket = TcpStream::connect(address).await.unwrap();
-    let (mut socket, mut transport) = link::handshake(LINK, socket, &caller.machines.key().unwrap(), &hub_key)
+    let (mut socket, mut transport) = dial::handshake(LINK, socket, &caller.machines.key().unwrap(), &hub_key)
         .await
         .map_err(|_| "handshake")
         .unwrap();
     noise::write_transport(&mut socket, &mut transport, &[]).await.unwrap();
     assert_eq!(noise::read_transport(&mut socket, &mut transport, HANDSHAKE_FRAME).await.unwrap(), [READY]);
     let (streams, driver) = Streams::pair(true);
-    let (network, wire) = tokio::io::duplex(64 * 1024);
-    let carrying = tokio::spawn(async move {
-        tokio::select! {
-            _ = driver.run(wire, |_| Ok(())) => {}
-            _ = link::transport(socket, transport, network) => {}
-        }
-    });
+    let carrying = tokio::spawn(streams::carry(driver, (socket, transport), |_| Ok(())));
     streams.open().await.unwrap().write_u8(THREADS).await.unwrap();
     let mut reopened = links.recv().await.unwrap();
     assert_eq!(reopened.admitted(&hub.machines).await.unwrap(), None);

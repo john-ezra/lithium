@@ -1,0 +1,179 @@
+//! The phones that work through this daemon. A phone is no member: it has no kind and no place in the roster, and the
+//! hub is not told of it. This machine alone pairs it, keeps its key and removes it.
+
+use super::link::Channel;
+use super::noise::{PublicKey, receive, send, write_transport};
+use super::streams::{Streams, carry};
+use super::{Admits, Code, Machines, files, lock, named, said, since_epoch};
+use lithium_protocol::machines::{GRANTED, MachinesAnswer, PHONE, PHONE_PAIRING, PairedPhone, REFUSED, name_fault};
+use lithium_remote::phone::{Introduced, Introduction, Welcome};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::SystemTime;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+const TAKEN: &str = "a paired phone already has that name: remove it with lithium pair --forget-phone, or use another";
+
+const NO_SUCH_PHONE: &str = "no paired phone has that name: lithium pair --phones lists them";
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Kept {
+    phones: Vec<Phone>,
+    /// So that a phone removed while it was away is told so when it next calls, and stops trying.
+    #[serde(default)]
+    removed: BTreeSet<PublicKey>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Phone {
+    #[serde(flatten)]
+    shown: PairedPhone,
+    key: PublicKey,
+}
+
+impl Kept {
+    fn holds(&self, key: PublicKey) -> bool {
+        self.phones.iter().any(|phone| phone.key == key)
+    }
+
+    fn named(&self, name: &str) -> Option<usize> {
+        self.phones.iter().position(|phone| phone.shown.name == name)
+    }
+}
+
+/// What `phones.json` holds. Each phone's connection watches it, and ends once the phone is not in it.
+pub(super) struct Phones(watch::Sender<Kept>);
+
+impl Phones {
+    pub(super) fn load(directory: &Path) -> Self {
+        let kept = files::read_phones(directory).unwrap_or_else(|error| {
+            eprintln!("lithiumd: cannot read the paired phones, so none can connect: {error}");
+            Kept::default()
+        });
+        Self(watch::channel(kept).0)
+    }
+}
+
+impl Machines {
+    pub(super) async fn allow_phone(&self, name: Option<String>) -> Result<MachinesAnswer, String> {
+        if let Some(name) = &name {
+            named(name)?;
+            if self.phones.0.borrow().named(name).is_some() {
+                return Err(TAKEN.to_owned());
+            }
+        }
+        lock(&self.codes).retain(|code| !matches!(&code.admits, Admits::Phone { name: other } if *other == name));
+        self.make_code(Admits::Phone { name }).await
+    }
+
+    pub(super) fn listed_phones(&self) -> MachinesAnswer {
+        let phones = self.phones.0.borrow().phones.iter().map(|phone| phone.shown.clone()).collect();
+        MachinesAnswer::Phones { phones }
+    }
+
+    pub(super) fn forget_phone(&self, name: &str) -> Result<MachinesAnswer, String> {
+        self.change_phones(|kept| {
+            let phone = kept.phones.remove(kept.named(name).ok_or(NO_SUCH_PHONE)?);
+            kept.removed.insert(phone.key);
+            Ok(())
+        })?;
+        Ok(MachinesAnswer::Done)
+    }
+
+    /// Reads the file again first, so that one this daemon could not read is never written over.
+    fn change_phones(&self, change: impl FnOnce(&mut Kept) -> Result<(), String>) -> Result<(), String> {
+        let _writing = lock(&self.writing);
+        let mut kept = files::read_phones(&self.directory).map_err(said)?;
+        change(&mut kept)?;
+        files::write_phones(&self.directory, &kept).map_err(said)?;
+        self.phones.0.send_replace(kept);
+        Ok(())
+    }
+
+    pub(super) async fn pair_phone(&self, mut stream: TcpStream) -> io::Result<()> {
+        let Some((psk, key, mut transport)) = self.proved_code(PHONE_PAIRING, &mut stream).await? else {
+            return Ok(());
+        };
+        let Some(Introduction { name: device }) = receive(&mut stream, &mut transport).await? else { return Ok(()) };
+        if name_fault(&device).is_some() {
+            return Ok(());
+        }
+        let Some(Code { admits: Admits::Phone { name }, .. }) = self.consume_code(&psk) else { return Ok(()) };
+        let name = name.unwrap_or_else(|| device.clone());
+        let answer = match self.keep_phone(name, device, key) {
+            Ok(()) => Introduced::Welcome(Welcome { name: self.name_for_phones(), addresses: self.published() }),
+            Err(reason) => Introduced::Refused { reason },
+        };
+        send(&mut stream, &mut transport, &answer).await?;
+        stream.shutdown().await
+    }
+
+    /// The error is for the phone to show.
+    fn keep_phone(&self, name: String, device: String, key: PublicKey) -> Result<(), String> {
+        let paired = since_epoch(SystemTime::now());
+        let phone = Phone { shown: PairedPhone { name, device, paired }, key };
+        self.change_phones(|kept| match kept.named(&phone.shown.name) {
+            Some(_) => Err(format!(
+                "{} already has a phone called {}. Run lithium pair --phone <name> there to give this one a name of its own.",
+                self.name_for_phones(),
+                phone.shown.name
+            )),
+            None => {
+                kept.phones.push(phone);
+                Ok(())
+            }
+        })
+    }
+
+    /// What the group calls this machine, or in no group what the system does.
+    fn name_for_phones(&self) -> String {
+        let grouped = self.list().ok().and_then(|list| list.local_name);
+        grouped.or_else(system_name).unwrap_or_else(|| "Lithium".to_owned())
+    }
+
+    pub(super) async fn accept_phone(self: &Arc<Self>, stream: TcpStream) -> io::Result<()> {
+        let mut kept = self.phones.0.subscribe();
+        let known = |key: &PublicKey| {
+            let kept = self.phones.0.borrow();
+            kept.holds(*key) || kept.removed.contains(key)
+        };
+        let Some((mut stream, mut transport, key)) = self.accept(PHONE, stream, |_, key| known(key)).await? else {
+            return Ok(());
+        };
+        if !kept.borrow().holds(key) {
+            write_transport(&mut stream, &mut transport, &[REFUSED]).await?;
+            return stream.shutdown().await;
+        }
+        write_transport(&mut stream, &mut transport, &[GRANTED]).await?;
+        let Some(incoming) = self.work.incoming.get().cloned() else { return Ok(()) };
+        // Apart from the listener, which starts over whenever the user changes how this machine is reached.
+        tokio::spawn(async move {
+            // Only the phone opens streams.
+            let (_, driver) = Streams::pair(false);
+            let serve = |stream| {
+                incoming.send(Channel { stream, key, phone: true }).map_err(|_| io::ErrorKind::BrokenPipe.into())
+            };
+            tokio::select! {
+                _ = kept.wait_for(|kept| !kept.holds(key)) => {}
+                () = incoming.closed() => {}
+                _ = carry(driver, (stream, transport), serve) => {}
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Without the domain some systems give with it.
+fn system_name() -> Option<String> {
+    #[cfg(unix)]
+    let whole = rustix::system::uname().nodename().to_str().ok()?.to_owned();
+    #[cfg(windows)]
+    let whole = std::env::var("COMPUTERNAME").ok()?;
+    let name = whole.split('.').next()?;
+    name_fault(name).is_none().then(|| name.to_owned())
+}

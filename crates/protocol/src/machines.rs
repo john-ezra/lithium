@@ -31,6 +31,17 @@
 //!   checks the caller's kind on each request and closes on one that kind may not make, an unknown `type` from a
 //!   Worker included. A full member's request of a `type` the target does not know is answered
 //!   `{"type":"unknown"}`, so that an earlier daemon refuses a later request with nothing changed.
+//! - [`PHONE_PAIRING`]: made as [`PAIRING`] is, keyed by a code made for a phone, which no other kind takes, as this
+//!   one takes no machine's code. The phone then sends its own name, as `{"name":..}`, and the target answers with
+//!   the machine's name and addresses, as `{"type":"welcome","name":..,"addresses":[..]}`, once it keeps the phone's
+//!   key, or `{"type":"refused","reason":..}`, as where another phone has the name this one would be kept under.
+//! - [`PHONE`]: made as a link is, by a phone whose key the target holds. The target's first message is one byte:
+//!   [`GRANTED`], or [`REFUSED`] to a phone its user has removed, after which it closes. Once granted, the phone alone
+//!   opens streams, which are framed and kept alive as a link's are. Each is a client's connection as the local socket
+//!   carries one, except that the target refuses whatever a phone may not ask.
+//!
+//! A phone is no member of the group. It belongs to the one daemon that paired with it, and the hub is not asked about
+//! it or told of it.
 //!
 //! Every kind's first byte changed when the hub began to decide kinds, so that a daemon from before, which would
 //! serve a Worker anything, is sent nothing and takes nothing.
@@ -137,7 +148,9 @@ pub const PAIRING_LINKS: &str = "pairing_links";
 pub const REVIEW_PAIRING: &str = "review_pairing";
 pub const PAIRING_WAIT: &str = "pairing_wait";
 const STOP: &str = "stop_v1";
-pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS, REVIEW_PAIRING, PAIRING_WAIT, STOP];
+/// Takes [`MachinesRequest::AllowPhone`], [`MachinesRequest::Phones`] and [`MachinesRequest::ForgetPhone`].
+pub const PHONES: &str = "phones";
+pub const MACHINE_CAPABILITIES: &[&str] = &[RELEASE, PAIRING_LINKS, REVIEW_PAIRING, PAIRING_WAIT, STOP, PHONES];
 
 /// Sent first by a client to speak the machines protocol, and answered with the daemon's own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,9 +395,27 @@ pub enum MachinesRequest {
     Revoke {
         code: u64,
     },
+    /// A code for a phone, good once and for five minutes, in place of any unused one for a phone of that name.
+    /// With no name, in place of any other unused one with none, and the phone is kept under its own for itself. Answered
+    /// with [`MachinesAnswer::Code`], or with [`MachinesAnswer::Refused`] where a paired phone has the name.
+    AllowPhone {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Answered with [`MachinesAnswer::Phones`].
+    Phones,
+    /// Ends the phone's connection at once. Answered with [`MachinesAnswer::Done`].
+    ForgetPhone {
+        name: String,
+    },
 }
 
 impl MachinesRequest {
+    /// Whether only a daemon that offers [`PHONES`] knows it.
+    pub fn concerns_phones(&self) -> bool {
+        matches!(self, Self::AllowPhone { .. } | Self::Phones | Self::ForgetPhone { .. })
+    }
+
     pub fn waits_for_approval(&self) -> bool {
         matches!(self, Self::PairTailnet { .. }) || matches!(self, Self::ConfirmPairing { plan } if plan.code.is_none())
     }
@@ -478,6 +509,10 @@ pub enum MachinesAnswer {
     Kind {
         machine: Option<String>,
         kind: MachineKind,
+    },
+    /// Those paired with this machine, in the order they were.
+    Phones {
+        phones: Vec<PairedPhone>,
     },
     Done,
     /// In words for the user.
@@ -588,6 +623,17 @@ pub struct UnusedCode {
     pub expires: u64,
 }
 
+/// A phone that works through this machine's daemon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedPhone {
+    /// As the user named it here, or its own name for itself where the user gave none. No other paired phone has it.
+    pub name: String,
+    /// The phone's own name for itself, as it said when it paired.
+    pub device: String,
+    /// Seconds since the Unix epoch.
+    pub paired: u64,
+}
+
 /// A request from a device on this user's Tailscale account. A group shares it only with full members.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRequest {
@@ -683,16 +729,16 @@ pub struct TailnetDevice {
     pub member: Option<String>,
 }
 
-/// No control characters, since it is drawn in a terminal.
+/// Of a machine or a phone. No control characters, since it is drawn in a terminal.
 pub fn name_fault(name: &str) -> Option<&'static str> {
     if name.is_empty() {
-        Some("a machine's name cannot be empty")
+        Some("a name cannot be empty")
     } else if name.chars().count() > 64 {
-        Some("a machine's name is at most 64 characters")
+        Some("a name is at most 64 characters")
     } else if name.chars().any(char::is_control) {
-        Some("a machine's name cannot hold control characters")
+        Some("a name cannot hold control characters")
     } else if name.starts_with(char::is_whitespace) || name.ends_with(char::is_whitespace) {
-        Some("a machine's name cannot begin or end with a space")
+        Some("a name cannot begin or end with a space")
     } else {
         None
     }
@@ -709,6 +755,10 @@ pub const LINK: u8 = 0x52;
 pub const TAILNET_PAIRING: u8 = 0x33;
 
 pub const GROUP: u8 = 0x36;
+
+pub const PHONE_PAIRING: u8 = 0x17;
+
+pub const PHONE: u8 = 0x18;
 
 /// What a daemon from before the hub decided kinds opens a group exchange with. It is read only far enough to name
 /// the member that needs updating.
@@ -750,6 +800,9 @@ const CODE_LENGTH: usize = 26;
 
 const LINK_SCHEME: &str = "lithium://";
 
+/// What a phone's pairing link names where a machine's has its addresses, so that neither is taken for the other.
+const PHONE_LINK: &str = "lithium://phone/";
+
 pub const ADDRESS_FAULT: &str = "the address is not an IP address and a port, as 192.0.2.7:7300 or [2001:db8::7]:7300";
 
 pub fn is_pairing_link(typed: &str) -> bool {
@@ -765,10 +818,30 @@ pub struct PairingLink {
 
 /// The error never holds what was typed, which holds the code.
 pub fn read_pairing_link(typed: &str) -> Result<PairingLink, String> {
-    let carried = typed.trim().strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#'));
-    let Some((addresses, code)) = carried else {
+    let typed = typed.trim();
+    if typed.starts_with(PHONE_LINK) {
+        return Err("this link pairs a phone. Open it on the phone instead".to_owned());
+    }
+    let Some(carried) = typed.strip_prefix(LINK_SCHEME).and_then(|carried| carried.split_once('#')) else {
         return Err("a pairing link is lithium://, addresses between commas, #, and a code".to_owned());
     };
+    read_carried(carried)
+}
+
+/// As [`PairingCode::phone_link`] writes it. The error never holds what was typed, which holds the code.
+pub fn read_phone_link(typed: &str) -> Result<PairingLink, String> {
+    let Some((addresses, code)) = typed.trim().strip_prefix(PHONE_LINK).and_then(|carried| carried.split_once('#'))
+    else {
+        return Err(
+            "this is not a link that pairs a phone. Make one with lithium pair --phone on the machine".to_owned()
+        );
+    };
+    // An app can be handed the address of a link with its brackets escaped, whichever way it was written.
+    let unescaped = |text: &str| text.replace("%5B", "[").replace("%5D", "]").replace("%5b", "[").replace("%5d", "]");
+    read_carried((&unescaped(addresses), code))
+}
+
+fn read_carried((addresses, code): (&str, &str)) -> Result<PairingLink, String> {
     let mut addresses =
         addresses.trim_end_matches('/').split(',').map(|address| address.parse().map_err(|_| ADDRESS_FAULT));
     let address = addresses.next().ok_or(ADDRESS_FAULT)??;
@@ -792,6 +865,14 @@ impl PairingCode {
     pub fn link(&self, addresses: &[SocketAddr]) -> String {
         let addresses: Vec<_> = addresses.iter().map(SocketAddr::to_string).collect();
         format!("{LINK_SCHEME}{}#{}", addresses.join(","), self.written())
+    }
+
+    /// Its addresses follow a host of its own, as `lithium://phone/100.64.0.7:7300,192.168.1.7:7300#ABCDE-...`, since a
+    /// phone opens an app only by what it can read as a URL, whose host cannot hold several addresses.
+    pub fn phone_link(&self, addresses: &[SocketAddr]) -> String {
+        let addresses: Vec<_> =
+            addresses.iter().map(|address| address.to_string().replace('[', "%5B").replace(']', "%5D")).collect();
+        format!("{PHONE_LINK}{}#{}", addresses.join(","), self.written())
     }
 
     pub fn written(&self) -> String {

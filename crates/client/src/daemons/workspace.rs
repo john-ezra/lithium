@@ -224,7 +224,10 @@ impl Daemons {
                 if access_changed {
                     self.suspend(machine);
                 }
-            } else if self.down(machine).is_some_and(|down| matches!(down.outage, Outage::Newer | Outage::Refused)) {
+            } else if self
+                .down(machine)
+                .is_some_and(|down| matches!(down.outage, Outage::Newer | Outage::Refused | Outage::Removed))
+            {
                 self.transport.get_mut().link(machine, &self.machines.name(machine));
                 if access_changed {
                     // A suspended link was removed. The first connection needs a fresh subscription.
