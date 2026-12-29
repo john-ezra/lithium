@@ -1,8 +1,9 @@
 #!/bin/sh
 # Builds what the iPhone app's Xcode project takes from the client library, into apps/ios/target/bridge: the bridge
 # crate for iPhone and for the simulator, packaged as LithiumBridge.xcframework; the Swift side of it, which UniFFI
-# writes from the library itself, in Swift; and the notices the app carries, in Notices. Run it before building the app,
-# and again after a change to the bridge or the crates it is built from. It needs Xcode and rustup's iPhone targets.
+# writes from the library itself, in Swift; the app's icons, in Icons.xcassets; and the notices the app carries, in
+# Notices. Run it before building the app, and again after a change to the bridge or the crates it is built from. It
+# needs Xcode and rustup's iPhone targets.
 # bin/ios-bridge
 set -eu
 cd "$(dirname "$0")/.."
@@ -48,6 +49,52 @@ xcodebuild -create-xcframework -output "$out/LithiumBridge.xcframework" \
     -library target/aarch64-apple-ios/release/liblithium_bridge.a -headers "$work/headers" \
     -library target/aarch64-apple-ios-sim/release/liblithium_bridge.a -headers "$work/headers" > /dev/null
 mv "$work/swift" "$out/Swift"
+
+# The icons are Lucide's, taken from the files of the crate the desktop app takes its own from, at the version and
+# checksum the desktop app's lockfile pins, so that the two draw alike. That crate builds only with GPUI, so it is read
+# here and not built. The marks Lithium draws itself are the desktop app's own files.
+lucide_version=$(sed -n '/^name = "gpui-kit-assets"$/{n;s/^version = "\(.*\)"$/\1/p;}' ../gui/Cargo.lock)
+lucide_sha256=$(sed -n '/^name = "gpui-kit-assets"$/{n;n;n;s/^checksum = "\(.*\)"$/\1/p;}' ../gui/Cargo.lock)
+lucide=target/lucide/gpui-kit-assets-$lucide_version
+if [ ! -f "$lucide/.checksum" ] || [ "$(cat "$lucide/.checksum")" != "$lucide_sha256" ]; then
+    curl --fail --location --silent --show-error --output "$work/assets.crate" \
+        "https://static.crates.io/crates/gpui-kit-assets/gpui-kit-assets-$lucide_version.crate"
+    actual=$(shasum -a 256 "$work/assets.crate" | cut -d ' ' -f 1)
+    if [ "$actual" != "$lucide_sha256" ]; then
+        echo "ios-bridge: gpui-kit-assets $lucide_version has SHA-256 $actual, where the desktop app's lockfile pins $lucide_sha256" >&2
+        exit 1
+    fi
+    rm -rf "$lucide"
+    mkdir -p target/lucide
+    tar -xzf "$work/assets.crate" -C target/lucide "gpui-kit-assets-$lucide_version/assets/icons" \
+        "gpui-kit-assets-$lucide_version/LICENSE-LUCIDE"
+    echo "$lucide_sha256" > "$lucide/.checksum"
+fi
+# Each by the name the app asks for it by, as the desktop app names the same in apps/gui/src/parts/icons.rs, and the
+# file it is drawn from: Lucide's by its name, and Lithium's own under own/.
+catalog=$out/Icons.xcassets
+mkdir -p "$catalog"
+echo '{ "info" : { "author" : "xcode", "version" : 1 } }' > "$catalog/Contents.json"
+for icon in Arc:own/arc Asking:circle-alert Blocked:triangle-alert Deleting:trash Failed:circle-x Folded:chevron-right \
+    Folder:folder More:ellipsis Ring:own/ring Terminal:square-terminal Unfolded:chevron-down \
+    Unknown:circle-question-mark Unread:own/unread Waiting:ellipsis; do
+    name=${icon%%:*} file=${icon#*:}
+    case $file in
+        own/*) from=../gui/src/parts/$file.svg ;;
+        *) from=$lucide/assets/icons/$file.svg ;;
+    esac
+    mkdir "$catalog/$name.imageset"
+    cp "$from" "$catalog/$name.imageset/$name.svg"
+    # Tinted with the color it is drawn in, and kept as lines so that it is sharp at every size text is set at.
+    cat > "$catalog/$name.imageset/Contents.json" <<CONTENTS
+{
+  "images" : [ { "filename" : "$name.svg", "idiom" : "universal" } ],
+  "info" : { "author" : "xcode", "version" : 1 },
+  "properties" : { "preserves-vector-representation" : true, "template-rendering-intent" : "template" }
+}
+CONTENTS
+done
+cp "$lucide/LICENSE-LUCIDE" "$out/Notices/licenses/Lucide"
 
 # The notices of what is in the library, the same crates for both, as bin/package-gui gathers the desktop app's.
 cp "$root/LICENSE.md" "$out/Notices/"

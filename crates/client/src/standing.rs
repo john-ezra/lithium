@@ -73,6 +73,22 @@ impl ThreadStanding {
         }
     }
 
+    /// The mark a list draws for a thread that stands so, with a reply its user has `unseen`: the reply takes the mark
+    /// from work that goes on and from a terminal left open, until it is read, and then the ongoing activity shows
+    /// again.
+    pub fn marked(self, unseen: bool) -> Self {
+        match unseen && (self.turns() || self == Self::TerminalOpen) {
+            true => Self::Done,
+            false => self,
+        }
+    }
+
+    /// Whether a list says it in a word beside the mark, where it has room for words: always of a thread that asks,
+    /// and never of one with nothing to say.
+    pub fn said(self, room: bool) -> bool {
+        self == Self::In(ThreadState::Asking) || (room && self != Self::In(ThreadState::Idle))
+    }
+
     /// Whether its mark changes with the spinner's steps.
     pub fn turns(self) -> bool {
         matches!(self, ThreadStanding::Running | ThreadStanding::In(ThreadState::Working | ThreadState::Waiting))
@@ -127,6 +143,15 @@ const WAITING: [&str; 4] = ["⠁", "⠃", "⠇", "⠇"];
 const WAITING_HOLDS: usize = 4;
 
 pub const SPIN_EVERY: Duration = Duration::from_millis(80);
+
+/// Where an app draws the working mark as an arc that turns, a turn takes ten of the spinner's steps.
+pub const TURN: Duration = SPIN_EVERY.saturating_mul(10);
+
+/// Where an app fades the waiting mark, it fades to [`FAINT`] over sixteen of the spinner's steps, slower than the arc
+/// turns, and comes back as slowly.
+pub const FADE: Duration = SPIN_EVERY.saturating_mul(16);
+
+pub const FAINT: f32 = 0.3;
 
 pub(crate) fn awaited_agents(thread: &Thread, remote: impl Fn(&Task) -> Option<String>) -> Option<String> {
     let first = match thread.awaited_tasks().as_slice() {

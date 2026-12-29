@@ -5,7 +5,7 @@ use super::snapshot::Read;
 use super::{Client, Part, Snapshot, Ticket};
 use crate::daemons::{Daemons, Shown};
 use crate::family::Family;
-use crate::group::GroupKey;
+use crate::group::{self, Group, GroupKey};
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::revision::Revision;
 use crate::thread_list::ThreadList;
@@ -82,6 +82,16 @@ impl Snapshot {
     /// Which projects the listed one is one with, as the daemons last said.
     pub fn group_of(&self, at: ProjectAt) -> Option<GroupKey> {
         self.list.told.groups.get(&at).copied()
+    }
+
+    /// The group the project is listed in: one the daemons have yet to say is one with others is a group of its own.
+    pub fn key_of(&self, at: ProjectAt) -> GroupKey {
+        self.group_of(at).unwrap_or(GroupKey::Own(at))
+    }
+
+    /// Every group of the projects in `list`, which is this snapshot's, in the list's order.
+    pub fn groups<'a>(&self, list: &'a ThreadList) -> Vec<Group<'a>> {
+        group::groups(&list.projects, |at, _| self.key_of(at))
     }
 
     /// Whether any machine has a project to choose.

@@ -32,6 +32,9 @@ pub const UNREACHED: &str = "the daemon could not be reached";
 
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
 
+/// As long as a daemon that is reached takes to say hello, on a network a phone has just woken on.
+const WAKE_WITHIN: Duration = Duration::from_secs(3);
+
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 
 const LONGEST_WAIT: Duration = Duration::from_secs(4);
@@ -271,6 +274,8 @@ pub trait Transport {
     fn ask_machines(&mut self, request: u64, asked: MachinesRequest);
     /// Withdraw a pending Tailscale pairing by closing its dedicated connection.
     fn cancel_pairing(&mut self, _request: u64) {}
+    /// The app is in front again after the system held it still, which can break a connection without a word.
+    fn woke(&mut self) {}
 }
 
 /// Its links run on the runtime it owns, on threads of the runtime's own, which end with it.
@@ -370,6 +375,19 @@ impl Transport for Links {
     fn cancel_pairing(&mut self, request: u64) {
         if let Some(task) = self.pairings.remove(&request) {
             task.abort();
+        }
+    }
+
+    /// Each link waiting to try again tries at once. A phone's links share one connection, which could otherwise look
+    /// healthy until the daemon has been silent for [`lithium_protocol::machines::SILENT_FOR`], so a stream is opened
+    /// on it: one unanswered in [`WAKE_WITHIN`] ends it, and the links make another.
+    fn woke(&mut self) {
+        for link in self.carried.values() {
+            link.refresh.send_replace(());
+        }
+        if self.route.paired_with().is_some() {
+            let route = self.route.clone();
+            self.runtime.spawn(async move { drop(Link::connect_within(&route, WAKE_WITHIN).await) });
         }
     }
 }
@@ -978,7 +996,7 @@ async fn keep(
         }
         tokio::select! {
             () = tokio::time::sleep(waits.take()) => {},
-            changed = refresh.changed(), if on.is_some() => {
+            changed = refresh.changed() => {
                 if changed.is_err() { return; }
                 waits = Backoff::new();
             }

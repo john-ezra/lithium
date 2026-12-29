@@ -8,6 +8,7 @@ use crate::keys_line::{Line, NamedKeys, stacked};
 use lithium_client::keys::guide::{self, Choice, Does, PAUSE, Row};
 use lithium_client::keys::map::About;
 use lithium_client::keys::{Key, Shown as _};
+use lithium_client::listing::NEW_THREAD;
 use opentui::style::Stylize;
 
 /// The widest a list is drawn.
@@ -275,7 +276,7 @@ impl Screen {
                     _ => None,
                 };
                 let titled =
-                    || thread.map_or_else(|| "New thread".to_owned(), |thread| self.list.titled(self.on, &thread));
+                    || thread.map_or_else(|| NEW_THREAD.to_owned(), |thread| self.list.titled(self.on, &thread));
                 Some(child.unwrap_or_else(titled))
             }
         };

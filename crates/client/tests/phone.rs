@@ -15,8 +15,12 @@ use lithium_client::response::machines::MachinesResponse;
 use lithium_client::unsent::DraftOf;
 use lithiumd::ListenAddress;
 use served::{Daemon, Places, WAIT, test_agent};
-use std::sync::Mutex;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 struct Told(Mutex<Sender<Notice>>);
 
@@ -136,5 +140,63 @@ fn a_phone_cannot_administer_the_machine_it_is_paired_with() {
     }
     let kept = on_the_machine(&places, async |link| link.list_machines().await);
     assert!(matches!(&kept, MachinesResponse::Machines { codes, .. } if codes.is_empty()), "{kept:?}");
+    daemon.stop();
+}
+
+/// Carries a phone's connection to the daemon until it is held, then carries nothing and closes nothing, as a network a
+/// phone slept on or left does.
+struct Relay {
+    address: SocketAddr,
+    held: Arc<AtomicBool>,
+}
+
+impl Relay {
+    fn to(daemon: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (address, held) = (listener.local_addr().unwrap(), Arc::new(AtomicBool::new(false)));
+        let holding = held.clone();
+        std::thread::spawn(move || {
+            for phone in listener.incoming() {
+                let phone = phone.unwrap();
+                let daemon = TcpStream::connect(daemon).unwrap();
+                for (mut from, mut to) in [(phone.try_clone().unwrap(), daemon.try_clone().unwrap()), (daemon, phone)] {
+                    let held = holding.clone();
+                    std::thread::spawn(move || {
+                        let mut bytes = [0; 4096];
+                        while let Ok(read) = from.read(&mut bytes)
+                            && read > 0
+                        {
+                            while held.load(Ordering::Relaxed) {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            if to.write_all(&bytes[..read]).is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        Self { address, held }
+    }
+
+    fn hold(&self) {
+        self.held.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_phone_back_in_front_finds_at_once_that_its_connection_went_silent() {
+    let places = Places::new("phone-woke");
+    let daemon = listening(&places);
+    let mut paired = paired(&places);
+    let relay = Relay::to(paired.addresses[0].parse().unwrap());
+    paired.addresses = vec![relay.address.to_string()];
+    let phone = Phone::start(&paired).unwrap();
+
+    relay.hold();
+    phone.client.woke();
+    // Sooner than the daemon's silence would tell it, which is longer than `until` waits.
+    phone.until(|_, snapshot| snapshot.machines().into_iter().find_map(|machine| machine.down).map(|_| ()));
     daemon.stop();
 }

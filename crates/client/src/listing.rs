@@ -17,6 +17,29 @@ use std::sync::Arc;
 pub const NO_ARCHIVED: [&str; 2] = ["No archived threads", "Archived threads will appear here."];
 pub const NO_THREADS: &str = "No threads yet";
 
+/// What a thread's row says where it has no title yet.
+pub const UNTITLED: &str = "new thread";
+
+/// What a new thread's row says where nothing has been typed in it.
+pub const NEW_THREAD: &str = "New thread";
+
+/// Beside a project the daemon has yet to finish removing.
+pub const REMOVING: &str = "removing";
+
+/// The shelf of settled threads.
+pub const SETTLED: &str = "Settled";
+
+/// Beside a new thread not yet started.
+pub const DRAFT: &str = "draft";
+
+/// The list's heading.
+pub const PROJECTS: &str = "Projects";
+
+/// How many threads ask besides the one on the page, where any do.
+pub fn asking_said(asking: usize) -> Option<String> {
+    (asking > 0).then(|| format!("{asking} asking"))
+}
+
 /// The buttons at the foot of the list, in order, each with the command a click runs.
 pub const BUTTONS: [(&str, Command); 3] =
     [("Settings", Command::Settings), ("Usage", Command::Usage), ("Help", Command::Help)];

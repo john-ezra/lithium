@@ -5,7 +5,7 @@ use crate::fit::{columns, cut_end, one_line, wrapped};
 use crate::theme::toned;
 use lithium_client::data::ThreadSummary;
 use lithium_client::family::Activity;
-use lithium_client::listing::{self, NO_THREADS, Row};
+use lithium_client::listing::{self, DRAFT, NEW_THREAD, NO_THREADS, REMOVING, Row, SETTLED, UNTITLED};
 use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::standing::ThreadStanding;
 use lithium_client::thread_list::ThreadList;
@@ -66,7 +66,7 @@ impl List {
             Some(name) => format!("{} {down}", one_line(app, &name)).fg(toned(&theme, *tone)),
             None => (*down).to_owned().fg(toned(&theme, *tone)),
         });
-        let asking = (asking > 0).then(|| format!("{asking} asking").fg(asks));
+        let asking = listing::asking_said(asking).map(|said| said.fg(asks));
         let mut status: Vec<Span<'static>> = Vec::new();
         for said in down.chain(asking) {
             if !status.is_empty() {
@@ -147,27 +147,27 @@ impl List {
                 Row::Draft(id) => {
                     let input = self.draft(*id).map_or_else(|| model.draft(), |draft| draft.input.clone());
                     let title = one_line(app, &input.text);
-                    let title = if title.is_empty() { "New thread" } else { &title };
-                    let (state, width) = if narrow { ("✎", MARK_COLUMNS) } else { ("draft", STATE_COLUMNS) };
+                    let title = if title.is_empty() { NEW_THREAD } else { &title };
+                    let (state, width) = if narrow { ("✎", MARK_COLUMNS) } else { (DRAFT, STATE_COLUMNS) };
                     let title = cut_end(app, title, across.saturating_sub(width));
                     view.add(&Text::new(app, state).width(width as u16).fg(theme.muted).wrap(WrapMode::None));
                     view.add(&Text::new(app, title).grow(1.0).wrap(WrapMode::None));
                 }
                 Row::Project(group) => {
                     let removing = group.members().any(|(at, _)| model.removing(at));
-                    let removing = if removing { "  removing" } else { "" };
+                    let removing = if removing { format!("  {REMOVING}") } else { String::new() };
                     let on = Some(self.placed(group)).filter(|on| !on.is_empty());
                     let on = on.map(|on| format!("  {}", one_line(app, &on)));
-                    let on = on.filter(|on| across >= TITLE_LEAST + columns(app, removing) + columns(app, on));
+                    let on = on.filter(|on| across >= TITLE_LEAST + columns(app, &removing) + columns(app, on));
                     let on = on.unwrap_or_default();
-                    let room = across.saturating_sub(columns(app, removing) + columns(app, &on));
+                    let room = across.saturating_sub(columns(app, &removing) + columns(app, &on));
                     let title = cut_end(app, &one_line(app, group.title()), room);
                     view.add(&Text::new(app, title).bold().grow(1.0).wrap(WrapMode::None));
                     view.add(&Text::new(app, on).fg(theme.muted).wrap(WrapMode::None));
                     view.add(&Text::new(app, removing).fg(theme.muted).wrap(WrapMode::None));
                 }
                 Row::Settled { count, open, .. } => {
-                    let shelf = format!("{} Settled {count}", if *open { "▾" } else { "▸" });
+                    let shelf = format!("{} {SETTLED} {count}", if *open { "▾" } else { "▸" });
                     let shelf = cut_end(app, &shelf, across);
                     view.add(&Text::new(app, shelf).fg(theme.muted).grow(1.0).wrap(WrapMode::None));
                 }
@@ -197,7 +197,7 @@ impl List {
                         Some(project)
                     });
                     let title: Span<'static> = match title.as_str() {
-                        "" => cut_end(app, "new thread", room).fg(theme.muted),
+                        "" => cut_end(app, UNTITLED, room).fg(theme.muted),
                         title => cut_end(app, title, room).into(),
                     };
                     let title = Text::new(app, vec![title]).grow(1.0).wrap(WrapMode::None);

@@ -53,7 +53,7 @@ impl Listed {
 
     /// A project's group, as the daemons last said: one not listed then is a group of its own.
     pub fn group_of(&self, at: ProjectAt) -> GroupKey {
-        self.snapshot.group_of(at).unwrap_or(GroupKey::Own(at))
+        self.snapshot.key_of(at)
     }
 
     pub fn key_of(&self) -> impl Fn(ProjectAt, &Project) -> GroupKey + '_ {
@@ -61,7 +61,7 @@ impl Listed {
     }
 
     pub fn groups(&self) -> Vec<Group<'_>> {
-        group::groups(&self.list.projects, self.key_of())
+        self.snapshot.groups(&self.list)
     }
 
     pub fn group(&self, key: GroupKey) -> Option<Group<'_>> {

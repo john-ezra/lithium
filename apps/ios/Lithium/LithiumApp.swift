@@ -4,11 +4,93 @@ import SwiftUI
 /// reaches it through the bridge UniFFI writes; the app draws and takes input.
 @main
 struct LithiumApp: App {
+    @State private var phone = Phone()
+
     var body: some Scene {
         WindowGroup {
             InLook {
+                Root()
+            }
+            .environment(phone)
+        }
+    }
+}
+
+/// The page the phone is on: pairing until it is paired, and then the machine's projects. A pairing link the system
+/// opens the app with goes to the phone, and so does the app's coming back to the front.
+private struct Root: View {
+    @Environment(Phone.self) private var phone
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        Group {
+            if let page = phone.page {
+                Projects(page: page)
+                    .overlay(alignment: .bottom) { Replacing(pairing: phone.pairing) }
+            } else {
                 Pairing()
             }
+        }
+        .confirmationDialog(said.replaceAsked, isPresented: replacing, titleVisibility: .visible) {
+            Button(said.replaceConfirm) {
+                if let link = phone.replacing {
+                    phone.pairWith(link)
+                }
+            }
+            Button(said.cancel, role: .cancel) {}
+        } message: {
+            Text(phone.page?.replaceSays ?? "")
+        }
+        .onOpenURL { phone.opened($0) }
+        .onChange(of: phase) { _, now in
+            if now == .active {
+                phone.woke()
+            }
+        }
+    }
+
+    private var replacing: Binding<Bool> {
+        Binding(get: { phone.replacing != nil }, set: { if !$0 { phone.replacing = nil } })
+    }
+}
+
+/// How pairing with another machine goes, while the phone still works through the one it is paired with: a word while
+/// the machine is asked, and why it did not pair, until its user closes it.
+private struct Replacing: View {
+    @Environment(\.look) private var look
+    @Environment(Phone.self) private var phone
+    let pairing: Phone.Pairing
+
+    var body: some View {
+        switch pairing {
+        case .waiting:
+            EmptyView()
+        case .working:
+            HStack(spacing: Size.unit * 2) {
+                ProgressView().tint(Color(look.palette.muted))
+                Text(said.pairing).foregroundStyle(Color(look.palette.muted))
+            }
+            .font(.sans(Size.small, relativeTo: .footnote))
+            .padding(Size.unit * 3)
+            .background(Color(look.tones.float), in: .rect(cornerRadius: Round.float))
+            .padding(.bottom, Size.unit * 4)
+        case .refused(let reason):
+            VStack(spacing: Size.unit * 2) {
+                Text(reason).foregroundStyle(Color(look.palette.error))
+                Button(said.ok) { phone.closeRefusal() }
+                    .fontWeight(.emphasis)
+                    .tint(Color(look.palette.accent))
+            }
+            .font(.sans(Size.small, relativeTo: .footnote))
+            .multilineTextAlignment(.center)
+            .padding(Size.unit * 4)
+            .background(Color(look.tones.float), in: .rect(cornerRadius: Round.float))
+            .overlay {
+                RoundedRectangle(cornerRadius: Round.float).strokeBorder(
+                    Color(look.tones.line), lineWidth: Size.hairline)
+            }
+            .padding(.horizontal, Size.margin)
+            .padding(.bottom, Size.unit * 4)
         }
     }
 }

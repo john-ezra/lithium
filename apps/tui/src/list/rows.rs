@@ -4,7 +4,7 @@ use lithium_client::data::{ThreadPlace, ThreadSummary};
 use lithium_client::family::Family;
 use lithium_client::group::GroupKey;
 use lithium_client::keys::Hint;
-use lithium_client::listing::{self, Beside, DraftId, Listing, Row, Spot, first, row_shown};
+use lithium_client::listing::{self, Beside, DraftId, Listing, NEW_THREAD, Row, SETTLED, Spot, first, row_shown};
 use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::revision::Revision;
 use lithium_client::thread_list::ThreadList;
@@ -376,8 +376,8 @@ impl List {
         Some(match spot {
             Spot::Project(key) => self.group(&list, key)?.title().to_owned(),
             Spot::Thread(id) => list.threads.get(&id)?.title.clone(),
-            Spot::Draft(_) => "New thread".to_owned(),
-            Spot::Settled => "Settled".to_owned(),
+            Spot::Draft(_) => NEW_THREAD.to_owned(),
+            Spot::Settled => SETTLED.to_owned(),
         })
     }
 

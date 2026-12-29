@@ -1,16 +1,19 @@
 name: Check the iPhone app
 
 # The iPhone app's Rust is a Cargo workspace of its own, which bin/check never builds, and its Swift needs Xcode, so it
-# is checked apart: on a change to the app, or to what it is built from, the crates it shares and the desktop app's face
-# and mark among them.
+# is checked apart: on a change to the app, or to what it is built from, the crates it shares and the desktop app's face,
+# mark and icons among them, or to the daemon its last step runs against.
 on:
   pull_request:
     paths: &paths
       - apps/ios/**
       - apps/gui/fonts/**
       - apps/gui/src/parts/lithium.svg
+      - apps/gui/src/parts/own/**
+      - apps/gui/Cargo.lock
       - crates/**
       - Cargo.toml
+      - Cargo.lock
       - rustfmt.toml
       - bin/check-ios
       - bin/ios-bridge
@@ -61,6 +64,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: apps/ios
+          workspaces: |
+            apps/ios
+            .
 
       - run: bin/check-ios

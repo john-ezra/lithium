@@ -2,8 +2,9 @@
 # Checks the iPhone app in apps/ios on macOS with Xcode: the bridge's formatting, lints with warnings denied and tests,
 # which cover its own code, as the crates it shares with the rest are linted by bin/check; the Swift's formatting and
 # lints; the bridge built for iPhone and the simulator with every crate's notice, through bin/ios-bridge; the app built
-# for both with warnings denied; and last, the app started on Lithium's own simulated iPhone, which bin/ios-simulator
-# names, where it must draw its first page through the bridge and still be running a few seconds later.
+# for both with warnings denied; and last, one whole run of the app on Lithium's own simulated iPhone, which
+# bin/ios-simulator names, against a daemon of the check's own: Checks/PairsAndLists.swift pairs it from a link, finds
+# the daemon's threads listed and one started from elsewhere appearing, and forgets the machine.
 set -eu
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -12,7 +13,7 @@ cd apps/ios
 cargo fmt --check
 cargo clippy --locked --all-targets -- --deny warnings
 cargo test --locked
-xcrun swift-format lint --strict --recursive Lithium
+xcrun swift-format lint --strict --recursive Lithium Checks
 
 "$root/bin/ios-bridge"
 
@@ -23,20 +24,60 @@ build() {
 # Signing is left to whoever installs the app on a phone; the build proves the library links for one.
 build -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO
 device=$("$root/bin/ios-simulator")
-build -destination "id=$device"
+build -destination "id=$device" build-for-testing
+
+# The daemon the app pairs with, built from this checkout, with a home, a socket and a port of its own, and nothing of
+# the environment the check runs in. It runs for as long as the check, and is ended by the process id it started with.
+(cd "$root" && cargo build --locked --quiet --bin lithiumd)
+cargo build --locked --quiet -p lithium-ios-fixture
+scratch=$(mktemp -d)
+socket=$scratch/lithium.sock
+env -i HOME="$HOME" PATH=/usr/bin:/bin LITHIUM_HOME="$scratch/home" LITHIUM_SOCKET="$socket" \
+    LITHIUM_LISTEN=127.0.0.1:0 LITHIUM_SERVICE=lithiumd-check-ios "$root/target/debug/lithiumd" serve \
+    > "$scratch/daemon.log" 2>&1 &
+daemon=$!
+booted= checks=
+end() {
+    if [ -n "$checks" ]; then
+        kill "$checks" 2> /dev/null || true
+    fi
+    kill "$daemon" 2> /dev/null || true
+    wait "$daemon" 2> /dev/null || true
+    rm -rf "$scratch"
+    if [ -n "$booted" ]; then
+        xcrun simctl shutdown "$device"
+    fi
+}
+trap end EXIT
+fixture() {
+    target/debug/lithium-ios-fixture "$socket" "$@"
+}
+for _ in $(seq 50); do
+    [ -S "$socket" ] && break
+    sleep 0.2
+done
+fixture seed "$scratch/work"
 
 if xcrun simctl list devices | grep -q "($device) (Shutdown)"; then
     xcrun simctl boot "$device"
-    trap 'xcrun simctl shutdown "$device"' EXIT
+    booted=yes
 fi
 xcrun simctl bootstatus "$device" > /dev/null
-xcrun simctl install "$device" target/xcode/Build/Products/Debug-iphonesimulator/Lithium.app
-app=null.lithium.ios
-pid=$(xcrun simctl launch --terminate-running-process "$device" "$app" | sed -n "s/^$app: \([0-9]*\)$/\1/p")
-sleep 5
-if ! xcrun simctl spawn "$device" launchctl list | grep -q "^$pid[[:space:]].*UIKitApplication:$app\["; then
-    echo "bin/check-ios: the app did not stay running on the simulator; see why with: xcrun simctl spawn $device log show --last 5m --process Lithium" >&2
+# The simulator is Lithium's own, so what it keeps of an earlier pairing is the check's to clear.
+xcrun simctl keychain "$device" reset
+started="Started from elsewhere"
+link=$(fixture link)
+TEST_RUNNER_LITHIUM_LINK=$link TEST_RUNNER_LITHIUM_STARTED=$started \
+    xcodebuild -quiet -project Lithium.xcodeproj -scheme Lithium -derivedDataPath target/xcode \
+    -destination "id=$device" test-without-building &
+checks=$!
+fixture paired > /dev/null
+fixture start "$scratch/work/atlas" "$started"
+if ! wait "$checks"; then
+    checks=
+    echo "bin/check-ios: the run against the check's own daemon failed, as xcodebuild says above. The daemon said:" >&2
+    cat "$scratch/daemon.log" >&2
     exit 1
 fi
-xcrun simctl terminate "$device" "$app"
-echo "bin/check-ios: passed, and the app ran on Lithium's simulated iPhone, $device"
+checks=
+echo "bin/check-ios: passed, and the app paired, listed and forgot on Lithium's simulated iPhone, $device"

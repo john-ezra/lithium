@@ -1,0 +1,93 @@
+import SwiftUI
+
+extension Look {
+    /// The color the library tells something in, in this look's appearance.
+    func color(_ ink: Ink) -> Color {
+        Color(palette.mode == .dark ? ink.dark : ink.light)
+    }
+}
+
+/// How much of its color a tag's ground is, as on the desktop.
+private let tagGround = 0.13
+
+/// A word that has to be seen among quiet ones, such as that a thread asks: in the color it is told in, on a ground
+/// tinted with that color.
+struct Tag: View {
+    @Environment(\.look) private var look
+    let said: Said
+
+    var body: some View {
+        let color = look.color(said.ink)
+        Text(said.text)
+            .font(.sans(Size.tag, relativeTo: .caption))
+            .fontWeight(.emphasis)
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, Size.unit * 1.5)
+            .padding(.vertical, Size.unit / 2)
+            .background(color.opacity(tagGround), in: .rect(cornerRadius: Round.chip))
+    }
+}
+
+/// One of the app's icons, in `color`, as large as the words beside it.
+struct Icon: View {
+    @ScaledMetric(relativeTo: .body) private var side = Size.icon
+    let name: String
+    let color: Color
+
+    var body: some View {
+        Image(name)
+            .resizable()
+            .frame(width: side, height: side)
+            .foregroundStyle(color)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The mark of how a thread stands, drawn as the desktop app draws it: a ring with an arc turning on it while the
+/// thread works, an ellipsis that fades and comes back while it waits, a dot for a reply not yet read, and an icon of
+/// its own for each standing that wants the user. A thread with nothing to tell leaves the mark's room empty, so that
+/// what follows stays in line. Every mark that moves moves on the same clock, so that all of them move in step.
+struct ThreadMark: View {
+    @Environment(\.look) private var look
+    @ScaledMetric(relativeTo: .body) private var side = Size.icon
+    let mark: Mark
+    let ink: Ink
+
+    var body: some View {
+        let color = look.color(ink)
+        switch mark {
+        case .idle:
+            Color.clear.frame(width: side, height: side)
+        case .working:
+            TimelineView(.animation(minimumInterval: look.marks.turn / 10)) { now in
+                let turned = now.date.timeIntervalSinceReferenceDate / look.marks.turn
+                ZStack {
+                    Icon(name: "Ring", color: Color(look.tones.edge))
+                    Icon(name: "Arc", color: Color(look.palette.accent))
+                        .rotationEffect(.degrees(turned.truncatingRemainder(dividingBy: 1) * 360))
+                }
+            }
+        case .waiting:
+            TimelineView(.animation(minimumInterval: look.marks.turn / 10)) { now in
+                Icon(name: "Waiting", color: color).opacity(faded(now.date))
+            }
+        case .unread: Icon(name: "Unread", color: color)
+        case .asking: Icon(name: "Asking", color: color)
+        case .failed: Icon(name: "Failed", color: color)
+        case .unknown: Icon(name: "Unknown", color: color)
+        case .blocked: Icon(name: "Blocked", color: color)
+        case .terminal: Icon(name: "Terminal", color: color)
+        case .deleting: Icon(name: "Deleting", color: color)
+        }
+    }
+
+    /// From whole to faint and back, easing in and out at each end.
+    private func faded(_ date: Date) -> Double {
+        let phase = (date.timeIntervalSinceReferenceDate / look.marks.fade).truncatingRemainder(dividingBy: 2)
+        let along = phase < 1 ? phase : 2 - phase
+        let eased = along * along * (3 - 2 * along)
+        return 1 - (1 - Double(look.marks.faint)) * eased
+    }
+}

@@ -40,6 +40,12 @@ enum Size {
     static let code: CGFloat = 15
     /// The one large line of a page.
     static let headline: CGFloat = 24
+    /// A tag's word, a step under a note.
+    static let tag: CGFloat = 12
+    /// An icon, and a thread's mark, as large as a line of the words beside it.
+    static let icon: CGFloat = 18
+    /// The least height of a row, which a finger finds.
+    static let row: CGFloat = 44
     /// The unit every space is counted in.
     static let unit: CGFloat = 4
     /// The page's margin at each side.

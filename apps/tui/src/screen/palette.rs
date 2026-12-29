@@ -1,5 +1,6 @@
 //! Search resolves commands before covering the current view. Check the target again after uncovering it.
 use super::*;
+use lithium_client::listing::NEW_THREAD;
 use lithium_client::search::{self as searching, Here, KeysOrigin, Offered, Standing};
 
 pub(super) fn listen(screen: &Rc<RefCell<Screen>>) {
@@ -310,7 +311,7 @@ impl Screen {
     fn palette_commands(&self, app: &App, search: &mut SearchTarget) -> Vec<Offered> {
         let titled = |chat| {
             let thread = self.model_of(chat).thread_shown();
-            thread.map_or_else(|| "New thread".to_owned(), |thread| self.list.titled(self.on, &thread))
+            thread.map_or_else(|| NEW_THREAD.to_owned(), |thread| self.list.titled(self.on, &thread))
         };
         let jumps = self.jump_rows();
         let project_row = matches!(search.origin.row, Some(Spot::Project(_)));
