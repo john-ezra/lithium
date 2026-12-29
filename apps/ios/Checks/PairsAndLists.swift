@@ -94,7 +94,7 @@ final class PairsAndLists: XCTestCase {
         app.buttons["Send"].doubleTap()
         XCTAssert(answered(app, begun), "the first message was not answered")
         app.buttons["Back"].tap()
-        XCTAssert(app.buttons[begun].waitForExistence(timeout: 10), "the thread started here was not listed")
+        XCTAssert(button(app, begun).waitForExistence(timeout: 10), "the thread started here was not listed")
 
         app.buttons["More"].tap()
         app.buttons["Forget this machine"].tap()
