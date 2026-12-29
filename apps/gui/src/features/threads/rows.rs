@@ -6,6 +6,7 @@
 //! first, down to its least. Past that a project's row cuts the name beside it, and a thread's row, which says more,
 //! leaves out from its right end what it says quietly, each whole or not there, and says whole how the thread stands.
 
+use super::prompts::Asking;
 use super::{Threads, WORDS_FROM, current_draft};
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Remark};
@@ -15,8 +16,8 @@ use crate::look::{self, EMPHASIS, Look, ROW, SMALL, SMALL_LINE, UNIT, one_line};
 use crate::parts::{self, Icon, Lit};
 use crate::shown::Showing;
 use gpui::{
-    AnyElement, App, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Stateful, Styled, div,
-    prelude::*,
+    AnyElement, App, Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Stateful,
+    Styled, Window, div, prelude::*, px,
 };
 use lithium_client::data::ThreadState;
 use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row, Spot};
@@ -39,6 +40,20 @@ const APART: gpui::Pixels = gpui::px(14.);
 
 /// What the icon of a thread whose terminal is open stands for.
 const TERMINAL_OPEN: &str = "terminal open";
+
+/// Whether a row, the `nth`, starts a group that stands apart from the rows before it.
+fn parted(row: &Row, nth: usize) -> bool {
+    match row {
+        Row::Settled { .. } => true,
+        Row::Project(_) => nth > 0,
+        Row::Draft(_) | Row::Thread { .. } => false,
+    }
+}
+
+/// The room of rows that are not built.
+fn room(high: Pixels) -> AnyElement {
+    div().flex_none().h(high).into_any_element()
+}
 
 /// A row's words: they take the room the rest of the row leaves, and are cut where that runs out.
 fn title(text: String) -> Div {
@@ -76,8 +91,7 @@ impl Threads {
     /// The head: the title, how many rows ask that the page does not show, and its buttons. Under them, where a
     /// machine is down, each that is and how, on as many lines as they take: a machine is named as long as its user
     /// named it.
-    pub(super) fn head(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let read = Listed::of(cx);
+    pub(super) fn head(&self, read: &Listed, cx: &mut Context<Self>) -> impl IntoElement {
         let title = if self.archive { "Archived threads" } else { "Projects" };
         let roster = read.snapshot().roster();
         let down = Daemons::global(cx).down_words(cx).into_iter().map(|(machine, word, tone)| {
@@ -132,9 +146,10 @@ impl Threads {
             .child(remark.said.clone())
     }
 
-    pub(super) fn rows(&mut self, keyed: bool, cx: &mut Context<Self>) -> AnyElement {
-        let read = Listed::of(cx);
-        let rows = self.ordered(&read, self.listing(&read, cx), cx);
+    /// The rows, of which only those that can be in sight are built, with room left for the rest: a list may hold
+    /// thousands, and each costs a frame its share.
+    pub(super) fn rows(&mut self, read: &Listed, keyed: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.ordered(read, self.listing(read, cx), cx);
         let empty: Option<&[&str]> = match () {
             () if self.archive && rows.is_empty() => Some(&NO_ARCHIVED),
             () if read.list().projects.is_empty() && !self.archive => {
@@ -156,21 +171,55 @@ impl Threads {
         let page = Showing::global(cx).page();
         let open = listing::row_shown(read.list(), read.family(), page.thread())
             .map(Spot::Thread)
-            .or_else(|| self.drafted(&read, cx).map(|_| Spot::Draft(current_draft(&read))));
+            .or_else(|| self.drafted(read, cx).map(|_| Spot::Draft(current_draft(read))));
         let chosen = self.cursor.filter(|_| keyed);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-        // One element for each row, so that the row chosen is found among them by its place: what parts a group of
-        // rows from the one before it is that group's first row's own margin.
-        let mut drawn: Vec<AnyElement> = Vec::with_capacity(rows.len());
+        // Where each row starts, counting what parts it from the one before, in the whole device pixels it is laid in.
+        let (high, apart) = (window.pixel_snap(ROW), window.pixel_snap(APART));
+        let mut all = px(0.);
+        let mut tops: Vec<Pixels> = Vec::with_capacity(rows.len());
+        for (at, row) in rows.iter().enumerate() {
+            tops.push(all);
+            all += if parted(row, at) { apart + high } else { high };
+        }
+        // How far the list scrolls is settled only as it is laid out, by how high it then is, which is never as high as
+        // the window. So it builds what a list that high could show: about the row to bring into view, or from where
+        // it was scrolled to, held to the list's start and end, which a turn of the wheel may have gone past.
+        let followed = std::mem::take(&mut self.follow)
+            .then(|| rows.iter().position(|row| Some(row.spot()) == self.cursor))
+            .flatten();
+        let reach = window.viewport_size().height;
+        let (from, to) = match followed {
+            Some(at) => (tops[at] - reach, tops[at] + reach),
+            None => {
+                let top = (-self.scroll.offset().y).min(all - reach).max(px(0.));
+                (top, top + reach)
+            }
+        };
+        let mut drawn: Vec<AnyElement> = Vec::new();
+        let mut skipped = px(0.);
         for (at, row) in rows.iter().enumerate() {
             let spot = row.spot();
+            let ends = tops.get(at + 1).copied().unwrap_or(all);
+            // The row a menu is open on holds the menu, which stays in the window wherever the row is scrolled to.
+            let holds = matches!(self.asking, Some(Asking::Actions(on, _)) if on == spot);
+            if !holds && (ends < from || tops[at] > to) {
+                skipped += ends - tops[at];
+                continue;
+            }
+            if skipped > px(0.) {
+                drawn.push(room(std::mem::take(&mut skipped)));
+            }
+            if followed == Some(at) {
+                self.scroll.scroll_to_item(drawn.len());
+            }
             // The row the keys are on is told from the page's, which it may also be.
             let lit = match () {
                 () if Some(spot) == chosen => Lit::Marked,
                 () if Some(spot) == open => Lit::Chosen,
                 () => Lit::No,
             };
-            let said = self.row(&read, row, at, lit, Some(spot) == open, narrow, now, cx);
+            let said = self.row(read, row, at, lit, Some(spot) == open, narrow, now, cx);
             let line = parts::row(lit, cx)
                 .id(("row", at))
                 .flex_none()
@@ -196,9 +245,12 @@ impl Threads {
             drawn.push(match row {
                 // The shelf and the rows after it sit at the foot of the column where there is room.
                 Row::Settled { .. } => div().flex_none().mt_auto().pt(APART).child(line).into_any_element(),
-                Row::Project(_) if at > 0 => line.mt(APART).into_any_element(),
+                _ if parted(row, at) => line.mt(APART).into_any_element(),
                 _ => line.into_any_element(),
             });
+        }
+        if skipped > px(0.) {
+            drawn.push(room(skipped));
         }
         div()
             .id("rows")

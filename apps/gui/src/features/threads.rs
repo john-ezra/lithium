@@ -50,6 +50,8 @@ pub struct Threads {
     /// The settled threads archived together, told of in one line once each has its answer.
     shelving: Option<lithium_client::listing::Shelving>,
     scroll: ScrollHandle,
+    /// Whether the row chosen is to be brought into view as the rows are next drawn.
+    follow: bool,
     /// The column's width as last laid out, which says whether a row's state is told in a word beside its mark.
     wide: Pixels,
     /// Whether it has the keys.
@@ -175,10 +177,8 @@ impl Threads {
         }
     }
 
-    fn follow_cursor(&self) {
-        if let Some(at) = self.seen.iter().position(|row| Some(*row) == self.cursor) {
-            self.scroll.scroll_to_item(at);
-        }
+    fn follow_cursor(&mut self) {
+        self.follow = true;
     }
 
     /// Enter on the row chosen: a thread opens, a project opens on its thread, the page's new thread shows, and the
@@ -428,6 +428,7 @@ impl Feature for Threads {
             deleting: HashSet::new(),
             shelving: None,
             scroll: ScrollHandle::new(),
+            follow: false,
             wide: px(0.),
             keyed: false,
             confirming: None,
@@ -441,13 +442,14 @@ impl Feature for Threads {
 }
 
 impl Render for Threads {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let keyed = self.keyed;
+        let read = Listed::of(cx);
         let daemons = Daemons::global(cx);
         // The library keeps its copy through a drop, as the terminal interface lists it; before the daemon first
         // answers there is nothing to list, and the page says why.
         let body = match daemons.link() {
-            _ if daemons.client().is_some() => self.rows(keyed, cx).into_any_element(),
+            _ if daemons.client().is_some() => self.rows(&read, keyed, window, cx).into_any_element(),
             Link::Starting => look::note("Linking to the daemon", cx).px(UNIT * 2.).into_any_element(),
             Link::Down(_) | Link::Linked => div().into_any_element(),
         };
@@ -476,8 +478,8 @@ impl Render for Threads {
             .flex_col()
             .on_mouse_down(MouseButton::Left, cx.listener(|threads, _, window, cx| window.focus(&threads.focus, cx)))
             .child(measure)
-            .child(self.head(cx))
-            .children(self.question(cx))
+            .child(self.head(&read, cx))
+            .children(self.question(&read, cx))
             .child(body)
             .children(self.foot(keyed, cx))
     }
