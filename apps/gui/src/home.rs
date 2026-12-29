@@ -51,8 +51,7 @@ impl Home {
         let (snapshot, last) = (daemons.snapshot(), preferences::last_project(cx));
         // An unfinished setup places its own draft, even when home would pick a different machine.
         let held = matches!(preferences::setup(cx), Some(Setup::Workspace(_) | Setup::Permissions(_)));
-        let alone = snapshot.new_thread().starts_alone;
-        if let Some((machine, folder)) = self.placing.place(snapshot, machine, last.as_ref(), alone, held) {
+        if let Some((machine, folder)) = self.placing.place(snapshot, machine, last.as_ref(), held) {
             cx.emit(Ask::MoveNew { machine, folder });
         }
     }

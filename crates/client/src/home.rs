@@ -5,7 +5,7 @@
 
 use crate::client::Snapshot;
 use crate::daemons::MachinesListed;
-use crate::group::Group;
+use crate::group::{Group, GroupKey};
 use crate::keys::Command;
 use crate::machine::{Machine, ProjectAt, Roster};
 use crate::unsent::DraftOf;
@@ -102,33 +102,39 @@ pub struct Placing {
     placed: Option<(Machine, String)>,
     /// The project the new thread is in, which tells whether a project gone took it.
     within: Option<ProjectAt>,
+    only_in_projects: bool,
 }
 
 impl Default for Placing {
     fn default() -> Self {
-        Self { homing: true, placed: None, within: None }
+        Self { homing: true, placed: None, within: None, only_in_projects: false }
     }
 }
 
 impl Placing {
+    /// In an app that starts no thread without a project, as a phone's does not: never among those without one, however
+    /// lately one of them was at work.
+    pub fn only_in_projects() -> Self {
+        Self { only_in_projects: true, ..Self::default() }
+    }
+
     /// Whether the new thread is home's to place.
     pub fn homing(&self) -> bool {
         self.homing
     }
 
     /// Where the app is now to move the new thread the page shows on `machine`, where home places it, noting whether
-    /// the user has. `alone` is the machine it starts on where there is no project to go to, if it then starts without
-    /// one, and `held` says that something else, as a setup under way, places it for now.
+    /// the user has. `held` says that something else, as a setup under way, places it for now.
     pub fn place(
         &mut self,
         snapshot: &Snapshot,
         machine: Machine,
         last: Option<&LastProject>,
-        alone: Option<Machine>,
         held: bool,
     ) -> Option<(Machine, String)> {
         let list = snapshot.list();
-        let folder = snapshot.new_thread().choices.folder;
+        let new = snapshot.new_thread();
+        let folder = new.choices.folder;
         let here = (machine, folder.clone());
         let project = list.project_in(machine, &folder).map(|project| ProjectAt::new(machine, project.id));
         let gone = self.within.is_some() && project.is_none() && list.listed.contains(&machine);
@@ -145,7 +151,12 @@ impl Placing {
         if !gone && held {
             return None;
         }
-        let (groups, roster, avoided) = (snapshot.groups(&list), snapshot.roster(), snapshot.avoided());
+        let (mut groups, roster, avoided) = (snapshot.groups(&list), snapshot.roster(), snapshot.avoided());
+        let mut alone = new.starts_alone;
+        if self.only_in_projects {
+            groups.retain(|group| group.key != GroupKey::NoProject);
+            alone = None;
+        }
         let scratch = |machine| snapshot.offer(machine).and_then(|offer| offer.scratch);
         let finding = Finding {
             groups: &groups,

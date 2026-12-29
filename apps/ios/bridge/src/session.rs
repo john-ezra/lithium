@@ -19,6 +19,7 @@ use lithium_client::machine::{Machine, Roster, ThreadAt};
 use lithium_client::new_thread::Carried;
 use lithium_client::palette::Tone;
 use lithium_client::phone::{PairedDaemon, said, sentence};
+use lithium_client::project_picker;
 use lithium_client::reopen::Typed;
 use lithium_client::standing::{Mark, ThreadStanding};
 use lithium_client::thread_list::ThreadList;
@@ -217,7 +218,7 @@ impl Session {
             () if rows.is_empty() => vec![NO_THREADS.to_owned()],
             () => Vec::new(),
         };
-        let starts = !snapshot.pickable(daemons::Page::New(Machine::HERE)).is_empty();
+        let starts = project_picker::any(&snapshot.pickable(daemons::Page::New(Machine::HERE)));
         page.new_thread = starts.then(|| NEW_THREAD.to_owned());
         page.rows = rows.iter().map(|row| ListRow::of(row, &snapshot, &list, &family, &roster)).collect();
         page
@@ -277,9 +278,12 @@ impl Shared {
         self.state().new_on
     }
 
-    /// The new thread's page shows from now on.
+    /// The new thread's page shows from now on, whatever conversation the app is still letting go of.
     pub(crate) fn opened_new(&self, held: Arc<new_thread::Held>) {
-        self.state().new = Some(held);
+        let mut state = self.state();
+        state.carry();
+        state.new = Some(held);
+        state.show();
     }
 
     /// The new thread's page shows no more, unless it was opened again since.
@@ -298,6 +302,7 @@ impl Shared {
     /// `held` shows from now on, over what showed before it.
     pub(crate) fn opened(&self, held: Arc<Held>) {
         let mut state = self.state();
+        state.new = None;
         state.open.push(held);
         state.show();
     }
@@ -306,10 +311,8 @@ impl Shared {
     /// over is seen again.
     pub(crate) fn closed(&self, held: &Arc<Held>) {
         let mut state = self.state();
-        if let (Some(client), Some(true)) =
-            (state.client.clone(), state.open.last().map(|shown| Arc::ptr_eq(shown, held)))
-        {
-            state.carried = new_thread::carried(&client.snapshot(), held.at);
+        if state.new.is_none() && state.open.last().is_some_and(|shown| Arc::ptr_eq(shown, held)) {
+            state.carry();
         }
         state.open.retain(|open| !Arc::ptr_eq(open, held));
         state.show();
@@ -325,7 +328,8 @@ impl Shared {
     /// The user sees the conversation that shows, where the app is in front.
     pub(crate) fn visit(&self) {
         let state = self.state();
-        let (Some(client), Some(shown), true) = (state.client.clone(), state.open.last().cloned(), state.front) else {
+        let shown = state.open.last().filter(|_| state.new.is_none()).cloned();
+        let (Some(client), Some(shown), true) = (state.client.clone(), shown, state.front) else {
             return;
         };
         drop(state);
@@ -334,11 +338,19 @@ impl Shared {
 }
 
 impl State {
-    /// The library follows the conversations open.
+    /// The conversation that shows is about to be left, and the next new thread starts on what it runs on.
+    fn carry(&mut self) {
+        if let (Some(client), Some(shown)) = (&self.client, self.open.last()) {
+            self.carried = new_thread::carried(&client.snapshot(), shown.at);
+        }
+    }
+
+    /// The library follows the page that shows and the conversations open.
     fn show(&self) {
         let Some(client) = &self.client else { return };
         let mut open = self.open.iter().map(|held| held.at);
-        let page = open.next_back().map_or(daemons::Page::New(self.new_on), daemons::Page::Thread);
+        let shown = if self.new.is_some() { None } else { open.next_back() };
+        let page = shown.map_or(daemons::Page::New(self.new_on), daemons::Page::Thread);
         client.show(Shown { page, panes: open.collect(), answering: Vec::new() });
     }
 }

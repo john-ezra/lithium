@@ -78,17 +78,18 @@ impl NewThread {
 
 impl NewThread {
     pub(crate) fn open(shared: Arc<Shared>, listener: Arc<dyn Listener>) -> Arc<Self> {
+        let client = shared.client();
+        let fresh = client.as_ref().is_some_and(|client| empty(&client.snapshot()));
         let held = Arc::new(Held {
             listener,
-            placing: Mutex::default(),
-            fresh: AtomicBool::new(false),
+            placing: Mutex::new(Placing::only_in_projects()),
+            fresh: AtomicBool::new(fresh),
             started: Mutex::default(),
         });
         shared.opened_new(held.clone());
-        if let Some(client) = shared.client() {
-            if empty(&client.snapshot()) {
+        if let Some(client) = client {
+            if fresh {
                 shared.tell_untaken(DraftOf::New, None);
-                held.fresh.store(true, Ordering::Relaxed);
                 shared.turn_new(Machine::HERE);
                 client.open_new_thread(new_thread::NewThread::with(None, shared.carried(), String::new()));
             }
@@ -132,15 +133,23 @@ impl Held {
         self.listener.changed();
     }
 
+    /// Whether the snapshot has the page as the app has it: the new thread that was there before is gone, and this one is
+    /// on the machine it was last turned to.
+    pub(crate) fn settled(&self, shared: &Shared, snapshot: &Snapshot) -> bool {
+        !self.fresh.load(Ordering::Relaxed) && snapshot.new_thread().machine == shared.new_on()
+    }
+
     /// Places the new thread where it is home's to.
     fn place(&self, shared: &Shared, client: &Client) {
         let snapshot = client.snapshot();
-        if self.fresh.load(Ordering::Relaxed) && !snapshot.new_thread().choices.folder.is_empty() {
+        // Placed by a snapshot from before the page was turned to where it is, it could be taken from there.
+        let new = snapshot.new_thread();
+        if new.machine != shared.new_on() || (self.fresh.load(Ordering::Relaxed) && !new.choices.folder.is_empty()) {
             return;
         }
         self.fresh.store(false, Ordering::Relaxed);
         let last = shared.last_project();
-        let to = lock(&self.placing).place(&snapshot, shared.new_on(), last.as_ref(), None, false);
+        let to = lock(&self.placing).place(&snapshot, shared.new_on(), last.as_ref(), false);
         if let Some((machine, folder)) = to {
             move_new(shared, client, machine, folder);
         }
@@ -208,7 +217,7 @@ fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What the new thread's page says around its message box: where the thread would start, and its permissions.
-#[derive(uniffi::Record)]
+#[derive(Default, uniffi::Record)]
 pub struct Starts {
     pub title: String,
     /// The project and the machine.
@@ -224,6 +233,13 @@ pub struct Starts {
     pub right: Vec<Opens>,
     /// How the link to its machine stands, as in a conversation.
     pub away: Option<Away>,
+}
+
+impl Starts {
+    /// Nothing but the title.
+    pub(crate) fn unsettled() -> Self {
+        Self { title: NEW_THREAD.to_owned(), ..Self::default() }
+    }
 }
 
 /// Words that say something of what a thread would start as, and what a tap on them chooses.

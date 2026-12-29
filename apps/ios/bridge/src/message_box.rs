@@ -6,7 +6,7 @@
 use crate::new_thread::{self, Chooses, Opens, Starts};
 use crate::session::Shared;
 use lithium_client::chooser::{self, Facts};
-use lithium_client::client::{Client, NewThreadState, Notice, Snapshot};
+use lithium_client::client::{Client, Notice, Snapshot};
 use lithium_client::conversation::words::one_line;
 use lithium_client::daemons::Page;
 use lithium_client::down;
@@ -25,8 +25,9 @@ pub struct Writer {
     writes: Writes,
     /// Apart from what else is held of the page, so that typing never waits for a conversation's rows being made.
     typing: Mutex<Typing>,
-    /// The new thread as the app was last given it to draw, which is what starts.
-    drawn: Mutex<NewThreadState>,
+    /// What the app was last given the new thread's page from. What it sends is checked against this and starts as this
+    /// has it, whatever moved since.
+    drawn: Mutex<Option<Arc<Snapshot>>>,
 }
 
 /// What the box writes to.
@@ -104,6 +105,11 @@ impl Writer {
                 let parts = [runs.model, options, runs.mode].into_iter().filter(|part| !part.is_empty());
                 runs_on = parts.collect::<Vec<_>>().join(" · ");
             }
+            // Until the library has the page as it opened, what it holds is of the page before.
+            Writes::New(held) if !held.settled(&self.shared, &snapshot) => {
+                (does, starts) = (Does::Nothing, Some(Starts::unsettled()));
+                *self.drawn() = None;
+            }
             Writes::New(held) => {
                 let facts = new_thread::facts(&snapshot);
                 let asks = chooser::can_choose(&facts, Command::Model) && !chooser::needs_provider(&facts);
@@ -117,7 +123,7 @@ impl Writer {
                 if !facts.shows_what_starts() {
                     does = Does::Nothing;
                 }
-                *self.drawn() = snapshot.new_thread();
+                *self.drawn() = Some(snapshot.clone());
             }
         }
         Some(MessageBox {
@@ -146,7 +152,11 @@ impl Writer {
     /// page last said. Whether the box is now empty, as what it held is on its way.
     pub fn send(&self, text: String, queued: bool) -> bool {
         let Some(client) = self.shared.client() else { return false };
-        let snapshot = client.snapshot();
+        let drawn = match self.writes {
+            Writes::To(_) => Some(client.snapshot()),
+            Writes::New(_) => self.drawn().clone(),
+        };
+        let Some(snapshot) = drawn else { return false };
         let stands = self.stands(&snapshot, &text);
         let sending = stands.sending(if queued { SendMode::Queued } else { SendMode::Steering });
         if matches!(sending, Sending::Send { .. } | Sending::Start { .. })
@@ -158,7 +168,9 @@ impl Writer {
         match (sending, &self.writes) {
             (Sending::Resume, Writes::To(at)) => _ = client.resume_thread(*at),
             (Sending::Send { steer, .. }, Writes::To(at)) => _ = client.send_draft(*at, steer),
-            (Sending::Start { .. }, Writes::New(_)) => _ = client.start_drawn(self.drawn().clone()),
+            (Sending::Start { .. }, Writes::New(_)) if new_thread::facts(&snapshot).shows_what_starts() => {
+                _ = client.start_drawn(snapshot.new_thread());
+            }
             _ => return false,
         }
         if sending != Sending::Resume {
@@ -195,7 +207,7 @@ impl Writer {
         self.typing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn drawn(&self) -> MutexGuard<'_, NewThreadState> {
+    fn drawn(&self) -> MutexGuard<'_, Option<Arc<Snapshot>>> {
         self.drawn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

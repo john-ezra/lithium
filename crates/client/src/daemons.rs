@@ -1589,12 +1589,21 @@ impl Daemons {
     }
 
     /// As [`Self::start`], in a project, of the new thread as an app last drew it, which may be behind what is held here.
-    /// Nothing starts while another does, as where its button is tapped twice.
+    /// Nothing starts while another does, as where its button is tapped twice. One drawn with no agent, which its daemon
+    /// would then choose with its permissions, or on a machine that has left the group, is refused.
     pub fn start_drawn(&mut self, drawn: &NewThreadState) -> Result<(), NotSent> {
         if self.unsent.starting() {
             return Ok(());
         }
         let NewThreadState { machine, choices, agent, selection, base, .. } = drawn;
+        if agent.is_none() {
+            self.refuse_start("its machine has yet to say which agents it has");
+            return Ok(());
+        }
+        if !self.machines.all().contains(machine) {
+            self.refuse_start("its machine is no longer in the group");
+            return Ok(());
+        }
         let choice = StartChoice {
             handoff: choices.handoff.as_ref().map(|from| from.source),
             folder: choices.folder.clone(),
@@ -1604,6 +1613,14 @@ impl Daemons {
             alone: false,
         };
         self.start_on(*machine, choice, None)
+    }
+
+    /// Told as a start its daemon refused is, the box's words put back in it, as an app empties its field as it sends.
+    fn refuse_start(&mut self, reason: &str) {
+        let Draft { text, files, contexts, .. } = self.unsent.take(DraftOf::New);
+        self.unsent.put(DraftOf::New, vec![text], files, contexts);
+        self.start_refused = Some(reason.to_owned());
+        self.told.push_back(Notice::NotStarted);
     }
 
     fn start_with(&mut self, machine: Machine, alone: bool, action: Option<String>) -> Result<(), NotSent> {
