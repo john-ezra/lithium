@@ -189,13 +189,14 @@ impl Search {
         self.title.set_text(cut_end(app, title, inside));
         let sections = self.palette.sections(list);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, choices)| choices.iter().cloned()).collect();
-        let chosen = self.palette.at(&choices, list).map(|at| self.palette.choice_key(&choices[at], list));
-        let target = self.palette.target(list);
-        let status = one_line(app, down.or(target.as_deref()).unwrap_or_default());
+        let selected = self.palette.at(&choices, list).map(|at| &choices[at]);
+        let chosen = selected.map(|choice| self.palette.choice_key(choice, list));
+        let target = self.palette.target_of(selected);
+        let status = one_line(app, down.or(target).unwrap_or_default());
         self.status.set_text(cut_end(app, &status, inside.saturating_sub(columns(app, title) + 1)));
         let said = self.palette.said().unwrap_or_default().to_owned();
         self.notice.visible(!said.is_empty()).set_text(cut_end(app, &one_line(app, &said), inside));
-        let hints = self.palette.hints(list).to_vec();
+        let hints = self.palette.hints_of(selected).to_vec();
         self.keys.set_text(self.named.row(app, hints, usize::from(width)));
         // The bar, the row typed in, the keys, and the notice while it shows.
         let room = usize::from(height).saturating_sub(2 + self.named.rows() + usize::from(!said.is_empty()));

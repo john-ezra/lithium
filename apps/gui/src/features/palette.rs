@@ -272,7 +272,7 @@ impl View for Palette {
     }
 
     fn hints(&self, cx: &App) -> Vec<Hint> {
-        self.palette.hints(&Listed::of(cx)).to_vec()
+        self.palette.hints_of(self.palette.selected(&Listed::of(cx)).as_ref()).to_vec()
     }
 
     fn key_state(&self, _cx: &App) -> KeyState {
@@ -361,7 +361,8 @@ impl Render for Palette {
         let listed = Listed::of(cx);
         let sections = self.palette.sections(&listed);
         let choices: Vec<Choice> = sections.iter().flat_map(|(_, rows)| rows.iter().cloned()).collect();
-        let chosen = self.palette.at(&choices, &listed).map(|at| self.palette.choice_key(&choices[at], &listed));
+        let selected = self.palette.at(&choices, &listed).map(|at| &choices[at]);
+        let chosen = selected.map(|choice| self.palette.choice_key(choice, &listed));
         let mut rows: Vec<AnyElement> = Vec::new();
         for (heading, choices) in sections.iter().filter(|(_, rows)| !rows.is_empty()) {
             rows.push(dialog::heading(*heading, cx).into_any_element());
@@ -378,8 +379,8 @@ impl Render for Palette {
         // centered dialog and its field stay where they are as it is typed in.
         let found = div().h(dialog::TALL).min_h_0().flex().flex_col().child(list).children(said);
         // What the chosen command acts on, in a pill that gives way where the bar has no room for all of it.
-        let target = self.palette.target(&listed).map(|target| {
-            parts::pill(cx).min_w_0().child(div().min_w_0().truncate().child(SharedString::from(target)))
+        let target = self.palette.target_of(selected).map(|target| {
+            parts::pill(cx).min_w_0().child(div().min_w_0().truncate().child(SharedString::from(target.to_owned())))
         });
         let title = if self.by == Command::Commands { "Commands" } else { self.palette.title() };
         dialog::frame(title, target, cx).child(field).child(found)

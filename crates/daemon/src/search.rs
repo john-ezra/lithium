@@ -517,7 +517,7 @@ fn find_for(snippet: &str, query: &str, matcher: &Matcher) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lithium_protocol::{DelegatedFrom, HintField, Item, MarkedSpan, ProjectId};
+    use lithium_protocol::{DelegatedFrom, HintField, ItemData, MarkedSpan, ProjectId};
 
     fn thread(id: u64, branch: Option<&str>, messages: &[(ItemKind, &str)]) -> Snapshot {
         let mut thread = Snapshot::new(ThreadId(id), "test", "/somewhere");
@@ -526,21 +526,24 @@ mod tests {
         thread.items = messages
             .iter()
             .enumerate()
-            .map(|(at, (kind, text))| Item {
-                switch: None,
-                id: ItemId(at as u64 + 1),
-                kind: *kind,
-                text: (*text).to_owned(),
-                attachments: Vec::new(),
-                state: ItemState::Complete,
-                request: None,
-                questions: None,
-                todos: Vec::new(),
-                send_id: None,
-                scheduled_task: None,
-                started: None,
-                ended: None,
-                input: None,
+            .map(|(at, (kind, text))| {
+                ItemData {
+                    switch: None,
+                    id: ItemId(at as u64 + 1),
+                    kind: *kind,
+                    text: (*text).to_owned(),
+                    attachments: Vec::new(),
+                    state: ItemState::Complete,
+                    request: None,
+                    questions: None,
+                    todos: Vec::new(),
+                    send_id: None,
+                    scheduled_task: None,
+                    started: None,
+                    ended: None,
+                    input: None,
+                }
+                .into()
             })
             .collect();
         thread

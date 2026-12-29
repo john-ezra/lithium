@@ -4,6 +4,7 @@
 use super::snapshot::Read;
 use super::{Client, Part, Snapshot, Ticket};
 use crate::daemons::{Daemons, Shown};
+use crate::family::Family;
 use crate::group::GroupKey;
 use crate::machine::{Machine, ProjectAt, ThreadAt};
 use crate::revision::Revision;
@@ -11,7 +12,7 @@ use crate::thread_list::ThreadList;
 use lithium_protocol::request::AddCheckout;
 use lithium_protocol::{Defaults, ProjectAction};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The commands, each as [`Daemons`]' own says.
 impl Client {
@@ -67,6 +68,12 @@ impl Snapshot {
         self.list.told.list.clone()
     }
 
+    /// Which of the listed threads are whose children, worked out as it is first read.
+    pub fn family(&self) -> Arc<Family> {
+        let told = &self.list.told;
+        told.family.get_or_init(|| Arc::new(Family::of(&told.list.threads, &self.roster()))).clone()
+    }
+
     /// Of the times the machine's daemon listed its threads and projects anew, in place of all that was held of them.
     pub fn relisted(&self, machine: Machine) -> Revision {
         self.list.told.relisted.get(&machine).copied().unwrap_or_default()
@@ -108,6 +115,8 @@ struct Told {
     /// Of the list, of which projects are one, and of the machines, which say where projects may be.
     revisions: (Revision, (Revision, Revision), Revision),
     list: Arc<ThreadList>,
+    /// Every snapshot that shares this part has the same machines, whose revision is among those above.
+    family: OnceLock<Arc<Family>>,
     relisted: HashMap<Machine, Revision>,
     groups: HashMap<ProjectAt, GroupKey>,
     any_project: bool,
@@ -131,7 +140,8 @@ impl Read for Listed {
                 let (relisted, list) = (list.every_relisted(), list.read());
                 let groups = list.projects.iter().map(|(at, project)| (*at, grouping.key_of(*at, &project.folder)));
                 let groups = groups.collect();
-                Arc::new(Told { revisions, list, relisted, groups, any_project: daemons.any_project() })
+                let any_project = daemons.any_project();
+                Arc::new(Told { revisions, list, family: OnceLock::new(), relisted, groups, any_project })
             }
         };
         Some(Self { told, removing })

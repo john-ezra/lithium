@@ -6,16 +6,18 @@ use crate::machine::{Roster, ThreadAt};
 use crate::thread_list::ThreadList;
 use lithium_protocol::{ThreadState, ThreadSummary};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// A child is under its parent wherever the parent shows, but for one archived while its parent is not: the archive
 /// gives that one a row of its own, the only place it can be unarchived from.
+#[derive(Debug)]
 pub struct Family {
     parents: HashMap<ThreadAt, ThreadAt>,
     children: HashMap<ThreadAt, Vec<ThreadAt>>,
 }
 
 impl Family {
-    pub fn of(threads: &HashMap<ThreadAt, ThreadSummary>, machines: &Roster) -> Self {
+    pub fn of(threads: &HashMap<ThreadAt, Arc<ThreadSummary>>, machines: &Roster) -> Self {
         let under = |child: &ThreadSummary, parent: &ThreadSummary| {
             parent.place.archived.is_some() || child.place.archived.is_none()
         };

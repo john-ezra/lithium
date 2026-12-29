@@ -40,7 +40,7 @@ fn start_from(machine: Machine, cx: &App) -> Option<String> {
     let project = match Showing::global(cx).page() {
         Page::Thread(at) if at.machine == machine => {
             let thread = list.threads.get(&at)?;
-            list.projects.get(&ProjectAt::new(machine, thread.project))
+            list.projects.get(&ProjectAt::new(machine, thread.project)).map(|project| &**project)
         }
         Page::New(on) if on == machine => list.project_in(machine, &snapshot.new_thread().choices.folder),
         _ => None,

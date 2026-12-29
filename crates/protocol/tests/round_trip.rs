@@ -5,7 +5,7 @@ use lithium_protocol::{
     ContextUsage, Cost, Cut, DaemonLine, DefaultModel, Defaults, DelegatedFrom, Deleted, Delivery, Diff, DiffPage,
     Discussion, Ended, Failure, FailureKind, FileDiff, FileEntry, FileMatches, ForkedFrom, Found, FoundMessage,
     FoundThread, GitAct, GitAction, GitDone, GitStatus, Goal, GoalStatus, Head, Hello, Hint, HintField, Input,
-    IssueLink, IssueLinkSource, Item, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource,
+    IssueLink, IssueLinkSource, ItemData, ItemId, ItemKind, ItemState, Limit, LimitReading, Limits, Lines, LinkSource,
     MarkedSpan, MergeMethod, Model, ModelList, ModelOption, ModelUsage, Models, NewWorktree, OptionValue, Options,
     OrganizeAction, PeriodThreads, PeriodUsage, Pool, Project, ProjectAction, ProjectId, PullRequestAccess,
     PullRequestAct, PullRequestActOutcome, PullRequestCheck, PullRequestDetail, PullRequestLink, PullRequestSnapshot,
@@ -218,27 +218,30 @@ fn every_message_survives_a_line_and_back_even_with_line_breaks_in_its_text() {
         ]
         .into_iter()
         .zip(0..)
-        .map(|(kind, id)| Item {
-            switch: (kind == ItemKind::Switched)
-                .then(|| lithium_protocol::Switch { from: "one".to_owned(), to: "another".to_owned() }),
-            id: ItemId(id),
-            kind,
-            text: text.clone(),
-            attachments: if id == 3 { attachments.clone() } else { Vec::new() },
-            input: (kind == ItemKind::ToolCall).then(|| Input::Command { command: attachments[0].clone() }),
-            state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
-            request: (kind == ItemKind::PermissionRequest).then(|| Request {
-                call: Some(ItemId(3)),
-                answer: Some(Answer::DenyWith(text.clone())),
-                takes: AcceptedAnswers { session: true, words: true },
-            }),
-            questions: (kind == ItemKind::Question)
-                .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
-            todos: if kind == ItemKind::Todos { todos.clone() } else { Vec::new() },
-            send_id: (kind == ItemKind::UserMessage).then_some(send_id),
-            scheduled_task: (kind == ItemKind::UserMessage).then(|| "Morning check".to_owned()),
-            started: Some(1_764_547_200_000 + id),
-            ended: (id % 3 != 0).then_some(1_764_547_260_000 + id),
+        .map(|(kind, id)| {
+            ItemData {
+                switch: (kind == ItemKind::Switched)
+                    .then(|| lithium_protocol::Switch { from: "one".to_owned(), to: "another".to_owned() }),
+                id: ItemId(id),
+                kind,
+                text: text.clone(),
+                attachments: if id == 3 { attachments.clone() } else { Vec::new() },
+                input: (kind == ItemKind::ToolCall).then(|| Input::Command { command: attachments[0].clone() }),
+                state: [ItemState::Open, ItemState::Complete, ItemState::Failed][id as usize % 3],
+                request: (kind == ItemKind::PermissionRequest).then(|| Request {
+                    call: Some(ItemId(3)),
+                    answer: Some(Answer::DenyWith(text.clone())),
+                    takes: AcceptedAnswers { session: true, words: true },
+                }),
+                questions: (kind == ItemKind::Question)
+                    .then(|| Questions { asked: questions.clone(), replies: replies.clone() }),
+                todos: if kind == ItemKind::Todos { todos.clone() } else { Vec::new() },
+                send_id: (kind == ItemKind::UserMessage).then_some(send_id),
+                scheduled_task: (kind == ItemKind::UserMessage).then(|| "Morning check".to_owned()),
+                started: Some(1_764_547_200_000 + id),
+                ended: (id % 3 != 0).then_some(1_764_547_260_000 + id),
+            }
+            .into()
         })
         .collect(),
         waiting: vec![

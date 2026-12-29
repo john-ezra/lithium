@@ -1,9 +1,9 @@
 use crate::client::{Client, Heard, Run, SocketPath, start_daemon, temp_folder};
 use ItemState::{Complete, Failed};
 use lithium_protocol::{
-    AcceptedAnswers, Action, Answer, Attachment, Bytes, Choice, ClientMessage, Ended, Hello, Item, ItemId, ItemKind,
-    ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Streamed, Thread, ThreadEvent, ThreadId,
-    ThreadNotLoaded, ThreadState, ThreadSummary, ThreadUpdate, decode, encode, request,
+    AcceptedAnswers, Action, Answer, Attachment, Bytes, Choice, ClientMessage, Ended, Hello, Item, ItemData, ItemId,
+    ItemKind, ItemState, Limits, NotLoadedReason, Question, Reply, Request, SendId, Streamed, Thread, ThreadEvent,
+    ThreadId, ThreadNotLoaded, ThreadState, ThreadSummary, ThreadUpdate, decode, encode, request,
 };
 use lithiumd::{
     Agent, Agents, FromUser, LocalSocket, REPLY, THREAD_VERSION, TestAgent, Turn, TurnFailed, TurnFuture, TurnStart,
@@ -299,7 +299,7 @@ fn a_request_pending_when_the_daemon_stops_comes_back_unanswered() {
 
 fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
     let text = text.to_owned();
-    Item {
+    ItemData {
         switch: None,
         id: ItemId(id),
         kind,
@@ -315,6 +315,7 @@ fn item(id: u64, kind: ItemKind, text: &str, state: ItemState) -> Item {
         started: None,
         ended: None,
     }
+    .into()
 }
 
 fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
@@ -329,17 +330,23 @@ fn fresh(started: &Thread, agent: &str, folder: impl Into<String>) -> Thread {
 }
 
 fn said(id: u64, text: &str, send_id: SendId) -> Item {
-    Item { send_id: Some(send_id), ..item(id, ItemKind::UserMessage, text, Complete) }
+    let mut said = item(id, ItemKind::UserMessage, text, Complete);
+    said.send_id = Some(send_id);
+    said
 }
 
 /// The daemon's clock sets these, which a test cannot know.
 fn untimed(items: &[Item]) -> Vec<Item> {
-    items.iter().map(|item| Item { started: None, ended: None, ..item.clone() }).collect()
+    let mut items = items.to_vec();
+    items.iter_mut().for_each(|item| (item.started, item.ended) = (None, None));
+    items
 }
 
 /// A test that sent them by [`Client::exchange`] cannot know what they were named by.
 fn unnamed(items: &[Item]) -> Vec<Item> {
-    untimed(items).into_iter().map(|item| Item { send_id: None, ..item }).collect()
+    let mut items = untimed(items);
+    items.iter_mut().for_each(|item| item.send_id = None);
+    items
 }
 
 fn after_one_exchange(thread: &Thread, message: &str, send_id: SendId) -> Thread {
