@@ -587,12 +587,16 @@ const PULL_REQUESTS_EVERY: Duration = Duration::from_secs(5);
 impl Screen {
     /// Everything heard that waits, each as the library applied it.
     fn hear(&mut self, app: &App) {
+        let before = self.daemons.revision();
         // Every view draws what the library holds before anything else is told, which may act on what one shows. What
         // the library follows waits for what is told, which may show another thread.
         while let Some(notice) = self.daemons.notice(&self.shown()) {
             match notice {
                 Notice::Response { ticket, response } => {
-                    self.views_catch_up(app);
+                    // Views already level with the library need not look again, as between two pieces of a terminal's output.
+                    if self.page_drawn != self.daemons.revision() {
+                        self.views_catch_up(app);
+                    }
                     self.respond(app, ticket, response);
                 }
                 Notice::Dropped { machine, disconnected, dropped } => {
@@ -606,7 +610,9 @@ impl Screen {
                 told => self.told(app, told),
             }
         }
-        self.marks.refresh_by_frame(app);
+        if self.daemons.revision() != before {
+            self.marks.refresh_by_frame(app);
+        }
     }
 
     /// To what asked under the ticket: the feature that hears it, or the screen, for its own opening of a thread,
@@ -1646,8 +1652,18 @@ impl Screen {
         machine: Machine,
         answer: feature::Answer,
     ) -> bool {
-        let hear = |feature: &mut dyn Feature, cx: &mut dyn Context| feature.heard(app, ticket, machine, answer, cx);
-        self.act_in(app, by, hear)
+        // The emulator draws a terminal's output by itself. All else that shows of it is whether there are lines to
+        // scroll back through, which says what the keys and the search offer.
+        let output = matches!(&answer, feature::Answer::Response(response) if response.is_output());
+        let scrolled = output.then(|| self.companions.scrolled_terminals());
+        let heard = self.lend_to(app, by, None, |feature, cx| {
+            feature.heard(app, ticket, machine, answer, cx);
+            !output
+        });
+        if scrolled.is_some_and(|before| before != self.companions.scrolled_terminals()) {
+            self.marks.all_by_frame(app);
+        }
+        heard
     }
 
     fn draw_page(&mut self, app: &App) {
