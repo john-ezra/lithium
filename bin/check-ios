@@ -5,8 +5,8 @@
 # for both with warnings denied; and last, one whole run of the app on Lithium's own simulated iPhone, which
 # bin/ios-simulator names, against a daemon of the check's own: Checks/PairsAndLists.swift pairs it from a link, finds
 # the daemon's threads listed and one started from elsewhere appearing, reads a conversation and what is said in it from
-# elsewhere, writes in it, joining a turn and stopping another, forgets the machine, which then lists the phone no more,
-# and pairs again from a new link pasted.
+# elsewhere, writes in it, joining a turn and stopping another, starts a thread, which the daemon is asked about after,
+# forgets the machine, which then lists the phone no more, and pairs again from a new link pasted.
 set -eu
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -46,7 +46,7 @@ trap end EXIT
 # long after it says it has started, and takes the machine from whatever runs then. What is left to wait for is waited
 # for before the run.
 device=$("$root/bin/ios-simulator")
-if xcrun simctl list devices | grep -q "($device) (Shutdown)"; then
+if xcrun simctl list devices | grep "($device) (Shutdown)" > /dev/null; then
     xcrun simctl boot "$device"
     booted=yes
 fi
@@ -125,16 +125,19 @@ forgotten() {
     phones=$(fixture phones) && [ -z "$phones" ]
 }
 read_through() {
-    unread=$(fixture unread) && ! printf '%s\n' "$unread" | grep -Fqx "$1"
+    # Read to its end: told to stop at the first match, grep would leave printf writing to nobody, which it says.
+    unread=$(fixture unread) && ! printf '%s\n' "$unread" | grep -Fx "$1" > /dev/null
 }
 started="Started from elsewhere"
 read="Pretend to work on the greeting"
 sent="Said from elsewhere"
+begun="Started on the phone"
 link=$(fixture link)
 # Not quiet, so that a run that fails leaves an account of what it did and when.
 TEST_RUNNER_LITHIUM_UNFOLDED=$scratch/unfolded \
     TEST_RUNNER_LITHIUM_LINK=$link TEST_RUNNER_LITHIUM_STARTED=$started \
-    TEST_RUNNER_LITHIUM_READ=$read TEST_RUNNER_LITHIUM_SENT=$sent TEST_RUNNER_LITHIUM_ANEW=$scratch/anew \
+    TEST_RUNNER_LITHIUM_READ=$read TEST_RUNNER_LITHIUM_SENT=$sent TEST_RUNNER_LITHIUM_BEGUN=$begun \
+    TEST_RUNNER_LITHIUM_ANEW=$scratch/anew \
     xcodebuild -project Lithium.xcodeproj -scheme Lithium -derivedDataPath target/xcode \
     -destination "id=$device" test-without-building &
 checks=$!
@@ -154,4 +157,12 @@ until_so forgotten
 fixture link > "$scratch/anew.part"
 mv "$scratch/anew.part" "$scratch/anew"
 finish
-echo "bin/check-ios: passed, and the app paired, listed, read, wrote, forgot and paired again on Lithium's simulated iPhone, $device"
+# One thread, where the run chose and on what it chose, as the daemon has it.
+runs=$(fixture runs "$begun")
+chosen="$(cd "$scratch/work/comet" && pwd -P) test · first · High · Supervised"
+if [ "$runs" != "$chosen" ]; then
+    printf 'bin/check-ios: the phone started otherwise than it showed. It chose:\n%s\nand the daemon has:\n%s\n' \
+        "$chosen" "$runs" >&2
+    exit 1
+fi
+echo "bin/check-ios: passed, and the app paired, listed, read, wrote, started a thread, forgot and paired again on Lithium's simulated iPhone, $device"

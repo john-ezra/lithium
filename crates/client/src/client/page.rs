@@ -16,11 +16,27 @@ use std::sync::Arc;
 pub struct PageFacts<'a> {
     snapshot: &'a Snapshot,
     page: Page,
+    /// Whether the app makes worktrees, and gives projects to other machines.
+    prepares: bool,
+}
+
+impl PageFacts<'_> {
+    /// Whether what the page's new thread would run on can be shown before it starts, its permissions among it. It cannot
+    /// until its machine has said what its agents take, though an agent picked for it on another is already named.
+    pub fn shows_what_starts(&self) -> bool {
+        self.selection().is_some() || chooser::needs_provider(self)
+    }
+
+    /// As an app reads the page that starts threads only where projects already are, as a phone's does: with no
+    /// worktree to offer, and no other machine to give the project to.
+    pub fn without_preparing(self) -> Self {
+        Self { prepares: false, ..self }
+    }
 }
 
 impl Snapshot {
     pub fn facts(&self, page: Page) -> PageFacts<'_> {
-        PageFacts { snapshot: self, page }
+        PageFacts { snapshot: self, page, prepares: true }
     }
 
     /// How the page stands for its box, which holds `draft` as the library has it and `text` as it is typed.
@@ -146,11 +162,11 @@ impl Facts for PageFacts<'_> {
     }
 
     fn addable(&self) -> Option<ProjectAt> {
-        if self.shown().is_some() { None } else { self.snapshot.new_thread().addable }
+        if self.shown().is_some() || !self.prepares { None } else { self.snapshot.new_thread().addable }
     }
 
     fn offers_worktree(&self) -> bool {
-        self.shown().is_none() && self.snapshot.new_thread().offers_worktree
+        self.shown().is_none() && self.prepares && self.snapshot.new_thread().offers_worktree
     }
 
     fn avoided(&self) -> Vec<Machine> {

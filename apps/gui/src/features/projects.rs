@@ -9,9 +9,9 @@ use crate::daemons::Daemons;
 use crate::dialog;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, View};
 use crate::keys::{Command, DialogKind, Hint, Owner};
-use crate::listing::Listed;
 use crate::look::one_line;
 use crate::parts::Icon;
+use crate::shown::Showing;
 use browse::Folder;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Keystroke, ParentElement,
@@ -53,8 +53,7 @@ fn machines(snapshot: &Snapshot) -> Vec<Machine> {
 }
 
 fn offered_now(cx: &App) -> Vec<PickableProject> {
-    let read = Listed::of(cx);
-    read.pickable_from(read.current_group(cx))
+    Daemons::global(cx).snapshot().pickable(Showing::global(cx).page())
 }
 
 impl Projects {

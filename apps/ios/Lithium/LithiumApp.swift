@@ -22,6 +22,7 @@ struct LithiumApp: App {
 private struct Root: View {
     @Environment(Phone.self) private var phone
     @Environment(\.scenePhase) private var phase
+    @State private var covering = Covering()
 
     var body: some View {
         @Bindable var phone = phone
@@ -31,7 +32,12 @@ private struct Root: View {
                     Projects(page: page)
                         .toolbarVisibility(.hidden, for: .navigationBar)
                         .background { SwipesBack() }
-                        .navigationDestination(for: Showing.self) { Talk(showing: $0) }
+                        .navigationDestination(for: Phone.Opened.self) { opened in
+                            switch opened {
+                            case .conversation(let showing): Talk(showing: showing)
+                            case .new(let starting): NewThreadPage(starting: starting)
+                            }
+                        }
                 }
                 .overlay(alignment: .bottom) { Replacing(pairing: phone.pairing, untold: phone.untold) }
             } else {
@@ -46,11 +52,7 @@ private struct Root: View {
         } message: { _ in
             Text(phone.page?.replaceSays ?? "")
         }
-        .overlay {
-            if phase == .background, phone.page != nil {
-                Cover()
-            }
-        }
+        .covered(by: covering)
         .onOpenURL { phone.opened($0) }
         .onChange(of: phase) { _, now in
             switch now {
@@ -63,23 +65,6 @@ private struct Root: View {
 
     private var replacing: Binding<Bool> {
         Binding(get: { phone.replacing != nil }, set: { if !$0 { phone.replacing = nil } })
-    }
-}
-
-/// Over what the app shows from the moment it goes to the background, which iOS says is before it takes the picture of
-/// the app's screen that it keeps on the phone for the app switcher. So that picture holds nothing a machine said.
-private struct Cover: View {
-    @Environment(\.look) private var look
-
-    var body: some View {
-        Image("Mark")
-            .resizable()
-            .frame(width: 52, height: 52)
-            .foregroundStyle(Color(look.palette.foreground))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(look.tones.base))
-            .ignoresSafeArea()
-            .accessibilityHidden(true)
     }
 }
 
@@ -140,7 +125,7 @@ private struct Closing: View {
 }
 
 /// Sets the look in force from the system's appearance, for every view under it.
-private struct InLook<Content: View>: View {
+struct InLook<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
     @ViewBuilder let content: Content
 

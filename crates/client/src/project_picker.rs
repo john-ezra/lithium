@@ -20,6 +20,11 @@ fn choosable(project: &PickableProject) -> bool {
     project.key != GroupKey::NoProject
 }
 
+/// Whether there is a project to choose.
+pub fn any(offered: &[PickableProject]) -> bool {
+    offered.iter().any(choosable)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
     Project(ProjectAt),

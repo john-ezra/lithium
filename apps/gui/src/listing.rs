@@ -7,7 +7,6 @@ use crate::look::one_line;
 use crate::shown::Showing;
 use gpui::App;
 use lithium_client::client::Snapshot;
-use lithium_client::daemons::Page;
 use lithium_client::data::{Project, ThreadSummary};
 use lithium_client::family::Family;
 use lithium_client::group::{self, Group, GroupKey, PickableProject};
@@ -70,19 +69,7 @@ impl Listed {
 
     /// The project group of the conversation or draft on screen.
     pub fn current_group(&self, cx: &App) -> Option<GroupKey> {
-        let project = match Showing::global(cx).page() {
-            Page::Thread(at) => ProjectAt::new(at.machine, self.list.threads.get(&at)?.project),
-            Page::New(machine) => {
-                let folder = self.snapshot.new_thread().choices.folder;
-                ProjectAt::new(machine, self.list.project_in(machine, &folder)?.id)
-            }
-        };
-        self.snapshot.group_of(project)
-    }
-
-    /// Projects available from this machine, with the current group first when given.
-    pub fn pickable_from(&self, current: Option<GroupKey>) -> Vec<PickableProject> {
-        group::pickable(self.groups(), &self.roster, self.machine, current)
+        self.snapshot.group_of(self.snapshot.page_project(Showing::global(cx).page())?)
     }
 
     /// What removing the project at `at` asks, as the terminal asks it: of the project or checkout by name and machine,
@@ -127,7 +114,7 @@ impl Listing for Listed {
     }
 
     fn pickable(&self) -> Vec<PickableProject> {
-        self.pickable_from(None)
+        group::pickable(self.groups(), &self.roster, self.machine, None)
     }
 
     fn name(&self, machine: Machine) -> String {

@@ -24,8 +24,14 @@ final class Phone {
     /// A pairing link opened while the machine this phone is paired with still has it, waiting for its user to say
     /// whether to pair with the machine that made it instead.
     var replacing: String?
-    /// The conversations open, each opened from the one before it, of which the last shows.
-    var open: [Showing] = []
+    /// A page open over the list.
+    enum Opened: Hashable {
+        case conversation(Showing)
+        case new(Starting)
+    }
+
+    /// The pages open over the list, each opened from the one before it, of which the last shows.
+    var open: [Opened] = []
     private var session: Session?
     /// The app is in front, and what it shows is seen.
     private var front = false
@@ -150,7 +156,17 @@ final class Phone {
     /// Opens the conversation of a thread the list or a card names.
     func open(_ thread: ThreadAt) {
         guard let session else { return }
-        open.append(Showing(thread, in: session))
+        open.append(.conversation(Showing(thread, in: session)))
+    }
+
+    /// Opens the new thread's page, in whose place the thread's conversation opens once it is made.
+    func startThread() {
+        guard let session else { return }
+        let starting = Starting(in: session) { [weak self] starting, thread in
+            guard let self, open.last == .new(starting) else { return }
+            open[open.count - 1] = .conversation(Showing(thread, in: session))
+        }
+        open.append(.new(starting))
     }
 
     func showSettled(_ open: Bool) {
