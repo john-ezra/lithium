@@ -74,6 +74,8 @@ unicode-segmentation = "1.13.3"
 # buffer of fixed size. With it that buffer grows with all a terminal writes until the string ends, and is never freed.
 vt100 = { version = "=0.18.1", default-features = false }
 windows-sys = "0.61.2"
+# Compresses the whole of a thread or the workspace for a reader over the network.
+zlib-rs = { version = "0.6.10", default-features = false, features = ["std"] }
 
 # Trim DWARF debuginfo for faster dev/test builds and smaller artifacts while keeping file and line numbers in panics.
 [profile.dev]

@@ -1018,10 +1018,10 @@ fn a_daemon_killed_mid_reply_comes_back_with_the_turn_failed_and_what_it_wrote_k
             })
             .await;
         // Well past the first second of the reply, which the daemon writes while the rest streams.
-        let mut pieces = 0;
-        while pieces < 35 {
-            if let Some(Heard::Event { event: ThreadEvent::TextAppended { .. }, .. }) = client.message().await {
-                pieces += 1;
+        let mut written = 0;
+        while written < REPLY.len() * 3 / 4 {
+            if let Some(Heard::Event { event: ThreadEvent::TextAppended { text, .. }, .. }) = client.message().await {
+                written += text.len();
             }
         }
         thread.id
