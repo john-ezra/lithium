@@ -34,7 +34,7 @@ use lithium_client::daemons::{Ticket, WriterOffer};
 use lithium_client::data::{Account, AccountChange, RuntimeMode};
 use lithium_client::data::{PreferenceAction, Profile, Values};
 use lithium_client::keys::{Command, DialogKind, Hint};
-use lithium_client::machine::{Machine, ProjectAt};
+use lithium_client::machine::{Machine, ProjectAt, ThreadAt};
 use lithium_client::models::Catalog;
 use lithium_client::response::Response;
 use lithium_client::response::agent::AgentResponse;
@@ -402,6 +402,27 @@ impl Settings {
         self.page.is_some_and(Section::is_updates) && self.asking.is_none()
     }
 
+    pub fn in_archive(&self) -> bool {
+        self.page == Some(Section::Archive)
+    }
+
+    pub fn archived_thread(&self) -> Option<ThreadAt> {
+        let Act::Chose(Choice::Archived(at, _)) = self.cursor? else { return None };
+        self.in_archive().then_some(at)
+    }
+
+    pub fn archive_menu(&mut self, row: RowClick) -> bool {
+        if !self.in_archive() || self.open.is_some() {
+            return false;
+        }
+        let Some(mark) = self.window.pointed(row).and_then(|at| settings::dropdown(&self.stops, at)) else {
+            return false;
+        };
+        self.open = Some(mark);
+        self.put(mark);
+        true
+    }
+
     pub fn tell(&mut self, said: &str) {
         self.said = Some(said.to_owned());
     }
@@ -576,6 +597,10 @@ impl Settings {
             }
             () if key.matches("up") => -1,
             () if key.matches("down") => 1,
+            () if self.in_archive() && self.open.is_none() && (key.matches("pageup") || key.matches("pagedown")) => {
+                let page = self.window.count().max(1) as isize;
+                if key.matches("pageup") { -page } else { page }
+            }
             () if self.page.is_none() => return Some(SettingsChoice::Typed),
             () if key.matches("m") && self.open.is_none() && self.switchable() => {
                 self.before_switch = self.cursor;
@@ -724,7 +749,9 @@ impl Dialog for Settings {
 
     fn keys(&self) -> (&'static str, Vec<Hint>) {
         let mut hints = self.named.all();
-        if self.asking.as_ref().is_some_and(|asking| matches!(asking.act, Act::Manage(Manage::Install(_)))) {
+        if self.in_archive() && self.open.is_none()
+            || self.asking.as_ref().is_some_and(|asking| matches!(asking.act, Act::Manage(Manage::Install(_))))
+        {
             hints.push(Hint::own("pgup pgdn", "scroll"));
         }
         ("Here, in Settings", hints)
@@ -782,6 +809,10 @@ impl Dialog for Settings {
             return DialogOutcome::Took;
         }
         match choice {
+            Some(SettingsChoice::Act(Act::Chose(Choice::Archived(at, command)))) => {
+                around.queue(Ask::Archived(at, command));
+                DialogOutcome::Took
+            }
             Some(SettingsChoice::Act(Act::Chose(Choice::Login(action)))) => {
                 self.sign_ins.hide();
                 let providers = around.held(app, self.target()).providers;
@@ -958,9 +989,12 @@ pub(crate) fn updates_section(model: &Model) -> Section {
 impl Feature for Settings {
     fn available(&self, _: &App, command: Command, model: &Model) -> bool {
         match command {
+            Command::Archive | Command::Delete => self
+                .archived_thread()
+                .is_some_and(|at| self.stops(Mark::Act(Act::Chose(Choice::Archived(at, command))))),
             Command::DismissUpdate => self.updates.unseen() > 0,
             Command::SignIn => model.reachable() && logins::agent(model).is_some(),
-            Command::ProjectSettings => matches!(model.listed(), Some(Listed::Projects(Some(_)))),
+            Command::ProjectSettings => matches!(model.listed(), Some(Listed(Some(_)))),
             Command::AddToMachine => !model.starting() && model.project_to_add().is_some(),
             _ => !model.starting(),
         }
@@ -1026,10 +1060,21 @@ impl Feature for Settings {
         false
     }
 
+    fn title(&self, _: &App, command: Command, _: &Model) -> &'static str {
+        if self.in_archive() { settings::archive_title(command) } else { lithium_client::keys::entry_of(command).title }
+    }
+
     fn run(&mut self, app: &App, command: Command, cx: &mut dyn Context) {
         let listed = cx.model().listed();
         match (command, listed) {
-            (Command::ProjectSettings, Some(Listed::Projects(Some(project)))) => {
+            (Command::Archive | Command::Delete, _) => {
+                if let Some(at) = self.archived_thread() {
+                    self.open = None;
+                    self.said = None;
+                    cx.queue(Ask::Archived(at, command));
+                }
+            }
+            (Command::ProjectSettings, Some(Listed(Some(project)))) => {
                 self.open_project(project, true);
                 cx.cover(DialogKind::Settings);
             }

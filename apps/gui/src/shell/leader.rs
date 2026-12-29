@@ -9,7 +9,7 @@ use super::routing::Seen;
 use super::{OVER_FROM, Shell};
 use crate::daemons::Daemons;
 use crate::feature::{Heard, Place, Word};
-use crate::keys::{self, Command, CommandPlace, Key, Press, Shown as _, guide};
+use crate::keys::{self, Command, CommandPlace, DialogKind, Key, Press, Shown as _, guide};
 use crate::look::{EMPHASIS, MARGIN, ROW, UNIT, one_line};
 use crate::parts::{self, Lit};
 use crate::shown::{PaneOf, Showing};
@@ -71,7 +71,7 @@ impl Shell {
     pub(super) fn begin_leader(&mut self, leader: Key, at_once: bool, window: &mut Window, cx: &mut Context<Self>) {
         // The list of commands leaves the leader to what it was shown over.
         let commands = super::DialogKind::Search;
-        let seen = Seen { shell: self, window, cx, under_dialog: false };
+        let seen = Seen { shell: self, window, cx };
         let from_commands = self.dialog == Some(commands) && seen.opened_by(commands) == Some(Command::Commands);
         if from_commands {
             self.put_away_dialog(window, cx);
@@ -130,7 +130,7 @@ impl Shell {
 
     /// The keys of the list that `after` have opened, each with what it does where the keys are now.
     fn choices(&self, after: &[Key], from_commands: bool, window: &Window, cx: &App) -> Vec<Choice> {
-        let seen = Seen { shell: self, window, cx, under_dialog: false };
+        let seen = Seen { shell: self, window, cx };
         let own = self.here(cx).own;
         let title = |command| self.command_title(command, cx);
         guide::choices(&keys::bindings(cx), after, &seen, &own, title, from_commands)
@@ -181,13 +181,13 @@ impl Shell {
                 }
             }
             Does::Runs(_, command) if !chosen.works => {
-                let seen = Seen { shell: self, window, cx, under_dialog: false };
+                let seen = Seen { shell: self, window, cx };
                 if let Some(why) = self.why_not(command, &seen, cx) {
                     self.remark(why, window, cx);
                 }
             }
             Does::Runs(_, command) => {
-                let seen = Seen { shell: self, window, cx, under_dialog: false };
+                let seen = Seen { shell: self, window, cx };
                 match self.dialog {
                     // Run again, the command that showed the dialog puts it away.
                     Some(kind) if seen.opened_by(kind) == Some(command) => {
@@ -211,6 +211,9 @@ impl Shell {
             About::Project => list?.acts_on(Command::RenameProject, cx),
             About::Pane => Some(Showing::global(cx).panes().keys().name()),
             About::Thread if stack.place() == CommandPlace::List => list?.acts_on(Command::Rename, cx),
+            About::Thread if stack.dialog() == Some(DialogKind::Settings) => {
+                self.dialog_view(DialogKind::Settings)?.acts_on(Command::Archive, cx)
+            }
             About::Thread => {
                 let thread = match stack.keyed_companion() {
                     Some(PaneOf::Child(at)) => Some(at),

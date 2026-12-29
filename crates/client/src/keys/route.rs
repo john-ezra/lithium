@@ -282,7 +282,7 @@ pub fn led<P: Copy + PartialEq>(command: Command, shown: &impl Shown<P>) -> Opti
     }
     let entry = entry_of(command);
     let anywhere = Ahead::Anywhere.holds(entry);
-    if (dialog.is_some() && !anywhere)
+    if (dialog.is_some_and(|kind| !kind.handles(command)) && !anywhere)
         || (shown.list_asks() && !runs_over_the_list(entry) && !anywhere)
         || (command.sends() && !shown.context().composer)
         || stack.companion().and_then(|pane| shown.pane(pane)).is_some_and(|pane| Reaches::of(pane).lacks(command))

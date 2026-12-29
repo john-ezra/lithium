@@ -235,11 +235,6 @@ impl Screen {
                     }
                 });
             }
-            Apart::Archived => {
-                self.show_list(app);
-                self.list.show_archived();
-                self.list_changed(app);
-            }
         }
     }
 
@@ -340,7 +335,7 @@ impl Screen {
             | Act::Chose(Choice::Provider(..))
             | Act::Chose(Choice::ShowAccounts(..))
             | Act::Chose(Choice::RefreshProviders(_))
-            | Act::Chose(Choice::Login(_))
+            | Act::Chose(Choice::Login(_) | Choice::Archived(..))
             | Act::Remove(_)
             | Act::Environment(_)
             | Act::Adding(_)

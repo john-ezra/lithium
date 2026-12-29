@@ -17,7 +17,8 @@ mod updates;
 
 use crate::daemons::Daemons;
 use crate::feature::{Ask, Feature, Heard, KeyState, Opening, Place, SaidIn, View, Word};
-use crate::keys::{Command, DialogKind, Hint, Owner};
+use crate::keys::{Command, DialogKind, Hint, Owner, entry_of};
+use crate::listing::Listed;
 use crate::look::{self, Look};
 use crate::notify;
 use crate::parts;
@@ -32,7 +33,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 use lithium_client::client::{Notice, Part, Ticket};
 use lithium_client::data::MachineKind;
-use lithium_client::machine::Machine;
+use lithium_client::machine::{Machine, ThreadAt};
 use lithium_client::settings::adding::Add;
 use lithium_client::settings::configuration::Action as ConfigAction;
 use lithium_client::settings::environment::Edit;
@@ -119,6 +120,8 @@ pub struct Settings {
     at: Option<Mark>,
     /// The row marked on a page: none for the first, or the one a search found.
     cursor: Option<Act>,
+    /// The previous order lets the cursor stay near a thread that has left the archive.
+    archive_stops: Vec<settings::Stop<Act>>,
     /// Only remote pages have a target here. Switching chats never changes it.
     remote: Option<Machine>,
     menu: Option<Menu>,
@@ -243,9 +246,12 @@ impl Settings {
             Section::Updates | Section::GroupUpdates => self.updates.lines(cx),
             Section::Configuration | Section::Library => self.configuration.lines(&hosts(cx)),
             Section::Projects => projects::page(cx),
+            Section::Archive => {
+                let read = Listed::of(cx);
+                settings::archive(read.list(), read.family(), read.groups(), &read.snapshot().roster(), &DesktopFit)
+            }
             // Put up in Settings' place as the page opens.
             Section::Keybindings
-            | Section::Archive
             | Section::Environments
             | Section::Connection
             | Section::ScheduledTasks
@@ -257,6 +263,11 @@ impl Settings {
         self.forget_asked();
         match act {
             Act::Chose(Choice::Open(section)) => self.enter(section, window, cx),
+            Act::Chose(Choice::Archived(at, command)) => {
+                self.menu = None;
+                self.said = None;
+                cx.emit(Ask::Say(Word::Archived(at, command)));
+            }
             Act::Chose(Choice::Remote(machine)) => self.switch_to(machine, window, cx),
             Act::Chose(Choice::On(machine, section)) => {
                 self.from_accounts = self.page == Some(Section::AllAccounts);
@@ -357,6 +368,11 @@ impl Settings {
         self.scroll.scroll_to_item(0);
     }
 
+    fn archived(&self) -> Option<ThreadAt> {
+        let Act::Chose(Choice::Archived(at, _)) = self.cursor? else { return None };
+        (self.visible && self.page == Some(Section::Archive)).then_some(at)
+    }
+
     /// What the row marked now does, where it is a page's.
     fn marked_act(&self, cx: &App) -> Option<Act> {
         match self.marked(&self.lines(cx)) {
@@ -426,14 +442,30 @@ impl View for Settings {
     fn available(&self, command: Command, cx: &App) -> bool {
         match command {
             Command::Settings | Command::Updates => true,
+            Command::Archive | Command::Delete => self
+                .archived()
+                .is_some_and(|at| settings::archive_allows(&Daemons::global(cx).snapshot().list(), at, command)),
             Command::DismissUpdate => self.updates.has_notice(),
             Command::SignIn => logins::agent(cx).is_some(),
             _ => false,
         }
     }
 
-    fn run(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) {
+    fn title(&self, command: Command, _cx: &App) -> &'static str {
+        if self.page == Some(Section::Archive) { settings::archive_title(command) } else { entry_of(command).title }
+    }
+
+    fn acts_on(&self, _command: Command, cx: &App) -> Option<String> {
+        Some(Daemons::global(cx).snapshot().list().threads.get(&self.archived()?)?.title.clone())
+    }
+
+    fn run(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         match command {
+            Command::Archive | Command::Delete => {
+                if let Some(at) = self.archived() {
+                    self.act(Choice::Archived(at, command).into(), window, cx);
+                }
+            }
             Command::SignIn => {
                 if let Some((machine, agent)) = logins::agent(cx) {
                     cx.emit(Ask::PutUp(Opening::SignIn(machine, agent)));
@@ -560,12 +592,15 @@ impl View for Settings {
             return false;
         }
         let taken = match keystroke.key.as_str() {
-            "up" => {
-                self.step(-1, cx);
+            "up" | "down" => {
+                self.step(&self.lines(cx), if keystroke.key == "up" { -1 } else { 1 }, cx);
                 true
             }
-            "down" => {
-                self.step(1, cx);
+            "pageup" | "pagedown" if self.page == Some(Section::Archive) => {
+                let lines = self.lines(cx);
+                let visible = self.scroll.top_item()..self.scroll.bottom_item();
+                let count = Line::stops(lines.get(visible).unwrap_or_default()).len().max(1) as isize;
+                self.step(&lines, if keystroke.key == "pageup" { -count } else { count }, cx);
                 true
             }
             "tab" if self.page.is_some() && !self.editing(cx) => {
@@ -609,6 +644,7 @@ impl View for Settings {
     /// The machine page and the checkout's environment can both hold unsaved secrets.
     fn put_away(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.visible = false;
+        self.archive_stops.clear();
         self.forget_asked();
         self.configuration.put_away();
         self.asked.sign_ins.hide();
@@ -661,7 +697,10 @@ impl View for Settings {
             None if !self.search.read(cx).value().is_empty() => Hint::own("esc", "clear"),
             None => Hint::own("esc", "close"),
         };
-        let own = self.within.as_ref().map(|page| page.hints(act, cx)).unwrap_or_default();
+        let mut own = self.within.as_ref().map(|page| page.hints(act, cx)).unwrap_or_default();
+        if self.page == Some(Section::Archive) {
+            own.push(Hint::own("pgup pgdn", "scroll"));
+        }
         let sidebar = self.page.map(|_| Hint::own("tab", "sections"));
         self.menu_hints(enter.into_iter().chain(own).chain([escape, Hint::own("↑↓", "move")]).chain(sidebar).collect())
     }
@@ -808,6 +847,7 @@ impl Feature for Settings {
             visible: false,
             at: None,
             cursor: None,
+            archive_stops: Vec::new(),
             remote: None,
             menu: None,
             from_accounts: false,
