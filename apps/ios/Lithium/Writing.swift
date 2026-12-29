@@ -14,7 +14,7 @@ struct Writing: View {
         if let box = showing.box {
             VStack(alignment: .leading, spacing: Size.unit * 2) {
                 if let untaken = box.untaken {
-                    Untaken(why: untaken, close: showing.closeUntaken)
+                    InRoom { Untaken(why: untaken, close: showing.closeUntaken) }
                 }
                 VStack(alignment: .leading, spacing: Size.unit * 2) {
                     field(box)
@@ -29,6 +29,7 @@ struct Writing: View {
                 // All of it but its buttons is the field to a finger.
                 .contentShape(.rect(cornerRadius: Round.pane))
                 .onTapGesture { keyed = true }
+                .layoutPriority(1)
             }
             .padding(.bottom, Size.unit * 2)
         }
@@ -46,7 +47,8 @@ struct Writing: View {
         .tint(Color(look.palette.accent))
     }
 
-    /// At the largest text sizes the buttons stand under the words, which need the width.
+    /// At the largest text sizes the buttons stand under the words, which need the width, and the words give their room
+    /// to what is typed while the keyboard is up.
     private func line(_ box: MessageBox) -> some View {
         let runs = Text(box.runsOn)
             .font(.sans(Size.small, relativeTo: .footnote))
@@ -63,7 +65,9 @@ struct Writing: View {
         return Group {
             if typeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: Size.unit * 2) {
-                    runs
+                    if !keyed {
+                        runs
+                    }
                     buttons
                 }
             } else {

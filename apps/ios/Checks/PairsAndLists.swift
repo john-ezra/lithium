@@ -3,12 +3,14 @@ import XCTest
 
 /// One whole run of the app against a scratch daemon that bin/check-ios started and seeded: pairing from a link the
 /// system opens the app with, the daemon's threads listed, a thread started from another interface appearing without
-/// a refresh, a conversation read, forgetting the machine, which takes the app back to pairing, and pairing again from a
+/// a refresh, a conversation read and written in, forgetting the machine, which takes the app back to pairing, and pairing again from a
 /// new link pasted. The link comes in `LITHIUM_LINK`, and `LITHIUM_STARTED` names the thread bin/check-ios starts once
 /// the phone has paired.
 /// `LITHIUM_READ` names a seeded thread with a reply not yet read, whose agent worked before it answered: it opens, its
 /// work unfolds, and once the daemon has it read, bin/check-ios sends it `LITHIUM_SENT` from another interface, which
-/// appears with its answer. Back on the list the thread is no longer marked.
+/// appears with its answer. Back on the list the thread is no longer marked. The run then writes there itself: it sends a
+/// message and sees the reply, joins a turn that goes on until it is told something, stops another, and finds the words it
+/// left in the box when it comes back to them.
 /// The new link is in the file `LITHIUM_ANEW` names, which bin/check-ios writes only once the machine lists the phone no
 /// more, as forgetting tells it to. The run copies it, as its user would from wherever the link reached the phone.
 final class PairsAndLists: XCTestCase {
@@ -50,6 +52,25 @@ final class PairsAndLists: XCTestCase {
         // A row reads as its title alone once nothing marks it.
         XCTAssert(app.buttons[read].waitForExistence(timeout: 30), "the thread read was still marked")
 
+        app.buttons[read].tap()
+        send(app, "Said from the phone", with: "Send")
+        XCTAssert(shown(app, "Said from the phone", within: 10), "what was sent was not shown")
+        XCTAssert(answered(app, "Said from the phone"), "what was sent was not answered")
+        send(app, "Pretend to keep working", with: "Send")
+        XCTAssert(app.buttons["Stop"].waitForExistence(timeout: 30), "the turn that goes on did not begin")
+        send(app, "Said while it works", with: "Steer")
+        XCTAssert(app.buttons["Stop"].waitForNonExistence(timeout: 30), "what was said during the turn was not taken")
+        send(app, "Pretend to keep working", with: "Send")
+        XCTAssert(app.buttons["Stop"].waitForExistence(timeout: 30), "the turn to stop did not begin")
+        app.buttons["Stop"].tap()
+        XCTAssert(shown(app, "You interrupted this turn", within: 30), "the turn was not stopped")
+        box(app).typeText("Words left behind")
+        app.buttons["Back"].tap()
+        button(app, read).tap()
+        XCTAssert(box(app).waitForExistence(timeout: 10), "the conversation did not open again")
+        XCTAssertEqual(box(app).value as? String, "Words left behind", "the box did not keep its words")
+        app.buttons["Back"].tap()
+
         app.buttons["More"].tap()
         app.buttons["Forget this machine"].tap()
         app.buttons["Forget"].firstMatch.tap()
@@ -64,6 +85,35 @@ final class PairsAndLists: XCTestCase {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         app.buttons["Paste"].tap()
         XCTAssert(shown(app, "Draw the first page", within: 30), "pairing again from a pasted link did not list")
+    }
+
+    /// The message box's field.
+    @MainActor
+    private func box(_ app: XCUIApplication) -> XCUIElement {
+        app.textFields.firstMatch
+    }
+
+    /// Whether the test agent's reply comes under the message that says `words`.
+    @MainActor
+    private func answered(_ app: XCUIApplication, _ words: String) -> Bool {
+        let replies = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "built-in test agent"))
+        let under = NSPredicate { _, _ in
+            MainActor.assumeIsolated {
+                let asked = app.staticTexts[words].firstMatch
+                guard asked.exists else { return false }
+                return replies.allElementsBoundByIndex.contains { $0.exists && $0.frame.minY >= asked.frame.maxY }
+            }
+        }
+        let comes = XCTNSPredicateExpectation(predicate: under, object: nil)
+        return XCTWaiter.wait(for: [comes], timeout: 30) == .completed
+    }
+
+    /// Types `words` in the message box and taps the button that says `button`.
+    @MainActor
+    private func send(_ app: XCUIApplication, _ words: String, with button: String) {
+        box(app).tap()
+        box(app).typeText(words)
+        app.buttons[button].tap()
     }
 
     /// The first button that says `words`, as a row whose parts read as one does.

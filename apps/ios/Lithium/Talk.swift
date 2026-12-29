@@ -26,8 +26,11 @@ struct Talk: View {
             } else {
                 conversation
             }
-            foot
+            // The box takes the room its words need before the conversation takes the rest.
+            foot.layoutPriority(1)
         }
+        // The keyboard follows a finger that drags the conversation down over it, or what is said over the message box.
+        .scrollDismissesKeyboard(.interactively)
         // What is read stands on a pane's ground, as on the desktop, and wells are sunk in it.
         .background(Color(look.tones.pane))
         .toolbarVisibility(.hidden, for: .navigationBar)
@@ -89,8 +92,6 @@ struct Talk: View {
             }
             .scrollTargetLayout()
         }
-        // The keyboard follows a finger that drags the conversation down over it.
-        .scrollDismissesKeyboard(.interactively)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.top, for: .alignment)
         .defaultScrollAnchor(showing.follows ? .bottom : .top, for: .sizeChanges)
@@ -128,11 +129,12 @@ struct Talk: View {
     private var foot: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let asks = showing.around?.asks {
-                Asking(asks: asks).padding(.top, Size.unit * 2)
+                InRoom { Asking(asks: asks) }.padding(.top, Size.unit * 2)
             }
             Activity(doing: showing.around?.activity, stops: showing.box?.stop, stop: showing.stop)
+                .layoutPriority(1)
             if showing.around?.writes == true {
-                Writing(showing: showing)
+                Writing(showing: showing).layoutPriority(1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -204,6 +206,7 @@ private struct Activity: View {
                     Press(word: stops, icon: "Stop", tint: Color(look.palette.error), look: .outlined, does: stop)
                 }
             }
+            .padding(.vertical, stops == nil ? 0 : Size.unit)
             .frame(minHeight: Size.row)
         }
         .font(.sans(Size.step, relativeTo: .subheadline))

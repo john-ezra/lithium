@@ -11,7 +11,7 @@ use lithium_client::down;
 use lithium_client::keys::Command;
 use lithium_client::machine::ThreadAt;
 use lithium_client::message_box::{PLACEHOLDER, Primary, SendMode, Sending, Stands, Stopping, not_taken, slash};
-use lithium_client::phone::said;
+use lithium_client::phone::{said, sentence};
 use lithium_client::unsent::DraftOf;
 use std::sync::Arc;
 
@@ -141,7 +141,7 @@ pub(crate) fn untaken(notice: &Notice, client: &Arc<Client>) -> Vec<(ThreadAt, S
     match notice {
         Notice::NotKept { at, reason, .. } => {
             let reason = not_taken::reason(one_line(reason));
-            vec![(*at, not_taken::not_kept(&reason, refused(*at).as_deref()))]
+            vec![(*at, sentence(&not_taken::not_kept(&reason, refused(*at).as_deref())))]
         }
         Notice::Dropped { machine, given_back, .. } => {
             let given_back = given_back.iter().map(|thread| ThreadAt::new(*machine, *thread));
