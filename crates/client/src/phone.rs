@@ -17,9 +17,6 @@ use tokio::io::DuplexStream;
 use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
-/// The user is waiting for the phone to forget the machine, and it does whatever the machine says.
-const FORGOTTEN_WITHIN: Duration = Duration::from_secs(5);
-
 /// What the phone keeps of a pairing, in its keychain, and gives [`crate::client::Client::start_paired`] each time it
 /// starts. Its `Debug` shows neither key.
 #[derive(Clone, PartialEq, Eq)]
@@ -72,6 +69,9 @@ pub fn pair(link: &str, name: &str) -> Result<PairedDaemon, String> {
         private_key: hex(&own.0),
     })
 }
+
+/// The user is waiting for the phone to forget the machine, and it does whatever the machine says.
+const FORGOTTEN_WITHIN: Duration = Duration::from_secs(5);
 
 /// Has the machine remove this phone, as `lithium pair --forget-phone` there does, where the phone's user forgets it:
 /// whether the machine said it has. Where it did not within a few seconds, as when it is out of reach, it may go on
