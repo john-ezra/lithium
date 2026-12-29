@@ -23,7 +23,7 @@ use lithium_client::listing::{self, NO_ARCHIVED, NO_THREADS, Row, Spot};
 use lithium_client::machine::ThreadAt;
 use lithium_client::models::provider_name;
 use lithium_client::palette::Tone;
-use lithium_client::standing::{ThreadStanding, pull_requests_word, running_badge};
+use lithium_client::standing::{ThreadStanding, running_badge};
 use lithium_client::thread_list::branch_named;
 use lithium_client::unsent::DraftOf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -303,7 +303,6 @@ impl Threads {
                     run.children(counts).tooltip(parts::tip(words))
                 });
                 let kept = listing::kept(&thread.place, now);
-                let pulls = thread.pull_request.map(pull_requests_word);
                 let branch = one_line(&branch_named(thread.head.as_ref(), thread.worktree));
                 let named = one_line(&thread.title);
                 let named = match named.is_empty() {
@@ -315,7 +314,6 @@ impl Threads {
                 let named = cell(named.when(is_open, |named| named.font_weight(EMPHASIS))).flex_1().min_w(TITLE_LEAST);
                 let project = project.map(|project| name(one_line(project), quiet, cx).max_w(NAME_MOST));
                 let kept = (!kept.is_empty()).then(|| word(kept, quiet, cx));
-                let pulls = pulls.map(|(said, tone)| word(said, look::tone(tone, cx), cx));
                 let branch = (!narrow && !branch.is_empty()).then(|| name(branch, quiet, cx).max_w(NAME_MOST));
                 let agent = (!narrow).then(|| word(one_line(provider_name(&thread.agent)), quiet, cx));
                 let quietly = [
@@ -323,7 +321,6 @@ impl Threads {
                     terminal.map(cell),
                     counts.map(cell),
                     kept.map(cell),
-                    pulls.map(cell),
                     branch.map(cell),
                     agent.map(cell),
                 ];
